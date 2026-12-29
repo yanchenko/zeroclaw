@@ -631,10 +631,9 @@ pub enum PollVoteReply {
 /// not a capability catalog or authorization to perform an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativePollReadiness {
-    /// The adapter can use its native poll path for this recipient now.
+    /// Current adapter-owned evidence admits the native poll path for this exact
+    /// recipient. Delivery and remote permission are still checked at execution.
     Available,
-    /// Legacy adapter has a native implementation but reports no per-chat evidence.
-    LegacyImplemented,
     /// No native implementation for this recipient; text fallback is possible.
     Unsupported,
     /// The adapter cannot safely establish readiness.
@@ -1350,12 +1349,12 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         false
     }
 
-    /// Owner-derived readiness for an exact native destination. Legacy
-    /// adapters retain their existing capability behavior. Implementations
-    /// with dynamic permissions must also recheck inside `send_poll`.
+    /// Owner-derived readiness for an exact native destination. A static
+    /// implementation without recipient evidence is Unknown, not Available
+    /// or Unsupported. Implementations must recheck inside `send_poll`.
     async fn native_poll_readiness(&self, _recipient: &str) -> NativePollReadiness {
         if self.supports_native_polls() {
-            NativePollReadiness::LegacyImplemented
+            NativePollReadiness::Unknown
         } else {
             NativePollReadiness::Unsupported
         }

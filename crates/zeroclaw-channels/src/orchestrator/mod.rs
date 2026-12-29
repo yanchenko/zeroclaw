@@ -11759,7 +11759,6 @@ async fn process_channel_message_body(
         };
         let state = match readiness {
             NativePollReadiness::Available => "available",
-            NativePollReadiness::LegacyImplemented => "implemented; conversation rights unverified",
             NativePollReadiness::Unsupported => "unsupported (text fallback only)",
             NativePollReadiness::Blocked => "blocked",
             NativePollReadiness::Unknown => "unknown",

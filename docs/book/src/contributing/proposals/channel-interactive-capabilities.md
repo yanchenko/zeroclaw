@@ -48,8 +48,16 @@ paced native send and checks the actual returned poll/chat identity. No
 ambiguous delivery replay. The first slice creates an anonymous native poll
 only; vote-triggered turns are rejected until correlated inbound handling is
 implemented. Native duration is not inferred from text-fallback duration.
-Other channels retain their prior behavior, with legacy static support stated
-as unverified for the conversation.
+The WhatsApp Web adapter verifies the exact conversation shape, locally
+applicable peer/group allowlist and a connected, logged-in client without
+network or storage I/O. It rechecks these at native send, which is still
+subject to server permission and may fail; Available means local eligibility,
+not remote delivery or a server-rights guarantee. Ordinary permitted phone
+numbers/phone JIDs and configured group JIDs remain eligible; unresolved LID
+identity (including ambiguous phone/LID deny rules) is Unknown rather than an
+allowlist bypass. Invalid or known-denied destinations are Blocked. Unknown
+and Blocked never fall back to text. Static implementation alone is Unknown;
+channels without a native implementation retain Unsupported/text fallback.
 
 The ordinary-user adapter is a **synthetic contract fixture only**; actual
 TDLib readiness requires a supported pinned schema, exact authenticated

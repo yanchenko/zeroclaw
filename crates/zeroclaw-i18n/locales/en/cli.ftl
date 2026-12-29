@@ -2248,3 +2248,10 @@ channel-telegram-poll-delivery-unconfirmed = Telegram sendPoll delivery unconfir
 channel-telegram-poll-delivery-rejected = Telegram sendPoll rejected
 channel-telegram-poll-response-invalid = Telegram sendPoll response invalid
 channel-telegram-poll-result-unconfirmed = Telegram sendPoll native result unconfirmed
+
+# WhatsApp native-poll readiness
+channel-whatsapp-poll-invalid-recipient = Invalid WhatsApp poll recipient
+channel-whatsapp-poll-recipient-blocked = WhatsApp poll recipient is not permitted by the channel allowlist or group policy
+channel-whatsapp-poll-recipient-unverified = WhatsApp poll recipient identity cannot be verified locally
+channel-whatsapp-poll-not-connected = WhatsApp Web client not connected or authenticated
+channel-whatsapp-poll-delivery-unconfirmed = WhatsApp native poll delivery unconfirmed

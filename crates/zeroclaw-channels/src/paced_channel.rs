@@ -1141,6 +1141,17 @@ mod tests {
         fn supports_native_polls(&self) -> bool {
             true
         }
+        async fn native_poll_readiness(
+            &self,
+            recipient: &str,
+        ) -> zeroclaw_api::channel::NativePollReadiness {
+            use zeroclaw_api::channel::NativePollReadiness::*;
+            if recipient == "15550001111" {
+                Available
+            } else {
+                Unknown
+            }
+        }
         async fn send_poll(&self, poll: &zeroclaw_api::channel::PollRequest) -> Result<()> {
             assert_eq!(poll.question, "Which tasting slot?");
             if let Some(gate) = &self.poll_gate {
@@ -1965,6 +1976,15 @@ mod tests {
         );
 
         assert!(paced.supports_native_polls());
+        use zeroclaw_api::channel::NativePollReadiness;
+        assert_eq!(
+            paced.native_poll_readiness("15550001111").await,
+            NativePollReadiness::Available
+        );
+        assert_eq!(
+            paced.native_poll_readiness("unverified").await,
+            NativePollReadiness::Unknown
+        );
         paced
             .send_poll(&zeroclaw_api::channel::PollRequest::new(
                 "15550001111",

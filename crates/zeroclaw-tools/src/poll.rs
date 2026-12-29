@@ -368,10 +368,7 @@ On ACP channels that advertise elicitation.form, the tool blocks until the user 
                 )),
             });
         }
-        if matches!(
-            readiness,
-            NativePollReadiness::Available | NativePollReadiness::LegacyImplemented
-        ) {
+        if readiness == NativePollReadiness::Available {
             let selectable_count = if multi_select {
                 u32::try_from(options.len()).unwrap_or(1)
             } else {
@@ -728,6 +725,10 @@ mod tests {
 
         fn supports_native_polls(&self) -> bool {
             true
+        }
+
+        async fn native_poll_readiness(&self, _recipient: &str) -> NativePollReadiness {
+            NativePollReadiness::Available
         }
 
         async fn send_poll(&self, poll: &PollRequest) -> anyhow::Result<()> {
