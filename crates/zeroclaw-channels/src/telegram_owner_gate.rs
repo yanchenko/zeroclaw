@@ -270,6 +270,14 @@ impl<S: ReceiptStore> OwnerGate<S> {
         }
         Ok(self.authority)
     }
+    /// Verify active Chat authority for a captured admission or reply.
+    pub(crate) fn check_chat(&self, captured: Authority) -> Result<(), Denied> {
+        self.check_current(captured)?;
+        if !self.chat_consent {
+            return Err(Denied::MissingConsent);
+        }
+        Ok(())
+    }
     fn check_current(&self, captured: Authority) -> Result<(), Denied> {
         if self.terminal {
             return Err(Denied::Closed);
@@ -291,10 +299,7 @@ impl<S: ReceiptStore> OwnerGate<S> {
         meta: &MessageMeta,
         now_secs: u64,
     ) -> Result<ReceiptKey, Denied> {
-        self.check_current(captured)?;
-        if !self.chat_consent {
-            return Err(Denied::MissingConsent);
-        }
+        self.check_chat(captured)?;
         if meta.chat_id != self.enrollment.owner_chat_id
             || meta.sender_id != self.enrollment.owner_id
         {
@@ -353,10 +358,7 @@ impl<S: ReceiptStore> OwnerGate<S> {
     /// agent/history in Channel::inbound_runtime_bound. Individual ingress,
     /// exact composite registry/Arc, and no alias fallback are prerequisites.
     pub(crate) fn bind_text(&self, admitted: AdmittedText) -> Result<String, Denied> {
-        self.check_current(admitted.authority)?;
-        if !self.chat_consent {
-            return Err(Denied::MissingConsent);
-        }
+        self.check_chat(admitted.authority)?;
         Ok(admitted.text)
     }
 
@@ -427,6 +429,37 @@ impl<S: ReceiptStore> OwnerGate<S> {
 impl<S: ReceiptStore> Drop for OwnerGate<S> {
     fn drop(&mut self) {
         self.close_active();
+    }
+}
+
+pub(crate) struct SqliteStore(rusqlite::Connection);
+impl SqliteStore {
+    pub(crate) fn open(path: &std::path::Path) -> rusqlite::Result<Self> {
+        let connection = rusqlite::Connection::open(path)?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS admitted (
+            enrollment TEXT NOT NULL, chat INTEGER NOT NULL, message INTEGER NOT NULL,
+            PRIMARY KEY (enrollment, chat, message)
+        ) WITHOUT ROWID;",
+        )?;
+        Ok(Self(connection))
+    }
+}
+impl ReceiptStore for SqliteStore {
+    type Error = rusqlite::Error;
+    fn insert_if_absent(&mut self, key: ReceiptKey) -> Result<bool, Self::Error> {
+        let txn = self.0.transaction()?;
+        let inserted = txn.execute(
+            "INSERT INTO admitted(enrollment, chat, message) VALUES (?1,?2,?3)
+            ON CONFLICT(enrollment, chat, message) DO NOTHING",
+            rusqlite::params![
+                key.account_generation.to_string(),
+                key.chat_id as i64,
+                key.message_id as i64
+            ],
+        )?;
+        txn.commit()?;
+        Ok(inserted == 1)
     }
 }
 
@@ -672,36 +705,6 @@ mod tests {
         assert!(b.cancellation().is_cancelled());
     }
 
-    struct SqliteStore(rusqlite::Connection);
-    impl SqliteStore {
-        fn open(path: &std::path::Path) -> rusqlite::Result<Self> {
-            let connection = rusqlite::Connection::open(path)?;
-            connection.execute_batch(
-                "CREATE TABLE IF NOT EXISTS admitted (
-                enrollment TEXT NOT NULL, chat INTEGER NOT NULL, message INTEGER NOT NULL,
-                PRIMARY KEY (enrollment, chat, message)
-            ) WITHOUT ROWID;",
-            )?;
-            Ok(Self(connection))
-        }
-    }
-    impl ReceiptStore for SqliteStore {
-        type Error = rusqlite::Error;
-        fn insert_if_absent(&mut self, key: ReceiptKey) -> Result<bool, Self::Error> {
-            let txn = self.0.transaction()?;
-            let inserted = txn.execute(
-                "INSERT INTO admitted(enrollment, chat, message) VALUES (?1,?2,?3)
-                ON CONFLICT(enrollment, chat, message) DO NOTHING",
-                rusqlite::params![
-                    key.account_generation.to_string(),
-                    key.chat_id as i64,
-                    key.message_id as i64
-                ],
-            )?;
-            txn.commit()?;
-            Ok(inserted == 1)
-        }
-    }
     #[test]
     fn durable_receipt_reopen_and_worker_replacement_cannot_replay() {
         let dir = tempfile::tempdir().unwrap();

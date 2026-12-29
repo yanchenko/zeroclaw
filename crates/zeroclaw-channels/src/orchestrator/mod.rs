@@ -24255,6 +24255,7 @@ fixture output",
     mod debounce_batches;
     mod history_breadcrumb;
     mod max_iteration_history;
+    mod telegram_account_dispatch;
     mod turn_delegate_cancellation;
 
     #[test]
