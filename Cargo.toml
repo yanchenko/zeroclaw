@@ -511,6 +511,7 @@ channel-acp-server = ["zeroclaw-channels/channel-acp-server", "zeroclaw-gateway?
 channel-whatsapp-cloud = ["zeroclaw-channels/channel-whatsapp-cloud", "zeroclaw-gateway?/channel-whatsapp-cloud"]
 channel-voice-call = ["zeroclaw-channels/channel-voice-call"]
 channel-speech-to-speech = ["zeroclaw-channels/channel-speech-to-speech"]
+gpt-subscription-rtc = ["channel-speech-to-speech", "zeroclaw-channels/gpt-subscription-rtc"]
 channel-line = ["zeroclaw-channels/channel-line"]
 # Feishu uses the same channel implementation as Lark; `use_feishu = true`
 # selects Feishu endpoints at runtime.

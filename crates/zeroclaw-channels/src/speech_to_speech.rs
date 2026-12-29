@@ -29,6 +29,8 @@ pub(crate) mod gpt_live_call;
 #[cfg(test)]
 mod gpt_live_contract;
 pub mod gpt_live_transport;
+#[cfg(feature = "gpt-subscription-rtc")]
+pub mod gpt_subscription_rtc;
 #[cfg(test)]
 mod grok_live_contract;
 pub mod media;
