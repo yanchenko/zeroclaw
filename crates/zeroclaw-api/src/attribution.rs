@@ -120,6 +120,9 @@ pub enum ChannelKind {
     Signal,
     Slack,
     Telegram,
+    /// Attribution for the opt-in programmatic account adapter; not an SOP
+    /// trigger until a separately reviewed factory/activation exists.
+    TelegramAccount,
     /// Retained after the built-in Twitch channel moved to the `twitch`
     /// plugin so historical attribution records that name it still
     /// deserialize.
@@ -154,7 +157,12 @@ impl ChannelKind {
     pub fn inbound_capable(self) -> bool {
         !matches!(
             self,
-            Self::Cli | Self::Plugin | Self::Irc | Self::Twitch | Self::Wati
+            Self::Cli
+                | Self::Plugin
+                | Self::Irc
+                | Self::Twitch
+                | Self::Wati
+                | Self::TelegramAccount
         )
     }
 
@@ -520,6 +528,17 @@ mod tests {
             serde_json::from_str::<StoredAttribution>(&encoded).unwrap(),
             attribution
         );
+    }
+
+    #[test]
+    fn experimental_telegram_account_attribution_is_not_a_live_trigger() {
+        use std::str::FromStr;
+        assert_eq!(ChannelKind::TelegramAccount.as_wire(), "telegram_account");
+        assert_eq!(
+            ChannelKind::from_str("telegram_account").unwrap(),
+            ChannelKind::TelegramAccount
+        );
+        assert!(!ChannelKind::TelegramAccount.inbound_capable());
     }
 
     #[test]

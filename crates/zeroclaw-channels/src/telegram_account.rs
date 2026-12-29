@@ -1,0 +1,1314 @@
+//! Experimental ordinary Telegram account channel, default off.
+//! The trusted native transport supplies verified identity and typed updates.
+//! No account login, raw RPC, native dependency, or configuration factory here.
+
+use crate::telegram_owner_gate::{
+    AdmittedText, Authority, Denied, Enrollment, MessageMeta, OwnerGate, SqliteStore,
+};
+use anyhow::{Result, anyhow, ensure};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, mpsc as async_mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use zeroclaw_api::{
+    attribution::{Attributable, ChannelKind, Role},
+    channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage},
+};
+
+const KIND: &str = "telegram_account";
+const CAPACITY: usize = 8;
+const MAX_TEXT: usize = 16 * 1024;
+const TTL: Duration = Duration::from_secs(30);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Persistent local enrollment. IDs must come from explicit enrollment, not a
+/// remotely supplied message, username or inference.
+#[derive(Clone, Copy)]
+pub struct AccountEnrollment {
+    pub account_generation: u64,
+    pub self_id: u64,
+    pub owner_id: u64,
+    pub owner_chat_id: u64,
+}
+impl From<AccountEnrollment> for Enrollment {
+    fn from(e: AccountEnrollment) -> Self {
+        Self {
+            account_generation: e.account_generation,
+            self_id: e.self_id,
+            owner_id: e.owner_id,
+            owner_chat_id: e.owner_chat_id,
+        }
+    }
+}
+
+/// The native transport must resolve the verified exact ordinary private user
+/// and chat with fresh, exact per-request TDLib correlation before returning.
+pub struct VerifiedIdentity {
+    pub self_id: u64,
+    pub owner_id: u64,
+    pub owner_chat_id: u64,
+    pub ordinary_private: bool,
+}
+pub struct IdentityTicket(u128);
+#[derive(Clone, Copy)]
+pub struct ReceiveAuthority(Authority);
+
+/// Trusted transport metadata projection, not an arbitrary JSON/RPC surface.
+/// Native code must reject unsupported raw forms before constructing this.
+pub struct TextUpdate {
+    pub chat_id: u64,
+    pub sender_id: u64,
+    pub message_id: u64,
+    pub sent_at_secs: u64,
+    pub ordinary_private_human: bool,
+    pub safe_unforwarded_non_ephemeral: bool,
+    pub body: String,
+}
+impl TextUpdate {
+    fn meta(&self) -> MessageMeta {
+        MessageMeta {
+            chat_id: self.chat_id,
+            sender_id: self.sender_id,
+            message_id: self.message_id,
+            sent_at_secs: self.sent_at_secs,
+            ordinary_private_human: self.ordinary_private_human,
+            safe_unforwarded_non_ephemeral: self.safe_unforwarded_non_ephemeral,
+        }
+    }
+}
+
+/// Native transport must report Delivered only after matching final success
+/// update, never local acceptance or quick ACK. Unknown is not retryable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmissionOutcome {
+    Delivered,
+    Rejected,
+    Unknown,
+}
+
+/// A one-shot command produced only after exact current bound receipt. The
+/// transport owns final correlation; consuming this object ends the command.
+pub struct OutboundText {
+    id: String,
+    captured: Authority,
+    text: String,
+    cancel: Option<CancellationToken>,
+    completion: oneshot::Sender<SubmissionOutcome>,
+}
+/// Native transport may access payload only after exact actor claim; previous
+/// claimed I/O may race revocation and is not retractable.
+pub struct ClaimedOutboundText {
+    pub chat_id: u64,
+    pub text: String,
+    completion: oneshot::Sender<SubmissionOutcome>,
+}
+impl ClaimedOutboundText {
+    pub fn complete(self, outcome: SubmissionOutcome) {
+        let _ = self.completion.send(outcome);
+    }
+}
+
+struct Pending {
+    captured: Authority,
+    meta: MessageMeta,
+    original: ChannelMessage,
+    deadline: Instant,
+}
+struct Active {
+    captured: Authority,
+    original: ChannelMessage,
+    deadline: Instant,
+    admitted: Option<AdmittedText>,
+    bound: bool,
+    sent: bool,
+    claimed: bool,
+}
+
+struct State {
+    gate: OwnerGate<SqliteStore>,
+    // Dropped after the gate/connection, keeping receipt ownership until close.
+    _database_lease: DatabaseLease,
+    enrollment: AccountEnrollment,
+    alias: String,
+    identity_ticket: Option<u128>,
+    pending: HashMap<String, Pending>,
+    active: HashMap<String, Active>,
+    route: Option<(String, String)>,
+    #[cfg(test)]
+    returned: usize,
+    #[cfg(test)]
+    revoke_before_authority_check: bool,
+}
+impl State {
+    fn expire(&mut self, now: Instant) {
+        self.pending.retain(|_, p| now < p.deadline);
+        self.active.retain(|_, a| now < a.deadline);
+    }
+    fn clear_captures(&mut self) {
+        self.pending.clear();
+        self.active.clear();
+    }
+}
+
+/// Single-process private receipt database ownership. This is not a native
+/// TDLib database lease or a cross-process ownership implementation.
+struct DatabaseLease(PathBuf);
+static OWNED_DATABASES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+    std::sync::OnceLock::new();
+impl DatabaseLease {
+    #[cfg(unix)]
+    fn acquire(path: PathBuf) -> Result<Self> {
+        ensure!(path.is_absolute(), "account receipt path must be absolute");
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow!("account receipt parent absent"))?;
+        let parent = parent.canonicalize()?;
+        let path = parent.join(
+            path.file_name()
+                .ok_or_else(|| anyhow!("account receipt name absent"))?,
+        );
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            ensure!(
+                std::fs::metadata(&parent)?.permissions().mode() & 0o077 == 0,
+                "account receipt directory not private"
+            );
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => ensure!(
+                    meta.is_file() && meta.nlink() == 1 && meta.permissions().mode() & 0o077 == 0,
+                    "account receipt file not private regular file"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&path)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut owned = OWNED_DATABASES
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| anyhow!("account receipt owner lock unavailable"))?;
+        ensure!(
+            owned.insert(path.clone()),
+            "account receipt database already owned"
+        );
+        Ok(Self(path))
+    }
+    #[cfg(not(unix))]
+    fn acquire(_: PathBuf) -> Result<Self> {
+        anyhow::bail!("account receipt directory protection not supported on this platform")
+    }
+}
+impl Drop for DatabaseLease {
+    fn drop(&mut self) {
+        if let Ok(mut owned) = OWNED_DATABASES.get_or_init(Default::default).lock() {
+            owned.remove(&self.0);
+        }
+    }
+}
+
+/// Authority-changing operation or sole listener that fails or is abandoned
+/// must not leave the old worker eligible. Cancelling does not recall work
+/// already claimed by an external transport.
+struct StopOnDrop {
+    stop: CancellationToken,
+    armed: bool,
+}
+impl StopOnDrop {
+    fn new(stop: CancellationToken) -> Self {
+        Self { stop, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.stop.cancel();
+        }
+    }
+}
+enum CloseState {
+    Waiting(oneshot::Receiver<()>),
+    Closed,
+    Failed,
+}
+
+type Work = Box<dyn FnOnce(&mut State) + Send>;
+/// All state/SQLite operations execute on one bounded dedicated worker; no DB
+/// operation runs on the async executor or holds a lock across await.
+struct Worker {
+    tx: SyncSender<Work>,
+    stop: CancellationToken,
+    done: Mutex<CloseState>,
+}
+impl Worker {
+    async fn start(enrollment: AccountEnrollment, alias: String, db: PathBuf) -> Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Work>(CAPACITY);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let stop = CancellationToken::new();
+        let worker_stop = stop.clone();
+        std::thread::Builder::new()
+            .name("telegram-account".into())
+            .spawn(move || {
+                let init = (|| -> Result<State> {
+                    let lease = DatabaseLease::acquire(db)?;
+                    let gate = OwnerGate::new(
+                        enrollment.into(),
+                        uuid::Uuid::new_v4().as_u128(),
+                        SqliteStore::open(&lease.0)?,
+                    )
+                    .map_err(|_| anyhow!("account enrollment invalid"))?;
+                    Ok(State {
+                        gate,
+                        _database_lease: lease,
+                        enrollment,
+                        alias,
+                        identity_ticket: None,
+                        pending: HashMap::new(),
+                        active: HashMap::new(),
+                        route: None,
+                        #[cfg(test)]
+                        returned: 0,
+                        #[cfg(test)]
+                        revoke_before_authority_check: false,
+                    })
+                })();
+                let mut state = match init {
+                    Ok(state) => {
+                        if ready_tx.send(Ok(())).is_err() {
+                            return;
+                        }
+                        state
+                    }
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                while !worker_stop.is_cancelled() {
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(work) if !worker_stop.is_cancelled() => work(&mut state),
+                        Ok(_) => break,
+                        Err(RecvTimeoutError::Timeout) => state.expire(Instant::now()),
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                drop(state);
+                let _ = done_tx.send(());
+            })?;
+        let worker = Self {
+            tx,
+            stop,
+            done: Mutex::new(CloseState::Waiting(done_rx)),
+        };
+        tokio::time::timeout(COMMAND_TIMEOUT, ready_rx).await???;
+        Ok(worker)
+    }
+    async fn call<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        ensure!(!self.stop.is_cancelled(), "account worker closed");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let stop = self.stop.clone();
+        self.tx
+            .try_send(Box::new(move |state| {
+                if stop.is_cancelled() || Instant::now() >= deadline || reply_tx.is_closed() {
+                    return;
+                }
+                let _ = reply_tx.send(f(state));
+            }))
+            .map_err(|_| anyhow!("account worker unavailable"))?;
+        match tokio::time::timeout(COMMAND_TIMEOUT, reply_rx).await {
+            Ok(Ok(result)) => result,
+            _ => {
+                self.stop.cancel();
+                Err(anyhow!("account worker outcome unknown"))
+            }
+        }
+    }
+    async fn close(&self) -> Result<()> {
+        self.stop.cancel();
+        let mut done = self.done.lock().await;
+        match &mut *done {
+            CloseState::Closed => Ok(()),
+            CloseState::Failed => Err(anyhow!("account worker failed before close confirmation")),
+            CloseState::Waiting(rx) => match tokio::time::timeout(COMMAND_TIMEOUT, rx).await {
+                Ok(Ok(())) => {
+                    *done = CloseState::Closed;
+                    Ok(())
+                }
+                Ok(Err(_)) => {
+                    *done = CloseState::Failed;
+                    Err(anyhow!("account worker failed before close confirmation"))
+                }
+                Err(_) => Err(anyhow!("account worker close timeout")),
+            },
+        }
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+/// Programmatic experimental Channel construction only; no daemon registry
+/// factory or live credentials. The owner must keep exactly one instance per
+/// private database and await close before replacing it.
+pub struct TelegramAccountChannel {
+    alias: String,
+    owner_chat_id: u64,
+    worker: Worker,
+    incoming_tx: async_mpsc::Sender<ChannelMessage>,
+    incoming_rx: Mutex<Option<async_mpsc::Receiver<ChannelMessage>>>,
+    outgoing_tx: async_mpsc::Sender<OutboundText>,
+    listener_cancel: std::sync::Mutex<Option<CancellationToken>>,
+}
+impl TelegramAccountChannel {
+    pub async fn open(
+        alias: String,
+        enrollment: AccountEnrollment,
+        db: PathBuf,
+    ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
+        ensure!(
+            !alias.is_empty()
+                && alias.len() <= 64
+                && alias
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "invalid account alias"
+        );
+        let worker = Worker::start(enrollment, alias.clone(), db).await?;
+        let (incoming_tx, incoming_rx) = async_mpsc::channel(CAPACITY);
+        let (outgoing_tx, outgoing_rx) = async_mpsc::channel(CAPACITY);
+        Ok((
+            Self {
+                alias,
+                owner_chat_id: enrollment.owner_chat_id,
+                worker,
+                incoming_tx,
+                incoming_rx: Mutex::new(Some(incoming_rx)),
+                outgoing_tx,
+                listener_cancel: std::sync::Mutex::new(None),
+            },
+            outgoing_rx,
+        ))
+    }
+
+    /// Start a fresh authorization epoch and mint one-use verification ticket.
+    /// The transport owns actual getMe/user/chat request tickets and privacy
+    /// projections; it may not report unverified results through this seam.
+    pub async fn begin_authorization(&self) -> Result<IdentityTicket> {
+        let mut guard = StopOnDrop::new(self.worker.stop.clone());
+        let result = self
+            .worker
+            .call(|s| {
+                s.gate
+                    .begin_auth()
+                    .map_err(|_| anyhow!("account auth closed"))?;
+                s.clear_captures();
+                let ticket = uuid::Uuid::new_v4().as_u128();
+                s.identity_ticket = Some(ticket);
+                Ok(IdentityTicket(ticket))
+            })
+            .await;
+        if result.is_ok() {
+            guard.disarm();
+        }
+        result
+    }
+    pub async fn verify_identity(
+        &self,
+        ticket: IdentityTicket,
+        identity: VerifiedIdentity,
+    ) -> Result<()> {
+        self.worker
+            .call(move |s| {
+                ensure!(s.identity_ticket == Some(ticket.0), "stale identity ticket");
+                s.identity_ticket = None;
+                s.gate
+                    .verify_identity(
+                        identity.self_id,
+                        identity.owner_id,
+                        identity.owner_chat_id,
+                        identity.ordinary_private,
+                    )
+                    .map_err(|_| anyhow!("account identity denied"))
+            })
+            .await
+    }
+    pub async fn invalidate_identity(&self) -> Result<()> {
+        let mut guard = StopOnDrop::new(self.worker.stop.clone());
+        let result = self
+            .worker
+            .call(|s| {
+                s.identity_ticket = None;
+                s.clear_captures();
+                s.gate
+                    .invalidate()
+                    .map_err(|_| anyhow!("account authority closed"))?;
+                Ok(())
+            })
+            .await;
+        if result.is_ok() {
+            guard.disarm();
+        }
+        result
+    }
+    /// Trusted local consent, independent from native identity verification.
+    pub async fn set_consent(&self, chat: bool, voice: bool) -> Result<()> {
+        let mut guard = (!chat || !voice).then(|| StopOnDrop::new(self.worker.stop.clone()));
+        let result = self
+            .worker
+            .call(move |s| {
+                s.clear_captures();
+                s.gate
+                    .set_consent(chat, voice)
+                    .map_err(|_| anyhow!("account consent denied"))?;
+                Ok(())
+            })
+            .await;
+        if result.is_ok() {
+            if let Some(guard) = guard.as_mut() {
+                guard.disarm();
+            }
+        }
+        result
+    }
+    /// Route binding provided by the existing runtime using canonical key,
+    /// not an independently invented history formula. Bind once.
+    pub async fn bind_owner_route(&self, agent: String, history: String) -> Result<()> {
+        self.worker
+            .call(move |s| {
+                ensure!(
+                    !agent.is_empty() && !history.is_empty(),
+                    "invalid owner route"
+                );
+                if let Some(route) = s.route.as_ref() {
+                    ensure!(route == &(agent, history), "owner route replacement denied");
+                } else {
+                    s.route = Some((agent, history));
+                }
+                Ok(())
+            })
+            .await
+    }
+    /// Capture at the trusted receive boundary, before handing the update to
+    /// any backlog. Never recapture old raw messages after consent changes.
+    pub async fn capture_receive_authority(&self) -> Result<ReceiveAuthority> {
+        self.worker
+            .call(|s| {
+                let captured = s
+                    .gate
+                    .capture()
+                    .map_err(|_| anyhow!("account authority denied"))?;
+                s.gate
+                    .check_chat(captured)
+                    .map_err(|_| anyhow!("account Chat grant absent"))?;
+                Ok(ReceiveAuthority(captured))
+            })
+            .await
+    }
+    async fn prepare(
+        &self,
+        captured: ReceiveAuthority,
+        update: TextUpdate,
+        received: Instant,
+        now_secs: u64,
+    ) -> Result<ChannelMessage> {
+        ensure!(
+            !update.body.trim().is_empty() && update.body.len() <= MAX_TEXT,
+            "account body denied"
+        );
+        self.worker
+            .call(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                ensure!(
+                    s.pending.len() + s.active.len() < CAPACITY,
+                    "account ingress capacity"
+                );
+                ensure!(s.route.is_some(), "account route absent");
+                let meta = update.meta();
+                s.gate
+                    .check_text_meta(captured.0, &meta, now_secs)
+                    .map_err(|_| anyhow!("account metadata denied"))?;
+                ensure!(
+                    !update.body.trim().is_empty() && update.body.len() <= MAX_TEXT,
+                    "account body denied"
+                );
+                let deadline = received
+                    .checked_add(TTL)
+                    .ok_or_else(|| anyhow!("account deadline overflow"))?;
+                ensure!(received <= now && now < deadline, "account message expired");
+                let id = uuid::Uuid::new_v4().to_string();
+                ensure!(
+                    !s.pending.contains_key(&id) && !s.active.contains_key(&id),
+                    "account receipt collision"
+                );
+                let mut msg = ChannelMessage::new(
+                    id.clone(),
+                    s.enrollment.owner_id.to_string(),
+                    s.enrollment.owner_chat_id.to_string(),
+                    update.body,
+                    KIND,
+                    meta.sent_at_secs,
+                );
+                msg.channel_alias = Some(s.alias.clone());
+                msg.platform_sender_id = Some(s.enrollment.owner_id.to_string());
+                s.pending.insert(
+                    id,
+                    Pending {
+                        captured: captured.0,
+                        meta,
+                        original: msg.clone(),
+                        deadline,
+                    },
+                );
+                Ok(msg)
+            })
+            .await
+    }
+    pub async fn submit_text(
+        &self,
+        captured: ReceiveAuthority,
+        update: TextUpdate,
+        received: Instant,
+    ) -> Result<()> {
+        let msg = self
+            .prepare(captured, update, received, unix_now()?)
+            .await?;
+        let id = msg.id.clone();
+        if self.incoming_tx.try_send(msg).is_err() {
+            self.worker
+                .call(move |s| {
+                    s.pending.remove(&id);
+                    Ok(())
+                })
+                .await?;
+            return Err(anyhow!("account ingress queue unavailable"));
+        }
+        Ok(())
+    }
+    /// Consume a pending outbound offer and recheck exact current authority
+    /// before returning the body to the trusted native transport.
+    pub async fn claim_outbound(&self, offer: OutboundText) -> Result<ClaimedOutboundText> {
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let allowed = !offer.completion.is_closed()
+                    && !offer
+                        .cancel
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    && s.active.get(&offer.id).is_some_and(|a| {
+                        a.bound
+                            && a.sent
+                            && !a.claimed
+                            && a.captured == offer.captured
+                            && s.gate.check_chat(a.captured).is_ok()
+                    });
+                if !allowed {
+                    let _ = offer.completion.send(SubmissionOutcome::Rejected);
+                    return Err(anyhow!("account outbound claim denied"));
+                }
+                s.active
+                    .get_mut(&offer.id)
+                    .ok_or_else(|| anyhow!("account receipt absent"))?
+                    .claimed = true;
+                Ok(ClaimedOutboundText {
+                    chat_id: s.enrollment.owner_chat_id,
+                    text: offer.text,
+                    completion: offer.completion,
+                })
+            })
+            .await
+    }
+    pub async fn close(&self) -> Result<()> {
+        self.worker.close().await
+    }
+}
+fn unix_now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+fn projection_matches(a: &ChannelMessage, b: &ChannelMessage) -> bool {
+    a.id == b.id
+        && a.sender == b.sender
+        && a.reply_target == b.reply_target
+        && a.channel == b.channel
+        && a.timestamp == b.timestamp
+        && a.channel_alias == b.channel_alias
+}
+fn original_matches(a: &ChannelMessage, b: &ChannelMessage) -> bool {
+    projection_matches(a, b)
+        && a.platform_sender_id == b.platform_sender_id
+        && a.content == b.content
+        && b.thread_ts.is_none()
+        && b.interruption_scope_id.is_none()
+        && b.attachments.is_empty()
+        && b.subject.is_none()
+        && b.internal_sop_event.is_none()
+        && !b.passive_context
+        && !b.explicitly_addressed
+        && b.conversation_scope == ChannelConversationScope::Sender
+        && b.references.is_empty()
+        && b.merged_message_ids.is_empty()
+        && !b.voice_origin
+}
+impl Attributable for TelegramAccountChannel {
+    fn role(&self) -> Role {
+        Role::Channel(ChannelKind::TelegramAccount)
+    }
+    fn alias(&self) -> &str {
+        &self.alias
+    }
+}
+#[async_trait::async_trait]
+impl Channel for TelegramAccountChannel {
+    fn name(&self) -> &str {
+        KIND
+    }
+    fn requires_individual_ingress(&self) -> bool {
+        true
+    }
+    fn uses_cancel_token(&self) -> bool {
+        true
+    }
+    fn set_cancel_token(&self, token: CancellationToken) {
+        if let Ok(mut slot) = self.listener_cancel.lock() {
+            *slot = Some(token);
+        }
+    }
+    async fn listen(&self, tx: async_mpsc::Sender<ChannelMessage>) -> Result<()> {
+        let mut rx = self
+            .incoming_rx
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| anyhow!("account listener already consumed"))?;
+        // Only the acquired sole listener owns shutdown, not a failed
+        // duplicate listen. Drop or any early error seals new claims.
+        let _listener_guard = StopOnDrop::new(self.worker.stop.clone());
+        let cancel = self
+            .listener_cancel
+            .lock()
+            .map_err(|_| anyhow!("account listener state unavailable"))?
+            .clone()
+            .unwrap_or_else(CancellationToken::new);
+        loop {
+            let msg = tokio::select! {biased; _=cancel.cancelled()=>break,_=self.worker.stop.cancelled()=>break,
+            msg=rx.recv()=>match msg{Some(msg)=>msg,None=>break}};
+            let check = msg.clone();
+            let eligible = self
+                .worker
+                .call(move |s| {
+                    s.expire(Instant::now());
+                    Ok(s.pending.get(&check.id).is_some_and(|p| {
+                        original_matches(&p.original, &check)
+                            && s.gate.check_chat(p.captured).is_ok()
+                    }))
+                })
+                .await;
+            let eligible = match eligible {
+                Ok(eligible) => eligible,
+                Err(error) => {
+                    let _ = self.close().await;
+                    return Err(error);
+                }
+            };
+            if !eligible {
+                continue;
+            }
+            tokio::select! {biased; _=cancel.cancelled()=>break,_=self.worker.stop.cancelled()=>break,
+            result=tx.send(msg)=>if result.is_err(){break;}}
+        }
+        self.close().await
+    }
+    async fn admit_inbound(&self, msg: &ChannelMessage) -> Result<bool> {
+        let msg = msg.clone();
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let Some(p) = s.pending.remove(&msg.id) else {
+                    return Ok(false);
+                };
+                if !original_matches(&p.original, &msg) || s.route.is_none() {
+                    return Ok(false);
+                }
+                let admitted =
+                    match s
+                        .gate
+                        .admit_text(p.captured, &p.meta, unix_now()?, msg.content.clone())
+                    {
+                        Ok(a) => a,
+                        Err(Denied::StoreUnknown) => {
+                            s.clear_captures();
+                            return Err(anyhow!("account admission unknown"));
+                        }
+                        Err(_) => return Ok(false),
+                    };
+                let mut original = p.original;
+                original.content.clear();
+                s.active.insert(
+                    msg.id,
+                    Active {
+                        captured: p.captured,
+                        original,
+                        deadline: p.deadline,
+                        admitted: Some(admitted),
+                        bound: false,
+                        sent: false,
+                        claimed: false,
+                    },
+                );
+                Ok(true)
+            })
+            .await
+    }
+    async fn inbound_authority_current(&self, msg: &ChannelMessage) -> Result<bool> {
+        let msg = msg.clone();
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                #[cfg(test)]
+                if std::mem::take(&mut s.revoke_before_authority_check) {
+                    s.gate
+                        .set_consent(false, true)
+                        .map_err(|_| anyhow!("test revoke denied"))?;
+                    s.clear_captures();
+                }
+                Ok(s.active.get(&msg.id).is_some_and(|a| {
+                    !a.bound
+                        && projection_matches(&a.original, &msg)
+                        && s.gate.check_chat(a.captured).is_ok()
+                }))
+            })
+            .await
+    }
+    async fn inbound_runtime_bound(
+        &self,
+        msg: &ChannelMessage,
+        agent: &str,
+        history: &str,
+    ) -> Result<()> {
+        let msg = msg.clone();
+        let route = (agent.to_owned(), history.to_owned());
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let mut a = s
+                    .active
+                    .remove(&msg.id)
+                    .ok_or_else(|| anyhow!("account receipt absent"))?;
+                ensure!(
+                    s.route.as_ref() == Some(&route) && projection_matches(&a.original, &msg),
+                    "account binding denied"
+                );
+                let admitted = a
+                    .admitted
+                    .take()
+                    .ok_or_else(|| anyhow!("account duplicate bind"))?;
+                s.gate
+                    .bind_text(admitted)
+                    .map_err(|_| anyhow!("account stale bind"))?;
+                a.bound = true;
+                s.active.insert(msg.id, a);
+                Ok(())
+            })
+            .await
+    }
+    async fn inbound_returned(&self, msg: &ChannelMessage) -> Result<()> {
+        let msg = msg.clone();
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let a = s
+                    .active
+                    .remove(&msg.id)
+                    .ok_or_else(|| anyhow!("account returned unknown"))?;
+                ensure!(
+                    a.bound && projection_matches(&a.original, &msg),
+                    "account returned denied"
+                );
+                #[cfg(test)]
+                {
+                    s.returned += 1;
+                }
+                Ok(())
+            })
+            .await
+    }
+    async fn inbound_control_returned(&self, msg: &ChannelMessage, _: &str) -> Result<()> {
+        let msg = msg.clone();
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let a = s
+                    .active
+                    .remove(&msg.id)
+                    .ok_or_else(|| anyhow!("account control unknown"))?;
+                ensure!(
+                    projection_matches(&a.original, &msg),
+                    "account control denied"
+                );
+                Ok(())
+            })
+            .await
+    }
+    async fn send(&self, _: &SendMessage) -> Result<()> {
+        anyhow::bail!("account generic send unsupported")
+    }
+    /// Only shared runtime final response may consume the one-shot receipt.
+    /// Progress, system notices and error routes must not consume it.
+    async fn send_final(&self, message: &SendMessage) -> Result<()> {
+        ensure!(
+            message.recipient == self.owner_chat_id.to_string()
+                && message.attachments.is_empty()
+                && message.thread_ts.is_none()
+                && message.subject.is_none()
+                && message.routed_peer.is_none()
+                && message.merged_in_reply_to.is_empty()
+                && !message.error_notice
+                && !message.force_voice
+                && !message.content.is_empty()
+                && message.content.len() <= MAX_TEXT,
+            "account send denied"
+        );
+        let id = message
+            .in_reply_to
+            .clone()
+            .ok_or_else(|| anyhow!("account reply id absent"))?;
+        // ChannelMessage.references must be empty. The shared reply_to helper
+        // appends the original id on every final reply, even for non-email
+        // channels. Accept only that exact generated singleton (or absence),
+        // never an unrelated or multi-message References chain.
+        ensure!(
+            message.references.is_empty()
+                || (message.references.len() == 1 && message.references.first() == Some(&id)),
+            "account reply references denied"
+        );
+        let text = message.content.clone();
+        let (completion, receipt) = oneshot::channel();
+        let outbound = self.outgoing_tx.clone();
+        let cancel = message.cancellation_token.clone();
+        let cancel_before = cancel.clone();
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                ensure!(
+                    !cancel_before
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled),
+                    "account send cancelled"
+                );
+                let allowed = s
+                    .active
+                    .get(&id)
+                    .is_some_and(|a| a.bound && !a.sent && s.gate.check_chat(a.captured).is_ok());
+                ensure!(allowed, "account send authority denied");
+                let active = s
+                    .active
+                    .get_mut(&id)
+                    .ok_or_else(|| anyhow!("account receipt absent"))?;
+                active.sent = true;
+                let captured = active.captured;
+                // Commit under the same serialized authority check. Native worker
+                // must additionally gate its actual claim before an external write.
+                outbound
+                    .try_send(OutboundText {
+                        id,
+                        captured,
+                        text,
+                        cancel: cancel_before,
+                        completion,
+                    })
+                    .map_err(|_| anyhow!("account outbound queue full"))?;
+                Ok(())
+            })
+            .await?;
+        let result = tokio::select! {biased;
+            _=self.worker.stop.cancelled()=>None,
+            _=async{if let Some(c)=cancel.as_ref(){c.cancelled().await;}else{std::future::pending::<()>().await;}}=>None,
+            receipt=tokio::time::timeout(COMMAND_TIMEOUT,receipt)=>receipt.ok().and_then(|r|r.ok()),
+        };
+        match result {
+            Some(SubmissionOutcome::Delivered) => Ok(()),
+            Some(SubmissionOutcome::Rejected) => Err(anyhow!("account send rejected")),
+            _ => {
+                self.worker.stop.cancel();
+                Err(anyhow!("account send outcome unknown"))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl TelegramAccountChannel {
+    pub(crate) async fn test_candidate(
+        &self,
+        key: u64,
+        body: &str,
+        received: Instant,
+    ) -> Result<ChannelMessage> {
+        let authority = self.capture_receive_authority().await?;
+        let now = unix_now()?;
+        self.prepare(
+            authority,
+            TextUpdate {
+                chat_id: self.owner_chat_id,
+                sender_id: 42,
+                message_id: key,
+                sent_at_secs: now,
+                ordinary_private_human: true,
+                safe_unforwarded_non_ephemeral: true,
+                body: body.to_owned(),
+            },
+            received,
+            now,
+        )
+        .await
+    }
+    pub(crate) async fn test_counts(&self) -> Result<(usize, usize, usize)> {
+        self.worker
+            .call(|s| Ok((s.pending.len(), s.active.len(), s.returned)))
+            .await
+    }
+    pub(crate) async fn test_expire(&self, id: String) -> Result<()> {
+        self.worker
+            .call(move |s| {
+                s.pending
+                    .get_mut(&id)
+                    .ok_or_else(|| anyhow!("pending absent"))?
+                    .deadline = Instant::now();
+                Ok(())
+            })
+            .await
+    }
+    pub(crate) async fn test_revoke_before_authority_check(&self) -> Result<()> {
+        self.worker
+            .call(|s| {
+                s.revoke_before_authority_check = true;
+                Ok(())
+            })
+            .await
+    }
+    pub(crate) async fn test_route(&self) -> Result<(String, String)> {
+        self.worker
+            .call(|s| s.route.clone().ok_or_else(|| anyhow!("route absent")))
+            .await
+    }
+}
+
+/// Test fixtures explicitly provision the same private directory required
+/// by production, independent of the process umask/tempfile defaults.
+#[cfg(all(test, unix))]
+pub(crate) fn private_test_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    dir
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    async fn enrolled(db: PathBuf) -> (TelegramAccountChannel, async_mpsc::Receiver<OutboundText>) {
+        let (channel, rx) = TelegramAccountChannel::open(
+            "private".into(),
+            AccountEnrollment {
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+            },
+            db,
+        )
+        .await
+        .unwrap();
+        let old = channel.begin_authorization().await.unwrap();
+        let ticket = channel.begin_authorization().await.unwrap();
+        let identity = || VerifiedIdentity {
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+            ordinary_private: true,
+        };
+        assert!(channel.verify_identity(old, identity()).await.is_err());
+        channel.verify_identity(ticket, identity()).await.unwrap();
+        assert!(channel.capture_receive_authority().await.is_err());
+        channel.set_consent(true, false).await.unwrap();
+        channel
+            .bind_owner_route("agent".into(), "history".into())
+            .await
+            .unwrap();
+        (channel, rx)
+    }
+    #[tokio::test]
+    async fn account_database_exclusive_until_worker_closed() {
+        let dir = private_test_dir();
+        let db = dir.path().join("receipts.sqlite");
+        let (a, _) = enrolled(db.clone()).await;
+        let config = AccountEnrollment {
+            account_generation: 1,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+        };
+        assert!(
+            TelegramAccountChannel::open("private".into(), config, db.clone())
+                .await
+                .is_err()
+        );
+        a.close().await.unwrap();
+        let (b, _) = TelegramAccountChannel::open("private".into(), config, db)
+            .await
+            .unwrap();
+        b.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_outbound_offer_revoked_before_claim_never_yields_payload() {
+        let dir = private_test_dir();
+        let (channel, mut rx) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let channel = std::sync::Arc::new(channel);
+        let msg = channel
+            .test_candidate(7, "fixture", Instant::now())
+            .await
+            .unwrap();
+        assert!(channel.admit_inbound(&msg).await.unwrap());
+        let projection = ChannelMessage {
+            content: String::new(),
+            platform_sender_id: None,
+            ..msg.clone()
+        };
+        channel
+            .inbound_runtime_bound(&projection, "agent", "history")
+            .await
+            .unwrap();
+        let sender = channel.clone();
+        let reply = tokio::spawn(async move {
+            sender
+                .send_final(&SendMessage::reply_to(&msg, "response"))
+                .await
+        });
+        let offer = tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        channel.set_consent(false, false).await.unwrap();
+        assert!(channel.claim_outbound(offer).await.is_err());
+        assert!(reply.await.unwrap().is_err());
+        channel.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn account_revoke_or_invalidate_queue_full_terminally_seals_old_grant() {
+        for invalidate in [false, true] {
+            let dir = private_test_dir();
+            let (channel, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+            // Park the actor on a bounded barrier and fill exactly the command
+            // queue. The authoritative reduction must not fail open.
+            let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+            assert!(
+                channel
+                    .worker
+                    .tx
+                    .try_send(Box::new(move |_| {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv_timeout(COMMAND_TIMEOUT);
+                    }))
+                    .is_ok()
+            );
+            started_rx.recv_timeout(COMMAND_TIMEOUT).unwrap();
+            for _ in 0..CAPACITY {
+                assert!(channel.worker.tx.try_send(Box::new(|_| {})).is_ok());
+            }
+            let result = if invalidate {
+                channel.invalidate_identity().await
+            } else {
+                channel.set_consent(false, false).await
+            };
+            assert!(result.is_err());
+            assert!(channel.worker.stop.is_cancelled());
+            assert!(channel.capture_receive_authority().await.is_err());
+            release_tx.send(()).unwrap();
+            channel.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn account_failed_worker_close_is_sticky_not_repolled() {
+        let dir = private_test_dir();
+        let (channel, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let result: Result<()> = channel
+            .worker
+            .call(|_| panic!("synthetic worker failure"))
+            .await;
+        assert!(result.is_err());
+        assert!(channel.close().await.is_err());
+        assert!(channel.close().await.is_err());
+        assert!(channel.capture_receive_authority().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn account_dropped_sole_listener_seals_queued_outbound_offer() {
+        let dir = private_test_dir();
+        let (channel, mut outbound) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let channel = std::sync::Arc::new(channel);
+        let (tx, mut rx) = async_mpsc::channel(1);
+        let worker = channel.clone();
+        let listener = tokio::spawn(async move { worker.listen(tx).await });
+        let captured = channel.capture_receive_authority().await.unwrap();
+        channel
+            .submit_text(
+                captured,
+                TextUpdate {
+                    chat_id: 42,
+                    sender_id: 42,
+                    message_id: 99,
+                    sent_at_secs: unix_now().unwrap(),
+                    ordinary_private_human: true,
+                    safe_unforwarded_non_ephemeral: true,
+                    body: "fixture".into(),
+                },
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(channel.admit_inbound(&msg).await.unwrap());
+        let projection = ChannelMessage {
+            content: String::new(),
+            platform_sender_id: None,
+            ..msg.clone()
+        };
+        channel
+            .inbound_runtime_bound(&projection, "agent", "history")
+            .await
+            .unwrap();
+        let sender = channel.clone();
+        let reply = tokio::spawn(async move {
+            sender
+                .send_final(&SendMessage::reply_to(&msg, "response"))
+                .await
+        });
+        let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+        assert!(channel.worker.stop.is_cancelled());
+        assert!(channel.claim_outbound(offer).await.is_err());
+        assert!(reply.await.unwrap().is_err());
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_oversized_typed_update_refused_before_actor_queue() {
+        let dir = private_test_dir();
+        let (channel, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let captured = channel.capture_receive_authority().await.unwrap();
+        let error = channel
+            .submit_text(
+                captured,
+                TextUpdate {
+                    chat_id: 42,
+                    sender_id: 42,
+                    message_id: 7,
+                    sent_at_secs: unix_now().unwrap(),
+                    ordinary_private_human: true,
+                    safe_unforwarded_non_ephemeral: true,
+                    body: "x".repeat(MAX_TEXT + 1),
+                },
+                Instant::now(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "account body denied");
+        assert_eq!(channel.test_counts().await.unwrap(), (0, 0, 0));
+        channel.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn account_cancelled_offer_cannot_claim_before_waiter_is_polled_again() {
+        use std::{future::Future, task::Poll};
+        let dir = private_test_dir();
+        let (channel, mut outbound) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let msg = channel
+            .test_candidate(101, "fixture", Instant::now())
+            .await
+            .unwrap();
+        assert!(channel.admit_inbound(&msg).await.unwrap());
+        let projection = ChannelMessage {
+            content: String::new(),
+            platform_sender_id: None,
+            ..msg.clone()
+        };
+        channel
+            .inbound_runtime_bound(&projection, "agent", "history")
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let mut response = SendMessage::reply_to(&msg, "response");
+        response.cancellation_token = Some(cancel.clone());
+        // Enqueue the sender's worker operation, then do not poll its future
+        // again while the native transport receives the offer and cancellation
+        // wins. Its completion receiver is still alive.
+        let mut waiter = Box::pin(channel.send_final(&response));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!offer.completion.is_closed());
+        cancel.cancel();
+        assert!(channel.claim_outbound(offer).await.is_err());
+        assert!(waiter.await.is_err());
+        channel.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn account_rejects_nonprivate_receipt_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_test_dir();
+        let db = dir.path().join("receipts.sqlite");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = AccountEnrollment {
+            account_generation: 1,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+        };
+        let result = TelegramAccountChannel::open("private".into(), config, db.clone()).await;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = match result {
+            Err(error) => error,
+            Ok((channel, _)) => {
+                channel.close().await.unwrap();
+                panic!("nonprivate receipt directory unexpectedly accepted")
+            }
+        };
+        assert_eq!(error.to_string(), "account receipt directory not private");
+        assert!(!db.exists());
+    }
+}

@@ -21,11 +21,13 @@ pub mod paced_channel;
 /// Sentence and paragraph boundaries for streaming voice replies.
 #[cfg(feature = "channel-telegram")]
 pub(crate) mod speech_segment;
+#[cfg(any(test, feature = "channel-telegram-account"))]
+pub mod telegram_account;
+#[cfg(any(test, feature = "channel-telegram-account"))]
+mod telegram_owner_gate;
 #[cfg(feature = "channel-telegram")]
 pub(crate) mod tts;
 pub mod util;
-#[cfg(test)]
-mod telegram_owner_gate;
 
 // Always-compiled channels and utilities (no feature gate)
 #[cfg(feature = "channel-acp-server")]

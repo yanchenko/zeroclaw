@@ -436,6 +436,7 @@ pub(crate) struct SqliteStore(rusqlite::Connection);
 impl SqliteStore {
     pub(crate) fn open(path: &std::path::Path) -> rusqlite::Result<Self> {
         let connection = rusqlite::Connection::open(path)?;
+        connection.busy_timeout(std::time::Duration::from_millis(250))?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS admitted (
             enrollment TEXT NOT NULL, chat INTEGER NOT NULL, message INTEGER NOT NULL,

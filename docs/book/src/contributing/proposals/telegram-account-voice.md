@@ -29,9 +29,11 @@ The complete transcript belongs to a bounded, access-controlled server history; 
 | Configuration | Native dependencies | Behavior |
 | --- | --- | --- |
 | Ordinary/default build (including existing Bot API and Gemini broker) | None added | No registered user-account listener, configuration activation, native download or link. |
-| Synthetic account tests | Existing Rust test dependencies only | Actual dispatcher/SQLite receipt hooks and controlled fake transport; no live data or native library required. |
+| Synthetic account tests / opt-in `channel-telegram-account` core | Existing Rust dependencies and optional SQLite only | Programmatic actual Channel with bounded dedicated owner worker, typed transport capability and real dispatcher/SQLite receipt hooks; no live data or native library required. The opt-in feature has no factory/config registration yet. |
 | Opt-in direct adapter experiment (future separate package or feature) | Explicitly installed, pinned TDLib and tgcalls-native build artifacts | Fail closed on absent, unsupported, mismatched or unverified artifact; do not expose normal feature profiles or redistribute a combined binary before license review. |
 | Optional isolated companion (future, after review) | Separately installed verified executable; core build remains native-free | Versioned local JSON-RPC control with bounded frames/correlation/deadlines and separately framed bounded binary PCM; inherited IPC only, fail closed on mismatch/disconnect, no automatic replay or download. |
+
+The account adapter is an eventual alternative to the existing Bot API channel, not a copy of its HTTP implementation. Both should share the existing Channel semantic API and agent routing/tool behavior wherever real account, chat rights, platform and Premium capabilities permit. Ordinary-account parity for polls, choices, checklists, pinning, rich text and media belongs in a later capability discovery/interactive channel change (reuse existing native-poll, ask-user and choice hooks rather than arbitrary TDLib or an artificial Bot API keyboard); no new interactive feature is implied by the plain-text baseline.
 
 The direct experiment and companion share a narrow typed control/data boundary, not an arbitrary RPC forwarding surface. A disconnect is a terminal/unknown outcome for affected call or submission; replacement processes receive fresh ownership and generation, never the previous account database while ownership is ambiguous. No feature name or package installation is promised by this draft.
 

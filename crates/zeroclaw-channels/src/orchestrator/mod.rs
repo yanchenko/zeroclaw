@@ -24418,6 +24418,7 @@ fixture output",
     mod debounce_batches;
     mod history_breadcrumb;
     mod max_iteration_history;
+    #[cfg(unix)]
     mod telegram_account_dispatch;
     mod turn_delegate_cancellation;
 
