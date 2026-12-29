@@ -390,22 +390,22 @@ impl VoiceTransport {
                 .is_some_and(|c| c.pending.as_ref().is_some_and(|p| reply.matches(p)))
     }
     pub(super) fn reply(&mut self, reply: ProjectedReply<'_>) -> Option<CallEvent> {
-        if let Some(creation) = self.creating.as_mut() {
-            if creation.pending.as_ref().is_some_and(|p| reply.matches(p)) {
-                let key = creation.pending.take()?;
-                let Ok(TdCallId::CallId { id }) = reply.decode(&key) else {
-                    return Some(CallEvent::Invalid);
-                };
-                if id <= 0 {
-                    return Some(CallEvent::Invalid);
-                }
-                creation.local_id = Some(id);
-                return match creation.early.take_for(id) {
-                    Ok(Some(header)) => Some(CallEvent::OutgoingMetadata(header)),
-                    Ok(None) => None,
-                    Err(_) => Some(CallEvent::Invalid),
-                };
+        if let Some(creation) = self.creating.as_mut()
+            && creation.pending.as_ref().is_some_and(|p| reply.matches(p))
+        {
+            let key = creation.pending.take()?;
+            let Ok(TdCallId::CallId { id }) = reply.decode(&key) else {
+                return Some(CallEvent::Invalid);
+            };
+            if id <= 0 {
+                return Some(CallEvent::Invalid);
             }
+            creation.local_id = Some(id);
+            return match creation.early.take_for(id) {
+                Ok(Some(header)) => Some(CallEvent::OutgoingMetadata(header)),
+                Ok(None) => None,
+                Err(_) => Some(CallEvent::Invalid),
+            };
         }
         if let Some(active) = self.active.as_mut() {
             if active.accept.as_ref().is_some_and(|p| reply.matches(p)) {
@@ -425,14 +425,14 @@ impl VoiceTransport {
                 return Some(CallEvent::Invalid);
             }
         }
-        if let Some(closing) = self.closing.as_mut() {
-            if closing.pending.as_ref().is_some_and(|p| reply.matches(p)) {
-                let key = closing.pending.take()?;
-                if matches!(reply.decode(&key), Ok(TdOk::Ok)) {
-                    closing.ack = true;
-                } else {
-                    self.sealed = true;
-                }
+        if let Some(closing) = self.closing.as_mut()
+            && closing.pending.as_ref().is_some_and(|p| reply.matches(p))
+        {
+            let key = closing.pending.take()?;
+            if matches!(reply.decode(&key), Ok(TdOk::Ok)) {
+                closing.ack = true;
+            } else {
+                self.sealed = true;
             }
         }
         None
@@ -690,20 +690,21 @@ impl VoiceTransport {
         {
             return self.stop(native, channel, runtime, false);
         }
-        if active.engine.is_none() && active.accepted {
-            if let Some(ready) = active.ready.take() {
-                match self.factory.open(ready, &active.lease) {
-                    Ok(mut engine) => {
-                        while let Some(bytes) = active.early.pop_front() {
-                            if engine.receive_signaling(&bytes).is_err() {
-                                let _ = engine.stop();
-                                return self.stop(native, channel, runtime, false);
-                            }
+        if active.engine.is_none()
+            && active.accepted
+            && let Some(ready) = active.ready.take()
+        {
+            match self.factory.open(ready, &active.lease) {
+                Ok(mut engine) => {
+                    while let Some(bytes) = active.early.pop_front() {
+                        if engine.receive_signaling(&bytes).is_err() {
+                            let _ = engine.stop();
+                            return self.stop(native, channel, runtime, false);
                         }
-                        active.engine = Some(engine);
                     }
-                    Err(_) => return self.stop(native, channel, runtime, false),
+                    active.engine = Some(engine);
                 }
+                Err(_) => return self.stop(native, channel, runtime, false),
             }
         }
         if let Some(engine) = active.engine.as_mut() {
@@ -774,14 +775,13 @@ impl VoiceTransport {
             .closing
             .as_ref()
             .is_some_and(|c| c.ack && c.terminal || Instant::now() >= c.deadline)
+            && let Some(mut closing) = self.closing.take()
         {
-            if let Some(mut closing) = self.closing.take() {
-                if let Some(pending) = closing.pending.take() {
-                    native.retire(pending);
-                }
-                if !(closing.ack && closing.terminal) {
-                    self.sealed = true;
-                }
+            if let Some(pending) = closing.pending.take() {
+                native.retire(pending);
+            }
+            if !(closing.ack && closing.terminal) {
+                self.sealed = true;
             }
         }
         Ok(())
@@ -828,10 +828,10 @@ impl VoiceTransport {
                 call.lease.outgoing(),
             )?;
         }
-        if let Some(mut engine) = call.engine.take() {
-            if engine.stop().is_err() {
-                self.sealed = true;
-            }
+        if let Some(mut engine) = call.engine.take()
+            && engine.stop().is_err()
+        {
+            self.sealed = true;
         }
         Ok(())
     }
@@ -882,10 +882,10 @@ impl VoiceTransport {
         runtime: &Handle,
     ) {
         let _ = self.stop(native, channel, runtime, false);
-        if let Some(mut closing) = self.closing.take() {
-            if let Some(pending) = closing.pending.take() {
-                native.retire(pending);
-            }
+        if let Some(mut closing) = self.closing.take()
+            && let Some(pending) = closing.pending.take()
+        {
+            native.retire(pending);
         }
         self.sealed = true;
     }

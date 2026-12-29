@@ -382,10 +382,10 @@ impl NativeOwner {
         if let Some(pending) = send.pending.take() {
             self.native.retire(pending);
         }
-        if let Some(temp) = send.submission.temp_id {
-            if self.retired_temp.len() >= RETIRED_TEMP_CAPACITY || !self.retired_temp.insert(temp) {
-                self.send_sealed = true;
-            }
+        if let Some(temp) = send.submission.temp_id
+            && (self.retired_temp.len() >= RETIRED_TEMP_CAPACITY || !self.retired_temp.insert(temp))
+        {
+            self.send_sealed = true;
         }
         if requested == SubmissionOutcome::Unknown {
             send.submission.outcome = Some(SubmissionOutcome::Unknown);
@@ -411,35 +411,35 @@ impl NativeOwner {
     /// At most one outbound command following an idle receive. Never start
     /// a handoff after an observed event while more native updates may wait.
     fn on_idle(&mut self) -> Result<Option<PollOutcome>> {
-        if self.send.is_none() {
-            if let Some(voice) = self.voice.as_mut() {
-                voice.progress(
-                    &mut self.native,
-                    self.client,
-                    self.verified,
-                    &self.channel,
-                    &self.runtime,
-                    true,
-                )?;
-                if voice.occupied() {
-                    return Ok(None);
-                }
+        if self.send.is_none()
+            && let Some(voice) = self.voice.as_mut()
+        {
+            voice.progress(
+                &mut self.native,
+                self.client,
+                self.verified,
+                &self.channel,
+                &self.runtime,
+                true,
+            )?;
+            if voice.occupied() {
+                return Ok(None);
             }
         }
         self.start_next_send()
     }
     fn progress_active_voice(&mut self) -> Result<()> {
-        if let Some(voice) = self.voice.as_mut() {
-            if voice.occupied() {
-                voice.progress(
-                    &mut self.native,
-                    self.client,
-                    self.verified,
-                    &self.channel,
-                    &self.runtime,
-                    false,
-                )?;
-            }
+        if let Some(voice) = self.voice.as_mut()
+            && voice.occupied()
+        {
+            voice.progress(
+                &mut self.native,
+                self.client,
+                self.verified,
+                &self.channel,
+                &self.runtime,
+                false,
+            )?;
         }
         Ok(())
     }
@@ -599,24 +599,23 @@ impl NativeOwner {
                         client: actual,
                         update,
                     } if actual == client => {
-                        if let Some(voice) = voice.as_mut() {
-                            if matches!(update.kind(), "updateCall" | "updateNewCallSignalingData")
-                            {
-                                return Ok(
-                                    match voice.update(
-                                        actual,
-                                        client,
-                                        &update,
-                                        enrollment,
-                                        identity,
-                                        observed_call,
-                                        channel,
-                                    )? {
-                                        Some(event) => Decision::Voice(event),
-                                        None => Decision::Noop,
-                                    },
-                                );
-                            }
+                        if let Some(voice) = voice.as_mut()
+                            && matches!(update.kind(), "updateCall" | "updateNewCallSignalingData")
+                        {
+                            return Ok(
+                                match voice.update(
+                                    actual,
+                                    client,
+                                    &update,
+                                    enrollment,
+                                    identity,
+                                    observed_call,
+                                    channel,
+                                )? {
+                                    Some(event) => Decision::Voice(event),
+                                    None => Decision::Noop,
+                                },
+                            );
                         }
                         match classify(&update, enrollment)? {
                             IdentityEvent::Ready => Ok(Decision::Ready),
@@ -652,13 +651,13 @@ impl NativeOwner {
                         }
                     }
                     ProjectedEvent::Reply(reply) => {
-                        if let Some(voice) = voice.as_mut() {
-                            if voice.matches_reply(&reply) {
-                                return Ok(match voice.reply(reply) {
-                                    Some(event) => Decision::Voice(event),
-                                    None => Decision::Noop,
-                                });
-                            }
+                        if let Some(voice) = voice.as_mut()
+                            && voice.matches_reply(&reply)
+                        {
+                            return Ok(match voice.reply(reply) {
+                                Some(event) => Decision::Voice(event),
+                                None => Decision::Noop,
+                            });
                         }
                         if let Some(send) = active_send.as_mut() {
                             // Verification batch and active send never overlap.
@@ -837,11 +836,11 @@ pub(super) fn close_exact_native(
                     }
                 }
                 ProjectedEvent::Update { client, update }
-                    if client == client_id && update.kind() == "updateAuthorizationState" =>
+                    if client == client_id
+                        && update.kind() == "updateAuthorizationState"
+                        && classify(&update, enrollment)? == IdentityEvent::Closed =>
                 {
-                    if classify(&update, enrollment)? == IdentityEvent::Closed {
-                        tracker.closed();
-                    }
+                    tracker.closed();
                 }
                 _ => {}
             }

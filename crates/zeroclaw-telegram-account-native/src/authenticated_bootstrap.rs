@@ -401,18 +401,18 @@ pub(super) unsafe fn authenticate_local(
                 })
             })?;
             let Some(event) = event else {
-                if let Some(request) = input.as_ref() {
-                    if let Some(value) = request.on_idle(cancel, deadline)? {
-                        pending = Some(send_login_input(
-                            &mut native,
-                            client,
-                            request.kind,
-                            value,
-                            cancel,
-                            deadline,
-                        )?);
-                        input = None;
-                    }
+                if let Some(request) = input.as_ref()
+                    && let Some(value) = request.on_idle(cancel, deadline)?
+                {
+                    pending = Some(send_login_input(
+                        &mut native,
+                        client,
+                        request.kind,
+                        value,
+                        cancel,
+                        deadline,
+                    )?);
+                    input = None;
                 }
                 continue;
             };
