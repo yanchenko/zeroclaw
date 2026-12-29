@@ -45,11 +45,42 @@ run_test() {
     case "$label" in
         gpt-live)
             grep -Eq '^test ([A-Za-z0-9_]+::)*owned_native_voice_uses_canonical_dispatcher_and_provider_delegation \.\.\. ok$' "$log"
+            grep -Eq '^test ([A-Za-z0-9_]+::)*gpt_live_configured_alias_never_falls_back_to_gemini \.\.\. ok$' "$log"
             ;;
         gpt-subscription-rtc)
-            for fixture in gpt_subscription_rtc_actual_loopback_opus_and_control gpt_subscription_rtc_refusal_and_revoked_owner_do_not_retry gpt_subscription_rtc_dropped_write_seals_generation; do
+            for fixture in gpt_subscription_rtc_actual_loopback_opus_and_control \
+                gpt_subscription_rtc_refusal_and_revoked_owner_do_not_retry \
+                gpt_subscription_rtc_dropped_write_seals_generation \
+                gpt_subscription_frameless_driver_real_data_channel_delegation \
+                gpt_frameless_delegation_requires_observed_user_input_and_exact_reply \
+                gpt_frameless_discards_old_undelegated_turn_and_late_completion; do
                 grep -Eq "^test ([A-Za-z0-9_]+::)*$fixture \\.\\.\\. ok$" "$log"
             done
+            ;;
+        grok-subscription-ws)
+            for fixture in grok_subscription_grant_rejects_ambiguous_expired_or_oversized \
+                grok_subscription_profile_is_exact_local_oauth_no_fallback \
+                grok_subscription_actual_websocket_pcm_and_exact_tool_reply \
+                grok_subscription_cancel_after_tool_write_before_drain_never_continues \
+                grok_owned_tracked_turn_waits_for_exact_receipt_before_drain \
+                grok_owned_dropped_marker_revokes_without_drain \
+                grok_owned_expired_queued_event_never_reaches_broker; do
+                grep -Eq "^test ([A-Za-z0-9_]+::)*$fixture \\.\\.\\. ok$" "$log"
+            done
+            ;;
+        tracked-playback)
+            for fixture in tracked_playback_fence_follows_padding_and_second_half_then_native_receipt \
+                tracked_playback_empty_tail_still_needs_native_fence \
+                tracked_playback_invalidates_fence_on_reset_interrupt_foreign_and_revocation \
+                tracked_playback_dropped_offer_before_native_enqueue_never_confirms \
+                tracked_playback_requires_actual_native_watermark_and_no_plain_turn_override \
+                tracked_playback_queue_clear_and_overlapping_fence_fail_closed \
+                tracked_playback_refuses_fence_after_dropped_half_and_legacy_does_not_ack; do
+                grep -Eq "^test ([A-Za-z0-9_]+::)*$fixture \\.\\.\\. ok$" "$log"
+            done
+            ;;
+        grok-config)
+            grep -Eq '^test ([A-Za-z0-9_]+::)*grok_live_config_requires_named_subscription_only_profile \.\.\. ok$' "$log"
             ;;
     esac
 }
@@ -66,14 +97,17 @@ case "$lane" in
         cargo +1.96.0 check --locked -p zeroclaw --no-default-features --features channel-telegram-account --bin zeroclaw
         ;;
     voice)
-        args=(-p zeroclaw-channels --no-default-features --features channel-speech-to-speech,channel-voice-call,ws-transport --lib)
+        command -v cc >/dev/null
+        cmake --version
+        args=(-p zeroclaw-channels --no-default-features --features channel-speech-to-speech,channel-voice-call,ws-transport,gpt-subscription-rtc,grok-subscription-ws --lib)
         run_test voice-broker "${args[@]}" speech_to_speech::tests
         run_test gpt-live "${args[@]}" gpt_live
         run_test grok-live-contract "${args[@]}" grok_live_contract
         run_test gemini-live -p zeroclaw-gemini-live --lib
-        command -v cc >/dev/null
-        cmake --version
-        run_test gpt-subscription-rtc -p zeroclaw-channels --no-default-features --features gpt-subscription-rtc --lib gpt_subscription_rtc
+        run_test gpt-subscription-rtc "${args[@]}" gpt_subscription_rtc
+        run_test grok-subscription-ws "${args[@]}" grok_subscription_ws
+        run_test tracked-playback "${args[@]}" tracked_playback
+        run_test grok-config -p zeroclaw-config --lib grok_live_config_requires_named_subscription_only_profile
         ;;
     capabilities)
         args=(-p zeroclaw-channels --no-default-features --features channel-telegram,whatsapp-web --lib)

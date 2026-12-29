@@ -20,10 +20,11 @@ fixtures, locked explicit opt-in root binary compile (no native library/account
 or native-calls feature).
 PR16: speech-to-speech broker and provider fixtures on the current head,
 GPT-Live dispatcher/transport including the exact native provider broker,
-explicit Grok contract filter, Gemini client, and opt-in real local WebRTC/Opus
-peer fixtures. The RTC tests use only loopback candidates and no ICE servers;
-all lanes require nonempty and named fixture results where specified. No live
-endpoint, authentication or actual provider calls.
+explicit Grok contract filter, Gemini client, both opt-in local WebRTC/Opus and
+WebSocket fixtures, frameless delegation, tracked playback and subscription
+config. RTC uses only loopback candidates, no ICE servers; WebSocket fixtures
+are local. All lanes require nonempty and named fixture results where specified.
+No live endpoint, authentication or actual provider calls.
 PR19: native Telegram/WhatsApp readiness, paced delivery, current-turn
 orchestrator fixture, WhatsApp refusal, PollTool, kernel route binding.
 
