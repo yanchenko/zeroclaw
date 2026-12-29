@@ -10,12 +10,12 @@ concurrency:
   cancel-in-progress: false
 jobs:
   native-integration:
-    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/ci/native-integration' && github.event.created && !github.event.forced && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/ci/native-integration' && !github.event.created && !github.event.forced && !github.event.deleted && github.event.before == '334521145d97bd84741f149a14933156224f81e0'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     env:
-      INTEGRATION_SHA: 82a710da406e3170dc8df738453ef87c1919d011
-      WRAPPER_SHA: df4f4a63a47677ce2958bb69018fc28793b9e486
+      INTEGRATION_SHA: 78eab0ca3690dbc4b37ded33990650e1b3f007a3
+      WRAPPER_SHA: 049c77ee9e50e29410876e691261a3131f70c9e7
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -53,5 +53,5 @@ jobs:
           rustup toolchain install 1.96.0 --profile minimal
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc g++ clang-18 lld-18 libc++-18-dev libc++abi-18-dev cmake meson ninja-build nasm make autoconf automake libtool pkg-config unzip curl ca-certificates patch zlib1g-dev libbz2-dev libssl-dev iproute2 util-linux expect
-      - name: Build exact ABI2 source and run integrated offline fixtures
+      - name: Build exact ABI3 source and run integrated offline fixtures
         run: bash control/scripts/ci/fork-native-integration.sh "$PWD/wrapper" "$PWD/candidate"

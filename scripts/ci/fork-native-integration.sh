@@ -7,7 +7,7 @@ set -euo pipefail
 wrapper="$(cd "$1" && pwd)"
 candidate="$(cd "$2" && pwd)"
 [[ "$(git -C "$wrapper" rev-parse HEAD)" == "$WRAPPER_SHA" ]]
-[[ "$WRAPPER_SHA" == df4f4a63a47677ce2958bb69018fc28793b9e486 ]]
+[[ "$WRAPPER_SHA" == 049c77ee9e50e29410876e691261a3131f70c9e7 ]]
 [[ "$(git -C "$candidate" rev-parse HEAD)" == "$INTEGRATION_SHA" ]]
 [[ -f "$candidate/Cargo.lock" ]]
 export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
@@ -36,7 +36,7 @@ readelf -h "$lib" | grep -E 'Machine:.*AArch64'
 readelf -h "$lib" | grep -E 'Type:.*DYN'
 python3 scripts/check-exports.py "$lib"
 sha256sum "$lib" | tee "$RUNNER_TEMP/shim.sha256"
-printf 'ABI2 wrapper source: %s\n' "$WRAPPER_SHA"
+printf 'ABI3 wrapper source: %s\n' "$WRAPPER_SHA"
 stat --format='Native shim bytes: %s' "$lib"
 
 # Directly execute compiled test binaries under the wrapper's exact isolated
@@ -68,8 +68,9 @@ cargo +1.96.0 test --locked --offline --features native --test synthetic_duplex 
 extract_test_binaries "$wrapper_json" > "$RUNNER_TEMP/wrapper-exe.txt"
 test "$(wc -l < "$RUNNER_TEMP/wrapper-exe.txt")" -eq 1
 wrapper_exe="$(cat "$RUNNER_TEMP/wrapper-exe.txt")"
-"$isolate" 60 "$wrapper_exe" --ignored --exact official_reference_engine_distinct_two_way_audio --nocapture | tee "$RUNNER_TEMP/wrapper-duplex.log"
+"$isolate" 60 "$wrapper_exe" --ignored --exact official_reference_engine_distinct_two_way_audio --nocapture 2>&1 | tee "$RUNNER_TEMP/wrapper-duplex.log"
 grep -Eq 'test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/wrapper-duplex.log"
+grep -Eq 'Native TX consumed exact final sequence: [1-9][0-9]*/[1-9][0-9]*' "$RUNNER_TEMP/wrapper-duplex.log"
 
 # Only remove build caches belonging to this freshly prepared disposable
 # harness after successful native verification. Keep the source checkout.
@@ -80,7 +81,7 @@ df -h "$RUNNER_TEMP"
 free_kib="$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')"
 test "$free_kib" -ge 5242880
 
-# Real ABI2 linked into the integrated workspace; all ZeroClaw test bodies
+# Real ABI3 linked into the integrated workspace; all ZeroClaw test bodies
 # are review-approved synthetic fixtures. No --ignored on this side.
 cd "$candidate"
 export CARGO_TARGET_DIR="$RUNNER_TEMP/integration-target"
@@ -92,7 +93,16 @@ run_test() {
     binaries="$RUNNER_TEMP/$label.binaries"
     log="$RUNNER_TEMP/$label.log"
     printf '\nIntegrated test: %s / %s\n' "$INTEGRATION_SHA" "$label"
-    cargo +1.96.0 test --locked --no-run --message-format=json "$@" > "$json"
+    if ! cargo +1.96.0 test --locked --no-run --message-format=json "$@" > "$json"; then
+        python3 - "$json" <<'PYDIAG'
+import json,sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    obj=json.loads(line)
+    if obj.get("reason")=="compiler-message" and obj.get("message",{}).get("level")=="error":
+        print(obj["message"].get("rendered") or obj["message"].get("message","compiler error"), file=sys.stderr)
+PYDIAG
+        exit 1
+    fi
     extract_test_binaries "$json" > "$binaries"
     while IFS= read -r exe; do
         if [[ -n "$filter" ]]; then
@@ -122,32 +132,44 @@ require_test_results native-calls \
     deliberate_login_never_prompts_early_or_replays_and_waits_for_exact_ack \
     local_login_input_is_one_shot_and_cancelled_answers_cannot_escape \
     existing_session_inputs_require_private_existing_absolute_paths \
+    native_tx_progress_requires_contiguous_acceptance_and_bounded_consumption \
+    native_grok_registration_requires_explicit_eligible_entitlement_without_fallback \
     native_call_header_does_not_decode_ready_key_or_servers \
     native_ready_maps_official_reflector_ids_and_bounded_negotiation \
-    graceful_shutdown_requires_both_exact_observations_in_either_order
-run_test telegram-dispatch telegram_account -p zeroclaw-channels --no-default-features --features channel-telegram-account,channel-speech-to-speech --lib
+    graceful_shutdown_requires_both_exact_observations_in_either_order \
+    outgoing_early_metadata_binds_only_exact_local_receipt_and_never_replays_ready
+run_test telegram-dispatch telegram_account -p zeroclaw-channels --no-default-features --features channel-telegram-account,channel-speech-to-speech,gpt-subscription-rtc,grok-subscription-ws --lib
 require_test_results telegram-dispatch \
     actual_ordinary_account_native_poll_is_blocked_only_for_verified_scope \
     telegram_account_native_registration_owns_exact_speech_broker_handle \
     telegram_account_native_registration_uses_exact_real_dispatcher_route \
-    account_native_incoming_call_requires_voice_and_deduplicates_exact_offer
-channel_args=(-p zeroclaw-channels --no-default-features --features channel-telegram-account,channel-speech-to-speech --lib)
+    account_native_incoming_call_requires_voice_and_deduplicates_exact_offer \
+    account_outgoing_call_reserves_before_create_and_binds_only_once \
+    account_normal_voice_end_archives_exact_final_transcript_once
+channel_args=(-p zeroclaw-channels --no-default-features --features channel-telegram-account,channel-speech-to-speech,gpt-subscription-rtc,grok-subscription-ws --lib)
 run_test owned-media owned_media "${channel_args[@]}"
 require_test_results owned-media \
     owned_media_registered_listener_reserves_before_connect_and_revokes_exact_call \
-    owned_media_uses_actual_session_for_capture_playback_and_exact_reply
+    owned_media_uses_actual_session_for_capture_playback_and_exact_reply \
+    owned_media_prior_text_snapshot_is_exact_and_transient
 run_test pcm48k gpt_live_pcm48k "${channel_args[@]}"
 require_test_results pcm48k \
     gpt_live_pcm48k_capture_preserves_earliest_transport_deadline \
     gpt_live_pcm48k_capture_expired_half_is_never_restamped \
     gpt_live_pcm48k_capture_pairs_only_adjacent_slots_and_revocation_closes \
     gpt_live_pcm48k_interruption_invalidates_unhanded_frame_and_cached_half
+run_test tracked-playback tracked_playback_ "${channel_args[@]}"
+require_test_results tracked-playback tracked_playback_requires_actual_native_watermark_and_no_plain_turn_override
+run_test rtc-local gpt_subscription_rtc "${channel_args[@]}"
+require_test_results rtc-local gpt_subscription_frameless_driver_real_data_channel_delegation
+run_test grok-local grok_subscription_ws "${channel_args[@]}"
+require_test_results grok-local grok_subscription_actual_websocket_pcm_and_exact_tool_reply grok_owned_tracked_turn_waits_for_exact_receipt_before_drain
 run_test media-dispatch owned_gemini_media_dispatcher "${channel_args[@]}"
 require_test_results media-dispatch owned_gemini_media_dispatcher_relays_exact_agent_result
 run_test telegram-config ordinary_telegram_account -p zeroclaw-config --lib
 require_test_results telegram-config ordinary_telegram_account_is_canonical_but_not_daemon_started
-run_test foreground-profile foreground_profile -p zeroclaw --no-default-features --features channel-telegram-account-calls --lib
+run_test foreground-profile foreground_profile -p zeroclaw --no-default-features --features channel-telegram-account-calls,gpt-subscription-rtc,grok-subscription-ws --lib
 require_test_results foreground-profile foreground_profile_requires_one_exact_enabled_owner_and_no_other_channel
-cargo +1.96.0 check --locked -p zeroclaw --no-default-features --features channel-telegram-account-calls --bin zeroclaw
+cargo +1.96.0 check --locked -p zeroclaw --no-default-features --features channel-telegram-account-calls,gpt-subscription-rtc,grok-subscription-ws --bin zeroclaw
 sha256sum -c "$RUNNER_TEMP/shim.sha256"
-echo 'Verified real wrapper ABI2 and integrated synthetic fixtures; no actual Telegram login/call, provider connection, artifact upload or release.' >> "$GITHUB_STEP_SUMMARY"
+echo 'Verified real wrapper ABI3 and integrated synthetic fixtures; no actual Telegram login/call, provider connection, artifact upload or release.' >> "$GITHUB_STEP_SUMMARY"
