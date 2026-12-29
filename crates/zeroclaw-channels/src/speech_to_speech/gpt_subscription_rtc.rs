@@ -5,6 +5,8 @@
 //! exchange. No API key, account-session discovery, endpoint, or fallback is
 //! provided here. This transport is not yet a registered provider route.
 
+pub mod driver;
+
 use std::{
     future::Future,
     sync::{
@@ -597,6 +599,83 @@ mod tests {
         .await
         .unwrap();
         peer.close().await.unwrap();
+        remote.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gpt_subscription_frameless_driver_real_data_channel_delegation() {
+        use crate::speech_to_speech::owned_provider::OwnedVoiceEvent;
+        let owner = CancellationToken::new();
+        let remote = answer_peer().await;
+        let (sent, mut received) = mpsc::channel(4);
+        remote.on_data_channel(Box::new(move |channel| {
+            let opened = channel.clone();
+            channel.on_open(Box::new(move || Box::pin(async move {
+                for raw in [
+                    r#"{"type":"session.started","session":{"id":"s1"}}"#,
+                    r#"{"type":"input_transcript.added","item":{"id":"t1","type":"input_transcript","text":"actual request"}}"#,
+                    r#"{"type":"delegation.created","item":{"id":"d1","type":"delegation","target":"client","content":[{"type":"input_text","text":"not authority"}]}}"#,
+                ] {
+                    opened.send_text(raw).await.unwrap();
+                }
+            })));
+            let sent = sent.clone();
+            channel.on_message(Box::new(move |message| {
+                let sent = sent.clone();
+                Box::pin(async move { sent.send(String::from_utf8(message.data.to_vec()).unwrap()).await.unwrap(); })
+            }));
+            Box::pin(async {})
+        }));
+        let peer = SubscriptionPeer::connect_with_settings(
+            &owner,
+            |offer| {
+                let remote = remote.clone();
+                async move {
+                    remote
+                        .set_remote_description(RTCSessionDescription::offer(offer)?)
+                        .await?;
+                    let answer = remote.create_answer(None).await?;
+                    let mut gathered = remote.gathering_complete_promise().await;
+                    remote.set_local_description(answer).await?;
+                    let _ = gathered.recv().await;
+                    Ok(remote.local_description().await.unwrap().sdp)
+                }
+            },
+            local_settings(),
+        )
+        .await
+        .unwrap();
+        let mut provider = driver::start(peer, owner.clone());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), provider.events.recv())
+                .await
+                .unwrap(),
+            Some(OwnedVoiceEvent::Ready)
+        ));
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_secs(3), provider.events.recv()).await.unwrap(),
+            Some(OwnedVoiceEvent::Consult { id, prompt }) if id == "d1" && prompt.contains("actual request") && !prompt.contains("not authority"))
+        );
+        provider
+            .control
+            .send_reply(
+                "d1",
+                "correct answer",
+                Instant::now() + Duration::from_secs(2),
+                None,
+            )
+            .await
+            .unwrap();
+        let raw = tokio::time::timeout(Duration::from_secs(3), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let event: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(event["type"], "delegation.context.append");
+        assert_eq!(event["delegation_item_id"], "d1");
+        assert_eq!(event["content"][0]["text"], "correct answer");
+        owner.cancel();
+        drop(provider);
         remote.close().await.unwrap();
     }
 

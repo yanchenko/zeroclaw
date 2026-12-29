@@ -1,4 +1,4 @@
-//! Shared duplicate-key rejecting JSON decoding for offline voice protocols.
+//! Shared duplicate-key rejecting JSON decoding for voice protocols.
 //! Each provider owns its own wire limits and protocol state.
 use serde::{
     Deserialize, Deserializer,

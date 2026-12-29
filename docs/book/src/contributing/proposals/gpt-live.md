@@ -278,8 +278,35 @@ multi-tool batches, actual audio-device integration and transport are deferred.
 
 The public [Grok speech guide](https://docs.grok.com/developers/model-capabilities/audio/speech-to-speech)
 and [Voice API](https://docs.grok.com/developers/rest-api-reference/inference/voice#realtime)
-describe API-key or short-lived client-token authentication. No subscription
-voice authorization mechanism has been established here. The Grok module is
-compiled only in tests: no endpoint connection, credential extraction,
-unofficial app identity, paid fallback, routing registration or real agent
-execution. Synthetic output handoff is not actual network delivery evidence.
+describe API-key or short-lived client-token authentication. The opt-in
+`grok-subscription-ws` feature implements a bounded WebSocket transport and
+one-shot credential mint using only an explicitly selected managed xAI OAuth
+profile. Actual voice entitlement under that grant is not established; refusal
+fails closed, with no API-key fallback or credential migration. Production
+route registration and the physical playback-drain boundary remain separate.
+Synthetic output handoff is not actual provider delivery evidence.
+
+## Experimental subscription peer boundary
+
+The opt-in `gpt-subscription-rtc` build feature adds an actual WebRTC peer
+with Opus audio (16 kHz capture, 24 kHz playback), a bounded ordered data
+channel and the native frameless client-delegation dialect. The externally
+admitted call uses the same owned broker and canonical ZeroClaw dispatcher.
+One generation owns the peer and provider writes; cancellation ends the
+peer and ambiguous writes are not replayed. Local peer tests are not proof
+of provider entitlement, usage accounting, or physical-device interruption.
+
+The provider connector accepts a single independently entitled SDP exchange
+from its trusted caller. There is no registered standalone subscription login
+or automatic network activation. The existing `openai-codex` OAuth profile
+is not itself evidence of a voice grant. The official open-source
+[Sign in with ChatGPT preview](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+does not support audio input. The public Codex managed-client voice
+implementation belongs to Codex's own authenticated product/thread lifecycle;
+it is not an independently authorized ZeroClaw voice grant. The open
+[Codex issue #53003](https://github.com/openai/codex/issues/53003) reports
+a third-party app-owned plan token that succeeds for text but is denied for
+Live WebRTC. Therefore the standalone subscription route remains blocked
+on an eligible grant interface, not on the media transport. No copied
+credentials, Codex product impersonation, undocumented token exchange,
+API key fallback or separate billed request is used.

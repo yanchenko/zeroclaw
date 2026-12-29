@@ -38,7 +38,11 @@ pub mod grok_subscription_ws;
 pub mod media;
 pub mod owned_provider;
 use owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession};
-#[cfg(any(test, feature = "grok-subscription-ws"))]
+#[cfg(any(
+    test,
+    feature = "grok-subscription-ws",
+    feature = "gpt-subscription-rtc"
+))]
 mod voice_wire_json;
 
 /// Build the Gemini Live `SetupConfig` for a broker session.
