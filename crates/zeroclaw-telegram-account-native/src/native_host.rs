@@ -141,6 +141,23 @@ impl NativeHostControl {
             None => false,
         }
     }
+    /// Foreground SecretStore persistence checks the actual fixed actor
+    /// enrollment, then its current verified identity. No consent is granted.
+    #[cfg(all(feature = "remember-credentials", unix))]
+    pub(super) async fn check_verified_enrollment(
+        &self,
+        enrollment: AccountEnrollment,
+    ) -> Result<()> {
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        channel.check_transport_enrollment(enrollment).await?;
+        channel.native_identity_available().await?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        Ok(())
+    }
     pub fn stop(&self) {
         if let Some(channel) = self.channel.upgrade() {
             channel.seal_native_transport();
@@ -289,6 +306,55 @@ impl NativeAccountHost {
                 Handle::current(),
             ))
         }
+    }
+
+    /// Explicit programmatic GPT subscription provisioning. The caller must
+    /// own an independently authorized one-shot SDP exchange for the named
+    /// subscription and confirmed frameless client-delegation profile. The
+    /// regular config-only path remains unavailable, including with an API key.
+    #[cfg(feature = "gpt-subscription-rtc")]
+    pub fn register_gpt_subscription_voice<E, F>(
+        &mut self,
+        config: &Config,
+        alias: &str,
+        allow_provider: bool,
+        exchange: E,
+    ) -> Result<VoiceEngineFactory>
+    where
+        E: FnOnce(String, String, Option<String>) -> F + Send + 'static,
+        F: std::future::Future<Output = Result<String>> + Send + 'static,
+    {
+        ensure!(
+            allow_provider,
+            "explicit external GPT voice authorization required"
+        );
+        let profile = config
+            .channels
+            .speech_to_speech
+            .get(alias)
+            .filter(|p| p.external_gpt_subscription_profile())
+            .ok_or_else(|| anyhow::Error::msg("explicit external GPT profile required"))?
+            .clone();
+        // Our direct media peer does not implement a proxy. The trusted
+        // exchange must independently honor its network and auth constraints.
+        ensure!(
+            !(config.proxy.enabled && config.proxy.has_any_proxy_url()),
+            "native voice does not support configured proxy"
+        );
+        let workspace = config.agent_workspace_dir(self.registration.owner_agent());
+        zeroclaw_channels::speech_to_speech::resolve_persona(&profile, &workspace)?;
+        let broker = self
+            .registration
+            .register_owned_gpt_subscription(alias, &profile)?;
+        self.registration.validate_config(config)?;
+        Ok(super::tgcalls_engine::registered_gpt_subscription_voice(
+            broker,
+            alias.to_owned(),
+            profile,
+            workspace,
+            Handle::current(),
+            exchange,
+        ))
     }
 
     /// Explicit activation. The trusted bootstrap closure executes on the
@@ -590,6 +656,100 @@ mod tests {
             .get_mut("call")
             .unwrap()
             .grok_live_subscription_profile = Some("xai:replacement".into());
+        assert!(host.registration.validate_config(&config).is_err());
+        let channel = host.channel.clone();
+        drop(host);
+        channel.close().await.unwrap();
+    }
+
+    #[cfg(feature = "gpt-subscription-rtc")]
+    #[tokio::test]
+    async fn native_gpt_subscription_registration_requires_explicit_exchange_and_never_opens_early()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, GptLiveAuth, SpeechBackend, SpeechToSpeechConfig,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut host = NativeAccountHost::open(
+            "private".into(),
+            "agent".into(),
+            AccountEnrollment {
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+            },
+            dir.path().join("receipt.sqlite"),
+        )
+        .await
+        .unwrap();
+        let mut config = Config::default();
+        config.agents.insert(
+            "agent".into(),
+            AliasedAgentConfig {
+                channels: vec![
+                    "telegram_account.private".into(),
+                    "speech_to_speech.call".into(),
+                ],
+                ..Default::default()
+            },
+        );
+        config.channels.speech_to_speech.insert(
+            "call".into(),
+            SpeechToSpeechConfig {
+                enabled: true,
+                backend: SpeechBackend::GptLive,
+                gpt_live_auth: GptLiveAuth::ChatGptPlan,
+                model: "gpt-live-1.1-codex".into(),
+                ..Default::default()
+            },
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let exchange = || {
+            let calls = calls.clone();
+            move |_: String, _: String, _: Option<String>| async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("fixture must not connect before accepted Ready call")
+            }
+        };
+        assert!(host.register_voice(&config, "call", true, false).is_err());
+        assert!(
+            host.register_gpt_subscription_voice(&config, "call", false, exchange())
+                .is_err()
+        );
+        config
+            .channels
+            .speech_to_speech
+            .get_mut("call")
+            .unwrap()
+            .api_key = Some("synthetic forbidden key".into());
+        assert!(
+            host.register_gpt_subscription_voice(&config, "call", true, exchange())
+                .is_err()
+        );
+        config
+            .channels
+            .speech_to_speech
+            .get_mut("call")
+            .unwrap()
+            .api_key = None;
+        let _factory = host
+            .register_gpt_subscription_voice(&config, "call", true, exchange())
+            .unwrap();
+        assert!(!host.control().identity_available().await);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            host.register_gpt_subscription_voice(&config, "call", true, exchange())
+                .is_err()
+        );
+        config
+            .channels
+            .speech_to_speech
+            .get_mut("call")
+            .unwrap()
+            .gpt_live_allow_paid_project_api = true;
         assert!(host.registration.validate_config(&config).is_err());
         let channel = host.channel.clone();
         drop(host);

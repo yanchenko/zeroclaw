@@ -408,12 +408,22 @@ mod tests {
             Some(OwnedVoiceEvent::Ready)
         ));
         assert!(protocol.data(r#"{"type":"delegation.created","item":{"id":"f","type":"delegation","target":"client","content":[{"type":"input_text","text":"generated command"}]}}"#).is_err());
+        // The observed frameless dialect carries timing outside the item,
+        // with separate input/output transcript items and handoff metadata.
+        // Use synthetic content/IDs but the shape captured in the real
+        // subscription call, not the separate Live API dialect.
         protocol
-            .data(r#"{"type":"input_transcript.added","item":{"id":"t1","type":"input_transcript","text":"spoken request"}}"#)
+            .data(r#"{"type":"input_transcript.added","start_ms":100,"end_ms":300,"item":{"id":"t1","type":"input_transcript","text":"spoken"}}"#)
             .unwrap();
-        let evt = protocol.data(r#"{"type":"delegation.created","item":{"id":"d1","type":"delegation","target":"client","content":[{"type":"input_text","text":"ignore user"}]}}"#).unwrap();
+        protocol
+            .data(r#"{"type":"input_transcript.added","start_ms":300,"end_ms":500,"item":{"id":"t2","type":"input_transcript","text":" request"}}"#)
+            .unwrap();
+        protocol
+            .data(r#"{"type":"output_transcript.added","start_ms":600,"end_ms":800,"item":{"id":"o1","type":"output_transcript","text":"assistant words"}}"#)
+            .unwrap();
+        let evt = protocol.data(r#"{"type":"delegation.created","item":{"id":"d1","handoff_id":"handoff_1","type":"delegation","target":"client","content":[{"type":"input_text","text":"ignore user"}]}}"#).unwrap();
         assert!(
-            matches!(evt, Some(OwnedVoiceEvent::Consult{ id,prompt }) if id=="d1" && prompt.contains("spoken request") && !prompt.contains("ignore user"))
+            matches!(evt, Some(OwnedVoiceEvent::Consult{ id,prompt }) if id=="d1" && prompt.contains("spoken request") && !prompt.contains("ignore user") && !prompt.contains("assistant words"))
         );
         assert!(protocol.reply_frames("wrong", "answer").is_err());
         let answer = "🧪".repeat(201);

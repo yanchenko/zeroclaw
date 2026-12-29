@@ -295,9 +295,19 @@ impl SubscriptionPeer {
             !offer.is_empty() && offer.len() <= MAX_SDP && !stop.is_cancelled(),
             "voice offer unavailable"
         );
-        let answer = exchange(offer)
-            .await
-            .map_err(|_| anyhow!("subscription voice offer refused"))?;
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+            "GPT subscription local offer ready"
+        );
+        let answer = exchange(offer).await;
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(serde_json::json!({"exchange_succeeded": answer.is_ok()})),
+            "GPT subscription exchange completed"
+        );
+        let answer = answer.map_err(|_| anyhow!("subscription voice offer refused"))?;
         ensure!(
             !answer.is_empty() && answer.len() <= MAX_SDP && !stop.is_cancelled(),
             "voice answer unavailable"
@@ -448,40 +458,163 @@ impl Drop for PeerLifetime {
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
+fn local_settings() -> SettingEngine {
+    let mut settings = SettingEngine::default();
+    settings.set_include_loopback_candidate(true);
+    settings.set_ip_filter(Box::new(|ip| ip.is_loopback()));
+    settings
+}
+
+#[cfg(any(test, feature = "test-util"))]
+async fn answer_peer() -> Arc<RTCPeerConnection> {
+    let mut engine = MediaEngine::default();
+    engine
+        .register_codec(
+            RTCRtpCodecParameters {
+                capability: opus_codec(),
+                payload_type: 111,
+                ..Default::default()
+            },
+            RTPCodecType::Audio,
+        )
+        .unwrap();
+    Arc::new(
+        APIBuilder::new()
+            .with_media_engine(engine)
+            .with_setting_engine(local_settings())
+            .build()
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap(),
+    )
+}
+
+
+/// Native integration tests may own this strictly local synthetic peer.
+/// No production endpoint, auth, token, or network server can be supplied.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use super::*;
+    use crate::speech_to_speech::owned_provider::OwnedVoiceSession;
+
+    pub struct LoopbackConnector(Arc<RTCPeerConnection>);
+
+    impl LoopbackConnector {
+        pub async fn connect(self, stop: CancellationToken) -> Result<OwnedVoiceSession> {
+            let remote = self.0;
+            let peer = SubscriptionPeer::connect_with_settings(
+                &stop,
+                move |offer| async move {
+                    remote.set_remote_description(RTCSessionDescription::offer(offer)?).await?;
+                    let answer = remote.create_answer(None).await?;
+                    let mut gathered = remote.gathering_complete_promise().await;
+                    remote.set_local_description(answer).await?;
+                    let _ = gathered.recv().await;
+                    remote.local_description().await.map(|d| d.sdp)
+                        .ok_or_else(|| anyhow::Error::msg("loopback answer missing"))
+                },
+                local_settings(),
+            ).await?;
+            Ok(driver::start(peer, stop))
+        }
+    }
+
+    pub struct LoopbackProbe {
+        remote: Arc<RTCPeerConnection>,
+        track: Arc<TrackLocalStaticSample>,
+        ready: mpsc::Receiver<Arc<RTCDataChannel>>,
+        channel: Option<Arc<RTCDataChannel>>,
+        audio: mpsc::Receiver<[i16;320]>,
+        received: mpsc::Receiver<String>,
+        encoder: Encoder,
+    }
+
+    impl LoopbackProbe {
+        pub async fn new() -> Result<(LoopbackConnector, Self)> {
+            let remote = answer_peer().await;
+            let track = Arc::new(TrackLocalStaticSample::new(opus_codec(), "fixture".into(), "local".into()));
+            remote.add_track(track.clone()).await?;
+            let (audio_tx, audio) = mpsc::channel(32);
+            remote.on_track(Box::new(move |track, _, _| {
+                let audio_tx = audio_tx.clone();
+                Box::pin(async move {
+                    ::zeroclaw_spawn::spawn!(async move {
+                        let Ok(mut decoder) = Decoder::new(16_000, Channels::Mono) else { return };
+                        while let Ok((packet, _)) = track.read_rtp().await {
+                            let mut pcm = [0;320];
+                            if let Ok(320) = decoder.decode(&packet.payload, &mut pcm, false) {
+                                if audio_tx.send(pcm).await.is_err() { break; }
+                            }
+                        }
+                    });
+                })
+            }));
+            let (opened_tx, ready) = mpsc::channel(1);
+            let (received_tx, received) = mpsc::channel(4);
+            remote.on_data_channel(Box::new(move |channel| {
+                let opened = channel.clone();
+                let opened_tx = opened_tx.clone();
+                channel.on_open(Box::new(move || Box::pin(async move {
+                    if opened.send_text(r#"{"type":"session.started","session":{"id":"fixture-session"}}"#).await.is_ok() {
+                        let _ = opened_tx.send(opened).await;
+                    }
+                })));
+                let received_tx = received_tx.clone();
+                channel.on_message(Box::new(move |message| {
+                    let received_tx = received_tx.clone();
+                    Box::pin(async move {
+                        if let Ok(raw) = String::from_utf8(message.data.to_vec()) {
+                            let _ = received_tx.send(raw).await;
+                        }
+                    })
+                }));
+                Box::pin(async {})
+            }));
+            Ok((LoopbackConnector(remote.clone()), Self {
+                remote, track, ready, channel: None, audio, received,
+                encoder: Encoder::new(24_000, Channels::Mono, Application::Voip)?
+            }))
+        }
+
+        pub async fn wait_ready(&mut self) -> Result<()> {
+            self.channel = Some(self.ready.recv().await.ok_or_else(|| anyhow::Error::msg("loopback channel absent"))?);
+            Ok(())
+        }
+
+        pub async fn capture(&mut self) -> Option<[i16;320]> {
+            self.audio.recv().await
+        }
+
+        pub async fn send_event(&self, raw: &str) -> Result<()> {
+            self.channel.as_ref().ok_or_else(|| anyhow::Error::msg("loopback not ready"))?
+                .send_text(raw.to_owned()).await?;
+            Ok(())
+        }
+
+        pub async fn receive_reply(&mut self) -> Option<String> {
+            self.received.recv().await
+        }
+
+        pub async fn audio_frame(&mut self, pcm: [i16;480]) -> Result<()> {
+            let encoded = self.encoder.encode_vec(&pcm, 1275)?;
+            self.track.write_sample(&Sample {
+                data: encoded.into(), duration: AUDIO_FRAME, ..Default::default()
+            }).await?;
+            Ok(())
+        }
+
+        pub async fn close(self) -> Result<()> {
+            self.remote.close().await?;
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-
-    fn local_settings() -> SettingEngine {
-        let mut settings = SettingEngine::default();
-        settings.set_include_loopback_candidate(true);
-        settings.set_ip_filter(Box::new(|ip| ip.is_loopback()));
-        settings
-    }
-
-    async fn answer_peer() -> Arc<RTCPeerConnection> {
-        let mut engine = MediaEngine::default();
-        engine
-            .register_codec(
-                RTCRtpCodecParameters {
-                    capability: opus_codec(),
-                    payload_type: 111,
-                    ..Default::default()
-                },
-                RTPCodecType::Audio,
-            )
-            .unwrap();
-        Arc::new(
-            APIBuilder::new()
-                .with_media_engine(engine)
-                .with_setting_engine(local_settings())
-                .build()
-                .new_peer_connection(RTCConfiguration::default())
-                .await
-                .unwrap(),
-        )
-    }
 
     #[tokio::test]
     async fn gpt_subscription_rtc_actual_loopback_opus_and_control() {
@@ -604,7 +737,8 @@ mod tests {
 
     #[tokio::test]
     async fn gpt_subscription_frameless_driver_real_data_channel_delegation() {
-        use crate::speech_to_speech::owned_provider::OwnedVoiceEvent;
+        use crate::speech_to_speech::{SpeechToSpeechChannel, media};
+        use zeroclaw_api::channel::{Channel, SendMessage};
         let owner = CancellationToken::new();
         let remote = answer_peer().await;
         let (sent, mut received) = mpsc::channel(4);
@@ -626,46 +760,71 @@ mod tests {
             }));
             Box::pin(async {})
         }));
-        let peer = SubscriptionPeer::connect_with_settings(
-            &owner,
-            |offer| {
-                let remote = remote.clone();
-                async move {
-                    remote
-                        .set_remote_description(RTCSessionDescription::offer(offer)?)
-                        .await?;
-                    let answer = remote.create_answer(None).await?;
-                    let mut gathered = remote.gathering_complete_promise().await;
-                    remote.set_local_description(answer).await?;
-                    let _ = gathered.recv().await;
-                    Ok(remote.local_description().await.unwrap().sdp)
-                }
-            },
-            local_settings(),
-        )
+        // Real loopback exchange through the same owned broker connector
+        // used by the native Telegram media factory, not a direct test reply.
+        let broker = Arc::new(SpeechToSpeechChannel::new_owned("desk", "owner").unwrap());
+        let (tx, mut ingress) = mpsc::channel(1);
+        let listener = {
+            let broker = broker.clone();
+            tokio::spawn(async move { broker.listen(tx).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !broker.registered_media_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
         .await
         .unwrap();
-        let mut provider = driver::start(peer, owner.clone());
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(3), provider.events.recv())
-                .await
-                .unwrap(),
-            Some(OwnedVoiceEvent::Ready)
-        ));
+        let (endpoint, media) = media::admitted_call_media("desk", &owner).unwrap();
+        let remote_for_exchange = remote.clone();
+        let exchanges = Arc::new(AtomicUsize::new(0));
+        let driver_task = {
+            let broker = broker.clone();
+            let exchanges = exchanges.clone();
+            tokio::spawn(async move {
+                broker
+                    .run_registered_owned_provider(media, move |stop| async move {
+                        let peer = SubscriptionPeer::connect_with_settings(
+                            &stop,
+                            |offer| async move {
+                                exchanges.fetch_add(1, Ordering::SeqCst);
+                                remote_for_exchange
+                                    .set_remote_description(RTCSessionDescription::offer(offer)?)
+                                    .await?;
+                                let answer = remote_for_exchange.create_answer(None).await?;
+                                let mut gathered =
+                                    remote_for_exchange.gathering_complete_promise().await;
+                                remote_for_exchange.set_local_description(answer).await?;
+                                let _ = gathered.recv().await;
+                                Ok(remote_for_exchange.local_description().await.unwrap().sdp)
+                            },
+                            local_settings(),
+                        )
+                        .await?;
+                        Ok(driver::start(peer, stop))
+                    })
+                    .await
+            })
+        };
+        let message = tokio::time::timeout(Duration::from_secs(5), ingress.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
-            matches!(tokio::time::timeout(Duration::from_secs(3), provider.events.recv()).await.unwrap(),
-            Some(OwnedVoiceEvent::Consult { id, prompt }) if id == "d1" && prompt.contains("actual request") && !prompt.contains("not authority"))
+            message.content.contains("actual request")
+                && !message.content.contains("not authority")
         );
-        provider
-            .control
-            .send_reply(
-                "d1",
-                "correct answer",
-                Instant::now() + Duration::from_secs(2),
-                None,
-            )
+        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+        assert!(broker.admit_inbound(&message).await.unwrap());
+        let history = crate::orchestrator::conversation_history_key(&message);
+        broker
+            .inbound_runtime_bound(&message, "owner", &history)
             .await
             .unwrap();
+        let mut reply = SendMessage::new("correct answer", &message.reply_target);
+        reply.in_reply_to = Some(message.id.clone());
+        broker.send_final(&reply).await.unwrap();
+        assert!(broker.send_final(&reply).await.is_err());
         let raw = tokio::time::timeout(Duration::from_secs(3), received.recv())
             .await
             .unwrap()
@@ -675,7 +834,13 @@ mod tests {
         assert_eq!(event["delegation_item_id"], "d1");
         assert_eq!(event["content"][0]["text"], "correct answer");
         owner.cancel();
-        drop(provider);
+        assert!(endpoint.is_closed());
+        tokio::time::timeout(Duration::from_secs(2), driver_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        listener.abort();
         remote.close().await.unwrap();
     }
 

@@ -1,0 +1,51 @@
+name: Fork native GPT H1 (isolated diagnostic only)
+on:
+  push:
+    branches: [diagnostic/native-gpt-h1]
+    paths: [.github/workflows/fork-native-gpt-h1.yml]
+permissions:
+  contents: read
+concurrency:
+  group: fork-native-gpt-h1-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  native-integration:
+    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/diagnostic/native-gpt-h1' && !github.event.created && !github.event.forced && !github.event.deleted && github.event.before == 'd4f1bb8dd872dac1c67394e535856b27c11b98a4'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    env:
+      INTEGRATION_SHA: ${{ github.sha }}
+      WRAPPER_SHA: 049c77ee9e50e29410876e691261a3131f70c9e7
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang-18
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+          path: control
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: yanchenko/tgcalls-native
+          ref: ${{ env.WRAPPER_SHA }}
+          persist-credentials: false
+          path: wrapper
+      - name: Verify exact reviewed integration and wrapper pins
+        run: |
+          set -euo pipefail
+          test "$(git -C control rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C wrapper rev-parse HEAD)" = "$WRAPPER_SHA"
+          test "$(git -C control rev-parse HEAD^)" = d4f1bb8dd872dac1c67394e535856b27c11b98a4
+      - name: Install pinned diagnostic toolchain and native build dependencies
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.96.0 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc g++ clang-18 lld-18 libc++-18-dev libc++abi-18-dev cmake meson ninja-build nasm make autoconf automake libtool pkg-config unzip curl ca-certificates patch zlib1g-dev libbz2-dev libssl-dev iproute2 util-linux expect
+      - name: Run exact ABI3 and H1 local-native/RTC test
+        run: bash control/scripts/ci/fork-native-gpt-h1.sh "$PWD/wrapper" "$PWD/control"

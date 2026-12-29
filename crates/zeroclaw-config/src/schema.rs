@@ -20862,6 +20862,21 @@ pub struct SpeechToSpeechConfig {
 }
 
 impl SpeechToSpeechConfig {
+    /// Configuration shape for an externally authorized GPT subscription SDP
+    /// exchange. This is not entitlement and never enables a config-only route.
+    pub fn external_gpt_subscription_profile(&self) -> bool {
+        self.enabled
+            && self.backend == SpeechBackend::GptLive
+            && self.gpt_live_auth == GptLiveAuth::ChatGptPlan
+            && !self.gpt_live_allow_paid_project_api
+            && self.api_key.is_none()
+            && self.grok_live_subscription_profile.is_none()
+            && self.model_kind == ModelKind::NativeAudio
+            && self.model == "gpt-live-1.1-codex"
+            && self.language.is_none()
+            && self.temperature.is_none()
+    }
+
     /// A provider selection gate. No authentication, network, spending,
     /// token exchange or implicit fallback occurs here.
     pub fn gpt_live_capability(&self) -> GptLiveCapability {

@@ -32,6 +32,9 @@ pub async fn handle_command(command: crate::ChannelCommands, config: &Config) ->
             trust_native_library,
             allow_voice_provider,
             confirm_grok_subscription_entitlement,
+            gpt_subscription_profile,
+            debug_auto_accept_once,
+            remember_credentials,
         } => {
             let mode = if login {
                 telegram_account::LoginMode::Interactive
@@ -45,6 +48,9 @@ pub async fn handle_command(command: crate::ChannelCommands, config: &Config) ->
                 trust_native_library,
                 allow_voice_provider,
                 confirm_grok_subscription_entitlement,
+                gpt_subscription_profile,
+                debug_auto_accept_once,
+                remember_credentials,
             ))
             .await
         }

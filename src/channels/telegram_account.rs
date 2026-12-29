@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_channels::telegram_account::AccountEnrollment;
 use zeroclaw_runtime::i18n::{get_required_cli_string, get_required_cli_string_with_args};
 use zeroclaw_telegram_account_native::{
-    ExistingSessionParameters, LoginPrompt, LoginPromptKind, NativeAccountHost, NativeHostControl,
-    ShutdownStatus,
+    ExistingSessionParameters, ForegroundCredentialScope, LoginPrompt, LoginPromptKind,
+    NativeAccountHost, NativeHostControl, RememberedCredentials, ShutdownStatus,
 };
 use zeroize::Zeroizing;
 
@@ -191,6 +191,13 @@ impl Drop for RawMode {
     }
 }
 fn local_action(cancel: &CancellationToken) -> Result<Option<char>> {
+    local_action_with_tick(cancel, || Ok(()))
+}
+
+fn local_action_with_tick(
+    cancel: &CancellationToken,
+    mut tick: impl FnMut() -> Result<()>,
+) -> Result<Option<char>> {
     let was_enabled = terminal::is_raw_mode_enabled()?;
     if !was_enabled {
         terminal::enable_raw_mode()?;
@@ -198,6 +205,9 @@ fn local_action(cancel: &CancellationToken) -> Result<Option<char>> {
     let _restore = RawMode(!was_enabled);
     while !cancel.is_cancelled() {
         if !event::poll(Duration::from_millis(50))? {
+            if !cancel.is_cancelled() {
+                tick()?;
+            }
             continue;
         }
         if let Event::Key(key) = event::read()? {
@@ -238,6 +248,8 @@ fn local_controller(
     runtime: Handle,
     cancel: CancellationToken,
     voice_enabled: bool,
+    debug_auto_accept_once: bool,
+    remember_after_verify: Option<RememberedCredentials>,
 ) -> Result<()> {
     eprintln!("{}", text("cli-telegram-account-waiting"));
     while !cancel.is_cancelled() {
@@ -249,12 +261,37 @@ fn local_controller(
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    if !cancel.is_cancelled()
+        && let Some(credentials) = remember_after_verify
+    {
+        runtime.block_on(credentials.save_verified(&control))?;
+        eprintln!("Telegram credentials saved in ZeroClaw's encrypted secret store.");
+    }
+    let mut auto_pending = debug_auto_accept_once && !cancel.is_cancelled();
+    if auto_pending {
+        // Same verified-session tickets as manual consent; never re-grant.
+        let chat = runtime.block_on(control.prepare_chat_consent())?;
+        runtime.block_on(control.grant_chat_consent(chat))?;
+        let voice = runtime.block_on(control.prepare_voice_consent())?;
+        runtime.block_on(control.grant_voice_consent(voice))?;
+        eprintln!("Local debug: session consent granted; waiting for one verified incoming call.");
+    }
     while !cancel.is_cancelled() {
         eprintln!("{}", text("cli-telegram-account-menu"));
         if voice_enabled {
             eprintln!("{}", text("cli-telegram-account-voice-menu"));
         }
-        match local_action(&cancel)? {
+        match local_action_with_tick(&cancel, || {
+            if auto_pending
+                && let Some(offer) = runtime.block_on(control.incoming_call())?
+            {
+                // Consume before accepting; stale/revoked offers never retry.
+                auto_pending = false;
+                runtime.block_on(control.accept_incoming_call(offer))?;
+                eprintln!("Local debug: one verified incoming call accepted.");
+            }
+            Ok(())
+        })? {
             Some('g') => {
                 let ticket = runtime.block_on(control.prepare_chat_consent())?;
                 eprintln!(
@@ -276,6 +313,7 @@ fn local_controller(
                 }
             }
             Some('r') => {
+                auto_pending = false;
                 runtime.block_on(control.revoke_chat_consent())?;
                 eprintln!("{}", text("cli-telegram-account-revoked"));
             }
@@ -290,10 +328,12 @@ fn local_controller(
                 }
             }
             Some('x') if voice_enabled => {
+                auto_pending = false;
                 runtime.block_on(control.revoke_voice_consent())?;
                 eprintln!("{}", text("cli-telegram-account-voice-revoked"));
             }
             Some(action @ ('a' | 'd')) if voice_enabled => {
+                auto_pending = false;
                 // A fresh offer is one exact local call ID; model output
                 // cannot perform or approve this operation.
                 if let Some(offer) = runtime.block_on(control.incoming_call())? {
@@ -320,7 +360,7 @@ fn local_controller(
                     eprintln!("{}", text("cli-telegram-account-no-call"));
                 }
             }
-            Some('o') if voice_enabled => {
+            Some('o') if voice_enabled && !debug_auto_accept_once => {
                 let Ok(offer) = runtime.block_on(control.prepare_outgoing_call()) else {
                     eprintln!("{}", text("cli-telegram-account-outgoing-not-ready"));
                     continue;
@@ -365,6 +405,9 @@ pub(super) async fn run(
     trust_native_library: bool,
     allow_voice_provider: bool,
     confirm_grok_subscription_entitlement: bool,
+    gpt_subscription_profile: Option<String>,
+    debug_auto_accept_once: bool,
+    remember_credentials: bool,
 ) -> Result<()> {
     let login = mode == LoginMode::Interactive;
     ensure!(trust_native_library, text("cli-telegram-account-trust"));
@@ -392,6 +435,48 @@ pub(super) async fn run(
         grok_selected == confirm_grok_subscription_entitlement,
         text("cli-telegram-account-grok-entitlement")
     );
+    let gpt_selected = activation
+        .voice_alias
+        .as_deref()
+        .and_then(|alias| config.channels.speech_to_speech.get(alias))
+        .is_some_and(|voice| voice.backend == zeroclaw_config::schema::SpeechBackend::GptLive);
+    ensure!(
+        gpt_selected == gpt_subscription_profile.is_some(),
+        text("cli-telegram-account-gpt-profile")
+    );
+    ensure!(
+        !debug_auto_accept_once || (!login && gpt_selected && allow_voice_provider),
+        "local debug auto-accept requires an existing GPT subscription session"
+    );
+    // These flags already express local per-invocation permission. Suppress
+    // the duplicate prompts only after a successful exact remembered-scope
+    // lookup; a missing record still follows the original confirmations.
+    let defer_debug_confirm = debug_auto_accept_once && remember_credentials;
+    let confirm_gpt = || -> Result<()> {
+        eprintln!("{}", text("cli-telegram-account-gpt-confirm"));
+        ensure!(
+            local_action(&CancellationToken::new())? == Some('y'),
+            text("cli-telegram-account-gpt-profile")
+        );
+        Ok(())
+    };
+    #[cfg(not(feature = "channel-telegram-account-gpt-subscription"))]
+    ensure!(!gpt_selected, text("cli-telegram-account-voice-feature"));
+    #[cfg(feature = "channel-telegram-account-gpt-subscription")]
+    if let Some(profile) = gpt_subscription_profile.as_deref() {
+        ensure!(
+            zeroclaw_providers::auth::gpt_subscription_voice::valid_profile_name(profile)
+                && activation
+                    .voice_alias
+                    .as_deref()
+                    .and_then(|alias| config.channels.speech_to_speech.get(alias))
+                    .is_some_and(|voice| voice.external_gpt_subscription_profile()),
+            text("cli-telegram-account-gpt-profile")
+        );
+        if !defer_debug_confirm {
+            confirm_gpt()?;
+        }
+    }
     if grok_selected {
         let eligible = activation
             .voice_alias
@@ -407,37 +492,78 @@ pub(super) async fn run(
         );
     }
     let library = activation.library.canonicalize()?;
-    eprintln!(
-        "{}",
-        get_required_cli_string_with_args(
-            "cli-telegram-account-trust-path",
-            &[("path", &library.to_string_lossy())],
-        )
-    );
-    ensure!(
-        local_action(&CancellationToken::new())? == Some('y'),
-        text("cli-telegram-account-trust")
-    );
+    let confirm_native = || -> Result<()> {
+        eprintln!(
+            "{}",
+            get_required_cli_string_with_args(
+                "cli-telegram-account-trust-path",
+                &[("path", &library.to_string_lossy())],
+            )
+        );
+        ensure!(
+            local_action(&CancellationToken::new())? == Some('y'),
+            text("cli-telegram-account-trust")
+        );
+        Ok(())
+    };
+    if !defer_debug_confirm {
+        confirm_native()?;
+    }
     let state = private_directory(&activation.state, login)?;
     let database = private_directory(&state.join("tdlib"), login)?;
-    let api_hash = Zeroizing::new(
-        SecretInput::new()
-            .with_prompt(text("cli-telegram-account-api-hash"))
-            .interact()?,
-    );
-    let key = Zeroizing::new(
-        SecretInput::new()
-            .with_prompt(text("cli-telegram-account-db-key"))
-            .interact()?,
-    );
-    let parameters = ExistingSessionParameters::new(
-        library,
-        database,
-        activation.api_id,
-        api_hash,
-        Zeroizing::new(key.as_bytes().to_vec()),
-    )?;
-    drop(key);
+    let scope = if remember_credentials {
+        let voice_channel = activation
+            .voice_alias
+            .as_deref()
+            .map(|alias| format!("speech_to_speech.{alias}"));
+        Some(ForegroundCredentialScope::new(
+            &config.config_path,
+            &activation.alias,
+            &activation.agent,
+            activation.enrollment,
+            activation.api_id,
+            &library,
+            &state,
+            voice_channel.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let remembered = scope.as_ref().map(ForegroundCredentialScope::load).transpose()?.flatten();
+    if defer_debug_confirm && remembered.is_none() {
+        confirm_gpt()?;
+        confirm_native()?;
+    }
+    let (parameters, remember_after_verify) = if let Some(credentials) = remembered {
+        eprintln!("Using remembered Telegram credentials.");
+        (credentials.parameters()?, None)
+    } else {
+        // Only an absent record reaches these masked prompts. A corrupted,
+        // mismatched or unavailable secret store is an error above.
+        let api_hash = Zeroizing::new(
+            SecretInput::new()
+                .with_prompt(text("cli-telegram-account-api-hash"))
+                .interact()?,
+        );
+        let key = Zeroizing::new(
+            SecretInput::new()
+                .with_prompt(text("cli-telegram-account-db-key"))
+                .interact()?,
+        );
+        let database_key = Zeroizing::new(key.as_bytes().to_vec());
+        drop(key);
+        if let Some(scope) = scope {
+            let credentials = scope.prepare(api_hash, database_key)?;
+            (credentials.parameters()?, Some(credentials))
+        } else {
+            (
+                ExistingSessionParameters::new(
+                    library, database, activation.api_id, api_hash, database_key,
+                )?,
+                None,
+            )
+        }
+    };
     let host = NativeAccountHost::open(
         activation.alias,
         activation.agent,
@@ -452,6 +578,13 @@ pub(super) async fn run(
             .voice_alias
             .as_deref()
             .map(|alias| {
+                #[cfg(feature = "channel-telegram-account-gpt-subscription")]
+                if let Some(profile) = gpt_subscription_profile.clone() {
+                    let exchange = zeroclaw_providers::auth::gpt_subscription_voice::GptSubscriptionExchange::new(
+                        zeroclaw_providers::auth::AuthService::from_config(config), profile)?;
+                    return host.register_gpt_subscription_voice(config, alias, allow_voice_provider,
+                        move |offer, instructions, voice| exchange.exchange(offer, instructions, voice));
+                }
                 host.register_voice(
                     config,
                     alias,
@@ -479,6 +612,8 @@ pub(super) async fn run(
                 runtime,
                 cancel,
                 voice_enabled,
+                debug_auto_accept_once,
+                remember_after_verify,
             )
         }
     });

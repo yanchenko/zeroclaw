@@ -11,6 +11,10 @@
 //! library loading, login or real account execution occurs in tests.
 #[cfg(feature = "native-projection")]
 mod authenticated_bootstrap;
+#[cfg(all(feature = "remember-credentials", unix))]
+mod remembered_credentials;
+#[cfg(all(feature = "remember-credentials", unix))]
+pub use remembered_credentials::{ForegroundCredentialScope, RememberedCredentials};
 #[cfg(feature = "native-projection")]
 mod call_wire;
 mod identity;

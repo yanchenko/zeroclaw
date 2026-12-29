@@ -69,9 +69,17 @@ struct MessageMeta {
 struct ContentMeta {
     #[serde(rename = "@type")]
     kind: String,
-    text: FormattedMeta,
+    text: Option<FormattedMeta>,
+    animated_emoji: Option<AnimatedEmojiMeta>,
+    emoji: Option<IgnoredAny>,
     link_preview: Option<IgnoredAny>,
     link_preview_options: Option<IgnoredAny>,
+}
+#[derive(Deserialize)]
+struct AnimatedEmojiMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    is_regular_emoji: bool,
 }
 #[derive(Deserialize)]
 struct FormattedMeta {
@@ -84,10 +92,16 @@ struct FormattedMeta {
     entities: Vec<IgnoredAny>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextKind {
+    Plain,
+    RegularEmoji,
+}
 #[derive(Clone, Copy)]
 struct MessageHeader {
     message_id: u64,
     sent_at_secs: u64,
+    kind: TextKind,
 }
 impl Envelope {
     fn validate(self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
@@ -195,18 +209,41 @@ impl Envelope {
             m.reply_markup.is_none(),
             "account message predicate reply_markup"
         );
-        ensure!(
-            m.content.kind == "messageText",
-            "account message predicate content_kind"
-        );
-        ensure!(
-            m.content.text.kind == "formattedText",
-            "account message predicate formatted_kind"
-        );
-        ensure!(
-            m.content.text.entities.is_empty(),
-            "account message predicate entities"
-        );
+        let kind = match m.content.kind.as_str() {
+            "messageText" => {
+                let text = m.content.text.as_ref().ok_or_else(|| {
+                    anyhow::Error::msg("account message predicate formatted_kind")
+                })?;
+                ensure!(
+                    text.kind == "formattedText",
+                    "account message predicate formatted_kind"
+                );
+                ensure!(
+                    text.entities.is_empty(),
+                    "account message predicate entities"
+                );
+                ensure!(
+                    m.content.animated_emoji.is_none() && m.content.emoji.is_none(),
+                    "account message predicate content_kind"
+                );
+                TextKind::Plain
+            }
+            "messageAnimatedEmoji" => {
+                let animation =
+                    m.content.animated_emoji.as_ref().ok_or_else(|| {
+                        anyhow::Error::msg("account message predicate regular_emoji")
+                    })?;
+                ensure!(
+                    animation.kind == "animatedEmoji"
+                        && animation.is_regular_emoji
+                        && m.content.emoji.is_some()
+                        && m.content.text.is_none(),
+                    "account message predicate regular_emoji"
+                );
+                TextKind::RegularEmoji
+            }
+            _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
+        };
         ensure!(
             m.content.link_preview.is_none(),
             "account message predicate link_preview"
@@ -218,6 +255,7 @@ impl Envelope {
         let header = MessageHeader {
             message_id: u64::try_from(m.id.get())?,
             sent_at_secs: u64::try_from(m.date)?,
+            kind,
         };
         header.check_fresh(now_secs)?;
         Ok(header)
@@ -239,6 +277,19 @@ impl MessageHeader {
             !body.trim().is_empty() && body.len() <= MAX_ACCOUNT_TEXT_BYTES,
             "account plain text denied"
         );
+        if self.kind == TextKind::RegularEmoji {
+            // The pinned TDLib schema identifies a regular emoji (not custom)
+            // and supplies its corresponding Unicode string. Keep only that
+            // small text representation; no sticker, sound, or file fetch.
+            ensure!(
+                body.len() <= 64
+                    && !body.is_ascii()
+                    && !body.chars().any(|ch| ch.is_control()
+                        || ch.is_whitespace()
+                        || (ch.is_ascii() && !ch.is_ascii_digit() && ch != '#' && ch != '*')),
+                "account regular emoji text denied"
+            );
+        }
         Ok(TextUpdate {
             chat_id: enrolled.owner_chat_id,
             sender_id: enrolled.owner_id,
@@ -267,10 +318,22 @@ struct BodyContent {
 struct BodyText {
     text: String,
 }
+#[derive(Deserialize)]
+struct EmojiEnvelope {
+    message: EmojiMessage,
+}
+#[derive(Deserialize)]
+struct EmojiMessage {
+    content: EmojiContent,
+}
+#[derive(Deserialize)]
+struct EmojiContent {
+    emoji: String,
+}
 
 trait ProjectionSource {
     fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader>;
-    fn body(&self) -> Result<String>;
+    fn body(&self, kind: TextKind) -> Result<String>;
 }
 struct SyntheticProjection<'a>(&'a str);
 impl ProjectionSource for SyntheticProjection<'_> {
@@ -280,10 +343,15 @@ impl ProjectionSource for SyntheticProjection<'_> {
             .map_err(|_| anyhow::Error::msg("account metadata malformed"))?
             .validate(enrolled, now_secs)
     }
-    fn body(&self) -> Result<String> {
-        serde_json::from_str::<BodyEnvelope>(self.0)
-            .map(|body| body.message.content.text.text)
-            .map_err(|_| anyhow::Error::msg("account text malformed"))
+    fn body(&self, kind: TextKind) -> Result<String> {
+        match kind {
+            TextKind::Plain => serde_json::from_str::<BodyEnvelope>(self.0)
+                .map(|body| body.message.content.text.text),
+            TextKind::RegularEmoji => {
+                serde_json::from_str::<EmojiEnvelope>(self.0).map(|body| body.message.content.emoji)
+            }
+        }
+        .map_err(|_| anyhow::Error::msg("account text malformed"))
     }
 }
 pub(super) fn synthetic_text(
@@ -294,9 +362,8 @@ pub(super) fn synthetic_text(
     let wire = serde_json::to_string(update)
         .map_err(|_| anyhow::Error::msg("synthetic account update malformed"))?;
     let source = SyntheticProjection(&wire);
-    source
-        .header(enrolled, now_secs)?
-        .into_text(enrolled, source.body()?)
+    let header = source.header(enrolled, now_secs)?;
+    header.into_text(enrolled, source.body(header.kind)?)
 }
 
 // The authority composition is test-only until the dedicated native owner
@@ -329,7 +396,7 @@ fn project_authorized<S: ProjectionSource, A>(
     let authority = capture(window.epoch, header)
         .ok_or_else(|| anyhow::Error::msg("account receive authority denied"))?;
     ensure!(Instant::now() < window.deadline, "account receive deadline");
-    let update = header.into_text(enrolled, source.body()?)?;
+    let update = header.into_text(enrolled, source.body(header.kind)?)?;
     Ok((authority, update))
 }
 
@@ -348,7 +415,7 @@ fn capture_actor_text<S: ProjectionSource>(
     let receipt =
         channel.capture_selective_receive(window, header.message_id, header.sent_at_secs)?;
     receipt.check_projection_deadline()?;
-    let text = header.into_text(enrolled, source.body()?)?;
+    let text = header.into_text(enrolled, source.body(header.kind)?)?;
     Ok((receipt, text))
 }
 
@@ -389,10 +456,16 @@ mod native_composition {
                 .map_err(|_| anyhow::Error::msg("account native metadata malformed"))?
                 .validate(enrolled, now_secs)
         }
-        fn body(&self) -> Result<String> {
-            self.project::<BodyEnvelope>()
-                .map(|body| body.message.content.text.text)
-                .map_err(|_| anyhow::Error::msg("account native body malformed"))
+        fn body(&self, kind: TextKind) -> Result<String> {
+            match kind {
+                TextKind::Plain => self
+                    .project::<BodyEnvelope>()
+                    .map(|body| body.message.content.text.text),
+                TextKind::RegularEmoji => self
+                    .project::<EmojiEnvelope>()
+                    .map(|body| body.message.content.emoji),
+            }
+            .map_err(|_| anyhow::Error::msg("account native body malformed"))
         }
     }
 
@@ -498,6 +571,8 @@ pub(crate) fn inbound_debug_reason(error: &anyhow::Error) -> &'static str {
         "account message predicate ephemeral_content" => "metadata_ephemeral_content",
         "account message predicate reply_markup" => "metadata_reply_markup",
         "account message predicate content_kind" => "metadata_content_kind",
+        "account message predicate regular_emoji" => "metadata_regular_emoji",
+        "account regular emoji text denied" => "body_regular_emoji",
         "account message predicate formatted_kind" => "metadata_formatted_kind",
         "account message predicate entities" => "metadata_entities",
         "account message predicate link_preview" => "metadata_link_preview",
@@ -553,7 +628,7 @@ mod tests {
             self.header
                 .ok_or_else(|| anyhow::Error::msg("unsafe metadata"))
         }
-        fn body(&self) -> Result<String> {
+        fn body(&self, _kind: TextKind) -> Result<String> {
             self.body_calls.set(self.body_calls.get() + 1);
             Ok("synthetic owner text".into())
         }
@@ -569,6 +644,7 @@ mod tests {
         MessageHeader {
             message_id: 7,
             sent_at_secs: date,
+            kind: TextKind::Plain,
         }
     }
     fn window() -> ReceiveWindow {
@@ -603,9 +679,9 @@ mod tests {
         fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
             self.inner.header(enrolled, now_secs)
         }
-        fn body(&self) -> Result<String> {
+        fn body(&self, kind: TextKind) -> Result<String> {
             self.bodies.set(self.bodies.get() + 1);
-            self.inner.body()
+            self.inner.body(kind)
         }
     }
     #[cfg(unix)]
@@ -688,6 +764,75 @@ mod tests {
         .join()
         .unwrap();
         channel.close().await.unwrap();
+    }
+
+    #[test]
+    fn selective_regular_animated_emoji_is_text_only_after_capture() {
+        let mut regular = raw_message();
+        regular["message"]["content"] = serde_json::json!({
+            "@type":"messageAnimatedEmoji",
+            "animated_emoji":{"@type":"animatedEmoji","is_regular_emoji":true,
+                "sticker":{"unread_ignored":"fixture"}, "sound":{"unread_ignored":"fixture"}},
+            "emoji":"😀"
+        });
+        let wire = regular.to_string();
+        let source = RecordedRaw {
+            inner: SyntheticProjection(&wire),
+            bodies: Cell::new(0),
+        };
+        let (_, update) = project_authorized(&source, OWNER, window(), 102, |_, _| {
+            assert_eq!(source.bodies.get(), 0);
+            Some(())
+        })
+        .unwrap();
+        assert_eq!(update.body, "😀");
+        assert_eq!(source.bodies.get(), 1);
+
+        let mut custom = regular.clone();
+        custom["message"]["content"]["animated_emoji"]["is_regular_emoji"] = false.into();
+        let mut missing_flag = regular.clone();
+        missing_flag["message"]["content"]["animated_emoji"]
+            .as_object_mut()
+            .unwrap()
+            .remove("is_regular_emoji");
+        let mut missing_emoji = regular.clone();
+        missing_emoji["message"]["content"]
+            .as_object_mut()
+            .unwrap()
+            .remove("emoji");
+        let mut sticker = regular.clone();
+        sticker["message"]["content"]["@type"] = "messageSticker".into();
+        for denied in [custom, missing_flag, missing_emoji, sticker] {
+            let wire = denied.to_string();
+            let source = RecordedRaw {
+                inner: SyntheticProjection(&wire),
+                bodies: Cell::new(0),
+            };
+            assert!(
+                project_authorized(&source, OWNER, window(), 102, |_, _| -> Option<()> {
+                    panic!("unsupported content must not capture");
+                })
+                .is_err()
+            );
+            assert_eq!(source.bodies.get(), 0);
+        }
+
+        let source = RecordedRaw {
+            inner: SyntheticProjection(&wire),
+            bodies: Cell::new(0),
+        };
+        assert!(project_authorized(&source, OWNER, window(), 102, |_, _| None::<()>).is_err());
+        assert_eq!(source.bodies.get(), 0);
+
+        let mut oversized = regular;
+        oversized["message"]["content"]["emoji"] = "😀".repeat(17).into();
+        let wire = oversized.to_string();
+        let source = RecordedRaw {
+            inner: SyntheticProjection(&wire),
+            bodies: Cell::new(0),
+        };
+        assert!(project_authorized(&source, OWNER, window(), 102, |_, _| Some(())).is_err());
+        assert_eq!(source.bodies.get(), 1);
     }
 
     #[test]

@@ -1191,12 +1191,56 @@ impl SpeechToSpeechChannel {
         let stop = media.stop.clone();
         let mut provider = tokio::select! {
             biased;
-            _ = attachment.stop.notified() => return Ok(()),
-            _ = stop.cancelled() => return Ok(()),
-            _ = tx.closed() => anyhow::bail!("owned dispatcher closed"),
-            result = tokio::time::timeout(MEDIA_CONNECT_TIMEOUT, async { connect(stop.clone()).await }) =>
-                result.map_err(|_| anyhow::Error::msg("media provider connection timed out"))?
-                    .map_err(|_| anyhow::Error::msg("media provider connection failed"))?,
+            _ = attachment.stop.notified() => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(serde_json::json!({"reason": "attachment_revoked"})),
+                    "Owned voice connect stopped"
+                );
+                return Ok(());
+            }
+            _ = stop.cancelled() => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(serde_json::json!({"reason": "media_revoked"})),
+                    "Owned voice connect stopped"
+                );
+                return Ok(());
+            }
+            _ = tx.closed() => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(serde_json::json!({"reason": "dispatcher_closed"})),
+                    "Owned voice connect stopped"
+                );
+                anyhow::bail!("owned dispatcher closed");
+            }
+            result = tokio::time::timeout(MEDIA_CONNECT_TIMEOUT, async { connect(stop.clone()).await }) => {
+                match result {
+                    Ok(Ok(provider)) => provider,
+                    Ok(Err(_)) => {
+                        ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(serde_json::json!({"reason": "connector_failed"})),
+                    "Owned voice connect stopped"
+                );
+                        anyhow::bail!("media provider connection failed");
+                    }
+                    Err(_) => {
+                        ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(serde_json::json!({"reason": "connector_timeout"})),
+                    "Owned voice connect stopped"
+                );
+                        anyhow::bail!("media provider connection timed out");
+                    }
+                }
+            }
         };
         {
             let mut active = self.session();

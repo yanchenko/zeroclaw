@@ -17063,6 +17063,21 @@ impl NativeAccountRegistration {
         self.register_owned_voice_backend(alias, profile.backend, subscription)
     }
 
+    /// Trusted local host supplies the external subscription exchange in its
+    /// media factory; the ordinary profile-only constructor still rejects GPT.
+    #[cfg(feature = "gpt-subscription-rtc")]
+    pub fn register_owned_gpt_subscription(
+        &mut self,
+        alias: &str,
+        profile: &zeroclaw_config::schema::SpeechToSpeechConfig,
+    ) -> Result<Arc<crate::speech_to_speech::SpeechToSpeechChannel>> {
+        anyhow::ensure!(
+            profile.external_gpt_subscription_profile(),
+            "external GPT subscription profile required"
+        );
+        self.register_owned_voice_backend(alias, profile.backend, None)
+    }
+
     #[cfg(feature = "channel-speech-to-speech")]
     fn register_owned_voice_backend(
         &mut self,
@@ -17151,7 +17166,11 @@ impl NativeAccountRegistration {
                                 zeroclaw_config::schema::SpeechBackend::GrokLive => {
                                     voice.eligible_grok_live_profile() == subscription.as_deref()
                                 }
-                                zeroclaw_config::schema::SpeechBackend::GptLive => false,
+                                zeroclaw_config::schema::SpeechBackend::GptLive => {
+                                    cfg!(feature = "gpt-subscription-rtc")
+                                        && subscription.is_none()
+                                        && voice.external_gpt_subscription_profile()
+                                }
                             }
                     }),
                 "native account owned voice requires exact profile"
