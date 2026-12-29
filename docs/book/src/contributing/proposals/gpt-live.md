@@ -79,6 +79,35 @@ transport writes, continuous media pacing, real transcript completeness, or
 physical playback. The byte/count caps are intentionally conservative local
 fixture limits, not advertised provider limits or production tuning.
 
+## Offline channel/dispatcher checkpoint (G2)
+
+The test-only sibling `speech_to_speech/gpt_live_call.rs` consumes the G1
+protocol through a bounded in-process wire. One owner, one call generation and
+one delegation are admitted; actual `Channel::admit_inbound`,
+`inbound_runtime_bound` and `send_final` enforce exact message, owner, history
+and reply correlation. Runtime binding uses the ingress receipt's projected
+route identity, not its deliberately empty body. Later hook-transformed content
+and IDs are not validated by that receipt; this checkpoint uses no hooks.
+The real dispatcher test uses a configured synthetic
+owner and a fake model, not a second agent runtime. Provider transcript fragments
+are quoted as untrusted ordinary message content, not interpreted as controls.
+There is no registered network or production channel, authorization flow,
+billing, account connection, native PCM sink, reconnection or paid fallback.
+
+Wire queue acceptance is not socket write confirmation. A matching Live
+commentary ACK means timeline acceptance, not playback. Saturated transport,
+deadline, cancellation, revocation and unconfirmed reply terminate the
+synthetic call without replay. Graceful close discards unclaimed queued media;
+it does not recall media already handed to an output consumer. The incoming
+raw-size check is at dequeue because this is a trusted fixture producer; a
+real transport must cap messages before allocation/enqueue. Expiry is bounded by a fixture-injected trusted
+Unix clock and monotonic local deadline; future real adapters must provide
+actual trusted local time. Previously admitted runtime work is not magically
+recalled by closing a voice session. Same-call dispatcher history is tested;
+this is not a durable shared Telegram/text archive or a claim of complete
+transcripts. Late fragments beyond the previous delegation timeline boundary
+are not used to retroactively reconstruct earlier prompts.
+
 ## Open decisions before upstream submission
 
 - Supported real voice authorization and billing path, including whether official subscription entitlement becomes available.

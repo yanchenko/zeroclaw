@@ -219,6 +219,7 @@ pub(super) struct LiveContract {
     call: Uuid,
     phase: Phase,
     session: Option<String>,
+    expires_at: Option<u64>,
     revision: u64,
     active: Option<Active>,
     event_ids: HashSet<String>,
@@ -235,6 +236,7 @@ impl LiveContract {
             call: Uuid::new_v4(),
             phase: Phase::New,
             session: None,
+            expires_at: None,
             revision: 0,
             active: None,
             event_ids: HashSet::new(),
@@ -242,6 +244,12 @@ impl LiveContract {
             fragments: Vec::new(),
             transcript_bytes: 0,
         })
+    }
+    pub(super) fn call_id(&self) -> Uuid {
+        self.call
+    }
+    pub(super) fn expires_at(&self) -> Option<u64> {
+        self.expires_at
     }
     pub(super) fn start(&mut self, instructions: &str) -> Result<Value> {
         if self.phase != Phase::New {
@@ -360,6 +368,7 @@ impl LiveContract {
             }
             let s = v.get("session").ok_or(Fault::Invalid)?;
             self.session = Some(resolved_session(s)?.to_owned());
+            self.expires_at = Some(unsigned(s, "expires_at")?);
             self.phase = Phase::Ready;
             return Ok(Event::Ready);
         }

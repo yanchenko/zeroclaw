@@ -24,6 +24,8 @@ use zeroclaw_gemini_live::types::{FunctionDecl, Model, SetupConfig};
 
 #[cfg(test)]
 mod gpt_live_contract;
+#[cfg(test)]
+pub(crate) mod gpt_live_call;
 
 /// Build the Gemini Live `SetupConfig` for a broker session.
 ///
