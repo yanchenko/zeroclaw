@@ -41,6 +41,17 @@ run_test() {
         CI=true cargo +1.96.0 test --locked --offline "$@" | tee "$log"
     # Cargo returns success for an empty filter; reject that false green.
     grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log"
+    local fixture
+    case "$label" in
+        gpt-live)
+            grep -Eq '^test ([A-Za-z0-9_]+::)*owned_native_voice_uses_canonical_dispatcher_and_provider_delegation \.\.\. ok$' "$log"
+            ;;
+        gpt-subscription-rtc)
+            for fixture in gpt_subscription_rtc_actual_loopback_opus_and_control gpt_subscription_rtc_refusal_and_revoked_owner_do_not_retry gpt_subscription_rtc_dropped_write_seals_generation; do
+                grep -Eq "^test ([A-Za-z0-9_]+::)*$fixture \\.\\.\\. ok$" "$log"
+            done
+            ;;
+    esac
 }
 case "$lane" in
     telegram)
@@ -60,6 +71,9 @@ case "$lane" in
         run_test gpt-live "${args[@]}" gpt_live
         run_test grok-live-contract "${args[@]}" grok_live_contract
         run_test gemini-live -p zeroclaw-gemini-live --lib
+        command -v cc >/dev/null
+        cmake --version
+        run_test gpt-subscription-rtc -p zeroclaw-channels --no-default-features --features gpt-subscription-rtc --lib gpt_subscription_rtc
         ;;
     capabilities)
         args=(-p zeroclaw-channels --no-default-features --features channel-telegram,whatsapp-web --lib)
