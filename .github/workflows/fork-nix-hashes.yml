@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   generate:
-    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/ci/nix-hashes' && github.event.created && !github.event.forced && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/ci/nix-hashes' && !github.event.created && !github.event.forced && !github.event.deleted && github.event.before == '852371e8cb5570d024827a204a324ad03e259e5b'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -21,11 +21,6 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       GIT_TERMINAL_PROMPT: '0'
-      GIT_CONFIG_GLOBAL: /dev/null
-      GIT_CONFIG_SYSTEM: /dev/null
-      GIT_CONFIG_COUNT: '1'
-      GIT_CONFIG_KEY_0: credential.helper
-      GIT_CONFIG_VALUE_0: ''
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -36,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$INTEGRATION_SHA"
-          test "$(git ls-remote https://github.com/yanchenko/zeroclaw.git refs/heads/integration/telegram-account-voice | cut -f1)" = "$INTEGRATION_SHA"
+          test "$(git -c credential.helper= ls-remote https://github.com/yanchenko/zeroclaw.git refs/heads/integration/telegram-account-voice | cut -f1)" = "$INTEGRATION_SHA"
           jq -e --arg rev "$NIXPKGS_REV" --arg nar "$NIXPKGS_NAR_HASH" '.nodes.nixpkgs.locked | .owner=="NixOS" and .repo=="nixpkgs" and .rev==$rev and .narHash==$nar' flake.lock
           python3 - <<'PY'
           import tomllib
@@ -56,11 +51,14 @@ jobs:
       - name: Generate hashes with the pinned official nix-prefetch-git
         run: |
           set -euo pipefail
-          nix --version
+          # Ubuntu apt Nix uses the root-only local store on this disposable runner.
+          # Match upstream sudo nix, clearing the process environment, not changing permissions.
+          nix_cmd=(sudo -n env -i HOME=/root "PATH=/usr/bin:/bin:$HOME/.cargo/bin" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0= nix)
+          "${nix_cmd[@]}" --version
           prefix="github:NixOS/nixpkgs/$NIXPKGS_REV"
-          nix --extra-experimental-features "nix-command flakes" flake metadata --json "$prefix" > "$RUNNER_TEMP/nixpkgs-metadata.json"
+          "${nix_cmd[@]}" --extra-experimental-features "nix-command flakes" flake metadata --json "$prefix" > "$RUNNER_TEMP/nixpkgs-metadata.json"
           jq -e --arg rev "$NIXPKGS_REV" --arg nar "$NIXPKGS_NAR_HASH" '.locked | .rev==$rev and .narHash==$nar' "$RUNNER_TEMP/nixpkgs-metadata.json"
-          nix --extra-experimental-features "nix-command flakes" shell "$prefix#nix-prefetch-git" "$prefix#jq" --command bash scripts/dev/refresh-nix-hashes.sh
+          "${nix_cmd[@]}" --extra-experimental-features "nix-command flakes" shell "$prefix#nix-prefetch-git" "$prefix#jq" --command bash scripts/dev/refresh-nix-hashes.sh
           python3 scripts/ci/list_git_dep_keys.py --check-hashes nix/hashes.json
           cargo +1.100.1 run --locked --release -p xtask --bin generate -- installers flake
           git diff --exit-code -- Cargo.lock flake.lock
