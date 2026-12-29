@@ -290,7 +290,7 @@ async fn gpt_live_guarded_wire_binary_ping_and_close_are_terminal_or_control() {
         .unwrap()
         .unwrap();
     assert!(pong.is_pong());
-    assert_eq!(pong.as_payload().as_ref(), &[9]);
+    assert_eq!(&pong.as_payload()[..], &[9u8]);
     server.send(Message::close(None, "")).await.unwrap();
     assert_eq!(client.recv_text(deadline()).await, Err(WireFault::Closed));
     assert!(client.is_closed());
