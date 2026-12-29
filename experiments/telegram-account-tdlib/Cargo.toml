@@ -15,7 +15,7 @@ default = []
 native-projection = ["tdlib-native/native", "dep:tokio"]
 
 [dependencies]
-tdlib-native = { git = "https://github.com/yanchenko/tdlib-native", rev = "9f6c37960c2709a31c260ed06ac9dd60882d7b56", default-features = false }
+tdlib-native = { git = "https://github.com/yanchenko/tdlib-native", rev = "fc54b92d1043edd8cf178a52c7e4c8fd8b9858f9", default-features = false }
 zeroclaw-channels = { path = "../../crates/zeroclaw-channels", default-features = false, features = ["channel-telegram-account"] }
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }

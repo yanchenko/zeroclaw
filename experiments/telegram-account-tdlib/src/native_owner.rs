@@ -69,8 +69,8 @@ impl Verification {
         self.me_ok && self.owner_ok && self.chat_ok
     }
     fn reply(&mut self, reply: ProjectedReply<'_>, enrollment: AccountEnrollment) -> bool {
-        // The old, pinned reply API consumes the key. Never take a pending
-        // from its slot unless exact client+serial correlation succeeds.
+        // The pinned reply API borrows the key and consumes the reply.
+        // Retire our local slot only after exact client+serial correlation.
         if Instant::now() >= self.deadline {
             return false;
         }
@@ -84,7 +84,7 @@ impl Verification {
             };
             self.me_ok = reply.kind() == "user"
                 && reply
-                    .project::<_, UserMeta>(pending)
+                    .project::<_, UserMeta>(&pending)
                     .is_ok_and(|meta| meta.check(enrollment.self_id).is_ok());
             return self.me_ok;
         }
@@ -98,7 +98,7 @@ impl Verification {
             };
             self.owner_ok = reply.kind() == "user"
                 && reply
-                    .project::<_, UserMeta>(pending)
+                    .project::<_, UserMeta>(&pending)
                     .is_ok_and(|meta| meta.check(enrollment.owner_id).is_ok());
             return self.owner_ok;
         }
@@ -112,7 +112,7 @@ impl Verification {
             };
             self.chat_ok = reply.kind() == "chat"
                 && reply
-                    .project::<_, ChatMeta>(pending)
+                    .project::<_, ChatMeta>(&pending)
                     .is_ok_and(|meta| meta.check(enrollment).is_ok());
             return self.chat_ok;
         }
@@ -144,7 +144,7 @@ impl NativeSend {
             self.submission.unknown();
             return true;
         }
-        match reply.project::<_, MessageMeta>(pending) {
+        match reply.project::<_, MessageMeta>(&pending) {
             Ok(meta) if !retired.contains(&meta.id.get()) => {
                 if self.submission.bind_local_meta(meta).is_err() {
                     self.submission.unknown();

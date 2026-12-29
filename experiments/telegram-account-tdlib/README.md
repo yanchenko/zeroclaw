@@ -1,11 +1,14 @@
 # Synthetic TDLib account bridge experiment
 
 This independent, unpublished Rust package is a consumer of the exact generated
-TDLib 1.8.73 schema in [tdlib-native](https://github.com/yanchenko/tdlib-native/tree/9f6c37960c2709a31c260ed06ac9dd60882d7b56).
+TDLib 1.8.73 schema in [tdlib-native](https://github.com/yanchenko/tdlib-native/tree/fc54b92d1043edd8cf178a52c7e4c8fd8b9858f9).
 It consumes the actual opt-in ZeroClaw owner Channel, not another dispatcher.
 No root Cargo feature or lockfile resolves this unpublished Git dependency. TDLib's
 generated API retains BSL-1.0 provenance; the wrapper and this experiment have
-their own license notices.
+their own license notices. The pinned native response API consumes each
+one-shot reply and borrows the exact Pending key; a wrong key cannot orphan
+an unrelated outstanding request. Native owner slots still retire only after
+exact correlation.
 
 This stage retains synthetic generated identity and terminal-send fixtures.
 Incoming text now shares a narrow metadata predicate with an offline
