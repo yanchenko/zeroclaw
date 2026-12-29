@@ -331,6 +331,7 @@ libc = "0.2"
 
 [dev-dependencies]
 httparse = "=1.10.1"
+tokio-websockets = { version = "=0.13.3", default-features = false, features = ["client", "server", "ring"] }
 # Enables the runtime crate's test-only `ScopedToolRegistry::from_raw_for_test`
 # so channel test fixtures can mint the now-sealed `ChannelRuntimeContext`
 # tools registry. dev-dependency only: never enabled in the shipped channels lib.

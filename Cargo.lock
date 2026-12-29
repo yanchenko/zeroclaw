@@ -14720,6 +14720,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite 0.29.0",
  "tokio-util",
+ "tokio-websockets",
  "tokio-xmpp",
  "toml 1.1.2+spec-1.1.0",
  "url",

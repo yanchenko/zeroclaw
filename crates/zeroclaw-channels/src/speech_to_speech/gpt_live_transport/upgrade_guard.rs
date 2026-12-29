@@ -106,7 +106,7 @@ fn validate_header(raw: &[u8]) -> bool {
     upgrade && connection && accept
 }
 
-struct BoundedUpgradeIo<T> {
+pub(super) struct BoundedUpgradeIo<T> {
     inner: Option<T>,
     // Maximum 16 KiB retained until a complete validated response. The same
     // buffer preserves bytes read past the delimiter, bounded by that budget.
@@ -115,7 +115,7 @@ struct BoundedUpgradeIo<T> {
     delivered: usize,
 }
 impl<T> BoundedUpgradeIo<T> {
-    fn new(inner: T) -> Self {
+    pub(super) fn new(inner: T) -> Self {
         Self {
             inner: Some(inner),
             buffered: Vec::with_capacity(MAX_HEADER),
