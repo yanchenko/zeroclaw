@@ -747,6 +747,13 @@ impl Channel for PacedChannel {
         self.inner.supports_native_polls()
     }
 
+    async fn native_poll_readiness(
+        &self,
+        recipient: &str,
+    ) -> zeroclaw_api::channel::NativePollReadiness {
+        self.inner.native_poll_readiness(recipient).await
+    }
+
     async fn send_poll(&self, poll: &PollRequest) -> Result<()> {
         if !self.inner.supports_native_polls() {
             return self.inner.send_poll(poll).await;

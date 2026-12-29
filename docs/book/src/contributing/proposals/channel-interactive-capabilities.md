@@ -25,3 +25,37 @@ Cover default channel backwards compatibility, exact recipient and alias, curren
 ## Risks and alternatives
 
 Static capability lists drift and lack per-chat policy. Direct UI protocol overfits Telegram. Agent-driven arbitrary API calls create authority risks. Use existing catalog/readiness/Channel sources, allowlist typed operations, check route and authorization before act. Any cross-cutting boundary change follows upstream RFC rules.
+
+
+## First implementation slice
+
+The pinned branch does not yet contain upstream's proposed browser-first
+`capability_status` surface (#13643 is open). This branch adds only an
+owner-defined async `Channel::native_poll_readiness` probe and a transient
+current-turn projection alongside existing channel delivery metadata. It does
+not register a competing tool, capability ID, or catalog. Once #8367's surface
+lands, extend its typed query using this probe and the current turn's resolved
+channel instance; retain safe reason codes and distinguish tool policy from
+adapter evidence. No persistent cache. Each eligible turn may incur up to five seconds of owner-probe latency; this is a temporary projection until an on-demand status surface is available. A conversational poll on `telegram` or `telegram_account` is bound after modifying tool hooks to the host-owned alias and reply target of the resolved conversation after trusted inbound hooks, not the original pre-hook Bot API receipt. Missing or noncanonical Telegram account aliases yield unknown readiness and fail dispatch without guessing a singleton account; conflicting supplied destinations fail before dispatch. Generic explicit cross-delivery originating outside these conversations retains its pre-existing routing and is not covered by the current-conversation projection.
+
+The Telegram Bot API adapter obtains current account identity, exact chat and
+membership/permissions through bounded read-only GET semantics (POST requests
+to `getMe`, `getChat` and `getChatMember`). It conservatively requires a
+configured trusted group (or permitted DM peer) and denies unknown topic
+readiness: the Bot API cannot safely verify topic open/existence state through
+those probes. Bot account Premium is not applicable to polls. The platform's
+`sendPoll` remains final authority; it rechecks the owner probe inside the
+paced native send and checks the actual returned poll/chat identity. No
+ambiguous delivery replay. The first slice creates an anonymous native poll
+only; vote-triggered turns are rejected until correlated inbound handling is
+implemented. Native duration is not inferred from text-fallback duration.
+Other channels retain their prior behavior, with legacy static support stated
+as unverified for the conversation.
+
+The ordinary-user adapter is a **synthetic contract fixture only**; actual
+TDLib readiness requires a supported pinned schema, exact authenticated
+account/chat, current chat type/permissions and applicable account
+entitlements. The fixture exercises the existing PollTool and does not
+claim native transport or coverage for Premium dependent features, checklists,
+pinning, reactions, or correlated votes. These are follow-up owner probes
+rather than generic model access to native operations.

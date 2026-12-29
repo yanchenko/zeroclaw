@@ -3,7 +3,9 @@ use parking_lot::RwLock;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
-use zeroclaw_api::channel::{Channel, PollRequest, PollVoteReply, SendMessage};
+use zeroclaw_api::channel::{
+    Channel, NativePollReadiness, PollRequest, PollVoteReply, SendMessage,
+};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::policy::ToolOperation;
@@ -353,7 +355,21 @@ On ACP channels that advertise elicitation.form, the tool blocks until the user 
             }
         }
 
-        if channel.supports_native_polls() {
+        let readiness = channel.native_poll_readiness(&recipient_id).await;
+        if matches!(
+            readiness,
+            NativePollReadiness::Blocked | NativePollReadiness::Unknown
+        ) {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some("Native poll is blocked or readiness is unknown for this conversation; no fallback was sent.".into()),
+            });
+        }
+        if matches!(
+            readiness,
+            NativePollReadiness::Available | NativePollReadiness::LegacyImplemented
+        ) {
             let selectable_count = if multi_select {
                 u32::try_from(options.len()).unwrap_or(1)
             } else {
@@ -731,6 +747,92 @@ mod tests {
         ) -> anyhow::Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_user_fixture_refuses_unknown_or_revoked_conversation_readiness() {
+        struct OrdinaryFixture {
+            inner: NativePollChannel,
+            version_matches: std::sync::atomic::AtomicBool,
+            group_rights: std::sync::atomic::AtomicBool,
+        }
+        impl ::zeroclaw_api::attribution::Attributable for OrdinaryFixture {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Attributable::role(&self.inner)
+            }
+            fn alias(&self) -> &str {
+                ::zeroclaw_api::attribution::Attributable::alias(&self.inner)
+            }
+        }
+        #[async_trait]
+        impl Channel for OrdinaryFixture {
+            fn name(&self) -> &str {
+                self.inner.name()
+            }
+            fn supports_native_polls(&self) -> bool {
+                true
+            }
+            async fn native_poll_readiness(&self, recipient: &str) -> NativePollReadiness {
+                if !self
+                    .version_matches
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return NativePollReadiness::Unknown;
+                }
+                match recipient {
+                    "private:fixture" => NativePollReadiness::Blocked,
+                    "group:fixture"
+                        if self.group_rights.load(std::sync::atomic::Ordering::SeqCst) =>
+                    {
+                        NativePollReadiness::Available
+                    }
+                    _ => NativePollReadiness::Blocked,
+                }
+            }
+            async fn send_poll(&self, poll: &PollRequest) -> anyhow::Result<()> {
+                anyhow::ensure!(
+                    self.native_poll_readiness(&poll.recipient).await
+                        == NativePollReadiness::Available,
+                    "revoked"
+                );
+                self.inner.send_poll(poll).await
+            }
+            async fn send(&self, msg: &SendMessage) -> anyhow::Result<()> {
+                self.inner.send(msg).await
+            }
+            async fn listen(
+                &self,
+                tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+            ) -> anyhow::Result<()> {
+                self.inner.listen(tx).await
+            }
+        }
+        let channel = Arc::new(OrdinaryFixture {
+            inner: NativePollChannel::new("tdlib-fixture", false),
+            version_matches: std::sync::atomic::AtomicBool::new(true),
+            group_rights: std::sync::atomic::AtomicBool::new(true),
+        });
+        let tool = PollTool::new(
+            Arc::new(SecurityPolicy::default()),
+            make_channel_map(vec![channel.clone()]),
+        );
+        let args = |recipient| json!({"question":"Choose", "options":["A","B"], "channel":"tdlib-fixture","recipient":recipient});
+        assert!(!tool.execute(args("private:fixture")).await.unwrap().success);
+        assert!(tool.execute(args("group:fixture")).await.unwrap().success);
+        channel
+            .group_rights
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!tool.execute(args("group:fixture")).await.unwrap().success);
+        assert!(!tool.execute(args("group:other")).await.unwrap().success);
+        channel
+            .group_rights
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        channel
+            .version_matches
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!tool.execute(args("group:fixture")).await.unwrap().success);
+        assert_eq!(channel.inner.polls.read().len(), 1);
+        assert!(channel.inner.sent.read().is_empty());
     }
 
     #[tokio::test]

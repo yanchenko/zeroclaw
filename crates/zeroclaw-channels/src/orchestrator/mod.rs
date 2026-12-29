@@ -11717,7 +11717,55 @@ async fn process_channel_message_body(
     // The exact enriched content, so the post-loop strip finds this turn's
     // row even when the loop appended user-role rows after it.
     let mut outgoing_user_turn_composed_content: Option<String> = None;
-    let preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref());
+    let mut preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref());
+    // Live owner evidence belongs in the transient turn preamble, not the
+    // cached system prompt or persisted conversation. Scope to the resolved
+    // adapter and exact resolved conversation after trusted inbound hooks;
+    // never include account IDs. Telegram must not infer missing alias identity
+    // from the generic single-channel delivery fallback.
+    if channel_tool_available_for_turn(
+        callable_protocol_exposed,
+        ctx.tools_registry.as_ref(),
+        per_turn_excluded_tools,
+        "poll",
+    ) && let Some(channel) = target_channel.as_ref()
+    {
+        use zeroclaw_api::channel::NativePollReadiness;
+        let telegram_exact_route = !matches!(msg.channel.as_str(), "telegram" | "telegram_account")
+            || msg
+                .channel_alias
+                .as_deref()
+                .filter(|alias| !alias.trim().is_empty() && *alias == alias.trim())
+                .and_then(|alias| {
+                    ctx.channels_by_name
+                        .get(&format!("{}.{alias}", msg.channel))
+                })
+                .is_some_and(|exact| Arc::ptr_eq(exact, channel));
+        let readiness = if !telegram_exact_route {
+            NativePollReadiness::Unknown
+        } else if ctx
+            .security
+            .authorize_tool_operation(zeroclaw_config::policy::ToolOperation::Act, "poll")
+            .is_err()
+        {
+            NativePollReadiness::Blocked
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                channel.native_poll_readiness(&msg.reply_target),
+            )
+            .await
+            .unwrap_or(NativePollReadiness::Unknown)
+        };
+        let state = match readiness {
+            NativePollReadiness::Available => "available",
+            NativePollReadiness::LegacyImplemented => "implemented; conversation rights unverified",
+            NativePollReadiness::Unsupported => "unsupported (text fallback only)",
+            NativePollReadiness::Blocked => "blocked",
+            NativePollReadiness::Unknown => "unknown",
+        };
+        preamble.push_str(&format!("[conversation-capability] native_poll={state}; observation only, action permission and input are rechecked at execution.\n\n"));
+    }
     if let Some(last_turn) = history.last_mut()
         && last_turn.role == "user"
     {

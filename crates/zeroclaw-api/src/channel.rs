@@ -627,6 +627,22 @@ pub enum PollVoteReply {
     Direct,
 }
 
+/// On-demand evidence owned by the channel for one conversation. This is
+/// not a capability catalog or authorization to perform an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativePollReadiness {
+    /// The adapter can use its native poll path for this recipient now.
+    Available,
+    /// Legacy adapter has a native implementation but reports no per-chat evidence.
+    LegacyImplemented,
+    /// No native implementation for this recipient; text fallback is possible.
+    Unsupported,
+    /// The adapter cannot safely establish readiness.
+    Unknown,
+    /// The adapter knows the conversation or peer disallows the action.
+    Blocked,
+}
+
 /// A native poll to post in a chat.
 ///
 /// Channels that cannot post one report [`Channel::supports_native_polls`] as
@@ -1332,6 +1348,17 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// polls keeps whatever fallback the caller already had.
     fn supports_native_polls(&self) -> bool {
         false
+    }
+
+    /// Owner-derived readiness for an exact native destination. Legacy
+    /// adapters retain their existing capability behavior. Implementations
+    /// with dynamic permissions must also recheck inside `send_poll`.
+    async fn native_poll_readiness(&self, _recipient: &str) -> NativePollReadiness {
+        if self.supports_native_polls() {
+            NativePollReadiness::LegacyImplemented
+        } else {
+            NativePollReadiness::Unsupported
+        }
     }
 
     /// Whether `send` actually delivers a message OUTBOUND on this channel. Default
