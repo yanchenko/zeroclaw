@@ -5057,6 +5057,21 @@ impl zeroclaw_api::conversation_binding::ConversationBindingOwner for ChannelCon
     ) -> anyhow::Result<()> {
         append_bound_exchange(&self.ctx, self.served_key(binding)?, messages)
     }
+
+    fn append_atomic(
+        &self,
+        binding: &zeroclaw_api::conversation_binding::ConversationBinding,
+        messages: &[ChatMessage],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.ctx
+                .session_store
+                .as_ref()
+                .is_none_or(|store| store.append_exchange_is_atomic()),
+            "atomic conversation exchange unavailable"
+        );
+        self.append(binding, messages)
+    }
 }
 
 /// Return `retained_turns` with its last message's content replaced by

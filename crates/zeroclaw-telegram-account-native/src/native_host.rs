@@ -237,6 +237,7 @@ impl NativeAccountHost {
         self.registration.validate_config(config)?;
         Ok(super::tgcalls_engine::registered_gemini_voice(
             broker,
+            self.channel.clone(),
             alias.to_owned(),
             profile,
             workspace,

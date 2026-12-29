@@ -129,6 +129,7 @@ impl VoiceMediaPort for RegisteredBrokerPort {
 
 pub(super) fn registered_gemini_voice(
     broker: Arc<SpeechToSpeechChannel>,
+    account: Arc<zeroclaw_channels::telegram_account::TelegramAccountChannel>,
     alias: String,
     profile: SpeechToSpeechConfig,
     workspace: PathBuf,
@@ -169,6 +170,8 @@ pub(super) fn registered_gemini_voice(
             };
             let (endpoint, media) = admitted_call_media(alias.clone(), &lease.cancellation())?;
             let broker = broker.clone();
+            let account = account.clone();
+            let authority = lease.authority();
             // Enter only for the task spawn, not for native receive/FFI.
             // The broker reserves its exact listener before invoking connect,
             // and dropping media closes the native endpoint on provider error.
@@ -176,7 +179,12 @@ pub(super) fn registered_gemini_voice(
                 let _enter = runtime.enter();
                 let _task = ::zeroclaw_spawn::spawn!(async move {
                     let _ = broker
-                        .run_registered_media_session(media, move || Session::connect_once(config))
+                        .run_registered_native_media_session(
+                            media,
+                            move || Session::connect_once(config),
+                            account,
+                            authority,
+                        )
                         .await;
                 });
             }
