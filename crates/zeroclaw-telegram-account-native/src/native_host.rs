@@ -166,6 +166,60 @@ impl NativeAccountHost {
         }
     }
 
+    /// Explicitly register one actual owned Gemini media route. The caller
+    /// must authorize provider use/billing; a configured key alone is not
+    /// authorization. No provider connection occurs until accepted Ready.
+    #[cfg(feature = "native-calls")]
+    pub fn register_gemini_voice(
+        &mut self,
+        config: &Config,
+        alias: &str,
+        allow_provider: bool,
+    ) -> Result<VoiceEngineFactory> {
+        use zeroclaw_config::schema::{ModelKind, SpeechBackend};
+        ensure!(
+            allow_provider,
+            "explicit voice provider authorization required"
+        );
+        let profile = config
+            .channels
+            .speech_to_speech
+            .get(alias)
+            .filter(|profile| {
+                profile.enabled
+                    && profile.backend == SpeechBackend::GeminiLive
+                    && profile.model_kind == ModelKind::NativeAudio
+                    && profile
+                        .api_key
+                        .as_ref()
+                        .is_some_and(|key| !key.trim().is_empty())
+            })
+            .ok_or_else(|| anyhow!("explicit enabled Gemini native audio profile required"))?
+            .clone();
+        // The first native bridge is direct-only. Never silently bypass a
+        // configured proxy or fall back to a different provider.
+        ensure!(
+            !(config.proxy.enabled && config.proxy.has_any_proxy_url())
+                && !zeroclaw_config::schema::websocket_requires_proxy(
+                    "channel.speech_to_speech",
+                    "wss://generativelanguage.googleapis.com/"
+                ),
+            "native Gemini voice does not support configured proxy"
+        );
+        let workspace = config.agent_workspace_dir(self.registration.owner_agent());
+        // Reject an invalid configured persona before a call can be accepted.
+        zeroclaw_channels::speech_to_speech::resolve_persona(&profile, &workspace)?;
+        let broker = self.registration.register_owned_voice(alias)?;
+        self.registration.validate_config(config)?;
+        Ok(super::tgcalls_engine::registered_gemini_voice(
+            broker,
+            alias.to_owned(),
+            profile,
+            workspace,
+            Handle::current(),
+        ))
+    }
+
     /// Explicit activation. The trusted bootstrap closure executes on the
     /// dedicated native thread and must return one Native/client created on
     /// that thread, before consuming its Ready event. It owns native library
@@ -191,22 +245,28 @@ impl NativeAccountHost {
         .await
     }
     #[cfg(feature = "native-calls")]
-    pub async fn run_with_tgcalls<F, M>(
+    pub async fn run_with_tgcalls<F, R, M>(
         self,
         config: Config,
         bootstrap: F,
+        ready: R,
         media: M,
     ) -> Result<ShutdownStatus>
     where
         F: FnOnce() -> Result<(Native, ClientId)> + Send + 'static,
+        R: Fn() -> bool + Send + 'static,
         M: FnMut(
                 &zeroclaw_channels::telegram_account::NativeIncomingCallLease,
             ) -> Result<Box<dyn super::VoiceMediaPort>>
             + Send
             + 'static,
     {
-        self.run_with_voice(config, bootstrap, super::tgcalls_voice_factory(media))
-            .await
+        self.run_with_voice(
+            config,
+            bootstrap,
+            super::tgcalls_voice_factory(ready, media),
+        )
+        .await
     }
     pub async fn run_with_voice<F>(
         self,

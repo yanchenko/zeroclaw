@@ -1631,9 +1631,9 @@ async fn route_inbound_slot(
             }
             return;
         };
-        // Durable admission alone does not authorize work queued before
-        // revocation. Recheck directly before the modifying hook. Work already
-        // admitted to a hook cannot be retracted; runtime binding rechecks.
+        // Durable admission does not authorize queued work after revocation.
+        // Recheck exact account and owned speech routes before the modifying
+        // hook; work already handed to a hook cannot be recalled.
         if is_telegram_account_namespace(&turn.msg.channel) {
             let Some(receipt) = &turn.ingress_receipt else {
                 return;
@@ -1649,6 +1649,25 @@ async fn route_inbound_slot(
                 return;
             }
         }
+        if !speech_ingress_matches(&ctx, &turn.msg, turn.ingress_receipt.as_ref()) {
+            if let Some(receipt) = &turn.ingress_receipt {
+                receipt.control_returned("speech_route_changed").await;
+            }
+            return;
+        }
+        if let Some(receipt) = &turn.ingress_receipt
+            && receipt.strict_speech()
+            && !matches!(
+                receipt
+                    .channel
+                    .inbound_authority_current(&receipt.message)
+                    .await,
+                Ok(true)
+            )
+        {
+            receipt.control_returned("authority_revoked").await;
+            return;
+        }
         run_inbound_message_hook(&ctx, turn.msg).await
     };
     let Some(hooked) = hooked else {
@@ -1657,6 +1676,12 @@ async fn route_inbound_slot(
         }
         return;
     };
+    if !speech_ingress_matches(&ctx, &hooked, turn.ingress_receipt.as_ref()) {
+        if let Some(receipt) = &turn.ingress_receipt {
+            receipt.control_returned("speech_route_changed").await;
+        }
+        return;
+    }
     turn.msg = hooked;
 
     let routed_key = routed_conversation_key(&ctx, &turn.msg);
@@ -9764,6 +9789,10 @@ struct IngressReceipt {
     message: zeroclaw_api::channel::ChannelMessage,
 }
 impl IngressReceipt {
+    fn strict_speech(&self) -> bool {
+        is_speech_broker_channel(&self.message.channel)
+            && self.channel.requires_individual_ingress()
+    }
     async fn control_returned(&self, control: &str) {
         if let Err(error) = self
             .channel
@@ -9791,6 +9820,63 @@ impl IngressReceipt {
         Self { channel, message }
     }
 }
+/// Strict speech calls cannot acquire or change authority through a modifying hook.
+/// The admitted receipt is the source of the exact route identity; ordinary
+/// channels, including the existing Gemini broker, keep their hook routing semantics.
+fn speech_ingress_matches(
+    ctx: &ChannelRuntimeContext,
+    message: &ChannelMessage,
+    receipt: Option<&IngressReceipt>,
+) -> bool {
+    let source_strict = receipt.is_some_and(IngressReceipt::strict_speech);
+    let voice_target = is_speech_broker_channel(&message.channel);
+    let target = voice_target
+        .then(|| find_channel_for_message(&ctx.channels_by_name, message))
+        .flatten();
+    let target_strict = target.is_some_and(|channel| channel.requires_individual_ingress());
+    // Hooks run after initial dispatch routing. They cannot invent a bare,
+    // malformed or unregistered speech envelope even from legacy channels.
+    if voice_target && target.is_none() {
+        return false;
+    }
+    if !source_strict && !target_strict {
+        return true;
+    }
+    let Some(receipt) = receipt else {
+        return false;
+    };
+    let original = &receipt.message;
+    if !source_strict
+        || !target_strict
+        || original.id != message.id
+        || original.sender != message.sender
+        || original.channel != message.channel
+        || original.channel_alias != message.channel_alias
+        || original.reply_target != message.reply_target
+        || original.timestamp != message.timestamp
+        || !target.is_some_and(|channel| Arc::ptr_eq(channel, &receipt.channel))
+    {
+        return false;
+    }
+    // Per-delegation adapters authorize a plain, sender-scoped broker task,
+    // not an early dispatcher control or a hook-manufactured platform event.
+    message.explicitly_addressed
+        && !message.passive_context
+        && message.conversation_scope == zeroclaw_api::channel::ChannelConversationScope::Sender
+        && message.platform_sender_id.is_none()
+        && message.thread_ts.is_none()
+        && message.interruption_scope_id.is_none()
+        && message.attachments.is_empty()
+        && message.subject.is_none()
+        && message.internal_sop_event.is_none()
+        && message.references.is_empty()
+        && message.merged_message_ids.is_empty()
+        && !message.voice_origin
+        && !message.content.trim().is_empty()
+        && !is_stop_command(&message.content)
+        && parse_runtime_command(&message.channel, &message.content).is_none()
+}
+
 #[cfg(test)]
 async fn process_channel_message_with_delivery_id(
     ctx: Arc<ChannelRuntimeContext>,
@@ -9847,6 +9933,12 @@ async fn process_channel_message_with_ingress(
             admitted.control_returned("private_route_changed").await;
             return;
         }
+    }
+    if !speech_ingress_matches(&ctx, &msg, receipt.as_ref()) {
+        if let Some(receipt) = &receipt {
+            receipt.control_returned("speech_route_changed").await;
+        }
+        return;
     }
     if let Some(receipt) = &receipt {
         let history_key = runtime_conversation_history_key(ctx.as_ref(), &msg);
@@ -11835,7 +11927,54 @@ async fn process_channel_message_body(
     // The exact enriched content, so the post-loop strip finds this turn's
     // row even when the loop appended user-role rows after it.
     let mut outgoing_user_turn_composed_content: Option<String> = None;
-    let preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref());
+    let mut preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref());
+    // Live owner evidence belongs in the transient turn preamble, not the
+    // cached system prompt or persisted conversation. Scope to the resolved
+    // adapter and exact resolved conversation after trusted inbound hooks;
+    // never include account IDs. Telegram must not infer missing alias identity
+    // from the generic single-channel delivery fallback.
+    if channel_tool_available_for_turn(
+        callable_protocol_exposed,
+        ctx.tools_registry.as_ref(),
+        per_turn_excluded_tools,
+        "poll",
+    ) && let Some(channel) = target_channel.as_ref()
+    {
+        use zeroclaw_api::channel::NativePollReadiness;
+        let telegram_exact_route = !matches!(msg.channel.as_str(), "telegram" | "telegram_account")
+            || msg
+                .channel_alias
+                .as_deref()
+                .filter(|alias| !alias.trim().is_empty() && *alias == alias.trim())
+                .and_then(|alias| {
+                    ctx.channels_by_name
+                        .get(&format!("{}.{alias}", msg.channel))
+                })
+                .is_some_and(|exact| Arc::ptr_eq(exact, channel));
+        let readiness = if !telegram_exact_route {
+            NativePollReadiness::Unknown
+        } else if ctx
+            .security
+            .authorize_tool_operation(zeroclaw_config::policy::ToolOperation::Act, "poll")
+            .is_err()
+        {
+            NativePollReadiness::Blocked
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                channel.native_poll_readiness(&msg.reply_target),
+            )
+            .await
+            .unwrap_or(NativePollReadiness::Unknown)
+        };
+        let state = match readiness {
+            NativePollReadiness::Available => "available",
+            NativePollReadiness::Unsupported => "unsupported (text fallback only)",
+            NativePollReadiness::Blocked => "blocked",
+            NativePollReadiness::Unknown => "unknown",
+        };
+        preamble.push_str(&format!("[conversation-capability] native_poll={state}; observation only, action permission and input are rechecked at execution.\n\n"));
+    }
     if let Some(last_turn) = history.last_mut()
         && last_turn.role == "user"
     {
@@ -14776,35 +14915,34 @@ async fn run_message_dispatch_loop_until_cancelled(
             .or_else(|| router.by_agent.values().next().cloned());
         let private = is_telegram_account_namespace(&msg.channel);
         let mut ingress_receipt = None;
-        let ingress_ctx = if private {
-            if !telegram_account_plain_message(&msg) {
+        let resolved_owner = router.resolve(&msg);
+        if private || is_speech_broker_channel(&msg.channel) {
+            if private && !telegram_account_plain_message(&msg) {
                 continue;
             }
-            // A strict account cannot borrow an unowned route or a fallback
-            // context. The owner map and exact composite registry are the
-            // existing authoritative routing surfaces.
-            let Some(ctx) = router.resolve(&msg) else {
+            // Strict accounts and owned speech brokers cannot borrow unowned
+            // routes or fallback contexts. Preserve exact owner/Arc checks.
+            let Some(ctx) = resolved_owner.as_ref() else {
                 continue;
             };
-            let key = channel_key_for_message(&msg);
-            if router.owner_by_channel_key.get(&key).map(String::as_str)
-                != Some(ctx.agent_alias.as_str())
-            {
-                continue;
-            }
             let Some(channel) = find_channel_for_message(&ctx.channels_by_name, &msg) else {
                 continue;
             };
-            if gate_ctx.as_ref().is_some_and(|global| {
-                !find_channel_for_message(&global.channels_by_name, &msg)
-                    .is_some_and(|candidate| Arc::ptr_eq(candidate, channel))
-            }) {
+            if (private || channel.requires_individual_ingress())
+                && (router
+                    .owner_by_channel_key
+                    .get(&channel_key_for_message(&msg))
+                    .map(String::as_str)
+                    != Some(ctx.agent_alias.as_str())
+                    || gate_ctx.as_ref().is_some_and(|global| {
+                        !find_channel_for_message(&global.channels_by_name, &msg)
+                            .is_some_and(|candidate| Arc::ptr_eq(candidate, channel))
+                    }))
+            {
                 continue;
             }
-            Some(ctx)
-        } else {
-            router.resolve(&msg).or_else(|| gate_ctx.clone())
-        };
+        }
+        let ingress_ctx = resolved_owner.or_else(|| gate_ctx.clone());
         if let Some(ctx) = ingress_ctx
             && let Some(channel) = find_channel_for_message(&ctx.channels_by_name, &msg).cloned()
         {
@@ -14819,6 +14957,9 @@ async fn run_message_dispatch_loop_until_cancelled(
                 }
             }
         }
+        let strict_voice = ingress_receipt
+            .as_ref()
+            .is_some_and(IngressReceipt::strict_speech);
         // Gate answers (button-click markers / `approve <ref>` text replies)
         // resolve a PARKED run and must never start one, so they are consumed
         // BEFORE agent ownership lookup. A configured approval route may be
@@ -14828,6 +14969,7 @@ async fn run_message_dispatch_loop_until_cancelled(
         // Guarded here, not in the worker: these paths answer and cancel before
         // the worker runs. The worker still records the passive turn.
         if !private
+            && !strict_voice
             && !msg.passive_context
             && let Some(gate_ctx) = gate_ctx
         {
@@ -14882,7 +15024,11 @@ async fn run_message_dispatch_loop_until_cancelled(
         // Gate answers were already considered against the global approval
         // channel registry above. The remaining path only dispatches events and
         // ordinary messages to an agent-owned runtime.
-        if !private && !msg.passive_context && dispatch_channel_sop_event(&router, &msg).await {
+        if !private
+            && !strict_voice
+            && !msg.passive_context
+            && dispatch_channel_sop_event(&router, &msg).await
+        {
             if let Some(receipt) = &ingress_receipt {
                 receipt.control_returned("event").await;
             }
@@ -14895,7 +15041,11 @@ async fn run_message_dispatch_loop_until_cancelled(
         // each cancelled turn removes its own entry when it releases.
         // A passive observation carries no turn of its own and must not cancel
         // the sender's live turns or answer in the room.
-        if !private && msg.channel != "cli" && !msg.passive_context && is_stop_command(&msg.content)
+        if !private
+            && !strict_voice
+            && msg.channel != "cli"
+            && !msg.passive_context
+            && is_stop_command(&msg.content)
         {
             let scope_key = runtime_interruption_scope_key(ctx.as_ref(), &msg);
             let states = {
@@ -16830,6 +16980,8 @@ pub struct NativeAccountRegistration {
     channel: Arc<crate::telegram_account::TelegramAccountChannel>,
     projection: ChannelMessage,
     agent: String,
+    #[cfg(feature = "channel-speech-to-speech")]
+    owned_voice: Option<Arc<crate::speech_to_speech::SpeechToSpeechChannel>>,
 }
 #[cfg(not(any(test, feature = "channel-telegram-account")))]
 struct NativeAccountRegistration;
@@ -16845,7 +16997,56 @@ impl NativeAccountRegistration {
             channel,
             projection,
             agent,
+            #[cfg(feature = "channel-speech-to-speech")]
+            owned_voice: None,
         })
+    }
+
+    /// Construct the exact owned broker on the same registration. It cannot
+    /// be supplied by a second legacy factory or route a different agent.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub fn register_owned_voice(
+        &mut self,
+        alias: &str,
+    ) -> Result<Arc<crate::speech_to_speech::SpeechToSpeechChannel>> {
+        anyhow::ensure!(
+            self.owned_voice.is_none()
+                && !alias.is_empty()
+                && alias.len() <= 64
+                && alias
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "native account voice alias invalid or already registered"
+        );
+        let channel = Arc::new(crate::speech_to_speech::SpeechToSpeechChannel::new_owned(
+            alias,
+            self.agent.clone(),
+        )?);
+        self.owned_voice = Some(channel.clone());
+        Ok(channel)
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub fn owner_agent(&self) -> &str {
+        &self.agent
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub fn validate_config(&self, config: &Config) -> Result<()> {
+        self.validate(config, &enabled_agent_aliases(config))
+    }
+
+    fn voice_alias(&self) -> Option<&str> {
+        #[cfg(feature = "channel-speech-to-speech")]
+        {
+            self.owned_voice
+                .as_ref()
+                .map(|voice| zeroclaw_api::attribution::Attributable::alias(voice.as_ref()))
+        }
+        #[cfg(not(feature = "channel-speech-to-speech"))]
+        {
+            None
+        }
     }
 
     fn key(&self) -> String {
@@ -16863,6 +17064,23 @@ impl NativeAccountRegistration {
             "native account owner agent not enabled"
         );
         let key = self.key();
+        let voice_key = self
+            .voice_alias()
+            .map(|alias| format!("speech_to_speech.{alias}"));
+        let mut voice_owner_count = 0;
+        if let Some(alias) = self.voice_alias() {
+            anyhow::ensure!(
+                config
+                    .channels
+                    .speech_to_speech
+                    .get(alias)
+                    .is_some_and(|voice| {
+                        voice.enabled
+                            && voice.backend == zeroclaw_config::schema::SpeechBackend::GeminiLive
+                    }),
+                "native account owned voice requires enabled Gemini profile"
+            );
+        }
         // A declared exact route must agree with the explicit registration.
         // Reject alternate private aliases/namespace ownership, not a
         // legacy fallback inferred from configurations with no bindings.
@@ -16880,8 +17098,22 @@ impl NativeAccountRegistration {
                         "native account configured owner collision"
                     );
                 }
+                if voice_key.as_deref() == Some(route) {
+                    anyhow::ensure!(owner == &self.agent, "native account voice owner collision");
+                    voice_owner_count += 1;
+                }
+                if voice_key.is_some() {
+                    anyhow::ensure!(
+                        route != "speech_to_speech",
+                        "native account bare voice collision"
+                    );
+                }
             }
         }
+        anyhow::ensure!(
+            voice_key.is_none() || voice_owner_count == 1,
+            "native account voice owner absent or ambiguous"
+        );
         Ok(())
     }
 
@@ -16904,6 +17136,23 @@ impl NativeAccountRegistration {
             ),
             channel,
         });
+        #[cfg(feature = "channel-speech-to-speech")]
+        if let Some(voice) = &self.owned_voice {
+            let alias = zeroclaw_api::attribution::Attributable::alias(voice.as_ref());
+            anyhow::ensure!(
+                !channels.iter().any(|channel| {
+                    channel.channel.name() == "speech_to_speech"
+                        && channel.alias.as_deref() == Some(alias)
+                }),
+                "native account voice registration collision"
+            );
+            let channel: Arc<dyn Channel> = voice.clone();
+            channels.push(ConfiguredChannel {
+                display_name: "Speech-to-Speech",
+                alias: Some(alias.to_string()),
+                channel,
+            });
+        }
         Ok(())
     }
 
@@ -16930,6 +17179,24 @@ impl NativeAccountRegistration {
             .await?;
         owners.retain(|route, _| !is_telegram_account_namespace(route));
         owners.insert(key, self.agent.clone());
+        #[cfg(feature = "channel-speech-to-speech")]
+        if let Some(voice) = &self.owned_voice {
+            let alias = zeroclaw_api::attribution::Attributable::alias(voice.as_ref());
+            let key = format!("speech_to_speech.{alias}");
+            let exact: Arc<dyn Channel> = voice.clone();
+            anyhow::ensure!(
+                ctx.channels_by_name
+                    .get(&key)
+                    .is_some_and(|ch| Arc::ptr_eq(ch, &exact))
+                    && !ctx
+                        .channels_by_name
+                        .get("speech_to_speech")
+                        .is_some_and(|ch| Arc::ptr_eq(ch, &exact)),
+                "native account voice registry mismatch"
+            );
+            owners.insert(key, self.agent.clone());
+            owners.remove("speech_to_speech");
+        }
         Ok(())
     }
 }
@@ -17003,7 +17270,9 @@ fn configured_channel_map(configured: &[ConfiguredChannel]) -> HashMap<String, A
         let name = cc.channel.name();
         let composite = composite_channel_key(name, cc.alias.as_deref());
         map.insert(composite, Arc::clone(&cc.channel));
-        if !is_telegram_account_namespace(name) && name_counts.get(name).copied().unwrap_or(0) == 1
+        if !is_telegram_account_namespace(name)
+            && !(is_speech_broker_channel(name) && cc.channel.requires_individual_ingress())
+            && name_counts.get(name).copied().unwrap_or(0) == 1
         {
             map.entry(name.to_string())
                 .or_insert_with(|| Arc::clone(&cc.channel));
@@ -17025,6 +17294,14 @@ fn publish_cron_channel_registry(
     (registry, lease)
 }
 
+// Voice broker envelopes always carry an exact configured alias. Neither
+// a room qualifier nor a composite registry key is an inbound channel name.
+fn is_speech_broker_channel(channel: &str) -> bool {
+    channel == "speech_to_speech"
+        || channel.starts_with("speech_to_speech:")
+        || channel.starts_with("speech_to_speech.")
+}
+
 fn find_channel_for_message<'a>(
     channels: &'a HashMap<String, Arc<dyn Channel>>,
     msg: &zeroclaw_api::channel::ChannelMessage,
@@ -17040,6 +17317,16 @@ fn find_channel_for_message<'a>(
                 && channel.alias() == alias
                 && channel.requires_individual_ingress()
         });
+    }
+    if is_speech_broker_channel(&msg.channel) {
+        if msg.channel != "speech_to_speech" {
+            return None;
+        }
+        let alias = msg.channel_alias.as_deref().filter(|s| !s.is_empty())?;
+        let key = format!("speech_to_speech.{alias}");
+        return channels
+            .get(&key)
+            .filter(|ch| ch.name() == "speech_to_speech" && ch.alias() == alias);
     }
     if let Some(alias) = msg.channel_alias.as_deref().filter(|s| !s.is_empty()) {
         let composite = format!("{}.{alias}", msg.channel);
@@ -17601,6 +17888,7 @@ fn collect_configured_channels(
         sop_engine,
         sop_audit,
         sop_driver_sink,
+        None,
     )
 }
 
@@ -17613,7 +17901,9 @@ fn collect_configured_channels_with_authority(
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
+    reserved_speech_alias: Option<&str>,
 ) -> Vec<ConfiguredChannel> {
+    let _ = reserved_speech_alias;
     let _ = authority;
     let _ = matrix_skip_context;
     let _ = tool_specs;
@@ -19385,10 +19675,27 @@ fn collect_configured_channels_with_authority(
 
     #[cfg(feature = "channel-speech-to-speech")]
     for (alias, s2s) in &config.channels.speech_to_speech {
+        if reserved_speech_alias == Some(alias.as_str()) {
+            continue;
+        }
         if !active_channel_aliases.contains(&format!("speech_to_speech.{alias}")) {
             continue;
         }
         if !s2s.enabled {
+            continue;
+        }
+        // Until the authorized GPT Live transport is attached, fail closed.
+        // An explicit GPT Live selection must never instantiate Gemini.
+        if s2s.backend != zeroclaw_config::schema::SpeechBackend::GeminiLive {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "alias": alias,
+                        "capability": format!("{:?}", s2s.gpt_live_capability()),
+                    })),
+                "GPT Live transport is not active; no Gemini fallback"
+            );
             continue;
         }
         channels.push(ConfiguredChannel {
@@ -20691,6 +20998,12 @@ async fn start_channels_with_registration(
                 );
             }
 
+            #[cfg(any(test, feature = "channel-telegram-account"))]
+            let reserved_speech_alias = native_account
+                .as_ref()
+                .and_then(NativeAccountRegistration::voice_alias);
+            #[cfg(not(any(test, feature = "channel-telegram-account")))]
+            let reserved_speech_alias = None;
             let mut configured_channels: Vec<ConfiguredChannel> =
                 collect_configured_channels_with_authority(
                     &config_arc,
@@ -20702,6 +21015,7 @@ async fn start_channels_with_registration(
                     sop_engine.clone(),
                     sop_audit.clone(),
                     sop_driver_sink.clone(),
+                    reserved_speech_alias,
                 );
 
             #[cfg(feature = "channel-nostr")]
@@ -24558,6 +24872,8 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(feature = "channel-speech-to-speech")]
+    mod gpt_live_integration;
     #[test]
     fn turn_delta_boundary_preserves_inbound_equal_to_generated_prompt() {
         let history = vec![
@@ -27704,6 +28020,124 @@ temperature = 0.3
 
         assert!(target.is_none());
         assert!(!prompt.contains("addressable handle on this channel"));
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[test]
+    fn gpt_live_route_requires_exact_registered_speech_alias() {
+        let gemini: Arc<dyn Channel> = Arc::new(
+            crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
+        );
+        let channels = HashMap::from([
+            ("speech_to_speech".into(), gemini.clone()),
+            ("speech_to_speech.gemini".into(), gemini.clone()),
+            // A malformed alias map must not authenticate another route.
+            ("speech_to_speech.wrong".into(), gemini.clone()),
+        ]);
+        let exact = channel_message("speech_to_speech", Some("gemini"));
+        assert!(Arc::ptr_eq(
+            find_channel_for_message(&channels, &exact).unwrap(),
+            &gemini
+        ));
+        for message in [
+            channel_message("speech_to_speech", Some("gpt-disabled")),
+            channel_message("speech_to_speech", Some("wrong")),
+            channel_message("speech_to_speech", None),
+            channel_message("speech_to_speech", Some("")),
+            channel_message("speech_to_speech:qualifier", Some("gpt-disabled")),
+        ] {
+            assert!(
+                find_channel_for_message(&channels, &message).is_none(),
+                "missing/malformed voice alias resolved to another channel"
+            );
+        }
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn gpt_live_missing_speech_alias_never_reaches_legacy_single_agent() {
+        let gemini: Arc<dyn Channel> = Arc::new(
+            crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
+        );
+        let provider = Arc::new(ContentRecordingProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            gemini.clone(),
+            provider.clone(),
+            Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        Arc::get_mut(&mut ctx).unwrap().channels_by_name = Arc::new(HashMap::from([
+            ("speech_to_speech".into(), gemini.clone()),
+            ("speech_to_speech.gemini".into(), gemini),
+        ]));
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let mut message = channel_message("speech_to_speech", Some("gpt-disabled"));
+        message.explicitly_addressed = true;
+        message.content = "unexpected synthetic voice ingress".into();
+        tx.send(message).await.unwrap();
+        drop(tx);
+        run_message_dispatch_loop(rx, AgentRouter::single(ctx), 1).await;
+        assert!(
+            provider.seen.lock().unwrap().is_empty(),
+            "unregistered voice alias reached the model"
+        );
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[test]
+    fn gpt_live_dot_qualified_channel_is_not_an_envelope() {
+        let gemini: Arc<dyn Channel> = Arc::new(
+            crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
+        );
+        let channels = HashMap::from([
+            ("speech_to_speech.gemini".into(), gemini.clone()),
+            ("speech_to_speech".into(), gemini),
+        ]);
+        for alias in [None, Some(""), Some("gemini")] {
+            let message = channel_message("speech_to_speech.gemini", alias);
+            assert!(
+                find_channel_for_message(&channels, &message).is_none(),
+                "composite registry key accepted as inbound channel name"
+            );
+        }
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn gpt_live_dot_qualified_channel_never_reaches_legacy_single_agent() {
+        let gemini: Arc<dyn Channel> = Arc::new(
+            crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
+        );
+        let provider = Arc::new(ContentRecordingProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            gemini.clone(),
+            provider.clone(),
+            Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        Arc::get_mut(&mut ctx).unwrap().channels_by_name = Arc::new(HashMap::from([
+            ("speech_to_speech".into(), gemini.clone()),
+            ("speech_to_speech.gemini".into(), gemini),
+        ]));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut message = channel_message("speech_to_speech.gemini", None);
+        message.explicitly_addressed = true;
+        message.content = "unexpected synthetic composite voice ingress".into();
+        tx.send(message).await.unwrap();
+        drop(tx);
+        run_message_dispatch_loop(rx, AgentRouter::single(ctx), 1).await;
+        assert!(
+            provider.seen.lock().unwrap().is_empty(),
+            "composite voice channel reached the model"
+        );
     }
 
     #[test]
@@ -35973,6 +36407,207 @@ runtime_profile = "hinted"
         }
         fn alias(&self) -> &str {
             "SessionsCurrentModelProvider"
+        }
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    async fn telegram_poll_inbound_to_native_boundary_and_denied_routes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_json, method, path_regex},
+        };
+
+        struct PollProvider {
+            allowed: Arc<AtomicBool>,
+            revoke: bool,
+            cross_route: bool,
+            seen_readiness: AtomicBool,
+            seen_result: AtomicBool,
+        }
+        impl zeroclaw_api::attribution::Attributable for PollProvider {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                DummyModelProvider.role()
+            }
+            fn alias(&self) -> &str {
+                "poll-boundary-fixture"
+            }
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for PollProvider {
+            async fn chat_with_system(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &str,
+                _: Option<f64>,
+            ) -> anyhow::Result<String> {
+                anyhow::bail!("poll boundary fixture requires conversation history")
+            }
+            async fn chat_with_history(
+                &self,
+                messages: &[ChatMessage],
+                _: &str,
+                _: Option<f64>,
+            ) -> anyhow::Result<String> {
+                if let Some(result) = messages
+                    .iter()
+                    .find(|msg| msg.role == "user" && msg.content.contains("[Tool results]"))
+                {
+                    let expected = if self.cross_route || self.revoke {
+                        "no fallback was sent"
+                    } else {
+                        "Native poll created"
+                    };
+                    let observed = result.content.contains(expected)
+                        || (self.cross_route
+                            && result.content.contains("exact current conversation"));
+                    self.seen_result.store(observed, Ordering::SeqCst);
+                    return Ok("Poll request processed.".into());
+                }
+                self.seen_readiness.store(
+                    messages.iter().any(|msg| {
+                        msg.content
+                            .contains("[conversation-capability] native_poll=available")
+                    }),
+                    Ordering::SeqCst,
+                );
+                if self.revoke {
+                    self.allowed.store(false, Ordering::SeqCst);
+                }
+                let mut args = serde_json::json!({"question":"Choose", "options":["A","B"]});
+                if self.cross_route {
+                    args["channel"] = serde_json::json!("telegram.other");
+                }
+                Ok(format!(
+                    "<tool_call>\n{}\n</tool_call>",
+                    serde_json::json!({"name":"poll","arguments":args})
+                ))
+            }
+        }
+        for (revoke, cross_route) in [(false, false), (false, true), (true, false)] {
+            let server = MockServer::start().await;
+            let allowed = Arc::new(AtomicBool::new(true));
+            let permission = allowed.clone();
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/getMe$"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}}),
+                    ),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/getChat$"))
+                .and(body_json(serde_json::json!({"chat_id":-100123})))
+                .respond_with(move |_: &wiremock::Request| ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":{"id":-100123,"type":"supergroup","permissions":{"can_send_polls":permission.load(Ordering::SeqCst)}}}))).mount(&server).await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/getChatMember$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok":true,"result":{"status":"member","user":{"id":99}}}),
+                ))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/sendPoll$"))
+                .and(body_json(serde_json::json!({"chat_id":-100123,"question":"Choose","options":[{"text":"A"},{"text":"B"}],"allows_multiple_answers":false,"is_anonymous":true})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":{"chat":{"id":-100123},"poll":{"id":"fixture-poll"}}})))
+                .expect(if revoke || cross_route {0} else {1}).mount(&server).await;
+            Mock::given(method("POST"))
+                .and(path_regex(
+                    r"/bot[^/]+/(sendMessage|sendChatAction|setMessageReaction)$",
+                ))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"ok":true,"result":{"message_id":1}})),
+                )
+                .mount(&server)
+                .await;
+            let telegram = Arc::new(
+                crate::telegram::TelegramChannel::new(
+                    "fixture-token".into(),
+                    "fixture",
+                    Arc::new(|| vec!["*".into()]),
+                    false,
+                )
+                .with_api_base(server.uri())
+                .with_ack_reactions(false)
+                .with_trusted_group_resolver(Arc::new(|| vec!["-100123".into()])),
+            );
+            let message = telegram.parse_poll_boundary_fixture(&serde_json::json!({"message":{"message_id":8,"chat":{"id":-100123,"type":"supergroup"},"from":{"id":11,"username":"test_user"},"text":"Ask a poll"}})).expect("authorized inbound Telegram update");
+            assert_eq!(message.channel_alias.as_deref(), Some("fixture"));
+            assert_eq!(message.reply_target, "-100123");
+            let config = zeroclaw_config::schema::TelegramConfig {
+                reply_min_interval_secs: 1,
+                ..Default::default()
+            };
+            let paced = crate::paced_channel::PacedChannel::wrap(telegram, &config);
+            let other: Arc<dyn Channel> = Arc::new(
+                crate::telegram::TelegramChannel::new(
+                    "other-fixture-token".into(),
+                    "other",
+                    Arc::new(|| vec!["*".into()]),
+                    false,
+                )
+                .with_api_base(server.uri())
+                .with_trusted_group_resolver(Arc::new(|| vec!["-100123".into()])),
+            );
+            let map = HashMap::from([
+                ("telegram.fixture".to_string(), paced.clone()),
+                ("telegram.other".to_string(), other),
+            ]);
+            let security = Arc::new(SecurityPolicy::default());
+            let poll = Box::new(tools::PollTool::new(
+                security.clone(),
+                Arc::new(parking_lot::RwLock::new(map.clone())),
+            ));
+            let provider = Arc::new(PollProvider {
+                allowed,
+                revoke,
+                cross_route,
+                seen_readiness: AtomicBool::new(false),
+                seen_result: AtomicBool::new(false),
+            });
+            let mut ctx = telegram_voice_delivery_ctx(paced, provider.clone(), vec![poll]);
+            let inner = Arc::get_mut(&mut ctx).unwrap();
+            inner.channels_by_name = Arc::new(map);
+            inner.security = security;
+            inner.ack_reactions = false;
+            inner.show_tool_calls = false;
+            // The shared fixture's placeholder prompt does not expose a tool
+            // protocol. Build the real text-tool instructions, as daemon
+            // startup does for a non-native provider.
+            Arc::make_mut(&mut inner.system_prompt)
+                .push_str(&build_tool_instructions(inner.tools_registry.as_ref()));
+            assert!(text_tool_protocol_advertised(&inner.system_prompt));
+            process_channel_message(ctx, message, CancellationToken::new()).await;
+            let requests = server.received_requests().await.unwrap();
+            let api_methods = requests
+                .iter()
+                .map(|r| r.url.path().rsplit('/').next())
+                .collect::<Vec<_>>();
+            assert!(
+                provider.seen_readiness.load(Ordering::SeqCst),
+                "model must observe live scoped readiness; fixture API methods: {api_methods:?}"
+            );
+            assert!(
+                provider.seen_result.load(Ordering::SeqCst),
+                "model must receive the actual native success or denied result"
+            );
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.url.path().ends_with("/sendPoll"))
+                    .count(),
+                if revoke || cross_route { 0 } else { 1 }
+            );
+            assert!(
+                !requests
+                    .iter()
+                    .filter(|r| r.url.path().ends_with("/sendMessage"))
+                    .any(|r| String::from_utf8_lossy(&r.body).contains("Choose")),
+                "no numbered-text fallback"
+            );
         }
     }
 
@@ -62231,6 +62866,43 @@ This is an example JSON object for profile settings."#;
             map.contains_key("speech_to_speech.desk"),
             "enabled Speech-to-Speech alias must be collected into the channel map"
         );
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[test]
+    fn gpt_live_configured_alias_never_falls_back_to_gemini() {
+        use zeroclaw_config::schema::{GptLiveAuth, SpeechBackend, SpeechToSpeechConfig};
+        let mut config = Config::default();
+        config.channels.speech_to_speech.insert(
+            "gemini".into(),
+            SpeechToSpeechConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        for (alias, auth) in [
+            ("gpt_disabled", GptLiveAuth::Disabled),
+            ("gpt_subscription", GptLiveAuth::ChatGptPlan),
+            ("gpt_project", GptLiveAuth::ProjectApi),
+        ] {
+            config.channels.speech_to_speech.insert(
+                alias.into(),
+                SpeechToSpeechConfig {
+                    enabled: true,
+                    backend: SpeechBackend::GptLive,
+                    gpt_live_auth: auth,
+                    gpt_live_allow_paid_project_api: true,
+                    api_key: Some("synthetic-fixture".into()),
+                    model: "gpt-live-1.2".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let map = build_channel_map(&config);
+        assert!(map.contains_key("speech_to_speech.gemini"));
+        for alias in ["gpt_disabled", "gpt_subscription", "gpt_project"] {
+            assert!(!map.contains_key(&format!("speech_to_speech.{alias}")));
+        }
     }
 
     #[cfg(feature = "channel-voice-call")]

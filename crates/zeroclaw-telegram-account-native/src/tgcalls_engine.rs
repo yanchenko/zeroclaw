@@ -1,10 +1,26 @@
 //! Explicit local tgcalls adapter. No native shim download or default link.
 use super::{VoiceEngine, VoiceEngineFactory, VoiceReady, call_wire::VOICE_VERSION};
 use anyhow::{Result, anyhow, ensure};
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tgcalls_native::{Call, Config, PcmFrame, RtcServer, State};
 use tokio_util::sync::CancellationToken;
-use zeroclaw_channels::telegram_account::NativeIncomingCallLease;
+use zeroclaw_channels::{
+    speech_to_speech::{
+        SpeechToSpeechChannel, build_broker_setup,
+        media::{
+            admitted_call_media,
+            pcm48k::{CaptureDisposition, Pcm48kBridge},
+        },
+        resolve_persona,
+    },
+    telegram_account::NativeIncomingCallLease,
+};
+use zeroclaw_config::schema::SpeechToSpeechConfig;
+use zeroclaw_gemini_live::session::{ClientConfig, Session};
 
 const FRAME: Duration = Duration::from_millis(10);
 const CAPTURE_FRESHNESS: Duration = Duration::from_millis(20);
@@ -14,6 +30,19 @@ fn capture_deadline(pop_started: Instant, queue_age: Duration) -> Result<Instant
         .checked_sub(queue_age)
         .and_then(|remaining| pop_started.checked_add(remaining))
         .ok_or_else(|| anyhow!("native capture freshness invalid"))
+}
+
+/// Try-lock contention is not evidence of an interruption. A definite
+/// changed epoch, however, cannot be repaired by this native queue API.
+fn current_playback_epoch(previous: Option<u64>, current: Option<u64>) -> Result<Option<u64>> {
+    let Some(epoch) = current else {
+        return Ok(None);
+    };
+    ensure!(
+        previous.is_none_or(|old| old == epoch),
+        "native voice playback epoch changed"
+    );
+    Ok(Some(epoch))
 }
 
 /// Exact admitted media endpoint adapter. The existing speech broker's
@@ -34,34 +63,130 @@ pub trait VoiceMediaPort {
 /// Trusted connector constructs the exact owned broker media port only once
 /// Ready and accepted lease checks have completed. It never receives keys
 /// or server passwords. The native engine remains on this dedicated thread.
-pub fn tgcalls_voice_factory<F>(mut media: F) -> VoiceEngineFactory
+pub fn tgcalls_voice_factory<R, F>(ready: R, mut media: F) -> VoiceEngineFactory
 where
+    R: Fn() -> bool + Send + 'static,
     F: FnMut(&NativeIncomingCallLease) -> Result<Box<dyn VoiceMediaPort>> + Send + 'static,
 {
-    Box::new(move |ready, lease| -> Result<Box<dyn VoiceEngine>> {
+    VoiceEngineFactory::new(ready, move |ready, lease| -> Result<Box<dyn VoiceEngine>> {
         ensure!(
             !lease.cancellation().is_cancelled(),
             "native voice lease revoked"
         );
-        let mut port = media(lease)?;
-        match TgCallsEngine::create_call(ready, lease, port.as_mut()) {
-            Ok(call) => Ok(Box::new(TgCallsEngine {
-                call,
-                port,
-                cancel: lease.cancellation(),
-                next: Instant::now(),
-                tick: 0,
-                epoch: None,
-                capture_sequence: None,
-                stopped: false,
-            })),
+        // Do not start the provider if the actual native engine cannot be made.
+        let mut call = TgCallsEngine::create_call(ready, lease)?;
+        let port = match media(lease) {
+            Ok(port) => port,
             Err(error) => {
-                port.close();
-                Err(error)
+                let _ = call.stop(Duration::from_secs(2));
+                return Err(error);
             }
-        }
+        };
+        Ok(Box::new(TgCallsEngine {
+            call,
+            port,
+            cancel: lease.cancellation(),
+            next: Instant::now(),
+            tick: 0,
+            epoch: None,
+            capture_sequence: None,
+            stopped: false,
+        }))
     })
 }
+/// The transport uses the exact owned speech channel and its existing
+/// supervised dispatcher, not a second agent loop or arbitrary Sender.
+struct RegisteredBrokerPort {
+    bridge: Pcm48kBridge,
+}
+impl VoiceMediaPort for RegisteredBrokerPort {
+    fn capture_remote(&mut self, tick: u64, frame: PcmFrame, deadline: Instant) -> Result<()> {
+        match self.bridge.capture_remote(tick, frame, deadline) {
+            CaptureDisposition::Closed => anyhow::bail!("owned speech media closed"),
+            // A stale/full capture is dropped, never retried or restamped.
+            CaptureDisposition::Buffered
+            | CaptureDisposition::Submitted
+            | CaptureDisposition::Dropped => Ok(()),
+        }
+    }
+    fn playback_local(&mut self, tick: u64) -> Result<Option<PcmFrame>> {
+        let frame = self.bridge.playback_local(tick);
+        Ok(self.bridge.take_current(frame))
+    }
+    fn playback_epoch(&self) -> Option<u64> {
+        self.bridge.playback_epoch()
+    }
+    fn reset(&mut self) {
+        self.bridge.reset();
+    }
+    fn is_closed(&self) -> bool {
+        self.bridge.is_closed()
+    }
+    fn close(&mut self) {
+        self.bridge.close();
+    }
+}
+
+pub(super) fn registered_gemini_voice(
+    broker: Arc<SpeechToSpeechChannel>,
+    alias: String,
+    profile: SpeechToSpeechConfig,
+    workspace: PathBuf,
+    runtime: tokio::runtime::Handle,
+) -> VoiceEngineFactory {
+    let readiness = broker.clone();
+    tgcalls_voice_factory(
+        move || {
+            readiness.registered_media_ready()
+                && !zeroclaw_config::schema::websocket_requires_proxy(
+                    "channel.speech_to_speech",
+                    "wss://generativelanguage.googleapis.com/",
+                )
+        },
+        move |lease| -> Result<Box<dyn VoiceMediaPort>> {
+            ensure!(
+                !lease.cancellation().is_cancelled() && broker.registered_media_ready(),
+                "native call or exact owned broker unavailable"
+            );
+            ensure!(
+                !zeroclaw_config::schema::websocket_requires_proxy(
+                    "channel.speech_to_speech",
+                    "wss://generativelanguage.googleapis.com/"
+                ),
+                "native Gemini voice does not support the required proxy"
+            );
+            let persona = resolve_persona(&profile, &workspace)?;
+            let setup = build_broker_setup(&profile, &persona);
+            let config = ClientConfig {
+                model: setup.model,
+                api_key: profile
+                    .api_key
+                    .clone()
+                    .ok_or_else(|| anyhow!("Gemini key absent"))?,
+                proxy: None,
+                setup,
+                max_reconnect_attempts: Some(0),
+            };
+            let (endpoint, media) = admitted_call_media(alias.clone(), &lease.cancellation())?;
+            let broker = broker.clone();
+            // Enter only for the task spawn, not for native receive/FFI.
+            // The broker reserves its exact listener before invoking connect,
+            // and dropping media closes the native endpoint on provider error.
+            {
+                let _enter = runtime.enter();
+                let _task = ::zeroclaw_spawn::spawn!(async move {
+                    let _ = broker
+                        .run_registered_media_session(media, move || Session::connect_once(config))
+                        .await;
+                });
+            }
+            Ok(Box::new(RegisteredBrokerPort {
+                bridge: Pcm48kBridge::new(endpoint),
+            }))
+        },
+    )
+}
+
 struct TgCallsEngine {
     call: Call,
     port: Box<dyn VoiceMediaPort>,
@@ -73,14 +198,10 @@ struct TgCallsEngine {
     stopped: bool,
 }
 impl TgCallsEngine {
-    fn create_call(
-        ready: VoiceReady,
-        lease: &NativeIncomingCallLease,
-        port: &mut dyn VoiceMediaPort,
-    ) -> Result<Call> {
+    fn create_call(ready: VoiceReady, lease: &NativeIncomingCallLease) -> Result<Call> {
         ensure!(
-            !lease.cancellation().is_cancelled() && !port.is_closed(),
-            "native voice lease/port closed"
+            !lease.cancellation().is_cancelled(),
+            "native voice lease closed"
         );
         let servers = ready
             .servers
@@ -106,8 +227,8 @@ impl TgCallsEngine {
         // Authorization checked again immediately before the one native
         // engine creation. A subsequent revocation cannot recall prior I/O.
         ensure!(
-            !lease.cancellation().is_cancelled() && !port.is_closed(),
-            "native voice lease/port closed"
+            !lease.cancellation().is_cancelled(),
+            "native voice lease closed"
         );
         Ok(Call::new(config)?)
     }
@@ -185,22 +306,20 @@ impl VoiceEngine for TgCallsEngine {
             }
         }
         self.check()?;
-        let epoch = self
-            .port
-            .playback_epoch()
-            .ok_or_else(|| anyhow!("voice media epoch absent"))?;
-        if self.epoch.is_some_and(|previous| previous != epoch) {
-            // Wrapper cannot flush already accepted native audio safely.
-            // Stop this call rather than pretend physical playout retraction.
-            anyhow::bail!("native voice playback epoch changed");
-        }
+        let Some(epoch) = current_playback_epoch(self.epoch, self.port.playback_epoch())? else {
+            // A busy broker queue cannot authorize a frame. Skip this
+            // handoff; the native engine supplies silence on underrun.
+            self.check()?;
+            return Ok(());
+        };
         self.epoch = Some(epoch);
         let frame = self.port.playback_local(self.tick)?.unwrap_or([0; 480]);
         self.check()?;
-        ensure!(
-            self.port.playback_epoch() == Some(epoch),
-            "voice media epoch changed"
-        );
+        let Some(_) = current_playback_epoch(Some(epoch), self.port.playback_epoch())? else {
+            // Do not replay a rendered frame after temporary contention.
+            self.check()?;
+            return Ok(());
+        };
         self.call.push_pcm(&frame)?;
         Ok(())
     }
@@ -228,6 +347,14 @@ impl Drop for TgCallsEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_playback_contention_does_not_authorize_or_end_current_epoch() {
+        assert_eq!(current_playback_epoch(None, None).unwrap(), None);
+        assert_eq!(current_playback_epoch(Some(7), None).unwrap(), None);
+        assert_eq!(current_playback_epoch(Some(7), Some(7)).unwrap(), Some(7));
+        assert!(current_playback_epoch(Some(7), Some(8)).is_err());
+    }
 
     #[test]
     fn native_queue_age_and_elapsed_pop_share_one_capture_deadline() {

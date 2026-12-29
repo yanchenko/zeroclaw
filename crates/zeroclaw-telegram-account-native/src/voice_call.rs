@@ -29,8 +29,42 @@ const EARLY_SIGNALS: usize = 8;
 /// only after an exact accepted lease and successful TDLib handshake.
 /// The implementation must own the real media engine on this thread and
 /// bind the supplied lease cancellation to the existing voice dispatcher.
-pub type VoiceEngineFactory =
+type OpenEngine =
     Box<dyn FnMut(VoiceReady, &NativeIncomingCallLease) -> Result<Box<dyn VoiceEngine>> + Send>;
+
+/// Trusted configured media engine plus live exact-listener readiness. The
+/// latter is advisory and never substitutes for the actor's call authority.
+pub struct VoiceEngineFactory {
+    ready: Box<dyn Fn() -> bool + Send>,
+    open: OpenEngine,
+}
+impl VoiceEngineFactory {
+    pub fn new<R, F>(ready: R, open: F) -> Self
+    where
+        R: Fn() -> bool + Send + 'static,
+        F: FnMut(VoiceReady, &NativeIncomingCallLease) -> Result<Box<dyn VoiceEngine>>
+            + Send
+            + 'static,
+    {
+        Self {
+            ready: Box::new(ready),
+            open: Box::new(open),
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        (self.ready)()
+    }
+
+    fn open(
+        &mut self,
+        ready: VoiceReady,
+        lease: &NativeIncomingCallLease,
+    ) -> Result<Box<dyn VoiceEngine>> {
+        ensure!(self.is_ready(), "native voice dispatcher unavailable");
+        (self.open)(ready, lease)
+    }
+}
 pub trait VoiceEngine {
     fn receive_signaling(&mut self, bytes: &[u8]) -> Result<()>;
     fn pop_signaling(&mut self) -> Result<Option<Vec<u8>>>;
@@ -91,7 +125,7 @@ impl VoiceTransport {
         self.active.is_some() || self.closing.is_some()
     }
     pub(super) fn wants_offer(&self) -> bool {
-        !self.sealed && !self.occupied()
+        !self.sealed && !self.occupied() && self.factory.is_ready()
     }
     pub(super) fn poll_interval_ms(&self) -> u16 {
         if self.occupied() { 2 } else { 50 }
@@ -339,7 +373,7 @@ impl VoiceTransport {
             return Ok(());
         }
         if self.active.is_none() {
-            if !idle {
+            if !idle || !self.factory.is_ready() {
                 return Ok(());
             }
             let Some(identity) = identity else {
@@ -349,6 +383,7 @@ impl VoiceTransport {
                 return Ok(());
             };
             if Instant::now() >= lease.deadline()
+                || !self.factory.is_ready()
                 || runtime
                     .block_on(channel.check_native_call(identity, lease.authority()))
                     .is_err()
@@ -359,6 +394,10 @@ impl VoiceTransport {
             let deadline = Instant::now()
                 .checked_add(HANDSHAKE_TIMEOUT)
                 .ok_or_else(|| anyhow!("call deadline overflow"))?;
+            if !self.factory.is_ready() || lease.cancellation().is_cancelled() {
+                let _ = runtime.block_on(channel.stop_native_call(lease.authority()));
+                return Ok(());
+            }
             let pending = match native.send(
                 client,
                 &AcceptCall {
@@ -400,7 +439,7 @@ impl VoiceTransport {
         }
         if active.engine.is_none() && active.accepted {
             if let Some(ready) = active.ready.take() {
-                match (self.factory)(ready, &active.lease) {
+                match self.factory.open(ready, &active.lease) {
                     Ok(mut engine) => {
                         while let Some(bytes) = active.early.pop_front() {
                             if engine.receive_signaling(&bytes).is_err() {
@@ -463,6 +502,7 @@ impl VoiceTransport {
     ) -> Result<()> {
         if self.active.as_ref().is_some_and(|a| {
             a.lease.cancellation().is_cancelled()
+                || !self.factory.is_ready()
                 || a.engine.as_ref().is_some_and(|engine| engine.is_closed())
                 || a.signaling_deadline
                     .is_some_and(|deadline| Instant::now() >= deadline)

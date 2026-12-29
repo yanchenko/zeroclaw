@@ -655,3 +655,94 @@ async fn telegram_account_native_registration_uses_exact_real_dispatcher_route()
     assert!(f.capture_receive_authority().await.is_err());
     f.close().await.unwrap();
 }
+
+#[cfg(feature = "channel-speech-to-speech")]
+#[tokio::test]
+async fn telegram_account_native_registration_owns_exact_speech_broker_handle() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let account: Arc<dyn Channel> = f.channel.clone();
+    let mut registration = NativeAccountRegistration::new(f.channel.clone(), "test-agent".into())
+        .await
+        .unwrap();
+    let broker = registration.register_owned_voice("call").unwrap();
+    let voice: Arc<dyn Channel> = broker.clone();
+    assert!(registration.register_owned_voice("another").is_err());
+    let mut config = zeroclaw_config::schema::Config::default();
+    config.channels.speech_to_speech.insert(
+        "call".into(),
+        zeroclaw_config::schema::SpeechToSpeechConfig {
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    let mut owner = zeroclaw_config::schema::AliasedAgentConfig::default();
+    owner.channels = vec![format!("{KIND}.{ALIAS}").into()];
+    config.agents.insert("test-agent".into(), owner.clone());
+    assert!(
+        registration
+            .validate(&config, &["test-agent".into()])
+            .is_err()
+    );
+    owner.channels.push("speech_to_speech.call".into());
+    config.agents.insert("test-agent".into(), owner.clone());
+    registration
+        .validate(&config, &["test-agent".into()])
+        .unwrap();
+    config.agents.insert("other".into(), owner);
+    assert!(
+        registration
+            .validate(&config, &["test-agent".into(), "other".into()])
+            .is_err()
+    );
+    config.agents.remove("other");
+
+    let cfg_arc = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
+    let authority = zeroclaw_runtime::LiveConfigAuthority::new(config.clone());
+    let mut prepared = collect_configured_channels_with_authority(
+        &cfg_arc,
+        &authority,
+        #[cfg(feature = "channel-mattermost")]
+        None,
+        "native account voice test",
+        &[],
+        None,
+        None,
+        None,
+        registration.voice_alias(),
+    );
+    assert!(
+        !prepared
+            .iter()
+            .any(|channel| channel.channel.name() == "speech_to_speech")
+    );
+    registration.append(&mut prepared).unwrap();
+    let channels = Arc::new(configured_channel_map(&prepared));
+    assert!(Arc::ptr_eq(
+        channels.get("speech_to_speech.call").unwrap(),
+        &voice
+    ));
+    assert!(!channels.contains_key("speech_to_speech"));
+    assert!(!broker.registered_media_ready()); // listener not yet supervised.
+
+    let mut ctx = test_runtime_ctx_with_observer(
+        account,
+        Arc::new(DummyModelProvider),
+        config,
+        zeroclaw_config::schema::AliasedAgentConfig::default(),
+        "test-provider",
+        None,
+        Arc::new(RecordingObserver::default()),
+    );
+    Arc::get_mut(&mut ctx).unwrap().channels_by_name = channels;
+    let contexts = HashMap::from([("test-agent".into(), ctx)]);
+    let mut owners = HashMap::from([("speech_to_speech".into(), "fallback".into())]);
+    registration.bind(&contexts, &mut owners).await.unwrap();
+    assert_eq!(
+        owners.get("speech_to_speech.call").map(String::as_str),
+        Some("test-agent")
+    );
+    assert!(!owners.contains_key("speech_to_speech"));
+    drop(registration);
+    f.close().await.unwrap();
+}

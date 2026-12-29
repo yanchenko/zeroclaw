@@ -32,6 +32,7 @@ struct Activation {
     library: PathBuf,
     state: PathBuf,
     api_id: i32,
+    voice_alias: Option<String>,
 }
 impl Activation {
     fn from_config(config: &Config, alias: &str) -> Result<Self> {
@@ -65,6 +66,33 @@ impl Activation {
             library.is_absolute() && state.is_absolute(),
             text("cli-telegram-account-profile-invalid")
         );
+        let voice_alias = profile
+            .voice_channel
+            .as_deref()
+            .map(|route| {
+                route
+                    .strip_prefix("speech_to_speech.")
+                    .filter(|alias| {
+                        !alias.is_empty()
+                            && alias.len() <= 64
+                            && alias
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    })
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow!(text("cli-telegram-account-voice-profile-invalid")))
+            })
+            .transpose()?;
+        if let Some(voice_alias) = &voice_alias {
+            ensure!(
+                config
+                    .channels
+                    .speech_to_speech
+                    .get(voice_alias)
+                    .is_some_and(|voice| voice.enabled),
+                text("cli-telegram-account-voice-profile-invalid")
+            );
+        }
         let route = format!("telegram_account.{alias}");
         let mut owner = None;
         for (agent_alias, agent) in config.agents.iter().filter(|(_, agent)| agent.enabled) {
@@ -82,12 +110,34 @@ impl Activation {
             }
         }
         let agent = owner.ok_or_else(|| anyhow!(text("cli-telegram-account-owner-invalid")))?;
+        if let Some(alias) = &voice_alias {
+            let key = format!("speech_to_speech.{alias}");
+            let key = key.as_str();
+            let mut owners = config
+                .agents
+                .iter()
+                .filter(|(_, cfg)| cfg.enabled)
+                .flat_map(move |(name, cfg)| {
+                    cfg.channels
+                        .iter()
+                        .filter(move |channel| channel.as_str() == key)
+                        .map(move |_| name)
+                });
+            ensure!(
+                owners.next() == Some(&agent) && owners.next().is_none(),
+                text("cli-telegram-account-owner-invalid")
+            );
+        }
         // This explicit foreground path is limited to the selected account.
         // Do not accidentally start unrelated channels or skip SOP maintenance.
         ensure!(
             !config.sop.runtime_enabled()
                 && !config.channels_by_alias().iter().any(|channel| {
-                    channel.enabled && channel.channel_type.replace('-', "_") != "telegram_account"
+                    let kind = channel.channel_type.replace('-', "_");
+                    channel.enabled
+                        && kind != "telegram_account"
+                        && !(kind == "speech_to_speech"
+                            && voice_alias.as_deref() == Some(channel.alias.as_str()))
                 })
                 && !config
                     .channels
@@ -108,6 +158,7 @@ impl Activation {
             library,
             state,
             api_id: profile.api_id,
+            voice_alias,
         })
     }
 }
@@ -182,6 +233,7 @@ fn local_controller(
     enrollment: AccountEnrollment,
     runtime: Handle,
     cancel: CancellationToken,
+    voice_enabled: bool,
 ) -> Result<()> {
     eprintln!("{}", text("cli-telegram-account-waiting"));
     while !cancel.is_cancelled() {
@@ -195,6 +247,9 @@ fn local_controller(
     }
     while !cancel.is_cancelled() {
         eprintln!("{}", text("cli-telegram-account-menu"));
+        if voice_enabled {
+            eprintln!("{}", text("cli-telegram-account-voice-menu"));
+        }
         match local_action(&cancel)? {
             Some('g') => {
                 let ticket = runtime.block_on(control.prepare_chat_consent())?;
@@ -220,6 +275,47 @@ fn local_controller(
                 runtime.block_on(control.revoke_chat_consent())?;
                 eprintln!("{}", text("cli-telegram-account-revoked"));
             }
+            Some('v') if voice_enabled => {
+                let ticket = runtime.block_on(control.prepare_voice_consent())?;
+                eprintln!("{}", text("cli-telegram-account-voice-confirm"));
+                if local_action(&cancel)? == Some('y') {
+                    runtime.block_on(control.grant_voice_consent(ticket))?;
+                    eprintln!("{}", text("cli-telegram-account-voice-granted"));
+                } else {
+                    runtime.block_on(control.revoke_voice_consent())?;
+                }
+            }
+            Some('x') if voice_enabled => {
+                runtime.block_on(control.revoke_voice_consent())?;
+                eprintln!("{}", text("cli-telegram-account-voice-revoked"));
+            }
+            Some(action @ ('a' | 'd')) if voice_enabled => {
+                // A fresh offer is one exact local call ID; model output
+                // cannot perform or approve this operation.
+                if let Some(offer) = runtime.block_on(control.incoming_call())? {
+                    if action == 'd' {
+                        runtime.block_on(control.decline_incoming_call(offer))?;
+                        continue;
+                    }
+                    eprintln!(
+                        "{}",
+                        get_required_cli_string_with_args(
+                            "cli-telegram-account-accept-call",
+                            &[
+                                ("call", &offer.call_id().to_string()),
+                                ("owner", &enrollment.owner_id.to_string()),
+                            ],
+                        ),
+                    );
+                    if local_action(&cancel)? == Some('y') {
+                        runtime.block_on(control.accept_incoming_call(offer))?;
+                    } else {
+                        runtime.block_on(control.decline_incoming_call(offer))?;
+                    }
+                } else {
+                    eprintln!("{}", text("cli-telegram-account-no-call"));
+                }
+            }
             Some('q') | None => break,
             _ => {}
         }
@@ -233,6 +329,7 @@ pub(super) async fn run(
     alias: &str,
     login: bool,
     trust_native_library: bool,
+    allow_voice_provider: bool,
 ) -> Result<()> {
     ensure!(trust_native_library, text("cli-telegram-account-trust"));
     ensure!(
@@ -240,6 +337,25 @@ pub(super) async fn run(
         text("cli-secret-needs-tty")
     );
     let activation = Activation::from_config(config, alias)?;
+    let voice_enabled = activation.voice_alias.is_some();
+    ensure!(
+        voice_enabled == allow_voice_provider,
+        text("cli-telegram-account-voice-authorization")
+    );
+    #[cfg(not(feature = "channel-telegram-account-calls"))]
+    ensure!(!voice_enabled, text("cli-telegram-account-voice-feature"));
+    let library = activation.library.canonicalize()?;
+    eprintln!(
+        "{}",
+        get_required_cli_string_with_args(
+            "cli-telegram-account-trust-path",
+            &[("path", &library.to_string_lossy())],
+        )
+    );
+    ensure!(
+        local_action(&CancellationToken::new())? == Some('y'),
+        text("cli-telegram-account-trust")
+    );
     let state = private_directory(&activation.state, login)?;
     let database = private_directory(&state.join("tdlib"), login)?;
     let api_hash = Zeroizing::new(
@@ -253,7 +369,7 @@ pub(super) async fn run(
             .interact()?,
     );
     let parameters = ExistingSessionParameters::new(
-        activation.library,
+        library,
         database,
         activation.api_id,
         api_hash,
@@ -267,6 +383,18 @@ pub(super) async fn run(
         state.join("receipts.sqlite"),
     )
     .await?;
+    #[cfg(feature = "channel-telegram-account-calls")]
+    let (host, voice_factory) = {
+        let mut host = host;
+        let voice = activation
+            .voice_alias
+            .as_deref()
+            .map(|alias| host.register_gemini_voice(config, alias, allow_voice_provider))
+            .transpose()?;
+        (host, voice)
+    };
+    #[cfg(not(feature = "channel-telegram-account-calls"))]
+    let voice_factory = None;
     let control = host.control();
     let cancel = CancellationToken::new();
     let (prompts, input) = mpsc::channel(1);
@@ -274,7 +402,16 @@ pub(super) async fn run(
     let mut controller = tokio::task::spawn_blocking({
         let control = control.clone();
         let cancel = cancel.clone();
-        move || local_controller(control, input, activation.enrollment, runtime, cancel)
+        move || {
+            local_controller(
+                control,
+                input,
+                activation.enrollment,
+                runtime,
+                cancel,
+                voice_enabled,
+            )
+        }
     });
     let native = async move {
         // SAFETY: the foreground operator explicitly confirmed the native
@@ -282,10 +419,10 @@ pub(super) async fn run(
         // process's only TDLib client and does not launch other native owners.
         unsafe {
             if login {
-                host.run_login_session(config.clone(), parameters, prompts, None)
+                host.run_login_session(config.clone(), parameters, prompts, voice_factory)
                     .await
             } else {
-                host.run_existing_session(config.clone(), parameters, None)
+                host.run_existing_session(config.clone(), parameters, voice_factory)
                     .await
             }
         }
@@ -335,6 +472,7 @@ mod tests {
                 api_id: 1,
                 native_library: "/trusted/libtdjson.so".into(),
                 state_directory: "/private/account".into(),
+                voice_channel: None,
             },
         );
         let owner = AliasedAgentConfig {
@@ -359,6 +497,36 @@ mod tests {
         );
         assert!(Activation::from_config(&config, "local").is_err());
         config.channels.telegram_account.remove("unexpected");
+        // An explicit voice route must be enabled and owned by the same
+        // enabled agent, not merely an arbitrary prepared broker alias.
+        config
+            .channels
+            .telegram_account
+            .get_mut("local")
+            .unwrap()
+            .voice_channel = Some("speech_to_speech.call".into());
+        assert!(Activation::from_config(&config, "local").is_err());
+        config.channels.speech_to_speech.insert(
+            "call".into(),
+            zeroclaw_config::schema::SpeechToSpeechConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        assert!(Activation::from_config(&config, "local").is_err());
+        config
+            .agents
+            .get_mut("owner")
+            .unwrap()
+            .channels
+            .push("speech_to_speech.call".into());
+        assert_eq!(
+            Activation::from_config(&config, "local")
+                .unwrap()
+                .voice_alias
+                .as_deref(),
+            Some("call")
+        );
         config
             .channels
             .telegram_account

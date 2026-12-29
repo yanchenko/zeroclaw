@@ -310,6 +310,7 @@ non_row_features = [
     "tools-coding-cli",
     "tools-compat",
     "ci-all",
+    "channel-telegram-account-calls", # explicit native-media build, not a separate channel inventory row
     "fantoccini",
     "landlock",
     "metrics",
@@ -479,6 +480,7 @@ acp-bridge = ["dep:tokio-tungstenite"]
 channel-email = ["zeroclaw-channels/channel-email", "zeroclaw-gateway?/channel-email"]
 channel-telegram = ["zeroclaw-channels/channel-telegram"]
 channel-telegram-account = ["agent-runtime", "zeroclaw-channels/channel-telegram-account", "dep:zeroclaw-telegram-account-native"]
+channel-telegram-account-calls = ["channel-telegram-account", "channel-speech-to-speech", "zeroclaw-telegram-account-native/native-calls"]
 channel-lark = ["zeroclaw-channels/channel-lark"]
 channel-nostr = ["zeroclaw-channels/channel-nostr"]
 channel-matrix = ["zeroclaw-channels/channel-matrix"]

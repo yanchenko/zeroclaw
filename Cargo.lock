@@ -14707,12 +14707,14 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac 0.12.1",
+ "httparse",
  "image",
  "jid",
  "jsonwebtoken",
  "lapin",
  "lettre",
  "libc",
+ "log",
  "lru 0.18.4",
  "mail-parser",
  "matrix-sdk",
@@ -14754,8 +14756,11 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite 0.29.0",
  "tokio-util",
+ "tokio-websockets",
  "tokio-xmpp",
  "toml 1.1.2+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
  "url",
  "urlencoding",
  "uuid",
@@ -14983,6 +14988,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.29.0",
+ "tokio-util",
  "tracing",
 ]
 
@@ -15562,6 +15568,8 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-channels",
  "zeroclaw-config",
+ "zeroclaw-gemini-live",
+ "zeroclaw-spawn",
  "zeroize",
 ]
 

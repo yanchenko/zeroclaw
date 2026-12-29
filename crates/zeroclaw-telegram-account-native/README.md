@@ -129,9 +129,9 @@ rejects nonmonotonic sequences, resets local pairing on gaps and drops
 capture after a conservative 20ms deadline subtracting queue age from the
 time before FFI. The concrete broker port must preserve that deadline through
 pairing/conversion and check before enqueue. ABI1 cannot be loaded as ABI2.
-The shared speech provider's concrete PCM bridge/owned dispatcher route must
-be connected at integrated branch validation; this package does not create
-another agent loop. Native stop clears queues but its documented Drop can
+In the integrated branch, the concrete registered Gemini media port uses
+the existing supervised owned speech broker and PCM bridge; no separate
+agent loop or arbitrary dispatcher sender. Native stop clears queues but its documented Drop can
 still wait; no hard wall deadline or remote audio retraction is claimed.
 Host bootstrap and real account/call execution, integrated broker path, final
 workspace packaging and user environment validation remain pending. No automatic retry, arbitrary native RPC, Bot API
@@ -177,9 +177,54 @@ displayed owner to grant Chat, R to revoke, or Q to stop. Entering login
 credentials never grants Chat. The daemon and generic one-shot send do not
 activate this account.
 
-This foreground command presently connects the real text host; actual
-tgcalls/provider media routing is a separate integrated verification stage
-and is not advertised as available from this command yet. The opt-in native
-calls package feature needs a separately verified local ABI2 shim. No
-runtime/account execution, combined distribution or license clearance is
-claimed by this source checkpoint.
+The integrated opt-in native calls command additionally uses an existing
+canonical speech profile and the same owner agent:
+
+```toml
+[channels.telegram_account.personal]
+# ... exact enrollment above ...
+voice_channel = "speech_to_speech.personal_call"
+
+[channels.speech_to_speech.personal_call]
+enabled = true
+backend = "gemini_live"
+model_kind = "native_audio"
+# Set the Gemini API key using the existing protected config mechanism.
+```
+
+The same owner's channels must include both `telegram_account.personal` and
+`speech_to_speech.personal_call`. Build the local native calls feature with
+the matching explicitly verified ABI2 shim; no bundled artifact or download:
+
+```sh
+cargo run --locked --features channel-telegram-account-calls -- channel telegram-account --alias personal --trust-native-library --allow-voice-provider
+```
+
+The additional flag is explicit authorization to contact the configured voice
+provider and potentially incur usage costs. No GPT/Grok fallback is used;
+the first real bridge accepts enabled Gemini native-audio only and refuses
+a required unsupported proxy. The local operator separately grants Voice
+(V, then Y), revokes Voice (X), reviews and accepts a current incoming call
+(A, then Y), or declines it (D). No call acceptance from a chat message or
+model action. One exact registered speech Arc owns the real supervised
+dispatcher listener; the generic parked factory skips that alias. Native
+Accept requires live listener readiness and the exact authorized call lease.
+Only after accepted Ready and actual tgcalls engine construction does a
+single-connection Gemini session open through that owned listener. The
+actual PCM bridge preserves native capture deadlines through pairing,
+conversion and provider enqueue. Temporary playback queue contention drops
+unhanded audio and skips the native push (underrun silence); a subsequently
+observed changed epoch still stops the call rather than pretending to recall
+already handed native playback.
+
+Ordinary human-private poll readiness is blocked, not a fake Bot API parity
+or text fallback. A missing verified identity returns unknown; other
+recipients are denied. The pinned
+[TDLib schema](https://github.com/yanchenko/tdlib-native/blob/fc54b92d1043edd8cf178a52c7e4c8fd8b9858f9/schema/td_api.tl)
+limits private polls to bot chats or Saved Messages, neither of which this
+enrollment permits.
+
+These are actual source paths, but integrated locked build, live account and
+media execution, sequential text/call history continuity, combined
+distribution and license clearance remain unproven. No actual credentials or
+provider calls occur in source validation.

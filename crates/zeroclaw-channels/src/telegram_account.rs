@@ -15,7 +15,10 @@ use tokio::sync::{Mutex, mpsc as async_mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::{
     attribution::{Attributable, ChannelKind, Role},
-    channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage},
+    channel::{
+        Channel, ChannelConversationScope, ChannelMessage, NativePollReadiness, PollRequest,
+        SendMessage,
+    },
 };
 
 const KIND: &str = "telegram_account";
@@ -1571,6 +1574,29 @@ impl Channel for TelegramAccountChannel {
     fn requires_individual_ingress(&self) -> bool {
         true
     }
+    /// The only supported ordinary-account route is a verified human private
+    /// chat, for which TDLib does not permit native polls. Do not report an
+    /// absent identity as evidence and never fall back to another chat.
+    async fn native_poll_readiness(&self, recipient: &str) -> NativePollReadiness {
+        if recipient != self.owner_chat_id.to_string() {
+            return NativePollReadiness::Blocked;
+        }
+        self.worker
+            .call(|state| {
+                Ok(if state.gate.capture().is_ok() {
+                    NativePollReadiness::Blocked
+                } else {
+                    NativePollReadiness::Unknown
+                })
+            })
+            .await
+            .unwrap_or(NativePollReadiness::Unknown)
+    }
+    async fn send_poll(&self, _poll: &PollRequest) -> Result<()> {
+        // Ordinary human-private scope cannot become a native poll route by
+        // changing permission, Premium status, or model-selected recipient.
+        anyhow::bail!("native polls are not permitted in the enrolled ordinary private chat")
+    }
     fn uses_cancel_token(&self) -> bool {
         true
     }
@@ -1954,6 +1980,37 @@ mod tests {
             .unwrap();
         (channel, rx)
     }
+    #[tokio::test]
+    async fn actual_ordinary_account_native_poll_is_blocked_only_for_verified_scope() {
+        let dir = private_test_dir();
+        let (channel, mut outbound) = enrolled(dir.path().join("receipts.sqlite")).await;
+        assert_eq!(
+            channel.native_poll_readiness("42").await,
+            NativePollReadiness::Blocked
+        );
+        assert_eq!(
+            channel.native_poll_readiness("99").await,
+            NativePollReadiness::Blocked
+        );
+        assert!(
+            channel
+                .send_poll(&PollRequest::new(
+                    "42",
+                    "Question?",
+                    vec!["A".into(), "B".into()]
+                ))
+                .await
+                .is_err()
+        );
+        assert!(outbound.try_recv().is_err());
+        channel.invalidate_identity().await.unwrap();
+        assert_eq!(
+            channel.native_poll_readiness("42").await,
+            NativePollReadiness::Unknown
+        );
+        channel.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn account_selective_native_capture_requires_exact_grant_and_receipt() {
         use std::sync::Arc;

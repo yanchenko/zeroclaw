@@ -286,6 +286,9 @@ pub enum ChannelCommands {
         /// Confirm that the configured native library and its dependencies are trusted code.
         #[arg(long)]
         trust_native_library: bool,
+        /// Explicitly authorize the configured voice provider and potential billing.
+        #[arg(long)]
+        allow_voice_provider: bool,
     },
     /// Start all configured channels (handled in main.rs for async)
     Start,
