@@ -1,10 +1,11 @@
-//! Offline Grok Voice fixture. No credentials, transport, billing or runtime
-//! registration. Public contract:
+//! Bounded Grok Voice protocol, independent of subscription transport.
+//! Public contract:
 //! https://docs.grok.com/developers/model-capabilities/audio/speech-to-speech
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
+#[cfg(test)]
 const MODEL: &str = "grok-voice-3.0";
 const MIC_BYTES: usize = 640; // 20 ms, 16 kHz, signed PCM16 mono.
 const MAX_AUDIO_BYTES: usize = 96_000;
@@ -17,7 +18,7 @@ const MAX_RESPONSES: usize = 64;
 const MAX_AUDIO_TOTAL: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
-enum Fault {
+pub(super) enum Fault {
     Invalid,
     NotReady,
     Closed,
@@ -28,7 +29,7 @@ enum Fault {
 }
 type Result<T> = std::result::Result<T, Fault>;
 #[derive(Debug, PartialEq, Eq)]
-enum Event {
+pub(super) enum Event {
     Ignored,
     Ready,
     Consult {
@@ -62,7 +63,7 @@ struct Call {
     output_prepared: bool,
     output_sent: bool,
 }
-struct GrokContract {
+pub(super) struct GrokContract {
     generation: u64,
     phase: Phase,
     session_id: Option<String>,
@@ -88,7 +89,7 @@ fn parse(raw: &[u8], limit: usize) -> Result<Value> {
     super::voice_wire_json::parse_unique(raw).map_err(|_| Fault::Invalid)
 }
 impl GrokContract {
-    fn new(generation: u64) -> Self {
+    pub(super) fn new(generation: u64) -> Self {
         Self {
             generation,
             phase: Phase::New,
@@ -102,6 +103,18 @@ impl GrokContract {
             calls: HashSet::new(),
         }
     }
+    pub(super) fn can_setup(&self) -> bool {
+        self.phase == Phase::New && self.session_id.is_some() && self.conversation_id.is_some()
+    }
+    pub(super) fn completed_response(&self) -> Option<&str> {
+        self.response
+            .as_ref()
+            .filter(|r| r.completed && !r.drained)
+            .map(|r| r.id.as_str())
+    }
+    pub(super) fn is_closed(&self) -> bool {
+        self.phase == Phase::Closed
+    }
     fn ready(&self) -> Result<()> {
         match self.phase {
             Phase::Ready => Ok(()),
@@ -109,7 +122,7 @@ impl GrokContract {
             _ => Err(Fault::NotReady),
         }
     }
-    fn setup(&mut self, instructions: &str) -> Result<Value> {
+    pub(super) fn setup(&mut self, instructions: &str) -> Result<Value> {
         if self.phase != Phase::New
             || self.session_id.is_none()
             || self.conversation_id.is_none()
@@ -133,7 +146,7 @@ impl GrokContract {
         self.phase = Phase::Starting;
         Ok(json!({"type":"session.update","session":session}))
     }
-    fn receive(&mut self, raw: &[u8]) -> Result<Event> {
+    pub(super) fn receive(&mut self, raw: &[u8]) -> Result<Event> {
         if self.phase == Phase::Closed {
             return Err(Fault::Closed);
         }
@@ -308,7 +321,7 @@ impl GrokContract {
             .filter(|r| r.id == id && !r.completed)
             .ok_or(Fault::Stale)
     }
-    fn microphone(&self, pcm: &[u8]) -> Result<Value> {
+    pub(super) fn microphone(&self, pcm: &[u8]) -> Result<Value> {
         self.ready()?;
         if self.call.is_some() {
             return Err(Fault::Busy);
@@ -320,7 +333,7 @@ impl GrokContract {
     }
     /// Creates one output frame. Creating JSON is not evidence of transmission;
     /// the caller must report successful handoff via output_sent.
-    fn complete(&mut self, generation: u64, id: &str, result: &str) -> Result<Value> {
+    pub(super) fn complete(&mut self, generation: u64, id: &str, result: &str) -> Result<Value> {
         self.ready()?;
         if generation != self.generation {
             return Err(Fault::Stale);
@@ -339,7 +352,7 @@ impl GrokContract {
             "output":json!({"result":result}).to_string()}}),
         )
     }
-    fn output_sent(&mut self, generation: u64, id: &str) -> Result<()> {
+    pub(super) fn output_sent(&mut self, generation: u64, id: &str) -> Result<()> {
         self.ready()?;
         if generation != self.generation {
             return Err(Fault::Stale);
@@ -352,7 +365,7 @@ impl GrokContract {
         call.output_sent = true;
         Ok(())
     }
-    fn playback_drained(&mut self, generation: u64, id: &str) -> Result<()> {
+    pub(super) fn playback_drained(&mut self, generation: u64, id: &str) -> Result<()> {
         self.ready()?;
         if generation != self.generation {
             return Err(Fault::Stale);
@@ -368,7 +381,7 @@ impl GrokContract {
         }
         Ok(())
     }
-    fn continuation(&mut self) -> Option<Value> {
+    pub(super) fn continuation(&mut self) -> Option<Value> {
         if self.phase != Phase::Ready
             || !self
                 .response
@@ -386,7 +399,7 @@ impl GrokContract {
         }
         Some(json!({"type":"response.create"}))
     }
-    fn close(&mut self) {
+    pub(super) fn close(&mut self) {
         self.phase = Phase::Closed;
         self.requested = None;
         self.response = None;

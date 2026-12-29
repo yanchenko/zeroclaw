@@ -31,6 +31,7 @@ pub async fn handle_command(command: crate::ChannelCommands, config: &Config) ->
             login,
             trust_native_library,
             allow_voice_provider,
+            confirm_grok_subscription_entitlement,
         } => {
             telegram_account::run(
                 config,
@@ -38,6 +39,7 @@ pub async fn handle_command(command: crate::ChannelCommands, config: &Config) ->
                 login,
                 trust_native_library,
                 allow_voice_provider,
+                confirm_grok_subscription_entitlement,
             )
             .await
         }

@@ -103,6 +103,9 @@ impl CallLease {
     pub(crate) fn token(&self) -> CallToken {
         self.token
     }
+    pub(crate) fn generation(&self) -> u64 {
+        self.token.generation
+    }
     pub(crate) fn cancellation(&self) -> CancellationToken {
         self.closed.clone()
     }

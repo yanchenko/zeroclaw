@@ -17003,6 +17003,8 @@ pub struct NativeAccountRegistration {
     agent: String,
     #[cfg(feature = "channel-speech-to-speech")]
     owned_voice: Option<Arc<crate::speech_to_speech::SpeechToSpeechChannel>>,
+    #[cfg(feature = "channel-speech-to-speech")]
+    voice_backend: Option<(zeroclaw_config::schema::SpeechBackend, Option<String>)>,
 }
 #[cfg(not(any(test, feature = "channel-telegram-account")))]
 struct NativeAccountRegistration;
@@ -17020,6 +17022,8 @@ impl NativeAccountRegistration {
             agent,
             #[cfg(feature = "channel-speech-to-speech")]
             owned_voice: None,
+            #[cfg(feature = "channel-speech-to-speech")]
+            voice_backend: None,
         })
     }
 
@@ -17029,6 +17033,42 @@ impl NativeAccountRegistration {
     pub fn register_owned_voice(
         &mut self,
         alias: &str,
+    ) -> Result<Arc<crate::speech_to_speech::SpeechToSpeechChannel>> {
+        self.register_owned_voice_backend(
+            alias,
+            zeroclaw_config::schema::SpeechBackend::GeminiLive,
+            None,
+        )
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub fn register_owned_voice_for_profile(
+        &mut self,
+        alias: &str,
+        profile: &zeroclaw_config::schema::SpeechToSpeechConfig,
+    ) -> Result<Arc<crate::speech_to_speech::SpeechToSpeechChannel>> {
+        use zeroclaw_config::schema::SpeechBackend;
+        let subscription = match profile.backend {
+            SpeechBackend::GeminiLive => None,
+            SpeechBackend::GrokLive => Some(
+                profile
+                    .eligible_grok_live_profile()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("eligible named Grok subscription profile required")
+                    })?
+                    .to_owned(),
+            ),
+            SpeechBackend::GptLive => anyhow::bail!("unsupported native account voice provider"),
+        };
+        self.register_owned_voice_backend(alias, profile.backend, subscription)
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    fn register_owned_voice_backend(
+        &mut self,
+        alias: &str,
+        backend: zeroclaw_config::schema::SpeechBackend,
+        subscription: Option<String>,
     ) -> Result<Arc<crate::speech_to_speech::SpeechToSpeechChannel>> {
         anyhow::ensure!(
             self.owned_voice.is_none()
@@ -17044,6 +17084,7 @@ impl NativeAccountRegistration {
             self.agent.clone(),
         )?);
         self.owned_voice = Some(channel.clone());
+        self.voice_backend = Some((backend, subscription));
         Ok(channel)
     }
 
@@ -17089,7 +17130,12 @@ impl NativeAccountRegistration {
             .voice_alias()
             .map(|alias| format!("speech_to_speech.{alias}"));
         let mut voice_owner_count = 0;
+        #[cfg(feature = "channel-speech-to-speech")]
         if let Some(alias) = self.voice_alias() {
+            let (backend, subscription) = self
+                .voice_backend
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("native account voice backend absent"))?;
             anyhow::ensure!(
                 config
                     .channels
@@ -17097,9 +17143,18 @@ impl NativeAccountRegistration {
                     .get(alias)
                     .is_some_and(|voice| {
                         voice.enabled
-                            && voice.backend == zeroclaw_config::schema::SpeechBackend::GeminiLive
+                            && voice.backend == *backend
+                            && match backend {
+                                zeroclaw_config::schema::SpeechBackend::GeminiLive => {
+                                    subscription.is_none()
+                                }
+                                zeroclaw_config::schema::SpeechBackend::GrokLive => {
+                                    voice.eligible_grok_live_profile() == subscription.as_deref()
+                                }
+                                zeroclaw_config::schema::SpeechBackend::GptLive => false,
+                            }
                     }),
-                "native account owned voice requires enabled Gemini profile"
+                "native account owned voice requires exact profile"
             );
         }
         // A declared exact route must agree with the explicit registration.
@@ -19705,17 +19760,25 @@ fn collect_configured_channels_with_authority(
         if !s2s.enabled {
             continue;
         }
-        // Until the authorized GPT Live transport is attached, fail closed.
-        // An explicit GPT Live selection must never instantiate Gemini.
-        if s2s.backend != zeroclaw_config::schema::SpeechBackend::GeminiLive {
+        // An explicit alternative provider must never instantiate Gemini.
+        // The actual owned native connector is registered separately only
+        // after its provider-specific authorization and media admission.
+        use zeroclaw_config::schema::SpeechBackend;
+        let unavailable = match s2s.backend {
+            SpeechBackend::GeminiLive => None,
+            SpeechBackend::GptLive => Some(format!("{:?}", s2s.gpt_live_capability())),
+            SpeechBackend::GrokLive => Some(format!("{:?}", s2s.grok_live_capability())),
+        };
+        if let Some(capability) = unavailable {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_attrs(::serde_json::json!({
                         "alias": alias,
-                        "capability": format!("{:?}", s2s.gpt_live_capability()),
+                        "backend": format!("{:?}", s2s.backend),
+                        "capability": capability,
                     })),
-                "GPT Live transport is not active; no Gemini fallback"
+                "Selected voice transport is not active; no Gemini fallback"
             );
             continue;
         }
@@ -62944,9 +63007,24 @@ This is an example JSON object for profile settings."#;
                 },
             );
         }
+        config.channels.speech_to_speech.insert(
+            "grok_subscription".into(),
+            SpeechToSpeechConfig {
+                enabled: true,
+                backend: SpeechBackend::GrokLive,
+                grok_live_subscription_profile: Some("xai:voice".into()),
+                model: "grok-voice-3.0".into(),
+                ..Default::default()
+            },
+        );
         let map = build_channel_map(&config);
         assert!(map.contains_key("speech_to_speech.gemini"));
-        for alias in ["gpt_disabled", "gpt_subscription", "gpt_project"] {
+        for alias in [
+            "gpt_disabled",
+            "gpt_subscription",
+            "gpt_project",
+            "grok_subscription",
+        ] {
             assert!(!map.contains_key(&format!("speech_to_speech.{alias}")));
         }
     }

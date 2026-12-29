@@ -599,3 +599,113 @@ async fn owned_gemini_media_dispatcher_relays_exact_agent_result() {
         assert!(format!("{:?}", calls[0]).contains("owner-media-fact-841"));
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn owned_native_voice_uses_canonical_dispatcher_and_provider_delegation() {
+    use crate::speech_to_speech::{
+        SpeechToSpeechChannel,
+        media::admitted_call_media,
+        owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession},
+    };
+    use std::time::Instant;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    enum Written {
+        Audio([i16; 320]),
+        Reply(String, String),
+    }
+    struct Control {
+        stop: CancellationToken,
+        written: mpsc::Sender<Written>,
+    }
+    #[async_trait::async_trait]
+    impl OwnedVoiceControl for Control {
+        async fn send_pcm(&self, frame: [i16; 320], deadline: Instant) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                !self.stop.is_cancelled() && Instant::now() < deadline,
+                "fixture revoked"
+            );
+            self.written.try_send(Written::Audio(frame))?;
+            Ok(())
+        }
+        async fn send_reply(
+            &self,
+            id: &str,
+            reply: &str,
+            deadline: Instant,
+            cancellation: Option<CancellationToken>,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                !self.stop.is_cancelled()
+                    && Instant::now() < deadline
+                    && !cancellation.is_some_and(|c| c.is_cancelled()),
+                "fixture revoked"
+            );
+            self.written
+                .try_send(Written::Reply(id.into(), reply.into()))?;
+            Ok(())
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let call = Arc::new(SpeechToSpeechChannel::new_owned("native-media", "fixture-owner").unwrap());
+        let provider = Arc::new(HistoryCaptureModelProvider::default());
+        let channel: Arc<dyn Channel> = call.clone();
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(), provider.clone(), zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(), "test-provider", None,
+        );
+        let inner = Arc::get_mut(&mut ctx).unwrap();
+        inner.agent_alias = Arc::new("fixture-owner".into());
+        inner.channels_by_name = Arc::new(HashMap::from([("speech_to_speech.native-media".into(), channel)]));
+        let router = AgentRouter::multi(
+            HashMap::from([("fixture-owner".into(), ctx)]),
+            HashMap::from([("speech_to_speech.native-media".into(), "fixture-owner".into())]),
+            None, None, None,
+        );
+        let owner = CancellationToken::new();
+        let (endpoint, media) = admitted_call_media("native-media", &owner).unwrap();
+        let (tx, rx) = mpsc::channel(2);
+        let dispatcher = tokio::spawn(run_message_dispatch_loop(rx, router, 1));
+        let listener = {
+            let call = call.clone();
+            tokio::spawn(async move { call.listen(tx).await })
+        };
+        while !call.registered_media_ready() { tokio::task::yield_now().await; }
+        let (events, incoming) = mpsc::channel(4);
+        let (written, mut outgoing) = mpsc::channel(2);
+        let driver = tokio::spawn(async move {
+            call.run_registered_owned_provider(media, |stop| async move {
+                Ok(OwnedVoiceSession::new(incoming, Arc::new(Control { stop: stop.clone(), written }), stop))
+            }).await
+        });
+        events.send(OwnedVoiceEvent::Ready).await.unwrap();
+        events.send(OwnedVoiceEvent::Consult { id: "exact-provider-delegation".into(), prompt: "native-owner-fact-712".into() }).await.unwrap();
+        assert!(matches!(outgoing.recv().await, Some(Written::Reply(id, reply)) if id == "exact-provider-delegation" && reply == "response-1"));
+        assert!(endpoint.capture([17; 320]));
+        assert!(matches!(outgoing.recv().await, Some(Written::Audio(frame)) if frame == [17; 320]));
+        events.send(OwnedVoiceEvent::Audio(vec![23;480])).await.unwrap();
+        loop {
+            if endpoint.playback() == [23;480] {break;}
+            tokio::task::yield_now().await;
+        }
+        // A provider replay after the completed exact reply is not a
+        // new agent request, even though the active receipt was cleared.
+        events.send(OwnedVoiceEvent::Consult {
+            id: "exact-provider-delegation".into(),
+            prompt: "must-not-run-duplicate".into(),
+        }).await.unwrap();
+        let failure = driver.await.unwrap().unwrap_err();
+        assert!(failure.to_string().contains("duplicate"));
+        owner.cancel();
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+        dispatcher.await.unwrap();
+        assert!(endpoint.is_closed());
+        assert!(outgoing.recv().await.is_none());
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(format!("{:?}", calls[0]).contains("native-owner-fact-712"));
+    }).await.unwrap();
+}

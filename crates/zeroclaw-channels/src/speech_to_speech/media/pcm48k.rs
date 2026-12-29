@@ -2,8 +2,8 @@
 //! tgcalls) and one already-admitted provider media endpoint. No transport
 //! authentication, native dependency or second call owner.
 
-use super::MediaEndpoint;
-use std::{sync::Arc, time::Instant};
+use super::{MediaEndpoint, PlaybackMarker, PlaybackOffer};
+use std::{num::NonZeroU64, sync::Arc, time::Instant};
 
 // Q15 Blackman-windowed sinc at 48 kHz, cutoffs 6.8 kHz / 10.4 kHz.
 // 97/65 taps, respectively; integer sums 32768 (unit DC) and 65536
@@ -71,12 +71,47 @@ pub struct Playback48k {
     tick: u64,
     origin: Arc<()>,
     revision: u64,
+    marker: Option<PlaybackMarker>,
+    offer: Option<PlaybackOffer>,
 }
 
 impl Playback48k {
     pub fn epoch(&self) -> Option<u64> {
         self.epoch
     }
+}
+
+/// An exact current transport frame and an optional move-only consumption
+/// fence. The sole native call owner must associate the fence with its
+/// successful native enqueue sequence, then wait for actual consumption.
+pub struct NativePlayback48k {
+    pub samples: [i16; 480],
+    // Every provider PCM half, not merely the fence, must survive the
+    // actual native enqueue. Dropping an unoffered frame records loss.
+    offer: Option<PlaybackOffer>,
+    consumption: Option<PlaybackConsumption>,
+}
+impl NativePlayback48k {
+    /// Called only after native enqueue returns its exact accepted sequence.
+    /// Merely rendering or taking the frame does not prove enqueue.
+    pub fn mark_enqueued(mut self, sequence: NonZeroU64) -> Option<PlaybackConsumption> {
+        if let Some(offer) = self.offer.take() {
+            offer.accepted();
+        }
+        self.consumption.take().map(|mut fence| {
+            fence.sequence = Some(sequence);
+            fence
+        })
+    }
+}
+
+/// Cannot be synthesized from an alias, tick or native sequence number.
+pub struct PlaybackConsumption {
+    marker: PlaybackMarker,
+    epoch: u64,
+    origin: Arc<()>,
+    revision: u64,
+    sequence: Option<NonZeroU64>,
 }
 
 /// Transfer exactly one admitted endpoint into the transport's sole owner.
@@ -86,11 +121,12 @@ impl Playback48k {
 /// from this tick; the native adapter must independently enforce its limits.
 pub struct Pcm48kBridge {
     endpoint: MediaEndpoint,
+    tracking: bool,
     down: Fir<97>,
     pending_capture: Option<(Instant, [i16; 160])>,
     last_capture: Option<u64>,
     up: Fir<65>,
-    pending_playback: Option<[i16; 480]>,
+    pending_playback: Option<([i16; 480], Option<PlaybackMarker>)>,
     last_playback: Option<u64>,
     rendered_epoch: Option<u64>,
     origin: Arc<()>,
@@ -99,8 +135,20 @@ pub struct Pcm48kBridge {
 
 impl Pcm48kBridge {
     pub fn new(endpoint: MediaEndpoint) -> Self {
+        Self::with_tracking(endpoint, false)
+    }
+
+    /// Use only for providers requiring native consumption receipts.
+    /// Establish the mode before any audio is issued, so a legacy handoff
+    /// cannot accidentally disarm the earlier tracked frame's loss guard.
+    pub fn new_tracked(endpoint: MediaEndpoint) -> Self {
+        Self::with_tracking(endpoint, true)
+    }
+
+    fn with_tracking(endpoint: MediaEndpoint, tracking: bool) -> Self {
         Self {
             endpoint,
+            tracking,
             down: Fir::default(),
             pending_capture: None,
             last_capture: None,
@@ -121,25 +169,41 @@ impl Pcm48kBridge {
         self.endpoint.close();
     }
 
-    fn reset_capture(&mut self) {
+    /// Drop an incomplete or stale capture pair without resetting unrelated
+    /// outgoing playback, whose tracked fence must keep its own revision.
+    pub fn reset_capture(&mut self) {
         self.down = Fir::default();
         self.pending_capture = None;
     }
 
     fn reset_playback(&mut self) {
         self.up = Fir::default();
-        self.pending_playback = None;
+        if self.pending_playback.take().is_some()
+            && self.tracking
+            && let Some(epoch) = self.rendered_epoch
+        {
+            self.endpoint.note_playback_loss(epoch);
+        }
         self.rendered_epoch = None;
         self.render_revision = self.render_revision.wrapping_add(1);
     }
 
-    fn frame(&self, tick: u64, epoch: Option<u64>, samples: [i16; 480]) -> Playback48k {
+    fn frame(
+        &self,
+        tick: u64,
+        epoch: Option<u64>,
+        samples: [i16; 480],
+        marker: Option<PlaybackMarker>,
+        provider_audio: bool,
+    ) -> Playback48k {
         Playback48k {
             samples,
             epoch,
             tick,
             origin: self.origin.clone(),
             revision: self.render_revision,
+            marker,
+            offer: (provider_audio && self.tracking).then(|| self.endpoint.playback_offer()),
         }
     }
 
@@ -230,7 +294,7 @@ impl Pcm48kBridge {
         if let Some(previous) = self.last_playback {
             if tick <= previous {
                 // Do not authorize another physical push for a replayed slot.
-                return self.frame(tick, None, [0; 480]);
+                return self.frame(tick, None, [0; 480], None, false);
             }
             if previous.checked_add(1) != Some(tick) {
                 self.reset_playback();
@@ -242,14 +306,22 @@ impl Pcm48kBridge {
         }
         let Some(epoch) = epoch else {
             self.reset_playback();
-            return self.frame(tick, None, [0; 480]);
+            return self.frame(tick, None, [0; 480], None, false);
         };
-        if let Some(samples) = self.pending_playback.take() {
-            return self.frame(tick, Some(epoch), samples);
+        if let Some((samples, marker)) = self.pending_playback.take() {
+            return self.frame(tick, Some(epoch), samples, marker, true);
         }
         let Some(frame) = self.endpoint.pull_playback() else {
-            self.reset_playback();
-            return self.frame(tick, Some(epoch), [0; 480]);
+            // Ordinary empty/silence slots must not invalidate a fence
+            // already handed to the native queue. Real discontinuities above
+            // still advance revision and invalidate it.
+            if self.tracking {
+                self.up = Fir::default();
+                self.rendered_epoch = Some(epoch);
+            } else {
+                self.reset_playback();
+            }
+            return self.frame(tick, Some(epoch), [0; 480], None, false);
         };
         if self.rendered_epoch != Some(frame.epoch) {
             self.reset_playback();
@@ -266,20 +338,76 @@ impl Pcm48kBridge {
         let mut second = [0; 480];
         first.copy_from_slice(&output[..480]);
         second.copy_from_slice(&output[480..]);
-        self.pending_playback = Some(second);
-        self.frame(tick, Some(frame.epoch), first)
+        self.pending_playback = Some((second, frame.marker));
+        self.frame(tick, Some(frame.epoch), first, None, true)
     }
 
     /// Consume the exact most recent tick immediately before actual native
     /// push. A stale, replayed or unavailable epoch returns None; the
     /// transport may supply explicit silence or terminate, never old samples.
     pub fn take_current(&self, frame: Playback48k) -> Option<[i16; 480]> {
+        if self.tracking {
+            return None;
+        }
         let epoch = frame.epoch?;
-        (Arc::ptr_eq(&self.origin, &frame.origin)
-            && self.render_revision == frame.revision
-            && self.last_playback == Some(frame.tick)
-            && self.playback_epoch() == Some(epoch))
-        .then_some(frame.samples)
+        if !Arc::ptr_eq(&self.origin, &frame.origin)
+            || self.render_revision != frame.revision
+            || self.last_playback != Some(frame.tick)
+            || self.playback_epoch() != Some(epoch)
+        {
+            return None;
+        }
+        if let Some(offer) = frame.offer {
+            offer.accepted();
+        }
+        // A legacy frame never proves tracked native consumption. Any
+        // attached marker is dropped with the remainder of this frame.
+        Some(frame.samples)
+    }
+
+    /// Preserve the fence only on the second 10 ms half of the exact final
+    /// 20 ms frame. Callers without native consumption evidence use
+    /// take_current and drop the fence, never acknowledge it.
+    pub fn take_current_tracked(&self, frame: Playback48k) -> Option<NativePlayback48k> {
+        if !self.tracking {
+            return None;
+        }
+        let epoch = frame.epoch?;
+        if !Arc::ptr_eq(&self.origin, &frame.origin) {
+            return None;
+        }
+        if self.render_revision != frame.revision
+            || self.last_playback != Some(frame.tick)
+            || self.playback_epoch() != Some(epoch)
+        {
+            return None; // the issued offer's guard records loss
+        }
+        Some(NativePlayback48k {
+            samples: frame.samples,
+            offer: frame.offer,
+            consumption: frame.marker.map(|marker| PlaybackConsumption {
+                marker,
+                epoch,
+                origin: frame.origin,
+                revision: frame.revision,
+                sequence: None,
+            }),
+        })
+    }
+
+    /// Only the native owner can call this after the ABI reports the exact
+    /// enqueue sequence consumed, with no intervening loss/flush. Not proof
+    /// of remote hearing. A stale or cross-call fence fails and is dropped.
+    pub fn confirm_consumed(&self, receipt: PlaybackConsumption, consumed_through: u64) -> bool {
+        self.tracking
+            && receipt
+                .sequence
+                .is_some_and(|seq| consumed_through >= seq.get())
+            && Arc::ptr_eq(&self.origin, &receipt.origin)
+            && self.render_revision == receipt.revision
+            && self
+                .endpoint
+                .confirm_playback(receipt.epoch, receipt.marker)
     }
 }
 
@@ -532,5 +660,191 @@ mod tests {
             "playback gain {fundamental}"
         );
         assert!(image < fundamental * 0.02, "interpolation image {image}");
+    }
+}
+
+#[cfg(test)]
+mod consumption_tests {
+    use super::*;
+    use crate::speech_to_speech::media::{AdmittedCallMedia, admitted_call_media};
+    use tokio::sync::oneshot;
+    use tokio_util::sync::CancellationToken;
+
+    fn bridge() -> (Pcm48kBridge, AdmittedCallMedia, CancellationToken) {
+        let owner = CancellationToken::new();
+        let (endpoint, driver) = admitted_call_media("fence", &owner).unwrap();
+        (Pcm48kBridge::new_tracked(endpoint), driver, owner)
+    }
+
+    fn tick(bridge: &mut Pcm48kBridge, tick: u64) -> Option<PlaybackConsumption> {
+        let frame = bridge.playback_local(tick);
+        bridge
+            .take_current_tracked(frame)
+            .unwrap()
+            .mark_enqueued(NonZeroU64::new(tick).unwrap())
+    }
+
+    #[test]
+    fn tracked_playback_fence_follows_padding_and_second_half_then_native_receipt() {
+        let (mut bridge, driver, _) = bridge();
+        driver.output(&[61; 500]).unwrap();
+        let (consumed, mut receipt) = oneshot::channel();
+        driver.finish_turn_tracked(consumed).unwrap();
+        // Two padded audio frames plus one silent filter-tail fence frame.
+        for n in 1..6 {
+            assert!(tick(&mut bridge, n).is_none());
+            assert!(matches!(
+                receipt.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        let fence = tick(&mut bridge, 6).unwrap();
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        // Normal empty/silence slots while native drains are not a reset.
+        assert!(tick(&mut bridge, 7).is_none());
+        assert!(bridge.confirm_consumed(fence, 6));
+        assert_eq!(receipt.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn tracked_playback_empty_tail_still_needs_native_fence() {
+        let (mut bridge, driver, _) = bridge();
+        driver.output(&[25; 480]).unwrap();
+        assert!(tick(&mut bridge, 1).is_none());
+        assert!(tick(&mut bridge, 2).is_none());
+        let (consumed, mut receipt) = oneshot::channel();
+        driver.finish_turn_tracked(consumed).unwrap();
+        assert!(tick(&mut bridge, 3).is_none());
+        let marker = tick(&mut bridge, 4).unwrap();
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(bridge.confirm_consumed(marker, 4));
+        assert_eq!(receipt.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn tracked_playback_invalidates_fence_on_reset_interrupt_foreign_and_revocation() {
+        for mode in 0..4 {
+            let (mut bridge, driver, owner) = bridge();
+            let (consumed, mut receipt) = oneshot::channel();
+            driver.finish_turn_tracked(consumed).unwrap();
+            assert!(tick(&mut bridge, 1).is_none());
+            let marker = tick(&mut bridge, 2).unwrap();
+            match mode {
+                0 => {
+                    bridge.reset();
+                    assert!(!bridge.confirm_consumed(marker, 2));
+                }
+                1 => {
+                    driver.interrupt();
+                    assert!(!bridge.confirm_consumed(marker, 2));
+                }
+                2 => {
+                    let (foreign, _foreign_driver, _foreign_owner) = self::bridge();
+                    assert!(!foreign.confirm_consumed(marker, 2));
+                }
+                _ => {
+                    owner.cancel();
+                    assert!(!bridge.confirm_consumed(marker, 2));
+                }
+            }
+            assert!(matches!(
+                receipt.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+        }
+    }
+
+    #[test]
+    fn tracked_playback_dropped_offer_before_native_enqueue_never_confirms() {
+        for taken in [false, true] {
+            let (mut bridge, driver, _) = bridge();
+            driver.output(&[17; 480]).unwrap();
+            let (consumed, mut receipt) = oneshot::channel();
+            driver.finish_turn_tracked(consumed).unwrap();
+            let first = bridge.playback_local(1);
+            if taken {
+                // This frame reached the native owner but the actual push
+                // was skipped: no sequence, so do not mark enqueued.
+                drop(bridge.take_current_tracked(first).unwrap());
+            } else {
+                drop(first);
+            }
+            assert!(tick(&mut bridge, 2).is_none());
+            assert!(tick(&mut bridge, 3).is_none());
+            let marker = tick(&mut bridge, 4).unwrap();
+            assert!(!bridge.confirm_consumed(marker, 4));
+            assert!(matches!(
+                receipt.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+        }
+    }
+
+    #[test]
+    fn tracked_playback_requires_actual_native_watermark_and_no_plain_turn_override() {
+        let (mut bridge, driver, _) = bridge();
+        let (consumed, mut receipt) = oneshot::channel();
+        driver.finish_turn_tracked(consumed).unwrap();
+        assert!(driver.finish_turn().is_err());
+        assert!(tick(&mut bridge, 1).is_none());
+        let marker = tick(&mut bridge, 2).unwrap();
+        assert!(!bridge.confirm_consumed(marker, 1)); // native has only consumed first half
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+    }
+
+    #[test]
+    fn tracked_playback_queue_clear_and_overlapping_fence_fail_closed() {
+        let (mut bridge, driver, _) = bridge();
+        driver.output(&[17; 480]).unwrap();
+        let (consumed, mut receipt) = oneshot::channel();
+        driver.finish_turn_tracked(consumed).unwrap();
+        let (extra, mut extra_receipt) = oneshot::channel();
+        assert!(driver.finish_turn_tracked(extra).is_err());
+        assert!(matches!(
+            extra_receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        // Interrupt before the pending marker leaves the canonical queue.
+        driver.interrupt();
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(tick(&mut bridge, 1).is_none());
+    }
+
+    #[test]
+    fn tracked_playback_refuses_fence_after_dropped_half_and_legacy_does_not_ack() {
+        let (mut bridge, driver, _) = bridge();
+        driver.output(&[84; 480]).unwrap();
+        assert!(tick(&mut bridge, 1).is_none());
+        bridge.reset(); // actual outstanding second half was lost
+        let (consumed, mut receipt) = oneshot::channel();
+        assert!(driver.finish_turn_tracked(consumed).is_err());
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+
+        let (mut bridge, driver, _) = self::bridge();
+        let (consumed, mut receipt) = oneshot::channel();
+        driver.finish_turn_tracked(consumed).unwrap();
+        let first = bridge.playback_local(1);
+        assert!(bridge.take_current(first).is_none());
+        let second = bridge.playback_local(2);
+        assert!(bridge.take_current(second).is_none()); // drops rather than completing
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
     }
 }

@@ -353,6 +353,7 @@ pub(super) async fn run(
     login: bool,
     trust_native_library: bool,
     allow_voice_provider: bool,
+    confirm_grok_subscription_entitlement: bool,
 ) -> Result<()> {
     ensure!(trust_native_library, text("cli-telegram-account-trust"));
     ensure!(
@@ -367,6 +368,32 @@ pub(super) async fn run(
     );
     #[cfg(not(feature = "channel-telegram-account-calls"))]
     ensure!(!voice_enabled, text("cli-telegram-account-voice-feature"));
+    // Fail closed before requesting local Telegram secrets. A flag is an
+    // operator attestation of independently verified inclusion, not a
+    // substitute for provider billing/entitlement evidence.
+    let grok_selected = activation
+        .voice_alias
+        .as_deref()
+        .and_then(|alias| config.channels.speech_to_speech.get(alias))
+        .is_some_and(|profile| profile.backend == zeroclaw_config::schema::SpeechBackend::GrokLive);
+    ensure!(
+        grok_selected == confirm_grok_subscription_entitlement,
+        text("cli-telegram-account-grok-entitlement")
+    );
+    if grok_selected {
+        let eligible = activation
+            .voice_alias
+            .as_deref()
+            .and_then(|alias| config.channels.speech_to_speech.get(alias))
+            .and_then(|profile| profile.eligible_grok_live_profile())
+            .is_some();
+        ensure!(eligible, text("cli-telegram-account-grok-entitlement"));
+        eprintln!("{}", text("cli-telegram-account-grok-confirm"));
+        ensure!(
+            local_action(&CancellationToken::new())? == Some('y'),
+            text("cli-telegram-account-grok-entitlement")
+        );
+    }
     let library = activation.library.canonicalize()?;
     eprintln!(
         "{}",
@@ -412,7 +439,14 @@ pub(super) async fn run(
         let voice = activation
             .voice_alias
             .as_deref()
-            .map(|alias| host.register_gemini_voice(config, alias, allow_voice_provider))
+            .map(|alias| {
+                host.register_voice(
+                    config,
+                    alias,
+                    allow_voice_provider,
+                    confirm_grok_subscription_entitlement,
+                )
+            })
             .transpose()?;
         (host, voice)
     };

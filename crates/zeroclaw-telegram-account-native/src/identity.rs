@@ -225,13 +225,11 @@ pub(super) mod updates {
     ) -> WireResult<IdentityEvent> {
         let kind = update.kind();
         if kind == "updateAuthorizationState" {
-            return Ok(
-                match authorization_kind(update)?.as_str() {
-                    "authorizationStateReady" => IdentityEvent::Ready,
-                    "authorizationStateClosed" => IdentityEvent::Closed,
-                    _ => IdentityEvent::AuthLost,
-                },
-            );
+            return Ok(match authorization_kind(update)?.as_str() {
+                "authorizationStateReady" => IdentityEvent::Ready,
+                "authorizationStateClosed" => IdentityEvent::Closed,
+                _ => IdentityEvent::AuthLost,
+            });
         }
         if kind == "updateUser" {
             let peer = update.project::<UserId>()?.user.id.get();

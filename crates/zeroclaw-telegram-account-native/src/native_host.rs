@@ -190,15 +190,28 @@ impl NativeAccountHost {
         }
     }
 
-    /// Explicitly register one actual owned Gemini media route. The caller
-    /// must authorize provider use/billing; a configured key alone is not
-    /// authorization. No provider connection occurs until accepted Ready.
+    /// Backward-compatible Gemini-only registration, with no subscription
+    /// entitlement attestation and no fallback to any other provider.
     #[cfg(feature = "native-calls")]
     pub fn register_gemini_voice(
         &mut self,
         config: &Config,
         alias: &str,
         allow_provider: bool,
+    ) -> Result<VoiceEngineFactory> {
+        self.register_voice(config, alias, allow_provider, false)
+    }
+
+    /// Explicitly register exactly the configured owned voice provider.
+    /// Grok requires additional independent entitlement attestation. No
+    /// provider connection occurs until the exact accepted Ready event.
+    #[cfg(feature = "native-calls")]
+    pub fn register_voice(
+        &mut self,
+        config: &Config,
+        alias: &str,
+        allow_provider: bool,
+        confirm_grok_subscription_entitlement: bool,
     ) -> Result<VoiceEngineFactory> {
         use zeroclaw_config::schema::{ModelKind, SpeechBackend};
         ensure!(
@@ -209,40 +222,71 @@ impl NativeAccountHost {
             .channels
             .speech_to_speech
             .get(alias)
-            .filter(|profile| {
-                profile.enabled
-                    && profile.backend == SpeechBackend::GeminiLive
-                    && profile.model_kind == ModelKind::NativeAudio
-                    && profile
-                        .api_key
-                        .as_ref()
-                        .is_some_and(|key| !key.trim().is_empty())
-            })
-            .ok_or_else(|| anyhow!("explicit enabled Gemini native audio profile required"))?
+            .filter(|profile| profile.enabled && profile.model_kind == ModelKind::NativeAudio)
+            .ok_or_else(|| anyhow!("explicit enabled native audio profile required"))?
             .clone();
-        // The first native bridge is direct-only. Never silently bypass a
-        // configured proxy or fall back to a different provider.
+        let (url, grok_profile) = match profile.backend {
+            SpeechBackend::GeminiLive => {
+                ensure!(
+                    !confirm_grok_subscription_entitlement
+                        && profile
+                            .api_key
+                            .as_ref()
+                            .is_some_and(|key| !key.trim().is_empty()),
+                    "explicit Gemini native audio profile required"
+                );
+                ("wss://generativelanguage.googleapis.com/", None)
+            }
+            SpeechBackend::GrokLive => {
+                ensure!(
+                    confirm_grok_subscription_entitlement,
+                    "Grok subscription entitlement not confirmed"
+                );
+                let name = profile
+                    .eligible_grok_live_profile()
+                    .ok_or_else(|| anyhow!("eligible named Grok subscription profile required"))?
+                    .to_owned();
+                ("wss://api.grok.com/", Some(name))
+            }
+            SpeechBackend::GptLive => {
+                anyhow::bail!("GPT Live subscription is unsupported for native account calls")
+            }
+        };
+        // Direct-only; never silently bypass configured proxy or switch vendor.
         ensure!(
             !(config.proxy.enabled && config.proxy.has_any_proxy_url())
                 && !zeroclaw_config::schema::websocket_requires_proxy(
                     "channel.speech_to_speech",
-                    "wss://generativelanguage.googleapis.com/"
+                    url
                 ),
-            "native Gemini voice does not support configured proxy"
+            "native voice does not support configured proxy"
         );
         let workspace = config.agent_workspace_dir(self.registration.owner_agent());
-        // Reject an invalid configured persona before a call can be accepted.
         zeroclaw_channels::speech_to_speech::resolve_persona(&profile, &workspace)?;
-        let broker = self.registration.register_owned_voice(alias)?;
+        let broker = self
+            .registration
+            .register_owned_voice_for_profile(alias, &profile)?;
         self.registration.validate_config(config)?;
-        Ok(super::tgcalls_engine::registered_gemini_voice(
-            broker,
-            self.channel.clone(),
-            alias.to_owned(),
-            profile,
-            workspace,
-            Handle::current(),
-        ))
+        if let Some(name) = grok_profile {
+            Ok(super::tgcalls_engine::registered_grok_voice(
+                broker,
+                alias.to_owned(),
+                profile,
+                zeroclaw_providers::auth::AuthService::from_config(config),
+                name,
+                workspace,
+                Handle::current(),
+            ))
+        } else {
+            Ok(super::tgcalls_engine::registered_gemini_voice(
+                broker,
+                self.channel.clone(),
+                alias.to_owned(),
+                profile,
+                workspace,
+                Handle::current(),
+            ))
+        }
     }
 
     /// Explicit activation. The trusted bootstrap closure executes on the
@@ -477,6 +521,78 @@ impl NativeAccountHost {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(feature = "native-calls")]
+    #[tokio::test]
+    async fn native_grok_registration_requires_explicit_eligible_entitlement_without_fallback() {
+        use zeroclaw_config::schema::{AliasedAgentConfig, SpeechBackend, SpeechToSpeechConfig};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut host = NativeAccountHost::open(
+            "private".into(),
+            "agent".into(),
+            AccountEnrollment {
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+            },
+            dir.path().join("receipt.sqlite"),
+        )
+        .await
+        .unwrap();
+        let mut config = Config::default();
+        config.agents.insert(
+            "agent".into(),
+            AliasedAgentConfig {
+                channels: vec![
+                    "telegram_account.private".into(),
+                    "speech_to_speech.call".into(),
+                ],
+                ..Default::default()
+            },
+        );
+        config.channels.speech_to_speech.insert(
+            "call".into(),
+            SpeechToSpeechConfig {
+                enabled: true,
+                backend: SpeechBackend::GrokLive,
+                model: "grok-voice-3.0".into(),
+                grok_live_subscription_profile: Some("xai:fixture".into()),
+                ..Default::default()
+            },
+        );
+        assert!(host.register_voice(&config, "call", true, false).is_err());
+        config
+            .channels
+            .speech_to_speech
+            .get_mut("call")
+            .unwrap()
+            .api_key = Some("synthetic forbidden key".into());
+        assert!(host.register_voice(&config, "call", true, true).is_err());
+        config
+            .channels
+            .speech_to_speech
+            .get_mut("call")
+            .unwrap()
+            .api_key = None;
+        assert!(host.register_voice(&config, "call", false, true).is_err());
+        // A correctly selected, separately attested configuration can
+        // register a lazy owner. No provider connection or native library
+        // load occurs; listener/auth/call consent remain absent.
+        let _factory = host.register_voice(&config, "call", true, true).unwrap();
+        assert!(!host.control().identity_available().await);
+        config
+            .channels
+            .speech_to_speech
+            .get_mut("call")
+            .unwrap()
+            .grok_live_subscription_profile = Some("xai:replacement".into());
+        assert!(host.registration.validate_config(&config).is_err());
+        let channel = host.channel.clone();
+        drop(host);
+        channel.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn explicit_host_has_no_consent_or_native_bootstrap_on_open() {
         let dir = tempfile::tempdir().unwrap();

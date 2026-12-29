@@ -12,8 +12,8 @@ const MAX_WIRE: usize = 256 * 1024;
 mod guarded_handshake;
 #[cfg(all(test, target_pointer_width = "64"))]
 mod guarded_tls;
-#[cfg(test)]
-mod upgrade_guard;
+#[cfg(any(test, feature = "grok-subscription-ws"))]
+pub(super) mod upgrade_guard;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportUnavailable {

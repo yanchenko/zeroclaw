@@ -12,11 +12,11 @@ publish = false
 default = ["native-projection"]
 native-projection = ["tdlib-native/native", "dep:tokio", "dep:tokio-util", "dep:zeroclaw-config", "dep:base64", "dep:zeroize"]
 # Explicit local shim required. Never enabled by default or distribution.
-native-calls = ["native-projection", "dep:tgcalls-native", "tgcalls-native/native", "zeroclaw-channels/channel-speech-to-speech", "dep:zeroclaw-gemini-live", "dep:zeroclaw-spawn"]
+native-calls = ["native-projection", "dep:tgcalls-native", "tgcalls-native/native", "zeroclaw-channels/channel-speech-to-speech", "zeroclaw-channels/grok-subscription-ws", "dep:zeroclaw-gemini-live", "dep:zeroclaw-providers", "dep:zeroclaw-spawn"]
 
 [dependencies]
 tdlib-native = { git = "https://github.com/yanchenko/tdlib-native", rev = "fc54b92d1043edd8cf178a52c7e4c8fd8b9858f9", default-features = false }
-tgcalls-native = { git = "https://github.com/yanchenko/tgcalls-native", rev = "df4f4a63a47677ce2958bb69018fc28793b9e486", default-features = false, optional = true }
+tgcalls-native = { git = "https://github.com/yanchenko/tgcalls-native", rev = "049c77ee9e50e29410876e691261a3131f70c9e7", default-features = false, optional = true }
 zeroclaw-channels = { workspace = true, features = ["channel-telegram-account"] }
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -27,6 +27,7 @@ tokio = { version = "1.52", features = ["macros", "rt", "sync", "time"], optiona
 tokio-util = { version = "0.7", default-features = false, optional = true }
 zeroclaw-config = { workspace = true, optional = true }
 zeroclaw-gemini-live = { workspace = true, optional = true }
+zeroclaw-providers = { workspace = true, optional = true }
 zeroclaw-spawn = { workspace = true, optional = true }
 
 [dev-dependencies]

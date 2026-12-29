@@ -106,7 +106,7 @@ fn validate_header(raw: &[u8]) -> bool {
     upgrade && connection && accept
 }
 
-pub(super) struct BoundedUpgradeIo<T> {
+pub(in crate::speech_to_speech) struct BoundedUpgradeIo<T> {
     inner: Option<T>,
     // Maximum 16 KiB retained until a complete validated response. The same
     // buffer preserves bytes read past the delimiter, bounded by that budget.
@@ -115,7 +115,7 @@ pub(super) struct BoundedUpgradeIo<T> {
     delivered: usize,
 }
 impl<T> BoundedUpgradeIo<T> {
-    pub(super) fn new(inner: T) -> Self {
+    pub(in crate::speech_to_speech) fn new(inner: T) -> Self {
         Self {
             inner: Some(inner),
             buffered: Vec::with_capacity(MAX_HEADER),

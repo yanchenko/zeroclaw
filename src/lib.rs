@@ -289,6 +289,9 @@ pub enum ChannelCommands {
         /// Explicitly authorize the configured voice provider and potential billing.
         #[arg(long)]
         allow_voice_provider: bool,
+        /// Attest independently verified Grok Voice inclusion in the named subscription, with no separate API billing (local 15-minute call cap).
+        #[arg(long)]
+        confirm_grok_subscription_entitlement: bool,
     },
     /// Start all configured channels (handled in main.rs for async)
     Start,
