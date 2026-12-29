@@ -8533,6 +8533,14 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         Self::message_topic_thread_id(message).map(|id| id.to_string())
     }
 
+    #[cfg(test)]
+    pub(crate) fn parse_poll_boundary_fixture(
+        &self,
+        update: &serde_json::Value,
+    ) -> Option<ChannelMessage> {
+        self.parse_update_message(update)
+    }
+
     fn parse_update_message(&self, update: &serde_json::Value) -> Option<ChannelMessage> {
         let message = update.get("message")?;
 
@@ -11829,33 +11837,34 @@ impl Channel for TelegramChannel {
     async fn send_poll(&self, poll: &PollRequest) -> anyhow::Result<()> {
         anyhow::ensure!(
             poll.vote_reply == PollVoteReply::Ignore,
-            "Telegram native poll vote-triggered turns are not implemented"
+            telegram_cli_string("channel-telegram-poll-vote-reply-unsupported")
         );
         anyhow::ensure!(
             !poll.question.trim().is_empty() && poll.question.encode_utf16().count() <= 300,
-            "Invalid Telegram poll question"
+            telegram_cli_string("channel-telegram-poll-invalid-question")
         );
         anyhow::ensure!(
             (2..=10).contains(&poll.options.len()),
-            "Invalid Telegram poll option count"
+            telegram_cli_string("channel-telegram-poll-invalid-option-count")
         );
         let mut seen = std::collections::HashSet::new();
         anyhow::ensure!(
             poll.options.iter().all(|option| !option.trim().is_empty()
                 && option.encode_utf16().count() <= 100
                 && seen.insert(option.trim())),
-            "Invalid or duplicate Telegram poll option"
+            telegram_cli_string("channel-telegram-poll-invalid-option")
         );
         anyhow::ensure!(
             poll.selectable_count == 1 || poll.selectable_count as usize == poll.options.len(),
-            "Telegram supports single choice or unrestricted multi-choice polls"
+            telegram_cli_string("channel-telegram-poll-invalid-selection")
         );
         anyhow::ensure!(
             self.native_poll_readiness(&poll.recipient).await == NativePollReadiness::Available,
-            "Telegram native poll readiness blocked or unknown"
+            telegram_cli_string("channel-telegram-poll-readiness-unavailable")
         );
-        let (chat_id, _) =
-            Self::poll_destination(&poll.recipient).context("Invalid Telegram poll recipient")?;
+        let (chat_id, _) = Self::poll_destination(&poll.recipient).context(telegram_cli_string(
+            "channel-telegram-poll-invalid-recipient",
+        ))?;
         let args = serde_json::json!({
             "chat_id": chat_id,
             "question": poll.question,
@@ -11872,12 +11881,24 @@ impl Channel for TelegramChannel {
             .timeout(self.inline_api_timeout)
             .send_without_url()
             .await
-            .map_err(|_| anyhow::anyhow!("Telegram sendPoll delivery unconfirmed"))?;
-        anyhow::ensure!(response.status().is_success(), "Telegram sendPoll rejected");
-        let data: serde_json::Value = response
-            .json_without_token(&self.bot_token)
-            .await
-            .map_err(|_| anyhow::anyhow!("Telegram sendPoll response invalid"))?;
+            .map_err(|_| {
+                anyhow::anyhow!(telegram_cli_string(
+                    "channel-telegram-poll-delivery-unconfirmed"
+                ))
+            })?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            telegram_cli_string("channel-telegram-poll-delivery-rejected")
+        );
+        let data: serde_json::Value =
+            response
+                .json_without_token(&self.bot_token)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(telegram_cli_string(
+                        "channel-telegram-poll-response-invalid"
+                    ))
+                })?;
         anyhow::ensure!(
             data.get("ok").and_then(|v| v.as_bool()) == Some(true)
                 && data.pointer("/result/chat/id").and_then(|v| v.as_i64()) == Some(chat_id)
@@ -11885,7 +11906,7 @@ impl Channel for TelegramChannel {
                     .pointer("/result/poll/id")
                     .and_then(|v| v.as_str())
                     .is_some(),
-            "Telegram sendPoll native result unconfirmed"
+            telegram_cli_string("channel-telegram-poll-result-unconfirmed")
         );
         Ok(())
     }

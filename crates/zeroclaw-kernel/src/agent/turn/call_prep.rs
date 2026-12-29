@@ -332,8 +332,9 @@ pub(crate) async fn prepare_tool_calls(
             ctx.channel_origin_alias,
             ctx.channel_reply_target,
         ) {
+            let message = crate::i18n::get_required_cli_string(reason);
             let outcome = ToolExecutionOutcome {
-                output: reason.to_owned(),
+                output: message,
                 attachments: Vec::new(),
                 success: false,
                 error_reason: Some(reason.into()),
@@ -842,7 +843,16 @@ mod tests {
             "-100:42"
         );
         for index in [0, 1] {
-            assert!(!prepared.ordered_results[index].as_ref().unwrap().2.success);
+            let outcome = &prepared.ordered_results[index].as_ref().unwrap().2;
+            assert!(!outcome.success);
+            assert_eq!(
+                outcome.error_reason.as_deref(),
+                Some("turn-poll-cross-route-refused")
+            );
+            assert_eq!(
+                outcome.output,
+                crate::i18n::get_required_cli_string("turn-poll-cross-route-refused")
+            );
         }
     }
 

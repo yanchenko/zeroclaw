@@ -577,3 +577,5 @@ tool-send-via-param-background-body =
     Required non-empty message content to send immediately.
 
 tool-http-credential-param-description = Operator-managed credential alias bound to this HTTPS origin. Supports Bearer tokens, X-API-Key, Authorization: Token, and HTTP Basic. Pass only the alias.
+
+tool-poll-readiness-unavailable = Native poll is blocked or readiness is unknown for this conversation; no fallback was sent.

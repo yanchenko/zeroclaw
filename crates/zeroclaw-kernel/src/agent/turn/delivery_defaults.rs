@@ -66,14 +66,14 @@ pub(crate) fn bind_conversation_poll_route(
     let target = channel_reply_target
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or("Current Telegram conversation route is unavailable.")?;
+        .ok_or("turn-poll-route-unavailable")?;
     let alias = channel_alias
         .filter(|value| !value.trim().is_empty() && *value == value.trim())
-        .ok_or("Current Telegram conversation account is unavailable.")?;
+        .ok_or("turn-poll-account-unavailable")?;
     let exact = format!("{channel_name}.{alias}");
     let args = tool_args
         .as_object_mut()
-        .ok_or("Poll arguments must be an object.")?;
+        .ok_or("turn-poll-invalid-arguments")?;
     for (key, expected) in [("channel", exact.as_str()), ("recipient", target)] {
         match args.get(key) {
             None | Some(serde_json::Value::Null) => {}
@@ -81,7 +81,7 @@ pub(crate) fn bind_conversation_poll_route(
                 if value.trim().is_empty()
                     || value.trim() == expected
                     || (key == "channel" && value.trim() == channel_name) => {}
-            _ => return Err("Telegram poll must target the exact current conversation."),
+            _ => return Err("turn-poll-cross-route-refused"),
         }
     }
     args.insert("channel".into(), serde_json::Value::String(exact));

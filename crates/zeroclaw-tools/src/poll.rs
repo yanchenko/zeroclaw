@@ -363,7 +363,9 @@ On ACP channels that advertise elicitation.form, the tool blocks until the user 
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
-                error: Some("Native poll is blocked or readiness is unknown for this conversation; no fallback was sent.".into()),
+                error: Some(crate::i18n::get_required_tool_string(
+                    "tool-poll-readiness-unavailable",
+                )),
             });
         }
         if matches!(
