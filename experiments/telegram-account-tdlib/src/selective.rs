@@ -321,20 +321,28 @@ mod native_composition {
             channel: &TelegramAccountChannel,
             expected_client: ClientId,
             window: SelectiveReceiveWindow,
-        ) -> Result<Option<(SelectiveTextReceipt, TextUpdate)>> {
-            Ok(native
+        ) -> std::result::Result<
+            Option<Result<(SelectiveTextReceipt, TextUpdate)>>,
+            tdlib_native::native::Error,
+        > {
+            native
                 .receive_projected(0, |event| match event {
                     ProjectedEvent::Update { client, update }
                         if client == expected_client && update.kind() == "updateNewMessage" =>
                     {
-                        capture_projected_text(channel, window, expected_client, client, &update)
-                            .map(Some)
+                        Ok(Some(capture_projected_text(
+                            channel,
+                            window,
+                            expected_client,
+                            client,
+                            &update,
+                        )))
                     }
                     // Compile-only composition. The real owner must process
                     // every authority-affecting event before another poll.
                     _ => Ok(None),
-                })?
-                .flatten())
+                })
+                .map(Option::flatten)
         }
         let _ = receive_once;
     }
