@@ -143,6 +143,42 @@ dot-qualified bypass: all 21 prior tests passed, exactly the two new
 dot-qualified lookup/dispatcher tests failed as expected. The final guard
 reserves both qualifier forms. No live provider or credentials were involved.
 
+## Bounded public project API WebSocket proof (G5)
+
+In the test-only module, an explicitly eligible synthetic project API
+handshake constructs the fixed public TLS WebSocket request, without
+submitting it. Existing dev-only WebSocket dependency fixtures enforce
+256 KiB frame and message bounds before accepting payloads, then only accept
+bounded text. G1 remains responsible for validating JSON and interpreting
+protocol events. The test socket owner drops its stream on errors, timeout
+or polled-operation cancellation; partial writes are not reused or replayed.
+Transport write completion is not commentary acceptance or playback.
+
+The offline raw-duplex fixtures exercise actual RFC6455 frame exchange,
+early oversized-header rejection, aggregate fragmented input, binary/closed
+frames, ping handling and partial-write/read cancellation. First RED on
+base ee3cc0f: 23 prior tests passed and four new transport tests failed the
+intentionally unimplemented test-only scaffold as expected.
+
+Independent dependency review blocked a production connector: pinned
+tungstenite 0.29 handshake/client.rs logs serialized request bytes at TRACE
+(including Authorization despite a sensitive-header marker); frame/mod.rs
+and protocol/mod.rs can log frame payloads/close reasons, and
+tokio-tungstenite lib.rs logs raw errors. Global or temporary log-level
+changes are not a safety boundary. Production code therefore retains the
+nonconnecting G3 descriptor; a compile-fail API check guards against exposing
+an unaudited connector. The actual socket adapter is test-only, with no
+additional production WebSocket feature or credential path. No real project
+API connection, authentication or charges were attempted.
+
+Before call-driver integration, select or audit a nonlogging TLS/RFC6455
+transport which protects credentials, provider audio/text and errors even
+under verbose runtime logging. The driver must preserve full duplex without
+cancelling a pending read merely to process outgoing commands: the fixture
+adapter intentionally treats operation cancellation as terminal. Call
+authorization, exact generation/receipt binding, media pacing and actual
+live validation remain separate from this offline transport proof.
+
 ## Open decisions before upstream submission
 
 - Supported real voice authorization and billing path, including whether official subscription entitlement becomes available.
