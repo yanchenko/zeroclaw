@@ -1,0 +1,75 @@
+name: Fork Nix Git hash generation (diagnostic)
+on:
+  push:
+    branches: [ci/nix-hashes]
+    paths: [.github/workflows/fork-nix-hashes.yml]
+permissions:
+  contents: read
+concurrency:
+  group: fork-nix-hashes-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  generate:
+    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/ci/nix-hashes' && github.event.created && !github.event.forced && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      INTEGRATION_SHA: 78eab0ca3690dbc4b37ded33990650e1b3f007a3
+      NIXPKGS_REV: 0182a361324364ae3f436a63005877674cf45efb
+      NIXPKGS_NAR_HASH: sha256-0NBlEBKkN3lufyvFegY4TYv5mCNHbi5OmBDrzihbBMQ=
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      GIT_TERMINAL_PROMPT: '0'
+      GIT_CONFIG_GLOBAL: /dev/null
+      GIT_CONFIG_SYSTEM: /dev/null
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: credential.helper
+      GIT_CONFIG_VALUE_0: ''
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: yanchenko/zeroclaw
+          ref: ${{ env.INTEGRATION_SHA }}
+          persist-credentials: false
+      - name: Verify exact source and locked Nixpkgs provenance
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$INTEGRATION_SHA"
+          test "$(git ls-remote https://github.com/yanchenko/zeroclaw.git refs/heads/integration/telegram-account-voice | cut -f1)" = "$INTEGRATION_SHA"
+          jq -e --arg rev "$NIXPKGS_REV" --arg nar "$NIXPKGS_NAR_HASH" '.nodes.nixpkgs.locked | .owner=="NixOS" and .repo=="nixpkgs" and .rev==$rev and .narHash==$nar' flake.lock
+          python3 - <<'PY'
+          import tomllib
+          with open("Cargo.lock","rb") as f:
+              locked = tomllib.load(f)
+          git = {p["name"]:p["source"] for p in locked["package"] if p.get("source","").startswith("git+")}
+          assert set(git)=={"tdlib-native","tgcalls-native","tgcalls-native-sys"}, git
+          assert all(src.split("#")[-1] == ("fc54b92d1043edd8cf178a52c7e4c8fd8b9858f9" if name=="tdlib-native" else "049c77ee9e50e29410876e691261a3131f70c9e7") for name,src in git.items())
+          assert all(src.startswith("git+https://github.com/yanchenko/") for src in git.values())
+          print("Verified exact public Git dependency pins.")
+          PY
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: 1.100.1
+      - name: Install Nix using the upstream CI package mechanism
+        run: bash scripts/ci/apt_install.sh nix-bin nix-setup-systemd
+      - name: Generate hashes with the pinned official nix-prefetch-git
+        run: |
+          set -euo pipefail
+          nix --version
+          prefix="github:NixOS/nixpkgs/$NIXPKGS_REV"
+          nix --extra-experimental-features "nix-command flakes" flake metadata --json "$prefix" > "$RUNNER_TEMP/nixpkgs-metadata.json"
+          jq -e --arg rev "$NIXPKGS_REV" --arg nar "$NIXPKGS_NAR_HASH" '.locked | .rev==$rev and .narHash==$nar' "$RUNNER_TEMP/nixpkgs-metadata.json"
+          nix --extra-experimental-features "nix-command flakes" shell "$prefix#nix-prefetch-git" "$prefix#jq" --command bash scripts/dev/refresh-nix-hashes.sh
+          python3 scripts/ci/list_git_dep_keys.py --check-hashes nix/hashes.json
+          cargo +1.100.1 run --locked --release -p xtask --bin generate -- installers flake
+          git diff --exit-code -- Cargo.lock flake.lock
+          python3 - <<'PY'
+          import subprocess
+          paths=subprocess.check_output(["git","diff","--name-only"],text=True).splitlines()
+          assert "nix/hashes.json" in paths and set(paths) <= {"nix/hashes.json","flake.nix"}, paths
+          assert not subprocess.check_output(["git","ls-files","--others","--exclude-standard"],text=True).strip()
+          PY
+          git diff -- nix/hashes.json flake.nix
+          sha256sum nix/hashes.json flake.nix
+          echo 'Generated actual locked NAR hashes and canonical flake; diagnostic only, no source ref changes.' >> "$GITHUB_STEP_SUMMARY"
