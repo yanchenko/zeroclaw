@@ -16849,7 +16849,12 @@ impl NativeAccountRegistration {
     }
 
     fn key(&self) -> String {
-        composite_channel_key(self.channel.name(), Some(self.channel.alias()))
+        composite_channel_key(
+            self.channel.name(),
+            Some(zeroclaw_api::attribution::Attributable::alias(
+                self.channel.as_ref(),
+            )),
+        )
     }
 
     fn validate(&self, config: &Config, enabled: &[String]) -> Result<()> {
@@ -16894,7 +16899,9 @@ impl NativeAccountRegistration {
         let channel: Arc<dyn Channel> = self.channel.clone();
         channels.push(ConfiguredChannel {
             display_name: "Telegram account",
-            alias: Some(self.channel.alias().to_string()),
+            alias: Some(
+                zeroclaw_api::attribution::Attributable::alias(self.channel.as_ref()).to_string(),
+            ),
             channel,
         });
         Ok(())
