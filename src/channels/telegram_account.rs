@@ -175,7 +175,8 @@ fn private_directory(path: &Path, create: bool) -> Result<PathBuf> {
     ensure!(
         metadata.is_dir()
             && !metadata.file_type().is_symlink()
-            && metadata.permissions().mode() & 0o077 == 0,
+            // The lower six Unix permission bits are group and other.
+            && metadata.permissions().mode().trailing_zeros() >= 6,
         text("cli-telegram-account-private-directory")
     );
     Ok(path.canonicalize()?)
@@ -350,14 +351,22 @@ fn local_controller(
     Ok(())
 }
 
+/// Explicitly distinguish reuse of an authenticated database from first login.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoginMode {
+    Existing,
+    Interactive,
+}
+
 pub(super) async fn run(
     config: &Config,
     alias: &str,
-    login: bool,
+    mode: LoginMode,
     trust_native_library: bool,
     allow_voice_provider: bool,
     confirm_grok_subscription_entitlement: bool,
 ) -> Result<()> {
+    let login = mode == LoginMode::Interactive;
     ensure!(trust_native_library, text("cli-telegram-account-trust"));
     ensure!(
         std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
@@ -479,11 +488,10 @@ pub(super) async fn run(
         // process's only TDLib client and does not launch other native owners.
         unsafe {
             if login {
-                host.run_login_session(config.clone(), parameters, prompts, voice_factory)
+                Box::pin(host.run_login_session(config.clone(), parameters, prompts, voice_factory))
                     .await
             } else {
-                host.run_existing_session(config.clone(), parameters, voice_factory)
-                    .await
+                Box::pin(host.run_existing_session(config.clone(), parameters, voice_factory)).await
             }
         }
     };

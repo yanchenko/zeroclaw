@@ -33,14 +33,19 @@ pub async fn handle_command(command: crate::ChannelCommands, config: &Config) ->
             allow_voice_provider,
             confirm_grok_subscription_entitlement,
         } => {
-            telegram_account::run(
+            let mode = if login {
+                telegram_account::LoginMode::Interactive
+            } else {
+                telegram_account::LoginMode::Existing
+            };
+            Box::pin(telegram_account::run(
                 config,
                 &alias,
-                login,
+                mode,
                 trust_native_library,
                 allow_voice_provider,
                 confirm_grok_subscription_entitlement,
-            )
+            ))
             .await
         }
         crate::ChannelCommands::Start => {

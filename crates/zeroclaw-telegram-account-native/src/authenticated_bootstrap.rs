@@ -606,6 +606,64 @@ mod tests {
         );
     }
 
+    /// Run this one test explicitly with a verified local pinned TDLib
+    /// library. No database, parameters, credentials or login/network request
+    /// are supplied. Only the version query and initial auth metadata are
+    /// observed before closing the native instance.
+    #[test]
+    #[ignore = "requires an explicitly supplied verified local TDLib library"]
+    fn real_native_bootstrap_wakeup_before_parameters() {
+        let library = PathBuf::from(
+            std::env::var_os("ZEROCLAW_TEST_TDLIB_NATIVE_LIBRARY")
+                .expect("set the verified local TDLib library path"),
+        );
+        // SAFETY: explicitly supplied verified local test library; this
+        // isolated test is its sole receive owner and never authorizes.
+        let mut native = unsafe { Native::load(&library) }.unwrap();
+        let client = native.create_client().unwrap();
+        let mut probe = None;
+        let mut pending = None;
+        let result = (|| -> Result<()> {
+            // Reproduce the prior deadlock boundary: no client update is
+            // emitted simply because create_client was called.
+            ensure!(
+                native
+                    .receive_projected(50, |event| {
+                        bootstrap_event(event, client, &mut probe, &mut pending)
+                    })?
+                    .is_none(),
+                "unexpected event before initial request"
+            );
+            probe = Some(start_client(&mut native, client)?);
+            let mut state = BootstrapState::new(false);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Some(event) = native.receive_projected(50, |event| {
+                    bootstrap_event(event, client, &mut probe, &mut pending)
+                })? {
+                    match state.advance(event) {
+                        Step::Wait => {}
+                        Step::SendParameters => return Ok(()), // do NOT send parameters in this test
+                        _ => anyhow::bail!("unexpected bootstrap pre-authorization event"),
+                    }
+                }
+            }
+            anyhow::bail!("native client did not wake before parameters")
+        })();
+        if let Some(key) = probe.take() {
+            native.retire(key);
+        }
+        let enrollment = AccountEnrollment {
+            account_generation: 1,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+        };
+        let close = close_exact_native(&mut native, client, enrollment);
+        assert_eq!(close, super::super::native_owner::ShutdownStatus::Verified);
+        result.unwrap();
+    }
+
     #[test]
     fn existing_session_requires_parameters_ack_and_ready_in_either_order() {
         for order in [
