@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   technical:
-    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/ci/upstream-technical' && !github.event.created && !github.event.forced && !github.event.deleted && github.event.before == '393870a89a04d30e6a328c0ec7e4143a920d765b'
+    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/ci/upstream-technical' && !github.event.created && !github.event.forced && !github.event.deleted && github.event.before == 'd6bb0334ce42b4450d40424feade0ccadf2d9850'
     name: technical / ${{ matrix.stage }}
     strategy:
       fail-fast: false
@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      INTEGRATION_SHA: 9dc1c5a1a2a0d6095a3b71c5f086c6dfdc182f7c
+      INTEGRATION_SHA: a90b9088cecac90b3891b70d071459cb0fb7c4cd
       BASE_SHA: 3f6bd552c0fcb2c586527abbb1d7c2acf864a2dc
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
