@@ -11835,7 +11835,54 @@ async fn process_channel_message_body(
     // The exact enriched content, so the post-loop strip finds this turn's
     // row even when the loop appended user-role rows after it.
     let mut outgoing_user_turn_composed_content: Option<String> = None;
-    let preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref());
+    let mut preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref());
+    // Live owner evidence belongs in the transient turn preamble, not the
+    // cached system prompt or persisted conversation. Scope to the resolved
+    // adapter and exact resolved conversation after trusted inbound hooks;
+    // never include account IDs. Telegram must not infer missing alias identity
+    // from the generic single-channel delivery fallback.
+    if channel_tool_available_for_turn(
+        callable_protocol_exposed,
+        ctx.tools_registry.as_ref(),
+        per_turn_excluded_tools,
+        "poll",
+    ) && let Some(channel) = target_channel.as_ref()
+    {
+        use zeroclaw_api::channel::NativePollReadiness;
+        let telegram_exact_route = !matches!(msg.channel.as_str(), "telegram" | "telegram_account")
+            || msg
+                .channel_alias
+                .as_deref()
+                .filter(|alias| !alias.trim().is_empty() && *alias == alias.trim())
+                .and_then(|alias| {
+                    ctx.channels_by_name
+                        .get(&format!("{}.{alias}", msg.channel))
+                })
+                .is_some_and(|exact| Arc::ptr_eq(exact, channel));
+        let readiness = if !telegram_exact_route {
+            NativePollReadiness::Unknown
+        } else if ctx
+            .security
+            .authorize_tool_operation(zeroclaw_config::policy::ToolOperation::Act, "poll")
+            .is_err()
+        {
+            NativePollReadiness::Blocked
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                channel.native_poll_readiness(&msg.reply_target),
+            )
+            .await
+            .unwrap_or(NativePollReadiness::Unknown)
+        };
+        let state = match readiness {
+            NativePollReadiness::Available => "available",
+            NativePollReadiness::Unsupported => "unsupported (text fallback only)",
+            NativePollReadiness::Blocked => "blocked",
+            NativePollReadiness::Unknown => "unknown",
+        };
+        preamble.push_str(&format!("[conversation-capability] native_poll={state}; observation only, action permission and input are rechecked at execution.\n\n"));
+    }
     if let Some(last_turn) = history.last_mut()
         && last_turn.role == "user"
     {
@@ -35973,6 +36020,207 @@ runtime_profile = "hinted"
         }
         fn alias(&self) -> &str {
             "SessionsCurrentModelProvider"
+        }
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    async fn telegram_poll_inbound_to_native_boundary_and_denied_routes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_json, method, path_regex},
+        };
+
+        struct PollProvider {
+            allowed: Arc<AtomicBool>,
+            revoke: bool,
+            cross_route: bool,
+            seen_readiness: AtomicBool,
+            seen_result: AtomicBool,
+        }
+        impl zeroclaw_api::attribution::Attributable for PollProvider {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                DummyModelProvider.role()
+            }
+            fn alias(&self) -> &str {
+                "poll-boundary-fixture"
+            }
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for PollProvider {
+            async fn chat_with_system(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &str,
+                _: Option<f64>,
+            ) -> anyhow::Result<String> {
+                anyhow::bail!("poll boundary fixture requires conversation history")
+            }
+            async fn chat_with_history(
+                &self,
+                messages: &[ChatMessage],
+                _: &str,
+                _: Option<f64>,
+            ) -> anyhow::Result<String> {
+                if let Some(result) = messages
+                    .iter()
+                    .find(|msg| msg.role == "user" && msg.content.contains("[Tool results]"))
+                {
+                    let expected = if self.cross_route || self.revoke {
+                        "no fallback was sent"
+                    } else {
+                        "Native poll created"
+                    };
+                    let observed = result.content.contains(expected)
+                        || (self.cross_route
+                            && result.content.contains("exact current conversation"));
+                    self.seen_result.store(observed, Ordering::SeqCst);
+                    return Ok("Poll request processed.".into());
+                }
+                self.seen_readiness.store(
+                    messages.iter().any(|msg| {
+                        msg.content
+                            .contains("[conversation-capability] native_poll=available")
+                    }),
+                    Ordering::SeqCst,
+                );
+                if self.revoke {
+                    self.allowed.store(false, Ordering::SeqCst);
+                }
+                let mut args = serde_json::json!({"question":"Choose", "options":["A","B"]});
+                if self.cross_route {
+                    args["channel"] = serde_json::json!("telegram.other");
+                }
+                Ok(format!(
+                    "<tool_call>\n{}\n</tool_call>",
+                    serde_json::json!({"name":"poll","arguments":args})
+                ))
+            }
+        }
+        for (revoke, cross_route) in [(false, false), (false, true), (true, false)] {
+            let server = MockServer::start().await;
+            let allowed = Arc::new(AtomicBool::new(true));
+            let permission = allowed.clone();
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/getMe$"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}}),
+                    ),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/getChat$"))
+                .and(body_json(serde_json::json!({"chat_id":-100123})))
+                .respond_with(move |_: &wiremock::Request| ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":{"id":-100123,"type":"supergroup","permissions":{"can_send_polls":permission.load(Ordering::SeqCst)}}}))).mount(&server).await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/getChatMember$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok":true,"result":{"status":"member","user":{"id":99}}}),
+                ))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/sendPoll$"))
+                .and(body_json(serde_json::json!({"chat_id":-100123,"question":"Choose","options":[{"text":"A"},{"text":"B"}],"allows_multiple_answers":false,"is_anonymous":true})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":{"chat":{"id":-100123},"poll":{"id":"fixture-poll"}}})))
+                .expect(if revoke || cross_route {0} else {1}).mount(&server).await;
+            Mock::given(method("POST"))
+                .and(path_regex(
+                    r"/bot[^/]+/(sendMessage|sendChatAction|setMessageReaction)$",
+                ))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"ok":true,"result":{"message_id":1}})),
+                )
+                .mount(&server)
+                .await;
+            let telegram = Arc::new(
+                crate::telegram::TelegramChannel::new(
+                    "fixture-token".into(),
+                    "fixture",
+                    Arc::new(|| vec!["*".into()]),
+                    false,
+                )
+                .with_api_base(server.uri())
+                .with_ack_reactions(false)
+                .with_trusted_group_resolver(Arc::new(|| vec!["-100123".into()])),
+            );
+            let message = telegram.parse_poll_boundary_fixture(&serde_json::json!({"message":{"message_id":8,"chat":{"id":-100123,"type":"supergroup"},"from":{"id":11,"username":"test_user"},"text":"Ask a poll"}})).expect("authorized inbound Telegram update");
+            assert_eq!(message.channel_alias.as_deref(), Some("fixture"));
+            assert_eq!(message.reply_target, "-100123");
+            let config = zeroclaw_config::schema::TelegramConfig {
+                reply_min_interval_secs: 1,
+                ..Default::default()
+            };
+            let paced = crate::paced_channel::PacedChannel::wrap(telegram, &config);
+            let other: Arc<dyn Channel> = Arc::new(
+                crate::telegram::TelegramChannel::new(
+                    "other-fixture-token".into(),
+                    "other",
+                    Arc::new(|| vec!["*".into()]),
+                    false,
+                )
+                .with_api_base(server.uri())
+                .with_trusted_group_resolver(Arc::new(|| vec!["-100123".into()])),
+            );
+            let map = HashMap::from([
+                ("telegram.fixture".to_string(), paced.clone()),
+                ("telegram.other".to_string(), other),
+            ]);
+            let security = Arc::new(SecurityPolicy::default());
+            let poll = Box::new(tools::PollTool::new(
+                security.clone(),
+                Arc::new(parking_lot::RwLock::new(map.clone())),
+            ));
+            let provider = Arc::new(PollProvider {
+                allowed,
+                revoke,
+                cross_route,
+                seen_readiness: AtomicBool::new(false),
+                seen_result: AtomicBool::new(false),
+            });
+            let mut ctx = telegram_voice_delivery_ctx(paced, provider.clone(), vec![poll]);
+            let inner = Arc::get_mut(&mut ctx).unwrap();
+            inner.channels_by_name = Arc::new(map);
+            inner.security = security;
+            inner.ack_reactions = false;
+            inner.show_tool_calls = false;
+            // The shared fixture's placeholder prompt does not expose a tool
+            // protocol. Build the real text-tool instructions, as daemon
+            // startup does for a non-native provider.
+            Arc::make_mut(&mut inner.system_prompt)
+                .push_str(&build_tool_instructions(inner.tools_registry.as_ref()));
+            assert!(text_tool_protocol_advertised(&inner.system_prompt));
+            process_channel_message(ctx, message, CancellationToken::new()).await;
+            let requests = server.received_requests().await.unwrap();
+            let api_methods = requests
+                .iter()
+                .map(|r| r.url.path().rsplit('/').next())
+                .collect::<Vec<_>>();
+            assert!(
+                provider.seen_readiness.load(Ordering::SeqCst),
+                "model must observe live scoped readiness; fixture API methods: {api_methods:?}"
+            );
+            assert!(
+                provider.seen_result.load(Ordering::SeqCst),
+                "model must receive the actual native success or denied result"
+            );
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.url.path().ends_with("/sendPoll"))
+                    .count(),
+                if revoke || cross_route { 0 } else { 1 }
+            );
+            assert!(
+                !requests
+                    .iter()
+                    .filter(|r| r.url.path().ends_with("/sendMessage"))
+                    .any(|r| String::from_utf8_lossy(&r.body).contains("Choose")),
+                "no numbered-text fallback"
+            );
         }
     }
 

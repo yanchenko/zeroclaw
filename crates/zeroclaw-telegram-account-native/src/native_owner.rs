@@ -17,8 +17,8 @@ use std::{
 };
 use tdlib_native::{
     api::{
-        functions::{Close, GetChat, GetMe, GetUser, SearchPublicChat},
-        types::{Chat, Message, Ok as TdOk, User},
+        functions::{Close, GetChat, GetMe, GetUser, SearchPublicChat, SendChatAction},
+        types::{Chat, ChatAction, Message, Ok as TdOk, User},
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply},
 };
@@ -323,6 +323,15 @@ fn after_receive<T>(
     }
 }
 
+fn typing_request(enrollment: AccountEnrollment, typing: bool) -> Result<SendChatAction> {
+    Ok(SendChatAction {
+        chat_id: id(enrollment.owner_chat_id)?,
+        topic_id: None,
+        business_connection_id: String::new(),
+        action: typing.then(|| Box::new(ChatAction::ChatActionTyping)),
+    })
+}
+
 /// Owns one native instance and its exact client. Construct and drive this
 /// on the dedicated thread that created Native (which is !Send/!Sync).
 /// The supplied runtime must be actively driven by the host independently.
@@ -596,7 +605,32 @@ impl NativeOwner {
                 return Ok(None);
             }
         }
-        self.start_next_send()
+        if let Some(outcome) = self.start_next_send()? {
+            return Ok(Some(outcome));
+        }
+        self.send_pending_typing()
+    }
+
+    fn send_pending_typing(&mut self) -> Result<Option<PollOutcome>> {
+        if self.send.is_some() || self.send_sealed || self.closed {
+            return Ok(None);
+        }
+        let Some(epoch) = self.verified else {
+            return Ok(None);
+        };
+        if let Ok(Some(typing)) = self
+            .runtime
+            .block_on(self.channel.claim_native_typing(epoch))
+        {
+            let request = typing_request(self.enrollment, typing)?;
+            // Activity is ephemeral and best-effort. Never retry or report
+            // delivery from local acceptance; retire the exact reply ticket.
+            if let Ok(pending) = self.native.send(self.client, &request) {
+                self.native.retire(pending);
+            }
+            return Ok(Some(PollOutcome::Progress));
+        }
+        Ok(None)
     }
     fn progress_active_voice(&mut self) -> Result<()> {
         if let Some(voice) = self.voice.as_mut()
@@ -656,6 +690,7 @@ impl NativeOwner {
                 return Err(error);
             }
         };
+        submission.apply_telegram_formatting(|html| self.native.parse_telegram_html(html).ok());
         let Some(request) = submission.take_request() else {
             self.send_sealed = true;
             self.channel.seal_native_transport();
@@ -1193,4 +1228,25 @@ mod shutdown_tests {
             assert!(tracker.complete());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn typing_request_uses_only_enrolled_chat_and_typed_activity() {
+    let enrollment = AccountEnrollment {
+        account_generation: 1,
+        self_id: 11,
+        owner_id: 42,
+        owner_chat_id: 42,
+    };
+    let start = serde_json::to_value(typing_request(enrollment, true).unwrap()).unwrap();
+    let stop = serde_json::to_value(typing_request(enrollment, false).unwrap()).unwrap();
+    assert_eq!(start["@type"], "sendChatAction");
+    assert_eq!(start["chat_id"], 42);
+    assert_eq!(start["action"]["@type"], "chatActionTyping");
+    assert!(start["topic_id"].is_null());
+    assert_eq!(start["business_connection_id"], "");
+    assert_eq!(stop["@type"], "sendChatAction");
+    assert_eq!(stop["chat_id"], 42);
+    assert!(stop["action"].is_null());
 }

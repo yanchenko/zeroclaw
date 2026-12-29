@@ -51,6 +51,47 @@ pub(crate) fn maybe_inject_originating_channel(
     }
 }
 
+/// Bind conversational Telegram polls to host-owned turn routing. Explicit
+/// conflicting model/hook input must fail, rather than silently retarget a poll.
+pub(crate) fn bind_conversation_poll_route(
+    tool_name: &str,
+    tool_args: &mut serde_json::Value,
+    channel_name: &str,
+    channel_alias: Option<&str>,
+    channel_reply_target: Option<&str>,
+) -> Result<(), &'static str> {
+    if tool_name != "poll" || !matches!(channel_name, "telegram" | "telegram_account") {
+        return Ok(());
+    }
+    let target = channel_reply_target
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("turn-poll-route-unavailable")?;
+    let alias = channel_alias
+        .filter(|value| !value.trim().is_empty() && *value == value.trim())
+        .ok_or("turn-poll-account-unavailable")?;
+    let exact = format!("{channel_name}.{alias}");
+    let args = tool_args
+        .as_object_mut()
+        .ok_or("turn-poll-invalid-arguments")?;
+    for (key, expected) in [("channel", exact.as_str()), ("recipient", target)] {
+        match args.get(key) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(value))
+                if value.trim().is_empty()
+                    || value.trim() == expected
+                    || (key == "channel" && value.trim() == channel_name) => {}
+            _ => return Err("turn-poll-cross-route-refused"),
+        }
+    }
+    args.insert("channel".into(), serde_json::Value::String(exact));
+    args.insert(
+        "recipient".into(),
+        serde_json::Value::String(target.to_owned()),
+    );
+    Ok(())
+}
+
 pub(crate) fn maybe_inject_channel_delivery_defaults(
     tool_name: &str,
     tool_args: &mut serde_json::Value,
@@ -163,8 +204,74 @@ pub(crate) fn maybe_inject_channel_delivery_defaults(
 
 #[cfg(test)]
 mod tests {
-    use super::{maybe_inject_channel_delivery_defaults, maybe_inject_originating_channel};
+    use super::{
+        bind_conversation_poll_route, maybe_inject_channel_delivery_defaults,
+        maybe_inject_originating_channel,
+    };
 
+    #[test]
+    fn telegram_poll_binds_exact_route_and_rejects_cross_route() {
+        for kind in ["telegram", "telegram_account"] {
+            let exact = format!("{kind}.second");
+            for value in [
+                serde_json::json!({}),
+                serde_json::json!({"channel":kind}),
+                serde_json::json!({"channel":exact,"recipient":"-100:42"}),
+            ] {
+                let mut args = value;
+                bind_conversation_poll_route(
+                    "poll",
+                    &mut args,
+                    kind,
+                    Some("second"),
+                    Some("-100:42"),
+                )
+                .unwrap();
+                assert_eq!(args["channel"], exact);
+                assert_eq!(args["recipient"], "-100:42");
+            }
+            for mut args in [
+                serde_json::json!({"channel":format!("{kind}.other")}),
+                serde_json::json!({"recipient":"-200"}),
+                serde_json::json!({"recipient":"-100:43"}),
+                serde_json::json!({"channel":"discord"}),
+                serde_json::json!({"channel":4}),
+            ] {
+                assert!(
+                    bind_conversation_poll_route(
+                        "poll",
+                        &mut args,
+                        kind,
+                        Some("second"),
+                        Some("-100:42")
+                    )
+                    .is_err()
+                );
+            }
+            assert!(
+                bind_conversation_poll_route(
+                    "poll",
+                    &mut serde_json::json!({}),
+                    kind,
+                    Some("second"),
+                    None
+                )
+                .is_err()
+            );
+            for missing_alias in [None, Some(""), Some("   "), Some(" second ")] {
+                assert!(
+                    bind_conversation_poll_route(
+                        "poll",
+                        &mut serde_json::json!({}),
+                        kind,
+                        missing_alias,
+                        Some("-100:42"),
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
     #[test]
     fn null_delivery_is_replaced_with_channel_defaults() {
         let mut args = serde_json::json!({

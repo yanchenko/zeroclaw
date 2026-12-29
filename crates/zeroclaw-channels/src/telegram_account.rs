@@ -9,13 +9,17 @@ use crate::telegram_owner_gate::{
 use anyhow::{Result, anyhow, ensure};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, mpsc as async_mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::{
     attribution::{Attributable, ChannelKind, Role},
-    channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage},
+    channel::{
+        Channel, ChannelConversationScope, ChannelMessage, NativePollReadiness, PollRequest,
+        SendMessage,
+    },
 };
 
 const KIND: &str = "telegram_account";
@@ -236,6 +240,14 @@ struct Active {
     handed_off: bool,
 }
 
+// A single coalesced best-effort activity request, not an outbound message.
+// None receipt denotes cancellation of a previously claimed activity.
+struct TypingIntent {
+    receipt: Option<String>,
+    captured: Authority,
+    deadline: Instant,
+}
+
 struct State {
     gate: OwnerGate<SqliteStore>,
     // Dropped after the gate/connection, keeping receipt ownership until close.
@@ -248,6 +260,8 @@ struct State {
     selective_wall_high_water: u64,
     pending: HashMap<String, Pending>,
     active: HashMap<String, Active>,
+    typing_intent: Option<TypingIntent>,
+    typing_claimed: Option<Authority>,
     route: Option<(String, String)>,
     native_registered: bool,
     // Explicit local denial invalidates presented tickets even if Chat is
@@ -359,6 +373,8 @@ impl State {
     fn clear_captures(&mut self) {
         self.pending.clear();
         self.active.clear();
+        self.typing_intent = None;
+        self.typing_claimed = None;
         self.pending_native_call = None;
         if let Some(lease) = self.approved_native_call.take() {
             self.gate.stop_call(lease.lease.token());
@@ -491,6 +507,8 @@ impl Worker {
                         selective_wall_high_water: 0,
                         pending: HashMap::new(),
                         active: HashMap::new(),
+                        typing_intent: None,
+                        typing_claimed: None,
                         route: None,
                         native_registered: false,
                         native_consent_revision: 0,
@@ -627,6 +645,8 @@ pub struct TelegramAccountChannel {
     incoming_tx: async_mpsc::Sender<ChannelMessage>,
     incoming_rx: Mutex<Option<async_mpsc::Receiver<ChannelMessage>>>,
     outgoing_tx: async_mpsc::Sender<OutboundText>,
+    // Hint only, never authority: avoid an actor round trip on every idle poll.
+    typing_pending: AtomicBool,
     listener_cancel: std::sync::Mutex<Option<CancellationToken>>,
 }
 impl TelegramAccountChannel {
@@ -654,6 +674,7 @@ impl TelegramAccountChannel {
                 incoming_tx,
                 incoming_rx: Mutex::new(Some(incoming_rx)),
                 outgoing_tx,
+                typing_pending: AtomicBool::new(false),
                 listener_cancel: std::sync::Mutex::new(None),
             },
             outgoing_rx,
@@ -1524,6 +1545,94 @@ impl TelegramAccountChannel {
             })
             .await
     }
+    async fn queue_typing(&self, recipient: &str, typing: bool) -> Result<()> {
+        ensure!(
+            recipient == self.owner_chat_id.to_string(),
+            "account typing recipient denied"
+        );
+        let queued = self
+            .worker
+            .call(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                let deadline = now + COMMAND_TIMEOUT;
+                if typing {
+                    // The shared scoped typing controller calls this only after
+                    // binding the turn. Never authorize from identity alone.
+                    let Some((id, active)) = s
+                        .active
+                        .iter()
+                        .filter(|(_, a)| {
+                            a.bound && !a.sent && s.gate.check_chat(a.captured).is_ok()
+                        })
+                        .max_by_key(|(_, a)| a.deadline)
+                    else {
+                        return Ok(false);
+                    };
+                    s.typing_intent = Some(TypingIntent {
+                        receipt: Some(id.clone()),
+                        captured: active.captured,
+                        deadline: deadline.min(active.deadline),
+                    });
+                } else {
+                    // Supersede an unsent start, and only send cancellation if
+                    // there was an actual earlier native handoff in this epoch.
+                    s.typing_intent = s
+                        .typing_claimed
+                        .filter(|authority| s.gate.check_chat(*authority).is_ok())
+                        .map(|captured| TypingIntent {
+                            receipt: None,
+                            captured,
+                            deadline,
+                        });
+                }
+                Ok(s.typing_intent.is_some())
+            })
+            .await?;
+        if queued {
+            self.typing_pending.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Consume at most one action on the sole native owner after an idle
+    /// receive. Re-check captured authority and the bound receipt at handoff.
+    /// Revocation after a successful handoff cannot retract in-flight I/O.
+    pub async fn claim_native_typing(&self, epoch: NativeIdentityEpoch) -> Result<Option<bool>> {
+        if !self.typing_pending.swap(false, Ordering::AcqRel) {
+            return Ok(None);
+        }
+        self.worker
+            .call(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                let Some(intent) = s.typing_intent.take() else {
+                    return Ok(None);
+                };
+                if now >= intent.deadline
+                    || !s.gate.same_identity_epoch(epoch.0)
+                    || s.gate.check_chat(intent.captured).is_err()
+                {
+                    return Ok(None);
+                }
+                if let Some(id) = intent.receipt {
+                    if !s
+                        .active
+                        .get(&id)
+                        .is_some_and(|a| a.bound && !a.sent && a.captured == intent.captured)
+                    {
+                        return Ok(None);
+                    }
+                    s.typing_claimed = Some(intent.captured);
+                    Ok(Some(true))
+                } else {
+                    s.typing_claimed = None;
+                    Ok(Some(false))
+                }
+            })
+            .await
+    }
+
     pub async fn close(&self) -> Result<()> {
         self.worker.close().await
     }
@@ -1570,6 +1679,29 @@ impl Channel for TelegramAccountChannel {
     }
     fn requires_individual_ingress(&self) -> bool {
         true
+    }
+    /// The only supported ordinary-account route is a verified human private
+    /// chat, for which TDLib does not permit native polls. Do not report an
+    /// absent identity as evidence and never fall back to another chat.
+    async fn native_poll_readiness(&self, recipient: &str) -> NativePollReadiness {
+        if recipient != self.owner_chat_id.to_string() {
+            return NativePollReadiness::Blocked;
+        }
+        self.worker
+            .call(|state| {
+                Ok(if state.gate.capture().is_ok() {
+                    NativePollReadiness::Blocked
+                } else {
+                    NativePollReadiness::Unknown
+                })
+            })
+            .await
+            .unwrap_or(NativePollReadiness::Unknown)
+    }
+    async fn send_poll(&self, _poll: &PollRequest) -> Result<()> {
+        // Ordinary human-private scope cannot become a native poll route by
+        // changing permission, Premium status, or model-selected recipient.
+        anyhow::bail!("native polls are not permitted in the enrolled ordinary private chat")
     }
     fn uses_cancel_token(&self) -> bool {
         true
@@ -1755,6 +1887,12 @@ impl Channel for TelegramAccountChannel {
                 Ok(())
             })
             .await
+    }
+    async fn start_typing(&self, recipient: &str) -> Result<()> {
+        self.queue_typing(recipient, true).await
+    }
+    async fn stop_typing(&self, recipient: &str) -> Result<()> {
+        self.queue_typing(recipient, false).await
     }
     async fn send(&self, _: &SendMessage) -> Result<()> {
         anyhow::bail!("account generic send unsupported")
@@ -1954,6 +2092,102 @@ mod tests {
             .unwrap();
         (channel, rx)
     }
+    #[tokio::test]
+    async fn typing_hooks_only_claim_current_bound_owner_activity() {
+        let dir = private_test_dir();
+        let (channel, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let epoch = channel
+            .worker
+            .call(|s| Ok(NativeIdentityEpoch(s.gate.capture().unwrap())))
+            .await
+            .unwrap();
+        assert!(channel.start_typing("99").await.is_err());
+        channel.start_typing("42").await.unwrap();
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+
+        let msg = channel
+            .test_candidate(1, "hello", Instant::now())
+            .await
+            .unwrap();
+        assert!(channel.admit_inbound(&msg).await.unwrap());
+        channel.start_typing("42").await.unwrap();
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+        channel
+            .inbound_runtime_bound(&msg, "agent", "history")
+            .await
+            .unwrap();
+
+        // Multiple refreshes coalesce; an unsent start is cancelled locally.
+        channel.start_typing("42").await.unwrap();
+        channel.stop_typing("42").await.unwrap();
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+        channel.start_typing("42").await.unwrap();
+        channel.start_typing("42").await.unwrap();
+        assert_eq!(
+            channel.claim_native_typing(epoch).await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+
+        channel.stop_typing("42").await.unwrap();
+        channel.stop_typing("42").await.unwrap();
+        assert_eq!(
+            channel.claim_native_typing(epoch).await.unwrap(),
+            Some(false)
+        );
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+        channel.start_typing("42").await.unwrap();
+        channel.inbound_returned(&msg).await.unwrap();
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+
+        let msg = channel
+            .test_candidate(2, "hello", Instant::now())
+            .await
+            .unwrap();
+        assert!(channel.admit_inbound(&msg).await.unwrap());
+        channel
+            .inbound_runtime_bound(&msg, "agent", "history")
+            .await
+            .unwrap();
+        channel.start_typing("42").await.unwrap();
+        channel.revoke_native_chat_consent().await.unwrap();
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+        channel.stop_typing("42").await.unwrap();
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn actual_ordinary_account_native_poll_is_blocked_only_for_verified_scope() {
+        let dir = private_test_dir();
+        let (channel, mut outbound) = enrolled(dir.path().join("receipts.sqlite")).await;
+        assert_eq!(
+            channel.native_poll_readiness("42").await,
+            NativePollReadiness::Blocked
+        );
+        assert_eq!(
+            channel.native_poll_readiness("99").await,
+            NativePollReadiness::Blocked
+        );
+        assert!(
+            channel
+                .send_poll(&PollRequest::new(
+                    "42",
+                    "Question?",
+                    vec!["A".into(), "B".into()]
+                ))
+                .await
+                .is_err()
+        );
+        assert!(outbound.try_recv().is_err());
+        channel.invalidate_identity().await.unwrap();
+        assert_eq!(
+            channel.native_poll_readiness("42").await,
+            NativePollReadiness::Unknown
+        );
+        channel.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn account_selective_native_capture_requires_exact_grant_and_receipt() {
         use std::sync::Arc;

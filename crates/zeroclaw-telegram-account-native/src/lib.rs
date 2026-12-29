@@ -47,7 +47,7 @@ use tdlib_native::{
         functions::SendMessage,
         types::{
             AuthorizationState, Chat, FormattedText, InputMessageContent, LinkPreviewOptions,
-            Message, MessageSendOptions, Update, User,
+            Message, MessageSendOptions, TextEntity, TextEntityType, Update, User,
         },
     },
 };
@@ -143,6 +143,71 @@ pub struct PreparedSend {
     early: BTreeMap<i64, Terminal>,
     outcome: Option<SubmissionOutcome>,
 }
+/// The shared HTML converter only emits a narrow set of formatting tags; the
+/// fixed-mode local parser must return valid UTF-16 ranges and no other actions.
+/// The trusted parser normally emits ordered non-overlapping entities for this
+/// converter (a fenced block is a single Pre/PreCode entity). Anything else
+/// falls back to the original literal response.
+fn valid_owner_formatting(formatted: &FormattedText) -> bool {
+    let FormattedText::FormattedText { text, entities } = formatted;
+    if text.trim().is_empty() || text.len() > MAX_ACCOUNT_TEXT_BYTES || entities.is_empty() {
+        return false;
+    }
+    let mut offsets = Vec::with_capacity(text.chars().count() + 1);
+    offsets.push(0usize);
+    let mut end = 0usize;
+    for ch in text.chars() {
+        end += ch.len_utf16();
+        offsets.push(end);
+    }
+    let mut previous_end = 0;
+    for entity in entities {
+        let Some(TextEntity::TextEntity {
+            offset,
+            length,
+            r#type,
+        }) = entity.as_deref()
+        else {
+            return false;
+        };
+        let (Ok(start), Ok(len)) = (usize::try_from(*offset), usize::try_from(*length)) else {
+            return false;
+        };
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        if len == 0
+            || start < previous_end
+            || offsets.binary_search(&start).is_err()
+            || offsets.binary_search(&end).is_err()
+        {
+            return false;
+        }
+        previous_end = end;
+        let allowed = match r#type.as_deref() {
+            Some(
+                TextEntityType::TextEntityTypeBold
+                | TextEntityType::TextEntityTypeItalic
+                | TextEntityType::TextEntityTypeUnderline
+                | TextEntityType::TextEntityTypeStrikethrough
+                | TextEntityType::TextEntityTypeCode
+                | TextEntityType::TextEntityTypePre
+                | TextEntityType::TextEntityTypeBlockQuote,
+            ) => true,
+            Some(TextEntityType::TextEntityTypePreCode { language }) => language.is_empty(),
+            Some(TextEntityType::TextEntityTypeTextUrl { url }) => {
+                (url.starts_with("http://") || url.starts_with("https://"))
+                    && !url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+            }
+            _ => false,
+        };
+        if !allowed {
+            return false;
+        }
+    }
+    true
+}
+
 impl PreparedSend {
     pub fn new(
         owner: AccountEnrollment,
@@ -201,6 +266,33 @@ impl PreparedSend {
             outcome: None,
         })
     }
+    /// Apply the shared Bot API formatting to the already claimed final text
+    /// via a trusted local, non-network parser. No extra outbound receipt,
+    /// message, or retry; anything invalid retains the literal original.
+    pub fn apply_telegram_formatting(
+        &mut self,
+        parse: impl FnOnce(String) -> Option<FormattedText>,
+    ) {
+        let Some(request) = self.request.as_mut() else {
+            return;
+        };
+        let Some(InputMessageContent::InputMessageText { text, .. }) =
+            request.input_message_content.as_deref_mut()
+        else {
+            return;
+        };
+        let Some(FormattedText::FormattedText { text: original, .. }) = text.as_deref() else {
+            return;
+        };
+        let html = zeroclaw_channels::telegram_text::markdown_to_telegram_html(original);
+        if html == *original {
+            return;
+        }
+        if let Some(formatted) = parse(html).filter(valid_owner_formatting) {
+            *text = Some(Box::new(formatted));
+        }
+    }
+
     pub fn take_request(&mut self) -> Option<SendMessage> {
         if self.outcome.is_some() {
             None

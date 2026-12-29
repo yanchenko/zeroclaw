@@ -2248,3 +2248,27 @@ service-control-active-turn-refused = Service stop, restart, or uninstall was no
 # Durable transcript recovery record only; hydration does not send a message or
 # automatically replay tools. The preceding durable user row owns the request.
 channel-runtime-interrupted-request = [Request interrupted before a final result was recorded. Your preceding request is preserved. Some actions may already have completed; their outcomes are unverified here. Ask to continue from that request, first checking current state and operation receipts before repeating any external action. No automatic retry was started.]
+
+# Conversation-scoped native poll refusal and delivery results.
+turn-poll-route-unavailable = Current Telegram conversation route is unavailable.
+turn-poll-account-unavailable = Current Telegram conversation account is unavailable.
+turn-poll-invalid-arguments = Poll arguments must be an object.
+turn-poll-cross-route-refused = Telegram poll must target the exact current conversation.
+channel-telegram-poll-vote-reply-unsupported = Telegram native poll vote-triggered turns are not implemented
+channel-telegram-poll-invalid-question = Invalid Telegram poll question
+channel-telegram-poll-invalid-option-count = Invalid Telegram poll option count
+channel-telegram-poll-invalid-option = Invalid or duplicate Telegram poll option
+channel-telegram-poll-invalid-selection = Telegram supports single choice or unrestricted multi-choice polls
+channel-telegram-poll-readiness-unavailable = Telegram native poll readiness blocked or unknown
+channel-telegram-poll-invalid-recipient = Invalid Telegram poll recipient
+channel-telegram-poll-delivery-unconfirmed = Telegram sendPoll delivery unconfirmed
+channel-telegram-poll-delivery-rejected = Telegram sendPoll rejected
+channel-telegram-poll-response-invalid = Telegram sendPoll response invalid
+channel-telegram-poll-result-unconfirmed = Telegram sendPoll native result unconfirmed
+
+# WhatsApp native-poll readiness
+channel-whatsapp-poll-invalid-recipient = Invalid WhatsApp poll recipient
+channel-whatsapp-poll-recipient-blocked = WhatsApp poll recipient is not permitted by the channel allowlist or group policy
+channel-whatsapp-poll-recipient-unverified = WhatsApp poll recipient identity cannot be verified locally
+channel-whatsapp-poll-not-connected = WhatsApp Web client not connected or authenticated
+channel-whatsapp-poll-delivery-unconfirmed = WhatsApp native poll delivery unconfirmed

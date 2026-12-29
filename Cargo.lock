@@ -10931,7 +10931,7 @@ dependencies = [
 [[package]]
 name = "tdlib-native"
 version = "0.1.0"
-source = "git+https://github.com/yanchenko/tdlib-native?rev=fc54b92d1043edd8cf178a52c7e4c8fd8b9858f9#fc54b92d1043edd8cf178a52c7e4c8fd8b9858f9"
+source = "git+https://github.com/yanchenko/tdlib-native?rev=a9642572058623f5e31e51c399ca4072876993f3#a9642572058623f5e31e51c399ca4072876993f3"
 dependencies = [
  "base64 0.22.1",
  "libloading 0.8.9",

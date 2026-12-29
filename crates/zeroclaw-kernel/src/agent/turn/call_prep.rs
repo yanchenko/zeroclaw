@@ -4,7 +4,9 @@
 
 use super::approval_gate::{ApprovalGateOutcome, gate_tool_approval};
 use super::context::TurnCtx;
-use super::delivery_defaults::maybe_inject_channel_delivery_defaults;
+use super::delivery_defaults::{
+    bind_conversation_poll_route, maybe_inject_channel_delivery_defaults,
+};
 use super::events::{
     ProgressEvent, StreamDelta, emit_tool_call_pair, emit_tool_call_pending, emit_tool_result,
     send_progress,
@@ -319,6 +321,36 @@ pub(crate) async fn prepare_tool_calls(
                     tool_args = args;
                 }
             }
+        }
+
+        // Bind after the modifying hook: neither model nor hook-provided
+        // destination can override this turn's trusted Telegram route.
+        if let Err(reason) = bind_conversation_poll_route(
+            &tool_name,
+            &mut tool_args,
+            ctx.channel_name,
+            ctx.channel_origin_alias,
+            ctx.channel_reply_target,
+        ) {
+            let message = crate::i18n::get_required_cli_string(reason);
+            let outcome = ToolExecutionOutcome {
+                output: message,
+                attachments: Vec::new(),
+                success: false,
+                error_reason: Some(reason.into()),
+                duration: Duration::ZERO,
+                receipt: None,
+                output_data: None,
+            };
+            record_undispatchable_tool_call(ctx, &tool_name, &outcome, iteration).await;
+            if let Some(hook_context) = hook_context.as_ref() {
+                abandon_prepared_context(ctx, hook_context, &tool_name).await;
+            }
+            if let Some(tx) = ctx.event_tx {
+                emit_tool_call_pair(tx, call, &outcome).await;
+            }
+            ordered_results[idx] = Some((tool_name.clone(), call.tool_call_id.clone(), outcome));
+            continue;
         }
 
         maybe_inject_channel_delivery_defaults(
@@ -757,7 +789,70 @@ mod tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_origin_alias: None,
             channel_thread_ts: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_poll_preparation_refuses_other_alias_or_recipient_before_dispatch() {
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let (tx, _rx) = mpsc::channel(16);
+        let mut ctx = test_ctx(&observer, &pacing, &tx);
+        ctx.channel_name = "telegram";
+        ctx.channel_origin_alias = Some("origin");
+        ctx.channel_reply_target = Some("-100:42");
+        let calls = [
+            serde_json::json!({"channel":"telegram.other","question":"Choose","options":["A","B"]}),
+            serde_json::json!({"recipient":"-100:43","question":"Choose","options":["A","B"]}),
+            serde_json::json!({"question":"Choose","options":["A","B"]}),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, arguments)| ParsedToolCall {
+            name: "poll".into(),
+            arguments,
+            tool_call_id: Some(format!("call-{i}")),
+        })
+        .collect::<Vec<_>>();
+        let tools = stub_tools(&["poll"]);
+        let mut seen = HashSet::new();
+        let mut prompt_seen = HashSet::new();
+        let prepared = prepare_tool_calls(
+            &ctx,
+            &tools,
+            None,
+            &[],
+            &calls,
+            &mut seen,
+            &mut prompt_seen,
+            0,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.executable_indices, [2]);
+        assert_eq!(
+            prepared.executable_calls[0].arguments["channel"],
+            "telegram.origin"
+        );
+        assert_eq!(
+            prepared.executable_calls[0].arguments["recipient"],
+            "-100:42"
+        );
+        for index in [0, 1] {
+            let outcome = &prepared.ordered_results[index].as_ref().unwrap().2;
+            assert!(!outcome.success);
+            assert_eq!(
+                outcome.error_reason.as_deref(),
+                Some("turn-poll-cross-route-refused")
+            );
+            assert_eq!(
+                outcome.output,
+                crate::i18n::get_required_cli_string("turn-poll-cross-route-refused")
+            );
         }
     }
 
