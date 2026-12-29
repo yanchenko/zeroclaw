@@ -47,8 +47,12 @@ case "$lane" in
         args=(-p zeroclaw-channels --no-default-features --features channel-telegram-account --lib)
         run_test telegram-account "${args[@]}" telegram_account
         run_test telegram-owner-gate "${args[@]}" telegram_owner_gate
-        run_test tdlib-generated --manifest-path experiments/telegram-account-tdlib/Cargo.toml --lib --tests
-        run_test tdlib-selective-actor --manifest-path experiments/telegram-account-tdlib/Cargo.toml --features native-projection --lib --tests
+        run_test tdlib-generated -p zeroclaw-telegram-account-native --no-default-features --lib --tests
+        run_test tdlib-selective-actor -p zeroclaw-telegram-account-native --no-default-features --features native-projection --lib --tests
+        run_test telegram-account-config -p zeroclaw-config --lib ordinary_telegram_account
+        run_test telegram-foreground -p zeroclaw --no-default-features --features channel-telegram-account --lib foreground_profile
+        echo 'Compile the explicit root Telegram account binary (no run)'
+        cargo +1.96.0 check --locked -p zeroclaw --no-default-features --features channel-telegram-account --bin zeroclaw
         ;;
     voice)
         args=(-p zeroclaw-channels --no-default-features --features channel-speech-to-speech,channel-voice-call,ws-transport --lib)

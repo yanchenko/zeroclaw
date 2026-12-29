@@ -14,8 +14,10 @@ not persisted or passed to compile/test steps. No write token, account secrets,
 caches, paid or larger runners. Jobs are independent standard Ubuntu 24.04 runners (two
 Cargo jobs each, bounded timeout, no debug/incremental artifacts retained).
 
-PR15: account/durable dispatch, owner gate, exact nested lockfile default and
-native-projection synthetic tests (no native TDLib library/account).
+PR15: account/durable dispatch, owner gate, relocated workspace crate with
+no-default-features and native-projection synthetic tests, config and foreground
+fixtures, locked explicit opt-in root binary compile (no native library/account
+or native-calls feature).
 PR16: speech-to-speech broker and provider fixtures on the current head,
 GPT-Live dispatcher/transport, explicit Grok contract filter, Gemini client.
 All three require nonempty fixture results; no live endpoint use.
