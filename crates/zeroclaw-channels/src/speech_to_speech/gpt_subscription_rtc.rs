@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use opus::{Application, Channels, Decoder, Encoder};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -99,7 +99,7 @@ async fn receive_audio(
         let (packet, _) = tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
-            result = track.read_rtp() => result.map_err(|_| anyhow!("voice RTP read failed"))?,
+            result = track.read_rtp() => result.map_err(|_| anyhow::Error::msg("voice RTP read failed"))?,
         };
         let seq = packet.header.sequence_number;
         if let Some(last) = previous {
@@ -171,9 +171,9 @@ impl SubscriptionPeer {
         let lifetime = PeerLifetime::new(peer, stop.clone());
         tokio::select! {
             biased;
-            _ = stop.cancelled() => Err(anyhow!("voice owner revoked")),
+            _ = stop.cancelled() => Err(anyhow::Error::msg("voice owner revoked")),
             result = tokio::time::timeout(SETUP, Self::negotiate(lifetime, exchange)) =>
-                result.unwrap_or_else(|_| Err(anyhow!("voice negotiation timed out"))),
+                result.unwrap_or_else(|_| Err(anyhow::Error::msg("voice negotiation timed out"))),
         }
     }
 
@@ -212,7 +212,7 @@ impl SubscriptionPeer {
                         stop.cancel();
                     } else {
                         // Reading RTP must not block the peer's own callback loop.
-                        tokio::spawn(async move {
+                        ::zeroclaw_spawn::spawn!(level = DEBUG, async move {
                             if receive_audio(track, tx, stop.clone()).await.is_err() {
                                 stop.cancel();
                             }
@@ -238,7 +238,7 @@ impl SubscriptionPeer {
         ));
         let sender = peer.add_track(track.clone()).await?;
         // Drain RTCP so sender state and peer feedback continue to progress.
-        tokio::spawn({
+        ::zeroclaw_spawn::spawn!(level = DEBUG, {
             let stop = stop.clone();
             async move {
                 loop {
@@ -289,7 +289,7 @@ impl SubscriptionPeer {
         let offer = peer
             .local_description()
             .await
-            .ok_or_else(|| anyhow!("voice offer missing"))?
+            .ok_or_else(|| anyhow::Error::msg("voice offer missing"))?
             .sdp;
         ensure!(
             !offer.is_empty() && offer.len() <= MAX_SDP && !stop.is_cancelled(),
@@ -297,16 +297,16 @@ impl SubscriptionPeer {
         );
         let answer = exchange(offer)
             .await
-            .map_err(|_| anyhow!("subscription voice offer refused"))?;
+            .map_err(|_| anyhow::Error::msg("subscription voice offer refused"))?;
         ensure!(
             !answer.is_empty() && answer.len() <= MAX_SDP && !stop.is_cancelled(),
             "voice answer unavailable"
         );
         let answer = RTCSessionDescription::answer(answer)
-            .map_err(|_| anyhow!("invalid voice SDP answer"))?;
+            .map_err(|_| anyhow::Error::msg("invalid voice SDP answer"))?;
         peer.set_remote_description(answer)
             .await
-            .map_err(|_| anyhow!("voice SDP answer rejected"))?;
+            .map_err(|_| anyhow::Error::msg("voice SDP answer rejected"))?;
         if data.ready_state() != RTCDataChannelState::Open {
             opened.notified().await;
         }
@@ -399,9 +399,9 @@ async fn guarded_write<T, E>(
     let guard = stop.clone().drop_guard();
     let result = tokio::select! {
         biased;
-        _ = stop.cancelled() => Err(anyhow!("voice owner revoked")),
+        _ = stop.cancelled() => Err(anyhow::Error::msg("voice owner revoked")),
         result = tokio::time::timeout_at(deadline.into(), write) =>
-            result.map_err(|_| anyhow!("voice write expired")).and_then(|r| r.map_err(|_| anyhow!("voice write failed"))),
+            result.map_err(|_| anyhow::Error::msg("voice write expired")).and_then(|r| r.map_err(|_| anyhow::Error::msg("voice write failed"))),
     };
     if result.is_ok() {
         guard.disarm();
@@ -421,7 +421,7 @@ impl PeerLifetime {
         // This sole close task is installed before the offer exchange. Owner
         // revocation closes the underlying peer even with a retained handle,
         // and Drop never needs a runtime context or races another close.
-        tokio::spawn({
+        ::zeroclaw_spawn::spawn!(level = DEBUG, {
             let peer = peer.clone();
             let stop = stop.clone();
             async move {
@@ -720,7 +720,7 @@ mod tests {
             &owner,
             |_| {
                 calls.fetch_add(1, Ordering::Relaxed);
-                async { Err(anyhow!("subscription refused")) }
+                async { Err(anyhow::Error::msg("subscription refused")) }
             },
             local_settings(),
         )
@@ -732,7 +732,7 @@ mod tests {
             &owner,
             |_| {
                 calls.fetch_add(1, Ordering::Relaxed);
-                async { Err(anyhow!("must not execute")) }
+                async { Err(anyhow::Error::msg("must not execute")) }
             },
             local_settings(),
         )

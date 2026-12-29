@@ -9,7 +9,7 @@ use crate::speech_to_speech::{
     owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession},
     voice_wire_json::parse_unique,
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::{
@@ -51,7 +51,8 @@ struct Protocol {
 
 impl Protocol {
     fn data(&mut self, raw: &str) -> Result<Option<OwnedVoiceEvent>> {
-        let value = parse_unique(raw.as_bytes()).map_err(|_| anyhow!("invalid voice event"))?;
+        let value =
+            parse_unique(raw.as_bytes()).map_err(|_| anyhow::Error::msg("invalid voice event"))?;
         match value.get("type").and_then(Value::as_str) {
             Some("session.started" | "session.updated") => {
                 let session = checked_id(&value["session"]["id"])?;
@@ -73,7 +74,7 @@ impl Protocol {
                 let id = checked_id(&item["id"])?;
                 let text = item["text"]
                     .as_str()
-                    .ok_or_else(|| anyhow!("invalid input transcript"))?;
+                    .ok_or_else(|| anyhow::Error::msg("invalid input transcript"))?;
                 ensure!(
                     self.seen_items.len() < MAX_TRANSCRIPT_ITEMS
                         && self.seen_items.insert(format!("input:{id}")),
@@ -150,7 +151,7 @@ impl Protocol {
             // Provider-local events may evolve. Unknown data cannot trigger
             // dispatch, control writes, credential use or a second session.
             Some(_) => Ok(None),
-            None => Err(anyhow!("voice event type missing")),
+            None => Err(anyhow::Error::msg("voice event type missing")),
         }
     }
 
@@ -190,7 +191,7 @@ fn checked_id(value: &Value) -> Result<&str> {
     value
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= MAX_ID && !id.contains('\0'))
-        .ok_or_else(|| anyhow!("invalid voice identity"))
+        .ok_or_else(|| anyhow::Error::msg("invalid voice identity"))
 }
 
 enum Payload {
@@ -229,13 +230,13 @@ impl Control {
                 cancellation,
                 written,
             })
-            .map_err(|_| anyhow!("voice driver unavailable"))?;
+            .map_err(|_| anyhow::Error::msg("voice driver unavailable"))?;
         let result = tokio::select! {
             biased;
-            _ = self.stop.cancelled() => Err(anyhow!("voice generation revoked")),
+            _ = self.stop.cancelled() => Err(anyhow::Error::msg("voice generation revoked")),
             result = tokio::time::timeout_at(deadline.into(), receipt) =>
-                result.map_err(|_| anyhow!("voice command write unconfirmed"))?
-                    .map_err(|_| anyhow!("voice driver ended"))?,
+                result.map_err(|_| anyhow::Error::msg("voice command write unconfirmed"))?
+                    .map_err(|_| anyhow::Error::msg("voice driver ended"))?,
         };
         if result.is_ok() {
             guard.disarm();
@@ -299,7 +300,7 @@ where
 pub(super) fn start(peer: SubscriptionPeer, generation: CancellationToken) -> OwnedVoiceSession {
     let (commands, input) = mpsc::channel(4);
     let (events, output) = mpsc::channel(16);
-    tokio::spawn({
+    ::zeroclaw_spawn::spawn!(level = DEBUG, {
         let generation = generation.clone();
         async move {
             let _seal = generation.clone().drop_guard();
@@ -339,7 +340,7 @@ async fn drive(
                     None => anyhow::bail!("voice peer closed"),
                 };
                 if let Some(event) = event {
-                    events.try_send(event).map_err(|_| anyhow!("voice event queue full"))?;
+                    events.try_send(event).map_err(|_| anyhow::Error::msg("voice event queue full"))?;
                 }
             }
             command = input.recv() => {
@@ -349,8 +350,8 @@ async fn drive(
                 }
                 let result = tokio::select! {
                     biased;
-                    _ = stop.cancelled() => Err(anyhow!("voice generation revoked")),
-                    _ = reply_cancelled(command.cancellation.as_ref()) => Err(anyhow!("voice reply revoked")),
+                    _ = stop.cancelled() => Err(anyhow::Error::msg("voice generation revoked")),
+                    _ = reply_cancelled(command.cancellation.as_ref()) => Err(anyhow::Error::msg("voice reply revoked")),
                     result = tokio::time::timeout_at(command.deadline.into(), async {
                         match command.payload {
                             Payload::Audio(frame) => peer.send_pcm(frame, command.deadline).await,
@@ -363,7 +364,7 @@ async fn drive(
                                 Ok(())
                             }
                         }
-                    }) => result.map_err(|_| anyhow!("voice write unconfirmed"))?,
+                    }) => result.map_err(|_| anyhow::Error::msg("voice write unconfirmed"))?,
                 };
                 let success = result.is_ok();
                 let _ = command.written.send(result);

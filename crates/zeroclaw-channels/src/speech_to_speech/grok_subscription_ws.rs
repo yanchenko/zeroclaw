@@ -367,7 +367,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
         let (tx, rx) = mpsc::channel(8);
         let (events, output) = mpsc::channel(16);
         let stop = self.stop.clone();
-        let task = tokio::spawn(self.drive(rx, events));
+        let task = ::zeroclaw_spawn::spawn!(level = DEBUG, self.drive(rx, events));
         (
             GrokHandle {
                 control: GrokControl { commands: tx, stop },

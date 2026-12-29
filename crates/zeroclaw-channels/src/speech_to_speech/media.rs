@@ -277,7 +277,7 @@ impl AdmittedCallMedia {
         let mut queue = self
             .playback
             .lock()
-            .map_err(|_| anyhow::anyhow!("media queue unavailable"))?;
+            .map_err(|_| anyhow::Error::msg("media queue unavailable"))?;
         if queue.discard_expired() {
             self.lost_since_turn.store(true, Ordering::Release);
         }
@@ -296,7 +296,7 @@ impl AdmittedCallMedia {
         let mut queue = self
             .playback
             .lock()
-            .map_err(|_| anyhow::anyhow!("media queue unavailable"))?;
+            .map_err(|_| anyhow::Error::msg("media queue unavailable"))?;
         ensure!(
             queue.tracked_turns != Some(true),
             "tracked playback requires a consumption fence"
@@ -320,7 +320,7 @@ impl AdmittedCallMedia {
         let mut queue = self
             .playback
             .lock()
-            .map_err(|_| anyhow::anyhow!("media queue unavailable"))?;
+            .map_err(|_| anyhow::Error::msg("media queue unavailable"))?;
         if queue.discard_expired() {
             self.lost_since_turn.store(true, Ordering::Release);
         }
