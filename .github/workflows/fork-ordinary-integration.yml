@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   integration:
-    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/ci/integration-tests' && github.event.created && !github.event.forced && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/ci/integration-tests' && !github.event.created && !github.event.forced && !github.event.deleted && github.event.before == 'f53969d8b30c437b49fce6c589087534b63618ef'
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
@@ -21,7 +21,7 @@ jobs:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
       PR_NUMBER: integrated
-      PR_SHA: 82a710da406e3170dc8df738453ef87c1919d011
+      PR_SHA: 625581655d67adec318ea3f627b1b1d123dede0a
       TEST_LANE: integration
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd

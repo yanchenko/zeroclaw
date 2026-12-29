@@ -90,13 +90,18 @@ case "$lane" in
             telegram_account_native_registration_owns_exact_speech_broker_handle
             telegram_account_native_registration_uses_exact_real_dispatcher_route
             account_native_incoming_call_requires_voice_and_deduplicates_exact_offer
+            account_outgoing_call_reserves_before_create_and_binds_only_once
+            account_normal_voice_end_archives_exact_final_transcript_once
         )
         run_test integrated-account "${args[@]}" telegram_account
         required_fixtures=(
             owned_media_registered_listener_reserves_before_connect_and_revokes_exact_call
             owned_media_uses_actual_session_for_capture_playback_and_exact_reply
+            owned_media_prior_text_snapshot_is_exact_and_transient
         )
         run_test integrated-media "${args[@]}" owned_media
+        required_fixtures=(prior_context_excludes_runtime_tool_carriers_despite_plain_roles)
+        run_test integrated-prior-context "${args[@]}" prior_context_excludes_runtime_tool_carriers
         required_fixtures=(
             gpt_live_pcm48k_capture_preserves_earliest_transport_deadline
             gpt_live_pcm48k_capture_expired_half_is_never_restamped
