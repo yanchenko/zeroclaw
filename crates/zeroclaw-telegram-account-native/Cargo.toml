@@ -1,17 +1,15 @@
 [package]
-name = "zeroclaw-telegram-account-tdlib-experiment"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.96"
-license = "MIT OR Apache-2.0"
+name = "zeroclaw-telegram-account-native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 publish = false
 
-# A separate lockfile/workspace: the ordinary ZeroClaw build must not resolve
-# or link a native or unpublished git dependency.
-[workspace]
-
+# Private workspace crate: actual native library loading stays explicit and
+# default binaries do not activate this channel.
 [features]
-default = []
+default = ["native-projection"]
 native-projection = ["tdlib-native/native", "dep:tokio", "dep:tokio-util", "dep:zeroclaw-config", "dep:base64", "dep:zeroize"]
 # Explicit local shim required. Never enabled by default or distribution.
 native-calls = ["native-projection", "dep:tgcalls-native", "tgcalls-native/native"]
@@ -19,7 +17,7 @@ native-calls = ["native-projection", "dep:tgcalls-native", "tgcalls-native/nativ
 [dependencies]
 tdlib-native = { git = "https://github.com/yanchenko/tdlib-native", rev = "fc54b92d1043edd8cf178a52c7e4c8fd8b9858f9", default-features = false }
 tgcalls-native = { git = "https://github.com/yanchenko/tgcalls-native", rev = "df4f4a63a47677ce2958bb69018fc28793b9e486", default-features = false, optional = true }
-zeroclaw-channels = { path = "../../crates/zeroclaw-channels", default-features = false, features = ["channel-telegram-account"] }
+zeroclaw-channels = { workspace = true, features = ["channel-telegram-account"] }
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -27,9 +25,9 @@ base64 = { version = "0.22", optional = true }
 zeroize = { version = "1.8", optional = true }
 tokio = { version = "1.52", features = ["macros", "rt", "sync", "time"], optional = true }
 tokio-util = { version = "0.7", default-features = false, optional = true }
-zeroclaw-config = { path = "../../crates/zeroclaw-config", default-features = false, optional = true }
+zeroclaw-config = { workspace = true, optional = true }
 
 [dev-dependencies]
-zeroclaw-api = { path = "../../crates/zeroclaw-api" }
+zeroclaw-api.workspace = true
 tempfile = "3.26"
 tokio = { version = "1.52", features = ["macros", "rt", "sync", "time"] }

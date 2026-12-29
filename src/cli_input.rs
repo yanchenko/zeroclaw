@@ -117,6 +117,29 @@ impl SecretInput {
     }
 
     pub fn interact(self) -> Result<String> {
+        self.interact_with_reader(|| Ok(event::read()?))
+    }
+
+    /// Same masked local prompt, with bounded polling so a foreground native
+    /// host ending can cancel terminal input and release raw mode.
+    #[cfg(all(unix, feature = "channel-telegram-account"))]
+    pub fn interact_cancellable(
+        self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<String> {
+        self.interact_with_reader(|| {
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(interrupted_input());
+                }
+                if event::poll(std::time::Duration::from_millis(50))? {
+                    return Ok(event::read()?);
+                }
+            }
+        })
+    }
+
+    fn interact_with_reader(self, read_event: impl FnMut() -> Result<Event>) -> Result<String> {
         let raw_mode_was_enabled = terminal::is_raw_mode_enabled()?;
         if !raw_mode_was_enabled {
             terminal::enable_raw_mode()?;
@@ -127,11 +150,9 @@ impl SecretInput {
 
         let stderr = std::io::stderr();
         let mut writer = stderr.lock();
-        self.interact_with_events(
-            &mut writer,
-            || Ok(event::read()?),
-            || terminal::size().map_or(80, |(columns, _)| columns),
-        )
+        self.interact_with_events(&mut writer, read_event, || {
+            terminal::size().map_or(80, |(columns, _)| columns)
+        })
     }
 
     fn interact_with_events<W, R, C>(

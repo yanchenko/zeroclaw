@@ -7,7 +7,7 @@ use tdlib_native::api::types::{AuthorizationState, Chat, Message, Update, User};
 use zeroclaw_channels::telegram_account::{
     AccountEnrollment, SubmissionOutcome, TelegramAccountChannel,
 };
-use zeroclaw_telegram_account_tdlib_experiment::{OwnerProjection, PreparedSend};
+use zeroclaw_telegram_account_native::{OwnerProjection, PreparedSend};
 
 const OWNER: AccountEnrollment = AccountEnrollment {
     account_generation: 1,

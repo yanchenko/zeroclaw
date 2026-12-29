@@ -274,6 +274,19 @@ pub enum ChannelCommands {
     },
     /// List all configured channels
     List,
+    /// Start one explicitly enrolled ordinary Telegram account in the foreground.
+    #[cfg(all(unix, feature = "channel-telegram-account"))]
+    TelegramAccount {
+        /// Exact configured account alias.
+        #[arg(long)]
+        alias: String,
+        /// Allow deliberate first-time local phone/code/password login.
+        #[arg(long)]
+        login: bool,
+        /// Confirm that the configured native library and its dependencies are trusted code.
+        #[arg(long)]
+        trust_native_library: bool,
+    },
     /// Start all configured channels (handled in main.rs for async)
     Start,
     /// Run health checks for configured channels (handled in main.rs for async)

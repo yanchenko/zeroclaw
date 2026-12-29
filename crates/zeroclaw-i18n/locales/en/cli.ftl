@@ -1570,6 +1570,23 @@ cli-channels-configure-hint = To configure:      zeroclaw config set channels.<n
 # Refusal when a cron announcement or one-off send names a channel instance
 # whose `enabled` is false. `table` is the config table (`lark` for Feishu).
 cli-channels-delivery-disabled = [channels.{$table}.{$alias}] is disabled; set enabled = true to deliver
+cli-telegram-account-profile-invalid = Configure an enabled Telegram account profile with explicit valid IDs and absolute local paths.
+cli-telegram-account-owner-invalid = Exactly one enabled agent must own the configured Telegram account alias.
+cli-telegram-account-foreground-conflict = Use a dedicated foreground configuration without other enabled channels or SOP runtime.
+cli-telegram-account-private-directory = Telegram account state must be a private local directory.
+cli-telegram-account-trust = Confirm that the configured native library is trusted with --trust-native-library.
+cli-telegram-account-api-hash = Your Telegram application API hash
+cli-telegram-account-db-key = Your TDLib database encryption key
+cli-telegram-account-phone = Telegram phone number with country code
+cli-telegram-account-code = Telegram authentication code
+cli-telegram-account-password = Telegram two-factor password
+cli-telegram-account-waiting = Waiting for verified local account identity. No chat consent has been granted.
+cli-telegram-account-menu = Local controls: G grant Chat, R revoke Chat, Q quit.
+cli-telegram-account-confirm = Grant Chat for self ID {$self}, owner ID {$owner}, private chat ID {$chat}? Press Y to approve; any other key denies.
+cli-telegram-account-granted = Chat consent granted for this verified session.
+cli-telegram-account-revoked = Chat consent revoked.
+cli-telegram-account-shutdown-unknown = Native account close was not verified.
+
 
 cli-models-set-ok = Default model set to "{ $model }" on { $provider }.
 cli-models-set-context-window = Context window set to { $tokens } tokens, as reported by { $provider }.

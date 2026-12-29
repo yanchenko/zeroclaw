@@ -19118,6 +19118,10 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub telegram: HashMap<String, TelegramConfig>,
+    /// Ordinary Telegram accounts, activated only by explicit local foreground command.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub telegram_account: HashMap<String, TelegramAccountConfig>,
     /// Discord bot channel instances (`[channels.discord.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -19397,6 +19401,13 @@ impl ChannelsConfig {
                 name: "Telegram",
                 desc: "connect your bot",
                 configured: !self.telegram.is_empty(),
+            },
+            ChannelInfo {
+                kind: "telegram_account",
+                config_key: "telegram_account",
+                name: "Telegram account (foreground only)",
+                desc: "explicit local owner account",
+                configured: !self.telegram_account.is_empty(),
             },
             ChannelInfo {
                 kind: "speech_to_speech",
@@ -19752,8 +19763,9 @@ impl ChannelsConfig {
         })
     }
 
-    /// Returns `true` when at least one channel entry across all channel types
-    /// has `enabled = true`. Used by the daemon to decide whether the channels
+    /// Returns `true` when at least one daemon-managed channel entry
+    /// has `enabled = true`. Foreground-only ordinary Telegram accounts are
+    /// deliberately excluded. Used by the daemon to decide whether the channels
     /// supervisor should be started — a config with only `enabled = false`
     /// entries (e.g. partially-configured or disabled bots) must not start the
     /// supervisor, otherwise it exits immediately and restarts in a tight loop.
@@ -19805,9 +19817,12 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 38] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 39] {
         [
             ("telegram", !self.telegram.is_empty(), true),
+            // Ordinary account sends require an exact causal receipt, not a
+            // name-addressed heartbeat or arbitrary one-shot delivery.
+            ("telegram_account", !self.telegram_account.is_empty(), false),
             ("discord", !self.discord.is_empty(), true),
             ("slack", !self.slack.is_empty(), true),
             ("mattermost", !self.mattermost.is_empty(), true),
@@ -19909,6 +19924,7 @@ impl Default for ChannelsConfig {
         Self {
             cli: true,
             telegram: HashMap::new(),
+            telegram_account: HashMap::new(),
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
@@ -20301,6 +20317,48 @@ fn parse_trusted_group_scope(entry: &str) -> Result<TrustedGroupScope, TrustedGr
             Ok(TrustedGroupScope::Topic { chat_id, thread_id })
         }
     }
+}
+
+/// Explicit enrolled ordinary Telegram account. No credentials or consent
+/// are persisted here; the trusted foreground controller requests local input.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "channels.telegram_account"]
+pub struct TelegramAccountConfig {
+    /// Available for explicit foreground activation, never daemon auto-start.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub enabled: bool,
+    /// Stable enrollment namespace for durable ingress receipts. Keep unchanged
+    /// across restarts; an intentional new enrollment requires separate state.
+    #[serde(default)]
+    #[tab(Connection)]
+    pub account_generation: u64,
+    /// Exact numeric self account identity.
+    #[serde(default)]
+    #[tab(Connection)]
+    pub self_id: u64,
+    /// Exact numeric ordinary human owner identity.
+    #[serde(default)]
+    #[tab(Connection)]
+    pub owner_id: u64,
+    /// Exact private chat ID of the enrolled human peer.
+    #[serde(default)]
+    #[tab(Connection)]
+    pub owner_chat_id: u64,
+    /// Operator's official TDLib application API ID (the hash is prompted).
+    #[serde(default)]
+    #[tab(Connection)]
+    pub api_id: i32,
+    /// Trusted operator-chosen absolute TDLib shared-library path.
+    #[serde(default)]
+    #[tab(Connection)]
+    pub native_library: String,
+    /// Operator-chosen absolute private state directory containing separate
+    /// tdlib database and durable receipt database.
+    #[serde(default)]
+    #[tab(Connection)]
+    pub state_directory: String,
 }
 
 /// Telegram bot channel configuration.
@@ -43789,6 +43847,7 @@ auto_save = true
                         send_transcript: false,
                     },
                 )]),
+                telegram_account: HashMap::new(),
                 discord: HashMap::new(),
                 slack: HashMap::new(),
                 mattermost: HashMap::new(),
@@ -46900,6 +46959,37 @@ access_token = "tok"
         assert!(!parsed.dm_only);
         assert!(!parsed.ignore_attachments);
         assert!(!parsed.ignore_stories);
+    }
+
+    #[test]
+    async fn ordinary_telegram_account_is_canonical_but_not_daemon_started() {
+        let mut config = Config::default();
+        config.channels.telegram_account.insert(
+            "local".into(),
+            TelegramAccountConfig {
+                enabled: true,
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+                api_id: 1,
+                native_library: "/trusted/libtdjson.so".into(),
+                state_directory: "/private/account".into(),
+            },
+        );
+        let channel = crate::providers::ChannelRef::new("telegram_account.local");
+        assert!(config.validate_agent_channels("owner", &[channel]).is_ok());
+        assert!(config.channels.is_channel_configured("telegram_account"));
+        assert!(!config.channels.is_channel_deliverable("telegram_account"));
+        assert!(!config.channels.has_any_enabled());
+        assert!(
+            config
+                .validate_agent_channels(
+                    "owner",
+                    &[crate::providers::ChannelRef::new("telegram_account.missing")],
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -69219,9 +69309,10 @@ model_provider = \"ollama.default\"
                 "filesystem",
                 "mqtt",
                 "speech_to_speech",
+                "telegram_account",
                 "voice_wake"
             ],
-            "only input-only transports may be non-deliverable; update channel_presence and is_channel_deliverable together"
+            "input-only and causal-only transports are not generic delivery targets; update channel_presence and is_channel_deliverable together"
         );
     }
 

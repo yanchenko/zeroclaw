@@ -29,6 +29,11 @@ const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
         compiled: cfg!(feature = "channel-telegram"),
     },
     ChannelCompileSpec {
+        schema_name: Some("Telegram account (foreground only)"),
+        type_keys: &["telegram_account", "telegram-account"],
+        compiled: cfg!(feature = "channel-telegram-account"),
+    },
+    ChannelCompileSpec {
         schema_name: Some("Discord"),
         type_keys: &["discord"],
         compiled: cfg!(feature = "channel-discord"),

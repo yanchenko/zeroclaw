@@ -3,6 +3,8 @@ pub use zeroclaw_channels::orchestrator::*;
 pub mod matrix;
 #[cfg(feature = "channel-telegram")]
 pub mod telegram;
+#[cfg(all(unix, feature = "channel-telegram-account"))]
+mod telegram_account;
 pub mod session_backend {
     pub use zeroclaw_infra::session_backend::*;
 }
@@ -23,6 +25,12 @@ pub async fn handle_command(command: crate::ChannelCommands, config: &Config) ->
             println!("{}", serde_json::to_string(&result)?);
             Ok(())
         }
+        #[cfg(all(unix, feature = "channel-telegram-account"))]
+        crate::ChannelCommands::TelegramAccount {
+            alias,
+            login,
+            trust_native_library,
+        } => telegram_account::run(config, &alias, login, trust_native_library).await,
         crate::ChannelCommands::Start => {
             anyhow::bail!("Start must be handled in main.rs (requires async runtime)")
         }

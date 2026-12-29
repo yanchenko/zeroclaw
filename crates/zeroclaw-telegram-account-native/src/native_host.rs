@@ -30,6 +30,7 @@ use zeroclaw_config::schema::Config;
 /// authorization handler. Consent must be provided after exact identity.
 const HOST_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone)]
 pub struct NativeHostControl {
     channel: Weak<TelegramAccountChannel>,
     cancel: CancellationToken,
