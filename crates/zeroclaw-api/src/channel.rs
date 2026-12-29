@@ -1142,6 +1142,13 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     async fn admit_inbound(&self, _message: &ChannelMessage) -> anyhow::Result<bool> {
         Ok(true)
     }
+    /// Revalidate a previously admitted private-account ingress before a
+    /// modifying hook can execute. Default deny: strict account routes must
+    /// implement this with their private admission token, current authority,
+    /// and deadline. Existing channels do not call this optional check.
+    async fn inbound_authority_current(&self, _message: &ChannelMessage) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// Records only that shared processing returned, not action or delivery success.
     async fn inbound_returned(&self, _message: &ChannelMessage) -> anyhow::Result<()> {
         Ok(())

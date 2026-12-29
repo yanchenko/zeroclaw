@@ -1631,6 +1631,24 @@ async fn route_inbound_slot(
             }
             return;
         };
+        // Durable admission alone does not authorize work queued before
+        // revocation. Recheck directly before the modifying hook. Work already
+        // admitted to a hook cannot be retracted; runtime binding rechecks.
+        if is_telegram_account_namespace(&turn.msg.channel) {
+            let Some(receipt) = &turn.ingress_receipt else {
+                return;
+            };
+            if !matches!(
+                receipt
+                    .channel
+                    .inbound_authority_current(&receipt.message)
+                    .await,
+                Ok(true)
+            ) {
+                receipt.control_returned("authority_revoked").await;
+                return;
+            }
+        }
         run_inbound_message_hook(&ctx, turn.msg).await
     };
     let Some(hooked) = hooked else {
@@ -9579,6 +9597,81 @@ impl Channel for ApprovalTypingChannel {
     }
 }
 
+const TELEGRAM_ACCOUNT_KIND: &str = "telegram_account";
+
+/// Reserve the exact namespace as well as malformed qualified forms; neither
+/// may fall back to a bare channel or another adapter. No listener is registered
+/// by this check.
+fn is_telegram_account_namespace(kind: &str) -> bool {
+    kind == TELEGRAM_ACCOUNT_KIND
+        || kind.starts_with("telegram_account:")
+        || kind.starts_with("telegram_account.")
+}
+
+/// Initial private-account surface is plain text only. Control messages are
+/// not offered to the existing early SOP/stop handlers for this route.
+fn telegram_account_plain_message(msg: &ChannelMessage) -> bool {
+    if msg.channel != TELEGRAM_ACCOUNT_KIND
+        || msg.channel_alias.as_deref().is_none_or(|a| a.is_empty())
+        || msg.id.is_empty()
+        || msg.sender.is_empty()
+        || msg.reply_target.is_empty()
+        || msg
+            .platform_sender_id
+            .as_deref()
+            .is_none_or(|id| id.is_empty())
+        || msg.thread_ts.is_some()
+        || msg.interruption_scope_id.is_some()
+        || !msg.attachments.is_empty()
+        || msg.subject.is_some()
+        || msg.internal_sop_event.is_some()
+        || msg.passive_context
+        || msg.explicitly_addressed
+        || msg.conversation_scope != zeroclaw_api::channel::ChannelConversationScope::Sender
+        || !msg.references.is_empty()
+        || !msg.merged_message_ids.is_empty()
+        || msg.voice_origin
+        || msg.content.trim().is_empty()
+        || msg.content.len() > 16 * 1024
+        || msg.content.trim_start().starts_with('/')
+    {
+        return false;
+    }
+    // Gate-answer text is also outside the initial ordinary-text capability.
+    let mut words = msg.content.split_whitespace();
+    !matches!(
+        (words.next(), words.next(), words.next()),
+        (Some(choice), Some(_), None)
+            if zeroclaw_api::channel::GateChoiceKind::from_id(choice)
+                .is_some_and(|kind| !kind.collects_text())
+    )
+}
+
+/// A trusted receipt identity cannot be reassigned by a modifying hook.
+/// Content-only modification is permitted under the same bounded plain-text
+/// constraints; accepted content is still untrusted as runtime input.
+#[derive(PartialEq, Eq)]
+struct TelegramAccountEnvelope {
+    id: String,
+    sender: String,
+    platform_sender_id: Option<String>,
+    reply_target: String,
+    alias: Option<String>,
+    timestamp: u64,
+}
+impl TelegramAccountEnvelope {
+    fn capture(msg: &ChannelMessage) -> Self {
+        Self {
+            id: msg.id.clone(),
+            sender: msg.sender.clone(),
+            platform_sender_id: msg.platform_sender_id.clone(),
+            reply_target: msg.reply_target.clone(),
+            alias: msg.channel_alias.clone(),
+            timestamp: msg.timestamp,
+        }
+    }
+}
+
 /// Run the modifying `on_message_received` hook and return the message the
 /// rest of the pipeline must use, or `None` when a hook cancelled it.
 ///
@@ -9593,6 +9686,8 @@ async fn run_inbound_message_hook(
         return Some(msg);
     };
 
+    let private = is_telegram_account_namespace(&msg.channel);
+    let envelope = private.then(|| TelegramAccountEnvelope::capture(&msg));
     match hooks.run_on_message_received(msg).await {
         zeroclaw_runtime::hooks::HookResult::Cancel(reason) => {
             ::zeroclaw_log::record!(
@@ -9603,7 +9698,18 @@ async fn run_inbound_message_hook(
             );
             None
         }
-        zeroclaw_runtime::hooks::HookResult::Continue(modified) => Some(modified),
+        zeroclaw_runtime::hooks::HookResult::Continue(modified) => {
+            if let Some(original) = envelope {
+                if !telegram_account_plain_message(&modified)
+                    || TelegramAccountEnvelope::capture(&modified) != original
+                {
+                    return None;
+                }
+            } else if is_telegram_account_namespace(&modified.channel) {
+                return None;
+            }
+            Some(modified)
+        }
     }
 }
 
@@ -9729,6 +9835,18 @@ async fn process_channel_message_with_ingress(
 ) {
     if cancellation_token.is_cancelled() {
         return;
+    }
+    if is_telegram_account_namespace(&msg.channel) {
+        let Some(admitted) = &receipt else {
+            return;
+        };
+        if !telegram_account_plain_message(&msg)
+            || !find_channel_for_message(&ctx.channels_by_name, &msg)
+                .is_some_and(|channel| Arc::ptr_eq(channel, &admitted.channel))
+        {
+            admitted.control_returned("private_route_changed").await;
+            return;
+        }
     }
     if let Some(receipt) = &receipt {
         let history_key = runtime_conversation_history_key(ctx.as_ref(), &msg);
@@ -13750,7 +13868,9 @@ async fn register_inbound_turn(
     task_sequence: &Arc<AtomicU64>,
     generation_cancel: &CancellationToken,
 ) -> Option<TurnRegistration> {
-    if msg.channel == "cli" || msg.passive_context {
+    if msg.channel == "cli" || msg.passive_context || is_telegram_account_namespace(&msg.channel) {
+        // Initial private-account ingress is ordinary text, and a queued
+        // unbound message must not cancel an already-running predecessor.
         return None;
     }
 
@@ -14654,8 +14774,37 @@ async fn run_message_dispatch_loop_until_cancelled(
             .as_ref()
             .cloned()
             .or_else(|| router.by_agent.values().next().cloned());
+        let private = is_telegram_account_namespace(&msg.channel);
         let mut ingress_receipt = None;
-        let ingress_ctx = router.resolve(&msg).or_else(|| gate_ctx.clone());
+        let ingress_ctx = if private {
+            if !telegram_account_plain_message(&msg) {
+                continue;
+            }
+            // A strict account cannot borrow an unowned route or a fallback
+            // context. The owner map and exact composite registry are the
+            // existing authoritative routing surfaces.
+            let Some(ctx) = router.resolve(&msg) else {
+                continue;
+            };
+            let key = channel_key_for_message(&msg);
+            if router.owner_by_channel_key.get(&key).map(String::as_str)
+                != Some(ctx.agent_alias.as_str())
+            {
+                continue;
+            }
+            let Some(channel) = find_channel_for_message(&ctx.channels_by_name, &msg) else {
+                continue;
+            };
+            if gate_ctx.as_ref().is_some_and(|global| {
+                !find_channel_for_message(&global.channels_by_name, &msg)
+                    .is_some_and(|candidate| Arc::ptr_eq(candidate, channel))
+            }) {
+                continue;
+            }
+            Some(ctx)
+        } else {
+            router.resolve(&msg).or_else(|| gate_ctx.clone())
+        };
         if let Some(ctx) = ingress_ctx
             && let Some(channel) = find_channel_for_message(&ctx.channels_by_name, &msg).cloned()
         {
@@ -14678,7 +14827,8 @@ async fn run_message_dispatch_loop_until_cancelled(
         // this global channel registry and prompt config.
         // Guarded here, not in the worker: these paths answer and cancel before
         // the worker runs. The worker still records the passive turn.
-        if !msg.passive_context
+        if !private
+            && !msg.passive_context
             && let Some(gate_ctx) = gate_ctx
         {
             let gate_channel = find_channel_for_message(&gate_ctx.channels_by_name, &msg).cloned();
@@ -14732,7 +14882,7 @@ async fn run_message_dispatch_loop_until_cancelled(
         // Gate answers were already considered against the global approval
         // channel registry above. The remaining path only dispatches events and
         // ordinary messages to an agent-owned runtime.
-        if !msg.passive_context && dispatch_channel_sop_event(&router, &msg).await {
+        if !private && !msg.passive_context && dispatch_channel_sop_event(&router, &msg).await {
             if let Some(receipt) = &ingress_receipt {
                 receipt.control_returned("event").await;
             }
@@ -14745,7 +14895,8 @@ async fn run_message_dispatch_loop_until_cancelled(
         // each cancelled turn removes its own entry when it releases.
         // A passive observation carries no turn of its own and must not cancel
         // the sender's live turns or answer in the room.
-        if msg.channel != "cli" && !msg.passive_context && is_stop_command(&msg.content) {
+        if !private && msg.channel != "cli" && !msg.passive_context && is_stop_command(&msg.content)
+        {
             let scope_key = runtime_interruption_scope_key(ctx.as_ref(), &msg);
             let states = {
                 let active = in_flight_by_sender
@@ -16759,6 +16910,18 @@ fn find_channel_for_message<'a>(
     channels: &'a HashMap<String, Arc<dyn Channel>>,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> Option<&'a Arc<dyn Channel>> {
+    if is_telegram_account_namespace(&msg.channel) {
+        let alias = msg.channel_alias.as_deref().filter(|a| !a.is_empty())?;
+        if msg.channel != TELEGRAM_ACCOUNT_KIND {
+            return None;
+        }
+        let key = format!("{TELEGRAM_ACCOUNT_KIND}.{alias}");
+        return channels.get(&key).filter(|channel| {
+            channel.name() == TELEGRAM_ACCOUNT_KIND
+                && channel.alias() == alias
+                && channel.requires_individual_ingress()
+        });
+    }
     if let Some(alias) = msg.channel_alias.as_deref().filter(|s| !s.is_empty()) {
         let composite = format!("{}.{alias}", msg.channel);
         if let Some(ch) = channels.get(&composite) {

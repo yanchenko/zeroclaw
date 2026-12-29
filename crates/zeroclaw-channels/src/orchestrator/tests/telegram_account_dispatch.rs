@@ -226,6 +226,16 @@ impl Channel for AccountFixture {
         Ok(true)
     }
 
+    async fn inbound_authority_current(&self, msg: &ChannelMessage) -> anyhow::Result<bool> {
+        let mut state = self.state.lock().unwrap();
+        state.expire(Instant::now());
+        Ok(state.active.get(&msg.id).is_some_and(|a| {
+            !a.bound
+                && projection_matches(&a.original, msg)
+                && state.gate.check_chat(a.captured).is_ok()
+        }))
+    }
+
     async fn inbound_runtime_bound(
         &self,
         msg: &ChannelMessage,
@@ -433,6 +443,7 @@ async fn telegram_account_dispatch_single_real_agent_bracket_and_durable_reopen(
 struct Rewrite {
     change_route: bool,
     change_id: bool,
+    change_platform_identity: bool,
 }
 #[async_trait::async_trait]
 impl zeroclaw_runtime::hooks::HookHandler for Rewrite {
@@ -447,6 +458,9 @@ impl zeroclaw_runtime::hooks::HookHandler for Rewrite {
             msg.id = "hook-body-id".into();
         }
         msg.content = "synthetic amended question".into();
+        if self.change_platform_identity {
+            msg.platform_sender_id = Some("43".into());
+        }
         if self.change_route {
             msg.sender = "43".into();
             msg.reply_target = "43".into();
@@ -456,11 +470,14 @@ impl zeroclaw_runtime::hooks::HookHandler for Rewrite {
 }
 #[tokio::test]
 async fn telegram_account_dispatch_original_receipt_and_canonical_route() {
-    // Body rewrite is compatible with the original receipt. Route rewrite
-    // cannot bind; ID rewrite can bind the original but must not send under a
-    // different reply ID. This does not validate every post-hook identity
-    // field; production activation needs an immutable trusted envelope seam.
-    for (change_route, change_id) in [(false, false), (true, false), (false, true)] {
+    // Only a body rewrite is permitted by the reserved private-account guard.
+    // Route, ID, and platform identity mutation are rejected before model work.
+    for (change_route, change_id, change_platform_identity) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite"), 1));
         let observer = Arc::new(RecordingObserver::default());
@@ -468,6 +485,7 @@ async fn telegram_account_dispatch_original_receipt_and_canonical_route() {
         hooks.register(Box::new(Rewrite {
             change_route,
             change_id,
+            change_platform_identity,
         }));
         let ctx = context(f.clone(), observer.clone(), Some(Arc::new(hooks)));
         let msg = f
@@ -475,11 +493,12 @@ async fn telegram_account_dispatch_original_receipt_and_canonical_route() {
             .unwrap();
         dispatch(ctx, vec![msg]).await;
         let state = f.state.lock().unwrap();
-        assert_eq!(state.sends.len(), usize::from(!change_route && !change_id));
-        assert_eq!(state.returned, usize::from(!change_route));
+        let allowed = !change_route && !change_id && !change_platform_identity;
+        assert_eq!(state.sends.len(), usize::from(allowed));
+        assert_eq!(state.returned, usize::from(allowed));
         assert!(state.active.is_empty());
         let (starts, ends) = lifecycle_bracket_snapshot(&observer.events.lock().unwrap());
-        assert_eq!(starts.len(), usize::from(!change_route));
+        assert_eq!(starts.len(), usize::from(allowed));
         assert_eq!(starts, ends);
     }
 }
@@ -567,4 +586,113 @@ async fn telegram_account_dispatch_reply_requires_exact_bound_receipt_not_any_ac
         f.state.lock().unwrap().sends.as_slice(),
         &["exact B".to_string()]
     );
+}
+
+#[tokio::test]
+async fn telegram_account_dispatch_missing_exact_registry_denies_before_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite"), 1));
+    let observer = Arc::new(RecordingObserver::default());
+    let mut ctx = context(f.clone(), observer.clone(), None);
+    let channel: Arc<dyn Channel> = f.clone();
+    // A bare entry must not authorize a qualified account, even though legacy
+    // lookup falls back to bare entries for other channel types.
+    Arc::get_mut(&mut ctx).unwrap().channels_by_name =
+        Arc::new(HashMap::from([(KIND.into(), channel)]));
+    let a = f
+        .candidate(60, "synthetic question", Instant::now())
+        .unwrap();
+    dispatch(ctx, vec![a]).await;
+    assert_eq!(
+        lifecycle_bracket_snapshot(&observer.events.lock().unwrap()),
+        (vec![], vec![])
+    );
+    let ctx = context(f.clone(), observer.clone(), None);
+    let same_key = f
+        .candidate(60, "synthetic question", Instant::now())
+        .unwrap();
+    dispatch(ctx, vec![same_key]).await;
+    assert_eq!(f.state.lock().unwrap().sends.len(), 1);
+    let (starts, ends) = lifecycle_bracket_snapshot(&observer.events.lock().unwrap());
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts, ends);
+}
+
+#[tokio::test]
+async fn telegram_account_dispatch_malformed_namespace_and_control_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite"), 1));
+    let observer = Arc::new(RecordingObserver::default());
+    let ctx = context(f.clone(), observer.clone(), None);
+    let mut colon = f
+        .candidate(61, "synthetic question", Instant::now())
+        .unwrap();
+    colon.channel = "telegram_account:other".into();
+    let mut alias = f
+        .candidate(62, "synthetic question", Instant::now())
+        .unwrap();
+    alias.channel_alias = None;
+    let stop = f.candidate(63, "/stop", Instant::now()).unwrap();
+    let approve = f
+        .candidate(64, "approve synthetic-run#0", Instant::now())
+        .unwrap();
+    dispatch(ctx, vec![colon, alias, stop, approve]).await;
+    assert_eq!(
+        lifecycle_bracket_snapshot(&observer.events.lock().unwrap()),
+        (vec![], vec![])
+    );
+    assert!(f.state.lock().unwrap().sends.is_empty());
+    // No prior durable claim for the rejected stop event.
+    let ctx = context(f.clone(), observer.clone(), None);
+    let fresh = f
+        .candidate(63, "ordinary synthetic question", Instant::now())
+        .unwrap();
+    dispatch(ctx, vec![fresh]).await;
+    assert_eq!(f.state.lock().unwrap().sends.len(), 1);
+}
+
+struct RevokeInsideHook(Arc<AccountFixture>);
+#[async_trait::async_trait]
+impl zeroclaw_runtime::hooks::HookHandler for RevokeInsideHook {
+    fn name(&self) -> &str {
+        "synthetic-revoke-after-hook-admission"
+    }
+    async fn on_message_received(
+        &self,
+        msg: ChannelMessage,
+    ) -> zeroclaw_runtime::hooks::HookResult<ChannelMessage> {
+        self.0.revoke();
+        zeroclaw_runtime::hooks::HookResult::Continue(msg)
+    }
+}
+#[tokio::test]
+async fn telegram_account_dispatch_revocation_after_admitted_hook_blocks_agent_bind() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite"), 1));
+    let observer = Arc::new(RecordingObserver::default());
+    let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+    hooks.register(Box::new(RevokeInsideHook(f.clone())));
+    let ctx = context(f.clone(), observer.clone(), Some(Arc::new(hooks)));
+    let msg = f
+        .candidate(65, "ordinary synthetic question", Instant::now())
+        .unwrap();
+    dispatch(ctx, vec![msg]).await;
+    assert_eq!(
+        lifecycle_bracket_snapshot(&observer.events.lock().unwrap()),
+        (vec![], vec![])
+    );
+    assert!(f.state.lock().unwrap().sends.is_empty());
+    // The admitted-unknown row survives even after the grant is renewed.
+    f.state
+        .lock()
+        .unwrap()
+        .gate
+        .set_consent(true, true)
+        .unwrap();
+    let ctx = context(f.clone(), observer.clone(), None);
+    let replay = f
+        .candidate(65, "ordinary synthetic question", Instant::now())
+        .unwrap();
+    dispatch(ctx, vec![replay]).await;
+    assert!(f.state.lock().unwrap().sends.is_empty());
 }
