@@ -1,0 +1,73 @@
+name: Fork focused tests
+# Fork-only diagnostic for Draft PRs 15/16/19; retire when the upstream
+# required gate actually runs the equivalent feature vectors on this fork.
+on:
+  push:
+    branches: [ci/focused-tests]
+    paths: [.github/ci/focused-tests-heads.json]
+permissions:
+  contents: read
+concurrency:
+  group: fork-focused-tests-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  select:
+    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/ci/focused-tests' && !github.event.forced && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.heads.outputs.matrix }}
+      has_jobs: ${{ steps.heads.outputs.has_jobs }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - id: heads
+        run: python3 scripts/ci/fork-focused-selection.py select
+  test:
+    needs: select
+    if: needs.select.outputs.has_jobs == 'true'
+    name: ${{ matrix.lane }} / PR ${{ matrix.pr }} / ${{ matrix.sha }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+      PR_NUMBER: ${{ matrix.pr }}
+      PR_SHA: ${{ matrix.sha }}
+      TEST_LANE: ${{ matrix.lane }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: control
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: yanchenko/zeroclaw
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+          path: candidate
+      - name: Verify current exact Draft PR head
+        run: |
+          python3 control/scripts/ci/fork-focused-selection.py verify "$PR_NUMBER" "$PR_SHA" "$TEST_LANE"
+          test "$(git -C candidate rev-parse HEAD)" = "$PR_SHA"
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: 1.96.0
+      - name: Install focused test system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld clang expect python3 iproute2 util-linux pkg-config cmake libssl-dev
+      - name: Run bounded focused Rust lane
+        run: bash control/scripts/ci/fork-focused-tests.sh "$TEST_LANE" "$PWD/candidate"
