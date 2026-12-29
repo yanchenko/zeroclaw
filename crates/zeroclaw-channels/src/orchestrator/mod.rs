@@ -19109,6 +19109,20 @@ fn collect_configured_channels_with_authority(
         if !s2s.enabled {
             continue;
         }
+        // Until the authorized GPT Live transport is attached, fail closed.
+        // An explicit GPT Live selection must never instantiate Gemini.
+        if s2s.backend != zeroclaw_config::schema::SpeechBackend::GeminiLive {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "alias": alias,
+                        "capability": format!("{:?}", s2s.gpt_live_capability()),
+                    })),
+                "GPT Live transport is not active; no Gemini fallback"
+            );
+            continue;
+        }
         channels.push(ConfiguredChannel {
             display_name: "Speech-to-Speech",
             alias: Some(alias.clone()),
@@ -61878,6 +61892,43 @@ This is an example JSON object for profile settings."#;
             map.contains_key("speech_to_speech.desk"),
             "enabled Speech-to-Speech alias must be collected into the channel map"
         );
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[test]
+    fn gpt_live_configured_alias_never_falls_back_to_gemini() {
+        use zeroclaw_config::schema::{GptLiveAuth, SpeechBackend, SpeechToSpeechConfig};
+        let mut config = Config::default();
+        config.channels.speech_to_speech.insert(
+            "gemini".into(),
+            SpeechToSpeechConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        for (alias, auth) in [
+            ("gpt_disabled", GptLiveAuth::Disabled),
+            ("gpt_subscription", GptLiveAuth::ChatGptPlan),
+            ("gpt_project", GptLiveAuth::ProjectApi),
+        ] {
+            config.channels.speech_to_speech.insert(
+                alias.into(),
+                SpeechToSpeechConfig {
+                    enabled: true,
+                    backend: SpeechBackend::GptLive,
+                    gpt_live_auth: auth,
+                    gpt_live_allow_paid_project_api: true,
+                    api_key: Some("synthetic-fixture".into()),
+                    model: "gpt-live-1.2".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let map = build_channel_map(&config);
+        assert!(map.contains_key("speech_to_speech.gemini"));
+        for alias in ["gpt_disabled", "gpt_subscription", "gpt_project"] {
+            assert!(!map.contains_key(&format!("speech_to_speech.{alias}")));
+        }
     }
 
     #[cfg(feature = "channel-voice-call")]

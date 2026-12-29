@@ -108,6 +108,22 @@ this is not a durable shared Telegram/text archive or a claim of complete
 transcripts. Late fragments beyond the previous delegation timeline boundary
 are not used to retroactively reconstruct earlier prompts.
 
+## Production configuration capability (G3)
+
+The existing `SpeechToSpeechConfig.backend` now recognizes `gpt_live`.
+The default remains Gemini. GPT Live requires an explicit authorization
+selection; `chat_gpt_plan` is recognized only to report unsupported public API
+authorization, with no token interchange. Project API eligibility requires
+`gpt_live_auth = "project_api"`, `gpt_live_allow_paid_project_api = true`,
+a configured project key and the exact pinned `gpt-live-1.2` native audio
+profile. Eligibility does not prove key validity or permission to use it.
+The production `ProjectApiHandshake` supplies the fixed documented endpoint,
+a sensitive authorization header and the message bound for a future trusted
+transport; it performs no socket operation. Neither mode registers a live
+channel until transport and account/call authority have been reviewed.
+An explicit GPT Live alias never falls back to Gemini. There are no separate
+subscription tokens, automatic retries or paid fallback configuration.
+
 ## Open decisions before upstream submission
 
 - Supported real voice authorization and billing path, including whether official subscription entitlement becomes available.

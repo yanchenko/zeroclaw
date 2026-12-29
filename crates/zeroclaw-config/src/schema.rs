@@ -20661,6 +20661,34 @@ pub enum SpeechBackend {
     /// Google Gemini Live API.
     #[default]
     GeminiLive,
+    /// OpenAI GPT Live, distinct from Gemini and never a fallback.
+    GptLive,
+}
+
+/// Explicit authorization mode. ChatGPT voice subscription is not a
+/// documented public GPT Live API authorization path.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GptLiveAuth {
+    #[default]
+    Disabled,
+    ProjectApi,
+    ChatGptPlan,
+}
+
+/// Configuration eligibility only, not proof of access or a live transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GptLiveCapability {
+    NotSelected,
+    Disabled,
+    UnsupportedSubscription,
+    BillingNotAuthorized,
+    MissingProjectKey,
+    UnsupportedProfile,
+    EligibleProjectApi,
 }
 
 /// Speech-to-speech broker channel configuration (`[channels.speech_to_speech]`).
@@ -20685,6 +20713,15 @@ pub struct SpeechToSpeechConfig {
     #[tab(Connection)]
     #[serde(default)]
     pub backend: SpeechBackend,
+    /// GPT Live authorization route. Default disabled; ignored by Gemini.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub gpt_live_auth: GptLiveAuth,
+    /// Explicit permission for separately metered GPT Live project API.
+    /// Never inferred from a ChatGPT or Codex subscription or an API key.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub gpt_live_allow_paid_project_api: bool,
     /// API key for the speech-to-speech backend. `#[serde(default)]` so a
     /// config that omits or later has it pruned (e.g. a freshly created
     /// alias with an empty key, stripped by `prune_empty_leaves` before
@@ -20740,6 +20777,46 @@ pub struct SpeechToSpeechConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub excluded_tools: Vec<String>,
+}
+
+impl SpeechToSpeechConfig {
+    /// A provider selection gate. No authentication, network, spending,
+    /// token exchange or implicit fallback occurs here.
+    pub fn gpt_live_capability(&self) -> GptLiveCapability {
+        use GptLiveCapability as C;
+        if self.backend != SpeechBackend::GptLive {
+            return C::NotSelected;
+        }
+        if !self.enabled {
+            return C::Disabled;
+        }
+        match self.gpt_live_auth {
+            GptLiveAuth::Disabled => return C::Disabled,
+            GptLiveAuth::ChatGptPlan => return C::UnsupportedSubscription,
+            GptLiveAuth::ProjectApi => {}
+        }
+        if !self.gpt_live_allow_paid_project_api {
+            return C::BillingNotAuthorized;
+        }
+        if self
+            .api_key
+            .as_ref()
+            .is_none_or(|key| key.trim().is_empty())
+        {
+            return C::MissingProjectKey;
+        }
+        // This initial contract is pinned to the documented G1 PCM profile.
+        // Do not silently reinterpret Gemini-only options.
+        if self.model != "gpt-live-1.2"
+            || self.model_kind != ModelKind::NativeAudio
+            || self.voice.as_deref().is_some_and(|voice| voice != "marin")
+            || self.language.is_some()
+            || self.temperature.is_some()
+        {
+            return C::UnsupportedProfile;
+        }
+        C::EligibleProjectApi
+    }
 }
 
 impl ChannelConfig for SpeechToSpeechConfig {
@@ -28403,6 +28480,17 @@ impl Config {
     ) {
         for (alias, cfg) in &self.channels.speech_to_speech {
             if !cfg.enabled {
+                continue;
+            }
+            if cfg.backend == SpeechBackend::GptLive {
+                warnings.push(crate::validation_warnings::ValidationWarning::new(
+                    "speech_to_speech_gpt_live_unavailable",
+                    format!(
+                        "channels.speech_to_speech.{alias}: GPT Live capability {:?}. This build has no registered GPT Live transport. A separate, explicitly authorized project API may incur duration and backend charges; ChatGPT subscription voice is not a supported public API authorization route. No Gemini fallback is performed.",
+                        cfg.gpt_live_capability()
+                    ),
+                    format!("channels.speech_to_speech.{alias}.backend"),
+                ));
                 continue;
             }
             warnings.push(crate::validation_warnings::ValidationWarning::new(
@@ -63363,6 +63451,43 @@ model = "gpt-4o"
         assert_eq!(s.activation, Activation::HotkeyToggle);
         assert_eq!(s.broker_persona_path.as_deref(), Some("personas/broker.md"));
         assert_eq!(s.backend, SpeechBackend::GeminiLive); // default
+    }
+
+    #[test]
+    async fn gpt_live_config_explicit_capability_has_no_fallback() {
+        use GptLiveCapability as C;
+        let mut s = SpeechToSpeechConfig::default();
+        assert_eq!(s.gpt_live_capability(), C::NotSelected);
+        s.backend = SpeechBackend::GptLive;
+        assert_eq!(s.gpt_live_capability(), C::Disabled);
+        s.enabled = true;
+        assert_eq!(s.gpt_live_capability(), C::Disabled);
+        s.gpt_live_auth = GptLiveAuth::ChatGptPlan;
+        s.gpt_live_allow_paid_project_api = true;
+        s.api_key = Some("synthetic-fixture".into());
+        assert_eq!(s.gpt_live_capability(), C::UnsupportedSubscription);
+        s.gpt_live_auth = GptLiveAuth::ProjectApi;
+        s.gpt_live_allow_paid_project_api = false;
+        assert_eq!(s.gpt_live_capability(), C::BillingNotAuthorized);
+        s.gpt_live_allow_paid_project_api = true;
+        s.api_key = None;
+        assert_eq!(s.gpt_live_capability(), C::MissingProjectKey);
+        s.api_key = Some("synthetic-fixture".into());
+        assert_eq!(s.gpt_live_capability(), C::UnsupportedProfile);
+        s.model = "gpt-live-1.2".into();
+        assert_eq!(s.gpt_live_capability(), C::EligibleProjectApi);
+        s.temperature = Some(0.5);
+        assert_eq!(s.gpt_live_capability(), C::UnsupportedProfile);
+        let parsed: SpeechToSpeechConfig = toml::from_str(
+            r#"enabled = true
+backend = "gpt_live"
+gpt_live_auth = "chat_gpt_plan"
+gpt_live_allow_paid_project_api = true
+model = "gpt-live-1.2"
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.gpt_live_capability(), C::UnsupportedSubscription);
     }
 
     #[test]
