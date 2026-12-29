@@ -58,6 +58,27 @@ No Telegram integration dependency, new agent or tool orchestration system, auto
 3. Review configuration, permissions, routing ownership, transport selection and rollback. Only if documented auth supports the selected mode and user explicitly approves real cost/access, conduct a bounded live call. Explicitly verify billing/entitlement, real media, tool delegation and interruption with actual user-boundary evidence.
 4. Use [contribution rules](../how-to.md), focused regression and required exact-head CI, locked minimal app check, fmt/clippy, docs/link checks and privacy scan. Do not claim historical offline prototype tests as evidence on recreated code. Separate PRs for provider contract, integration and any new project-level capability; no unrelated Telegram changes.
 
+## Offline contract checkpoint
+
+The test-only module `crates/zeroclaw-channels/src/speech_to_speech/gpt_live_contract.rs`
+owns the documented primary-WebSocket startup, resolved audio/model/delegation
+profile checks (including expiry, explicit store=false, terminal active snapshot,
+known close reason and nonnegative whole-second usage), bounded JSON/transcript/PCM
+decoding, call/session/delegation
+correlation, exact commentary acknowledgement and local cancellation. Client
+delegations must not reference a Responses response or video frames. The
+fixture exercises causal microphone-command, transcript, delegation, result,
+acknowledgement and output events. It has no socket or authentication capability.
+Neither subscription voice nor paid API mode is selectable here.
+
+The current Gemini broker is unchanged. The next separate integration uses a
+real channel dispatcher with fake transport and model, and requires exact
+`SendMessage::in_reply_to` correlation in addition to the stable call reply
+target. The provider contract alone does not prove dispatcher admission,
+transport writes, continuous media pacing, real transcript completeness, or
+physical playback. The byte/count caps are intentionally conservative local
+fixture limits, not advertised provider limits or production tuning.
+
 ## Open decisions before upstream submission
 
 - Supported real voice authorization and billing path, including whether official subscription entitlement becomes available.

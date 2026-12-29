@@ -22,6 +22,9 @@ use zeroclaw_gemini_live::session::{
 };
 use zeroclaw_gemini_live::types::{FunctionDecl, Model, SetupConfig};
 
+#[cfg(test)]
+mod gpt_live_contract;
+
 /// Build the Gemini Live `SetupConfig` for a broker session.
 ///
 /// This is the security boundary between the hosted speech model and
