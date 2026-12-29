@@ -298,6 +298,27 @@ impl Channel for GptCall {
         a.stage = Admission::Admitted;
         Ok(true)
     }
+    async fn inbound_authority_current(&self, message: &ChannelMessage) -> Result<bool> {
+        let g = self.lock();
+        Ok(Self::usable(&g)
+            && g.active.as_ref().is_some_and(|a| {
+                a.stage == Admission::Admitted && Self::exact_receipt(&a.message, message)
+            }))
+    }
+    async fn inbound_control_returned(&self, message: &ChannelMessage, _: &str) -> Result<()> {
+        let mut g = self.lock();
+        ensure!(
+            g.active
+                .as_ref()
+                .is_some_and(|a| Self::exact_receipt(&a.message, message)),
+            "wrong control receipt"
+        );
+        g.open = false;
+        g.ready = false;
+        g.active = None;
+        self.shutdown.cancel();
+        Ok(())
+    }
     async fn inbound_runtime_bound(
         &self,
         message: &ChannelMessage,

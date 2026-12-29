@@ -268,3 +268,268 @@ async fn gpt_live_graceful_close_discards_mic_already_queued() {
     .await
     .unwrap();
 }
+
+struct VoiceIngressHook {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    rewrite_id: bool,
+    target: Option<(&'static str, Option<&'static str>)>,
+}
+
+#[async_trait::async_trait]
+impl zeroclaw_runtime::hooks::HookHandler for VoiceIngressHook {
+    fn name(&self) -> &str {
+        "synthetic-voice-ingress-hook"
+    }
+
+    async fn on_message_received(
+        &self,
+        mut message: ChannelMessage,
+    ) -> zeroclaw_runtime::hooks::HookResult<ChannelMessage> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.rewrite_id {
+            // This changes reply correlation without changing history.
+            message.id = "synthetic-replaced-delegation".into();
+        }
+        if let Some((kind, alias)) = self.target {
+            message.channel = kind.into();
+            message.channel_alias = alias.map(str::to_owned);
+        }
+        zeroclaw_runtime::hooks::HookResult::Continue(message)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RefusedVoiceRoute {
+    Unowned,
+    RewriteId,
+    SwitchAlias,
+    Revoked,
+}
+
+// Exercise the actual call gate, with revocation precisely after admission
+// but before the dispatch loop can invoke its next hook.
+struct RevokingVoiceAdmission(Arc<GptCall>);
+
+impl zeroclaw_api::attribution::Attributable for RevokingVoiceAdmission {
+    fn role(&self) -> zeroclaw_api::attribution::Role {
+        zeroclaw_api::attribution::Attributable::role(self.0.as_ref())
+    }
+    fn alias(&self) -> &str {
+        zeroclaw_api::attribution::Attributable::alias(self.0.as_ref())
+    }
+}
+
+#[async_trait::async_trait]
+impl Channel for RevokingVoiceAdmission {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn requires_individual_ingress(&self) -> bool {
+        true
+    }
+    async fn admit_inbound(&self, message: &ChannelMessage) -> anyhow::Result<bool> {
+        let admitted = self.0.admit_inbound(message).await?;
+        if admitted {
+            self.0.revoke();
+        }
+        Ok(admitted)
+    }
+    async fn inbound_authority_current(&self, message: &ChannelMessage) -> anyhow::Result<bool> {
+        self.0.inbound_authority_current(message).await
+    }
+    async fn inbound_runtime_bound(
+        &self,
+        message: &ChannelMessage,
+        agent: &str,
+        history: &str,
+    ) -> anyhow::Result<()> {
+        self.0.inbound_runtime_bound(message, agent, history).await
+    }
+    async fn inbound_control_returned(
+        &self,
+        message: &ChannelMessage,
+        control: &str,
+    ) -> anyhow::Result<()> {
+        self.0.inbound_control_returned(message, control).await
+    }
+    async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
+        self.0.send(message).await
+    }
+    async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
+        self.0.listen(tx).await
+    }
+}
+
+async fn assert_strict_voice_route_refused(case: RefusedVoiceRoute) {
+    let explicit_owner = !matches!(case, RefusedVoiceRoute::Unowned);
+    let rewrite_id = matches!(case, RefusedVoiceRoute::RewriteId);
+    let switch_alias = matches!(case, RefusedVoiceRoute::SwitchAlias);
+    let revoked = matches!(case, RefusedVoiceRoute::Revoked);
+    let (call, driver, mut wire) =
+        GptCall::fixture("gpt-fixture", "fixture-owner", true, 1000).unwrap();
+    let provider = Arc::new(HistoryCaptureModelProvider::default());
+    let channel: Arc<dyn Channel> = if revoked {
+        Arc::new(RevokingVoiceAdmission(call.clone()))
+    } else {
+        call.clone()
+    };
+    let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+    hooks.register(Box::new(VoiceIngressHook {
+        calls: hook_calls.clone(),
+        rewrite_id,
+        target: switch_alias.then_some(("speech_to_speech", Some("other"))),
+    }));
+    let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+        channel.clone(),
+        provider.clone(),
+        zeroclaw_config::schema::Config::default(),
+        zeroclaw_config::schema::AliasedAgentConfig::default(),
+        "test-provider",
+        Some(Arc::new(hooks)),
+    );
+    let inner = Arc::get_mut(&mut ctx).unwrap();
+    inner.agent_alias = Arc::new("fixture-owner".into());
+    let mut channels = HashMap::from([("speech_to_speech.gpt-fixture".into(), channel)]);
+    if switch_alias {
+        channels.insert(
+            "speech_to_speech.other".into(),
+            Arc::new(crate::speech_to_speech::SpeechToSpeechChannel::new("other")),
+        );
+    }
+    inner.channels_by_name = Arc::new(channels);
+    let router = if explicit_owner {
+        AgentRouter::multi(
+            HashMap::from([("fixture-owner".into(), ctx)]),
+            HashMap::from([(
+                "speech_to_speech.gpt-fixture".into(),
+                "fixture-owner".into(),
+            )]),
+            None,
+            None,
+            None,
+        )
+    } else {
+        // A registered adapter is not an explicit owner route.
+        AgentRouter::single(ctx)
+    };
+
+    let (from_call, mut pending) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(driver.run(from_call));
+    handshake(&mut wire, &call, 1060).await;
+    request(&wire, 1, "strict-owner-route", 10).await;
+    let original = pending.recv().await.unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tx.send(original).await.unwrap();
+    drop(tx);
+    let mut dispatched = tokio::spawn(run_message_dispatch_loop(rx, router, 1));
+    tokio::select! {
+        result = &mut dispatched => result.unwrap(),
+        output = wire.to_provider.recv() => {
+            call.revoke();
+            dispatched.await.unwrap();
+            assert!(output.is_none(), "denied ingress emitted a provider command");
+        }
+    }
+    call.revoke();
+    let _ = task.await.unwrap();
+    assert!(
+        provider.calls.lock().unwrap().is_empty(),
+        "denied ingress reached the agent"
+    );
+    assert_eq!(
+        hook_calls.load(std::sync::atomic::Ordering::SeqCst),
+        usize::from(explicit_owner && !revoked),
+        "unowned or revoked ingress must not enter a modifying hook"
+    );
+}
+
+#[tokio::test]
+async fn gpt_live_registered_alias_without_explicit_owner_is_denied_before_hooks() {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        assert_strict_voice_route_refused(RefusedVoiceRoute::Unowned),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn gpt_live_rewritten_delegation_id_is_denied_before_agent_execution() {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        assert_strict_voice_route_refused(RefusedVoiceRoute::RewriteId),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn gpt_live_hook_cannot_switch_to_another_registered_voice_adapter() {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        assert_strict_voice_route_refused(RefusedVoiceRoute::SwitchAlias),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn gpt_live_revoked_admission_never_enters_a_modifying_hook() {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        assert_strict_voice_route_refused(RefusedVoiceRoute::Revoked),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_hook_cannot_invent_an_unregistered_speech_envelope() {
+    for target in [
+        ("speech_to_speech", None),
+        ("speech_to_speech", Some("not-registered")),
+        ("speech_to_speech.not-registered", None),
+    ] {
+        let channel = mock_channel("webhook");
+        let provider = Arc::new(HistoryCaptureModelProvider::default());
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+        hooks.register(Box::new(VoiceIngressHook {
+            calls: hook_calls.clone(),
+            rewrite_id: false,
+            target: Some(target),
+        }));
+        let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel,
+            provider.clone(),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            Some(Arc::new(hooks)),
+        );
+        let mut original = ChannelMessage::new(
+            "synthetic-ordinary",
+            "owner",
+            "owner",
+            "ordinary input",
+            "webhook",
+            1,
+        );
+        original.explicitly_addressed = true;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(original).await.unwrap();
+        drop(tx);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_message_dispatch_loop(rx, AgentRouter::single(ctx), 1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            provider.calls.lock().unwrap().is_empty(),
+            "hook-created invalid speech route reached the agent: {target:?}"
+        );
+    }
+}
