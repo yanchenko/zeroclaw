@@ -1,0 +1,56 @@
+name: Fork upstream technical diagnostic
+on:
+  push:
+    branches: [ci/upstream-technical]
+    paths: [.github/workflows/fork-upstream-technical.yml]
+permissions:
+  contents: read
+concurrency:
+  group: fork-upstream-technical-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  technical:
+    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/ci/upstream-technical' && github.event.created && !github.event.forced && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+    name: technical / ${{ matrix.stage }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        stage: [lint, check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      INTEGRATION_SHA: 78eab0ca3690dbc4b37ded33990650e1b3f007a3
+      BASE_SHA: 3f6bd552c0fcb2c586527abbb1d7c2acf864a2dc
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: control
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: yanchenko/zeroclaw
+          ref: ${{ env.INTEGRATION_SHA }}
+          persist-credentials: false
+          fetch-depth: 2
+          path: candidate
+      - name: Verify exact reviewed merged source
+        run: |
+          set -euo pipefail
+          test "$(git -C control rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$INTEGRATION_SHA"
+          test "$(GIT_TERMINAL_PROMPT=0 git -c credential.helper= ls-remote https://github.com/yanchenko/zeroclaw.git refs/heads/integration/telegram-account-voice | cut -f1)" = "$INTEGRATION_SHA"
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - name: Install upstream technical system dependencies
+        working-directory: candidate
+        run: bash scripts/ci/apt_install.sh libudev-dev ripgrep lld expect python3 clang cmake pkg-config libssl-dev libasound2-dev iproute2 util-linux
+      - name: Run exact upstream technical stage without license/release gates
+        run: bash control/scripts/ci/fork-upstream-technical.sh "${{ matrix.stage }}" "$PWD/candidate"
