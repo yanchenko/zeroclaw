@@ -1,0 +1,52 @@
+name: Fork ordinary merged integration
+on:
+  push:
+    branches: [ci/integration-tests]
+    paths: [.github/workflows/fork-ordinary-integration.yml]
+permissions:
+  contents: read
+concurrency:
+  group: fork-ordinary-integration-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  integration:
+    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/ci/integration-tests' && github.event.created && !github.event.forced && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+      PR_NUMBER: integrated
+      PR_SHA: 82a710da406e3170dc8df738453ef87c1919d011
+      TEST_LANE: integration
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: control
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: yanchenko/zeroclaw
+          ref: ${{ env.PR_SHA }}
+          persist-credentials: false
+          path: candidate
+      - name: Verify exact reviewed merged integration
+        run: |
+          set -euo pipefail
+          test "$(git -C control rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$PR_SHA"
+          test "$(GIT_TERMINAL_PROMPT=0 git -c credential.helper= ls-remote https://github.com/yanchenko/zeroclaw.git refs/heads/integration/telegram-account-voice | cut -f1)" = "$PR_SHA"
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: 1.96.0
+      - name: Install focused test system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld clang expect python3 iproute2 util-linux pkg-config cmake libssl-dev
+      - name: Run bounded merged locked tests (no native-calls)
+        run: bash control/scripts/ci/fork-focused-tests.sh "$TEST_LANE" "$PWD/candidate"
