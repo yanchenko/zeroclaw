@@ -3,8 +3,12 @@
 //! These reducers operate on synthetic materialized typed fixtures. They must
 //! not be wired to Native::receive for live account data: the wrapper needs
 //! selective metadata projection before content materialization. An actual
-//! transport must own exact client/receipt and receive-time authority.
+//! transport must own exact client/receipt and receive-time authority. The
+//! optional selective callback uses real actor capture before body projection,
+//! but is not itself the native owner loop.
 mod selective;
+#[cfg(feature = "native-projection")]
+pub use selective::capture_projected_text;
 
 use anyhow::{Result, anyhow, ensure};
 use std::collections::BTreeMap;

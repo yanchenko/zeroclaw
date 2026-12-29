@@ -29,7 +29,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Persistent local enrollment. IDs must come from explicit enrollment, not a
 /// remotely supplied message, username or inference.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AccountEnrollment {
     pub account_generation: u64,
     pub self_id: u64,
@@ -58,6 +58,36 @@ pub struct VerifiedIdentity {
 pub struct IdentityTicket(u128);
 #[derive(Clone, Copy)]
 pub struct ReceiveAuthority(Authority);
+
+/// One native receive attempt, minted by the account actor before polling.
+pub struct SelectiveReceiveWindow {
+    authority: Authority,
+    enrollment: AccountEnrollment,
+    grant_secs: u64,
+    received: Instant,
+    deadline: Instant,
+}
+impl SelectiveReceiveWindow {
+    pub fn enrollment(&self) -> AccountEnrollment {
+        self.enrollment
+    }
+}
+/// Move-only admission metadata; never a transferable native client handle.
+pub struct SelectiveTextReceipt {
+    window: SelectiveReceiveWindow,
+    message_id: u64,
+    sent_at_secs: u64,
+}
+impl SelectiveTextReceipt {
+    /// Local monotonic bound only. The actor rechecks authority at submit.
+    pub fn check_projection_deadline(&self) -> Result<()> {
+        ensure!(
+            Instant::now() < self.window.deadline,
+            "account selective receive deadline"
+        );
+        Ok(())
+    }
+}
 
 /// Trusted transport metadata projection, not an arbitrary JSON/RPC surface.
 /// Native code must reject unsupported raw forms before constructing this.
@@ -137,6 +167,9 @@ struct State {
     enrollment: AccountEnrollment,
     alias: String,
     identity_ticket: Option<u128>,
+    // Wall time is an actor-owned fact of the exact consent revision.
+    selective_grant: Option<(Authority, u64)>,
+    selective_wall_high_water: u64,
     pending: HashMap<String, Pending>,
     active: HashMap<String, Active>,
     route: Option<(String, String)>,
@@ -146,6 +179,59 @@ struct State {
     revoke_before_authority_check: bool,
 }
 impl State {
+    fn selective_now(&mut self) -> Result<u64> {
+        match unix_now() {
+            Ok(now) if now != 0 && now >= self.selective_wall_high_water => {
+                self.selective_wall_high_water = now;
+                Ok(now)
+            }
+            _ => {
+                self.selective_grant = None;
+                self.identity_ticket = None;
+                self.clear_captures();
+                self.gate
+                    .invalidate()
+                    .map_err(|_| anyhow!("account authority closed"))?;
+                Err(anyhow!("account receive clock regressed or unavailable"))
+            }
+        }
+    }
+    fn check_selective_window(&mut self, window: &SelectiveReceiveWindow) -> Result<u64> {
+        let now = self.selective_now()?;
+        ensure!(
+            Instant::now() < window.deadline
+                && window.enrollment == self.enrollment
+                && self.selective_grant == Some((window.authority, window.grant_secs))
+                && self.gate.check_chat(window.authority).is_ok(),
+            "account selective receive window denied"
+        );
+        Ok(now)
+    }
+    fn check_selective_meta(
+        &mut self,
+        window: &SelectiveReceiveWindow,
+        message_id: u64,
+        sent_at_secs: u64,
+    ) -> Result<()> {
+        let now = self.check_selective_window(window)?;
+        ensure!(self.route.is_some(), "account route absent");
+        ensure!(
+            sent_at_secs > window.grant_secs,
+            "account pregrant message denied"
+        );
+        let meta = MessageMeta {
+            chat_id: self.enrollment.owner_chat_id,
+            sender_id: self.enrollment.owner_id,
+            message_id,
+            sent_at_secs,
+            ordinary_private_human: true,
+            safe_unforwarded_non_ephemeral: true,
+        };
+        self.gate
+            .check_text_meta(window.authority, &meta, now)
+            .map_err(|_| anyhow!("account selective metadata denied"))?;
+        Ok(())
+    }
     fn expire(&mut self, now: Instant) {
         self.pending.retain(|_, p| now < p.deadline);
         self.active.retain(|_, a| now < a.deadline);
@@ -277,6 +363,8 @@ impl Worker {
                         enrollment,
                         alias,
                         identity_ticket: None,
+                        selective_grant: None,
+                        selective_wall_high_water: 0,
                         pending: HashMap::new(),
                         active: HashMap::new(),
                         route: None,
@@ -338,6 +426,39 @@ impl Worker {
             _ => {
                 self.stop.cancel();
                 Err(anyhow!("account worker outcome unknown"))
+            }
+        }
+    }
+    fn call_native<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        f: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        ensure!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "account native capture requires dedicated thread"
+        );
+        ensure!(
+            !self.stop.is_cancelled() && Instant::now() < deadline,
+            "account worker unavailable"
+        );
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let stop = self.stop.clone();
+        self.tx
+            .try_send(Box::new(move |state| {
+                if stop.is_cancelled() || Instant::now() >= deadline {
+                    return;
+                }
+                let _ = reply_tx.try_send(f(state));
+            }))
+            .map_err(|_| anyhow!("account worker unavailable"))?;
+        match reply_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) if Instant::now() < deadline && !self.stop.is_cancelled() => result,
+            _ => {
+                // Never consume late authority. The exact actor is sealed on
+                // ambiguous synchronous outcome, like the async command lane.
+                self.stop.cancel();
+                Err(anyhow!("account native capture outcome unknown"))
             }
         }
     }
@@ -422,6 +543,7 @@ impl TelegramAccountChannel {
                     .begin_auth()
                     .map_err(|_| anyhow!("account auth closed"))?;
                 s.clear_captures();
+                s.selective_grant = None;
                 let ticket = uuid::Uuid::new_v4().as_u128();
                 s.identity_ticket = Some(ticket);
                 Ok(IdentityTicket(ticket))
@@ -458,6 +580,7 @@ impl TelegramAccountChannel {
             .worker
             .call(|s| {
                 s.identity_ticket = None;
+                s.selective_grant = None;
                 s.clear_captures();
                 s.gate
                     .invalidate()
@@ -477,9 +600,24 @@ impl TelegramAccountChannel {
             .worker
             .call(move |s| {
                 s.clear_captures();
+                let now = s.selective_now()?;
                 s.gate
                     .set_consent(chat, voice)
                     .map_err(|_| anyhow!("account consent denied"))?;
+                if chat {
+                    let authority = s
+                        .gate
+                        .capture()
+                        .map_err(|_| anyhow!("account authority denied"))?;
+                    if !s
+                        .selective_grant
+                        .is_some_and(|(previous, _)| previous == authority)
+                    {
+                        s.selective_grant = Some((authority, now));
+                    }
+                } else {
+                    s.selective_grant = None;
+                }
                 Ok(())
             })
             .await;
@@ -524,6 +662,67 @@ impl TelegramAccountChannel {
             })
             .await
     }
+    /// Dedicated native owner thread only. Never calls the async runtime.
+    pub fn begin_selective_receive(&self) -> Result<SelectiveReceiveWindow> {
+        let received = Instant::now();
+        let deadline = received
+            .checked_add(COMMAND_TIMEOUT)
+            .ok_or_else(|| anyhow!("account receive deadline overflow"))?;
+        self.worker.call_native(deadline, move |s| {
+            s.selective_now()?;
+            let (authority, grant_secs) = s
+                .selective_grant
+                .ok_or_else(|| anyhow!("account selective grant absent"))?;
+            s.gate
+                .check_chat(authority)
+                .map_err(|_| anyhow!("account Chat grant absent"))?;
+            Ok(SelectiveReceiveWindow {
+                authority,
+                enrollment: s.enrollment,
+                grant_secs,
+                received,
+                deadline,
+            })
+        })
+    }
+    /// Exact window and metadata must be checked before content projection.
+    pub fn capture_selective_receive(
+        &self,
+        window: SelectiveReceiveWindow,
+        message_id: u64,
+        sent_at_secs: u64,
+    ) -> Result<SelectiveTextReceipt> {
+        self.worker.call_native(window.deadline, move |s| {
+            s.check_selective_meta(&window, message_id, sent_at_secs)?;
+            Ok(SelectiveTextReceipt {
+                window,
+                message_id,
+                sent_at_secs,
+            })
+        })
+    }
+    /// Consume once and recheck before existing durable admission.
+    pub async fn submit_selective_text(
+        &self,
+        receipt: SelectiveTextReceipt,
+        update: TextUpdate,
+    ) -> Result<()> {
+        ensure!(
+            update.message_id == receipt.message_id
+                && update.sent_at_secs == receipt.sent_at_secs
+                && update.chat_id == receipt.window.enrollment.owner_chat_id
+                && update.sender_id == receipt.window.enrollment.owner_id,
+            "account selective receipt mismatch"
+        );
+        let captured = ReceiveAuthority(receipt.window.authority);
+        let received = receipt.window.received;
+        // Move the receipt into the same actor transaction as prepare;
+        // no await between grant validation and pending admission.
+        let msg = self
+            .prepare_with_receipt(captured, update, received, unix_now()?, Some(receipt))
+            .await?;
+        self.enqueue_prepared(msg).await
+    }
     async fn prepare(
         &self,
         captured: ReceiveAuthority,
@@ -531,12 +730,30 @@ impl TelegramAccountChannel {
         received: Instant,
         now_secs: u64,
     ) -> Result<ChannelMessage> {
+        self.prepare_with_receipt(captured, update, received, now_secs, None)
+            .await
+    }
+    async fn prepare_with_receipt(
+        &self,
+        captured: ReceiveAuthority,
+        update: TextUpdate,
+        received: Instant,
+        now_secs: u64,
+        receipt: Option<SelectiveTextReceipt>,
+    ) -> Result<ChannelMessage> {
         ensure!(
             !update.body.trim().is_empty() && update.body.len() <= MAX_TEXT,
             "account body denied"
         );
         self.worker
             .call(move |s| {
+                if let Some(receipt) = receipt {
+                    s.check_selective_meta(
+                        &receipt.window,
+                        receipt.message_id,
+                        receipt.sent_at_secs,
+                    )?;
+                }
                 let now = Instant::now();
                 s.expire(now);
                 ensure!(
@@ -593,6 +810,9 @@ impl TelegramAccountChannel {
         let msg = self
             .prepare(captured, update, received, unix_now()?)
             .await?;
+        self.enqueue_prepared(msg).await
+    }
+    async fn enqueue_prepared(&self, msg: ChannelMessage) -> Result<()> {
         let id = msg.id.clone();
         if self.incoming_tx.try_send(msg).is_err() {
             self.worker
@@ -1061,6 +1281,166 @@ mod tests {
             .await
             .unwrap();
         (channel, rx)
+    }
+    #[tokio::test]
+    async fn account_selective_native_capture_requires_exact_grant_and_receipt() {
+        use std::sync::Arc;
+        let dir = private_test_dir();
+        let (channel, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let channel = Arc::new(channel);
+        let start = unix_now().unwrap();
+        // Avoid assuming a clock second boundary. A grant and message in
+        // the same second are deliberately denied.
+        tokio::time::timeout(COMMAND_TIMEOUT, async {
+            while unix_now().unwrap() <= start {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let date = unix_now().unwrap();
+        let begin = |channel: Arc<TelegramAccountChannel>| {
+            std::thread::spawn(move || channel.begin_selective_receive())
+                .join()
+                .unwrap()
+        };
+        let capture = |channel: Arc<TelegramAccountChannel>, window, id, timestamp| {
+            std::thread::spawn(move || channel.capture_selective_receive(window, id, timestamp))
+                .join()
+                .unwrap()
+        };
+        assert!(
+            channel.begin_selective_receive().is_err(),
+            "async executor may not block"
+        );
+        let stale = begin(channel.clone()).unwrap();
+        channel.set_consent(false, false).await.unwrap();
+        channel.set_consent(true, false).await.unwrap();
+        assert!(capture(channel.clone(), stale, 7, date).is_err());
+        let current = begin(channel.clone()).unwrap();
+        assert!(capture(channel.clone(), current, 7, date).is_err());
+        let cutoff = channel
+            .worker
+            .call(|s| Ok(s.selective_grant.unwrap().1))
+            .await
+            .unwrap();
+        tokio::time::timeout(COMMAND_TIMEOUT, async {
+            while unix_now().unwrap() <= cutoff {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let fresh = unix_now().unwrap();
+        let current = begin(channel.clone()).unwrap();
+        let receipt = capture(channel.clone(), current, 7, fresh).unwrap();
+        let update = |id| TextUpdate {
+            chat_id: 42,
+            sender_id: 42,
+            message_id: id,
+            sent_at_secs: fresh,
+            ordinary_private_human: true,
+            safe_unforwarded_non_ephemeral: true,
+            body: "fixture".into(),
+        };
+        assert!(
+            channel
+                .submit_selective_text(receipt, update(8))
+                .await
+                .is_err()
+        );
+        let current = begin(channel.clone()).unwrap();
+        let receipt = capture(channel.clone(), current, 7, fresh).unwrap();
+        assert!(
+            channel
+                .submit_selective_text(receipt, update(7))
+                .await
+                .is_ok()
+        );
+        let current = begin(channel.clone()).unwrap();
+        let receipt = capture(channel.clone(), current, 9, fresh).unwrap();
+        channel.invalidate_identity().await.unwrap();
+        assert!(
+            channel
+                .submit_selective_text(receipt, update(9))
+                .await
+                .is_err()
+        );
+        channel.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn account_selective_native_clock_and_expired_window_fail_closed() {
+        let dir = private_test_dir();
+        let (channel, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let channel = std::sync::Arc::new(channel);
+        let c = channel.clone();
+        let mut window = std::thread::spawn(move || c.begin_selective_receive())
+            .join()
+            .unwrap()
+            .unwrap();
+        window.deadline = Instant::now();
+        let c = channel.clone();
+        assert!(
+            std::thread::spawn(move || c.capture_selective_receive(window, 7, unix_now().unwrap()))
+                .join()
+                .unwrap()
+                .is_err()
+        );
+        // Inject only the monotonic actor clock observation, never change
+        // the process/system time.
+        channel
+            .worker
+            .call(|s| {
+                s.selective_wall_high_water = unix_now()?.checked_add(3600).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let c = channel.clone();
+        assert!(
+            std::thread::spawn(move || c.begin_selective_receive())
+                .join()
+                .unwrap()
+                .is_err()
+        );
+        assert!(channel.capture_receive_authority().await.is_err());
+        channel.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn account_selective_native_queue_saturation_returns_without_capture() {
+        let dir = private_test_dir();
+        let (channel, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let channel = std::sync::Arc::new(channel);
+        let c = channel.clone();
+        let window = std::thread::spawn(move || c.begin_selective_receive())
+            .join()
+            .unwrap()
+            .unwrap();
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        assert!(
+            channel
+                .worker
+                .tx
+                .try_send(Box::new(move |_| {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv_timeout(COMMAND_TIMEOUT);
+                }))
+                .is_ok()
+        );
+        started_rx.recv_timeout(COMMAND_TIMEOUT).unwrap();
+        for _ in 0..CAPACITY {
+            assert!(channel.worker.tx.try_send(Box::new(|_| {})).is_ok());
+        }
+        let c = channel.clone();
+        assert!(
+            std::thread::spawn(move || c.capture_selective_receive(window, 7, unix_now().unwrap()))
+                .join()
+                .unwrap()
+                .is_err()
+        );
+        release_tx.send(()).unwrap();
+        channel.close().await.unwrap();
     }
     #[tokio::test]
     async fn account_database_exclusive_until_worker_closed() {

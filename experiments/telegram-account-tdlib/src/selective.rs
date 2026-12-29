@@ -255,13 +255,34 @@ fn project_authorized<S: ProjectionSource, A>(
     Ok((authority, update))
 }
 
-// Compile the exact borrowed native callback shape without loading TDLib.
-// The fake capture used in tests is not native authorization evidence.
-#[cfg(all(test, feature = "native-projection"))]
+#[cfg(any(test, feature = "native-projection"))]
+fn capture_actor_text<S: ProjectionSource>(
+    source: &S,
+    channel: &zeroclaw_channels::telegram_account::TelegramAccountChannel,
+    window: zeroclaw_channels::telegram_account::SelectiveReceiveWindow,
+    now_secs: u64,
+) -> Result<(
+    zeroclaw_channels::telegram_account::SelectiveTextReceipt,
+    TextUpdate,
+)> {
+    let enrolled = window.enrollment();
+    let header = source.header(enrolled, now_secs)?;
+    let receipt =
+        channel.capture_selective_receive(window, header.message_id, header.sent_at_secs)?;
+    receipt.check_projection_deadline()?;
+    let text = header.into_text(enrolled, source.body()?)?;
+    Ok((receipt, text))
+}
+
+// Real synchronous actor bridge; no native owner loop or login at this stage.
+#[cfg(feature = "native-projection")]
 mod native_composition {
     use super::*;
-    use tdlib_native::native::{ClientId, Native, ProjectedEvent, ProjectedUpdate};
-    use zeroclaw_channels::telegram_account::ReceiveAuthority;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tdlib_native::native::{ClientId, ProjectedUpdate};
+    use zeroclaw_channels::telegram_account::{
+        SelectiveReceiveWindow, SelectiveTextReceipt, TelegramAccountChannel,
+    };
     impl ProjectionSource for ProjectedUpdate<'_> {
         fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
             self.project::<Envelope>()?.validate(enrolled, now_secs)
@@ -270,30 +291,57 @@ mod native_composition {
             Ok(self.project::<BodyEnvelope>()?.message.content.text.text)
         }
     }
-    fn receive_once<C: FnOnce(u64, MessageHeader) -> Option<ReceiveAuthority>>(
-        native: &mut Native,
+
+    /// Call only within the same borrowed native receive callback, on the
+    /// dedicated native owner thread. The owner must process identity and
+    /// authorization updates before requesting another window; this routine
+    /// is not itself a receive loop. The exact ClientId must be independently
+    /// correlated by that owner with the verified account enrollment.
+    pub fn capture_projected_text(
+        channel: &TelegramAccountChannel,
+        window: SelectiveReceiveWindow,
         expected_client: ClientId,
-        enrolled: AccountEnrollment,
-        window: ReceiveWindow,
-        now_secs: u64,
-        capture: C,
-    ) -> Result<Option<(ReceiveAuthority, TextUpdate)>> {
-        Ok(native
-            .receive_projected(0, |event| match event {
-                ProjectedEvent::Update { client, update }
-                    if client == expected_client && update.kind() == "updateNewMessage" =>
-                {
-                    Ok(project_authorized(&update, enrolled, window, now_secs, capture).ok())
-                }
-                _ => Ok(None),
-            })?
-            .flatten())
+        actual_client: ClientId,
+        update: &ProjectedUpdate<'_>,
+    ) -> Result<(SelectiveTextReceipt, TextUpdate)> {
+        ensure!(
+            actual_client == expected_client && update.kind() == "updateNewMessage",
+            "account native receive client/update denied"
+        );
+        let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        capture_actor_text(update, channel, window, now_secs)
     }
+
+    #[cfg(test)]
     #[test]
     fn native_callback_shape_compiles_without_load() {
-        let _ = receive_once::<fn(u64, MessageHeader) -> Option<ReceiveAuthority>>;
+        use tdlib_native::native::{Native, ProjectedEvent};
+        fn receive_once(
+            native: &mut Native,
+            channel: &TelegramAccountChannel,
+            expected_client: ClientId,
+            window: SelectiveReceiveWindow,
+        ) -> Result<Option<(SelectiveTextReceipt, TextUpdate)>> {
+            Ok(native
+                .receive_projected(0, |event| match event {
+                    ProjectedEvent::Update { client, update }
+                        if client == expected_client && update.kind() == "updateNewMessage" =>
+                    {
+                        capture_projected_text(channel, window, expected_client, client, &update)
+                            .map(Some)
+                    }
+                    // Compile-only composition. The real owner must process
+                    // every authority-affecting event before another poll.
+                    _ => Ok(None),
+                })?
+                .flatten())
+        }
+        let _ = receive_once;
     }
 }
+
+#[cfg(feature = "native-projection")]
+pub use native_composition::capture_projected_text;
 
 #[cfg(test)]
 mod tests {
@@ -372,6 +420,88 @@ mod tests {
             self.inner.body()
         }
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn selective_actual_actor_capture_precedes_body_and_rejects_revoked_window() {
+        use std::{
+            os::unix::fs::PermissionsExt,
+            sync::Arc,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        use zeroclaw_channels::telegram_account::{TelegramAccountChannel, VerifiedIdentity};
+        fn now() -> u64 {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (channel, _) = TelegramAccountChannel::open(
+            "private".into(),
+            OWNER,
+            dir.path().join("receipts.sqlite"),
+        )
+        .await
+        .unwrap();
+        let channel = Arc::new(channel);
+        let ticket = channel.begin_authorization().await.unwrap();
+        channel
+            .verify_identity(
+                ticket,
+                VerifiedIdentity {
+                    self_id: OWNER.self_id,
+                    owner_id: OWNER.owner_id,
+                    owner_chat_id: OWNER.owner_chat_id,
+                    ordinary_private: true,
+                },
+            )
+            .await
+            .unwrap();
+        channel
+            .bind_owner_route("agent".into(), "history".into())
+            .await
+            .unwrap();
+        channel.set_consent(true, false).await.unwrap();
+        let cutoff = now();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while now() <= cutoff {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let c = channel.clone();
+        let (receipt, update) = std::thread::spawn(move || {
+            let window = c.begin_selective_receive().unwrap();
+            let source = source(Some(valid_header(now())));
+            let result = capture_actor_text(&source, &c, window, now()).unwrap();
+            assert_eq!(source.body_calls.get(), 1);
+            result
+        })
+        .join()
+        .unwrap();
+        channel
+            .submit_selective_text(receipt, update)
+            .await
+            .unwrap();
+        let c = channel.clone();
+        let window = std::thread::spawn(move || c.begin_selective_receive())
+            .join()
+            .unwrap()
+            .unwrap();
+        channel.set_consent(false, false).await.unwrap();
+        let c = channel.clone();
+        std::thread::spawn(move || {
+            let source = source(Some(valid_header(now())));
+            assert!(capture_actor_text(&source, &c, window, now()).is_err());
+            assert_eq!(source.body_calls.get(), 0);
+        })
+        .join()
+        .unwrap();
+        channel.close().await.unwrap();
+    }
+
     #[test]
     fn selective_raw_metadata_denials_do_not_capture_or_decode_body() {
         let mut cases = Vec::new();
