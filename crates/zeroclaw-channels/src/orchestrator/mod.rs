@@ -11928,6 +11928,12 @@ async fn process_channel_message_body(
     // row even when the loop appended user-role rows after it.
     let mut outgoing_user_turn_composed_content: Option<String> = None;
     let mut preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref());
+    if let Some(context) = target_channel
+        .as_ref()
+        .and_then(|channel| channel.inbound_transient_context(&msg))
+    {
+        preamble.push_str(&context);
+    }
     // Live owner evidence belongs in the transient turn preamble, not the
     // cached system prompt or persisted conversation. Scope to the resolved
     // adapter and exact resolved conversation after trusted inbound hooks;
@@ -21433,6 +21439,31 @@ async fn start_channels_with_registration(
             (alias.clone(), Arc::new(owner))
         })
         .collect();
+
+    #[cfg(all(
+        feature = "channel-telegram-account",
+        feature = "channel-speech-to-speech"
+    ))]
+    if let Some(registration) = native_account.as_ref()
+        && let Some(voice) = &registration.owned_voice
+    {
+        use zeroclaw_api::conversation_binding::{
+            ConversationBinding, ConversationBindingOwner, ConversationSurface,
+        };
+        let (_, owner) = conversation_owners
+            .iter()
+            .find(|(alias, _)| alias == &registration.agent)
+            .ok_or_else(|| anyhow::anyhow!("native account conversation owner absent"))?;
+        let exact: Arc<dyn ConversationBindingOwner> = owner.clone();
+        voice.bind_prior_conversation(
+            Arc::downgrade(&exact),
+            ConversationBinding {
+                surface: ConversationSurface::Channel,
+                route: registration.key(),
+                key: runtime_conversation_history_key(&owner.ctx, &registration.projection),
+            },
+        )?;
+    }
 
     let router = AgentRouter::multi(
         agent_ctxs,

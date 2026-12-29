@@ -1191,6 +1191,12 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         Ok(())
     }
 
+    /// Runtime-only historical context from the adapter's exact admitted turn.
+    /// Never persisted as message content and never confers delivery authority.
+    fn inbound_transient_context(&self, _message: &ChannelMessage) -> Option<String> {
+        None
+    }
+
     /// Send a message through this channel
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()>;
 

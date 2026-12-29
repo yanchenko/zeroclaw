@@ -51,6 +51,8 @@ The initial private-account channel reserves its exact namespace, refuses missin
 
 Use actual prior owner history and a trusted, immutable conversation binding. For the first milestone, sequential context transfer is sufficient: snapshot prior text into the exact call context, archive bounded actual transcript events on normal same-epoch completion, append a single derived call exchange to canonical owner history, then send one concise, typed text result. Next actual text dispatch must see the prior fact and a distinct final spoken fact once each; archive-only partials must not appear in the chat or later model prompt. Full event ordering is not a guarantee of spoken chronology. Reject incomplete, overflowed, revoked or mixed-epoch completion. A one-use completion token prevents repeated effects in the process; crash-atomic context/send is a further requirement, not implied by the prototype.
 
+Initial continuity implementation: the existing channel conversation owner provides a bounded snapshot of completed text exchanges before a registered call connects. Only the exact bound agent consultation sees this snapshot as transient historical user-context; it is not saved in the call transcript, treated as present caller speech, or injected into the privileged broker persona. The direct Gemini voice model is not silently prefilled on arbitrary configured models; the optional provider-specific initial-history protocol and the normal completion archive/summary are separate steps.
+
 ## Alternatives considered
 
 - Bot API only: excellent for ordinary bot chat; cannot meet the ordinary-contact private voice-call goal.
