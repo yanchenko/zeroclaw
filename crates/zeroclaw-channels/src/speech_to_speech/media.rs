@@ -102,11 +102,17 @@ impl MediaEndpoint {
     /// Returns false when the frame was not admitted (closed or full).
     /// The caller must not retry stale audio.
     pub fn capture(&self, frame: [i16; 320]) -> bool {
+        self.capture_until(frame, Instant::now() + CAPTURE_AGE)
+    }
+
+    // Preserve the transport's earlier admission deadline. Resampling or
+    // assembling a provider frame must never extend the original budget.
+    fn capture_until(&self, frame: [i16; 320], deadline: Instant) -> bool {
+        let now = Instant::now();
+        let deadline = deadline.min(now + CAPTURE_AGE);
         !self.stop.is_cancelled()
-            && self
-                .capture
-                .try_send((Instant::now() + CAPTURE_AGE, frame))
-                .is_ok()
+            && now < deadline
+            && self.capture.try_send((deadline, frame)).is_ok()
     }
 
     /// Pull exactly one frame or silence. Samples handed to native code

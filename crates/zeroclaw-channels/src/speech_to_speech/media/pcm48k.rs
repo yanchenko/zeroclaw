@@ -3,7 +3,7 @@
 //! authentication, native dependency or second call owner.
 
 use super::MediaEndpoint;
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 // Q15 Blackman-windowed sinc at 48 kHz, cutoffs 6.8 kHz / 10.4 kHz.
 // 97/65 taps, respectively; integer sums 32768 (unit DC) and 65536
@@ -87,7 +87,7 @@ impl Playback48k {
 pub struct Pcm48kBridge {
     endpoint: MediaEndpoint,
     down: Fir<97>,
-    pending_capture: Option<[i16; 160]>,
+    pending_capture: Option<(Instant, [i16; 160])>,
     last_capture: Option<u64>,
     up: Fir<65>,
     pending_playback: Option<[i16; 480]>,
@@ -151,8 +151,14 @@ impl Pcm48kBridge {
     }
 
     /// Remote Telegram PCM -> broker microphone. Pair only adjacent
-    /// 10 ms slots; admission failure drops the pair, never retries it.
-    pub fn capture_remote(&mut self, tick: u64, samples: [i16; 480]) -> CaptureDisposition {
+    /// 10 ms slots whose transport-derived absolute deadlines remain valid.
+    /// The first half's budget is never renewed by pairing or processing.
+    pub fn capture_remote(
+        &mut self,
+        tick: u64,
+        samples: [i16; 480],
+        deadline: Instant,
+    ) -> CaptureDisposition {
         if self.is_closed() {
             return CaptureDisposition::Closed;
         }
@@ -165,6 +171,20 @@ impl Pcm48kBridge {
             }
         }
         self.last_capture = Some(tick);
+        let now = Instant::now();
+        if now >= deadline {
+            self.reset_capture();
+            return CaptureDisposition::Dropped;
+        }
+        if self
+            .pending_capture
+            .as_ref()
+            .is_some_and(|(first_deadline, _)| now >= *first_deadline)
+        {
+            // Old first half is unusable; the still-current second slot can
+            // begin a fresh pair, with cleared old filter history.
+            self.reset_capture();
+        }
         let mut half = [0; 160];
         for (output, group) in half.iter_mut().zip(samples.chunks_exact(3)) {
             for sample in group {
@@ -172,14 +192,21 @@ impl Pcm48kBridge {
             }
             *output = self.down.get(&DOWN);
         }
-        let Some(first) = self.pending_capture.take() else {
-            self.pending_capture = Some(half);
+        if Instant::now() >= deadline {
+            self.reset_capture();
+            return CaptureDisposition::Dropped;
+        }
+        let Some((first_deadline, first)) = self.pending_capture.take() else {
+            self.pending_capture = Some((deadline, half));
             return CaptureDisposition::Buffered;
         };
         let mut input = [0; 320];
         input[..160].copy_from_slice(&first);
         input[160..].copy_from_slice(&half);
-        if self.endpoint.capture(input) {
+        if self
+            .endpoint
+            .capture_until(input, first_deadline.min(deadline))
+        {
             CaptureDisposition::Submitted
         } else {
             self.reset_capture();
@@ -260,7 +287,12 @@ impl Pcm48kBridge {
 mod tests {
     use super::*;
     use crate::speech_to_speech::media::{AdmittedCallMedia, admitted_call_media};
+    use std::time::Duration;
     use tokio_util::sync::CancellationToken;
+
+    fn test_deadline() -> Instant {
+        Instant::now() + Duration::from_secs(1)
+    }
 
     fn bridge() -> (Pcm48kBridge, AdmittedCallMedia, CancellationToken) {
         let owner = CancellationToken::new();
@@ -272,21 +304,21 @@ mod tests {
     fn gpt_live_pcm48k_capture_pairs_only_adjacent_slots_and_revocation_closes() {
         let (mut bridge, mut driver, owner) = bridge();
         assert_eq!(
-            bridge.capture_remote(10, [1000; 480]),
+            bridge.capture_remote(10, [1000; 480], test_deadline()),
             CaptureDisposition::Buffered
         );
         assert_eq!(
-            bridge.capture_remote(10, [9000; 480]),
+            bridge.capture_remote(10, [9000; 480], test_deadline()),
             CaptureDisposition::Dropped
         );
         assert!(driver.capture.try_recv().is_err());
         // A gap discards the old half and resets its filter history.
         assert_eq!(
-            bridge.capture_remote(12, [-2000; 480]),
+            bridge.capture_remote(12, [-2000; 480], test_deadline()),
             CaptureDisposition::Buffered
         );
         assert_eq!(
-            bridge.capture_remote(13, [-2000; 480]),
+            bridge.capture_remote(13, [-2000; 480], test_deadline()),
             CaptureDisposition::Submitted
         );
         let (_, samples) = driver.capture.try_recv().unwrap();
@@ -299,11 +331,78 @@ mod tests {
         owner.cancel();
         assert!(bridge.is_closed());
         assert_eq!(
-            bridge.capture_remote(14, [1; 480]),
+            bridge.capture_remote(14, [1; 480], test_deadline()),
             CaptureDisposition::Closed
         );
         let closed = bridge.playback_local(14);
         assert!(bridge.take_current(closed).is_none());
+    }
+
+    #[test]
+    fn gpt_live_pcm48k_capture_preserves_earliest_transport_deadline() {
+        let (mut bridge, mut driver, _owner) = bridge();
+        let first = Instant::now() + Duration::from_millis(80);
+        let second = first + Duration::from_millis(10);
+        assert_eq!(
+            bridge.capture_remote(1, [1000; 480], first),
+            CaptureDisposition::Buffered
+        );
+        assert_eq!(
+            bridge.capture_remote(2, [1000; 480], second),
+            CaptureDisposition::Submitted
+        );
+        let (actual, _) = driver.capture.try_recv().unwrap();
+        assert_eq!(actual, first);
+        // The second half may be more urgent instead.
+        let first = Instant::now() + Duration::from_millis(90);
+        let second = first - Duration::from_millis(10);
+        assert_eq!(
+            bridge.capture_remote(3, [1000; 480], first),
+            CaptureDisposition::Buffered
+        );
+        assert_eq!(
+            bridge.capture_remote(4, [1000; 480], second),
+            CaptureDisposition::Submitted
+        );
+        let (actual, _) = driver.capture.try_recv().unwrap();
+        assert_eq!(actual, second);
+    }
+
+    #[tokio::test]
+    async fn gpt_live_pcm48k_capture_expired_half_is_never_restamped() {
+        let (mut bridge, mut driver, _owner) = bridge();
+        let first = Instant::now() + Duration::from_millis(200);
+        assert_eq!(
+            bridge.capture_remote(1, [7000; 480], first),
+            CaptureDisposition::Buffered
+        );
+        tokio::time::sleep_until(first.into()).await;
+        // A fresh second slice alone cannot revive the expired first.
+        assert_eq!(
+            bridge.capture_remote(2, [-2000; 480], test_deadline()),
+            CaptureDisposition::Buffered
+        );
+        assert!(driver.capture.try_recv().is_err());
+        assert_eq!(
+            bridge.capture_remote(3, [-2000; 480], test_deadline()),
+            CaptureDisposition::Submitted
+        );
+        let (_, samples) = driver.capture.try_recv().unwrap();
+        assert!(
+            samples[100..]
+                .iter()
+                .all(|&s| (i32::from(s) + 2000).abs() <= 2)
+        );
+        assert_eq!(
+            bridge.capture_remote(4, [1000; 480], test_deadline()),
+            CaptureDisposition::Buffered
+        );
+        let expired = Instant::now() - Duration::from_millis(1);
+        assert_eq!(
+            bridge.capture_remote(5, [1000; 480], expired),
+            CaptureDisposition::Dropped
+        );
+        assert!(driver.capture.try_recv().is_err());
     }
 
     #[test]
@@ -368,7 +467,7 @@ mod tests {
         let mut result = Vec::new();
         for tick in 0..20 {
             let samples = std::array::from_fn(|i| tone(frequency, tick * 480 + i, 48_000.0));
-            let result_code = bridge.capture_remote(tick as u64, samples);
+            let result_code = bridge.capture_remote(tick as u64, samples, test_deadline());
             if tick % 2 == 1 {
                 assert_eq!(result_code, CaptureDisposition::Submitted);
                 let (_, samples) = driver.capture.try_recv().unwrap();
