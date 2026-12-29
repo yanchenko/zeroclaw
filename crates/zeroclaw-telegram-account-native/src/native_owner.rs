@@ -5,10 +5,11 @@ use super::{
         ChatMeta, UserMeta,
         updates::{IdentityEvent, classify},
     },
+    selective::{exact_owner_message, inbound_debug_reason},
     send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
     voice_call::{CallEvent, VoiceEngineFactory, VoiceTransport},
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use std::{
     collections::BTreeSet,
     sync::Arc,
@@ -16,7 +17,7 @@ use std::{
 };
 use tdlib_native::{
     api::{
-        functions::{Close, GetChat, GetMe, GetUser},
+        functions::{Close, GetChat, GetMe, GetUser, SearchPublicChat},
         types::{Chat, Message, Ok as TdOk, User},
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply},
@@ -28,6 +29,8 @@ use zeroclaw_channels::telegram_account::{
 };
 
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
+const IDENTITY_RETRY_DELAY: Duration = Duration::from_secs(1);
+const IDENTITY_MAX_ATTEMPTS: u8 = 3;
 const RECEIVE_TIMEOUT_MS: u16 = 50;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const RETIRED_TEMP_CAPACITY: usize = 1024;
@@ -55,12 +58,71 @@ pub enum PollOutcome {
     NativeSendFinished(SubmissionOutcome),
 }
 
+// Local diagnostic deliberately contains only fixed operation/reason labels
+// and numeric TDLib error codes. Never include response bodies or IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdentityCheck {
+    GetMe,
+    GetUser,
+    GetChat,
+    SearchPublicChat,
+    RelevantUpdate,
+    Batch,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdentityFailureReason {
+    ServerCode(i32),
+    UnexpectedReply,
+    MalformedMetadata,
+    MetadataMismatch,
+    Timeout,
+    AuthorizationLost,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IdentityFailure {
+    check: IdentityCheck,
+    reason: IdentityFailureReason,
+}
+impl IdentityFailure {
+    fn retryable(self) -> bool {
+        matches!(
+            self.reason,
+            IdentityFailureReason::Timeout | IdentityFailureReason::ServerCode(500..=599)
+        ) || matches!(self.check, IdentityCheck::GetUser | IdentityCheck::GetChat)
+            && matches!(self.reason, IdentityFailureReason::ServerCode(400 | 404))
+    }
+}
+fn verify_reply<R, P: serde::de::DeserializeOwned>(
+    reply: ProjectedReply<'_>,
+    pending: &Pending<R>,
+    check: IdentityCheck,
+    expected: &str,
+    validate: impl FnOnce(&P) -> Result<()>,
+) -> std::result::Result<P, IdentityFailure> {
+    let failure = |reason| IdentityFailure { check, reason };
+    if reply.kind() != expected && reply.kind() != "error" {
+        return Err(failure(IdentityFailureReason::UnexpectedReply));
+    }
+    let meta = reply.project::<R, P>(pending).map_err(|error| {
+        failure(match error {
+            Error::Server { code } => IdentityFailureReason::ServerCode(code),
+            _ => IdentityFailureReason::MalformedMetadata,
+        })
+    })?;
+    validate(&meta).map_err(|_| failure(IdentityFailureReason::MetadataMismatch))?;
+    Ok(meta)
+}
+
 struct Verification {
     ticket: IdentityTicket,
     deadline: Instant,
     me: Option<Pending<User>>,
     owner: Option<Pending<User>>,
     chat: Option<Pending<Chat>>,
+    lookup: Option<Pending<Chat>>,
+    owner_username: Option<String>,
+    chat_requested: bool,
+    lookup_ok: bool,
     me_ok: bool,
     owner_ok: bool,
     chat_ok: bool,
@@ -76,60 +138,97 @@ impl Verification {
         if let Some(pending) = self.chat {
             native.retire(pending);
         }
+        if let Some(pending) = self.lookup {
+            native.retire(pending);
+        }
     }
     fn ready(&self) -> bool {
         self.me_ok && self.owner_ok && self.chat_ok
     }
-    fn reply(&mut self, reply: ProjectedReply<'_>, enrollment: AccountEnrollment) -> bool {
-        // The pinned reply API borrows the key and consumes the reply.
-        // Retire our local slot only after exact client+serial correlation.
+    fn timeout_failure(&self) -> IdentityFailure {
+        let check = if self.me.is_some() {
+            IdentityCheck::GetMe
+        } else if self.owner.is_some() {
+            IdentityCheck::GetUser
+        } else if self.chat.is_some() {
+            IdentityCheck::GetChat
+        } else if self.lookup.is_some() {
+            IdentityCheck::SearchPublicChat
+        } else {
+            IdentityCheck::Batch
+        };
+        IdentityFailure {
+            check,
+            reason: IdentityFailureReason::Timeout,
+        }
+    }
+
+    fn reply(
+        &mut self,
+        reply: ProjectedReply<'_>,
+        enrollment: AccountEnrollment,
+    ) -> std::result::Result<(), IdentityFailure> {
         if Instant::now() >= self.deadline {
-            return false;
+            return Err(self.timeout_failure());
         }
         if self
             .me
             .as_ref()
             .is_some_and(|pending| reply.matches(pending))
+            && let Some(pending) = self.me.take()
         {
-            let Some(pending) = self.me.take() else {
-                return false;
-            };
-            self.me_ok = reply.kind() == "user"
-                && reply
-                    .project::<_, UserMeta>(&pending)
-                    .is_ok_and(|meta| meta.check(enrollment.self_id).is_ok());
-            return self.me_ok;
+            verify_reply::<_, UserMeta>(reply, &pending, IdentityCheck::GetMe, "user", |meta| {
+                meta.check(enrollment.self_id)
+            })?;
+            self.me_ok = true;
+            return Ok(());
         }
         if self
             .owner
             .as_ref()
             .is_some_and(|pending| reply.matches(pending))
+            && let Some(pending) = self.owner.take()
         {
-            let Some(pending) = self.owner.take() else {
-                return false;
-            };
-            self.owner_ok = reply.kind() == "user"
-                && reply
-                    .project::<_, UserMeta>(&pending)
-                    .is_ok_and(|meta| meta.check(enrollment.owner_id).is_ok());
-            return self.owner_ok;
+            let owner = verify_reply::<_, UserMeta>(
+                reply,
+                &pending,
+                IdentityCheck::GetUser,
+                "user",
+                |meta| meta.check(enrollment.owner_id),
+            )?;
+            self.owner_username = owner.primary_username();
+            self.owner_ok = true;
+            return Ok(());
         }
         if self
             .chat
             .as_ref()
             .is_some_and(|pending| reply.matches(pending))
+            && let Some(pending) = self.chat.take()
         {
-            let Some(pending) = self.chat.take() else {
-                return false;
-            };
-            self.chat_ok = reply.kind() == "chat"
-                && reply
-                    .project::<_, ChatMeta>(&pending)
-                    .is_ok_and(|meta| meta.check(enrollment).is_ok());
-            return self.chat_ok;
+            verify_reply::<_, ChatMeta>(reply, &pending, IdentityCheck::GetChat, "chat", |meta| {
+                meta.check(enrollment)
+            })?;
+            self.chat_ok = true;
+            return Ok(());
         }
-        // No unrelated reply is evidence for this verification.
-        true
+        if self
+            .lookup
+            .as_ref()
+            .is_some_and(|pending| reply.matches(pending))
+            && let Some(pending) = self.lookup.take()
+        {
+            verify_reply::<_, ChatMeta>(
+                reply,
+                &pending,
+                IdentityCheck::SearchPublicChat,
+                "chat",
+                |meta| meta.check(enrollment),
+            )?;
+            self.lookup_ok = true;
+        }
+        // An unrelated reply proves nothing and does not wake a retry.
+        Ok(())
     }
 }
 
@@ -196,6 +295,9 @@ enum Decision {
     AuthLost,
     Closed,
     Revoke,
+    VerificationFailed(IdentityFailure),
+    ProbeChat,
+    WarmedChat,
     Verified,
     TextDenied,
     Text(SelectiveTextReceipt, TextUpdate),
@@ -235,6 +337,9 @@ pub struct NativeOwner {
     verification: Option<Verification>,
     verified: Option<NativeIdentityEpoch>,
     ready_latched: bool,
+    verification_attempts: u8,
+    identity_warmup_attempted: bool,
+    identity_retry_at: Option<Instant>,
     closed: bool,
     outbound: mpsc::Receiver<OutboundText>,
     send: Option<NativeSend>,
@@ -277,6 +382,9 @@ impl NativeOwner {
             verification: None,
             verified: None,
             ready_latched: false,
+            verification_attempts: 0,
+            identity_warmup_attempted: false,
+            identity_retry_at: None,
             closed: false,
             outbound,
             send: None,
@@ -333,17 +441,27 @@ impl NativeOwner {
     }
 
     fn begin_verification(&mut self) -> Result<()> {
+        self.identity_retry_at = None;
         self.revoke()?;
+        ensure!(
+            self.ready_latched && self.verification_attempts < IDENTITY_MAX_ATTEMPTS,
+            "account identity verification retry unavailable"
+        );
+        self.verification_attempts += 1;
         let ticket = self.runtime.block_on(self.channel.begin_authorization())?;
         let deadline = Instant::now()
             .checked_add(IDENTITY_TIMEOUT)
-            .ok_or_else(|| anyhow!("account identity deadline overflow"))?;
+            .ok_or_else(|| anyhow::Error::msg("account identity deadline overflow"))?;
         self.verification = Some(Verification {
             ticket,
             deadline,
             me: None,
             owner: None,
             chat: None,
+            lookup: None,
+            owner_username: None,
+            chat_requested: false,
+            lookup_ok: false,
             me_ok: false,
             owner_ok: false,
             chat_ok: false,
@@ -352,18 +470,12 @@ impl NativeOwner {
             let v = self
                 .verification
                 .as_mut()
-                .ok_or_else(|| anyhow!("account verification absent"))?;
+                .ok_or_else(|| anyhow::Error::msg("account verification absent"))?;
             v.me = Some(self.native.send(self.client, &GetMe {})?);
             v.owner = Some(self.native.send(
                 self.client,
                 &GetUser {
                     user_id: id(self.enrollment.owner_id)?,
-                },
-            )?);
-            v.chat = Some(self.native.send(
-                self.client,
-                &GetChat {
-                    chat_id: id(self.enrollment.owner_chat_id)?,
                 },
             )?);
             Ok(())
@@ -378,14 +490,14 @@ impl NativeOwner {
         let mut send = self
             .send
             .take()
-            .ok_or_else(|| anyhow!("native send absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native send absent"))?;
         if let Some(pending) = send.pending.take() {
             self.native.retire(pending);
         }
-        if let Some(temp) = send.submission.temp_id {
-            if self.retired_temp.len() >= RETIRED_TEMP_CAPACITY || !self.retired_temp.insert(temp) {
-                self.send_sealed = true;
-            }
+        if let Some(temp) = send.submission.temp_id
+            && (self.retired_temp.len() >= RETIRED_TEMP_CAPACITY || !self.retired_temp.insert(temp))
+        {
+            self.send_sealed = true;
         }
         if requested == SubmissionOutcome::Unknown {
             send.submission.outcome = Some(SubmissionOutcome::Unknown);
@@ -408,38 +520,96 @@ impl NativeOwner {
         Ok(verdict)
     }
 
+    fn verification_failed(&mut self, failure: IdentityFailure) -> Result<PollOutcome> {
+        // Cache warmup only after exact self and owner checks have succeeded.
+        // The username is not new authority; the lookup result must match the
+        // already enrolled private chat and a fresh full batch must still pass.
+        if failure.check == IdentityCheck::GetChat
+            && matches!(failure.reason, IdentityFailureReason::ServerCode(400 | 404))
+            && self.ready_latched
+            && !self.send_sealed
+            && !self.identity_warmup_attempted
+            && self.verification_attempts < IDENTITY_MAX_ATTEMPTS
+            && let Some(batch) = self.verification.as_mut()
+            && batch.me_ok
+            && batch.owner_ok
+            && let Some(username) = batch.owner_username.take()
+        {
+            self.identity_warmup_attempted = true;
+            batch.lookup = Some(
+                self.native
+                    .send(self.client, &SearchPublicChat { username })?,
+            );
+            batch.deadline = Instant::now() + IDENTITY_TIMEOUT;
+            eprintln!("Telegram identity verification: targeted owner chat cache warmup");
+            return Ok(PollOutcome::Progress);
+        }
+        self.revoke()?;
+        let retry = self.ready_latched
+            && !self.send_sealed
+            && self.verification_attempts < IDENTITY_MAX_ATTEMPTS
+            && failure.retryable();
+        eprintln!(
+            "Telegram identity verification: operation={:?}, reason={:?}, attempt={}, retry={retry}",
+            failure.check, failure.reason, self.verification_attempts
+        );
+        if retry {
+            self.identity_retry_at = Some(
+                Instant::now()
+                    .checked_add(IDENTITY_RETRY_DELAY)
+                    .ok_or_else(|| {
+                        anyhow::Error::msg("account identity retry deadline overflow")
+                    })?,
+            );
+            Ok(PollOutcome::IdentityRevoked)
+        } else {
+            self.identity_retry_at = None;
+            Err(anyhow::Error::msg(format!(
+                "Telegram identity verification failed: {:?} {:?}",
+                failure.check, failure.reason
+            )))
+        }
+    }
+
     /// At most one outbound command following an idle receive. Never start
     /// a handoff after an observed event while more native updates may wait.
     fn on_idle(&mut self) -> Result<Option<PollOutcome>> {
-        if self.send.is_none() {
-            if let Some(voice) = self.voice.as_mut() {
-                voice.progress(
-                    &mut self.native,
-                    self.client,
-                    self.verified,
-                    &self.channel,
-                    &self.runtime,
-                    true,
-                )?;
-                if voice.occupied() {
-                    return Ok(None);
-                }
+        if self
+            .identity_retry_at
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.begin_verification()?;
+            return Ok(Some(PollOutcome::Progress));
+        }
+        if self.send.is_none()
+            && let Some(voice) = self.voice.as_mut()
+        {
+            voice.progress(
+                &mut self.native,
+                self.client,
+                self.verified,
+                &self.channel,
+                &self.runtime,
+                true,
+            )?;
+            if voice.occupied() {
+                return Ok(None);
             }
         }
         self.start_next_send()
     }
     fn progress_active_voice(&mut self) -> Result<()> {
-        if let Some(voice) = self.voice.as_mut() {
-            if voice.occupied() {
-                voice.progress(
-                    &mut self.native,
-                    self.client,
-                    self.verified,
-                    &self.channel,
-                    &self.runtime,
-                    false,
-                )?;
-            }
+        if let Some(voice) = self.voice.as_mut()
+            && voice.occupied()
+        {
+            voice.progress(
+                &mut self.native,
+                self.client,
+                self.verified,
+                &self.channel,
+                &self.runtime,
+                false,
+            )?;
         }
         Ok(())
     }
@@ -475,7 +645,7 @@ impl NativeOwner {
             claim.complete(SubmissionOutcome::Unknown);
             self.send_sealed = true;
             self.channel.seal_native_transport();
-            return Err(anyhow!("native sending ID exhausted"));
+            return Err(anyhow::Error::msg("native sending ID exhausted"));
         };
         self.next_sending_id = sending_id;
         let mut submission = match PreparedSend::new(self.enrollment, claim, sending_id) {
@@ -489,7 +659,7 @@ impl NativeOwner {
         let Some(request) = submission.take_request() else {
             self.send_sealed = true;
             self.channel.seal_native_transport();
-            return Err(anyhow!("native send request absent"));
+            return Err(anyhow::Error::msg("native send request absent"));
         };
         if self
             .runtime
@@ -552,23 +722,28 @@ impl NativeOwner {
             let outcome = self.finish_send(SubmissionOutcome::Unknown)?;
             return Ok(PollOutcome::NativeSendFinished(outcome));
         }
-        if self
-            .verification
-            .as_ref()
-            .is_some_and(|v| Instant::now() >= v.deadline)
+        if let Some(v) = self.verification.as_ref()
+            && Instant::now() >= v.deadline
         {
-            self.revoke()?;
-            return Ok(PollOutcome::IdentityRevoked);
+            let failure = v.timeout_failure();
+            return self.verification_failed(failure);
         }
         // No post-poll capture of an old update. Even without consent, keep
         // polling identity/lifecycle metadata so revocation cannot be missed.
         let voice_occupied = self.voice.as_ref().is_some_and(VoiceTransport::occupied);
-        let window = if voice_occupied {
+        let window_result = if voice_occupied {
             None
         } else {
             self.verified
-                .and_then(|identity| self.channel.begin_selective_receive_for(identity).ok())
+                .map(|identity| self.channel.begin_selective_receive_for(identity))
         };
+        let window_reason = match &window_result {
+            Some(Err(error)) => inbound_debug_reason(error),
+            Some(Ok(_)) => "available",
+            None if voice_occupied => "voice_occupied",
+            None => "identity_unavailable",
+        };
+        let window = window_result.and_then(Result::ok);
         let observed_call = if self.voice.as_ref().is_some_and(VoiceTransport::wants_offer) {
             self.verified.and_then(|identity| {
                 self.runtime
@@ -599,24 +774,27 @@ impl NativeOwner {
                         client: actual,
                         update,
                     } if actual == client => {
-                        if let Some(voice) = voice.as_mut() {
-                            if matches!(update.kind(), "updateCall" | "updateNewCallSignalingData")
-                            {
-                                return Ok(
-                                    match voice.update(
-                                        actual,
-                                        client,
-                                        &update,
-                                        enrollment,
-                                        identity,
-                                        observed_call,
-                                        channel,
-                                    )? {
-                                        Some(event) => Decision::Voice(event),
-                                        None => Decision::Noop,
-                                    },
-                                );
-                            }
+                        if let Some(voice) = voice.as_mut()
+                            && matches!(update.kind(), "updateCall" | "updateNewCallSignalingData")
+                        {
+                            return Ok(
+                                match voice.update(
+                                    actual,
+                                    client,
+                                    &update,
+                                    enrollment,
+                                    identity,
+                                    observed_call,
+                                    channel,
+                                )? {
+                                    Some(event) => Decision::Voice(event),
+                                    None => Decision::Noop,
+                                },
+                            );
+                        }
+                        let debug_owner = exact_owner_message(&update, enrollment);
+                        if debug_owner {
+                            eprintln!("Telegram inbound owner message: window={window_reason}");
                         }
                         match classify(&update, enrollment)? {
                             IdentityEvent::Ready => Ok(Decision::Ready),
@@ -638,8 +816,18 @@ impl NativeOwner {
                                     match capture_projected_text(
                                         channel, window, client, actual, &update,
                                     ) {
-                                        Ok((receipt, update)) => Decision::Text(receipt, update),
-                                        Err(_) => Decision::TextDenied,
+                                        Ok((receipt, update)) => {
+                                            if debug_owner {
+                                                eprintln!("Telegram inbound owner message: receipt_and_body=accepted");
+                                            }
+                                            Decision::Text(receipt, update)
+                                        }
+                                        Err(error) => {
+                                            if debug_owner {
+                                                eprintln!("Telegram inbound owner message: denied={}", inbound_debug_reason(&error));
+                                            }
+                                            Decision::TextDenied
+                                        },
                                     },
                                 )
                             }
@@ -652,13 +840,13 @@ impl NativeOwner {
                         }
                     }
                     ProjectedEvent::Reply(reply) => {
-                        if let Some(voice) = voice.as_mut() {
-                            if voice.matches_reply(&reply) {
-                                return Ok(match voice.reply(reply) {
-                                    Some(event) => Decision::Voice(event),
-                                    None => Decision::Noop,
-                                });
-                            }
+                        if let Some(voice) = voice.as_mut()
+                            && voice.matches_reply(&reply)
+                        {
+                            return Ok(match voice.reply(reply) {
+                                Some(event) => Decision::Voice(event),
+                                None => Decision::Noop,
+                            });
                         }
                         if let Some(send) = active_send.as_mut() {
                             // Verification batch and active send never overlap.
@@ -666,11 +854,17 @@ impl NativeOwner {
                             return Ok(Decision::Noop);
                         }
                         if let Some(batch) = verification.as_mut() {
-                            if !batch.reply(reply, enrollment) {
-                                return Ok(Decision::Revoke);
+                            if let Err(failure) = batch.reply(reply, enrollment) {
+                                return Ok(Decision::VerificationFailed(failure));
+                            }
+                            if batch.lookup_ok {
+                                return Ok(Decision::WarmedChat);
                             }
                             if batch.ready() {
                                 return Ok(Decision::Verified);
+                            }
+                            if batch.me_ok && batch.owner_ok && !batch.chat_requested {
+                                return Ok(Decision::ProbeChat);
                             }
                         }
                         Ok(Decision::Noop)
@@ -713,34 +907,75 @@ impl NativeOwner {
             Decision::Ready => {
                 if !self.ready_latched && !self.send_sealed {
                     self.ready_latched = true;
+                    self.verification_attempts = 0;
+                    self.identity_warmup_attempted = false;
                     self.begin_verification()?;
                 }
                 Ok(PollOutcome::Progress)
             }
             Decision::AuthLost => {
                 self.ready_latched = false;
+                if self.verification.is_some() || self.identity_retry_at.is_some() {
+                    return self.verification_failed(IdentityFailure {
+                        check: IdentityCheck::Batch,
+                        reason: IdentityFailureReason::AuthorizationLost,
+                    });
+                }
+                self.identity_retry_at = None;
                 self.revoke()?;
                 Ok(PollOutcome::IdentityRevoked)
             }
             Decision::Closed => {
                 self.closed = true;
                 self.ready_latched = false;
+                self.identity_retry_at = None;
                 self.revoke()?;
                 Ok(PollOutcome::Closed)
             }
             Decision::Revoke => {
+                if self.verified.is_none()
+                    && (self.verification.is_some() || self.identity_retry_at.is_some())
+                {
+                    return self.verification_failed(IdentityFailure {
+                        check: IdentityCheck::RelevantUpdate,
+                        reason: IdentityFailureReason::MetadataMismatch,
+                    });
+                }
+                self.identity_retry_at = None;
                 self.revoke()?;
                 Ok(PollOutcome::IdentityRevoked)
+            }
+            Decision::VerificationFailed(failure) => self.verification_failed(failure),
+            Decision::ProbeChat => {
+                let batch = self
+                    .verification
+                    .as_mut()
+                    .ok_or_else(|| anyhow::Error::msg("identity verification absent"))?;
+                batch.chat_requested = true;
+                batch.chat = Some(self.native.send(
+                    self.client,
+                    &GetChat {
+                        chat_id: id(self.enrollment.owner_chat_id)?,
+                    },
+                )?);
+                Ok(PollOutcome::Progress)
+            }
+            Decision::WarmedChat => {
+                eprintln!(
+                    "Telegram identity verification: owner chat cache warmup matched, rechecking"
+                );
+                self.begin_verification()?;
+                Ok(PollOutcome::Progress)
             }
             Decision::Verified => {
                 let batch = self
                     .verification
                     .take()
-                    .ok_or_else(|| anyhow!("identity verification absent"))?;
+                    .ok_or_else(|| anyhow::Error::msg("identity verification absent"))?;
                 if Instant::now() >= batch.deadline || !batch.ready() {
+                    let failure = batch.timeout_failure();
                     batch.retire(&mut self.native);
-                    self.revoke()?;
-                    return Ok(PollOutcome::IdentityRevoked);
+                    return self.verification_failed(failure);
                 }
                 let enrollment = self.enrollment;
                 let result = self.runtime.block_on(self.channel.verify_native_identity(
@@ -763,14 +998,21 @@ impl NativeOwner {
                 Ok(PollOutcome::IdentityVerified)
             }
             Decision::Text(receipt, update) => Ok(
-                if self
+                match self
                     .runtime
                     .block_on(self.channel.submit_selective_text(receipt, update))
-                    .is_ok()
                 {
-                    PollOutcome::TextSubmitted
-                } else {
-                    PollOutcome::TextDenied
+                    Ok(()) => {
+                        eprintln!("Telegram inbound owner message: admission_queue=accepted");
+                        PollOutcome::TextSubmitted
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "Telegram inbound owner message: admission_denied={}",
+                            inbound_debug_reason(&error)
+                        );
+                        PollOutcome::TextDenied
+                    }
                 },
             ),
         }
@@ -837,11 +1079,11 @@ pub(super) fn close_exact_native(
                     }
                 }
                 ProjectedEvent::Update { client, update }
-                    if client == client_id && update.kind() == "updateAuthorizationState" =>
+                    if client == client_id
+                        && update.kind() == "updateAuthorizationState"
+                        && classify(&update, enrollment)? == IdentityEvent::Closed =>
                 {
-                    if classify(&update, enrollment)? == IdentityEvent::Closed {
-                        tracker.closed();
-                    }
+                    tracker.closed();
                 }
                 _ => {}
             }

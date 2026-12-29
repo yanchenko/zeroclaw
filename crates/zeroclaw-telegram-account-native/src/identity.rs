@@ -1,4 +1,4 @@
-//! Narrow shared identity metadata. No names, phones, history, draft or body.
+//! Narrow shared identity metadata. No display names, phones, history, draft or body.
 use super::id;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, de::IgnoredAny};
@@ -16,6 +16,13 @@ pub(super) struct UserMeta {
     is_support: bool,
     restriction_info: Option<IgnoredAny>,
     paid_message_star_count: Int53,
+    #[cfg(feature = "native-projection")]
+    usernames: Option<ActiveUsernames>,
+}
+#[cfg(feature = "native-projection")]
+#[derive(Deserialize)]
+struct ActiveUsernames {
+    active_usernames: Vec<String>,
 }
 #[derive(Deserialize)]
 struct Tag {
@@ -48,6 +55,16 @@ struct PermissionMeta {
     can_send_basic_messages: bool,
 }
 impl UserMeta {
+    #[cfg(feature = "native-projection")]
+    pub(super) fn primary_username(self) -> Option<String> {
+        let username = self.usernames?.active_usernames.into_iter().next()?;
+        (!username.is_empty()
+            && username.len() <= 64
+            && username
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .then_some(username)
+    }
     pub(super) fn check(&self, expected: u64) -> Result<()> {
         ensure!(
             self.kind == "user"
@@ -225,13 +242,11 @@ pub(super) mod updates {
     ) -> WireResult<IdentityEvent> {
         let kind = update.kind();
         if kind == "updateAuthorizationState" {
-            return Ok(
-                match authorization_kind(update)?.as_str() {
-                    "authorizationStateReady" => IdentityEvent::Ready,
-                    "authorizationStateClosed" => IdentityEvent::Closed,
-                    _ => IdentityEvent::AuthLost,
-                },
-            );
+            return Ok(match authorization_kind(update)?.as_str() {
+                "authorizationStateReady" => IdentityEvent::Ready,
+                "authorizationStateClosed" => IdentityEvent::Closed,
+                _ => IdentityEvent::AuthLost,
+            });
         }
         if kind == "updateUser" {
             let peer = update.project::<UserId>()?.user.id.get();
