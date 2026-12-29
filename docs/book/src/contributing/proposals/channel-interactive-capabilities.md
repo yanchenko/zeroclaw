@@ -26,7 +26,6 @@ Cover default channel backwards compatibility, exact recipient and alias, curren
 
 Static capability lists drift and lack per-chat policy. Direct UI protocol overfits Telegram. Agent-driven arbitrary API calls create authority risks. Use existing catalog/readiness/Channel sources, allowlist typed operations, check route and authorization before act. Any cross-cutting boundary change follows upstream RFC rules.
 
-
 ## First implementation slice
 
 The pinned branch does not yet contain upstream's proposed browser-first
