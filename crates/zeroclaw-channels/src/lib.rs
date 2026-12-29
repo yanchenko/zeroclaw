@@ -24,6 +24,8 @@ pub(crate) mod speech_segment;
 #[cfg(feature = "channel-telegram")]
 pub(crate) mod tts;
 pub mod util;
+#[cfg(test)]
+mod telegram_owner_gate;
 
 // Always-compiled channels and utilities (no feature gate)
 #[cfg(feature = "channel-acp-server")]
