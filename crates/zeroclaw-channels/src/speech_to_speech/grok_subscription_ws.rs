@@ -22,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_websockets::{ClientBuilder, Limits, Message, WebSocketStream};
 use zeroclaw_providers::auth::AuthService;
 
+mod owned;
+
 const HOST: &str = "api.grok.com";
 const MINT: &str = "https://api.grok.com/v1/realtime/client_secrets";
 const WS: &str = "wss://api.grok.com/v1/realtime?model=grok-voice-3.0";
@@ -368,9 +370,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
         let task = tokio::spawn(self.drive(rx, events));
         (
             GrokHandle {
-                commands: tx,
+                control: GrokControl { commands: tx, stop },
                 events: output,
-                stop,
             },
             task,
         )
@@ -563,16 +564,16 @@ enum Command {
     Drain(String, Instant, oneshot::Sender<Result<()>>),
 }
 
-/// Unique runtime handle for one call; no raw provider messages or secrets.
-pub struct GrokHandle {
+// Cloneable submission half; the sole socket actor still serializes writes.
+#[derive(Clone)]
+struct GrokControl {
     commands: mpsc::Sender<Command>,
-    events: mpsc::Receiver<GrokEvent>,
     stop: CancellationToken,
 }
-impl GrokHandle {
+impl GrokControl {
     /// Success means the PCM append was actually written, not merely queued.
     /// A stale capture is discarded, never re-stamped or replayed.
-    pub async fn send_pcm(&self, samples: [i16; 320], deadline: Instant) -> Result<()> {
+    async fn send_pcm(&self, samples: [i16; 320], deadline: Instant) -> Result<()> {
         if self.stop.is_cancelled() || Instant::now() >= deadline {
             return Err(GrokFault::Timeout);
         }
@@ -585,16 +586,9 @@ impl GrokHandle {
             .map_err(|_| GrokFault::Timeout)?
             .map_err(|_| GrokFault::Closed)?
     }
-    pub async fn event(&mut self) -> Option<GrokEvent> {
-        tokio::select! {
-            biased;
-            _ = self.stop.cancelled() => None,
-            event = self.events.recv() => event,
-        }
-    }
     /// Success is local WebSocket write completion, not provider ACK.
     /// Timeout/closed after enqueue is unknown; revoke the session and never replay.
-    pub async fn complete(
+    async fn complete(
         &self,
         call: String,
         result: String,
@@ -633,7 +627,7 @@ impl GrokHandle {
         }
         r
     }
-    pub async fn playback_drained(&self, response: String, deadline: Instant) -> Result<()> {
+    async fn playback_drained(&self, response: String, deadline: Instant) -> Result<()> {
         if response.is_empty() || response.len() > 512 {
             return Err(GrokFault::Limit);
         }
@@ -654,13 +648,44 @@ impl GrokHandle {
         }
         r
     }
+}
+/// Unique runtime event consumer for one call; no raw provider credentials.
+pub struct GrokHandle {
+    control: GrokControl,
+    events: mpsc::Receiver<GrokEvent>,
+}
+impl GrokHandle {
+    pub async fn send_pcm(&self, samples: [i16; 320], deadline: Instant) -> Result<()> {
+        self.control.send_pcm(samples, deadline).await
+    }
+    pub async fn event(&mut self) -> Option<GrokEvent> {
+        tokio::select! {
+            biased;
+            _ = self.control.stop.cancelled() => None,
+            event = self.events.recv() => event,
+        }
+    }
+    pub async fn complete(
+        &self,
+        call: String,
+        result: String,
+        deadline: Instant,
+        cancellation: Option<CancellationToken>,
+    ) -> Result<()> {
+        self.control
+            .complete(call, result, deadline, cancellation)
+            .await
+    }
+    pub async fn playback_drained(&self, response: String, deadline: Instant) -> Result<()> {
+        self.control.playback_drained(response, deadline).await
+    }
     pub fn close(&self) {
-        self.stop.cancel();
+        self.control.stop.cancel();
     }
 }
 impl Drop for GrokHandle {
     fn drop(&mut self) {
-        self.stop.cancel();
+        self.close();
     }
 }
 
