@@ -5,15 +5,23 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use std::{sync::Arc, time::Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub enum OwnedVoiceEvent {
     Ready,
-    Consult { id: String, prompt: String },
+    Consult {
+        id: String,
+        prompt: String,
+    },
     Audio(Vec<i16>),
     Interrupted,
     TurnComplete,
+    /// A provider requiring actual native consumption supplies a one-shot
+    /// fence. Only the admitted native media owner can complete it.
+    TurnCompleteTracked {
+        consumed: oneshot::Sender<()>,
+    },
     Closed,
 }
 

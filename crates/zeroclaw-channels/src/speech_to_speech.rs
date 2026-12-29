@@ -1022,6 +1022,9 @@ impl SpeechToSpeechChannel {
                             media.finish_turn()?;
                             interrupted = false;
                         }
+                        Some(OwnedVoiceEvent::TurnCompleteTracked { consumed }) if ready && !interrupted => {
+                            media.finish_turn_tracked(consumed)?;
+                        }
                         Some(OwnedVoiceEvent::Closed) | None => anyhow::bail!("media provider closed"),
                         _ => anyhow::bail!("invalid media provider event"),
                     }

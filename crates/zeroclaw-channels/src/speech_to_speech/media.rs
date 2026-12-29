@@ -2,11 +2,14 @@
 //! downstream transport. The transport owns authorization and resampling.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub mod pcm48k;
@@ -25,27 +28,63 @@ struct Playback {
     samples: VecDeque<i16>,
     last_progress: Option<Instant>,
     epoch: u64,
+    marker: Option<(usize, PlaybackMarker)>,
+    // The marker remains live while held by the split frame or native
+    // owner. No second fence can overtake an outstanding first fence.
+    outstanding: Weak<()>,
+    // One provider selects its completion semantics for this generation.
+    tracked_turns: Option<bool>,
+}
+
+struct PlaybackMarker {
+    consumed: oneshot::Sender<()>,
+    alive: Arc<()>,
+}
+
+/// A provider PCM half issued to the native owner. If not actually
+/// accepted at the native enqueue boundary, record loss without locking.
+/// Untracked legacy consumers may disarm on handoff, but never get a fence.
+struct PlaybackOffer {
+    loss: Option<Arc<AtomicBool>>,
+}
+impl PlaybackOffer {
+    fn accepted(mut self) {
+        self.loss = None;
+    }
+}
+impl Drop for PlaybackOffer {
+    fn drop(&mut self) {
+        if let Some(loss) = self.loss.take() {
+            loss.store(true, Ordering::Release);
+        }
+    }
 }
 
 struct PlaybackFrame {
     samples: [i16; 480],
     epoch: u64,
+    marker: Option<PlaybackMarker>,
 }
 
 impl Playback {
-    fn clear(&mut self) {
+    fn clear(&mut self) -> bool {
+        let lost = !self.samples.is_empty() || self.marker.is_some();
+        self.marker = None;
         self.samples.clear();
         self.last_progress = None;
         // Invalidate even a downstream split frame no longer in this queue.
         self.epoch = self.epoch.wrapping_add(1);
+        lost
     }
 
-    fn discard_expired(&mut self) {
+    fn discard_expired(&mut self) -> bool {
         if self
             .last_progress
             .is_some_and(|t| t.elapsed() >= PLAYBACK_STALL)
         {
-            self.clear();
+            self.clear()
+        } else {
+            false
         }
     }
 }
@@ -56,6 +95,9 @@ impl Playback {
 pub struct MediaEndpoint {
     capture: mpsc::Sender<Capture>,
     playback: Arc<Mutex<Playback>>,
+    // Native callbacks can record a discontinuity without blocking on the
+    // provider queue lock. This is the single loss fact for tracked fences.
+    lost_since_turn: Arc<AtomicBool>,
     stop: CancellationToken,
 }
 
@@ -64,6 +106,7 @@ pub struct AdmittedCallMedia {
     pub(super) alias: String,
     pub(super) capture: mpsc::Receiver<Capture>,
     playback: Arc<Mutex<Playback>>,
+    lost_since_turn: Arc<AtomicBool>,
     pub(super) stop: CancellationToken,
 }
 
@@ -83,16 +126,19 @@ pub fn admitted_call_media(
     let stop = owner_revocation.child_token();
     let (capture, input) = mpsc::channel(4);
     let playback = Arc::new(Mutex::new(Playback::default()));
+    let lost_since_turn = Arc::new(AtomicBool::new(false));
     Ok((
         MediaEndpoint {
             capture,
             playback: playback.clone(),
+            lost_since_turn: lost_since_turn.clone(),
             stop: stop.clone(),
         },
         AdmittedCallMedia {
             alias,
             capture: input,
             playback,
+            lost_since_turn,
             stop,
         },
     ))
@@ -128,7 +174,9 @@ impl MediaEndpoint {
             return None;
         }
         let mut queue = self.playback.try_lock().ok()?;
-        queue.discard_expired();
+        if queue.discard_expired() {
+            self.lost_since_turn.store(true, Ordering::Release);
+        }
         if queue.samples.len() < 480 || self.stop.is_cancelled() {
             return None;
         }
@@ -137,9 +185,20 @@ impl MediaEndpoint {
             *slot = sample;
         }
         queue.last_progress = (!queue.samples.is_empty()).then(Instant::now);
+        let marker = if let Some((remaining, _)) = queue.marker.as_mut() {
+            *remaining -= 480;
+            if *remaining == 0 {
+                queue.marker.take().map(|(_, marker)| marker)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         (!self.stop.is_cancelled()).then_some(PlaybackFrame {
             samples,
             epoch: queue.epoch,
+            marker,
         })
     }
 
@@ -150,8 +209,51 @@ impl MediaEndpoint {
             return None;
         }
         let mut queue = self.playback.try_lock().ok()?;
-        queue.discard_expired();
+        if queue.discard_expired() {
+            self.lost_since_turn.store(true, Ordering::Release);
+        }
         (!self.stop.is_cancelled()).then_some(queue.epoch)
+    }
+
+    fn playback_offer(&self) -> PlaybackOffer {
+        PlaybackOffer {
+            loss: Some(self.lost_since_turn.clone()),
+        }
+    }
+
+    fn note_playback_loss(&self, epoch: u64) {
+        // Native callback must not wait behind the provider. If uncertain,
+        // seal rather than falsely signal a tracked response was consumed.
+        if let Ok(mut queue) = self.playback.try_lock() {
+            if queue.epoch != epoch {
+                return; // old split half; the queue already invalidated it
+            }
+            self.lost_since_turn.store(true, Ordering::Release);
+            if queue.outstanding.upgrade().is_some() {
+                queue.clear(); // revoke a tracked fence already in flight
+            }
+        } else {
+            // Do not change untracked Gemini/GPT playback; record the
+            // uncertainty without blocking and disallow any fence.
+            self.lost_since_turn.store(true, Ordering::Release);
+        }
+    }
+
+    fn confirm_playback(&self, epoch: u64, marker: PlaybackMarker) -> bool {
+        let Ok(mut queue) = self.playback.try_lock() else {
+            return false;
+        };
+        if queue.discard_expired() {
+            self.lost_since_turn.store(true, Ordering::Release);
+        }
+        !self.stop.is_cancelled()
+            && queue.epoch == epoch
+            && !self.lost_since_turn.load(Ordering::Acquire)
+            && queue
+                .outstanding
+                .upgrade()
+                .is_some_and(|active| Arc::ptr_eq(&active, &marker.alive))
+            && marker.consumed.send(()).is_ok()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -176,7 +278,9 @@ impl AdmittedCallMedia {
             .playback
             .lock()
             .map_err(|_| anyhow::anyhow!("media queue unavailable"))?;
-        queue.discard_expired();
+        if queue.discard_expired() {
+            self.lost_since_turn.store(true, Ordering::Release);
+        }
         ensure!(
             samples.len() <= PLAYBACK_CAPACITY - queue.samples.len(),
             "playback capacity exceeded"
@@ -193,17 +297,60 @@ impl AdmittedCallMedia {
             .playback
             .lock()
             .map_err(|_| anyhow::anyhow!("media queue unavailable"))?;
+        ensure!(
+            queue.tracked_turns != Some(true),
+            "tracked playback requires a consumption fence"
+        );
+        queue.tracked_turns = Some(false);
         let tail = queue.samples.len() % 480;
         if tail != 0 {
             // Capacity is a whole number of frames.
             queue.samples.extend(std::iter::repeat_n(0, 480 - tail));
         }
+        self.lost_since_turn.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Fence a completed response at the actual PCM queue tail. Append one
+    /// silence frame after padding: it flushes filter history and works even
+    /// when the final response samples were already issued to the transport.
+    /// Only downstream native consumption of that exact fence can signal it.
+    pub(super) fn finish_turn_tracked(&self, consumed: oneshot::Sender<()>) -> Result<()> {
+        ensure!(!self.stop.is_cancelled(), "media admission closed");
+        let mut queue = self
+            .playback
+            .lock()
+            .map_err(|_| anyhow::anyhow!("media queue unavailable"))?;
+        if queue.discard_expired() {
+            self.lost_since_turn.store(true, Ordering::Release);
+        }
+        ensure!(
+            queue.tracked_turns != Some(false),
+            "untracked playback cannot become tracked"
+        );
+        ensure!(
+            !self.lost_since_turn.load(Ordering::Acquire) && queue.outstanding.upgrade().is_none(),
+            "tracked playback lost or overlapping"
+        );
+        let padding = (480 - queue.samples.len() % 480) % 480 + 480;
+        ensure!(
+            padding <= PLAYBACK_CAPACITY - queue.samples.len(),
+            "playback fence capacity exceeded"
+        );
+        queue.samples.extend(std::iter::repeat_n(0, padding));
+        queue.last_progress.get_or_insert_with(Instant::now);
+        let alive = Arc::new(());
+        queue.outstanding = Arc::downgrade(&alive);
+        let remaining = queue.samples.len();
+        queue.tracked_turns = Some(true);
+        queue.marker = Some((remaining, PlaybackMarker { consumed, alive }));
         Ok(())
     }
 
     pub(super) fn interrupt(&self) {
         if let Ok(mut queue) = self.playback.lock() {
             queue.clear();
+            self.lost_since_turn.store(true, Ordering::Release);
         }
     }
 }
