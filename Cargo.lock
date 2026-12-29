@@ -15562,6 +15562,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-channels",
  "zeroclaw-config",
+ "zeroclaw-log",
  "zeroize",
 ]
 
