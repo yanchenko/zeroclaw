@@ -124,6 +124,25 @@ channel until transport and account/call authority have been reviewed.
 An explicit GPT Live alias never falls back to Gemini. There are no separate
 subscription tokens, automatic retries or paid fallback configuration.
 
+## Exact speech alias routing (G4)
+
+A speech broker message requires the canonical channel name and nonempty
+configured alias, resolving to an exact handle of the same name and alias.
+Dot-qualified composite registry keys and colon-qualified room names are
+not inbound channel names. A missing, malformed, or unowned voice route is
+rejected by the dispatcher
+before admission, approval gates, hooks, or model execution, including the
+legacy single-agent context. Other channel families retain their existing
+lookup semantics. This is an ingress routing guard, not proof of post-hook
+message identity, call authority, or a live GPT Live route.
+
+TDD regression-only checkpoint on base `59740c2`: the two new alias routing
+and actual dispatcher tests failed as expected; 19 existing tests passed.
+A second regression-only checkpoint retaining the first fix exposed the
+dot-qualified bypass: all 21 prior tests passed, exactly the two new
+dot-qualified lookup/dispatcher tests failed as expected. The final guard
+reserves both qualifier forms. No live provider or credentials were involved.
+
 ## Open decisions before upstream submission
 
 - Supported real voice authorization and billing path, including whether official subscription entitlement becomes available.
