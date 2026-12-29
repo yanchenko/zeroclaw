@@ -724,7 +724,15 @@ impl SpeechToSpeechChannel {
                                     .and_then(|v| v.as_str())
                                     .unwrap_or_default();
                                 let msg = self.consult_message(&attachment.id, prompt);
-                                if tx.send(msg).await.is_err() {
+                                let dispatched = tokio::select! {
+                                    biased;
+                                    _ = attachment.stop.notified() => {
+                                        self.note_lost_ack(&id, "call stopped before consult admission");
+                                        break;
+                                    }
+                                    result = tx.send(msg) => result,
+                                };
+                                if dispatched.is_err() {
                                     // Orchestrator gone; nothing left to relay into.
                                     break;
                                 }
@@ -742,7 +750,18 @@ impl SpeechToSpeechChannel {
                             // settle it below, which is also what turns a
                             // discarded or refused acknowledgement into a
                             // report naming the call left waiting.
-                            match session.send_tool_response(&id).await {
+                            // Queue admission can itself wait under backpressure.
+                            // Cancellation of the mpsc send before admission leaves
+                            // no command to write; report that ACK as unwritten.
+                            let queued = tokio::select! {
+                                biased;
+                                _ = attachment.stop.notified() => {
+                                    self.note_lost_ack(&id, "call stopped before acknowledgement admission");
+                                    break;
+                                }
+                                result = session.send_tool_response(&id) => result,
+                            };
+                            match queued {
                                 Ok(receipt) => acks.push((id.clone(), receipt)),
                                 Err(e) => self.note_lost_ack(&id, &e.to_string()),
                             }
@@ -1772,6 +1791,126 @@ mod tests {
             ch.session().is_none(),
             "session must be detached once stop() closes it"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_stop_cancels_a_consult_waiting_for_dispatch_capacity() {
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        for index in 0..512 {
+            fake.push_data(
+                serde_json::json!({"toolCall":{"functionCalls":[{
+                    "name":"consult_agent","id":format!("consult-{index}"),"args":{"prompt":"queued consult"}
+                }]}})
+                .to_string()
+                .into_bytes(),
+            );
+        }
+        let scripted = fake.incoming.len();
+        let taken = Arc::clone(&fake.taken);
+        let mut session =
+            Session::connect_with_transport(client_config(&cfg()), fake, no_reconnect())
+                .await
+                .unwrap();
+        assert!(matches!(
+            session.recv_event().await,
+            Some(Event::SessionOpened { .. })
+        ));
+        // With no consumer, the provider driver must fill its event queue.
+        // A further frame taken after run_session starts proves it removed
+        // an actual consult, not just that the broker attachment exists.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let frames = || taken.load(std::sync::atomic::Ordering::Relaxed);
+        let parked = frames();
+        assert!((2..scripted).contains(&parked));
+        let ch = Arc::new(SpeechToSpeechChannel::new("desk"));
+        let (tx, mut rx) = mpsc::channel(1);
+        let permit = tx.reserve().await.unwrap();
+        let (driver, _) = drive(&ch, session, tx.clone()).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while frames() <= parked {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the broker must consume the blocked consult");
+        assert_eq!(tx.capacity(), 0);
+
+        ch.stop().await;
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("stop must not wait for dispatcher capacity")
+            .unwrap()
+            .unwrap();
+        assert!(ch.session().is_none());
+        drop(permit);
+        assert!(rx.try_recv().is_err(), "cancelled consult was not admitted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_stop_cancels_an_ack_waiting_for_provider_command_capacity() {
+        let mut fake = FakeTransport::stalling_writes_after(1, true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        fake.push_data(
+            br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"c1","args":{"prompt":"queued ack"}}]}}"#
+                .to_vec(),
+        );
+        let taken = Arc::clone(&fake.taken);
+        let sent = fake.sent.clone();
+        let stall = fake.stall.clone();
+        let mut session =
+            Session::connect_with_transport(client_config(&cfg()), fake, no_reconnect())
+                .await
+                .unwrap();
+        assert!(matches!(
+            session.recv_event().await,
+            Some(Event::SessionOpened { .. })
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while taken.load(std::sync::atomic::Ordering::Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the actual consult must reach the driver");
+        let filler = session.text_sender();
+        let mut held = vec![filler.send_client_text("stall-first").await.unwrap()];
+        assert!(wait_for_sent(&sent, "stall-first").await);
+        // The first write is stalled; find the actual command queue limit
+        // rather than hard-coding a capacity owned by the provider crate.
+        let mut full = false;
+        for _ in 0..4096 {
+            match tokio::time::timeout(Duration::from_millis(1), filler.send_client_text("filler"))
+                .await
+            {
+                Ok(result) => held.push(result.unwrap()),
+                Err(_) => {
+                    full = true;
+                    break;
+                }
+            }
+        }
+        assert!(full && held.len() > 1);
+
+        let ch = Arc::new(SpeechToSpeechChannel::new("desk"));
+        let (tx, mut rx) = mpsc::channel(8);
+        let (driver, _) = drive(&ch, session, tx).await;
+        let consult = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("consult must reach dispatcher before ACK blocks")
+            .unwrap();
+        assert_eq!(consult.content, "queued ack");
+
+        ch.stop().await;
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("stop must not wait to queue the provider ACK")
+            .unwrap()
+            .unwrap();
+        assert!(ch.session().is_none());
+        drop(held);
+        drop(filler);
+        stall.add_permits(4096);
     }
 
     #[tokio::test]
