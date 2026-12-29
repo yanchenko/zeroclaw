@@ -2,12 +2,8 @@
 //! no transport, credentials, billing, configuration or agent execution.
 //! Reference: https://developers.openai.com/api/reference/resources/live/primary-websocket
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde::{
-    Deserialize, Deserializer,
-    de::{self, MapAccess, SeqAccess, Visitor},
-};
-use serde_json::{Map, Number, Value, json};
-use std::{collections::HashSet, fmt};
+use serde_json::{Value, json};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 const MODEL: &str = "gpt-live-1.2";
@@ -44,74 +40,11 @@ pub(super) enum AuthMode {
     ChatGptPlanVoice,
 }
 
-// Reject decoded duplicate keys at every nesting level. Raw size and the
-// standard serde_json recursion limit bound the parser input.
-struct Unique(Value);
-impl<'de> Deserialize<'de> for Unique {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = Unique;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("unique-key JSON")
-            }
-            fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Unique, E> {
-                Ok(Unique(Value::Bool(v)))
-            }
-            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Unique, E> {
-                Ok(Unique(Value::Number(v.into())))
-            }
-            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Unique, E> {
-                Ok(Unique(Value::Number(v.into())))
-            }
-            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Unique, E> {
-                Number::from_f64(v)
-                    .map(|n| Unique(Value::Number(n)))
-                    .ok_or_else(|| E::custom("invalid number"))
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Unique, E> {
-                Ok(Unique(Value::String(v.into())))
-            }
-            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Unique, E> {
-                Ok(Unique(Value::String(v)))
-            }
-            fn visit_unit<E: de::Error>(self) -> std::result::Result<Unique, E> {
-                Ok(Unique(Value::Null))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut a: A,
-            ) -> std::result::Result<Unique, A::Error> {
-                let mut out = Vec::new();
-                while let Some(v) = a.next_element::<Unique>()? {
-                    out.push(v.0);
-                }
-                Ok(Unique(Value::Array(out)))
-            }
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut a: A,
-            ) -> std::result::Result<Unique, A::Error> {
-                let mut out = Map::new();
-                while let Some((k, v)) = a.next_entry::<String, Unique>()? {
-                    if out.contains_key(&k) {
-                        return Err(de::Error::custom("duplicate key"));
-                    }
-                    out.insert(k, v.0);
-                }
-                Ok(Unique(Value::Object(out)))
-            }
-        }
-        d.deserialize_any(V)
-    }
-}
 fn parse(raw: &[u8]) -> Result<Value> {
     if raw.is_empty() || raw.len() > MAX_WIRE {
         return Err(Fault::Limit);
     }
-    serde_json::from_slice::<Unique>(raw)
-        .map(|v| v.0)
-        .map_err(|_| Fault::Invalid)
+    super::voice_wire_json::parse_unique(raw).map_err(|_| Fault::Invalid)
 }
 fn string<'a>(v: &'a Value, name: &str, cap: usize) -> Result<&'a str> {
     v.get(name)

@@ -27,6 +27,10 @@ pub(crate) mod gpt_live_call;
 #[cfg(test)]
 mod gpt_live_contract;
 pub mod gpt_live_transport;
+#[cfg(test)]
+mod grok_live_contract;
+#[cfg(test)]
+mod voice_wire_json;
 
 /// Build the Gemini Live `SetupConfig` for a broker session.
 ///
@@ -71,38 +75,44 @@ pub fn build_broker_setup(cfg: &SpeechToSpeechConfig, persona: &str) -> SetupCon
         language,
         system_instruction: persona.to_string(),
         temperature: cfg.temperature.unwrap_or(0.8),
-        functions: vec![
-            FunctionDecl {
-                name: "consult_agent".into(),
-                description: "Relay the caller's request to the real agent and speak back \
-                              its reply. Call this whenever the caller asks for something \
-                              that requires the agent's knowledge or actions; you cannot \
-                              satisfy it yourself."
-                    .into(),
-                parameters: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "prompt": {
-                            "type": "string",
-                            "description": "The caller's request, restated for the agent."
-                        }
-                    },
-                    "required": ["prompt"]
-                }),
-            },
-            FunctionDecl {
-                name: "end_session".into(),
-                description: "Call this exactly once, when the call is over and it is time \
-                              to hang up."
-                    .into(),
-                parameters: serde_json::json!({ "type": "object", "properties": {} }),
-            },
-        ],
+        functions: broker_functions(),
         // Warm resumption is a later task's concern (the session driver
         // owns the handle across reconnects); a fresh broker setup always
         // starts unresumed.
         resume_handle: None,
     }
+}
+
+/// Shared broker function declarations: only Gemini/Grok use the function
+/// wire representation; GPT Live uses native client delegation instead.
+fn broker_functions() -> Vec<FunctionDecl> {
+    vec![
+        FunctionDecl {
+            name: "consult_agent".into(),
+            description: "Relay the caller's request to the real agent and speak back \
+                              its reply. Call this whenever the caller asks for something \
+                              that requires the agent's knowledge or actions; you cannot \
+                              satisfy it yourself."
+                .into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "The caller's request, restated for the agent."
+                    }
+                },
+                "required": ["prompt"]
+            }),
+        },
+        FunctionDecl {
+            name: "end_session".into(),
+            description: "Call this exactly once, when the call is over and it is time \
+                              to hang up."
+                .into(),
+            parameters: serde_json::json!({ "type": "object", "properties": {} }),
+        },
+    ]
 }
 
 /// The per-`model_kind` default voice used when `cfg.voice` is unset —

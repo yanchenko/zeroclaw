@@ -217,3 +217,34 @@ concurrent media driver are independently validated.
 - Real cost, latency and compatibility evidence on the selected supported model and endpoint.
 
 Drafted with AI assistance; no maintainer review or upstream ratification is implied. A sponsoring contributor must review the final issue/PR and evidence before submission.
+
+## Grok Voice offline protocol experiment
+
+The third speech provider is an independent wire adapter behind the existing
+broker boundary. Gemini and Grok use the same two broker function declarations;
+GPT Live uses its separate native client-delegation protocol. No model receives
+the agent's raw tool registry. Duplicate-key JSON decoding is shared between
+the two offline JSON contract fixtures, but provider event/state semantics remain
+separate.
+
+The Grok experiment pins the documented `grok-voice-3.0` model and represents
+PCM16 JSON audio (16 kHz input, 24 kHz output), session setup, one outstanding
+consult, result handoff and a single continuation only after matching response
+completion and local playback drain from the same local generation. Invalid
+inbound events, including overlapping calls, unknown or retired call identifiers,
+malformed or oversized payloads, and invalid response state, close the fixture
+rather than continuing or replaying work. Stale local completion, output-handoff
+or playback-drain callbacks are rejected without changing a valid active
+replacement generation.
+The fixture deliberately requires explicit response and event identifiers and
+exact setup echo; the public guide's tool example does not show all such fields,
+so actual endpoint compatibility is not yet established. Interruption recovery,
+multi-tool batches, actual audio-device integration and transport are deferred.
+
+The public [Grok speech guide](https://docs.grok.com/developers/model-capabilities/audio/speech-to-speech)
+and [Voice API](https://docs.grok.com/developers/rest-api-reference/inference/voice#realtime)
+describe API-key or short-lived client-token authentication. No subscription
+voice authorization mechanism has been established here. The Grok module is
+compiled only in tests: no endpoint connection, credential extraction,
+unofficial app identity, paid fallback, routing registration or real agent
+execution. Synthetic output handoff is not actual network delivery evidence.
