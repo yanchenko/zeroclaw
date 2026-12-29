@@ -61,7 +61,7 @@ native request must have its exact successful reply before the next request,
 and only one move-only local input prompt can be outstanding. The native owner
 continues receiving auth metadata while waiting; a queued auth change must be
 processed before submitting a credential, and any auth change during a prompt
-denies it. Other states (email, QR, registration, premium purchase) and failed
+denies it. Other states (email, QR in foreground/phone mode, registration, premium purchase) and failed
 requests are unsupported, fail closed with attempted exact Close and never
 retry automatically. The bootstrap checks cancellation and deadline.
 No default credentials or app identity copying.
@@ -262,8 +262,20 @@ For a new account, select the agent, enter the official application ID/hash
 once, and choose the private peer by an active public Telegram username.
 The server generates a random 32-byte database key, saves provisional
 credentials before opening the database, and presents the exact resulting
-self/peer/private-chat IDs for confirmation. Only official phone/code/2FA
-prompts are shown when needed. No contact list or message history is read.
+self/peer/private-chat IDs for confirmation. A saved authorized session is
+reused without a login prompt. For first-time authorization, the default
+is TDLib's official QR login: scan it in a signed-in Telegram app under
+Settings → Devices → Link Desktop Device. Choose phone and verification
+code before Connect if QR is unavailable; TDLib does not support switching
+from its active QR confirmation state to a phone request. Restart the
+process after canceling an already started setup to try the other method.
+A requested two-step password is still collected locally. Native TDLib
+rotates QR links; only the latest locally encoded matrix reaches the
+paired, no-store web dashboard, and it is cleared when authorization
+changes or the attempt ends. Never share a login QR. No external QR service,
+contact list or message history is used. The registered Telegram application's
+API ID/hash remain required by TDLib for either login method; they are
+not the user's phone credentials.
 The same dedicated native owner thread remains alive through confirmation
 and transfer into the ordinary supervised channel registration on config reload.
 

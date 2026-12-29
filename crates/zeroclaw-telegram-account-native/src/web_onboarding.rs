@@ -2,7 +2,9 @@
 //! channel supervisor. Neither HTTP handlers nor agent tools own Native.
 use super::{
     DiscoveredEnrollment, EnrollmentScope, ExistingSessionParameters, LoginPrompt, LoginPromptKind,
-    NativeAccountHost, NativeHostControl, ShutdownStatus, discover_local_enrollment,
+    NativeAccountHost, NativeHostControl, ShutdownStatus,
+    authenticated_bootstrap::{QrDisplay, QrMatrix},
+    discover_local_enrollment,
     web_vault::{
         PendingCredentials, VAULT_FORMAT, Vault, VaultRecord, clear_grant_marker, digest_library,
         new_database_key, private_dir,
@@ -15,7 +17,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_channels::{
     orchestrator::NativeAccountRegistration, telegram_account::AccountEnrollment,
@@ -259,6 +261,14 @@ pub struct BeginEnrollment {
     pub api_hash: Zeroizing<String>,
     pub existing_database_key: Option<Zeroizing<String>>,
     pub trusted_library_digest: String,
+    pub login_method: LoginMethod,
+}
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginMethod {
+    #[default]
+    Qr,
+    Phone,
 }
 #[derive(Clone, Serialize)]
 pub struct SetupStatus {
@@ -266,6 +276,7 @@ pub struct SetupStatus {
     pub setup_id: Option<String>,
     pub prompt: Option<&'static str>,
     pub prompt_id: Option<String>,
+    pub qr_matrix: Option<QrMatrix>,
     pub candidate: Option<EnrollmentScope>,
     pub verified_username: Option<String>,
     pub chat_allowed: bool,
@@ -281,6 +292,7 @@ struct Draft {
     cancel: CancellationToken,
     prompts: mpsc::Receiver<LoginPrompt>,
     pending: Option<(String, LoginPrompt)>,
+    qr: Option<watch::Receiver<Option<QrMatrix>>>,
     candidate: Option<DiscoveredEnrollment>,
     record: Option<VaultRecord>,
 }
@@ -293,6 +305,7 @@ struct Active {
     login_id: String,
     prompts: Option<mpsc::Receiver<LoginPrompt>>,
     pending: Option<(String, LoginPrompt)>,
+    qr: Option<watch::Receiver<Option<QrMatrix>>>,
 }
 struct State {
     phase: &'static str,
@@ -366,11 +379,23 @@ impl WebAccountController {
                     )
                 })
                 .unwrap_or((None, None));
+            let qr_matrix = if prompt.is_none() {
+                draft.qr.as_ref().and_then(|rx| rx.borrow().clone())
+            } else {
+                None
+            };
             return SetupStatus {
-                phase: if prompt.is_some() { "login" } else { phase },
+                phase: if prompt.is_some() {
+                    "login"
+                } else if qr_matrix.is_some() {
+                    "qr"
+                } else {
+                    phase
+                },
                 setup_id: Some(draft.setup_id.clone()),
                 prompt,
                 prompt_id,
+                qr_matrix,
                 candidate: draft.record.as_ref().map(|record| record.scope.clone()),
                 verified_username: draft.record.as_ref().map(|_| draft.owner_username.clone()),
                 chat_allowed: draft.record.as_ref().is_some_and(|r| r.chat_allowed),
@@ -402,6 +427,19 @@ impl WebAccountController {
                         LoginPromptKind::Password => "password",
                     }),
                     prompt_id: Some(id.clone()),
+                    qr_matrix: None,
+                    candidate: None,
+                    verified_username: None,
+                    chat_allowed: false,
+                };
+            }
+            if let Some(qr_matrix) = active.qr.as_ref().and_then(|rx| rx.borrow().clone()) {
+                return SetupStatus {
+                    phase: "qr",
+                    setup_id: Some(active.login_id.clone()),
+                    prompt: None,
+                    prompt_id: None,
+                    qr_matrix: Some(qr_matrix),
                     candidate: None,
                     verified_username: None,
                     chat_allowed: false,
@@ -413,6 +451,7 @@ impl WebAccountController {
             setup_id: None,
             prompt: None,
             prompt_id: None,
+            qr_matrix: None,
             candidate: state.active.as_ref().map(|active| active.scope.clone()),
             verified_username: None,
             chat_allowed: state.phase == "connected"
@@ -571,6 +610,13 @@ impl WebAccountController {
             Zeroizing::new(key.to_vec()),
         )?
         .with_library_digest(plan.digest);
+        let (parameters, qr) = match form.login_method {
+            LoginMethod::Qr => {
+                let (display, reader) = QrDisplay::subscription();
+                (parameters.with_qr(display), Some(reader))
+            }
+            LoginMethod::Phone => (parameters, None),
+        };
         let setup_id = nonce()?;
         let cancel = CancellationToken::new();
         let (prompt_tx, prompts) = mpsc::channel(1);
@@ -591,6 +637,7 @@ impl WebAccountController {
             cancel,
             prompts,
             pending: None,
+            qr,
             candidate: None,
             record: None,
         });
@@ -608,6 +655,7 @@ impl WebAccountController {
                 return;
             };
             draft.pending = None;
+            draft.qr = None;
             match candidate {
                 Ok(candidate)
                     if draft
@@ -800,9 +848,11 @@ impl WebAccountController {
         if let Some(active) = state.active.as_mut().filter(|active| {
             active.scope.operator == operator
                 && active.login_id == setup_id
-                && active.pending.is_some()
+                && (active.pending.is_some()
+                    || active.qr.as_ref().is_some_and(|rx| rx.borrow().is_some()))
         }) {
             active.pending = None;
+            active.qr = None;
             active.control.stop();
             state.phase = "restart_required";
             return Ok(());
@@ -877,10 +927,11 @@ impl WebAccountController {
             state.phase = "restart_required";
             return Ok(None);
         }
-        let parameters = if candidate.is_none() {
-            Some(record.parameters()?)
+        let (parameters, qr) = if candidate.is_none() {
+            let (display, reader) = QrDisplay::subscription();
+            (Some(record.parameters()?.with_qr(display)), Some(reader))
         } else {
-            None
+            (None, None)
         };
         let host = NativeAccountHost::open_in_generation(
             alias.clone(),
@@ -910,6 +961,7 @@ impl WebAccountController {
             login_id,
             prompts,
             pending: None,
+            qr,
         });
         Ok(Some(ManagedAccount {
             host,
@@ -1243,6 +1295,7 @@ mod tests {
                 login_id: "fixture".into(),
                 prompts: None,
                 pending: None,
+                qr: None,
             });
         }
         // No vault exists: the protected read must fail, but live Chat is

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch, getAvailableAgents, UnauthorizedError, OperatorRequiredError, HttpError, ApiError } from '@/lib/api';
 import { Button, Card } from '@/components/ui';
 import { t } from '@/lib/i18n';
@@ -19,6 +19,7 @@ interface Status {
   setup_id: string | null;
   prompt: 'phone' | 'code' | 'password' | null;
   prompt_id: string | null;
+  qr_matrix: string[] | null;
   candidate: { alias: string; agent: string; self_id: number; owner_id: number; owner_chat_id: number } | null;
   chat_allowed: boolean;
   verified_username: string | null;
@@ -41,21 +42,26 @@ export function TelegramAccountOnboarding() {
   const [apiHash, setApiHash] = useState('');
   const [dbKey, setDbKey] = useState('');
   const [trust, setTrust] = useState(false);
+  const [loginMethod, setLoginMethod] = useState<'qr' | 'phone'>('qr');
   const [promptValue, setPromptValue] = useState('');
   const [allowChat, setAllowChat] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
 
+  const refreshSequence = useRef(0);
   const refresh = useCallback(async () => {
+    const sequence = ++refreshSequence.current;
     try {
       const next = await apiFetch<Status>(root + '/status', { cache: 'no-store' });
-      setStatus(next);
+      if (sequence === refreshSequence.current) setStatus(next);
     } catch (err) {
+      if (sequence !== refreshSequence.current) return;
       if (err instanceof UnauthorizedError || err instanceof OperatorRequiredError ||
           ((err instanceof HttpError || err instanceof ApiError) && [401, 403].includes(err.status))) {
         setStatus(null); setPreview(null); setApiHash(''); setDbKey('');
-        setPromptValue(''); setTrust(false); setAllowChat(false); setUsername('');
+        setPromptValue(''); setTrust(false); setAllowChat(false); setUsername(''); setLoginMethod('qr');
       }
+      else setStatus(current => current?.phase === 'qr' ? { ...current, qr_matrix: null } : current);
       // Feature-disabled/open/remote dashboards don't expose the interface.
       // Retain current phase only for a transient gateway reload.
     }
@@ -123,7 +129,7 @@ export function TelegramAccountOnboarding() {
           setApiHash(''); setDbKey('');
           void action(() => post('/begin', {
             alias: preview.alias, agent: preview.agent, owner_username: username, api_id: Number(apiId),
-            ...secrets, trusted_library_digest: preview.native_digest,
+            ...secrets, trusted_library_digest: preview.native_digest, login_method: loginMethod,
           }));
         }}>
           <p className="text-sm">{preview.saved_credentials ? t('telegram_account.repair') : preview.existing ? t('telegram_account.migrate') : preview.resumable ? t('telegram_account.resume') : t('telegram_account.new')}</p>
@@ -131,6 +137,11 @@ export function TelegramAccountOnboarding() {
           <label className="block text-sm">{t('telegram_account.api_id')}<input className={inputClass} type="number" min="1" max="2147483647" value={apiId} onChange={e => setApiId(e.target.value)} required readOnly={preview.existing} /></label>
           {!preview.saved_credentials && <label className="block text-sm">{t('telegram_account.api_hash')}<input className={inputClass} type="password" value={apiHash} onChange={e => setApiHash(e.target.value)} required={!preview.resumable} minLength={apiHash ? 32 : undefined} maxLength={32} autoComplete="new-password" /></label>}
           {preview.existing && !preview.saved_credentials && <label className="block text-sm">{t('telegram_account.database_key')}<input className={inputClass} type="password" value={dbKey} onChange={e => setDbKey(e.target.value)} required maxLength={256} autoComplete="new-password" /></label>}
+          <fieldset className="space-y-1 text-sm">
+            <legend>{t('telegram_account.login_method')}</legend>
+            <label className="flex gap-2"><input type="radio" name="telegram-login" checked={loginMethod === 'qr'} onChange={() => setLoginMethod('qr')} />{t('telegram_account.login_qr')}</label>
+            <label className="flex gap-2"><input type="radio" name="telegram-login" checked={loginMethod === 'phone'} onChange={() => setLoginMethod('phone')} />{t('telegram_account.login_phone')}</label>
+          </fieldset>
           <p className="text-xs text-pc-text-muted">{t('telegram_account.storage')}</p>
           <div className="rounded border border-pc-border p-3 text-sm break-all">
             <div>{preview.native_library}</div><div className="font-mono text-xs">SHA-256: {preview.native_digest}</div>
@@ -138,6 +149,12 @@ export function TelegramAccountOnboarding() {
           <label className="flex gap-2 text-sm"><input type="checkbox" checked={trust} onChange={e => setTrust(e.target.checked)} />{t('telegram_account.trust')}</label>
           <div className="flex gap-2"><Button type="submit" disabled={busy || !trust}>{t('telegram_account.connect')}</Button><Button variant="ghost" onClick={() => { setPreview(null); setApiHash(''); setDbKey(''); }}>{t('telegram_account.back')}</Button></div>
         </form>
+      )}
+      {phase === 'qr' && status.qr_matrix && (
+        <div className="space-y-2">
+          <p className="text-sm">{t('telegram_account.qr_scan')}</p>
+          <LoginQr rows={status.qr_matrix} />
+        </div>
       )}
       {phase === 'login' && status.setup_id && status.prompt && status.prompt_id && (
         <form className="space-y-3" onSubmit={e => {
@@ -163,7 +180,7 @@ export function TelegramAccountOnboarding() {
           <Button disabled={busy} onClick={() => void action(() => post('/confirm', { setup_id: status.setup_id, allow_chat: allowChat }))}>{t('telegram_account.finish')}</Button>
         </div>
       )}
-      {status.setup_id && ['connecting', 'login', 'confirm_owner'].includes(phase) && (
+      {status.setup_id && ['connecting', 'login', 'qr', 'confirm_owner'].includes(phase) && (
         <Button variant="ghost" disabled={busy} onClick={() => void action(() => post('/cancel', { setup_id: status.setup_id }))}>{t('telegram_account.cancel')}</Button>
       )}
       {active && status.candidate && (
@@ -175,4 +192,16 @@ export function TelegramAccountOnboarding() {
       )}
     </Card>
   );
+}
+
+/** The native owner supplies only the QR module matrix. No external image or
+ * URL is created; this SVG includes the standard four-module quiet zone. */
+function LoginQr({ rows }: { rows: string[] }) {
+  const width = rows.length;
+  if (width < 21 || width > 177 || rows.some(row => row.length !== width || /[^01]/.test(row))) return null;
+  const path = rows.flatMap((row, y) => Array.from(row, (bit, x) => bit === '1' ? `M${x + 4} ${y + 4}h1v1h-1z` : '')).join('');
+  const size = width + 8;
+  return <svg role="img" aria-label={t('telegram_account.login_qr')} className="w-64 max-w-full h-auto" viewBox={`0 0 ${size} ${size}`} shapeRendering="crispEdges">
+    <rect width={size} height={size} fill="white" /><path d={path} fill="black" />
+  </svg>;
 }

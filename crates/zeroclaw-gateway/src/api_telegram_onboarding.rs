@@ -17,7 +17,7 @@ use axum::{
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
 use zeroclaw_config::schema::TelegramAccountConfig;
-use zeroclaw_telegram_account_native::{BeginEnrollment, WebAccountController};
+use zeroclaw_telegram_account_native::{BeginEnrollment, LoginMethod, WebAccountController};
 use zeroize::Zeroizing;
 
 type HttpResult<T> = Result<T, StatusCode>;
@@ -140,6 +140,8 @@ struct Begin {
     api_hash: String,
     existing_database_key: Option<String>,
     trusted_library_digest: String,
+    #[serde(default)]
+    login_method: LoginMethod,
 }
 async fn begin(
     State(state): State<AppState>,
@@ -166,6 +168,7 @@ async fn begin(
                 api_hash: secret,
                 existing_database_key: existing_key,
                 trusted_library_digest: form.trusted_library_digest,
+                login_method: form.login_method,
             },
         )
         .await

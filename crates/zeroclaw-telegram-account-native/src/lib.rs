@@ -25,7 +25,7 @@ pub use enrollment::{DiscoveredEnrollment, discover_local_enrollment};
 pub use remembered_credentials::{ForegroundCredentialScope, RememberedCredentials};
 #[cfg(feature = "web-onboarding")]
 pub use web_onboarding::{
-    BeginEnrollment, ManagedAccount, SetupPreview, SetupStatus, WebAccountController,
+    BeginEnrollment, LoginMethod, ManagedAccount, SetupPreview, SetupStatus, WebAccountController,
 };
 #[cfg(feature = "web-onboarding")]
 pub use web_vault::EnrollmentScope;
