@@ -1,31 +1,34 @@
 //! One separately owned native receive loop, without loading/authentication.
 use super::{
-    capture_projected_text, id,
+    PreparedSend, capture_projected_text, id,
     identity::{
         ChatMeta, UserMeta,
         updates::{IdentityEvent, classify},
     },
+    send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
 };
 use anyhow::{Result, anyhow, ensure};
 use std::{
+    collections::BTreeSet,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tdlib_native::{
     api::{
         functions::{GetChat, GetMe, GetUser},
-        types::{Chat, User},
+        types::{Chat, Message, User},
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply},
 };
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::mpsc};
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, IdentityTicket, NativeIdentityEpoch, SelectiveReceiveWindow,
-    SelectiveTextReceipt, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
+    AccountEnrollment, IdentityTicket, NativeIdentityEpoch, OutboundText, SelectiveReceiveWindow,
+    SelectiveTextReceipt, SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
 const RECEIVE_TIMEOUT_MS: u16 = 50;
+const RETIRED_TEMP_CAPACITY: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PollOutcome {
@@ -36,6 +39,8 @@ pub enum PollOutcome {
     Closed,
     TextDenied,
     TextSubmitted,
+    NativeSendStarted,
+    NativeSendFinished(SubmissionOutcome),
 }
 
 struct Verification {
@@ -116,6 +121,63 @@ impl Verification {
     }
 }
 
+struct NativeSend {
+    pending: Option<Pending<Message>>,
+    submission: PreparedSend,
+    epoch: NativeIdentityEpoch,
+}
+impl NativeSend {
+    fn reply(&mut self, reply: ProjectedReply<'_>, retired: &BTreeSet<i64>) -> bool {
+        if !self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| reply.matches(pending))
+        {
+            return false;
+        }
+        let Some(pending) = self.pending.take() else {
+            return false;
+        };
+        if reply.kind() != "message" {
+            // A server error reply is not proof of final delivery; do not
+            // materialize its body or attempt another send.
+            self.submission.unknown();
+            return true;
+        }
+        match reply.project::<_, MessageMeta>(pending) {
+            Ok(meta) if !retired.contains(&meta.id.get()) => {
+                if self.submission.bind_local_meta(meta).is_err() {
+                    self.submission.unknown();
+                }
+            }
+            _ => self.submission.unknown(),
+        }
+        true
+    }
+    fn update(
+        &mut self,
+        update: &tdlib_native::native::ProjectedUpdate<'_>,
+        retired: &BTreeSet<i64>,
+    ) -> std::result::Result<bool, Error> {
+        match update.kind() {
+            "updateMessageSendSucceeded" | "updateMessageSendFailed" => {
+                let meta = update.project::<TerminalMeta>()?;
+                if !retired.contains(&meta.old_message_id.get()) {
+                    self.submission.observe_terminal_meta(meta);
+                }
+                Ok(true)
+            }
+            "updateDeleteMessages" => {
+                let mut meta = update.project::<DeleteMeta>()?;
+                meta.message_ids.retain(|id| !retired.contains(&id.get()));
+                self.submission.observe_delete_meta(meta);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
 enum Decision {
     Noop,
     Ready,
@@ -125,6 +187,25 @@ enum Decision {
     Verified,
     TextDenied,
     Text(SelectiveTextReceipt, TextUpdate),
+}
+
+/// A native send may start only after an actual idle receive. The timeout/no
+/// event observation does not guarantee that a subsequently arriving revoke
+/// cannot race the already authorized FFI handoff.
+enum AfterReceive<T> {
+    Event(T),
+    Outcome(PollOutcome),
+}
+fn after_receive<T>(
+    event: Option<T>,
+    on_idle: impl FnOnce() -> Result<Option<PollOutcome>>,
+) -> Result<AfterReceive<T>> {
+    match event {
+        Some(event) => Ok(AfterReceive::Event(event)),
+        None => Ok(AfterReceive::Outcome(
+            on_idle()?.unwrap_or(PollOutcome::Idle),
+        )),
+    }
 }
 
 /// Owns one native instance and its exact client. Construct and drive this
@@ -142,6 +223,11 @@ pub struct NativeOwner {
     verified: Option<NativeIdentityEpoch>,
     ready_latched: bool,
     closed: bool,
+    outbound: mpsc::Receiver<OutboundText>,
+    send: Option<NativeSend>,
+    next_sending_id: i32,
+    retired_temp: BTreeSet<i64>,
+    send_sealed: bool,
 }
 impl NativeOwner {
     pub fn new(
@@ -150,6 +236,7 @@ impl NativeOwner {
         channel: Arc<TelegramAccountChannel>,
         enrollment: AccountEnrollment,
         runtime: Handle,
+        outbound: mpsc::Receiver<OutboundText>,
     ) -> Result<Self> {
         ensure!(
             Handle::try_current().is_err(),
@@ -172,6 +259,11 @@ impl NativeOwner {
             verified: None,
             ready_latched: false,
             closed: false,
+            outbound,
+            send: None,
+            next_sending_id: 0,
+            retired_temp: BTreeSet::new(),
+            send_sealed: false,
         })
     }
 
@@ -180,11 +272,16 @@ impl NativeOwner {
         if let Some(verification) = self.verification.take() {
             verification.retire(&mut self.native);
         }
-        if let Err(error) = self.runtime.block_on(self.channel.invalidate_identity()) {
+        let invalidated = self.runtime.block_on(self.channel.invalidate_identity());
+        if invalidated.is_err() {
             self.channel.seal_native_transport();
-            return Err(error);
         }
-        Ok(())
+        // Invalidating first guarantees the old claim cannot be completed as
+        // delivered. finish_send retires its exact receipt and reports Unknown.
+        if self.send.is_some() {
+            self.finish_send(SubmissionOutcome::Unknown)?;
+        }
+        invalidated
     }
 
     fn begin_verification(&mut self) -> Result<()> {
@@ -229,8 +326,130 @@ impl NativeOwner {
         result
     }
 
-    /// One bounded receive. No retry, replay, auto-grant or native message send.
-    /// Only read-only identity queries are submitted on a fresh Ready transition.
+    fn finish_send(&mut self, requested: SubmissionOutcome) -> Result<SubmissionOutcome> {
+        let mut send = self
+            .send
+            .take()
+            .ok_or_else(|| anyhow!("native send absent"))?;
+        if let Some(pending) = send.pending.take() {
+            self.native.retire(pending);
+        }
+        if let Some(temp) = send.submission.temp_id {
+            if self.retired_temp.len() >= RETIRED_TEMP_CAPACITY || !self.retired_temp.insert(temp) {
+                self.send_sealed = true;
+            }
+        }
+        if requested == SubmissionOutcome::Unknown {
+            send.submission.outcome = Some(SubmissionOutcome::Unknown);
+        }
+        let outcome = self
+            .runtime
+            .block_on(send.submission.complete_native(&self.channel, send.epoch));
+        let verdict = match outcome {
+            Ok(verdict) => verdict,
+            Err(error) => {
+                self.send_sealed = true;
+                self.channel.seal_native_transport();
+                return Err(error);
+            }
+        };
+        if verdict == SubmissionOutcome::Unknown || self.send_sealed {
+            self.send_sealed = true;
+            self.channel.seal_native_transport();
+        }
+        Ok(verdict)
+    }
+
+    /// At most one outbound command following an idle receive. Never start
+    /// a handoff after an observed event while more native updates may wait.
+    fn start_next_send(&mut self) -> Result<Option<PollOutcome>> {
+        if self.send.is_some() || self.send_sealed || self.closed {
+            return Ok(None);
+        }
+        if self.retired_temp.len() >= RETIRED_TEMP_CAPACITY {
+            self.send_sealed = true;
+            self.channel.seal_native_transport();
+            return Ok(None);
+        }
+        let Some(epoch) = self.verified else {
+            return Ok(None);
+        };
+        let offer = match self.outbound.try_recv() {
+            Ok(offer) => offer,
+            Err(mpsc::error::TryRecvError::Empty) => return Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                self.send_sealed = true;
+                self.channel.seal_native_transport();
+                return Ok(None);
+            }
+        };
+        let claim = match self
+            .runtime
+            .block_on(self.channel.claim_outbound_for(epoch, offer))
+        {
+            Ok(claim) => claim,
+            Err(_) => return Ok(None),
+        };
+        let Some(sending_id) = self.next_sending_id.checked_add(1) else {
+            claim.complete(SubmissionOutcome::Unknown);
+            self.send_sealed = true;
+            self.channel.seal_native_transport();
+            return Err(anyhow!("native sending ID exhausted"));
+        };
+        self.next_sending_id = sending_id;
+        let mut submission = match PreparedSend::new(self.enrollment, claim, sending_id) {
+            Ok(submission) => submission,
+            Err(error) => {
+                self.send_sealed = true;
+                self.channel.seal_native_transport();
+                return Err(error);
+            }
+        };
+        let Some(request) = submission.take_request() else {
+            self.send_sealed = true;
+            self.channel.seal_native_transport();
+            return Err(anyhow!("native send request absent"));
+        };
+        if self
+            .runtime
+            .block_on(submission.authorize_handoff(&self.channel, epoch))
+            .is_err()
+        {
+            // No native write occurred. A cancelled/invalid claim cannot be
+            // replayed. A closed waiter makes the result unknown locally.
+            self.send = Some(NativeSend {
+                pending: None,
+                submission,
+                epoch,
+            });
+            self.finish_send(SubmissionOutcome::Unknown)?;
+            return Ok(None);
+        }
+        match self.native.send(self.client, &request) {
+            Ok(pending) => {
+                self.send = Some(NativeSend {
+                    pending: Some(pending),
+                    submission,
+                    epoch,
+                });
+                Ok(Some(PollOutcome::NativeSendStarted))
+            }
+            Err(error) => {
+                // The caller cannot safely retry any ambiguous native result.
+                self.send = Some(NativeSend {
+                    pending: None,
+                    submission,
+                    epoch,
+                });
+                self.finish_send(SubmissionOutcome::Unknown)?;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// One bounded receive and at most one native outbound handoff. No retry,
+    /// replay or auto-grant.
+    /// Read-only identity queries are submitted once on a fresh Ready transition.
     /// Outer receive errors invalidate all authority for this sole client
     /// before returning; valid but disallowed text is an inner decision.
     pub fn poll_once(&mut self) -> Result<PollOutcome> {
@@ -240,6 +459,14 @@ impl NativeOwner {
         );
         if self.closed {
             return Ok(PollOutcome::Closed);
+        }
+        if self
+            .send
+            .as_ref()
+            .is_some_and(|send| send.submission.claim.cancelled_or_expired())
+        {
+            let outcome = self.finish_send(SubmissionOutcome::Unknown)?;
+            return Ok(PollOutcome::NativeSendFinished(outcome));
         }
         if self
             .verification
@@ -259,6 +486,8 @@ impl NativeOwner {
         let channel = &self.channel;
         let verified = self.verified.is_some();
         let verification = &mut self.verification;
+        let active_send = &mut self.send;
+        let retired = &self.retired_temp;
         let decision = self.native.receive_projected(
             RECEIVE_TIMEOUT_MS,
             |event| -> std::result::Result<Decision, Error> {
@@ -290,10 +519,20 @@ impl NativeOwner {
                                     },
                                 )
                             }
-                            IdentityEvent::Other => Ok(Decision::Noop),
+                            IdentityEvent::Other => {
+                                if let Some(send) = active_send.as_mut() {
+                                    send.update(&update, retired)?;
+                                }
+                                Ok(Decision::Noop)
+                            }
                         }
                     }
                     ProjectedEvent::Reply(reply) => {
+                        if let Some(send) = active_send.as_mut() {
+                            // Verification batch and active send never overlap.
+                            send.reply(reply, retired);
+                            return Ok(Decision::Noop);
+                        }
                         if let Some(batch) = verification.as_mut() {
                             if !batch.reply(reply, enrollment) {
                                 return Ok(Decision::Revoke);
@@ -308,19 +547,31 @@ impl NativeOwner {
                 }
             },
         );
-        let decision = match decision {
-            Ok(Some(decision)) => decision,
-            Ok(None) => return Ok(PollOutcome::Idle),
+        let event = match decision {
+            Ok(event) => event,
             Err(error) => {
                 self.revoke()?;
                 return Err(error.into());
             }
         };
+        let decision = match after_receive(event, || self.start_next_send())? {
+            AfterReceive::Event(decision) => decision,
+            AfterReceive::Outcome(outcome) => return Ok(outcome),
+        };
         match decision {
-            Decision::Noop => Ok(PollOutcome::Progress),
+            Decision::Noop => {
+                if let Some(outcome) = self
+                    .send
+                    .as_ref()
+                    .and_then(|send| send.submission.outcome())
+                {
+                    return Ok(PollOutcome::NativeSendFinished(self.finish_send(outcome)?));
+                }
+                Ok(PollOutcome::Progress)
+            }
             Decision::TextDenied => Ok(PollOutcome::TextDenied),
             Decision::Ready => {
-                if !self.ready_latched {
+                if !self.ready_latched && !self.send_sealed {
                     self.ready_latched = true;
                     self.begin_verification()?;
                 }
@@ -390,5 +641,49 @@ impl Drop for NativeOwner {
         // Dropping an owner never leaves actor authority active. Native
         // close/shutdown remains a distinct host lifecycle obligation.
         self.channel.seal_native_transport();
+    }
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+    use std::{cell::Cell, collections::VecDeque};
+
+    #[test]
+    fn queued_unrelated_event_then_revocation_precedes_any_outbound_handoff() {
+        // Exercise the actual receive-to-handoff dispatcher with a fake
+        // ordered receive stream, without constructing native ClientId or
+        // loading TDLib. Identity classification and actor checks have
+        // their own fixtures.
+        let granted = Cell::new(true);
+        let calls = Cell::new(0);
+        let mut received = VecDeque::from([Some(Decision::Noop), Some(Decision::Revoke), None]);
+        while let Some(event) = received.pop_front() {
+            match after_receive(event, || {
+                calls.set(calls.get() + 1);
+                Ok(granted.get().then_some(PollOutcome::NativeSendStarted))
+            })
+            .unwrap()
+            {
+                AfterReceive::Event(Decision::Noop) => assert_eq!(calls.get(), 0),
+                AfterReceive::Event(Decision::Revoke) => {
+                    assert_eq!(calls.get(), 0);
+                    granted.set(false);
+                }
+                AfterReceive::Outcome(PollOutcome::Idle) => {
+                    assert!(!granted.get());
+                    assert_eq!(calls.get(), 1);
+                }
+                _ => panic!("outbound handoff preceded queued revocation"),
+            }
+        }
+        // A genuinely idle receive with a current grant can make progress.
+        granted.set(true);
+        assert!(matches!(
+            after_receive(None::<Decision>, || Ok(granted
+                .get()
+                .then_some(PollOutcome::NativeSendStarted))),
+            Ok(AfterReceive::Outcome(PollOutcome::NativeSendStarted))
+        ));
     }
 }

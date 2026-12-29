@@ -157,7 +157,15 @@ fn generated_owner_projection_rejects_unsafe_metadata_without_dispatch() {
     let valid = p.text(new_message(message(7, 42, false)), now()).unwrap();
     assert_eq!(valid.body, "synthetic owner text");
 }
-async fn run_actual_flow(conflict: bool) {
+#[derive(Clone, Copy)]
+enum SendCase {
+    EarlySuccess,
+    EarlyConflict,
+    LocalSuccess,
+    CachedDelete,
+    WrongSendingId,
+}
+async fn run_actual_flow(case: SendCase) {
     use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -168,8 +176,8 @@ async fn run_actual_flow(conflict: bool) {
     let channel = std::sync::Arc::new(channel);
     let p = OwnerProjection::new(OWNER).unwrap();
     let ticket = channel.begin_authorization().await.unwrap();
-    channel
-        .verify_identity(
+    let identity = channel
+        .verify_native_identity(
             ticket,
             p.identity(
                 &AuthorizationState::AuthorizationStateReady,
@@ -230,10 +238,14 @@ async fn run_actual_flow(conflict: bool) {
         .await
         .unwrap()
         .unwrap();
-    let claimed = channel.claim_outbound(offer).await.unwrap();
+    let claimed = channel.claim_outbound_for(identity, offer).await.unwrap();
     let mut submission = PreparedSend::new(OWNER, claimed, 13).unwrap();
     let request = submission.take_request().unwrap();
     assert!(submission.take_request().is_none());
+    submission
+        .authorize_handoff(&channel, identity)
+        .await
+        .unwrap();
     let wire = serde_json::to_value(request).unwrap();
     assert_eq!(wire["@type"], "sendMessage");
     assert_eq!(wire["chat_id"], 42);
@@ -255,28 +267,46 @@ async fn run_actual_flow(conflict: bool) {
     wrong["chat_id"] = serde_json::json!(43);
     submission.observe(update(serde_json::json!({"@type":"updateMessageSendSucceeded","old_message_id":100,"message":wrong})));
     submission.observe(terminal_success(999, 1000));
-    submission.observe(terminal_success(100, 101));
-    if conflict {
+    if matches!(case, SendCase::EarlySuccess | SendCase::EarlyConflict) {
+        submission.observe(terminal_success(100, 101));
+    }
+    if matches!(case, SendCase::EarlyConflict) {
         submission.observe(terminal_success(100, 102));
     }
-
     assert!(submission.outcome().is_none());
     let mut local = message(100, 11, true);
-    local["sending_state"] =
-        serde_json::json!({"@type":"messageSendingStatePending","sending_id":13});
-    submission
-        .bind_local(serde_json::from_value::<Message>(local).unwrap())
-        .unwrap();
+    local["sending_state"] = serde_json::json!({"@type":"messageSendingStatePending","sending_id":if matches!(case, SendCase::WrongSendingId) {14} else {13}});
+    let local_result = submission.bind_local(serde_json::from_value::<Message>(local).unwrap());
+    if matches!(case, SendCase::WrongSendingId) {
+        assert!(local_result.is_err());
+    } else {
+        local_result.unwrap();
+    }
+    if matches!(case, SendCase::LocalSuccess) {
+        assert!(submission.outcome().is_none());
+        submission.observe(terminal_success(100, 101));
+    }
+    if matches!(case, SendCase::CachedDelete) {
+        assert!(submission.outcome().is_none());
+        submission.observe(update(serde_json::json!({
+            "@type":"updateDeleteMessages","chat_id":42,"message_ids":[100],"is_permanent":false,"from_cache":true
+        })));
+        submission.observe(terminal_success(100, 101)); // cannot overwrite Unknown
+    }
+    let expected = if matches!(case, SendCase::EarlySuccess | SendCase::LocalSuccess) {
+        SubmissionOutcome::Delivered
+    } else {
+        SubmissionOutcome::Unknown
+    };
+    assert_eq!(submission.outcome(), Some(expected));
     assert_eq!(
-        submission.outcome(),
-        Some(if conflict {
-            SubmissionOutcome::Unknown
-        } else {
-            SubmissionOutcome::Delivered
-        })
+        submission
+            .complete_native(&channel, identity)
+            .await
+            .unwrap(),
+        expected
     );
-    submission.complete();
-    if conflict {
+    if expected == SubmissionOutcome::Unknown {
         assert!(task.await.unwrap().is_err());
     } else {
         task.await.unwrap().unwrap();
@@ -288,10 +318,20 @@ async fn run_actual_flow(conflict: bool) {
 
 #[tokio::test]
 async fn generated_tdlib_update_reaches_actual_account_channel_and_exact_terminal_receipt() {
-    run_actual_flow(false).await;
+    run_actual_flow(SendCase::EarlySuccess).await;
 }
 
 #[tokio::test]
 async fn generated_tdlib_conflicting_early_terminal_updates_are_unknown_not_success() {
-    run_actual_flow(true).await;
+    run_actual_flow(SendCase::EarlyConflict).await;
+}
+
+#[tokio::test]
+async fn generated_native_local_then_terminal_is_delivered() {
+    run_actual_flow(SendCase::LocalSuccess).await;
+}
+#[tokio::test]
+async fn generated_native_cached_delete_and_wrong_sending_id_are_unknown() {
+    run_actual_flow(SendCase::CachedDelete).await;
+    run_actual_flow(SendCase::WrongSendingId).await;
 }

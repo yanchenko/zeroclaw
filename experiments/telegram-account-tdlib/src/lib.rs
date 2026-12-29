@@ -6,11 +6,13 @@
 //! transport must own exact client/receipt and receive-time authority. The
 //! optional native owner polls one exact client, validates identity and
 //! authority-changing metadata before subsequent polls, and submits selectively
-//! captured text. No library loading, login or native message sending is done here.
+//! captured text and one exact outbound typed message. No library loading,
+//! login, real account execution or native voice is done here.
 mod identity;
 #[cfg(feature = "native-projection")]
 mod native_owner;
 mod selective;
+mod send_meta;
 #[cfg(feature = "native-projection")]
 pub use native_owner::{NativeOwner, PollOutcome};
 #[cfg(feature = "native-projection")]
@@ -24,7 +26,7 @@ use tdlib_native::{
         functions::SendMessage,
         types::{
             AuthorizationState, Chat, FormattedText, InputMessageContent, LinkPreviewOptions,
-            Message, MessageSendOptions, MessageSender, MessageSendingState, Update, User,
+            Message, MessageSendOptions, Update, User,
         },
     },
 };
@@ -185,40 +187,29 @@ impl PreparedSend {
             self.request.take()
         }
     }
-    fn matching_outgoing(&self, message: &Message) -> bool {
-        let Message::Message {
-            id: message_id,
-            chat_id,
-            sender_id,
-            is_outgoing,
-            scheduling_state,
-            ..
-        } = message;
-        message_id.get() > 0
-            && Some(*chat_id) == id(self.owner.owner_chat_id).ok()
-            && matches!(sender_id.as_deref(),Some(MessageSender::MessageSenderUser{user_id}) if Some(*user_id)==id(self.owner.self_id).ok())
-            && *is_outgoing
-            && scheduling_state.is_none()
-    }
-    /// Both request receipt and local pending sending_id must match. Local
-    /// pending/quick acknowledgement is never server success.
+    /// Synthetic typed fixture compatibility. Native code projects this exact
+    /// metadata directly from borrowed wire without materializing the body.
     pub fn bind_local(&mut self, message: Message) -> Result<()> {
+        let metadata =
+            serde_json::from_value::<send_meta::MessageMeta>(serde_json::to_value(message)?);
+        match metadata {
+            Ok(meta) => self.bind_local_meta(meta),
+            Err(_) => {
+                self.unknown();
+                Err(anyhow!("account local metadata malformed"))
+            }
+        }
+    }
+    fn bind_local_meta(&mut self, message: send_meta::MessageMeta) -> Result<()> {
         ensure!(
             self.request.is_none() && self.temp_id.is_none() && self.outcome.is_none(),
             "account local response state denied"
         );
-        let Message::Message {
-            id: message_id,
-            sending_state,
-            ..
-        } = &message;
-        if !self.matching_outgoing(&message)
-            || !matches!(sending_state.as_deref(),Some(MessageSendingState::MessageSendingStatePending{sending_id}) if *sending_id==self.sending_id)
-        {
+        if !message.outgoing(self.owner) || !message.pending(self.sending_id) {
             self.unknown();
             return Err(anyhow!("account local pending response denied"));
         }
-        let temp = message_id.get();
+        let temp = message.id.get();
         self.temp_id = Some(temp);
         if let Some(terminal) = self.early.remove(&temp) {
             self.outcome = Some(terminal.into());
@@ -233,7 +224,11 @@ impl PreparedSend {
         self.early.clear();
     }
     fn observe_terminal(&mut self, old: i64, terminal: Terminal) {
-        if old <= 0 || self.outcome.is_some() {
+        if self.outcome.is_some() {
+            return;
+        }
+        if old <= 0 {
+            self.unknown();
             return;
         }
         if let Some(temp) = self.temp_id {
@@ -261,72 +256,64 @@ impl PreparedSend {
         if self.request.is_some() || self.outcome.is_some() {
             return;
         }
-        match update {
-            Update::UpdateMessageSendSucceeded {
-                message: Some(message),
-                old_message_id,
-            } => {
-                let Message::Message {
-                    id: final_id,
-                    chat_id,
-                    sending_state,
-                    ..
-                } = message.as_ref();
-                if chat_id.get() != i64::try_from(self.owner.owner_chat_id).unwrap_or(0) {
-                    return;
-                }
-                let terminal = if self.matching_outgoing(&message)
-                    && sending_state.is_none()
-                    && final_id.get() != old_message_id.get()
-                {
-                    Terminal::Success(final_id.get())
-                } else {
-                    Terminal::Unknown
-                };
-                self.observe_terminal(old_message_id.get(), terminal);
-            }
-            Update::UpdateMessageSendFailed {
-                message: Some(message),
-                old_message_id,
-                error,
-            } => {
-                let Message::Message {
-                    chat_id,
-                    sending_state,
-                    ..
-                } = message.as_ref();
-                if chat_id.get() != i64::try_from(self.owner.owner_chat_id).unwrap_or(0) {
-                    return;
-                }
-                if self.matching_outgoing(&message)
-                    && error.is_some()
-                    && matches!(
-                        sending_state.as_deref(),
-                        Some(MessageSendingState::MessageSendingStateFailed { error: Some(_), .. })
-                    )
-                {
-                    self.observe_terminal(old_message_id.get(), Terminal::Rejected);
+        // Synthetic fixtures only. Native owner calls shared selective reducers.
+        let Ok(value) = serde_json::to_value(update) else {
+            self.unknown();
+            return;
+        };
+        match value.get("@type").and_then(serde_json::Value::as_str) {
+            Some("updateMessageSendSucceeded" | "updateMessageSendFailed") => {
+                match serde_json::from_value::<send_meta::TerminalMeta>(value) {
+                    Ok(meta) => self.observe_terminal_meta(meta),
+                    Err(_) => self.unknown(),
                 }
             }
-            Update::UpdateDeleteMessages {
-                chat_id,
-                message_ids,
-                ..
-            } => {
-                if chat_id.get() != i64::try_from(self.owner.owner_chat_id).unwrap_or(0) {
-                    return;
-                }
-                if message_ids.len() > 64 {
-                    self.unknown();
-                    return;
-                }
-                for old in message_ids {
-                    self.observe_terminal(old.get(), Terminal::Unknown);
+            Some("updateDeleteMessages") => {
+                match serde_json::from_value::<send_meta::DeleteMeta>(value) {
+                    Ok(meta) => self.observe_delete_meta(meta),
+                    Err(_) => self.unknown(),
                 }
             }
-            // Quick acknowledgement, unrelated/malformed frames, ordinary
-            // updates: not terminal delivery proof. Timeout stays Unknown.
             _ => {}
+        }
+    }
+    fn observe_terminal_meta(&mut self, meta: send_meta::TerminalMeta) {
+        if self.request.is_some()
+            || self.outcome.is_some()
+            || id(self.owner.owner_chat_id).ok() != Some(meta.message.chat_id)
+        {
+            return;
+        }
+        let terminal = if meta.message.outgoing(self.owner) {
+            match meta.kind.as_str() {
+                "updateMessageSendSucceeded"
+                    if meta.message.succeeded()
+                        && meta.error.is_none()
+                        && meta.message.id != meta.old_message_id =>
+                {
+                    Terminal::Success(meta.message.id.get())
+                }
+                "updateMessageSendFailed" if meta.message.failed() && meta.error.is_some() => {
+                    Terminal::Rejected
+                }
+                _ => Terminal::Unknown,
+            }
+        } else {
+            Terminal::Unknown
+        };
+        self.observe_terminal(meta.old_message_id.get(), terminal);
+    }
+    fn observe_delete_meta(&mut self, meta: send_meta::DeleteMeta) {
+        if self.request.is_some()
+            || self.outcome.is_some()
+            || meta.kind != "updateDeleteMessages"
+            || id(self.owner.owner_chat_id).ok() != Some(meta.chat_id)
+        {
+            return;
+        }
+        let _flags = (meta.is_permanent, meta.from_cache);
+        for old in meta.message_ids {
+            self.observe_terminal(old.get(), Terminal::Unknown);
         }
     }
     pub fn outcome(&self) -> Option<SubmissionOutcome> {
@@ -335,5 +322,23 @@ impl PreparedSend {
     pub fn complete(self) {
         self.claim
             .complete(self.outcome.unwrap_or(SubmissionOutcome::Unknown));
+    }
+    /// Exact actor terminal check shared by native owner and offline fixtures.
+    pub async fn complete_native(
+        self,
+        channel: &zeroclaw_channels::telegram_account::TelegramAccountChannel,
+        epoch: zeroclaw_channels::telegram_account::NativeIdentityEpoch,
+    ) -> Result<SubmissionOutcome> {
+        let outcome = self.outcome.unwrap_or(SubmissionOutcome::Unknown);
+        channel
+            .complete_native_claim(epoch, self.claim, outcome)
+            .await
+    }
+    pub async fn authorize_handoff(
+        &self,
+        channel: &zeroclaw_channels::telegram_account::TelegramAccountChannel,
+        epoch: zeroclaw_channels::telegram_account::NativeIdentityEpoch,
+    ) -> Result<()> {
+        channel.validate_native_claim(epoch, &self.claim).await
     }
 }

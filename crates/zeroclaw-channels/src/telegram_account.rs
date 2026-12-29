@@ -132,6 +132,7 @@ pub struct OutboundText {
     captured: Authority,
     text: String,
     cancel: Option<CancellationToken>,
+    deadline: Instant,
     completion: oneshot::Sender<SubmissionOutcome>,
 }
 /// Native transport may access payload only after exact actor claim; previous
@@ -139,9 +140,26 @@ pub struct OutboundText {
 pub struct ClaimedOutboundText {
     pub chat_id: u64,
     pub text: String,
+    id: String,
+    captured: Authority,
+    cancel: Option<CancellationToken>,
+    deadline: Instant,
     completion: oneshot::Sender<SubmissionOutcome>,
 }
 impl ClaimedOutboundText {
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+    pub fn cancelled_or_expired(&self) -> bool {
+        self.completion.is_closed()
+            || Instant::now() >= self.deadline
+            || self
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+    /// Compatibility for synthetic trusted fixtures. Native owners must use
+    /// the actor's serialized complete_native_claim instead.
     pub fn complete(self, outcome: SubmissionOutcome) {
         let _ = self.completion.send(outcome);
     }
@@ -161,6 +179,7 @@ struct Active {
     bound: bool,
     sent: bool,
     claimed: bool,
+    handed_off: bool,
 }
 
 struct State {
@@ -884,11 +903,108 @@ impl TelegramAccountChannel {
     }
     /// Consume a pending outbound offer and recheck exact current authority
     /// before returning the body to the trusted native transport.
+    pub async fn claim_outbound_for(
+        &self,
+        identity: NativeIdentityEpoch,
+        offer: OutboundText,
+    ) -> Result<ClaimedOutboundText> {
+        self.claim_outbound_inner(Some(identity), offer).await
+    }
+    /// Single prehandoff linearization. The subsequent FFI write cannot be
+    /// recalled if revocation races it, so terminal authority is checked again.
+    pub async fn validate_native_claim(
+        &self,
+        identity: NativeIdentityEpoch,
+        claim: &ClaimedOutboundText,
+    ) -> Result<()> {
+        ensure!(
+            !claim.cancelled_or_expired(),
+            "account native claim expired"
+        );
+        let id = claim.id.clone();
+        let captured = claim.captured;
+        let deadline = claim.deadline;
+        let cancel = claim.cancel.clone();
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                ensure!(
+                    Instant::now() < deadline
+                        && !cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+                        && s.gate.same_identity_epoch(identity.0)
+                        && s.gate.check_chat(captured).is_ok(),
+                    "account native handoff authority denied"
+                );
+                let active = s
+                    .active
+                    .get_mut(&id)
+                    .ok_or_else(|| anyhow!("account native receipt absent"))?;
+                ensure!(
+                    active.captured == captured
+                        && active.bound
+                        && active.sent
+                        && active.claimed
+                        && !active.handed_off,
+                    "account native handoff already used or denied"
+                );
+                active.handed_off = true;
+                Ok(())
+            })
+            .await?;
+        ensure!(
+            !claim.cancelled_or_expired(),
+            "account native claim expired"
+        );
+        Ok(())
+    }
+    /// Complete the exact native submission under the same actor authority
+    /// check. Unknown (including post-handoff revocation) is never retryable.
+    pub async fn complete_native_claim(
+        &self,
+        identity: NativeIdentityEpoch,
+        claim: ClaimedOutboundText,
+        outcome: SubmissionOutcome,
+    ) -> Result<SubmissionOutcome> {
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let allowed = !claim.cancelled_or_expired()
+                    && s.gate.same_identity_epoch(identity.0)
+                    && s.gate.check_chat(claim.captured).is_ok()
+                    && s.active.get(&claim.id).is_some_and(|a| {
+                        a.captured == claim.captured
+                            && a.bound
+                            && a.sent
+                            && a.claimed
+                            && a.handed_off
+                    });
+                let verdict = if allowed {
+                    outcome
+                } else {
+                    SubmissionOutcome::Unknown
+                };
+                Ok(if claim.completion.send(verdict).is_ok() {
+                    verdict
+                } else {
+                    SubmissionOutcome::Unknown
+                })
+            })
+            .await
+    }
     pub async fn claim_outbound(&self, offer: OutboundText) -> Result<ClaimedOutboundText> {
+        self.claim_outbound_inner(None, offer).await
+    }
+    async fn claim_outbound_inner(
+        &self,
+        identity: Option<NativeIdentityEpoch>,
+        offer: OutboundText,
+    ) -> Result<ClaimedOutboundText> {
         self.worker
             .call(move |s| {
                 s.expire(Instant::now());
                 let allowed = !offer.completion.is_closed()
+                    && Instant::now() < offer.deadline
+                    && identity.is_none_or(|epoch| s.gate.same_identity_epoch(epoch.0))
                     && !offer
                         .cancel
                         .as_ref()
@@ -904,13 +1020,18 @@ impl TelegramAccountChannel {
                     let _ = offer.completion.send(SubmissionOutcome::Rejected);
                     return Err(anyhow!("account outbound claim denied"));
                 }
-                s.active
+                let active = s
+                    .active
                     .get_mut(&offer.id)
-                    .ok_or_else(|| anyhow!("account receipt absent"))?
-                    .claimed = true;
+                    .ok_or_else(|| anyhow!("account receipt absent"))?;
+                active.claimed = true;
                 Ok(ClaimedOutboundText {
                     chat_id: s.enrollment.owner_chat_id,
                     text: offer.text,
+                    id: offer.id,
+                    captured: offer.captured,
+                    cancel: offer.cancel,
+                    deadline: offer.deadline.min(active.deadline),
                     completion: offer.completion,
                 })
             })
@@ -1051,6 +1172,7 @@ impl Channel for TelegramAccountChannel {
                         bound: false,
                         sent: false,
                         claimed: false,
+                        handed_off: false,
                     },
                 );
                 Ok(true)
@@ -1204,6 +1326,11 @@ impl Channel for TelegramAccountChannel {
                     .ok_or_else(|| anyhow!("account receipt absent"))?;
                 active.sent = true;
                 let captured = active.captured;
+                let deadline = active.deadline.min(
+                    Instant::now()
+                        .checked_add(COMMAND_TIMEOUT)
+                        .ok_or_else(|| anyhow!("account outbound deadline overflow"))?,
+                );
                 // Commit under the same serialized authority check. Native worker
                 // must additionally gate its actual claim before an external write.
                 outbound
@@ -1212,6 +1339,7 @@ impl Channel for TelegramAccountChannel {
                         captured,
                         text,
                         cancel: cancel_before,
+                        deadline,
                         completion,
                     })
                     .map_err(|_| anyhow!("account outbound queue full"))?;
@@ -1581,6 +1709,83 @@ mod tests {
         b.close().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn account_native_claim_rechecks_exact_epoch_and_revoke_before_handoff() {
+        for handoff_first in [false, true] {
+            let dir = private_test_dir();
+            let (channel, mut rx) = enrolled(dir.path().join("receipts.sqlite")).await;
+            let channel = std::sync::Arc::new(channel);
+            let ticket = channel.begin_authorization().await.unwrap();
+            let identity = channel
+                .verify_native_identity(
+                    ticket,
+                    VerifiedIdentity {
+                        self_id: 11,
+                        owner_id: 42,
+                        owner_chat_id: 42,
+                        ordinary_private: true,
+                    },
+                )
+                .await
+                .unwrap();
+            channel.set_consent(true, false).await.unwrap();
+            let msg = channel
+                .test_candidate(7, "fixture", Instant::now())
+                .await
+                .unwrap();
+            assert!(channel.admit_inbound(&msg).await.unwrap());
+            let projection = ChannelMessage {
+                content: String::new(),
+                platform_sender_id: None,
+                ..msg.clone()
+            };
+            channel
+                .inbound_runtime_bound(&projection, "agent", "history")
+                .await
+                .unwrap();
+            let c = channel.clone();
+            let task = tokio::spawn(async move {
+                c.send_final(&SendMessage::reply_to(&msg, "fixture response"))
+                    .await
+            });
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = channel.claim_outbound_for(identity, offer).await.unwrap();
+            if handoff_first {
+                assert!(
+                    channel
+                        .validate_native_claim(identity, &claim)
+                        .await
+                        .is_ok()
+                );
+                assert!(
+                    channel
+                        .validate_native_claim(identity, &claim)
+                        .await
+                        .is_err()
+                );
+            }
+            channel.set_consent(false, false).await.unwrap();
+            channel.set_consent(true, false).await.unwrap();
+            assert!(
+                channel
+                    .validate_native_claim(identity, &claim)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                channel
+                    .complete_native_claim(identity, claim, SubmissionOutcome::Delivered)
+                    .await
+                    .unwrap(),
+                SubmissionOutcome::Unknown
+            );
+            assert!(task.await.unwrap().is_err());
+            channel.close().await.unwrap();
+        }
+    }
     #[tokio::test]
     async fn account_outbound_offer_revoked_before_claim_never_yields_payload() {
         let dir = private_test_dir();

@@ -44,9 +44,16 @@ further polling; dropping the owner seals the actor.
 
 The host must create and own the trusted native library/client on its
 dedicated thread, drive the independent Tokio runtime, and perform explicit
-login and shutdown. No host activation, native library load, real account
-authentication, native message send correlation or voice transport is
-implemented/tested here. No credentials, live messages, calls, or network
+login and shutdown. NativeOwner now also consumes its sole outbound receiver,
+checks exact actor handoff and terminal authority, submits one typed send
+request only after an idle native receive, and correlates same-client local
+pending and final metadata. A queued unrelated event is not an idle receive:
+pending revocation can be processed before any new handoff. Local
+pending/quick ACK is never delivery. A bounded early map and retired temp-ID
+quarantine reject stale, ambiguous or conflicting results; Unknown seals
+send authority without retry. No message bodies or server error messages are
+decoded for outbound correlation. No host activation, native library load,
+real account authentication or voice transport is implemented/tested here. No credentials, live messages, calls, or network
 during tests. A revocation after successful capture cannot retract already
 projected text, but makes submission fail.
 
@@ -57,7 +64,9 @@ cargo test --locked --manifest-path experiments/telegram-account-tdlib/Cargo.tom
 cargo test --locked --manifest-path experiments/telegram-account-tdlib/Cargo.toml --features native-projection --lib native_callback_shape_compiles_without_load
 ```
 
-The next native transport step must implement graceful shutdown and exact
-native message submission/terminal correlation. The typed local submission
-reducer remains offline. No automatic retry, arbitrary native RPC, Bot API
+The owner and typed submission reducer use the same narrow metadata
+predicates. Offline fixtures exercise actor handoff and terminal completion
+and both local/terminal orders; actual native execution awaits a separately
+authorized host test. The next transport step is host startup and graceful
+shutdown. No automatic retry, arbitrary native RPC, Bot API
 changes, tgcalls or combined distribution.
