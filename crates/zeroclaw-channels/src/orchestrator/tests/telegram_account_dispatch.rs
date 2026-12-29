@@ -579,3 +579,79 @@ async fn telegram_account_dispatch_revoke_after_durable_admission_before_hook_no
     dispatch(ctx, vec![replay]).await;
     assert_eq!(f.sent_count(), 0);
 }
+
+#[tokio::test]
+async fn telegram_account_native_registration_uses_exact_real_dispatcher_route() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let observer = Arc::new(RecordingObserver::default());
+    let channel: Arc<dyn Channel> = f.channel.clone();
+    let registration = NativeAccountRegistration::new(f.channel.clone(), "test-agent".into())
+        .await
+        .unwrap();
+    let config = zeroclaw_config::schema::Config::default();
+    assert!(
+        registration
+            .validate(&config, &["wrong-agent".into()])
+            .is_err()
+    );
+    registration
+        .validate(&config, &["test-agent".into()])
+        .unwrap();
+    // The ordinary owner map deliberately collapses duplicate keys, so a
+    // conflicting declaration could be hidden by the later selected agent.
+    let mut conflicting = config.clone();
+    let route = format!("{KIND}.{ALIAS}");
+    for agent in ["aaa-conflict", "test-agent"] {
+        let mut cfg = zeroclaw_config::schema::AliasedAgentConfig::default();
+        cfg.channels = vec![route.clone().into()];
+        conflicting.agents.insert(agent.into(), cfg);
+    }
+    assert!(
+        registration
+            .validate(&conflicting, &["aaa-conflict".into(), "test-agent".into()])
+            .is_err()
+    );
+
+    assert!(
+        NativeAccountRegistration::new(f.channel.clone(), "test-agent".into())
+            .await
+            .is_err()
+    );
+
+    let mut prepared = Vec::new();
+    registration.append(&mut prepared).unwrap();
+    assert!(registration.append(&mut prepared).is_err());
+    let channels = Arc::new(configured_channel_map(&prepared));
+    let key = format!("{KIND}.{ALIAS}");
+    assert!(Arc::ptr_eq(channels.get(&key).unwrap(), &channel));
+    assert!(!channels.contains_key(KIND));
+
+    let mut ctx = test_runtime_ctx_with_observer(
+        channel,
+        Arc::new(DummyModelProvider),
+        config,
+        zeroclaw_config::schema::AliasedAgentConfig::default(),
+        "test-provider",
+        None,
+        observer,
+    );
+    Arc::get_mut(&mut ctx).unwrap().channels_by_name = channels;
+    let contexts = HashMap::from([("test-agent".into(), ctx)]);
+    let mut owners = HashMap::from([(KIND.into(), "fallback-agent".into())]);
+    registration.bind(&contexts, &mut owners).await.unwrap();
+    assert_eq!(owners, HashMap::from([(key, "test-agent".into())]));
+    let msg = f
+        .candidate(81, "synthetic registered owner message", Instant::now())
+        .await
+        .unwrap();
+    let router = AgentRouter::multi(contexts, owners, None, None, None);
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tx.send(msg).await.unwrap();
+    drop(tx);
+    run_message_dispatch_loop(rx, router, 1).await;
+    assert_eq!(f.sent_count(), 1);
+    drop(registration);
+    assert!(f.capture_receive_authority().await.is_err());
+    f.close().await.unwrap();
+}

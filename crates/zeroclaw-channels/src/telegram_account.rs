@@ -195,6 +195,7 @@ struct State {
     pending: HashMap<String, Pending>,
     active: HashMap<String, Active>,
     route: Option<(String, String)>,
+    native_registered: bool,
     #[cfg(test)]
     returned: usize,
     #[cfg(test)]
@@ -390,6 +391,7 @@ impl Worker {
                         pending: HashMap::new(),
                         active: HashMap::new(),
                         route: None,
+                        native_registered: false,
                         #[cfg(test)]
                         returned: 0,
                         #[cfg(test)]
@@ -551,6 +553,36 @@ impl TelegramAccountChannel {
             },
             outgoing_rx,
         ))
+    }
+
+    /// One-shot trusted supervisor registration; no model-supplied scope.
+    pub(crate) async fn claim_native_registration(&self) -> Result<ChannelMessage> {
+        let mut guard = StopOnDrop::new(self.worker.stop.clone());
+        let result = self
+            .worker
+            .call(|state| {
+                ensure!(
+                    !state.native_registered,
+                    "native supervisor registration already claimed"
+                );
+                state.native_registered = true;
+                let mut msg = ChannelMessage::new(
+                    "native-account-registration",
+                    state.enrollment.owner_id.to_string(),
+                    state.enrollment.owner_chat_id.to_string(),
+                    "",
+                    KIND,
+                    0,
+                );
+                msg.channel_alias = Some(state.alias.clone());
+                Ok(msg)
+            })
+            .await;
+        // Worker.call itself seals ambiguous timeouts. A definite returned
+        // result (including an existing registration or full queue) must not
+        // seal the valid current owner. A cancelled await does seal it.
+        guard.disarm();
+        result
     }
 
     /// Trusted transport verifies it is attached to this exact actor enrollment.
@@ -1683,6 +1715,47 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+        release_tx.send(()).unwrap();
+        channel.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn account_native_registration_is_exact_and_one_shot() {
+        let dir = private_test_dir();
+        let (channel, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let projection = channel.claim_native_registration().await.unwrap();
+        assert_eq!(projection.channel, KIND);
+        assert_eq!(projection.channel_alias.as_deref(), Some("private"));
+        assert_eq!(projection.sender, "42");
+        assert_eq!(projection.reply_target, "42");
+        assert!(projection.content.is_empty());
+        assert!(channel.claim_native_registration().await.is_err());
+        channel.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn account_native_registration_cancelled_await_seals_worker() {
+        use std::{future::Future, task::Poll};
+        let dir = private_test_dir();
+        let (channel, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        assert!(
+            channel
+                .worker
+                .tx
+                .try_send(Box::new(move |_| {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv_timeout(COMMAND_TIMEOUT);
+                }))
+                .is_ok()
+        );
+        started_rx.recv_timeout(COMMAND_TIMEOUT).unwrap();
+        let mut claim = Box::pin(channel.claim_native_registration());
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(claim.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        drop(claim);
+        assert!(channel.worker.stop.is_cancelled());
         release_tx.send(()).unwrap();
         channel.close().await.unwrap();
     }

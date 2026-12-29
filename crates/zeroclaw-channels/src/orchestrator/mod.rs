@@ -16822,6 +16822,117 @@ struct ConfiguredChannel {
     channel: Arc<dyn Channel>,
 }
 
+/// Explicit, move-only programmatic registration of the actual account
+/// channel. It is not a config factory, generic plugin route, or native ABI
+/// dependency. Dropping the registration seals its transport authority.
+#[cfg(any(test, feature = "channel-telegram-account"))]
+pub struct NativeAccountRegistration {
+    channel: Arc<crate::telegram_account::TelegramAccountChannel>,
+    projection: ChannelMessage,
+    agent: String,
+}
+#[cfg(not(any(test, feature = "channel-telegram-account")))]
+struct NativeAccountRegistration;
+#[cfg(any(test, feature = "channel-telegram-account"))]
+impl NativeAccountRegistration {
+    pub async fn new(
+        channel: Arc<crate::telegram_account::TelegramAccountChannel>,
+        agent: String,
+    ) -> Result<Self> {
+        anyhow::ensure!(!agent.is_empty(), "native account owner agent absent");
+        let projection = channel.claim_native_registration().await?;
+        Ok(Self {
+            channel,
+            projection,
+            agent,
+        })
+    }
+
+    fn key(&self) -> String {
+        composite_channel_key(self.channel.name(), Some(self.channel.alias()))
+    }
+
+    fn validate(&self, config: &Config, enabled: &[String]) -> Result<()> {
+        anyhow::ensure!(
+            enabled.iter().any(|a| a == &self.agent),
+            "native account owner agent not enabled"
+        );
+        let key = self.key();
+        // A declared exact route must agree with the explicit registration.
+        // Reject alternate private aliases/namespace ownership, not a
+        // legacy fallback inferred from configurations with no bindings.
+        for owner in enabled {
+            let Some(agent) = config.agents.get(owner) else {
+                continue;
+            };
+            // Do not use the ordinary last-writer-wins owner map: a
+            // duplicate declaration would be lost before we can reject it.
+            for route in &agent.channels {
+                let route: &str = route.as_ref();
+                if is_telegram_account_namespace(route) {
+                    anyhow::ensure!(
+                        route == key && owner == &self.agent,
+                        "native account configured owner collision"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn append(&self, channels: &mut Vec<ConfiguredChannel>) -> Result<()> {
+        anyhow::ensure!(
+            !channels.iter().any(
+                |channel| is_telegram_account_namespace(channel.channel.name())
+                    || is_telegram_account_namespace(&composite_channel_key(
+                        channel.channel.name(),
+                        channel.alias.as_deref()
+                    ))
+            ),
+            "native account registration collision"
+        );
+        let channel: Arc<dyn Channel> = self.channel.clone();
+        channels.push(ConfiguredChannel {
+            display_name: "Telegram account",
+            alias: Some(self.channel.alias().to_string()),
+            channel,
+        });
+        Ok(())
+    }
+
+    async fn bind(
+        &self,
+        agent_ctxs: &HashMap<String, Arc<ChannelRuntimeContext>>,
+        owners: &mut HashMap<String, String>,
+    ) -> Result<()> {
+        let ctx = agent_ctxs
+            .get(&self.agent)
+            .ok_or_else(|| anyhow::anyhow!("native account owner agent absent"))?;
+        let key = self.key();
+        let exact: Arc<dyn Channel> = self.channel.clone();
+        anyhow::ensure!(
+            ctx.channels_by_name
+                .get(&key)
+                .is_some_and(|channel| Arc::ptr_eq(channel, &exact))
+                && !ctx.channels_by_name.contains_key(TELEGRAM_ACCOUNT_KIND),
+            "native account registry mismatch"
+        );
+        let history = runtime_conversation_history_key(ctx, &self.projection);
+        self.channel
+            .bind_owner_route(self.agent.clone(), history)
+            .await?;
+        owners.retain(|route, _| !is_telegram_account_namespace(route));
+        owners.insert(key, self.agent.clone());
+        Ok(())
+    }
+}
+#[cfg(any(test, feature = "channel-telegram-account"))]
+impl Drop for NativeAccountRegistration {
+    fn drop(&mut self) {
+        self.channel.seal_native_transport();
+    }
+}
+
 /// The resolved peer policy for a WeCom WebSocket alias.
 ///
 /// This channel is written both `wecom-ws` and `wecom_ws` in `peer_groups`, and
@@ -16885,7 +16996,8 @@ fn configured_channel_map(configured: &[ConfiguredChannel]) -> HashMap<String, A
         let name = cc.channel.name();
         let composite = composite_channel_key(name, cc.alias.as_deref());
         map.insert(composite, Arc::clone(&cc.channel));
-        if name_counts.get(name).copied().unwrap_or(0) == 1 {
+        if !is_telegram_account_namespace(name) && name_counts.get(name).copied().unwrap_or(0) == 1
+        {
             map.entry(name.to_string())
                 .or_insert_with(|| Arc::clone(&cc.channel));
         }
@@ -20080,6 +20192,55 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
 ) -> Result<()> {
+    Box::pin(start_channels_with_registration(
+        authority,
+        canvas_store,
+        cancel,
+        sop_engine,
+        sop_audit,
+        plugin_webhooks,
+        sop_driver_sink,
+        None,
+    ))
+    .await
+}
+
+/// Start the existing dispatcher/supervisor with one explicitly supplied
+/// ordinary account channel. This opt-in standalone host has no automatic
+/// account configuration, native loading or daemon lifecycle.
+#[cfg(feature = "channel-telegram-account")]
+pub async fn start_channels_with_native_account(
+    config: Config,
+    registration: NativeAccountRegistration,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let authority = zeroclaw_runtime::LiveConfigAuthority::new_owned(config)?;
+    Box::pin(start_channels_with_registration(
+        authority,
+        None,
+        cancel,
+        None,
+        None,
+        None,
+        None,
+        Some(registration),
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_channels_with_registration(
+    authority: zeroclaw_runtime::LiveConfigAuthority,
+    canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
+    cancel: tokio_util::sync::CancellationToken,
+    sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
+    sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
+    plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
+    sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
+    native_account: Option<NativeAccountRegistration>,
+) -> Result<()> {
+    #[cfg(not(any(test, feature = "channel-telegram-account")))]
+    let _ = native_account;
     zeroclaw_runtime::install_default_ports();
     let plugin_webhook_registry_lease = plugin_webhooks
         .as_ref()
@@ -20092,6 +20253,12 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
         .filter(|(_, a)| a.enabled)
         .any(|(_, a)| runtime_defaults_from_config(&config, a.model_provider.as_str()).is_ok());
     if !any_agent_provider_resolves {
+        #[cfg(any(test, feature = "channel-telegram-account"))]
+        if native_account.is_some() {
+            anyhow::bail!(
+                "native account registration requires a configured enabled agent provider"
+            );
+        }
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -20107,6 +20274,10 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     let enabled_agents = enabled_agent_aliases(&config);
     if enabled_agents.is_empty() {
         anyhow::bail!("start_channels requires at least one enabled [agents.<alias>] entry");
+    }
+    #[cfg(any(test, feature = "channel-telegram-account"))]
+    if let Some(registration) = native_account.as_ref() {
+        registration.validate(&config, &enabled_agents)?;
     }
 
     let observer: Arc<dyn Observer> =
@@ -20647,6 +20818,10 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                     channel: Arc::clone(&probe.channel),
                 });
             }
+            #[cfg(any(test, feature = "channel-telegram-account"))]
+            if let Some(registration) = native_account.as_ref() {
+                registration.append(&mut configured_channels)?;
+            }
             let channels_by_name = Arc::new(configured_channel_map(&configured_channels));
             if configured_channels.is_empty() {
                 ::zeroclaw_log::record!(
@@ -20833,6 +21008,14 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
 
     let owner_by_channel_key =
         build_owner_by_channel_key(&config, &enabled_agents, &collected_channel_keys);
+    #[cfg(any(test, feature = "channel-telegram-account"))]
+    let owner_by_channel_key = {
+        let mut owners = owner_by_channel_key;
+        if let Some(registration) = native_account.as_ref() {
+            registration.bind(&agent_ctxs, &mut owners).await?;
+        }
+        owners
+    };
 
     // Hydrate persisted session histories into the owning agent's
     // `conversation_histories` LRU. Sessions whose channel has no enabled
