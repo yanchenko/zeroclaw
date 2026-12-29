@@ -1,0 +1,57 @@
+name: Fork native integration (not a release)
+on:
+  push:
+    branches: [ci/native-integration]
+    paths: [.github/workflows/fork-native-integration.yml]
+permissions:
+  contents: read
+concurrency:
+  group: fork-native-integration-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  native-integration:
+    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/ci/native-integration' && github.event.created && !github.event.forced && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    env:
+      INTEGRATION_SHA: 82a710da406e3170dc8df738453ef87c1919d011
+      WRAPPER_SHA: df4f4a63a47677ce2958bb69018fc28793b9e486
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang-18
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: control
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: yanchenko/zeroclaw
+          ref: ${{ env.INTEGRATION_SHA }}
+          persist-credentials: false
+          path: candidate
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: yanchenko/tgcalls-native
+          ref: ${{ env.WRAPPER_SHA }}
+          persist-credentials: false
+          path: wrapper
+      - name: Verify exact reviewed integration and wrapper pins
+        run: |
+          set -euo pipefail
+          test "$(git -C control rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$INTEGRATION_SHA"
+          test "$(git -C wrapper rev-parse HEAD)" = "$WRAPPER_SHA"
+          test "$(GIT_TERMINAL_PROMPT=0 git -c credential.helper= ls-remote https://github.com/yanchenko/zeroclaw.git refs/heads/integration/telegram-account-voice | cut -f1)" = "$INTEGRATION_SHA"
+      - name: Install pinned diagnostic toolchain and native build dependencies
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.96.0 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc g++ clang-18 lld-18 libc++-18-dev libc++abi-18-dev cmake meson ninja-build nasm make autoconf automake libtool pkg-config unzip curl ca-certificates patch zlib1g-dev libbz2-dev libssl-dev iproute2 util-linux expect
+      - name: Build exact ABI2 source and run integrated offline fixtures
+        run: bash control/scripts/ci/fork-native-integration.sh "$PWD/wrapper" "$PWD/candidate"
