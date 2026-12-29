@@ -6,6 +6,7 @@
 //! admitted media owner can drive the exact registered channel; configured
 //! standalone listeners remain parked until a transport takes ownership.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -293,9 +294,11 @@ impl MediaReceipt {
 
 struct ActiveSession {
     id: String,
-    sender: ClientTextSender,
+    // Owned calls reserve a generation before establishing their provider.
+    sender: Option<ClientTextSender>,
     stop: Arc<Notify>,
     media_stop: Option<CancellationToken>,
+    listener_generation: Option<Arc<()>>,
     media_receipt: Option<MediaReceipt>,
     /// Tool-call ids whose acknowledgement the driver never wrote. Never
     /// replayed — the call they answer belonged to the dead connection — but
@@ -315,6 +318,11 @@ impl SessionAttachment<'_> {
     fn detach(&self) -> Option<ActiveSession> {
         let mut active = self.channel.session();
         if active.as_ref().is_some_and(|entry| entry.id == self.id) {
+            // Revocation precedes release: an aborted driving future cannot
+            // leave queued media/control eligible during replacement.
+            if let Some(stop) = active.as_ref().and_then(|entry| entry.media_stop.as_ref()) {
+                stop.cancel();
+            }
             active.take()
         } else {
             None
@@ -327,6 +335,45 @@ impl Drop for SessionAttachment<'_> {
     }
 }
 
+/// One instance of the ordinary supervised Channel listener. The dispatcher
+/// sender is obtained only from that listener, never from an external media
+/// caller or a separate route registry.
+struct OwnedListener {
+    generation: Arc<()>,
+    tx: mpsc::Sender<ChannelMessage>,
+}
+
+struct OwnedListenerAttachment<'a> {
+    channel: &'a SpeechToSpeechChannel,
+    generation: Arc<()>,
+}
+
+impl Drop for OwnedListenerAttachment<'_> {
+    fn drop(&mut self) {
+        // Lock order matches call reservation: listener, then active call.
+        let mut listener = self.channel.owned_listener();
+        if !listener
+            .as_ref()
+            .is_some_and(|entry| Arc::ptr_eq(&entry.generation, &self.generation))
+        {
+            return;
+        }
+        *listener = None;
+        let active = self.channel.session();
+        if let Some(active) = active.as_ref().filter(|entry| {
+            entry
+                .listener_generation
+                .as_ref()
+                .is_some_and(|generation| Arc::ptr_eq(generation, &self.generation))
+        }) {
+            if let Some(stop) = &active.media_stop {
+                stop.cancel();
+            }
+            active.stop.notify_one();
+        }
+    }
+}
+
 /// How long [`Channel::send`] waits for the driver's verdict on one reply,
 /// and how long teardown waits for the acknowledgements still in flight.
 /// The driver always answers eventually (written, discarded, or failed), but
@@ -335,6 +382,7 @@ impl Drop for SessionAttachment<'_> {
 /// to a dead socket waiting for it. A reply that runs out of time is
 /// withdrawn, never written late: the caller was told it failed.
 const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const MEDIA_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The driver's verdict on the oldest acknowledgement in flight. Pends forever
 /// when nothing is in flight, so it never wins a `select!` by default.
@@ -360,6 +408,8 @@ pub struct SpeechToSpeechChannel {
     /// Exact dispatcher owner for a strict, explicitly registered media route.
     /// Legacy parked Gemini aliases retain their previous contract.
     owned_agent: Option<String>,
+    // The supervised listener exclusively creates and owns this binding.
+    owned_listener: Mutex<Option<OwnedListener>>,
     /// The text-send handle for whichever session is currently live on this
     /// alias, if any. Populated by [`Self::attach_session`] (called by
     /// [`Self::run_session`] for the session it drives), consumed by
@@ -391,6 +441,7 @@ impl SpeechToSpeechChannel {
         Self {
             alias,
             owned_agent: None,
+            owned_listener: Mutex::new(None),
             active_session: Arc::new(Mutex::new(None)),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
         }
@@ -439,23 +490,31 @@ impl SpeechToSpeechChannel {
     /// Reserve the alias for this exact call. The returned attachment owns
     /// its immutable identity and stop signal, including on task cancellation.
     fn attach_session(&self, session: &Session) -> Result<SessionAttachment<'_>> {
-        self.attach_session_with_media(session, None)
+        self.reserve_session(Some(session.text_sender()), None, None)
     }
 
-    fn attach_session_with_media(
+    fn reserve_session(
         &self,
-        session: &Session,
+        sender: Option<ClientTextSender>,
         media_stop: Option<CancellationToken>,
+        listener_generation: Option<Arc<()>>,
     ) -> Result<SessionAttachment<'_>> {
         let mut active = self.session();
         anyhow::ensure!(active.is_none(), "speech broker already has an active call");
+        anyhow::ensure!(
+            !media_stop
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled),
+            "media admission closed"
+        );
         let id = uuid::Uuid::new_v4().to_string();
         let stop = Arc::new(Notify::new());
         *active = Some(ActiveSession {
             id: id.clone(),
-            sender: session.text_sender(),
+            sender,
             stop: stop.clone(),
             media_stop,
+            listener_generation,
             media_receipt: None,
             lost_tool_acks: Vec::new(),
         });
@@ -463,6 +522,43 @@ impl SpeechToSpeechChannel {
             channel: self,
             id,
             stop,
+        })
+    }
+
+    fn owned_listener(&self) -> MutexGuard<'_, Option<OwnedListener>> {
+        self.owned_listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Readiness is not a permission or a lease. A transport must already
+    /// own an admitted call; start rechecks the exact current binding.
+    pub fn registered_media_ready(&self) -> bool {
+        self.owned_agent.is_some()
+            && self
+                .owned_listener()
+                .as_ref()
+                .is_some_and(|entry| !entry.tx.is_closed())
+    }
+
+    fn attach_owned_listener(
+        &self,
+        tx: mpsc::Sender<ChannelMessage>,
+    ) -> Result<OwnedListenerAttachment<'_>> {
+        anyhow::ensure!(
+            self.owned_agent.is_some() && !tx.is_closed(),
+            "owned listener unavailable"
+        );
+        let mut listener = self.owned_listener();
+        anyhow::ensure!(listener.is_none(), "owned listener already registered");
+        let generation = Arc::new(());
+        *listener = Some(OwnedListener {
+            generation: generation.clone(),
+            tx,
+        });
+        Ok(OwnedListenerAttachment {
+            channel: self,
+            generation,
         })
     }
 
@@ -756,13 +852,73 @@ impl SpeechToSpeechChannel {
             self.owned_agent.is_none(),
             "owned route requires admitted media"
         );
-        self.drive_session(session, tx, None).await
+        let attachment = self.attach_session(&session)?;
+        self.drive_session(session, tx, None, attachment).await
     }
 
-    /// Drive the exact already admitted transport call on this registered
-    /// broker. The caller binds its validated owner and dispatcher route;
-    /// no provider is automatically selected or connected here.
-    pub async fn run_media_session(
+    /// Drive one already admitted call through the exact supervised broker
+    /// listener. The connector is invoked only after the listener and call
+    /// generation are reserved, and must return a single-connection Session.
+    /// Provider selection and authorization belong to the trusted transport.
+    pub async fn run_registered_media_session<C, F>(
+        &self,
+        media: media::AdmittedCallMedia,
+        connect: C,
+    ) -> Result<()>
+    where
+        C: FnOnce() -> F,
+        F: Future<Output = Result<Session, SessionError>>,
+    {
+        anyhow::ensure!(
+            self.owned_agent.is_some() && media.alias == self.alias && !media.stop.is_cancelled(),
+            "media admission or alias mismatch"
+        );
+        let (tx, attachment) = {
+            let listener = self.owned_listener();
+            let entry = listener
+                .as_ref()
+                .filter(|entry| !entry.tx.is_closed())
+                .ok_or_else(|| anyhow::anyhow!("owned listener unavailable"))?;
+            let attachment = self.reserve_session(
+                None,
+                Some(media.stop.clone()),
+                Some(entry.generation.clone()),
+            )?;
+            (entry.tx.clone(), attachment)
+        };
+        // Do not invoke even the connector closure if revocation already won.
+        // A connection attempt already offered to the network cannot be recalled.
+        let session = tokio::select! {
+            biased;
+            _ = attachment.stop.notified() => return Ok(()),
+            _ = media.stop.cancelled() => return Ok(()),
+            _ = tx.closed() => return Err(anyhow::anyhow!("owned dispatcher closed")),
+            result = tokio::time::timeout(MEDIA_CONNECT_TIMEOUT, async { connect().await }) => {
+                result.map_err(|_| anyhow::anyhow!("media provider connection timed out"))?
+                    .map_err(|_| anyhow::anyhow!("media provider connection failed"))?
+            }
+        };
+        anyhow::ensure!(
+            session.is_single_connection(),
+            "media requires a single provider connection"
+        );
+        {
+            let mut active = self.session();
+            let current = active
+                .as_mut()
+                .filter(|entry| entry.id == attachment.id && !media.stop.is_cancelled())
+                .ok_or_else(|| anyhow::anyhow!("media admission closed"))?;
+            anyhow::ensure!(!tx.is_closed(), "owned dispatcher closed");
+            current.sender = Some(session.text_sender());
+        }
+        self.drive_session(session, tx, Some(media), attachment)
+            .await
+    }
+
+    // Focused channel-unit fixtures can inject a dispatcher queue; actual
+    // media callers must go through the supervised listener above.
+    #[cfg(test)]
+    async fn run_media_session(
         &self,
         session: Session,
         tx: mpsc::Sender<ChannelMessage>,
@@ -776,7 +932,10 @@ impl SpeechToSpeechChannel {
             session.is_single_connection(),
             "media requires a single provider connection"
         );
-        self.drive_session(session, tx, Some(media)).await
+        let attachment =
+            self.reserve_session(Some(session.text_sender()), Some(media.stop.clone()), None)?;
+        self.drive_session(session, tx, Some(media), attachment)
+            .await
     }
 
     async fn drive_session(
@@ -784,13 +943,9 @@ impl SpeechToSpeechChannel {
         mut session: Session,
         tx: mpsc::Sender<ChannelMessage>,
         mut media: Option<media::AdmittedCallMedia>,
+        attachment: SessionAttachment<'_>,
     ) -> Result<()> {
         let media_stop = media.as_ref().map(|m| m.stop.clone());
-        let attachment = if media_stop.is_some() {
-            self.attach_session_with_media(&session, media_stop.clone())?
-        } else {
-            self.attach_session(&session)?
-        };
         let mut media_ready = false;
         let mut interrupted = false;
         // Acknowledgements enqueued but not yet decided by the driver, with
@@ -810,6 +965,9 @@ impl SpeechToSpeechChannel {
                 }
                 _ = media_cancelled(media_stop.as_ref()) => {
                     break Ok(());
+                }
+                _ = tx.closed(), if media.is_some() => {
+                    break Err(anyhow::anyhow!("owned dispatcher closed"));
                 }
 
                 // The driver decides a refused or discarded acknowledgement
@@ -1101,6 +1259,10 @@ impl SpeechToSpeechChannel {
             let mut guard = self.session();
             match guard.as_mut() {
                 Some(active) => {
+                    let sender = active
+                        .sender
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("media provider not connected"))?;
                     let expected = format!("{}:{}", self.alias, active.id);
                     if let Some(stop) = &active.media_stop {
                         anyhow::ensure!(
@@ -1141,11 +1303,7 @@ impl SpeechToSpeechChannel {
                         );
                         return Ok(());
                     }
-                    Some((
-                        active.sender.clone(),
-                        active.id.clone(),
-                        active.media_stop.clone(),
-                    ))
+                    Some((sender, active.id.clone(), active.media_stop.clone()))
                 }
                 None => None,
             }
@@ -1418,13 +1576,17 @@ impl Channel for SpeechToSpeechChannel {
         self.relay_reply(message).await
     }
 
-    async fn listen(&self, _tx: mpsc::Sender<ChannelMessage>) -> Result<()> {
-        // Inert until the audio-frame transport lands (a later PR): there is no
-        // inbound source to drive yet. Park until the listener supervisor
-        // cancels this task (config reload / shutdown). Returning `Ok(())` here
-        // would make the supervisor treat the channel as an unexpected exit and
-        // restart it in a backoff loop, churning an enabled-but-staged channel.
-        std::future::pending::<()>().await;
+    async fn listen(&self, tx: mpsc::Sender<ChannelMessage>) -> Result<()> {
+        if self.owned_agent.is_some() {
+            // The existing supervisor supplies the exact dispatcher sender;
+            // drop revokes only calls admitted by this listener generation.
+            let _listener = self.attach_owned_listener(tx.clone())?;
+            tx.closed().await;
+        } else {
+            // Configured standalone Gemini aliases remain parked. An owned
+            // transport is explicit; never auto-connect from a legacy alias.
+            std::future::pending::<()>().await;
+        }
         Ok(())
     }
 }
@@ -1506,6 +1668,103 @@ mod tests {
             }))
             .unwrap(),
         );
+    }
+
+    #[tokio::test]
+    async fn owned_media_registered_listener_reserves_before_connect_and_revokes_exact_call() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let ch = Arc::new(SpeechToSpeechChannel::new_owned("desk", "owner").unwrap());
+            let owner = CancellationToken::new();
+            let attempted = std::sync::atomic::AtomicBool::new(false);
+            let (absent, media) = media::admitted_call_media("desk", &owner).unwrap();
+            assert!(!ch.registered_media_ready());
+            assert!(
+                ch.run_registered_media_session(media, || async {
+                    attempted.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Err(SessionError::Closed)
+                })
+                .await
+                .is_err()
+            );
+            assert!(!attempted.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(absent.is_closed());
+
+            let (tx, _rx) = mpsc::channel(1);
+            let listener = {
+                let ch = ch.clone();
+                tokio::spawn(async move { ch.listen(tx).await })
+            };
+            while !ch.registered_media_ready() {
+                tokio::task::yield_now().await;
+            }
+            let (endpoint, media) = media::admitted_call_media("desk", &owner).unwrap();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let driver = {
+                let ch = ch.clone();
+                tokio::spawn(async move {
+                    ch.run_registered_media_session(media, || async {
+                        started.send(()).unwrap();
+                        std::future::pending::<Result<Session, SessionError>>().await
+                    })
+                    .await
+                })
+            };
+            ready.await.unwrap();
+            // Admission is reserved while the first connector is still
+            // pending; a competing caller cannot even invoke its connector.
+            let (competing, media) = media::admitted_call_media("desk", &owner).unwrap();
+            assert!(
+                ch.run_registered_media_session(media, || async {
+                    attempted.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Err(SessionError::Closed)
+                })
+                .await
+                .is_err()
+            );
+            assert!(!attempted.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(competing.is_closed());
+            assert!(!endpoint.is_closed());
+
+            listener.abort();
+            assert!(listener.await.unwrap_err().is_cancelled());
+            assert!(endpoint.is_closed());
+            assert!(!ch.registered_media_ready());
+            // A new listener can start while old teardown is settling, but
+            // only its exact Arc will own a subsequent new call.
+            let (tx, _rx2) = mpsc::channel(1);
+            let replacement = {
+                let ch = ch.clone();
+                tokio::spawn(async move { ch.listen(tx).await })
+            };
+            while !ch.registered_media_ready() {
+                tokio::task::yield_now().await;
+            }
+            driver.await.unwrap().unwrap();
+            let next_owner = CancellationToken::new();
+            let (next_endpoint, media) = media::admitted_call_media("desk", &next_owner).unwrap();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let next_driver = {
+                let ch = ch.clone();
+                tokio::spawn(async move {
+                    ch.run_registered_media_session(media, || async {
+                        started.send(()).unwrap();
+                        std::future::pending::<Result<Session, SessionError>>().await
+                    })
+                    .await
+                })
+            };
+            ready.await.unwrap();
+            assert!(!next_endpoint.is_closed());
+            assert!(ch.registered_media_ready());
+            next_owner.cancel();
+            next_driver.await.unwrap().unwrap();
+            assert!(next_endpoint.is_closed());
+            assert!(ch.registered_media_ready());
+            replacement.abort();
+            assert!(replacement.await.unwrap_err().is_cancelled());
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

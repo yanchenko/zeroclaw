@@ -562,15 +562,22 @@ async fn owned_gemini_media_dispatcher_relays_exact_agent_result() {
         fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"fixture-call","args":{"prompt":"owner-media-fact-841"}}]}}"#.to_vec());
         let sent = fake.sent.clone();
         let config = zeroclaw_config::schema::SpeechToSpeechConfig::default();
-        let session = Session::connect_once_with_transport(ClientConfig {
+        let client_config = ClientConfig {
             model: Model::NativeAudio, api_key: String::new(), proxy: None,
             setup: build_broker_setup(&config, "test broker"), max_reconnect_attempts: Some(0),
-        }, fake).await.unwrap();
+        };
         let owner = tokio_util::sync::CancellationToken::new();
         let (endpoint, media) = admitted_call_media("gemini-media", &owner).unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         let dispatcher = tokio::spawn(run_message_dispatch_loop(rx, router, 1));
-        let driver = tokio::spawn(async move { call.run_media_session(session, tx, media).await });
+        let listener = {
+            let call = call.clone();
+            tokio::spawn(async move { call.listen(tx).await })
+        };
+        while !call.registered_media_ready() { tokio::task::yield_now().await; }
+        let driver = tokio::spawn(async move {
+            call.run_registered_media_session(media, || Session::connect_once_with_transport(client_config, fake)).await
+        });
         loop {
             if sent.lock().unwrap().iter().any(|frame| frame.contains("response-1")) { break; }
             tokio::task::yield_now().await;
@@ -583,6 +590,8 @@ async fn owned_gemini_media_dispatcher_relays_exact_agent_result() {
         }
         owner.cancel();
         driver.await.unwrap().unwrap();
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
         dispatcher.await.unwrap();
         assert!(endpoint.is_closed());
         let calls = provider.calls.lock().unwrap();
