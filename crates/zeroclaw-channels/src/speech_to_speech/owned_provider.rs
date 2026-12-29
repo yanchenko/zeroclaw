@@ -1,0 +1,62 @@
+//! Provider-neutral event and control boundary for one externally admitted
+//! voice generation. The provider driver serializes its own wire transport;
+//! the existing broker owns dispatch, receipt identity, and media lifetime.
+
+use anyhow::Result;
+use async_trait::async_trait;
+use std::{sync::Arc, time::Instant};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub enum OwnedVoiceEvent {
+    Ready,
+    Consult { id: String, prompt: String },
+    Audio(Vec<i16>),
+    Interrupted,
+    TurnComplete,
+    Closed,
+}
+
+/// Implementations share the exact generation cancellation received from
+/// the broker connector. Before actually offering a queued command to the
+/// wire, check owner, deadline and reply cancellation again; never replay.
+/// Success is a completed local write, not remote acknowledgement or hearing.
+#[async_trait]
+pub trait OwnedVoiceControl: Send + Sync {
+    async fn send_pcm(&self, frame: [i16; 320], deadline: Instant) -> Result<()>;
+    async fn send_reply(
+        &self,
+        delegation_id: &str,
+        reply: &str,
+        deadline: Instant,
+        cancellation: Option<CancellationToken>,
+    ) -> Result<()>;
+}
+
+/// The sole bounded event consumer returned by a trusted provider connector.
+/// Producers must seal the generation on overflow, failure or disconnection.
+pub struct OwnedVoiceSession {
+    pub(super) events: mpsc::Receiver<OwnedVoiceEvent>,
+    pub(super) control: Arc<dyn OwnedVoiceControl>,
+    stop: CancellationToken,
+}
+
+impl OwnedVoiceSession {
+    pub fn new(
+        events: mpsc::Receiver<OwnedVoiceEvent>,
+        control: Arc<dyn OwnedVoiceControl>,
+        generation: CancellationToken,
+    ) -> Self {
+        Self {
+            events,
+            control,
+            stop: generation,
+        }
+    }
+}
+
+impl Drop for OwnedVoiceSession {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}

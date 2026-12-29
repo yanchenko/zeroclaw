@@ -34,6 +34,8 @@ pub mod gpt_subscription_rtc;
 #[cfg(test)]
 mod grok_live_contract;
 pub mod media;
+pub mod owned_provider;
+use owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession};
 #[cfg(test)]
 mod voice_wire_json;
 
@@ -280,6 +282,9 @@ enum MediaReceiptStage {
 struct MediaReceipt {
     message: ChannelMessage,
     stage: MediaReceiptStage,
+    // The actual provider delegation correlation; never supplied by an
+    // outbound recipient or by an agent's generated tool arguments.
+    provider_delegation: Option<String>,
 }
 
 impl MediaReceipt {
@@ -294,10 +299,16 @@ impl MediaReceipt {
     }
 }
 
+#[derive(Clone)]
+enum ReplySender {
+    Gemini(ClientTextSender),
+    Native(Arc<dyn OwnedVoiceControl>),
+}
+
 struct ActiveSession {
     id: String,
     // Owned calls reserve a generation before establishing their provider.
-    sender: Option<ClientTextSender>,
+    sender: Option<ReplySender>,
     stop: Arc<Notify>,
     media_stop: Option<CancellationToken>,
     listener_generation: Option<Arc<()>>,
@@ -492,12 +503,12 @@ impl SpeechToSpeechChannel {
     /// Reserve the alias for this exact call. The returned attachment owns
     /// its immutable identity and stop signal, including on task cancellation.
     fn attach_session(&self, session: &Session) -> Result<SessionAttachment<'_>> {
-        self.reserve_session(Some(session.text_sender()), None, None)
+        self.reserve_session(Some(ReplySender::Gemini(session.text_sender())), None, None)
     }
 
     fn reserve_session(
         &self,
-        sender: Option<ClientTextSender>,
+        sender: Option<ReplySender>,
         media_stop: Option<CancellationToken>,
         listener_generation: Option<Arc<()>>,
     ) -> Result<SessionAttachment<'_>> {
@@ -871,23 +882,7 @@ impl SpeechToSpeechChannel {
         C: FnOnce() -> F,
         F: Future<Output = Result<Session, SessionError>>,
     {
-        anyhow::ensure!(
-            self.owned_agent.is_some() && media.alias == self.alias && !media.stop.is_cancelled(),
-            "media admission or alias mismatch"
-        );
-        let (tx, attachment) = {
-            let listener = self.owned_listener();
-            let entry = listener
-                .as_ref()
-                .filter(|entry| !entry.tx.is_closed())
-                .ok_or_else(|| anyhow::anyhow!("owned listener unavailable"))?;
-            let attachment = self.reserve_session(
-                None,
-                Some(media.stop.clone()),
-                Some(entry.generation.clone()),
-            )?;
-            (entry.tx.clone(), attachment)
-        };
+        let (tx, attachment) = self.reserve_owned_media(&media)?;
         // Do not invoke even the connector closure if revocation already won.
         // A connection attempt already offered to the network cannot be recalled.
         let session = tokio::select! {
@@ -911,10 +906,138 @@ impl SpeechToSpeechChannel {
                 .filter(|entry| entry.id == attachment.id && !media.stop.is_cancelled())
                 .ok_or_else(|| anyhow::anyhow!("media admission closed"))?;
             anyhow::ensure!(!tx.is_closed(), "owned dispatcher closed");
-            current.sender = Some(session.text_sender());
+            current.sender = Some(ReplySender::Gemini(session.text_sender()));
         }
         self.drive_session(session, tx, Some(media), attachment)
             .await
+    }
+
+    fn reserve_owned_media(
+        &self,
+        media: &media::AdmittedCallMedia,
+    ) -> Result<(mpsc::Sender<ChannelMessage>, SessionAttachment<'_>)> {
+        anyhow::ensure!(
+            self.owned_agent.is_some() && media.alias == self.alias && !media.stop.is_cancelled(),
+            "media admission or alias mismatch"
+        );
+        {
+            let listener = self.owned_listener();
+            let entry = listener
+                .as_ref()
+                .filter(|entry| !entry.tx.is_closed())
+                .ok_or_else(|| anyhow::anyhow!("owned listener unavailable"))?;
+            let attachment = self.reserve_session(
+                None,
+                Some(media.stop.clone()),
+                Some(entry.generation.clone()),
+            )?;
+            Ok((entry.tx.clone(), attachment))
+        }
+    }
+
+    /// Drive an externally entitled, single-connection provider through
+    /// the same owned listener and exact receipt lifecycle as Gemini. No
+    /// provider callback receives a dispatcher sender or chooses an agent.
+    pub async fn run_registered_owned_provider<C, F>(
+        &self,
+        mut media: media::AdmittedCallMedia,
+        connect: C,
+    ) -> Result<()>
+    where
+        C: FnOnce(CancellationToken) -> F,
+        F: Future<Output = Result<OwnedVoiceSession>>,
+    {
+        let (tx, attachment) = self.reserve_owned_media(&media)?;
+        let stop = media.stop.clone();
+        let mut provider = tokio::select! {
+            biased;
+            _ = attachment.stop.notified() => return Ok(()),
+            _ = stop.cancelled() => return Ok(()),
+            _ = tx.closed() => anyhow::bail!("owned dispatcher closed"),
+            result = tokio::time::timeout(MEDIA_CONNECT_TIMEOUT, async { connect(stop.clone()).await }) =>
+                result.map_err(|_| anyhow::anyhow!("media provider connection timed out"))?
+                    .map_err(|_| anyhow::anyhow!("media provider connection failed"))?,
+        };
+        {
+            let mut active = self.session();
+            let current = active
+                .as_mut()
+                .filter(|a| a.id == attachment.id && !stop.is_cancelled() && !tx.is_closed())
+                .ok_or_else(|| anyhow::anyhow!("media admission closed"))?;
+            current.sender = Some(ReplySender::Native(provider.control.clone()));
+        }
+        let mut ready = false;
+        let mut interrupted = false;
+        // Keep exact IDs for this call even after the reply receipt settles.
+        // A replay must not become a fresh model invocation. 4096 IDs allows
+        // hours of ordinary conversation while bounding adversarial storage.
+        const MAX_DELEGATIONS: usize = 4096;
+        let mut seen = std::collections::HashSet::new();
+        let mut idle = tokio::time::Instant::now() + self.idle_timeout;
+        loop {
+            tokio::select! {
+                biased;
+                _ = attachment.stop.notified() => return Ok(()),
+                _ = stop.cancelled() => return Ok(()),
+                _ = tx.closed() => anyhow::bail!("owned dispatcher closed"),
+                event = provider.events.recv() => {
+                    idle = tokio::time::Instant::now() + self.idle_timeout;
+                    match event {
+                        Some(OwnedVoiceEvent::Ready) if !ready => ready = true,
+                        Some(OwnedVoiceEvent::Consult { id, prompt }) if ready => {
+                            anyhow::ensure!(!id.is_empty() && id.len() <= 512 && !prompt.trim().is_empty() && prompt.len() <= 16_384, "invalid media delegation");
+                            anyhow::ensure!(seen.len() < MAX_DELEGATIONS && seen.insert(id.clone()), "duplicate or excessive media delegation");
+                            let msg = self.consult_message(&attachment.id, &prompt);
+                            {
+                                let mut active = self.session();
+                                let current = active.as_mut().filter(|a| a.id == attachment.id && !stop.is_cancelled())
+                                    .ok_or_else(|| anyhow::anyhow!("media admission closed"))?;
+                                anyhow::ensure!(current.media_receipt.is_none(), "overlapping media delegation");
+                                current.media_receipt = Some(MediaReceipt {
+                                    message: msg.clone(), stage: MediaReceiptStage::Offered,
+                                    provider_delegation: Some(id),
+                                });
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = stop.cancelled() => return Ok(()),
+                                _ = attachment.stop.notified() => return Ok(()),
+                                sent = tx.send(msg) => sent.map_err(|_| anyhow::anyhow!("owned dispatcher closed"))?,
+                            }
+                        }
+                        Some(OwnedVoiceEvent::Audio(samples)) if ready => {
+                            if !interrupted { media.output(&samples)?; }
+                        }
+                        Some(OwnedVoiceEvent::Interrupted) if ready => {
+                            media.interrupt();
+                            interrupted = true;
+                        }
+                        Some(OwnedVoiceEvent::TurnComplete) if ready => {
+                            media.finish_turn()?;
+                            interrupted = false;
+                        }
+                        Some(OwnedVoiceEvent::Closed) | None => anyhow::bail!("media provider closed"),
+                        _ => anyhow::bail!("invalid media provider event"),
+                    }
+                }
+                _ = tokio::time::sleep_until(idle) => anyhow::bail!("media provider idle timeout"),
+                frame = media.capture.recv(), if ready => {
+                    let Some((expires, samples)) = frame else { return Ok(()); };
+                    if std::time::Instant::now() >= expires { continue; }
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => return Ok(()),
+                        _ = attachment.stop.notified() => return Ok(()),
+                        result = tokio::time::timeout_at(expires.into(), provider.control.send_pcm(samples, expires)) => {
+                            match result {
+                                Ok(result) => result?,
+                                Err(_) => anyhow::bail!("media provider capture write unconfirmed"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Focused channel-unit fixtures can inject a dispatcher queue; actual
@@ -934,8 +1057,11 @@ impl SpeechToSpeechChannel {
             session.is_single_connection(),
             "media requires a single provider connection"
         );
-        let attachment =
-            self.reserve_session(Some(session.text_sender()), Some(media.stop.clone()), None)?;
+        let attachment = self.reserve_session(
+            Some(ReplySender::Gemini(session.text_sender())),
+            Some(media.stop.clone()),
+            None,
+        )?;
         self.drive_session(session, tx, Some(media), attachment)
             .await
     }
@@ -1004,6 +1130,7 @@ impl SpeechToSpeechChannel {
                                     current.media_receipt = Some(MediaReceipt {
                                         message: msg.clone(),
                                         stage: MediaReceiptStage::Offered,
+                                        provider_delegation: None,
                                     });
                                 }
                                 let dispatched = tokio::select! {
@@ -1266,6 +1393,7 @@ impl SpeechToSpeechChannel {
                         .clone()
                         .ok_or_else(|| anyhow::anyhow!("media provider not connected"))?;
                     let expected = format!("{}:{}", self.alias, active.id);
+                    let mut provider_delegation = None;
                     if let Some(stop) = &active.media_stop {
                         anyhow::ensure!(
                             !stop.is_cancelled() && message.recipient == expected,
@@ -1282,6 +1410,7 @@ impl SpeechToSpeechChannel {
                             "wrong or stale media delegation"
                         );
                         receipt.stage = MediaReceiptStage::Relaying;
+                        provider_delegation = receipt.provider_delegation.clone();
                     }
                     // An empty recipient means the caller did not route by
                     // reply target at all (internal notices); those still go
@@ -1305,13 +1434,43 @@ impl SpeechToSpeechChannel {
                         );
                         return Ok(());
                     }
-                    Some((sender, active.id.clone(), active.media_stop.clone()))
+                    Some((
+                        sender,
+                        active.id.clone(),
+                        active.media_stop.clone(),
+                        provider_delegation,
+                    ))
                 }
                 None => None,
             }
         };
         match sender {
-            Some((sender, session_id, media_stop)) => {
+            Some((ReplySender::Native(sender), session_id, Some(stop), Some(delegation))) => {
+                let release = stop.clone().drop_guard();
+                let deadline = std::time::Instant::now() + CONTROL_ACK_TIMEOUT;
+                let result = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => anyhow::bail!("media call revoked; reply unconfirmed"),
+                    _ = media_cancelled(message.cancellation_token.as_ref()) =>
+                        anyhow::bail!("media reply cancelled; delivery unconfirmed"),
+                    result = tokio::time::timeout_at(deadline.into(), sender.send_reply(
+                        &delegation, &message.content, deadline, message.cancellation_token.clone()
+                    )) => result.map_err(|_| anyhow::anyhow!("media reply write unconfirmed"))?,
+                };
+                result?;
+                let mut active = self.session();
+                let current = active
+                    .as_mut()
+                    .filter(|a| a.id == session_id && !stop.is_cancelled())
+                    .ok_or_else(|| anyhow::anyhow!("media call revoked; reply unconfirmed"))?;
+                current.media_receipt = None;
+                release.disarm();
+                Ok(())
+            }
+            Some((ReplySender::Native(_), _, _, _)) => {
+                anyhow::bail!("invalid media delegation state")
+            }
+            Some((ReplySender::Gemini(sender), session_id, media_stop, _)) => {
                 // A cancelled relay must not leave a claimed receipt usable.
                 let release = media_stop.clone().map(CancellationToken::drop_guard);
                 // One budget for the whole relay, not just for the write.
