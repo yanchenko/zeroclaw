@@ -15,8 +15,8 @@ use std::{
 };
 use tdlib_native::{
     api::{
-        functions::{GetChat, GetMe, GetUser},
-        types::{Chat, Message, User},
+        functions::{Close, GetChat, GetMe, GetUser},
+        types::{Chat, Message, Ok as TdOk, User},
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply},
 };
@@ -28,7 +28,18 @@ use zeroclaw_channels::telegram_account::{
 
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
 const RECEIVE_TIMEOUT_MS: u16 = 50;
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const RETIRED_TEMP_CAPACITY: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownStatus {
+    /// Both exact Close response and authorizationStateClosed observed.
+    Verified,
+    /// Client had already reported Closed before a Close request was needed.
+    AlreadyClosed,
+    /// No proof of graceful shutdown; no retry.
+    Unknown,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PollOutcome {
@@ -231,7 +242,7 @@ pub struct NativeOwner {
 }
 impl NativeOwner {
     pub fn new(
-        native: Native,
+        mut native: Native,
         client: ClientId,
         channel: Arc<TelegramAccountChannel>,
         enrollment: AccountEnrollment,
@@ -246,9 +257,14 @@ impl NativeOwner {
             native.client_count() == 1,
             "account native owner requires one client"
         );
-        super::OwnerProjection::new(enrollment)?;
-        runtime.block_on(channel.check_transport_enrollment(enrollment))?;
-        runtime.block_on(channel.invalidate_identity())?;
+        let validated = super::OwnerProjection::new(enrollment)
+            .and_then(|_| runtime.block_on(channel.check_transport_enrollment(enrollment)))
+            .and_then(|_| runtime.block_on(channel.invalidate_identity()));
+        if let Err(error) = validated {
+            channel.seal_native_transport();
+            let _ = close_exact_native(&mut native, client, enrollment);
+            return Err(error);
+        }
         Ok(Self {
             native,
             client,
@@ -635,7 +651,89 @@ impl NativeOwner {
             ),
         }
     }
+    /// Consume the sole owner, stop user handoff, seal actor authority, then
+    /// submit Close once and require both exact observations within a bound.
+    /// No auth/content decoding or native retry during shutdown.
+    pub fn shutdown(mut self) -> ShutdownStatus {
+        self.send_sealed = true;
+        self.verified = None;
+        if Handle::try_current().is_ok() {
+            self.channel.seal_native_transport();
+            return ShutdownStatus::Unknown;
+        }
+        if let Some(batch) = self.verification.take() {
+            batch.retire(&mut self.native);
+        }
+        if self.send.is_some() {
+            // Completion may already be unavailable after dispatcher teardown;
+            // Unknown never authorizes retry. Still attempt native Close.
+            let _ = self.finish_send(SubmissionOutcome::Unknown);
+        }
+        self.channel.seal_native_transport();
+        if self.closed {
+            return ShutdownStatus::AlreadyClosed;
+        }
+        close_exact_native(&mut self.native, self.client, self.enrollment)
+    }
 }
+fn close_exact_native(
+    native: &mut Native,
+    client_id: ClientId,
+    enrollment: AccountEnrollment,
+) -> ShutdownStatus {
+    let Some(deadline) = Instant::now().checked_add(SHUTDOWN_TIMEOUT) else {
+        return ShutdownStatus::Unknown;
+    };
+    let mut close = match native.send(client_id, &Close {}) {
+        Ok(pending) => Some(pending),
+        Err(_) => return ShutdownStatus::Unknown,
+    };
+    let mut tracker = ShutdownTracker::default();
+    while Instant::now() < deadline && !tracker.complete() {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        let timeout = u16::try_from(remaining.min(u128::from(RECEIVE_TIMEOUT_MS))).unwrap_or(0);
+        let result = native.receive_projected(timeout, |event| {
+            match event {
+                ProjectedEvent::Reply(reply)
+                    if close.as_ref().is_some_and(|pending| reply.matches(pending)) =>
+                {
+                    let Some(pending) = close.take() else {
+                        return Err(Error::UnexpectedResponse);
+                    };
+                    if reply.kind() != "ok" {
+                        return Err(Error::InvalidResponse);
+                    }
+                    match reply.decode(&pending)? {
+                        TdOk::Ok => tracker.reply_ok(),
+                    }
+                }
+                ProjectedEvent::Update { client, update }
+                    if client == client_id && update.kind() == "updateAuthorizationState" =>
+                {
+                    if classify(&update, enrollment)? == IdentityEvent::Closed {
+                        tracker.closed();
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            break;
+        }
+    }
+    if let Some(pending) = close.take() {
+        native.retire(pending);
+    }
+    if tracker.complete() && Instant::now() < deadline && native.client_count() == 0 {
+        ShutdownStatus::Verified
+    } else {
+        ShutdownStatus::Unknown
+    }
+}
+
 impl Drop for NativeOwner {
     fn drop(&mut self) {
         // Dropping an owner never leaves actor authority active. Native
@@ -685,5 +783,45 @@ mod scheduling_tests {
                 .then_some(PollOutcome::NativeSendStarted))),
             Ok(AfterReceive::Outcome(PollOutcome::NativeSendStarted))
         ));
+    }
+}
+
+#[derive(Default)]
+struct ShutdownTracker {
+    close_reply: bool,
+    closed: bool,
+}
+impl ShutdownTracker {
+    fn reply_ok(&mut self) {
+        self.close_reply = true;
+    }
+    fn closed(&mut self) {
+        self.closed = true;
+    }
+    fn complete(&self) -> bool {
+        self.close_reply && self.closed
+    }
+}
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    #[test]
+    fn graceful_shutdown_requires_both_exact_observations_in_either_order() {
+        for reply_first in [true, false] {
+            let mut tracker = ShutdownTracker::default();
+            assert!(!tracker.complete());
+            if reply_first {
+                tracker.reply_ok();
+            } else {
+                tracker.closed();
+            }
+            assert!(!tracker.complete());
+            if reply_first {
+                tracker.closed();
+            } else {
+                tracker.reply_ok();
+            }
+            assert!(tracker.complete());
+        }
     }
 }

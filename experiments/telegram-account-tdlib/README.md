@@ -45,9 +45,20 @@ intentional text rejection is a separate decision. A repeated Ready event
 does not automatically retry a failed or expired verification. Closed stops
 further polling; dropping the owner seals the actor.
 
-The host must create and own the trusted native library/client on its
-dedicated thread, drive the independent Tokio runtime, and perform explicit
-login and shutdown. NativeOwner now also consumes its sole outbound receiver,
+The explicit programmatic `NativeAccountHost` connects the one-shot account
+registration to the existing channel supervisor and dispatcher, creates the
+trusted caller-supplied native bootstrap on a dedicated thread and drives the
+native owner while the independent async runtime remains active. The caller
+must supply TDLib parameters/authentication bootstrap before the Ready event
+is consumed; this package never supplies credentials or automatic login.
+Local control can query advisory verified identity, prepare a move-only
+consent ticket tied to the exact identity and consent revision, explicitly
+grant with that ticket in one actor command, or revoke Chat consent. Explicit
+local denial also invalidates pending tickets when Chat was already disabled. Shutdown seals actor authority, retires pending work as Unknown,
+submits Close once, and requires the exact Close reply and Closed observation
+in either order within a bound. A client already observed Closed is reported
+separately; timeout or canceled run is not clean shutdown proof. NativeOwner
+also consumes its sole outbound receiver,
 checks exact actor handoff and terminal authority, submits one typed send
 request only after an idle native receive, and correlates same-client local
 pending and final metadata. A queued unrelated event is not an idle receive:
@@ -55,8 +66,8 @@ pending revocation can be processed before any new handoff. Local
 pending/quick ACK is never delivery. A bounded early map and retired temp-ID
 quarantine reject stale, ambiguous or conflicting results; Unknown seals
 send authority without retry. No message bodies or server error messages are
-decoded for outbound correlation. No host activation, native library load,
-real account authentication or voice transport is implemented/tested here. No credentials, live messages, calls, or network
+decoded for outbound correlation. No host activation or native library load has been executed in tests,
+and real account authentication and voice transport remain unimplemented. No credentials, live messages, calls, or network
 during tests. A revocation after successful capture cannot retract already
 projected text, but makes submission fail.
 
@@ -70,6 +81,6 @@ cargo test --locked --manifest-path experiments/telegram-account-tdlib/Cargo.tom
 The owner and typed submission reducer use the same narrow metadata
 predicates. Offline fixtures exercise actor handoff and terminal completion
 and both local/terminal orders; actual native execution awaits a separately
-authorized host test. The next transport step is host startup and graceful
-shutdown. No automatic retry, arbitrary native RPC, Bot API
+authorized host test. The next transport step is explicit authentication bootstrap/host packaging
+and call signaling/media. No automatic retry, arbitrary native RPC, Bot API
 changes, tgcalls or combined distribution.

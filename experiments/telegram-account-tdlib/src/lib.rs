@@ -10,11 +10,15 @@
 //! login, real account execution or native voice is done here.
 mod identity;
 #[cfg(feature = "native-projection")]
+mod native_host;
+#[cfg(feature = "native-projection")]
 mod native_owner;
 mod selective;
 mod send_meta;
 #[cfg(feature = "native-projection")]
-pub use native_owner::{NativeOwner, PollOutcome};
+pub use native_host::{NativeAccountHost, NativeHostControl};
+#[cfg(feature = "native-projection")]
+pub use native_owner::{NativeOwner, PollOutcome, ShutdownStatus};
 #[cfg(feature = "native-projection")]
 pub use selective::capture_projected_text;
 

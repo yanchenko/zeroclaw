@@ -4944,8 +4944,10 @@ dependencies = [
  "tdlib-native",
  "tempfile",
  "tokio",
+ "tokio-util",
  "zeroclaw-api",
  "zeroclaw-channels",
+ "zeroclaw-config",
 ]
 
 [[package]]

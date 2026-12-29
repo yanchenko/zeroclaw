@@ -61,6 +61,12 @@ pub struct ReceiveAuthority(Authority);
 /// Opaque exact verified account identity epoch, independent of local consent revisions.
 #[derive(Clone, Copy)]
 pub struct NativeIdentityEpoch(Authority);
+/// Move-only trusted local consent decision tied to the exact actor authority,
+/// including identity epoch and consent revision at presentation.
+pub struct NativeConsentTicket {
+    authority: Authority,
+    decision_revision: u64,
+}
 
 /// One native receive attempt, minted by the account actor before polling.
 pub struct SelectiveReceiveWindow {
@@ -196,6 +202,9 @@ struct State {
     active: HashMap<String, Active>,
     route: Option<(String, String)>,
     native_registered: bool,
+    // Explicit local denial invalidates presented tickets even if Chat is
+    // already disabled and the generic gate's consent revision is unchanged.
+    native_consent_revision: u64,
     #[cfg(test)]
     returned: usize,
     #[cfg(test)]
@@ -253,6 +262,28 @@ impl State {
         self.gate
             .check_text_meta(window.authority, &meta, now)
             .map_err(|_| anyhow!("account selective metadata denied"))?;
+        Ok(())
+    }
+    fn apply_consent(&mut self, chat: bool, voice: bool) -> Result<()> {
+        self.clear_captures();
+        let now = self.selective_now()?;
+        self.gate
+            .set_consent(chat, voice)
+            .map_err(|_| anyhow!("account consent denied"))?;
+        if chat {
+            let authority = self
+                .gate
+                .capture()
+                .map_err(|_| anyhow!("account authority denied"))?;
+            if !self
+                .selective_grant
+                .is_some_and(|(previous, _)| previous == authority)
+            {
+                self.selective_grant = Some((authority, now));
+            }
+        } else {
+            self.selective_grant = None;
+        }
         Ok(())
     }
     fn expire(&mut self, now: Instant) {
@@ -392,6 +423,7 @@ impl Worker {
                         active: HashMap::new(),
                         route: None,
                         native_registered: false,
+                        native_consent_revision: 0,
                         #[cfg(test)]
                         returned: 0,
                         #[cfg(test)]
@@ -686,28 +718,7 @@ impl TelegramAccountChannel {
         let mut guard = (!chat || !voice).then(|| StopOnDrop::new(self.worker.stop.clone()));
         let result = self
             .worker
-            .call(move |s| {
-                s.clear_captures();
-                let now = s.selective_now()?;
-                s.gate
-                    .set_consent(chat, voice)
-                    .map_err(|_| anyhow!("account consent denied"))?;
-                if chat {
-                    let authority = s
-                        .gate
-                        .capture()
-                        .map_err(|_| anyhow!("account authority denied"))?;
-                    if !s
-                        .selective_grant
-                        .is_some_and(|(previous, _)| previous == authority)
-                    {
-                        s.selective_grant = Some((authority, now));
-                    }
-                } else {
-                    s.selective_grant = None;
-                }
-                Ok(())
-            })
+            .call(move |s| s.apply_consent(chat, voice))
             .await;
         if result.is_ok() {
             if let Some(guard) = guard.as_mut() {
@@ -734,6 +745,85 @@ impl TelegramAccountChannel {
             })
             .await
     }
+    /// Snapshot the exact verified authority for a trusted local consent
+    /// decision; the resulting ticket cannot be rebound to another epoch.
+    pub async fn prepare_native_chat_consent(&self) -> Result<NativeConsentTicket> {
+        self.worker
+            .call(|s| {
+                s.gate
+                    .capture()
+                    .map(|authority| NativeConsentTicket {
+                        authority,
+                        decision_revision: s.native_consent_revision,
+                    })
+                    .map_err(|_| anyhow!("account identity unverified"))
+            })
+            .await
+    }
+    /// Atomically compare the ticket and grant Chat only. A canceled
+    /// authority-changing command must fail closed, a definite stale ticket
+    /// must not revoke an unrelated current identity.
+    pub async fn grant_native_chat_consent(&self, ticket: NativeConsentTicket) -> Result<()> {
+        let mut guard = StopOnDrop::new(self.worker.stop.clone());
+        let result = self
+            .worker
+            .call(move |s| {
+                ensure!(
+                    s.gate
+                        .capture()
+                        .is_ok_and(|current| current == ticket.authority)
+                        && s.native_consent_revision == ticket.decision_revision,
+                    "account native consent ticket stale"
+                );
+                let Some(next) = s.native_consent_revision.checked_add(1) else {
+                    s.selective_grant = None;
+                    s.clear_captures();
+                    s.gate
+                        .invalidate()
+                        .map_err(|_| anyhow!("account authority closed"))?;
+                    return Err(anyhow!("account native consent revision exhausted"));
+                };
+                s.native_consent_revision = next;
+                s.apply_consent(true, false)
+            })
+            .await;
+        guard.disarm();
+        result
+    }
+
+    /// Explicit local denial/revocation also retires pending consent
+    /// presentations while Chat is already disabled.
+    pub async fn revoke_native_chat_consent(&self) -> Result<()> {
+        let mut guard = StopOnDrop::new(self.worker.stop.clone());
+        let result = self
+            .worker
+            .call(|s| {
+                s.native_consent_revision = s
+                    .native_consent_revision
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("account native consent revision exhausted"))?;
+                s.apply_consent(false, false)
+            })
+            .await;
+        if result.is_ok() {
+            guard.disarm();
+        }
+        result
+    }
+
+    /// Trusted local control can distinguish an unverified actor before
+    /// presenting a consent request. Advisory only; never a consent ticket.
+    pub async fn native_identity_available(&self) -> Result<()> {
+        self.worker
+            .call(|s| {
+                s.gate
+                    .capture()
+                    .map(|_| ())
+                    .map_err(|_| anyhow!("account identity unverified"))
+            })
+            .await
+    }
+
     /// Capture at the trusted receive boundary, before handing the update to
     /// any backlog. Never recapture old raw messages after consent changes.
     pub async fn capture_receive_authority(&self) -> Result<ReceiveAuthority> {
@@ -1583,6 +1673,46 @@ mod tests {
                 .await
                 .is_err()
         );
+        channel.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn account_native_chat_consent_ticket_cannot_grant_reauthorized_identity() {
+        let dir = private_test_dir();
+        let (channel, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let identity = || VerifiedIdentity {
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+            ordinary_private: true,
+        };
+        let a = channel.begin_authorization().await.unwrap();
+        channel.verify_native_identity(a, identity()).await.unwrap();
+        let stale = channel.prepare_native_chat_consent().await.unwrap();
+        let b = channel.begin_authorization().await.unwrap();
+        channel.verify_native_identity(b, identity()).await.unwrap();
+        assert!(channel.grant_native_chat_consent(stale).await.is_err());
+        assert!(channel.capture_receive_authority().await.is_err());
+        let pending_denied = channel.prepare_native_chat_consent().await.unwrap();
+        channel.revoke_native_chat_consent().await.unwrap();
+        assert!(
+            channel
+                .grant_native_chat_consent(pending_denied)
+                .await
+                .is_err()
+        );
+        assert!(channel.capture_receive_authority().await.is_err());
+        let current = channel.prepare_native_chat_consent().await.unwrap();
+        channel.grant_native_chat_consent(current).await.unwrap();
+        assert!(channel.capture_receive_authority().await.is_ok());
+        let stale_revision = channel.prepare_native_chat_consent().await.unwrap();
+        channel.set_consent(false, false).await.unwrap();
+        assert!(
+            channel
+                .grant_native_chat_consent(stale_revision)
+                .await
+                .is_err()
+        );
+        assert!(channel.capture_receive_authority().await.is_err());
         channel.close().await.unwrap();
     }
     #[tokio::test]

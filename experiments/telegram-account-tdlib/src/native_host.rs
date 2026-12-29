@@ -1,0 +1,247 @@
+//! Explicit programmatic host for the existing shared dispatcher. The caller
+//! provides the trusted native bootstrap on the dedicated owner thread.
+use super::{NativeOwner, PollOutcome, ShutdownStatus};
+use anyhow::{Result, anyhow, ensure};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use tdlib_native::native::{ClientId, Native};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, oneshot},
+};
+use tokio_util::sync::CancellationToken;
+use zeroclaw_channels::{
+    orchestrator::{NativeAccountRegistration, start_channels_with_native_account},
+    telegram_account::{
+        AccountEnrollment, NativeConsentTicket, OutboundText, SubmissionOutcome,
+        TelegramAccountChannel,
+    },
+};
+use zeroclaw_config::schema::Config;
+
+/// Trusted local consent control, not an agent tool, network interface or
+/// authorization handler. Consent must be provided after exact identity.
+const HOST_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct NativeHostControl {
+    channel: Weak<TelegramAccountChannel>,
+    cancel: CancellationToken,
+}
+impl NativeHostControl {
+    pub async fn prepare_chat_consent(&self) -> Result<NativeConsentTicket> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow!("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.prepare_native_chat_consent().await
+    }
+    /// Grant only the exact verified identity and revision previously
+    /// presented to the trusted local controller.
+    pub async fn grant_chat_consent(&self, ticket: NativeConsentTicket) -> Result<()> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow!("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.grant_native_chat_consent(ticket).await
+    }
+    pub async fn revoke_chat_consent(&self) -> Result<()> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow!("native host absent"))?;
+        channel.revoke_native_chat_consent().await
+    }
+    /// Advisory status only; not authority for a later consent grant.
+    pub async fn identity_available(&self) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
+        match self.channel.upgrade() {
+            Some(channel) => channel.native_identity_available().await.is_ok(),
+            None => false,
+        }
+    }
+    pub fn stop(&self) {
+        if let Some(channel) = self.channel.upgrade() {
+            channel.seal_native_transport();
+        }
+        self.cancel.cancel();
+    }
+}
+
+/// One owned account actor and its one-shot supervisor registration and
+/// outbound receiver. A trusted host must explicitly choose enrollment,
+/// local consent and native bootstrap; default daemon config is untouched.
+pub struct NativeAccountHost {
+    channel: Arc<TelegramAccountChannel>,
+    outbound: mpsc::Receiver<OutboundText>,
+    registration: NativeAccountRegistration,
+    enrollment: AccountEnrollment,
+    cancel: CancellationToken,
+}
+impl NativeAccountHost {
+    pub async fn open(
+        alias: String,
+        agent: String,
+        enrollment: AccountEnrollment,
+        receipt_db: PathBuf,
+    ) -> Result<Self> {
+        let (channel, outbound) =
+            TelegramAccountChannel::open(alias, enrollment, receipt_db).await?;
+        let channel = Arc::new(channel);
+        let registration = NativeAccountRegistration::new(channel.clone(), agent).await?;
+        Ok(Self {
+            channel,
+            outbound,
+            registration,
+            enrollment,
+            cancel: CancellationToken::new(),
+        })
+    }
+    pub fn control(&self) -> NativeHostControl {
+        NativeHostControl {
+            channel: Arc::downgrade(&self.channel),
+            cancel: self.cancel.clone(),
+        }
+    }
+
+    /// Explicit activation. The trusted bootstrap closure executes on the
+    /// dedicated native thread and must return one Native/client created on
+    /// that thread, before consuming its Ready event. It owns native library
+    /// trust, TDLib parameters and authentication bootstrap; this host never
+    /// stores credentials or supplies automatic login. If bootstrap itself
+    /// fails, it is responsible for any partially constructed native client.
+    ///
+    /// The independent async runtime drives actor commands and the existing
+    /// dispatcher. No nested agent or direct model execution path is added.
+    /// Dropping this run cancels and seals authority; it is not proof of
+    /// graceful native shutdown. A completed run reports exact Close status.
+    pub async fn run<F>(self, config: Config, bootstrap: F) -> Result<ShutdownStatus>
+    where
+        F: FnOnce() -> Result<(Native, ClientId)> + Send + 'static,
+    {
+        let Self {
+            channel,
+            outbound,
+            registration,
+            enrollment,
+            cancel,
+        } = self;
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let runtime = Handle::current();
+        let native_cancel = cancel.clone();
+        let native_channel = channel.clone();
+        let (done_tx, mut done_rx) = oneshot::channel::<Result<ShutdownStatus>>();
+        let thread = std::thread::Builder::new()
+            .name("telegram-native-owner".into())
+            .spawn(move || {
+                let result = (|| -> Result<ShutdownStatus> {
+                    if native_cancel.is_cancelled() {
+                        return Err(anyhow!("native host cancelled before bootstrap"));
+                    }
+                    let (native, client) = bootstrap()?;
+                    let mut owner = NativeOwner::new(
+                        native,
+                        client,
+                        native_channel.clone(),
+                        enrollment,
+                        runtime,
+                        outbound,
+                    )?;
+                    let mut failure = None;
+                    while !native_cancel.is_cancelled() {
+                        match owner.poll_once() {
+                            Ok(PollOutcome::Closed) => break,
+                            Ok(PollOutcome::NativeSendFinished(SubmissionOutcome::Unknown)) => {
+                                failure = Some(anyhow!("native account send outcome unknown"));
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                failure = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    let status = owner.shutdown();
+                    if let Some(error) = failure {
+                        return Err(error);
+                    }
+                    ensure!(
+                        status != ShutdownStatus::Unknown,
+                        "native account shutdown unverified"
+                    );
+                    Ok(status)
+                })();
+                native_channel.seal_native_transport();
+                native_cancel.cancel();
+                let _ = done_tx.send(result);
+            })?;
+
+        // Run the same existing dispatcher and join both lifecycles. The
+        // native thread signals after bounded Close; the async executor is
+        // never blocked waiting for a thread which needs its actor tasks.
+        let supervisor = start_channels_with_native_account(config, registration, cancel.clone());
+        tokio::pin!(supervisor);
+        let (dispatch, native) = tokio::select! {
+            result = &mut supervisor => {
+                cancel.cancel();
+                channel.seal_native_transport();
+                let native = tokio::time::timeout(HOST_STOP_TIMEOUT, done_rx).await
+                    .map_err(|_| anyhow!("native owner shutdown timed out; no close proof"))?;
+                (result, native)
+            }
+            result = &mut done_rx => {
+                cancel.cancel();
+                let dispatch = tokio::time::timeout(HOST_STOP_TIMEOUT, &mut supervisor).await
+                    .map_err(|_| anyhow!("native account dispatcher shutdown timed out"))?;
+                (dispatch, result)
+            }
+        };
+        let joined = tokio::task::spawn_blocking(move || thread.join()).await;
+        channel.seal_native_transport();
+        let actor_closed = channel.close().await;
+        ensure!(matches!(joined, Ok(Ok(()))), "native owner thread failed");
+        dispatch?;
+        actor_closed?;
+        native.map_err(|_| anyhow!("native owner exited without shutdown result"))?
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    #[tokio::test]
+    async fn explicit_host_has_no_consent_or_native_bootstrap_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let host = NativeAccountHost::open(
+            "private".into(),
+            "agent".into(),
+            AccountEnrollment {
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+            },
+            dir.path().join("receipt.sqlite"),
+        )
+        .await
+        .unwrap();
+        let control = host.control();
+        assert!(!control.identity_available().await);
+        assert!(control.prepare_chat_consent().await.is_err());
+        control.stop();
+        assert!(host.cancel.is_cancelled());
+        let channel = host.channel.clone();
+        drop(host);
+        assert!(channel.capture_receive_authority().await.is_err());
+        channel.close().await.unwrap();
+    }
+}
