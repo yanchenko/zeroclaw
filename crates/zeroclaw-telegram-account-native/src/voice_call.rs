@@ -2,7 +2,7 @@
 use super::call_wire::{
     self, CallHeader, CallHeaderEnvelope, ReadyEnvelope, SignalEnvelope, SignalHeader, VoiceReady,
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -180,7 +180,7 @@ impl VoiceTransport {
         let creation = self
             .creating
             .as_ref()
-            .ok_or_else(|| anyhow!("outgoing creation absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("outgoing creation absent"))?;
         ensure!(
             creation.pending.is_none()
                 && creation.local_id == Some(header.id)
@@ -193,7 +193,7 @@ impl VoiceTransport {
             &creation.lease,
             header
                 .owner_id()
-                .ok_or_else(|| anyhow!("outgoing peer absent"))?,
+                .ok_or_else(|| anyhow::Error::msg("outgoing peer absent"))?,
             header.id,
             header.unique_id.0,
             creation.deadline,
@@ -201,7 +201,7 @@ impl VoiceTransport {
         let creation = self
             .creating
             .take()
-            .ok_or_else(|| anyhow!("outgoing creation absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("outgoing creation absent"))?;
         self.active = Some(ActiveCall {
             client: creation.client,
             identity: creation.identity,
@@ -454,7 +454,7 @@ impl VoiceTransport {
                         observed,
                         header
                             .owner_id()
-                            .ok_or_else(|| anyhow!("account call peer invalid"))?,
+                            .ok_or_else(|| anyhow::Error::msg("account call peer invalid"))?,
                         header.id,
                         header.unique_id.0,
                     ),
@@ -541,7 +541,7 @@ impl VoiceTransport {
         if let Some((client, call_id, unique_id, outgoing)) = target {
             let deadline = Instant::now()
                 .checked_add(CLOSE_TIMEOUT)
-                .ok_or_else(|| anyhow!("call close deadline overflow"))?;
+                .ok_or_else(|| anyhow::Error::msg("call close deadline overflow"))?;
             self.closing = Some(Closing {
                 client,
                 call_id,
@@ -578,7 +578,7 @@ impl VoiceTransport {
         }
         let deadline = Instant::now()
             .checked_add(HANDSHAKE_TIMEOUT)
-            .ok_or_else(|| anyhow!("outgoing call deadline overflow"))?
+            .ok_or_else(|| anyhow::Error::msg("outgoing call deadline overflow"))?
             .min(lease.deadline());
         let request = CreateCall {
             user_id: super::id(lease.peer_id())?,
@@ -646,7 +646,7 @@ impl VoiceTransport {
             }
             let deadline = Instant::now()
                 .checked_add(HANDSHAKE_TIMEOUT)
-                .ok_or_else(|| anyhow!("call deadline overflow"))?;
+                .ok_or_else(|| anyhow::Error::msg("call deadline overflow"))?;
             if !self.factory.is_ready() || lease.cancellation().is_cancelled() {
                 let _ = runtime.block_on(channel.stop_native_call(lease.authority()));
                 return Ok(());
@@ -846,7 +846,7 @@ impl VoiceTransport {
     ) -> Result<()> {
         let deadline = Instant::now()
             .checked_add(CLOSE_TIMEOUT)
-            .ok_or_else(|| anyhow!("call close deadline overflow"))?;
+            .ok_or_else(|| anyhow::Error::msg("call close deadline overflow"))?;
         match native.send(
             client,
             &DiscardCall {

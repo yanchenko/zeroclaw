@@ -11890,8 +11890,8 @@ impl Channel for TelegramChannel {
             .send_without_url()
             .await
             .map_err(|_| {
-                anyhow::anyhow!(telegram_cli_string(
-                    "channel-telegram-poll-delivery-unconfirmed"
+                anyhow::Error::msg(telegram_cli_string(
+                    "channel-telegram-poll-delivery-unconfirmed",
                 ))
             })?;
         anyhow::ensure!(
@@ -11903,8 +11903,8 @@ impl Channel for TelegramChannel {
                 .json_without_token(&self.bot_token)
                 .await
                 .map_err(|_| {
-                    anyhow::anyhow!(telegram_cli_string(
-                        "channel-telegram-poll-response-invalid"
+                    anyhow::Error::msg(telegram_cli_string(
+                        "channel-telegram-poll-response-invalid",
                     ))
                 })?;
         anyhow::ensure!(

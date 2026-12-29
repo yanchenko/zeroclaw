@@ -1,1 +1,5 @@
-{}
+{
+  "tdlib-native-0.1.0": "sha256-5PRm3pJv6jzZMp7wxmlYvyUM/OgMsmV6+YVq8rCl+5k=",
+  "tgcalls-native-0.1.0": "sha256-L2qyxVlkC7iucAWq3kpeRRuvqGbW20Swt/3WWioZKpA=",
+  "tgcalls-native-sys-0.1.0": "sha256-L2qyxVlkC7iucAWq3kpeRRuvqGbW20Swt/3WWioZKpA="
+}

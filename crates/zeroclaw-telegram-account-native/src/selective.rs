@@ -1,5 +1,5 @@
 //! Shared narrow inbound metadata predicates and test-only authority composition.
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, de::IgnoredAny};
 #[cfg(test)]
 use std::time::Instant;
@@ -199,13 +199,13 @@ impl ProjectionSource for SyntheticProjection<'_> {
     fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
         // No serde error includes raw payload in our boundary error.
         serde_json::from_str::<Envelope>(self.0)
-            .map_err(|_| anyhow!("account metadata malformed"))?
+            .map_err(|_| anyhow::Error::msg("account metadata malformed"))?
             .validate(enrolled, now_secs)
     }
     fn body(&self) -> Result<String> {
         serde_json::from_str::<BodyEnvelope>(self.0)
             .map(|body| body.message.content.text.text)
-            .map_err(|_| anyhow!("account text malformed"))
+            .map_err(|_| anyhow::Error::msg("account text malformed"))
     }
 }
 pub(super) fn synthetic_text(
@@ -213,8 +213,8 @@ pub(super) fn synthetic_text(
     enrolled: AccountEnrollment,
     now_secs: u64,
 ) -> Result<TextUpdate> {
-    let wire =
-        serde_json::to_string(update).map_err(|_| anyhow!("synthetic account update malformed"))?;
+    let wire = serde_json::to_string(update)
+        .map_err(|_| anyhow::Error::msg("synthetic account update malformed"))?;
     let source = SyntheticProjection(&wire);
     source
         .header(enrolled, now_secs)?
@@ -248,8 +248,8 @@ fn project_authorized<S: ProjectionSource, A>(
             && Instant::now() < window.deadline,
         "account receive window denied"
     );
-    let authority =
-        capture(window.epoch, header).ok_or_else(|| anyhow!("account receive authority denied"))?;
+    let authority = capture(window.epoch, header)
+        .ok_or_else(|| anyhow::Error::msg("account receive authority denied"))?;
     ensure!(Instant::now() < window.deadline, "account receive deadline");
     let update = header.into_text(enrolled, source.body()?)?;
     Ok((authority, update))
@@ -371,7 +371,8 @@ mod tests {
     impl ProjectionSource for FakeProjection {
         fn header(&self, _: AccountEnrollment, _: u64) -> Result<MessageHeader> {
             self.header_calls.set(self.header_calls.get() + 1);
-            self.header.ok_or_else(|| anyhow!("unsafe metadata"))
+            self.header
+                .ok_or_else(|| anyhow::Error::msg("unsafe metadata"))
         }
         fn body(&self) -> Result<String> {
             self.body_calls.set(self.body_calls.get() + 1);

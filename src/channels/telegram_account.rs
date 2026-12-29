@@ -1,6 +1,6 @@
 //! Explicit local foreground activation; never auto-loaded by the daemon.
 use crate::{cli_input::SecretInput, config::Config};
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     terminal,
@@ -49,7 +49,7 @@ impl Activation {
             .telegram_account
             .get(alias)
             .filter(|profile| profile.enabled)
-            .ok_or_else(|| anyhow!(text("cli-telegram-account-profile-invalid")))?;
+            .ok_or_else(|| anyhow::Error::msg(text("cli-telegram-account-profile-invalid")))?;
         const MAX_ID: u64 = (1 << 53) - 1;
         ensure!(
             profile.account_generation != 0
@@ -80,7 +80,9 @@ impl Activation {
                                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
                     })
                     .map(str::to_owned)
-                    .ok_or_else(|| anyhow!(text("cli-telegram-account-voice-profile-invalid")))
+                    .ok_or_else(|| {
+                        anyhow::Error::msg(text("cli-telegram-account-voice-profile-invalid"))
+                    })
             })
             .transpose()?;
         if let Some(voice_alias) = &voice_alias {
@@ -109,7 +111,8 @@ impl Activation {
                 }
             }
         }
-        let agent = owner.ok_or_else(|| anyhow!(text("cli-telegram-account-owner-invalid")))?;
+        let agent =
+            owner.ok_or_else(|| anyhow::Error::msg(text("cli-telegram-account-owner-invalid")))?;
         if let Some(alias) = &voice_alias {
             let key = format!("speech_to_speech.{alias}");
             let key = key.as_str();

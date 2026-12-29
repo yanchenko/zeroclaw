@@ -1,7 +1,7 @@
 //! Dedicated native-thread bootstrap for one local TDLib database.
 //! Existing-session mode never requests login; explicit local login uses typed prompts.
 use super::{identity::updates::authorization_kind, native_owner::close_exact_native};
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
@@ -46,7 +46,7 @@ impl LoginPrompt {
     pub fn respond(self, value: Zeroizing<String>) -> Result<()> {
         self.answer
             .try_send(value)
-            .map_err(|_| anyhow!("native login prompt no longer active"))
+            .map_err(|_| anyhow::Error::msg("native login prompt no longer active"))
     }
 }
 struct PendingInput {
@@ -67,7 +67,7 @@ impl PendingInput {
         let (answer, receiver) = mpsc::sync_channel(1);
         prompts
             .try_send(LoginPrompt { kind, answer })
-            .map_err(|_| anyhow!("native login local input unavailable"))?;
+            .map_err(|_| anyhow::Error::msg("native login local input unavailable"))?;
         Ok(Self { kind, receiver })
     }
     /// The native owner invokes this only after an idle receive, so a queued
@@ -204,7 +204,7 @@ impl ExistingSessionParameters {
         let directory = self
             .database
             .to_str()
-            .ok_or_else(|| anyhow!("native session path must be UTF-8"))?
+            .ok_or_else(|| anyhow::Error::msg("native session path must be UTF-8"))?
             .to_owned();
         let mut request = SetTdlibParameters {
             use_test_dc: false,
@@ -375,7 +375,7 @@ pub(super) unsafe fn authenticate_local(
             } else {
                 BOOTSTRAP_TIMEOUT
             })
-            .ok_or_else(|| anyhow!("native bootstrap deadline overflow"))?;
+            .ok_or_else(|| anyhow::Error::msg("native bootstrap deadline overflow"))?;
         while Instant::now() < deadline {
             ensure!(!cancel.is_cancelled(), "native bootstrap cancelled");
             let event = native.receive_projected(50, |event| {
@@ -432,7 +432,7 @@ pub(super) unsafe fn authenticate_local(
                 }
                 Step::Prompt(kind) => {
                     let sender = prompts.as_ref().ok_or_else(|| {
-                        anyhow!("native database is not an authenticated session")
+                        anyhow::Error::msg("native database is not an authenticated session")
                     })?;
                     ensure!(
                         input.is_none() && pending.is_none(),

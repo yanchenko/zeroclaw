@@ -1,6 +1,6 @@
 //! Explicit local tgcalls adapter. No native shim download or default link.
 use super::{VoiceEngine, VoiceEngineFactory, VoiceReady, call_wire::VOICE_VERSION};
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use std::{
     num::NonZeroU64,
     path::PathBuf,
@@ -32,7 +32,7 @@ fn capture_deadline(pop_started: Instant, queue_age: Duration) -> Result<Instant
     CAPTURE_FRESHNESS
         .checked_sub(queue_age)
         .and_then(|remaining| pop_started.checked_add(remaining))
-        .ok_or_else(|| anyhow!("native capture freshness invalid"))
+        .ok_or_else(|| anyhow::Error::msg("native capture freshness invalid"))
 }
 
 /// Try-lock contention is not evidence of an interruption. A definite
@@ -201,7 +201,7 @@ pub(super) fn registered_gemini_voice(
                 api_key: profile
                     .api_key
                     .clone()
-                    .ok_or_else(|| anyhow!("Gemini key absent"))?,
+                    .ok_or_else(|| anyhow::Error::msg("Gemini key absent"))?,
                 proxy: None,
                 setup,
                 max_reconnect_attempts: Some(0),
@@ -276,7 +276,7 @@ pub(super) fn registered_grok_voice(
             // Start one fixed active-provider lifetime at exact Ready.
             let deadline = Instant::now()
                 .checked_add(GROK_SESSION_CAP)
-                .ok_or_else(|| anyhow!("native Grok session deadline overflow"))?;
+                .ok_or_else(|| anyhow::Error::msg("native Grok session deadline overflow"))?;
             let (endpoint, media) = admitted_call_media(alias.clone(), &lease.cancellation())?;
             let broker = broker.clone();
             let auth = auth.clone();
@@ -295,10 +295,12 @@ pub(super) fn registered_grok_voice(
                                 deadline.into(),
                             )
                             .await
-                            .map_err(|_| anyhow!("Grok subscription voice unavailable"))?;
-                            session
-                                .into_owned(deadline)
-                                .map_err(|_| anyhow!("Grok subscription voice unavailable"))
+                            .map_err(|_| {
+                                anyhow::Error::msg("Grok subscription voice unavailable")
+                            })?;
+                            session.into_owned(deadline).map_err(|_| {
+                                anyhow::Error::msg("Grok subscription voice unavailable")
+                            })
                         })
                         .await;
                 });
@@ -325,7 +327,7 @@ impl TxProgress {
         );
         self.accepted = sequence;
         NonZeroU64::new(sequence)
-            .ok_or_else(|| anyhow!("native playback acceptance sequence invalid"))
+            .ok_or_else(|| anyhow::Error::msg("native playback acceptance sequence invalid"))
     }
     fn observe(&mut self, consumed: u64) -> Result<()> {
         ensure!(
@@ -409,7 +411,7 @@ impl TgCallsEngine {
             let (_, receipt) = self
                 .pending_consumption
                 .take()
-                .ok_or_else(|| anyhow!("native playback fence absent"))?;
+                .ok_or_else(|| anyhow::Error::msg("native playback fence absent"))?;
             ensure!(
                 self.port.confirm_playback(receipt, consumed),
                 "native playback fence retired or lost"
@@ -457,11 +459,11 @@ impl VoiceEngine for TgCallsEngine {
         let missed = now.saturating_duration_since(self.next) >= FRAME;
         self.next = (if missed { now } else { self.next })
             .checked_add(FRAME)
-            .ok_or_else(|| anyhow!("native voice tick overflow"))?;
+            .ok_or_else(|| anyhow::Error::msg("native voice tick overflow"))?;
         self.tick = self
             .tick
             .checked_add(if missed { 2 } else { 1 })
-            .ok_or_else(|| anyhow!("native voice sequence exhausted"))?;
+            .ok_or_else(|| anyhow::Error::msg("native voice sequence exhausted"))?;
         if missed {
             // Delayed playout cannot be repaired or caught up with native
             // queues, even when capture age can be checked. Stop conservatively.

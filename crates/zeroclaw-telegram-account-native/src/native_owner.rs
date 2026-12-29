@@ -8,7 +8,7 @@ use super::{
     send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
     voice_call::{CallEvent, VoiceEngineFactory, VoiceTransport},
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use std::{
     collections::BTreeSet,
     sync::Arc,
@@ -337,7 +337,7 @@ impl NativeOwner {
         let ticket = self.runtime.block_on(self.channel.begin_authorization())?;
         let deadline = Instant::now()
             .checked_add(IDENTITY_TIMEOUT)
-            .ok_or_else(|| anyhow!("account identity deadline overflow"))?;
+            .ok_or_else(|| anyhow::Error::msg("account identity deadline overflow"))?;
         self.verification = Some(Verification {
             ticket,
             deadline,
@@ -352,7 +352,7 @@ impl NativeOwner {
             let v = self
                 .verification
                 .as_mut()
-                .ok_or_else(|| anyhow!("account verification absent"))?;
+                .ok_or_else(|| anyhow::Error::msg("account verification absent"))?;
             v.me = Some(self.native.send(self.client, &GetMe {})?);
             v.owner = Some(self.native.send(
                 self.client,
@@ -378,7 +378,7 @@ impl NativeOwner {
         let mut send = self
             .send
             .take()
-            .ok_or_else(|| anyhow!("native send absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native send absent"))?;
         if let Some(pending) = send.pending.take() {
             self.native.retire(pending);
         }
@@ -475,7 +475,7 @@ impl NativeOwner {
             claim.complete(SubmissionOutcome::Unknown);
             self.send_sealed = true;
             self.channel.seal_native_transport();
-            return Err(anyhow!("native sending ID exhausted"));
+            return Err(anyhow::Error::msg("native sending ID exhausted"));
         };
         self.next_sending_id = sending_id;
         let mut submission = match PreparedSend::new(self.enrollment, claim, sending_id) {
@@ -489,7 +489,7 @@ impl NativeOwner {
         let Some(request) = submission.take_request() else {
             self.send_sealed = true;
             self.channel.seal_native_transport();
-            return Err(anyhow!("native send request absent"));
+            return Err(anyhow::Error::msg("native send request absent"));
         };
         if self
             .runtime
@@ -736,7 +736,7 @@ impl NativeOwner {
                 let batch = self
                     .verification
                     .take()
-                    .ok_or_else(|| anyhow!("identity verification absent"))?;
+                    .ok_or_else(|| anyhow::Error::msg("identity verification absent"))?;
                 if Instant::now() >= batch.deadline || !batch.ready() {
                     batch.retire(&mut self.native);
                     self.revoke()?;

@@ -17054,7 +17054,7 @@ impl NativeAccountRegistration {
                 profile
                     .eligible_grok_live_profile()
                     .ok_or_else(|| {
-                        anyhow::anyhow!("eligible named Grok subscription profile required")
+                        anyhow::Error::msg("eligible named Grok subscription profile required")
                     })?
                     .to_owned(),
             ),
@@ -17135,7 +17135,7 @@ impl NativeAccountRegistration {
             let (backend, subscription) = self
                 .voice_backend
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("native account voice backend absent"))?;
+                .ok_or_else(|| anyhow::Error::msg("native account voice backend absent"))?;
             anyhow::ensure!(
                 config
                     .channels
@@ -17239,7 +17239,7 @@ impl NativeAccountRegistration {
     ) -> Result<()> {
         let ctx = agent_ctxs
             .get(&self.agent)
-            .ok_or_else(|| anyhow::anyhow!("native account owner agent absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native account owner agent absent"))?;
         let key = self.key();
         let exact: Arc<dyn Channel> = self.channel.clone();
         anyhow::ensure!(
@@ -20626,7 +20626,10 @@ pub async fn start_channels_with_native_account(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the existing supervised startup services and optional native registration are explicit inputs"
+)]
 async fn start_channels_with_registration(
     authority: zeroclaw_runtime::LiveConfigAuthority,
     canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
@@ -21531,7 +21534,7 @@ async fn start_channels_with_registration(
         let (_, owner) = conversation_owners
             .iter()
             .find(|(alias, _)| alias == &registration.agent)
-            .ok_or_else(|| anyhow::anyhow!("native account conversation owner absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native account conversation owner absent"))?;
         let exact: Arc<dyn ConversationBindingOwner> = owner.clone();
         voice.bind_prior_conversation(
             Arc::downgrade(&exact),

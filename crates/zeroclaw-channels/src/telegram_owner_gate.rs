@@ -67,15 +67,8 @@ pub(crate) struct MessageMeta {
 
 /// Move-only admission; dropping it does not remove the durable receipt.
 pub(crate) struct AdmittedText {
-    key: ReceiptKey,
     authority: Authority,
     text: String,
-}
-
-impl AdmittedText {
-    pub(crate) fn key(&self) -> ReceiptKey {
-        self.key
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,7 +351,6 @@ impl<S: ReceiptStore> OwnerGate<S> {
         }
         match self.store.insert_if_absent(key) {
             Ok(true) => Ok(AdmittedText {
-                key,
                 authority: captured,
                 text,
             }),
@@ -600,7 +592,11 @@ mod tests {
         let mut g = gate();
         let cap = g.capture().unwrap();
         let admitted = g.admit_text(cap, &meta(), 101, "owner".into()).unwrap();
-        assert_eq!(admitted.key().message_id, 7);
+        assert!(g.store.rows.contains(&ReceiptKey {
+            account_generation: 1,
+            chat_id: 42,
+            message_id: 7,
+        }));
         g.set_consent(false, true).unwrap();
         g.set_consent(true, true).unwrap();
         assert!(matches!(g.bind_text(admitted), Err(Denied::StaleAuthority)));

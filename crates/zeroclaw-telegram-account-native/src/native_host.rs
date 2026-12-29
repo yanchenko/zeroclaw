@@ -5,7 +5,7 @@ use super::{
     VoiceEngineFactory,
     authenticated_bootstrap::{AuthenticatedNative, authenticate_local},
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use std::{
     path::PathBuf,
     sync::{Arc, Weak},
@@ -40,7 +40,7 @@ impl NativeHostControl {
         let channel = self
             .channel
             .upgrade()
-            .ok_or_else(|| anyhow!("native host absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         ensure!(!self.cancel.is_cancelled(), "native host stopped");
         channel.prepare_native_chat_consent().await
     }
@@ -50,7 +50,7 @@ impl NativeHostControl {
         let channel = self
             .channel
             .upgrade()
-            .ok_or_else(|| anyhow!("native host absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         ensure!(!self.cancel.is_cancelled(), "native host stopped");
         channel.grant_native_chat_consent(ticket).await
     }
@@ -58,14 +58,14 @@ impl NativeHostControl {
         let channel = self
             .channel
             .upgrade()
-            .ok_or_else(|| anyhow!("native host absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         channel.revoke_native_chat_consent().await
     }
     pub async fn prepare_voice_consent(&self) -> Result<NativeConsentTicket> {
         let channel = self
             .channel
             .upgrade()
-            .ok_or_else(|| anyhow!("native host absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         ensure!(!self.cancel.is_cancelled(), "native host stopped");
         channel.prepare_native_voice_consent().await
     }
@@ -73,7 +73,7 @@ impl NativeHostControl {
         let channel = self
             .channel
             .upgrade()
-            .ok_or_else(|| anyhow!("native host absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         ensure!(!self.cancel.is_cancelled(), "native host stopped");
         channel.grant_native_voice_consent(ticket).await
     }
@@ -81,14 +81,14 @@ impl NativeHostControl {
         let channel = self
             .channel
             .upgrade()
-            .ok_or_else(|| anyhow!("native host absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         channel.revoke_native_voice_consent().await
     }
     pub async fn incoming_call(&self) -> Result<Option<NativeIncomingCallOffer>> {
         let channel = self
             .channel
             .upgrade()
-            .ok_or_else(|| anyhow!("native host absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         ensure!(!self.cancel.is_cancelled(), "native host stopped");
         channel.prepare_native_incoming_call().await
     }
@@ -96,7 +96,7 @@ impl NativeHostControl {
         let channel = self
             .channel
             .upgrade()
-            .ok_or_else(|| anyhow!("native host absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         ensure!(!self.cancel.is_cancelled(), "native host stopped");
         channel.accept_native_incoming_call(offer).await
     }
@@ -104,14 +104,14 @@ impl NativeHostControl {
         let channel = self
             .channel
             .upgrade()
-            .ok_or_else(|| anyhow!("native host absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         channel.decline_native_incoming_call(offer).await
     }
     pub async fn prepare_outgoing_call(&self) -> Result<NativeOutgoingCallOffer> {
         let channel = self
             .channel
             .upgrade()
-            .ok_or_else(|| anyhow!("native host absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         ensure!(!self.cancel.is_cancelled(), "native host stopped");
         channel.prepare_native_outgoing_call().await
     }
@@ -119,7 +119,7 @@ impl NativeHostControl {
         let channel = self
             .channel
             .upgrade()
-            .ok_or_else(|| anyhow!("native host absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         ensure!(!self.cancel.is_cancelled(), "native host stopped");
         channel.approve_native_outgoing_call(offer).await
     }
@@ -127,7 +127,7 @@ impl NativeHostControl {
         let channel = self
             .channel
             .upgrade()
-            .ok_or_else(|| anyhow!("native host absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         channel.decline_native_outgoing_call(offer).await
     }
 
@@ -223,7 +223,7 @@ impl NativeAccountHost {
             .speech_to_speech
             .get(alias)
             .filter(|profile| profile.enabled && profile.model_kind == ModelKind::NativeAudio)
-            .ok_or_else(|| anyhow!("explicit enabled native audio profile required"))?
+            .ok_or_else(|| anyhow::Error::msg("explicit enabled native audio profile required"))?
             .clone();
         let (url, grok_profile) = match profile.backend {
             SpeechBackend::GeminiLive => {
@@ -244,7 +244,9 @@ impl NativeAccountHost {
                 );
                 let name = profile
                     .eligible_grok_live_profile()
-                    .ok_or_else(|| anyhow!("eligible named Grok subscription profile required"))?
+                    .ok_or_else(|| {
+                        anyhow::Error::msg("eligible named Grok subscription profile required")
+                    })?
                     .to_owned();
                 ("wss://api.grok.com/", Some(name))
             }
@@ -433,7 +435,7 @@ impl NativeAccountHost {
             .spawn(move || {
                 let result = (|| -> Result<ShutdownStatus> {
                     if native_cancel.is_cancelled() {
-                        return Err(anyhow!("native host cancelled before bootstrap"));
+                        return Err(anyhow::Error::msg("native host cancelled before bootstrap"));
                     }
                     let mut owner = match bootstrap(&native_cancel)? {
                         NativeActivation::AwaitReady(native, client) => NativeOwner::new(
@@ -462,7 +464,8 @@ impl NativeAccountHost {
                         match owner.poll_once() {
                             Ok(PollOutcome::Closed) => break,
                             Ok(PollOutcome::NativeSendFinished(SubmissionOutcome::Unknown)) => {
-                                failure = Some(anyhow!("native account send outcome unknown"));
+                                failure =
+                                    Some(anyhow::Error::msg("native account send outcome unknown"));
                                 break;
                             }
                             Ok(_) => {}
@@ -497,13 +500,13 @@ impl NativeAccountHost {
                 cancel.cancel();
                 channel.seal_native_transport();
                 let native = tokio::time::timeout(HOST_STOP_TIMEOUT, done_rx).await
-                    .map_err(|_| anyhow!("native owner shutdown timed out; no close proof"))?;
+                    .map_err(|_| anyhow::Error::msg("native owner shutdown timed out; no close proof"))?;
                 (result, native)
             }
             result = &mut done_rx => {
                 cancel.cancel();
                 let dispatch = tokio::time::timeout(HOST_STOP_TIMEOUT, &mut supervisor).await
-                    .map_err(|_| anyhow!("native account dispatcher shutdown timed out"))?;
+                    .map_err(|_| anyhow::Error::msg("native account dispatcher shutdown timed out"))?;
                 (dispatch, result)
             }
         };
@@ -513,7 +516,7 @@ impl NativeAccountHost {
         ensure!(matches!(joined, Ok(Ok(()))), "native owner thread failed");
         dispatch?;
         actor_closed?;
-        native.map_err(|_| anyhow!("native owner exited without shutdown result"))?
+        native.map_err(|_| anyhow::Error::msg("native owner exited without shutdown result"))?
     }
 }
 

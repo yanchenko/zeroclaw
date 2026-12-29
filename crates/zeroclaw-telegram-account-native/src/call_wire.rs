@@ -319,10 +319,10 @@ fn map_servers(input: Vec<Server>) -> Result<Vec<VoiceServer>> {
                         .peer_tag
                         .as_ref()
                         .filter(|tag| tag.0.len() == 16)
-                        .ok_or_else(|| anyhow::anyhow!("invalid reflector peer tag"))?;
+                        .ok_or_else(|| anyhow::Error::msg("invalid reflector peer tag"))?;
                     let position = reflector_ids
                         .binary_search(&s.id.0)
-                        .map_err(|_| anyhow::anyhow!("reflector ID absent"))?;
+                        .map_err(|_| anyhow::Error::msg("reflector ID absent"))?;
                     let id = u8::try_from(position + 1)?;
                     let password = tag.0.iter().map(|b| format!("{b:02x}")).collect::<String>();
                     result.push(VoiceServer {
@@ -334,16 +334,16 @@ fn map_servers(input: Vec<Server>) -> Result<Vec<VoiceServer>> {
                         is_turn: true,
                         is_tcp: st
                             .is_tcp
-                            .ok_or_else(|| anyhow::anyhow!("reflector transport absent"))?,
+                            .ok_or_else(|| anyhow::Error::msg("reflector transport absent"))?,
                     });
                 }
                 "callServerTypeWebrtc" => {
                     let turn = st
                         .supports_turn
-                        .ok_or_else(|| anyhow::anyhow!("TURN capability absent"))?;
+                        .ok_or_else(|| anyhow::Error::msg("TURN capability absent"))?;
                     let stun = st
                         .supports_stun
-                        .ok_or_else(|| anyhow::anyhow!("STUN capability absent"))?;
+                        .ok_or_else(|| anyhow::Error::msg("STUN capability absent"))?;
                     if stun {
                         result.push(VoiceServer {
                             id: 0,
@@ -359,11 +359,11 @@ fn map_servers(input: Vec<Server>) -> Result<Vec<VoiceServer>> {
                         let login = st
                             .username
                             .as_ref()
-                            .ok_or_else(|| anyhow::anyhow!("TURN user absent"))?;
+                            .ok_or_else(|| anyhow::Error::msg("TURN user absent"))?;
                         let password = st
                             .password
                             .as_ref()
-                            .ok_or_else(|| anyhow::anyhow!("TURN password absent"))?;
+                            .ok_or_else(|| anyhow::Error::msg("TURN password absent"))?;
                         ensure!(
                             login.len() <= 1024
                                 && password.len() <= 1024

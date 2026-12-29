@@ -250,7 +250,7 @@ impl Pcm48kBridge {
             self.reset_capture();
         }
         let mut half = [0; 160];
-        for (output, group) in half.iter_mut().zip(samples.chunks_exact(3)) {
+        for (output, group) in half.iter_mut().zip(samples.as_chunks::<3>().0) {
             for sample in group {
                 self.down.push(*sample);
             }
@@ -328,7 +328,7 @@ impl Pcm48kBridge {
         }
         self.rendered_epoch = Some(frame.epoch);
         let mut output = [0; 960];
-        for (pair, sample) in output.chunks_exact_mut(2).zip(frame.samples) {
+        for (pair, sample) in output.as_chunks_mut::<2>().0.iter_mut().zip(frame.samples) {
             self.up.push(sample);
             pair[0] = self.up.get(&UP);
             self.up.push(0);

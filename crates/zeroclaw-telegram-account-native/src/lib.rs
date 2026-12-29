@@ -39,7 +39,7 @@ pub use native_owner::{NativeOwner, PollOutcome, ShutdownStatus};
 #[cfg(feature = "native-projection")]
 pub use selective::capture_projected_text;
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use std::collections::BTreeMap;
 use tdlib_native::{
     Int53, Int64,
@@ -59,7 +59,7 @@ use zeroclaw_channels::telegram_account::{
 fn id(value: u64) -> Result<Int53> {
     let value = i64::try_from(value)?;
     ensure!(value > 0, "invalid positive TDLib ID");
-    Int53::new(value).ok_or_else(|| anyhow!("TDLib ID out of range"))
+    Int53::new(value).ok_or_else(|| anyhow::Error::msg("TDLib ID out of range"))
 }
 
 /// Stateless projection of enrollment configuration (the actual Channel worker
@@ -157,7 +157,7 @@ impl PreparedSend {
                 && claim.text.len() <= MAX_ACCOUNT_TEXT_BYTES,
             "account claimed send denied"
         );
-        let zero = Int53::new(0).ok_or_else(|| anyhow!("invalid zero TDLib ID"))?;
+        let zero = Int53::new(0).ok_or_else(|| anyhow::Error::msg("invalid zero TDLib ID"))?;
         let request = SendMessage {
             chat_id: id(owner.owner_chat_id)?,
             topic_id: None,
@@ -217,7 +217,7 @@ impl PreparedSend {
             Ok(meta) => self.bind_local_meta(meta),
             Err(_) => {
                 self.unknown();
-                Err(anyhow!("account local metadata malformed"))
+                Err(anyhow::Error::msg("account local metadata malformed"))
             }
         }
     }
@@ -228,7 +228,7 @@ impl PreparedSend {
         );
         if !message.outgoing(self.owner) || !message.pending(self.sending_id) {
             self.unknown();
-            return Err(anyhow!("account local pending response denied"));
+            return Err(anyhow::Error::msg("account local pending response denied"));
         }
         let temp = message.id.get();
         self.temp_id = Some(temp);

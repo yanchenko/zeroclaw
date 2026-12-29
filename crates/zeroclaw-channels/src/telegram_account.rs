@@ -6,7 +6,7 @@ use crate::telegram_owner_gate::{
     AdmittedText, Authority, CallLease, CallToken, Denied, Direction, Enrollment, MessageMeta,
     OwnerGate, SqliteStore,
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
@@ -319,8 +319,10 @@ impl State {
                 self.clear_captures();
                 self.gate
                     .invalidate()
-                    .map_err(|_| anyhow!("account authority closed"))?;
-                Err(anyhow!("account receive clock regressed or unavailable"))
+                    .map_err(|_| anyhow::Error::msg("account authority closed"))?;
+                Err(anyhow::Error::msg(
+                    "account receive clock regressed or unavailable",
+                ))
             }
         }
     }
@@ -357,7 +359,7 @@ impl State {
         };
         self.gate
             .check_text_meta(window.authority, &meta, now)
-            .map_err(|_| anyhow!("account selective metadata denied"))?;
+            .map_err(|_| anyhow::Error::msg("account selective metadata denied"))?;
         Ok(())
     }
     fn apply_consent(&mut self, chat: bool, voice: bool) -> Result<()> {
@@ -365,12 +367,12 @@ impl State {
         let now = self.selective_now()?;
         self.gate
             .set_consent(chat, voice)
-            .map_err(|_| anyhow!("account consent denied"))?;
+            .map_err(|_| anyhow::Error::msg("account consent denied"))?;
         if chat {
             let authority = self
                 .gate
                 .capture()
-                .map_err(|_| anyhow!("account authority denied"))?;
+                .map_err(|_| anyhow::Error::msg("account authority denied"))?;
             if !self
                 .selective_grant
                 .is_some_and(|(previous, _)| previous == authority)
@@ -393,10 +395,9 @@ impl State {
             .approved_native_call
             .as_ref()
             .is_some_and(|lease| now >= lease.offer.deadline)
+            && let Some(lease) = self.approved_native_call.take()
         {
-            if let Some(lease) = self.approved_native_call.take() {
-                self.gate.stop_call(lease.lease.token());
-            }
+            self.gate.stop_call(lease.lease.token());
         }
         if self
             .pending_native_outgoing
@@ -408,10 +409,9 @@ impl State {
             .approved_native_outgoing
             .as_ref()
             .is_some_and(|lease| now >= lease.deadline())
+            && let Some(lease) = self.approved_native_outgoing.take()
         {
-            if let Some(lease) = self.approved_native_outgoing.take() {
-                self.gate.stop_call(lease.lease.token());
-            }
+            self.gate.stop_call(lease.lease.token());
         }
         self.pending.retain(|_, p| now < p.deadline);
         self.active.retain(|_, a| now < a.deadline);
@@ -441,11 +441,11 @@ impl DatabaseLease {
         ensure!(path.is_absolute(), "account receipt path must be absolute");
         let parent = path
             .parent()
-            .ok_or_else(|| anyhow!("account receipt parent absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("account receipt parent absent"))?;
         let parent = parent.canonicalize()?;
         let path = parent.join(
             path.file_name()
-                .ok_or_else(|| anyhow!("account receipt name absent"))?,
+                .ok_or_else(|| anyhow::Error::msg("account receipt name absent"))?,
         );
         {
             use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -471,7 +471,7 @@ impl DatabaseLease {
         let mut owned = OWNED_DATABASES
             .get_or_init(Default::default)
             .lock()
-            .map_err(|_| anyhow!("account receipt owner lock unavailable"))?;
+            .map_err(|_| anyhow::Error::msg("account receipt owner lock unavailable"))?;
         ensure!(
             owned.insert(path.clone()),
             "account receipt database already owned"
@@ -544,7 +544,7 @@ impl Worker {
                         uuid::Uuid::new_v4().as_u128(),
                         SqliteStore::open(&lease.0)?,
                     )
-                    .map_err(|_| anyhow!("account enrollment invalid"))?;
+                    .map_err(|_| anyhow::Error::msg("account enrollment invalid"))?;
                     Ok(State {
                         gate,
                         _database_lease: lease,
@@ -615,12 +615,12 @@ impl Worker {
                 }
                 let _ = reply_tx.send(f(state));
             }))
-            .map_err(|_| anyhow!("account worker unavailable"))?;
+            .map_err(|_| anyhow::Error::msg("account worker unavailable"))?;
         match tokio::time::timeout(COMMAND_TIMEOUT, reply_rx).await {
             Ok(Ok(result)) => result,
             _ => {
                 self.stop.cancel();
-                Err(anyhow!("account worker outcome unknown"))
+                Err(anyhow::Error::msg("account worker outcome unknown"))
             }
         }
     }
@@ -646,14 +646,14 @@ impl Worker {
                 }
                 let _ = reply_tx.try_send(f(state));
             }))
-            .map_err(|_| anyhow!("account worker unavailable"))?;
+            .map_err(|_| anyhow::Error::msg("account worker unavailable"))?;
         match reply_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(result) if Instant::now() < deadline && !self.stop.is_cancelled() => result,
             _ => {
                 // Never consume late authority. The exact actor is sealed on
                 // ambiguous synchronous outcome, like the async command lane.
                 self.stop.cancel();
-                Err(anyhow!("account native capture outcome unknown"))
+                Err(anyhow::Error::msg("account native capture outcome unknown"))
             }
         }
     }
@@ -662,7 +662,9 @@ impl Worker {
         let mut done = self.done.lock().await;
         match &mut *done {
             CloseState::Closed => Ok(()),
-            CloseState::Failed => Err(anyhow!("account worker failed before close confirmation")),
+            CloseState::Failed => Err(anyhow::Error::msg(
+                "account worker failed before close confirmation",
+            )),
             CloseState::Waiting(rx) => match tokio::time::timeout(COMMAND_TIMEOUT, rx).await {
                 Ok(Ok(())) => {
                     *done = CloseState::Closed;
@@ -670,9 +672,11 @@ impl Worker {
                 }
                 Ok(Err(_)) => {
                     *done = CloseState::Failed;
-                    Err(anyhow!("account worker failed before close confirmation"))
+                    Err(anyhow::Error::msg(
+                        "account worker failed before close confirmation",
+                    ))
                 }
-                Err(_) => Err(anyhow!("account worker close timeout")),
+                Err(_) => Err(anyhow::Error::msg("account worker close timeout")),
             },
         }
     }
@@ -785,7 +789,7 @@ impl TelegramAccountChannel {
             .call(|s| {
                 s.gate
                     .begin_auth()
-                    .map_err(|_| anyhow!("account auth closed"))?;
+                    .map_err(|_| anyhow::Error::msg("account auth closed"))?;
                 s.clear_captures();
                 s.selective_grant = None;
                 let ticket = uuid::Uuid::new_v4().as_u128();
@@ -825,11 +829,11 @@ impl TelegramAccountChannel {
                         identity.owner_chat_id,
                         identity.ordinary_private,
                     )
-                    .map_err(|_| anyhow!("account identity denied"))?;
+                    .map_err(|_| anyhow::Error::msg("account identity denied"))?;
                 s.gate
                     .capture()
                     .map(NativeIdentityEpoch)
-                    .map_err(|_| anyhow!("account identity denied"))
+                    .map_err(|_| anyhow::Error::msg("account identity denied"))
             })
             .await
     }
@@ -843,7 +847,7 @@ impl TelegramAccountChannel {
                 s.clear_captures();
                 s.gate
                     .invalidate()
-                    .map_err(|_| anyhow!("account authority closed"))?;
+                    .map_err(|_| anyhow::Error::msg("account authority closed"))?;
                 Ok(())
             })
             .await;
@@ -859,10 +863,10 @@ impl TelegramAccountChannel {
             .worker
             .call(move |s| s.apply_consent(chat, voice))
             .await;
-        if result.is_ok() {
-            if let Some(guard) = guard.as_mut() {
-                guard.disarm();
-            }
+        if result.is_ok()
+            && let Some(guard) = guard.as_mut()
+        {
+            guard.disarm();
         }
         result
     }
@@ -897,13 +901,13 @@ impl TelegramAccountChannel {
                 let authority = s
                     .gate
                     .capture()
-                    .map_err(|_| anyhow!("account call authority denied"))?;
+                    .map_err(|_| anyhow::Error::msg("account call authority denied"))?;
                 s.gate
                     .check_voice(authority)
-                    .map_err(|_| anyhow!("account Voice grant absent"))?;
-                let deadline = Instant::now()
-                    .checked_add(COMMAND_TIMEOUT)
-                    .ok_or_else(|| anyhow!("account call observation deadline overflow"))?;
+                    .map_err(|_| anyhow::Error::msg("account Voice grant absent"))?;
+                let deadline = Instant::now().checked_add(COMMAND_TIMEOUT).ok_or_else(|| {
+                    anyhow::Error::msg("account call observation deadline overflow")
+                })?;
                 Ok(NativeCallObservation {
                     authority,
                     deadline,
@@ -933,7 +937,7 @@ impl TelegramAccountChannel {
                 let authority = observed.authority;
                 s.gate
                     .check_voice(authority)
-                    .map_err(|_| anyhow!("account Voice grant absent"))?;
+                    .map_err(|_| anyhow::Error::msg("account Voice grant absent"))?;
                 if s.seen_native_calls
                     .iter()
                     .any(|(local, unique)| *local == call_id || *unique == unique_id)
@@ -954,7 +958,7 @@ impl TelegramAccountChannel {
                 );
                 let deadline = Instant::now()
                     .checked_add(TTL)
-                    .ok_or_else(|| anyhow!("account call deadline overflow"))?;
+                    .ok_or_else(|| anyhow::Error::msg("account call deadline overflow"))?;
                 s.pending_native_call = Some(CallOffer {
                     authority,
                     call_id,
@@ -1002,7 +1006,7 @@ impl TelegramAccountChannel {
                         true,
                         false,
                     )
-                    .map_err(|_| anyhow!("account incoming call acceptance denied"))?;
+                    .map_err(|_| anyhow::Error::msg("account incoming call acceptance denied"))?;
                 s.pending_native_call = None;
                 s.approved_native_call = Some(NativeCallLease {
                     lease,
@@ -1058,10 +1062,9 @@ impl TelegramAccountChannel {
                 }
                 if s.approved_native_call.as_ref().is_some_and(|lease| {
                     lease.call_id() == call_id && lease.unique_id() == unique_id
-                }) {
-                    if let Some(lease) = s.approved_native_call.take() {
-                        s.gate.stop_call(lease.lease.token());
-                    }
+                }) && let Some(lease) = s.approved_native_call.take()
+                {
+                    s.gate.stop_call(lease.lease.token());
                 }
                 Ok(true)
             })
@@ -1108,10 +1111,10 @@ impl TelegramAccountChannel {
                 let authority = s
                     .gate
                     .capture()
-                    .map_err(|_| anyhow!("account identity unverified"))?;
+                    .map_err(|_| anyhow::Error::msg("account identity unverified"))?;
                 s.gate
                     .check_voice(authority)
-                    .map_err(|_| anyhow!("account Voice grant absent"))?;
+                    .map_err(|_| anyhow::Error::msg("account Voice grant absent"))?;
                 ensure!(
                     s.pending_native_call.is_none()
                         && s.approved_native_call.is_none()
@@ -1124,7 +1127,7 @@ impl TelegramAccountChannel {
                     nonce: uuid::Uuid::new_v4().as_u128(),
                     deadline: Instant::now()
                         .checked_add(TTL)
-                        .ok_or_else(|| anyhow!("outgoing approval deadline overflow"))?,
+                        .ok_or_else(|| anyhow::Error::msg("outgoing approval deadline overflow"))?,
                 };
                 s.pending_native_outgoing = Some(offer);
                 Ok(NativeOutgoingCallOffer(offer))
@@ -1148,7 +1151,7 @@ impl TelegramAccountChannel {
                 let lease = s
                     .gate
                     .reserve_outgoing_create(offer.0.authority, s.enrollment.owner_id)
-                    .map_err(|_| anyhow!("account outgoing approval denied"))?;
+                    .map_err(|_| anyhow::Error::msg("account outgoing approval denied"))?;
                 s.approved_native_outgoing = Some(NativeOutgoingCreateLease {
                     lease,
                     offer: offer.0,
@@ -1217,7 +1220,7 @@ impl TelegramAccountChannel {
         let offer = creation.offer;
         let deadline = Instant::now()
             .checked_add(COMMAND_TIMEOUT)
-            .ok_or_else(|| anyhow!("outgoing call binding deadline overflow"))?
+            .ok_or_else(|| anyhow::Error::msg("outgoing call binding deadline overflow"))?
             .min(offer.deadline)
             .min(transport_deadline);
         self.worker.call_native(deadline, move |s| {
@@ -1237,7 +1240,7 @@ impl TelegramAccountChannel {
             let lease = s
                 .gate
                 .bind_outgoing_create(token, local, unique)
-                .map_err(|_| anyhow!("account outgoing call binding stale"))?;
+                .map_err(|_| anyhow::Error::msg("account outgoing call binding stale"))?;
             s.seen_native_calls.insert((local, unique));
             Ok(NativeCallLease {
                 lease,
@@ -1276,7 +1279,7 @@ impl TelegramAccountChannel {
     ) -> Result<()> {
         let deadline = Instant::now()
             .checked_add(COMMAND_TIMEOUT)
-            .ok_or_else(|| anyhow!("account call authority deadline overflow"))?;
+            .ok_or_else(|| anyhow::Error::msg("account call authority deadline overflow"))?;
         self.worker.call_native(deadline, move |s| {
             ensure!(
                 s.gate.same_identity_epoch(identity.0) && s.gate.call_is_current(authority.0),
@@ -1353,7 +1356,7 @@ impl TelegramAccountChannel {
                         decision_revision: s.native_consent_revision,
                         voice,
                     })
-                    .map_err(|_| anyhow!("account identity unverified"))
+                    .map_err(|_| anyhow::Error::msg("account identity unverified"))
             })
             .await
     }
@@ -1384,8 +1387,10 @@ impl TelegramAccountChannel {
                     s.clear_captures();
                     s.gate
                         .invalidate()
-                        .map_err(|_| anyhow!("account authority closed"))?;
-                    return Err(anyhow!("account native consent revision exhausted"));
+                        .map_err(|_| anyhow::Error::msg("account authority closed"))?;
+                    return Err(anyhow::Error::msg(
+                        "account native consent revision exhausted",
+                    ));
                 };
                 s.native_consent_revision = next;
                 let (chat, current_voice) = s.gate.consent_flags();
@@ -1413,10 +1418,10 @@ impl TelegramAccountChannel {
         let result = self
             .worker
             .call(move |s| {
-                s.native_consent_revision = s
-                    .native_consent_revision
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow!("account native consent revision exhausted"))?;
+                s.native_consent_revision =
+                    s.native_consent_revision.checked_add(1).ok_or_else(|| {
+                        anyhow::Error::msg("account native consent revision exhausted")
+                    })?;
                 let (chat, current_voice) = s.gate.consent_flags();
                 if voice {
                     s.apply_consent(chat, false)
@@ -1439,7 +1444,7 @@ impl TelegramAccountChannel {
                 s.gate
                     .capture()
                     .map(|_| ())
-                    .map_err(|_| anyhow!("account identity unverified"))
+                    .map_err(|_| anyhow::Error::msg("account identity unverified"))
             })
             .await
     }
@@ -1452,10 +1457,10 @@ impl TelegramAccountChannel {
                 let captured = s
                     .gate
                     .capture()
-                    .map_err(|_| anyhow!("account authority denied"))?;
+                    .map_err(|_| anyhow::Error::msg("account authority denied"))?;
                 s.gate
                     .check_chat(captured)
-                    .map_err(|_| anyhow!("account Chat grant absent"))?;
+                    .map_err(|_| anyhow::Error::msg("account Chat grant absent"))?;
                 Ok(ReceiveAuthority(captured))
             })
             .await
@@ -1479,7 +1484,7 @@ impl TelegramAccountChannel {
         let received = Instant::now();
         let deadline = received
             .checked_add(COMMAND_TIMEOUT)
-            .ok_or_else(|| anyhow!("account receive deadline overflow"))?;
+            .ok_or_else(|| anyhow::Error::msg("account receive deadline overflow"))?;
         self.worker.call_native(deadline, move |s| {
             s.selective_now()?;
             if let Some(identity) = identity {
@@ -1490,10 +1495,10 @@ impl TelegramAccountChannel {
             }
             let (authority, grant_secs) = s
                 .selective_grant
-                .ok_or_else(|| anyhow!("account selective grant absent"))?;
+                .ok_or_else(|| anyhow::Error::msg("account selective grant absent"))?;
             s.gate
                 .check_chat(authority)
-                .map_err(|_| anyhow!("account Chat grant absent"))?;
+                .map_err(|_| anyhow::Error::msg("account Chat grant absent"))?;
             Ok(SelectiveReceiveWindow {
                 authority,
                 enrollment: s.enrollment,
@@ -1582,14 +1587,14 @@ impl TelegramAccountChannel {
                 let meta = update.meta();
                 s.gate
                     .check_text_meta(captured.0, &meta, now_secs)
-                    .map_err(|_| anyhow!("account metadata denied"))?;
+                    .map_err(|_| anyhow::Error::msg("account metadata denied"))?;
                 ensure!(
                     !update.body.trim().is_empty() && update.body.len() <= MAX_TEXT,
                     "account body denied"
                 );
                 let deadline = received
                     .checked_add(TTL)
-                    .ok_or_else(|| anyhow!("account deadline overflow"))?;
+                    .ok_or_else(|| anyhow::Error::msg("account deadline overflow"))?;
                 ensure!(received <= now && now < deadline, "account message expired");
                 let id = uuid::Uuid::new_v4().to_string();
                 ensure!(
@@ -1639,7 +1644,7 @@ impl TelegramAccountChannel {
                     Ok(())
                 })
                 .await?;
-            return Err(anyhow!("account ingress queue unavailable"));
+            return Err(anyhow::Error::msg("account ingress queue unavailable"));
         }
         Ok(())
     }
@@ -1680,7 +1685,7 @@ impl TelegramAccountChannel {
                 let active = s
                     .active
                     .get_mut(&id)
-                    .ok_or_else(|| anyhow!("account native receipt absent"))?;
+                    .ok_or_else(|| anyhow::Error::msg("account native receipt absent"))?;
                 ensure!(
                     active.captured == captured
                         && active.bound
@@ -1760,12 +1765,12 @@ impl TelegramAccountChannel {
                     });
                 if !allowed {
                     let _ = offer.completion.send(SubmissionOutcome::Rejected);
-                    return Err(anyhow!("account outbound claim denied"));
+                    return Err(anyhow::Error::msg("account outbound claim denied"));
                 }
                 let active = s
                     .active
                     .get_mut(&offer.id)
-                    .ok_or_else(|| anyhow!("account receipt absent"))?;
+                    .ok_or_else(|| anyhow::Error::msg("account receipt absent"))?;
                 active.claimed = true;
                 Ok(ClaimedOutboundText {
                     chat_id: s.enrollment.owner_chat_id,
@@ -1863,14 +1868,14 @@ impl Channel for TelegramAccountChannel {
             .lock()
             .await
             .take()
-            .ok_or_else(|| anyhow!("account listener already consumed"))?;
+            .ok_or_else(|| anyhow::Error::msg("account listener already consumed"))?;
         // Only the acquired sole listener owns shutdown, not a failed
         // duplicate listen. Drop or any early error seals new claims.
         let _listener_guard = StopOnDrop::new(self.worker.stop.clone());
         let cancel = self
             .listener_cancel
             .lock()
-            .map_err(|_| anyhow!("account listener state unavailable"))?
+            .map_err(|_| anyhow::Error::msg("account listener state unavailable"))?
             .clone()
             .unwrap_or_else(CancellationToken::new);
         loop {
@@ -1921,7 +1926,7 @@ impl Channel for TelegramAccountChannel {
                         Ok(a) => a,
                         Err(Denied::StoreUnknown) => {
                             s.clear_captures();
-                            return Err(anyhow!("account admission unknown"));
+                            return Err(anyhow::Error::msg("account admission unknown"));
                         }
                         Err(_) => return Ok(false),
                     };
@@ -1953,7 +1958,7 @@ impl Channel for TelegramAccountChannel {
                 if std::mem::take(&mut s.revoke_before_authority_check) {
                     s.gate
                         .set_consent(false, true)
-                        .map_err(|_| anyhow!("test revoke denied"))?;
+                        .map_err(|_| anyhow::Error::msg("test revoke denied"))?;
                     s.clear_captures();
                 }
                 Ok(s.active.get(&msg.id).is_some_and(|a| {
@@ -1978,7 +1983,7 @@ impl Channel for TelegramAccountChannel {
                 let mut a = s
                     .active
                     .remove(&msg.id)
-                    .ok_or_else(|| anyhow!("account receipt absent"))?;
+                    .ok_or_else(|| anyhow::Error::msg("account receipt absent"))?;
                 ensure!(
                     s.route.as_ref() == Some(&route) && projection_matches(&a.original, &msg),
                     "account binding denied"
@@ -1986,10 +1991,10 @@ impl Channel for TelegramAccountChannel {
                 let admitted = a
                     .admitted
                     .take()
-                    .ok_or_else(|| anyhow!("account duplicate bind"))?;
+                    .ok_or_else(|| anyhow::Error::msg("account duplicate bind"))?;
                 s.gate
                     .bind_text(admitted)
-                    .map_err(|_| anyhow!("account stale bind"))?;
+                    .map_err(|_| anyhow::Error::msg("account stale bind"))?;
                 a.bound = true;
                 s.active.insert(msg.id, a);
                 Ok(())
@@ -2004,7 +2009,7 @@ impl Channel for TelegramAccountChannel {
                 let a = s
                     .active
                     .remove(&msg.id)
-                    .ok_or_else(|| anyhow!("account returned unknown"))?;
+                    .ok_or_else(|| anyhow::Error::msg("account returned unknown"))?;
                 ensure!(
                     a.bound && projection_matches(&a.original, &msg),
                     "account returned denied"
@@ -2025,7 +2030,7 @@ impl Channel for TelegramAccountChannel {
                 let a = s
                     .active
                     .remove(&msg.id)
-                    .ok_or_else(|| anyhow!("account control unknown"))?;
+                    .ok_or_else(|| anyhow::Error::msg("account control unknown"))?;
                 ensure!(
                     projection_matches(&a.original, &msg),
                     "account control denied"
@@ -2056,7 +2061,7 @@ impl Channel for TelegramAccountChannel {
         let id = message
             .in_reply_to
             .clone()
-            .ok_or_else(|| anyhow!("account reply id absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("account reply id absent"))?;
         // ChannelMessage.references must be empty. The shared reply_to helper
         // appends the original id on every final reply, even for non-email
         // channels. Accept only that exact generated singleton (or absence),
@@ -2088,13 +2093,13 @@ impl Channel for TelegramAccountChannel {
                 let active = s
                     .active
                     .get_mut(&id)
-                    .ok_or_else(|| anyhow!("account receipt absent"))?;
+                    .ok_or_else(|| anyhow::Error::msg("account receipt absent"))?;
                 active.sent = true;
                 let captured = active.captured;
                 let deadline = active.deadline.min(
                     Instant::now()
                         .checked_add(COMMAND_TIMEOUT)
-                        .ok_or_else(|| anyhow!("account outbound deadline overflow"))?,
+                        .ok_or_else(|| anyhow::Error::msg("account outbound deadline overflow"))?,
                 );
                 // Commit under the same serialized authority check. Native worker
                 // must additionally gate its actual claim before an external write.
@@ -2107,7 +2112,7 @@ impl Channel for TelegramAccountChannel {
                         deadline,
                         completion,
                     })
-                    .map_err(|_| anyhow!("account outbound queue full"))?;
+                    .map_err(|_| anyhow::Error::msg("account outbound queue full"))?;
                 Ok(())
             })
             .await?;
@@ -2118,10 +2123,10 @@ impl Channel for TelegramAccountChannel {
         };
         match result {
             Some(SubmissionOutcome::Delivered) => Ok(()),
-            Some(SubmissionOutcome::Rejected) => Err(anyhow!("account send rejected")),
+            Some(SubmissionOutcome::Rejected) => Err(anyhow::Error::msg("account send rejected")),
             _ => {
                 self.worker.stop.cancel();
-                Err(anyhow!("account send outcome unknown"))
+                Err(anyhow::Error::msg("account send outcome unknown"))
             }
         }
     }
@@ -2163,7 +2168,7 @@ impl TelegramAccountChannel {
             .call(move |s| {
                 s.pending
                     .get_mut(&id)
-                    .ok_or_else(|| anyhow!("pending absent"))?
+                    .ok_or_else(|| anyhow::Error::msg("pending absent"))?
                     .deadline = Instant::now();
                 Ok(())
             })
@@ -2179,7 +2184,11 @@ impl TelegramAccountChannel {
     }
     pub(crate) async fn test_route(&self) -> Result<(String, String)> {
         self.worker
-            .call(|s| s.route.clone().ok_or_else(|| anyhow!("route absent")))
+            .call(|s| {
+                s.route
+                    .clone()
+                    .ok_or_else(|| anyhow::Error::msg("route absent"))
+            })
             .await
     }
 }
