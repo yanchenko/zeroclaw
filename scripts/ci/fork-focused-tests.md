@@ -16,7 +16,8 @@ PR16: speech-to-speech broker and provider fixtures on the current head,
 GPT-Live dispatcher/transport, explicit Grok contract filter, Gemini client.
 All three require nonempty fixture results; no live endpoint use.
 PR19: native Telegram/WhatsApp readiness, paced delivery, current-turn
-orchestrator fixture, WhatsApp refusal, PollTool, kernel route binding.
+orchestrator fixture, WhatsApp refusal, PollTool, kernel route binding, and the
+isolated TDLib poll contract (own lockfile, no native feature or group access).
 
 Locked compilation may fetch dependencies, then tests run in a network
 namespace with only loopback/no default routes, dropped capabilities,
