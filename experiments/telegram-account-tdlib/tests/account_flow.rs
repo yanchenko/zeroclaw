@@ -1,0 +1,297 @@
+#![cfg(unix)]
+use std::{
+    os::unix::fs::PermissionsExt,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+use tdlib_native::api::types::{AuthorizationState, Chat, Message, Update, User};
+use zeroclaw_channels::telegram_account::{
+    AccountEnrollment, SubmissionOutcome, TelegramAccountChannel,
+};
+use zeroclaw_telegram_account_tdlib_experiment::{OwnerProjection, PreparedSend};
+
+const OWNER: AccountEnrollment = AccountEnrollment {
+    account_generation: 1,
+    self_id: 11,
+    owner_id: 42,
+    owner_chat_id: 42,
+};
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+fn message(id: i64, sender: i64, outgoing: bool) -> serde_json::Value {
+    serde_json::json!({
+        "@type":"message","id":id,"sender_id":{"@type":"messageSenderUser","user_id":sender},"chat_id":42,
+        "is_outgoing":outgoing,"is_pinned":false,"is_from_offline":false,"can_be_saved":true,
+        "has_timestamped_media":false,"is_channel_post":false,"is_paid_star_suggested_post":false,
+        "is_paid_gram_suggested_post":false,"contains_unread_mention":false,"contains_unread_poll_votes":false,
+        "date":now(),"edit_date":0,"unread_reactions":[],"self_destruct_in":0.0,"auto_delete_in":0.0,
+        "via_bot_user_id":0,"sender_business_bot_user_id":0,"sender_boost_count":0,"sender_tag":"",
+        "paid_message_star_count":0,"author_signature":"","media_album_id":"0","effect_id":"0",
+        "summary_language_code":"","ephemeral_message_id":0,"chat_instance":"0",
+        "content":{"@type":"messageText","text":{"@type":"formattedText","text":"synthetic owner text","entities":[]}}
+    })
+}
+fn update(v: serde_json::Value) -> Update {
+    serde_json::from_value(v).unwrap()
+}
+fn new_message(v: serde_json::Value) -> Update {
+    update(serde_json::json!({"@type":"updateNewMessage","message":v}))
+}
+fn user(id: i64) -> User {
+    serde_json::from_value(serde_json::json!({
+    "@type":"user","id":id,"first_name":"","last_name":"","phone_number":"",
+    "accent_color_id":0,"background_custom_emoji_id":"0","profile_accent_color_id":0,"profile_background_custom_emoji_id":"0",
+    "is_contact":false,"is_mutual_contact":false,"is_close_friend":false,"is_premium":false,"is_support":false,
+    "restricts_new_chats":false,"paid_message_star_count":0,"have_access":true,"type":{"@type":"userTypeRegular"},
+    "language_code":"","added_to_attachment_menu":false
+})).unwrap()
+}
+fn chat() -> Chat {
+    serde_json::from_value(serde_json::json!({
+    "@type":"chat","id":42,"type":{"@type":"chatTypePrivate","user_id":42},"title":"",
+    "accent_color_id":0,"background_custom_emoji_id":"0","profile_accent_color_id":0,"profile_background_custom_emoji_id":"0",
+    "permissions":{"@type":"chatPermissions","can_send_basic_messages":true,"can_send_audios":false,"can_send_documents":false,
+      "can_send_photos":false,"can_send_videos":false,"can_send_video_notes":false,"can_send_voice_notes":false,"can_send_polls":false,
+      "can_send_other_messages":false,"can_add_link_previews":false,"can_react_to_messages":false,"can_edit_tag":false,
+      "can_change_info":false,"can_invite_users":false,"can_pin_messages":false,"can_create_topics":false},
+    "positions":[],"chat_lists":[],"has_protected_content":false,"is_translatable":false,"is_marked_as_unread":false,
+    "is_marked_as_spam":false,"view_as_topics":false,"has_scheduled_messages":false,"has_welcome_messages":false,
+    "can_be_deleted_only_for_self":false,"can_be_deleted_for_all_users":false,"can_be_reported":false,
+    "default_disable_notification":false,"unread_count":0,"last_read_inbox_message_id":0,"last_read_outbox_message_id":0,
+    "unread_mention_count":0,"unread_reaction_count":0,"unread_poll_vote_count":0,"message_auto_delete_time":0,
+    "reply_markup_message_id":0,"client_data":""
+})).unwrap()
+}
+fn terminal_success(old: i64, final_id: i64) -> Update {
+    update(
+        serde_json::json!({"@type":"updateMessageSendSucceeded","old_message_id":old,"message":message(final_id,11,true)}),
+    )
+}
+#[test]
+fn generated_owner_projection_rejects_unsafe_metadata_without_dispatch() {
+    let p = OwnerProjection::new(OWNER).unwrap();
+    assert!(
+        p.identity(
+            &AuthorizationState::AuthorizationStateWaitTdlibParameters,
+            &user(11),
+            &user(42),
+            &chat()
+        )
+        .is_err()
+    );
+    let valid = p
+        .identity(
+            &AuthorizationState::AuthorizationStateReady,
+            &user(11),
+            &user(42),
+            &chat(),
+        )
+        .unwrap();
+    assert_eq!(valid.owner_id, 42);
+    assert!(
+        p.identity(
+            &AuthorizationState::AuthorizationStateReady,
+            &user(11),
+            &user(43),
+            &chat()
+        )
+        .is_err()
+    );
+    for (field, value) in [
+        ("has_protected_content", serde_json::json!(true)),
+        ("message_auto_delete_time", serde_json::json!(30)),
+    ] {
+        let mut raw = serde_json::to_value(chat()).unwrap();
+        raw[field] = value;
+        let projected: Chat = serde_json::from_value(raw).unwrap();
+        assert!(
+            p.identity(
+                &AuthorizationState::AuthorizationStateReady,
+                &user(11),
+                &user(42),
+                &projected
+            )
+            .is_err()
+        );
+    }
+
+    let invalid = [
+        ("chat_id", serde_json::json!(43)),
+        (
+            "sender_id",
+            serde_json::json!({"@type":"messageSenderUser","user_id":43}),
+        ),
+        ("is_outgoing", serde_json::json!(true)),
+        ("is_from_offline", serde_json::json!(true)),
+        ("can_be_saved", serde_json::json!(false)),
+        ("is_channel_post", serde_json::json!(true)),
+        ("edit_date", serde_json::json!(100)),
+        ("auto_delete_in", serde_json::json!(1.0)),
+        ("via_bot_user_id", serde_json::json!(12)),
+        ("is_paid_star_suggested_post", serde_json::json!(true)),
+        ("paid_message_star_count", serde_json::json!(1)),
+        ("ephemeral_message_id", serde_json::json!(1)),
+        ("media_album_id", serde_json::json!("2")),
+        ("date", serde_json::json!(1)),
+    ];
+    for (field, value) in invalid {
+        let mut v = message(7, 42, false);
+        v[field] = value;
+        assert!(p.text(new_message(v), now()).is_err(), "{field}");
+    }
+    for field in ["receiver_id", "guest_bot_caller_id"] {
+        let mut v = message(7, 42, false);
+        v[field] = serde_json::json!({"@type":"messageSenderUser","user_id":42});
+        assert!(p.text(new_message(v), now()).is_err());
+    }
+    let mut pending = message(7, 42, false);
+    pending["sending_state"] =
+        serde_json::json!({"@type":"messageSendingStatePending","sending_id":1});
+    assert!(p.text(new_message(pending), now()).is_err());
+    let mut missing = message(7, 42, false);
+    missing.as_object_mut().unwrap().remove("can_be_saved");
+    assert!(serde_json::from_value::<Message>(missing).is_err());
+    let valid = p.text(new_message(message(7, 42, false)), now()).unwrap();
+    assert_eq!(valid.body, "synthetic owner text");
+}
+async fn run_actual_flow(conflict: bool) {
+    use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (channel, mut outbound) =
+        TelegramAccountChannel::open("private".into(), OWNER, dir.path().join("receipt.sqlite"))
+            .await
+            .unwrap();
+    let channel = std::sync::Arc::new(channel);
+    let p = OwnerProjection::new(OWNER).unwrap();
+    let ticket = channel.begin_authorization().await.unwrap();
+    channel
+        .verify_identity(
+            ticket,
+            p.identity(
+                &AuthorizationState::AuthorizationStateReady,
+                &user(11),
+                &user(42),
+                &chat(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(channel.capture_receive_authority().await.is_err());
+    channel.set_consent(true, false).await.unwrap();
+    channel
+        .bind_owner_route("agent".into(), "history".into())
+        .await
+        .unwrap();
+    let capture = channel.capture_receive_authority().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let listener_channel = channel.clone();
+    let listener = tokio::spawn(async move { listener_channel.listen(tx).await });
+    channel
+        .submit_text(
+            capture,
+            p.text(new_message(message(7, 42, false)), now()).unwrap(),
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+    let msg = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg.content, "synthetic owner text");
+    assert!(channel.admit_inbound(&msg).await.unwrap());
+    let receipt = ChannelMessage::new(
+        &msg.id,
+        &msg.sender,
+        &msg.reply_target,
+        "",
+        &msg.channel,
+        msg.timestamp,
+    );
+    let mut receipt = receipt;
+    receipt.channel_alias = msg.channel_alias.clone();
+    assert!(channel.inbound_authority_current(&receipt).await.unwrap());
+    channel
+        .inbound_runtime_bound(&receipt, "agent", "history")
+        .await
+        .unwrap();
+    let sender = channel.clone();
+    let task = tokio::spawn(async move {
+        sender
+            .send_final(&SendMessage::reply_to(&msg, "synthetic final"))
+            .await
+    });
+    let offer = tokio::time::timeout(std::time::Duration::from_secs(2), outbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let claimed = channel.claim_outbound(offer).await.unwrap();
+    let mut submission = PreparedSend::new(OWNER, claimed, 13).unwrap();
+    let request = submission.take_request().unwrap();
+    assert!(submission.take_request().is_none());
+    let wire = serde_json::to_value(request).unwrap();
+    assert_eq!(wire["@type"], "sendMessage");
+    assert_eq!(wire["chat_id"], 42);
+    assert_eq!(
+        wire["input_message_content"]["text"]["text"],
+        "synthetic final"
+    );
+    assert_eq!(wire["options"]["allow_paid_broadcast"], false);
+    assert_eq!(wire["options"]["paid_message_star_count"], 0);
+    assert_eq!(
+        wire["input_message_content"]["link_preview_options"]["is_disabled"],
+        true
+    );
+    // Early final update may precede the exact typed local response.
+    submission.observe(update(
+        serde_json::json!({"@type":"updateMessageSendAcknowledged","chat_id":42,"message_id":100}),
+    ));
+    let mut wrong = message(501, 11, true);
+    wrong["chat_id"] = serde_json::json!(43);
+    submission.observe(update(serde_json::json!({"@type":"updateMessageSendSucceeded","old_message_id":100,"message":wrong})));
+    submission.observe(terminal_success(999, 1000));
+    submission.observe(terminal_success(100, 101));
+    if conflict {
+        submission.observe(terminal_success(100, 102));
+    }
+
+    assert!(submission.outcome().is_none());
+    let mut local = message(100, 11, true);
+    local["sending_state"] =
+        serde_json::json!({"@type":"messageSendingStatePending","sending_id":13});
+    submission
+        .bind_local(serde_json::from_value::<Message>(local).unwrap())
+        .unwrap();
+    assert_eq!(
+        submission.outcome(),
+        Some(if conflict {
+            SubmissionOutcome::Unknown
+        } else {
+            SubmissionOutcome::Delivered
+        })
+    );
+    submission.complete();
+    if conflict {
+        assert!(task.await.unwrap().is_err());
+    } else {
+        task.await.unwrap().unwrap();
+        channel.inbound_returned(&receipt).await.unwrap();
+    }
+    channel.close().await.unwrap();
+    listener.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn generated_tdlib_update_reaches_actual_account_channel_and_exact_terminal_receipt() {
+    run_actual_flow(false).await;
+}
+
+#[tokio::test]
+async fn generated_tdlib_conflicting_early_terminal_updates_are_unknown_not_success() {
+    run_actual_flow(true).await;
+}

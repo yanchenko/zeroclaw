@@ -5,8 +5,8 @@
 use tokio_util::sync::CancellationToken;
 
 const INT53_MAX: u64 = (1 << 53) - 1;
-const MAX_EVENT_AGE_SECS: u64 = 30;
-const MAX_TEXT_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_EVENT_AGE_SECS: u64 = 30;
+pub(crate) const MAX_TEXT_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Enrollment {

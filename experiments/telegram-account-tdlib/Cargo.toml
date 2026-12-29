@@ -1,0 +1,22 @@
+[package]
+name = "zeroclaw-telegram-account-tdlib-experiment"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# A separate lockfile/workspace: the ordinary ZeroClaw build must not resolve
+# or link a native or unpublished git dependency.
+[workspace]
+
+[dependencies]
+tdlib-native = { git = "https://github.com/yanchenko/tdlib-native", rev = "40fa3ce9b1ed1855cdeff280f95ebd63cd13a29b", default-features = false }
+zeroclaw-channels = { path = "../../crates/zeroclaw-channels", default-features = false, features = ["channel-telegram-account"] }
+anyhow = "1.0"
+
+[dev-dependencies]
+zeroclaw-api = { path = "../../crates/zeroclaw-api" }
+serde_json = "1.0"
+tempfile = "3.26"
+tokio = { version = "1.52", features = ["macros", "rt", "sync", "time"] }

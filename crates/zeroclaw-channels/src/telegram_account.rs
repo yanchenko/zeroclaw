@@ -19,7 +19,11 @@ use zeroclaw_api::{
 
 const KIND: &str = "telegram_account";
 const CAPACITY: usize = 8;
-const MAX_TEXT: usize = 16 * 1024;
+/// Bound shared by the account worker and trusted transport projection.
+pub const MAX_ACCOUNT_TEXT_BYTES: usize = crate::telegram_owner_gate::MAX_TEXT_BYTES;
+/// Maximum freshness window for newly received account messages.
+pub const MAX_ACCOUNT_EVENT_AGE_SECS: u64 = crate::telegram_owner_gate::MAX_EVENT_AGE_SECS;
+const MAX_TEXT: usize = MAX_ACCOUNT_TEXT_BYTES;
 const TTL: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
