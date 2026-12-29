@@ -332,6 +332,12 @@ libc = "0.2"
 [dev-dependencies]
 httparse = "=1.10.1"
 tokio-websockets = { version = "=0.13.3", default-features = false, features = ["client", "server", "ring"] }
+# Synthetic TLS transport and isolated TRACE leakage evidence only.
+rustls = { version = "=0.23.46", default-features = false, features = ["logging", "ring", "std"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["logging", "ring"] }
+log = { version = "=0.4.35", features = ["std"] }
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std"] }
 # Enables the runtime crate's test-only `ScopedToolRegistry::from_raw_for_test`
 # so channel test fixtures can mint the now-sealed `ChannelRuntimeContext`
 # tools registry. dev-dependency only: never enabled in the shipped channels lib.

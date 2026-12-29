@@ -11,6 +11,8 @@ const MAX_WIRE: usize = 256 * 1024;
 
 #[cfg(all(test, target_pointer_width = "64"))]
 mod guarded_handshake;
+#[cfg(all(test, target_pointer_width = "64"))]
+mod guarded_tls;
 #[cfg(test)]
 mod upgrade_guard;
 

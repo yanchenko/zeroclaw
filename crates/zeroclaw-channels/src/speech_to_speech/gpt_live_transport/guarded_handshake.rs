@@ -4,25 +4,25 @@ use super::{MAX_WIRE, upgrade_guard::BoundedUpgradeIo};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use tokio::{
-    io::{self, AsyncReadExt, AsyncWriteExt, DuplexStream},
+    io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
     time::{Duration, timeout},
 };
 use tokio_websockets::{ClientBuilder, Limits, Message, ServerBuilder, WebSocketStream};
 
 const FIXED_URI: &str = "wss://api.openai.com/v1/live/sessions";
-const SYNTHETIC_AUTH: &str = "Bearer synthetic-g6b-fixture";
+pub(super) const SYNTHETIC_AUTH: &str = "Bearer synthetic-g6b-fixture";
 
 #[derive(Debug, PartialEq, Eq)]
-enum HandshakeFault {
+pub(super) enum HandshakeFault {
     Rejected,
     TimedOut,
 }
 
 // The bounded upgrade guard validates the response before the pinned
 // dependency independently checks the actual nonce-derived accept digest.
-async fn handshake(
-    io: DuplexStream,
-) -> Result<WebSocketStream<BoundedUpgradeIo<DuplexStream>>, HandshakeFault> {
+pub(super) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    io: S,
+) -> Result<WebSocketStream<BoundedUpgradeIo<S>>, HandshakeFault> {
     let mut auth = HeaderValue::from_static(SYNTHETIC_AUTH);
     auth.set_sensitive(true);
     let builder = ClientBuilder::new()
@@ -43,7 +43,7 @@ async fn handshake(
 
 // Bounded read helper for the trusted synthetic relay only. The actual
 // client must apply its own stricter guard before dependency decoding.
-async fn header(stream: &mut DuplexStream) -> Vec<u8> {
+pub(super) async fn header(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
     let mut data = Vec::new();
     while data.len() < 4096 {
         data.push(stream.read_u8().await.unwrap());
