@@ -575,3 +575,5 @@ tool-send-via-param-background-body =
 tool-http-credential-param-description = Operator-managed credential alias bound to this HTTPS origin. Supports Bearer tokens, X-API-Key, Authorization: Token, and HTTP Basic. Pass only the alias.
 
 tool-poll-readiness-unavailable = Native poll is blocked or readiness is unknown for this conversation; no fallback was sent.
+
+tool-poll-description = Create a poll for a specific conversation. Available uses a native poll card; Unsupported uses numbered text with emoji voting when outbound sending is supported. Unknown or Blocked means no send or fallback. On ACP channels advertising elicitation.form, wait for the user's choice and return a JSON result with question, answer (or answers), and channel; otherwise return a confirmation on success.

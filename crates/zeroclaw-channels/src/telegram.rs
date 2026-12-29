@@ -6406,7 +6406,12 @@ impl TelegramChannel {
         let Some((chat_id, thread_id)) = Self::poll_destination(recipient) else {
             return Blocked;
         };
-        if self.is_topic_only_excluded(chat_id, thread_id) {
+        if self.is_topic_only_excluded(chat_id, thread_id)
+            || (chat_id < 0 && !self.is_trusted_group_scope(chat_id, thread_id))
+        {
+            // Negative IDs identify group/channel scopes; do not send an
+            // arbitrary untrusted destination to the provider for discovery.
+            // Positive private IDs may require a username lookup.
             return Blocked;
         }
         let Some(bot) = self.poll_probe("getMe", serde_json::json!({})).await else {
@@ -13066,6 +13071,58 @@ mod tests {
             },
         );
         LiveConfigAuthority::new(config)
+    }
+
+    #[tokio::test]
+    async fn telegram_native_poll_untrusted_negative_group_is_blocked_before_network() {
+        use wiremock::MockServer;
+        let server = MockServer::start().await;
+        let channel = multi_message_test_channel("default", 0)
+            .with_api_base(server.uri())
+            .with_trusted_group_resolver(Arc::new(|| vec!["-100123".into()]));
+        for recipient in ["-100999", "-100999:42"] {
+            let readiness = channel.native_poll_readiness(recipient).await;
+            let request_count = server.received_requests().await.unwrap().len();
+            assert_eq!(
+                (readiness, request_count),
+                (NativePollReadiness::Blocked, 0),
+                "untrusted negative group must be rejected locally"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_native_poll_positive_private_username_can_be_discovered() {
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getMe$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/getChat$"))
+            .and(body_json(serde_json::json!({"chat_id":123})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok":true,"result":{"id":123,"type":"private","username":"alice"}})))
+            .expect(1).mount(&server).await;
+        let channel = TelegramChannel::new(
+            "fixture-token".into(),
+            "fixture",
+            Arc::new(|| vec!["alice".into()]),
+            false,
+        )
+        .with_api_base(server.uri())
+        .with_trusted_dm_user_resolver(Arc::new(Vec::new));
+        assert_eq!(
+            channel.native_poll_readiness("123").await,
+            NativePollReadiness::Available
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 
     #[tokio::test]

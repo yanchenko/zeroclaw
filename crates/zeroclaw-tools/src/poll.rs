@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use zeroclaw_api::channel::{
     Channel, NativePollReadiness, PollRequest, PollVoteReply, SendMessage,
 };
@@ -141,8 +141,10 @@ impl Tool for PollTool {
     }
 
     fn description(&self) -> &str {
-        "Create a poll in a messaging channel. Channels that support native polls get a native poll card; the rest get a numbered text message with emoji reactions for voting. \
-On ACP channels that advertise elicitation.form, the tool blocks until the user picks and returns a JSON-encoded result string with keys `question`, `answer` (or `answers` for multi-select), and `channel`; otherwise it returns a human-readable confirmation string."
+        static DESCRIPTION: OnceLock<String> = OnceLock::new();
+        DESCRIPTION
+            .get_or_init(|| crate::i18n::get_required_tool_string("tool-poll-description"))
+            .as_str()
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -503,6 +505,17 @@ mod tests {
         let stub: Arc<dyn Channel> = Arc::new(StubChannel::new("slack"));
         let channels = make_channel_map(vec![stub]);
         PollTool::new(security, channels)
+    }
+
+    #[test]
+    fn poll_description_explains_four_readiness_states_and_no_unsafe_fallback() {
+        let description = default_tool().description().to_owned();
+        assert!(description.contains("Available"));
+        assert!(description.contains("Unsupported"));
+        assert!(description.contains("Unknown"));
+        assert!(description.contains("Blocked"));
+        assert!(description.contains("no send or fallback"));
+        assert!(description.contains("elicitation.form"));
     }
 
     // ── Option validation tests ──
