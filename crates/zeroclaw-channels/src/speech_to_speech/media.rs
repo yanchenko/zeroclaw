@@ -9,6 +9,8 @@ use anyhow::{Result, ensure};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+pub mod pcm48k;
+
 const CAPTURE_AGE: Duration = Duration::from_millis(100);
 // Bound buffered *future playout*, not total response or call duration.
 // Models can generate speech faster than realtime. A stalled consumer, not
@@ -22,12 +24,20 @@ type Capture = (Instant, [i16; 320]);
 struct Playback {
     samples: VecDeque<i16>,
     last_progress: Option<Instant>,
+    epoch: u64,
+}
+
+struct PlaybackFrame {
+    samples: [i16; 480],
+    epoch: u64,
 }
 
 impl Playback {
     fn clear(&mut self) {
         self.samples.clear();
         self.last_progress = None;
+        // Invalidate even a downstream split frame no longer in this queue.
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
     fn discard_expired(&mut self) {
@@ -102,24 +112,40 @@ impl MediaEndpoint {
     /// Pull exactly one frame or silence. Samples handed to native code
     /// cannot be recalled. Unhanded samples are flushed on interruption.
     pub fn playback(&self) -> [i16; 480] {
-        let mut frame = [0; 480];
+        self.pull_playback().map_or([0; 480], |frame| frame.samples)
+    }
+
+    // The downstream transport may split the frame. Both halves carry the
+    // queue's exact epoch; a later interruption invalidates the unhanded half.
+    fn pull_playback(&self) -> Option<PlaybackFrame> {
         if self.stop.is_cancelled() {
-            return frame;
+            return None;
         }
-        if let Ok(mut queue) = self.playback.try_lock() {
-            queue.discard_expired();
-            if queue.samples.len() >= frame.len() && !self.stop.is_cancelled() {
-                for (slot, sample) in frame.iter_mut().zip(queue.samples.drain(..480)) {
-                    *slot = sample;
-                }
-                queue.last_progress = (!queue.samples.is_empty()).then(Instant::now);
-            }
+        let mut queue = self.playback.try_lock().ok()?;
+        queue.discard_expired();
+        if queue.samples.len() < 480 || self.stop.is_cancelled() {
+            return None;
         }
+        let mut samples = [0; 480];
+        for (slot, sample) in samples.iter_mut().zip(queue.samples.drain(..480)) {
+            *slot = sample;
+        }
+        queue.last_progress = (!queue.samples.is_empty()).then(Instant::now);
+        (!self.stop.is_cancelled()).then_some(PlaybackFrame {
+            samples,
+            epoch: queue.epoch,
+        })
+    }
+
+    // Try-lock only: an unavailable/currently-mutating queue cannot authorize
+    // stale playback on a native callback thread.
+    fn playback_epoch(&self) -> Option<u64> {
         if self.stop.is_cancelled() {
-            [0; 480]
-        } else {
-            frame
+            return None;
         }
+        let mut queue = self.playback.try_lock().ok()?;
+        queue.discard_expired();
+        (!self.stop.is_cancelled()).then_some(queue.epoch)
     }
 
     pub fn is_closed(&self) -> bool {
