@@ -19253,17 +19253,25 @@ fn collect_configured_channels_with_authority(
         if !s2s.enabled {
             continue;
         }
-        // Until the authorized GPT Live transport is attached, fail closed.
-        // An explicit GPT Live selection must never instantiate Gemini.
-        if s2s.backend != zeroclaw_config::schema::SpeechBackend::GeminiLive {
+        // An explicit alternative provider must never instantiate Gemini.
+        // The actual owned native connector is registered separately only
+        // after its provider-specific authorization and media admission.
+        use zeroclaw_config::schema::SpeechBackend;
+        let unavailable = match s2s.backend {
+            SpeechBackend::GeminiLive => None,
+            SpeechBackend::GptLive => Some(format!("{:?}", s2s.gpt_live_capability())),
+            SpeechBackend::GrokLive => Some(format!("{:?}", s2s.grok_live_capability())),
+        };
+        if let Some(capability) = unavailable {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_attrs(::serde_json::json!({
                         "alias": alias,
-                        "capability": format!("{:?}", s2s.gpt_live_capability()),
+                        "backend": format!("{:?}", s2s.backend),
+                        "capability": capability,
                     })),
-                "GPT Live transport is not active; no Gemini fallback"
+                "Selected voice transport is not active; no Gemini fallback"
             );
             continue;
         }
@@ -62186,9 +62194,24 @@ This is an example JSON object for profile settings."#;
                 },
             );
         }
+        config.channels.speech_to_speech.insert(
+            "grok_subscription".into(),
+            SpeechToSpeechConfig {
+                enabled: true,
+                backend: SpeechBackend::GrokLive,
+                grok_live_subscription_profile: Some("xai:voice".into()),
+                model: "grok-voice-3.0".into(),
+                ..Default::default()
+            },
+        );
         let map = build_channel_map(&config);
         assert!(map.contains_key("speech_to_speech.gemini"));
-        for alias in ["gpt_disabled", "gpt_subscription", "gpt_project"] {
+        for alias in [
+            "gpt_disabled",
+            "gpt_subscription",
+            "gpt_project",
+            "grok_subscription",
+        ] {
             assert!(!map.contains_key(&format!("speech_to_speech.{alias}")));
         }
     }
