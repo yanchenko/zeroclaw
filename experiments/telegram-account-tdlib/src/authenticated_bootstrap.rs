@@ -1,0 +1,622 @@
+//! Dedicated native-thread bootstrap for one local TDLib database.
+//! Existing-session mode never requests login; explicit local login uses typed prompts.
+use super::{identity::updates::authorization_kind, native_owner::close_exact_native};
+use anyhow::{Result, anyhow, ensure};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    time::{Duration, Instant},
+};
+use tdlib_native::{
+    Bytes,
+    api::{
+        functions::{
+            CheckAuthenticationCode, CheckAuthenticationPassword, SetAuthenticationPhoneNumber,
+            SetTdlibParameters,
+        },
+        types::Ok as TdOk,
+    },
+    native::{ClientId, Error, Native, Pending, ProjectedEvent},
+};
+use tokio_util::sync::CancellationToken;
+use zeroclaw_channels::telegram_account::AccountEnrollment;
+use zeroize::{Zeroize, Zeroizing};
+
+const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Move-only local input request; never a network/agent tool or a secret log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginPromptKind {
+    PhoneNumber,
+    Code,
+    Password,
+}
+pub struct LoginPrompt {
+    kind: LoginPromptKind,
+    answer: SyncSender<Zeroizing<String>>,
+}
+impl LoginPrompt {
+    pub fn kind(&self) -> LoginPromptKind {
+        self.kind
+    }
+    /// Success only means the local one-shot queue accepted this value.
+    /// The native owner still checks cancellation/deadline and auth state
+    /// before any request; a late value cannot authorize a native send.
+    pub fn respond(self, value: Zeroizing<String>) -> Result<()> {
+        self.answer
+            .try_send(value)
+            .map_err(|_| anyhow!("native login prompt no longer active"))
+    }
+}
+struct PendingInput {
+    kind: LoginPromptKind,
+    receiver: Receiver<Zeroizing<String>>,
+}
+impl PendingInput {
+    fn request(
+        prompts: &tokio::sync::mpsc::Sender<LoginPrompt>,
+        kind: LoginPromptKind,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<Self> {
+        ensure!(
+            !cancel.is_cancelled() && Instant::now() < deadline,
+            "native login expired or cancelled"
+        );
+        let (answer, receiver) = mpsc::sync_channel(1);
+        prompts
+            .try_send(LoginPrompt { kind, answer })
+            .map_err(|_| anyhow!("native login local input unavailable"))?;
+        Ok(Self { kind, receiver })
+    }
+    /// The native owner invokes this only after an idle receive, so a queued
+    /// auth change is handled before a newly entered credential can be sent.
+    fn on_idle(
+        &self,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<Option<Zeroizing<String>>> {
+        ensure!(
+            !cancel.is_cancelled() && Instant::now() < deadline,
+            "native login expired or cancelled"
+        );
+        match self.receiver.try_recv() {
+            Ok(value) => Ok(Some(value)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                anyhow::bail!("native login local input cancelled");
+            }
+        }
+    }
+}
+fn send_login_input(
+    native: &mut Native,
+    client: ClientId,
+    kind: LoginPromptKind,
+    value: Zeroizing<String>,
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> Result<Pending<TdOk>> {
+    ensure!(
+        !cancel.is_cancelled() && Instant::now() < deadline,
+        "native login expired or cancelled"
+    );
+    ensure!(
+        !value.is_empty() && value.len() <= 1024,
+        "native login local input invalid"
+    );
+    match kind {
+        LoginPromptKind::PhoneNumber => {
+            ensure!(
+                value.starts_with('+')
+                    && (2..=16).contains(&value.len())
+                    && value[1..].bytes().all(|b| b.is_ascii_digit()),
+                "native login phone number invalid"
+            );
+            let mut request = SetAuthenticationPhoneNumber {
+                phone_number: value.to_string(),
+                settings: None,
+            };
+            let result = native.send(client, &request);
+            request.phone_number.zeroize();
+            Ok(result?)
+        }
+        LoginPromptKind::Code => {
+            ensure!(value.len() <= 64, "native login code invalid");
+            let mut request = CheckAuthenticationCode {
+                code: value.to_string(),
+            };
+            let result = native.send(client, &request);
+            request.code.zeroize();
+            Ok(result?)
+        }
+        LoginPromptKind::Password => {
+            let mut request = CheckAuthenticationPassword {
+                password: value.to_string(),
+            };
+            let result = native.send(client, &request);
+            request.password.zeroize();
+            Ok(result?)
+        }
+    }
+}
+
+/// Explicit trusted operator inputs. Secret values are not debug/serialized.
+/// The caller reads app credentials and database key from local secret input,
+/// not shell arguments, agent tools or a remotely supplied config.
+pub struct ExistingSessionParameters {
+    library: PathBuf,
+    database: PathBuf,
+    api_id: i32,
+    api_hash: Zeroizing<String>,
+    database_key: Zeroizing<Vec<u8>>,
+}
+impl ExistingSessionParameters {
+    pub fn new(
+        library: PathBuf,
+        database: PathBuf,
+        api_id: i32,
+        api_hash: Zeroizing<String>,
+        database_key: Zeroizing<Vec<u8>>,
+    ) -> Result<Self> {
+        ensure!(
+            library.is_absolute() && database.is_absolute(),
+            "native session paths must be absolute"
+        );
+        let library = library.canonicalize()?;
+        let database_meta = std::fs::symlink_metadata(&database)?;
+        ensure!(
+            library.is_file() && database_meta.is_dir() && !database_meta.file_type().is_symlink(),
+            "native session requires an existing private database directory"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                database_meta.permissions().mode() & 0o077 == 0,
+                "native session database directory must be private"
+            );
+        }
+        let database = database.canonicalize()?;
+        ensure!(
+            database.to_str().is_some(),
+            "native session path must be UTF-8"
+        );
+        ensure!(
+            api_id > 0 && api_hash.len() == 32 && api_hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "native session app credentials invalid"
+        );
+        ensure!(
+            !database_key.is_empty() && database_key.len() <= 256,
+            "native session database key invalid"
+        );
+        Ok(Self {
+            library,
+            database,
+            api_id,
+            api_hash,
+            database_key,
+        })
+    }
+
+    fn send_parameters(&self, native: &mut Native, client: ClientId) -> Result<Pending<TdOk>> {
+        let directory = self
+            .database
+            .to_str()
+            .ok_or_else(|| anyhow!("native session path must be UTF-8"))?
+            .to_owned();
+        let mut request = SetTdlibParameters {
+            use_test_dc: false,
+            database_directory: directory.clone(),
+            files_directory: directory,
+            database_encryption_key: Bytes(self.database_key.to_vec()),
+            use_file_database: true,
+            use_chat_info_database: true,
+            use_message_database: false,
+            use_secret_chats: false,
+            api_id: self.api_id,
+            api_hash: self.api_hash.to_string(),
+            system_language_code: "en".into(),
+            device_model: "ZeroClaw".into(),
+            system_version: std::env::consts::OS.into(),
+            application_version: env!("CARGO_PKG_VERSION").into(),
+        };
+        let result = native.send(client, &request);
+        request.api_hash.zeroize();
+        request.database_encryption_key.0.zeroize();
+        Ok(result?)
+    }
+}
+
+/// Move-only receipt produced only after the exact native client supplied both
+/// the successful parameters reply and Ready. It is not identity or consent.
+pub(super) struct AuthenticatedNative {
+    native: Native,
+    client: ClientId,
+}
+impl AuthenticatedNative {
+    pub(super) fn into_parts(self) -> (Native, ClientId) {
+        (self.native, self.client)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthPhase {
+    Parameters,
+    Phone,
+    Code,
+    Password,
+    Ready,
+    Unsupported,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    Authorization(AuthPhase),
+    Acknowledged,
+    Other,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Wait,
+    SendParameters,
+    Prompt(LoginPromptKind),
+    Authenticated,
+    Reject,
+}
+struct BootstrapState {
+    login: bool,
+    requested: Option<AuthPhase>,
+    pending: bool,
+    deferred: Option<AuthPhase>,
+}
+impl BootstrapState {
+    fn new(login: bool) -> Self {
+        Self {
+            login,
+            requested: None,
+            pending: false,
+            deferred: None,
+        }
+    }
+    fn permitted(&self, next: AuthPhase) -> bool {
+        match (self.requested, next) {
+            (None, AuthPhase::Parameters)
+            | (Some(AuthPhase::Parameters), AuthPhase::Ready)
+            | (Some(AuthPhase::Phone), AuthPhase::Ready)
+            | (Some(AuthPhase::Code), AuthPhase::Ready)
+            | (Some(AuthPhase::Password), AuthPhase::Ready) => true,
+            (Some(AuthPhase::Parameters), AuthPhase::Phone)
+            | (Some(AuthPhase::Phone), AuthPhase::Code)
+            | (Some(AuthPhase::Code), AuthPhase::Password) => self.login,
+            _ => false,
+        }
+    }
+    fn issue(&mut self, phase: AuthPhase) -> Step {
+        if !self.permitted(phase) {
+            return Step::Reject;
+        }
+        if phase == AuthPhase::Ready {
+            return Step::Authenticated;
+        }
+        self.requested = Some(phase);
+        self.pending = true;
+        match phase {
+            AuthPhase::Parameters => Step::SendParameters,
+            AuthPhase::Phone => Step::Prompt(LoginPromptKind::PhoneNumber),
+            AuthPhase::Code => Step::Prompt(LoginPromptKind::Code),
+            AuthPhase::Password => Step::Prompt(LoginPromptKind::Password),
+            AuthPhase::Ready | AuthPhase::Unsupported => Step::Reject,
+        }
+    }
+    fn advance(&mut self, event: Event) -> Step {
+        match event {
+            Event::Authorization(phase) if self.permitted(phase) => {
+                if self.pending {
+                    if self.deferred.replace(phase).is_some() {
+                        return Step::Reject;
+                    }
+                    Step::Wait
+                } else {
+                    self.issue(phase)
+                }
+            }
+            Event::Acknowledged if self.pending => {
+                self.pending = false;
+                self.deferred
+                    .take()
+                    .map_or(Step::Wait, |phase| self.issue(phase))
+            }
+            Event::Other => Step::Wait,
+            _ => Step::Reject,
+        }
+    }
+}
+
+fn auth_event(kind: &str) -> Event {
+    Event::Authorization(match kind {
+        "authorizationStateWaitTdlibParameters" => AuthPhase::Parameters,
+        "authorizationStateWaitPhoneNumber" => AuthPhase::Phone,
+        "authorizationStateWaitCode" => AuthPhase::Code,
+        "authorizationStateWaitPassword" => AuthPhase::Password,
+        "authorizationStateReady" => AuthPhase::Ready,
+        // Email, QR, registration, premium purchase, closing and other states
+        // are not automated or guessed.
+        _ => AuthPhase::Unsupported,
+    })
+}
+
+/// # Safety
+/// The caller explicitly trusts the code at the supplied absolute library path
+/// (including its native dependencies) and is the sole TDLib user in this
+/// process. Must execute on its dedicated non-Tokio owner thread.
+pub(super) unsafe fn authenticate_local(
+    parameters: ExistingSessionParameters,
+    enrollment: AccountEnrollment,
+    cancel: &CancellationToken,
+    prompts: Option<tokio::sync::mpsc::Sender<LoginPrompt>>,
+) -> Result<AuthenticatedNative> {
+    ensure!(!cancel.is_cancelled(), "native bootstrap cancelled");
+    ensure!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "native bootstrap requires dedicated owner thread"
+    );
+    // SAFETY: the trusted operator / host owns the library choice and process.
+    let mut native = unsafe { Native::load(&parameters.library) }?;
+    ensure!(!cancel.is_cancelled(), "native bootstrap cancelled");
+    let client = native.create_client()?;
+    let mut pending: Option<Pending<TdOk>> = None;
+    let mut input: Option<PendingInput> = None;
+    let mut state = BootstrapState::new(prompts.is_some());
+    let result = (|| -> Result<()> {
+        let deadline = Instant::now()
+            .checked_add(if prompts.is_some() {
+                LOGIN_TIMEOUT
+            } else {
+                BOOTSTRAP_TIMEOUT
+            })
+            .ok_or_else(|| anyhow!("native bootstrap deadline overflow"))?;
+        while Instant::now() < deadline {
+            ensure!(!cancel.is_cancelled(), "native bootstrap cancelled");
+            let event = native.receive_projected(50, |event| {
+                Ok(match event {
+                    ProjectedEvent::Update {
+                        client: actual,
+                        update,
+                    } if actual == client && update.kind() == "updateAuthorizationState" => {
+                        auth_event(&authorization_kind(&update)?)
+                    }
+                    ProjectedEvent::Reply(reply)
+                        if pending.as_ref().is_some_and(|key| reply.matches(key)) =>
+                    {
+                        let key = pending.take().ok_or(Error::UnexpectedResponse)?;
+                        if reply.kind() != "ok" {
+                            return Err(Error::InvalidResponse);
+                        }
+                        match reply.decode(&key)? {
+                            TdOk::Ok => Event::Acknowledged,
+                        }
+                    }
+                    _ => Event::Other,
+                })
+            })?;
+            let Some(event) = event else {
+                if let Some(request) = input.as_ref() {
+                    if let Some(value) = request.on_idle(cancel, deadline)? {
+                        pending = Some(send_login_input(
+                            &mut native,
+                            client,
+                            request.kind,
+                            value,
+                            cancel,
+                            deadline,
+                        )?);
+                        input = None;
+                    }
+                }
+                continue;
+            };
+            ensure!(
+                !cancel.is_cancelled() && Instant::now() < deadline,
+                "native bootstrap expired or cancelled"
+            );
+            ensure!(
+                input.is_none() || !matches!(event, Event::Authorization(_)),
+                "native authorization changed while awaiting local input"
+            );
+            match state.advance(event) {
+                Step::Wait => {}
+                Step::SendParameters => {
+                    ensure!(!cancel.is_cancelled(), "native bootstrap cancelled");
+                    pending = Some(parameters.send_parameters(&mut native, client)?);
+                }
+                Step::Prompt(kind) => {
+                    let sender = prompts.as_ref().ok_or_else(|| {
+                        anyhow!("native database is not an authenticated session")
+                    })?;
+                    ensure!(
+                        input.is_none() && pending.is_none(),
+                        "native login already pending"
+                    );
+                    input = Some(PendingInput::request(sender, kind, cancel, deadline)?);
+                }
+                Step::Authenticated => return Ok(()),
+                Step::Reject => {
+                    anyhow::bail!("native authorization state unsupported or out of order")
+                }
+            }
+        }
+        anyhow::bail!("native bootstrap timed out")
+    })();
+    drop(input);
+    if let Some(key) = pending.take() {
+        native.retire(key);
+    }
+    if let Err(error) = result.and_then(|()| {
+        ensure!(!cancel.is_cancelled(), "native bootstrap cancelled");
+        Ok(())
+    }) {
+        if native.client_count() != 0 {
+            let _ = close_exact_native(&mut native, client, enrollment);
+        }
+        return Err(error);
+    }
+    Ok(AuthenticatedNative { native, client })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_session_inputs_require_private_existing_absolute_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let library = temp.path().join("not-loaded-library");
+        std::fs::write(&library, b"fixture only").unwrap();
+        let database = temp.path().join("database");
+        std::fs::create_dir(&database).unwrap();
+        let parameters = |library: PathBuf, database: PathBuf| {
+            ExistingSessionParameters::new(
+                library,
+                database,
+                1,
+                Zeroizing::new("0123456789abcdef0123456789abcdef".to_owned()),
+                Zeroizing::new(vec![1; 32]),
+            )
+        };
+        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(parameters(library.clone(), database.clone()).is_err());
+        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(parameters(PathBuf::from("relative"), database.clone()).is_err());
+        assert!(parameters(library.clone(), database.clone()).is_ok());
+        let link = temp.path().join("database-link");
+        std::os::unix::fs::symlink(&database, &link).unwrap();
+        assert!(parameters(library, link).is_err());
+    }
+
+    #[test]
+    fn existing_session_requires_parameters_ack_and_ready_in_either_order() {
+        for order in [
+            [Event::Acknowledged, Event::Authorization(AuthPhase::Ready)],
+            [Event::Authorization(AuthPhase::Ready), Event::Acknowledged],
+        ] {
+            let mut state = BootstrapState::new(false);
+            assert_eq!(
+                state.advance(Event::Authorization(AuthPhase::Parameters)),
+                Step::SendParameters
+            );
+            assert_eq!(state.advance(Event::Other), Step::Wait);
+            assert_eq!(state.advance(order[0]), Step::Wait);
+            assert_eq!(state.advance(order[1]), Step::Authenticated);
+        }
+    }
+
+    #[test]
+    fn existing_session_never_retries_or_treats_required_login_as_ready() {
+        for phase in [
+            AuthPhase::Phone,
+            AuthPhase::Unsupported,
+            AuthPhase::Parameters,
+        ] {
+            let mut state = BootstrapState::new(false);
+            assert_eq!(
+                state.advance(Event::Authorization(AuthPhase::Parameters)),
+                Step::SendParameters
+            );
+            assert_eq!(state.advance(Event::Authorization(phase)), Step::Reject);
+        }
+        assert_eq!(
+            BootstrapState::new(false).advance(Event::Authorization(AuthPhase::Ready)),
+            Step::Reject
+        );
+        assert_eq!(
+            BootstrapState::new(false).advance(Event::Acknowledged),
+            Step::Reject
+        );
+    }
+
+    #[test]
+    fn deliberate_login_never_prompts_early_or_replays_and_waits_for_exact_ack() {
+        let mut state = BootstrapState::new(true);
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Parameters)),
+            Step::SendParameters
+        );
+        assert_eq!(
+            state.advance(auth_event("authorizationStateWaitPhoneNumber")),
+            Step::Wait
+        );
+        assert_eq!(
+            state.advance(Event::Acknowledged),
+            Step::Prompt(LoginPromptKind::PhoneNumber)
+        );
+        assert_eq!(state.advance(Event::Acknowledged), Step::Wait);
+        assert_eq!(
+            state.advance(auth_event("authorizationStateWaitCode")),
+            Step::Prompt(LoginPromptKind::Code)
+        );
+        assert_eq!(
+            state.advance(auth_event("authorizationStateWaitPassword")),
+            Step::Wait
+        );
+        assert_eq!(
+            state.advance(Event::Acknowledged),
+            Step::Prompt(LoginPromptKind::Password)
+        );
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Ready)),
+            Step::Wait
+        );
+        assert_eq!(state.advance(Event::Acknowledged), Step::Authenticated);
+
+        let mut state = BootstrapState::new(true);
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Parameters)),
+            Step::SendParameters
+        );
+        assert_eq!(
+            state.advance(auth_event("authorizationStateWaitEmailAddress")),
+            Step::Reject
+        );
+        let mut state = BootstrapState::new(true);
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Parameters)),
+            Step::SendParameters
+        );
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Phone)),
+            Step::Wait
+        );
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Phone)),
+            Step::Reject
+        );
+    }
+
+    #[test]
+    fn local_login_input_is_one_shot_and_cancelled_answers_cannot_escape() {
+        let (prompts, mut ui) = tokio::sync::mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let waiting =
+            PendingInput::request(&prompts, LoginPromptKind::Code, &cancel, deadline).unwrap();
+        let request = ui.try_recv().unwrap();
+        assert_eq!(request.kind(), LoginPromptKind::Code);
+        assert!(waiting.on_idle(&cancel, deadline).unwrap().is_none());
+        cancel.cancel();
+        assert!(waiting.on_idle(&cancel, deadline).is_err());
+        drop(waiting);
+        assert!(request.respond(Zeroizing::new("12345".into())).is_err());
+
+        let cancel = CancellationToken::new();
+        let waiting =
+            PendingInput::request(&prompts, LoginPromptKind::Code, &cancel, deadline).unwrap();
+        ui.try_recv()
+            .unwrap()
+            .respond(Zeroizing::new("12345".into()))
+            .unwrap();
+        assert!(waiting.on_idle(&cancel, deadline).unwrap().is_some());
+    }
+}

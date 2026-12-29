@@ -1,6 +1,10 @@
 //! Explicit programmatic host for the existing shared dispatcher. The caller
 //! provides the trusted native bootstrap on the dedicated owner thread.
-use super::{NativeOwner, PollOutcome, ShutdownStatus, VoiceEngineFactory};
+use super::{
+    ExistingSessionParameters, LoginPrompt, NativeOwner, PollOutcome, ShutdownStatus,
+    VoiceEngineFactory,
+    authenticated_bootstrap::{AuthenticatedNative, authenticate_local},
+};
 use anyhow::{Result, anyhow, ensure};
 use std::{
     path::PathBuf,
@@ -120,6 +124,11 @@ impl NativeHostControl {
     }
 }
 
+enum NativeActivation {
+    AwaitReady(Native, ClientId),
+    Authenticated(AuthenticatedNative),
+}
+
 /// One owned account actor and its one-shot supervisor registration and
 /// outbound receiver. A trusted host must explicitly choose enrollment,
 /// local consent and native bootstrap; default daemon config is untouched.
@@ -171,7 +180,14 @@ impl NativeAccountHost {
     where
         F: FnOnce() -> Result<(Native, ClientId)> + Send + 'static,
     {
-        self.run_inner(config, bootstrap, None).await
+        self.run_inner(
+            config,
+            move |_| {
+                bootstrap().map(|(native, client)| NativeActivation::AwaitReady(native, client))
+            },
+            None,
+        )
+        .await
     }
     #[cfg(feature = "native-calls")]
     pub async fn run_with_tgcalls<F, M>(
@@ -200,8 +216,67 @@ impl NativeAccountHost {
     where
         F: FnOnce() -> Result<(Native, ClientId)> + Send + 'static,
     {
-        self.run_inner(config, bootstrap, Some(factory)).await
+        self.run_inner(
+            config,
+            move |_| {
+                bootstrap().map(|(native, client)| NativeActivation::AwaitReady(native, client))
+            },
+            Some(factory),
+        )
+        .await
     }
+
+    /// Start an existing authenticated local TDLib session before verifying the
+    /// exact enrolled identity. First-time login is not attempted here.
+    ///
+    /// # Safety
+    /// The local operator trusts the supplied absolute native library path and
+    /// its dependencies, and this is the process's only TDLib user.
+    pub async unsafe fn run_existing_session(
+        self,
+        config: Config,
+        parameters: ExistingSessionParameters,
+        voice_factory: Option<VoiceEngineFactory>,
+    ) -> Result<ShutdownStatus> {
+        let enrollment = self.enrollment;
+        self.run_inner(
+            config,
+            move |cancel| {
+                // SAFETY: the caller explicitly owns native library trust.
+                unsafe { authenticate_local(parameters, enrollment, cancel, None) }
+                    .map(NativeActivation::Authenticated)
+            },
+            voice_factory,
+        )
+        .await
+    }
+
+    /// Deliberate first-use local login, limited to phone, code and password.
+    /// The trusted terminal controller owns this prompt sender; requests are
+    /// move-only and cancelled if the prompt is not answered before deadline.
+    ///
+    /// # Safety
+    /// Same native library trust and sole TDLib ownership as the existing-session path.
+    pub async unsafe fn run_login_session(
+        self,
+        config: Config,
+        parameters: ExistingSessionParameters,
+        prompts: mpsc::Sender<LoginPrompt>,
+        voice_factory: Option<VoiceEngineFactory>,
+    ) -> Result<ShutdownStatus> {
+        let enrollment = self.enrollment;
+        self.run_inner(
+            config,
+            move |cancel| {
+                // SAFETY: the caller explicitly owns native library trust.
+                unsafe { authenticate_local(parameters, enrollment, cancel, Some(prompts)) }
+                    .map(NativeActivation::Authenticated)
+            },
+            voice_factory,
+        )
+        .await
+    }
+
     async fn run_inner<F>(
         self,
         config: Config,
@@ -209,7 +284,7 @@ impl NativeAccountHost {
         voice_factory: Option<VoiceEngineFactory>,
     ) -> Result<ShutdownStatus>
     where
-        F: FnOnce() -> Result<(Native, ClientId)> + Send + 'static,
+        F: FnOnce(&CancellationToken) -> Result<NativeActivation> + Send + 'static,
     {
         let Self {
             channel,
@@ -230,15 +305,25 @@ impl NativeAccountHost {
                     if native_cancel.is_cancelled() {
                         return Err(anyhow!("native host cancelled before bootstrap"));
                     }
-                    let (native, client) = bootstrap()?;
-                    let mut owner = NativeOwner::new(
-                        native,
-                        client,
-                        native_channel.clone(),
-                        enrollment,
-                        runtime,
-                        outbound,
-                    )?;
+                    let mut owner = match bootstrap(&native_cancel)? {
+                        NativeActivation::AwaitReady(native, client) => NativeOwner::new(
+                            native,
+                            client,
+                            native_channel.clone(),
+                            enrollment,
+                            runtime,
+                            outbound,
+                        )?,
+                        NativeActivation::Authenticated(authenticated) => {
+                            NativeOwner::from_authenticated(
+                                authenticated,
+                                native_channel.clone(),
+                                enrollment,
+                                runtime,
+                                outbound,
+                            )?
+                        }
+                    };
                     if let Some(factory) = voice_factory {
                         owner = owner.with_voice_factory(factory);
                     }

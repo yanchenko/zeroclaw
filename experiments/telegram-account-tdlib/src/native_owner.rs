@@ -287,6 +287,25 @@ impl NativeOwner {
         })
     }
 
+    /// Consume exact bootstrap Ready, then start existing identity verification
+    /// before any ordinary receive. Ready alone never grants consent.
+    pub(super) fn from_authenticated(
+        authenticated: super::authenticated_bootstrap::AuthenticatedNative,
+        channel: Arc<TelegramAccountChannel>,
+        enrollment: AccountEnrollment,
+        runtime: Handle,
+        outbound: mpsc::Receiver<OutboundText>,
+    ) -> Result<Self> {
+        let (native, client) = authenticated.into_parts();
+        let mut owner = Self::new(native, client, channel, enrollment, runtime, outbound)?;
+        owner.ready_latched = true;
+        if let Err(error) = owner.begin_verification() {
+            let _ = owner.shutdown();
+            return Err(error);
+        }
+        Ok(owner)
+    }
+
     /// Trusted host configures a real media engine before incoming call
     /// observation. Without it no call offer or AcceptCall is issued.
     pub fn with_voice_factory(mut self, factory: VoiceEngineFactory) -> Self {
@@ -784,7 +803,7 @@ impl NativeOwner {
         close_exact_native(&mut self.native, self.client, self.enrollment)
     }
 }
-fn close_exact_native(
+pub(super) fn close_exact_native(
     native: &mut Native,
     client_id: ClientId,
     enrollment: AccountEnrollment,

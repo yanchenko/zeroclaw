@@ -10,12 +10,16 @@
 //! incoming native-call transport uses the same account actor gates. No
 //! library loading, login or real account execution occurs in tests.
 #[cfg(feature = "native-projection")]
+mod authenticated_bootstrap;
+#[cfg(feature = "native-projection")]
 mod call_wire;
 mod identity;
 #[cfg(feature = "native-calls")]
 mod tgcalls_engine;
 #[cfg(feature = "native-projection")]
 mod voice_call;
+#[cfg(feature = "native-projection")]
+pub use authenticated_bootstrap::{ExistingSessionParameters, LoginPrompt, LoginPromptKind};
 #[cfg(feature = "native-projection")]
 pub use call_wire::VoiceReady;
 #[cfg(feature = "native-calls")]

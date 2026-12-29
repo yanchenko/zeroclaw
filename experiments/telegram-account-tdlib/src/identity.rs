@@ -215,6 +215,10 @@ pub(super) mod updates {
             ProjectedUpdate::project(self)
         }
     }
+    pub(crate) fn authorization_kind(update: &impl MetadataUpdate) -> WireResult<String> {
+        Ok(update.project::<Auth>()?.authorization_state.kind)
+    }
+
     pub fn classify(
         update: &impl MetadataUpdate,
         enrolled: AccountEnrollment,
@@ -222,7 +226,7 @@ pub(super) mod updates {
         let kind = update.kind();
         if kind == "updateAuthorizationState" {
             return Ok(
-                match update.project::<Auth>()?.authorization_state.kind.as_str() {
+                match authorization_kind(update)?.as_str() {
                     "authorizationStateReady" => IdentityEvent::Ready,
                     "authorizationStateClosed" => IdentityEvent::Closed,
                     _ => IdentityEvent::AuthLost,

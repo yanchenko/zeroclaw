@@ -48,9 +48,22 @@ further polling; dropping the owner seals the actor.
 The explicit programmatic `NativeAccountHost` connects the one-shot account
 registration to the existing channel supervisor and dispatcher, creates the
 trusted caller-supplied native bootstrap on a dedicated thread and drives the
-native owner while the independent async runtime remains active. The caller
-must supply TDLib parameters/authentication bootstrap before the Ready event
-is consumed; this package never supplies credentials or automatic login.
+native owner while the independent async runtime remains active. The legacy caller-supplied bootstrap must return before consuming Ready.
+An explicit existing-session path now accepts operator-trusted absolute
+library/private database paths and separately supplied app credentials and
+database key, drives the exact typed SetTdlibParameters request, and requires
+both that request's successful receipt and the same client's Ready update
+before starting the existing getMe/getUser/getChat verification. The default
+existing-session path does not attempt login. An explicitly selected local
+login instead supports official phone-number, code and password states; each
+native request must have its exact successful reply before the next request,
+and only one move-only local input prompt can be outstanding. The native owner
+continues receiving auth metadata while waiting; a queued auth change must be
+processed before submitting a credential, and any auth change during a prompt
+denies it. Other states (email, QR, registration, premium purchase) and failed
+requests are unsupported, fail closed with attempted exact Close and never
+retry automatically. The bootstrap checks cancellation and deadline.
+No default credentials or app identity copying.
 Local control can query advisory verified identity, prepare a move-only
 consent ticket tied to the exact identity and consent revision, explicitly
 grant with that ticket in one actor command, or revoke Chat consent. Explicit
@@ -67,7 +80,7 @@ pending/quick ACK is never delivery. A bounded early map and retired temp-ID
 quarantine reject stale, ambiguous or conflicting results; Unknown seals
 send authority without retry. No message bodies or server error messages are
 decoded for outbound correlation. No host activation or native library load has been executed in tests,
-and real account authentication remains unimplemented. No credentials, live messages, calls, or network
+and local interactive login has not been executed against a real account. No credentials, live messages, calls, or network
 during tests. A revocation after successful capture cannot retract already
 projected text, but makes submission fail.
 
