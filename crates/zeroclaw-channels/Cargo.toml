@@ -136,7 +136,7 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = [
   "rustls-tls-webpki-roots",
 ], optional = true }
 httparse = { version = "=1.10.1", optional = true }
-tokio-websockets = { version = "=0.13.3", default-features = false, features = ["client", "ring", "rand"], optional = true }
+tokio-websockets = { version = "=0.13.4", default-features = false, features = ["client", "ring", "rand"], optional = true }
 tokio-util = { version = "0.7", default-features = false }
 toml = "1.0"
 urlencoding = "2.1"
@@ -338,13 +338,13 @@ libc = "0.2"
 
 [dev-dependencies]
 httparse = "=1.10.1"
-tokio-websockets = { version = "=0.13.3", default-features = false, features = ["client", "server", "ring", "rand"] }
+tokio-websockets = { version = "=0.13.4", default-features = false, features = ["client", "server", "ring", "rand"] }
 # Synthetic TLS transport and isolated TRACE leakage evidence only.
 rustls = { version = "=0.23.46", default-features = false, features = ["logging", "ring", "std"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["logging", "ring"] }
 log = { version = "=0.4.35", features = ["std"] }
-tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std"] }
+tracing = { version = "=0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["fmt", "std"] }
 # Enables the runtime crate's test-only `ScopedToolRegistry::from_raw_for_test`
 # so channel test fixtures can mint the now-sealed `ChannelRuntimeContext`
 # tools registry. dev-dependency only: never enabled in the shipped channels lib.
