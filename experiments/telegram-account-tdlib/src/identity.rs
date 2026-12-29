@@ -1,0 +1,428 @@
+//! Narrow shared identity metadata. No names, phones, history, draft or body.
+use super::id;
+use anyhow::{Result, ensure};
+use serde::{Deserialize, de::IgnoredAny};
+use tdlib_native::Int53;
+use zeroclaw_channels::telegram_account::{AccountEnrollment, VerifiedIdentity};
+
+#[derive(Deserialize)]
+pub(super) struct UserMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    id: Int53,
+    #[serde(rename = "type")]
+    user_type: Tag,
+    have_access: bool,
+    is_support: bool,
+    restriction_info: Option<IgnoredAny>,
+    paid_message_star_count: Int53,
+}
+#[derive(Deserialize)]
+struct Tag {
+    #[serde(rename = "@type")]
+    kind: String,
+}
+#[derive(Deserialize)]
+pub(super) struct ChatMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    id: Int53,
+    #[serde(rename = "type")]
+    chat_type: PrivateTag,
+    has_protected_content: bool,
+    message_auto_delete_time: i32,
+    block_list: Option<IgnoredAny>,
+    business_bot_manage_bar: Option<IgnoredAny>,
+    permissions: PermissionMeta,
+}
+#[derive(Deserialize)]
+struct PrivateTag {
+    #[serde(rename = "@type")]
+    kind: String,
+    user_id: Int53,
+}
+#[derive(Deserialize)]
+struct PermissionMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    can_send_basic_messages: bool,
+}
+impl UserMeta {
+    pub(super) fn check(&self, expected: u64) -> Result<()> {
+        ensure!(
+            self.kind == "user"
+                && self.id == id(expected)?
+                && self.user_type.kind == "userTypeRegular"
+                && self.have_access
+                && !self.is_support
+                && self.restriction_info.is_none()
+                && self.paid_message_star_count.get() == 0,
+            "account user denied"
+        );
+        Ok(())
+    }
+}
+impl ChatMeta {
+    pub(super) fn check(&self, enrolled: AccountEnrollment) -> Result<()> {
+        ensure!(
+            self.kind == "chat"
+                && self.id == id(enrolled.owner_chat_id)?
+                && self.chat_type.kind == "chatTypePrivate"
+                && self.chat_type.user_id == id(enrolled.owner_id)?
+                && !self.has_protected_content
+                && self.message_auto_delete_time == 0
+                && self.block_list.is_none()
+                && self.business_bot_manage_bar.is_none()
+                && self.permissions.kind == "chatPermissions"
+                && self.permissions.can_send_basic_messages,
+            "account private chat denied"
+        );
+        Ok(())
+    }
+}
+pub(super) fn identity(
+    enrolled: AccountEnrollment,
+    me: &UserMeta,
+    owner: &UserMeta,
+    chat: &ChatMeta,
+) -> Result<VerifiedIdentity> {
+    me.check(enrolled.self_id)?;
+    owner.check(enrolled.owner_id)?;
+    chat.check(enrolled)?;
+    Ok(VerifiedIdentity {
+        self_id: enrolled.self_id,
+        owner_id: enrolled.owner_id,
+        owner_chat_id: enrolled.owner_chat_id,
+        ordinary_private: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const OWNER: AccountEnrollment = AccountEnrollment {
+        account_generation: 1,
+        self_id: 11,
+        owner_id: 42,
+        owner_chat_id: 42,
+    };
+    fn user(id: i64) -> String {
+        format!(
+            r#"{{"@type":"user","id":{id},"type":{{"@type":"userTypeRegular"}},"have_access":true,"is_support":false,"paid_message_star_count":0,"first_name":"ignored","profile_photo":{{"ignored":1e9999}}}}"#
+        )
+    }
+    fn chat() -> String {
+        r#"{"@type":"chat","id":42,"type":{"@type":"chatTypePrivate","user_id":42},"has_protected_content":false,"message_auto_delete_time":0,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true},"last_message":{"ignored":1e9999}}"#.into()
+    }
+    #[test]
+    fn native_identity_metadata_is_required_and_never_decodes_history() {
+        let me = serde_json::from_str::<UserMeta>(&user(11)).unwrap();
+        let owner = serde_json::from_str::<UserMeta>(&user(42)).unwrap();
+        let chat = serde_json::from_str::<ChatMeta>(&chat()).unwrap();
+        assert!(identity(OWNER, &me, &owner, &chat).is_ok());
+        assert!(identity(OWNER, &owner, &me, &chat).is_err());
+        let denied = user(42).replace("\"have_access\":true", "\"have_access\":false");
+        assert!(
+            serde_json::from_str::<UserMeta>(&denied)
+                .unwrap()
+                .check(42)
+                .is_err()
+        );
+        let missing = user(42).replace("\"have_access\":true,", "");
+        assert!(serde_json::from_str::<UserMeta>(&missing).is_err());
+    }
+}
+
+#[cfg(feature = "native-projection")]
+pub(super) mod updates {
+    use super::*;
+    use tdlib_native::native::{Error, ProjectedUpdate};
+    type WireResult<T> = std::result::Result<T, Error>;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum IdentityEvent {
+        Ready,
+        Closed,
+        AuthLost,
+        Revoke,
+        Unchanged,
+        Other,
+    }
+    #[derive(Deserialize)]
+    struct Auth {
+        authorization_state: Tag,
+    }
+    #[derive(Deserialize)]
+    struct Id {
+        id: Int53,
+    }
+    #[derive(Deserialize)]
+    struct UserId {
+        user: Id,
+    }
+    #[derive(Deserialize)]
+    struct ChatId {
+        chat: Id,
+    }
+    #[derive(Deserialize)]
+    struct UserUpdate {
+        user: UserMeta,
+    }
+    #[derive(Deserialize)]
+    struct ChatUpdate {
+        chat: ChatMeta,
+    }
+    #[derive(Deserialize)]
+    struct ChatScope {
+        chat_id: Int53,
+    }
+    #[derive(Deserialize)]
+    struct PermissionsUpdate {
+        permissions: PermissionMeta,
+    }
+    #[derive(Deserialize)]
+    struct ProtectedUpdate {
+        has_protected_content: bool,
+    }
+    #[derive(Deserialize)]
+    struct AutoDeleteUpdate {
+        message_auto_delete_time: i32,
+    }
+    fn required_nullable<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<Option<IgnoredAny>, D::Error> {
+        Option::<IgnoredAny>::deserialize(d)
+    }
+    // Explicit null allowed; absence is malformed, not proof of permission.
+    #[derive(Deserialize)]
+    struct BlockUpdate {
+        #[serde(deserialize_with = "required_nullable")]
+        block_list: Option<IgnoredAny>,
+    }
+    #[derive(Deserialize)]
+    struct BusinessUpdate {
+        #[serde(deserialize_with = "required_nullable")]
+        business_bot_manage_bar: Option<IgnoredAny>,
+    }
+    pub trait MetadataUpdate {
+        fn kind(&self) -> &str;
+        fn project<P: serde::de::DeserializeOwned>(&self) -> WireResult<P>;
+    }
+    impl MetadataUpdate for ProjectedUpdate<'_> {
+        fn kind(&self) -> &str {
+            ProjectedUpdate::kind(self)
+        }
+        fn project<P: serde::de::DeserializeOwned>(&self) -> WireResult<P> {
+            ProjectedUpdate::project(self)
+        }
+    }
+    pub fn classify(
+        update: &impl MetadataUpdate,
+        enrolled: AccountEnrollment,
+    ) -> WireResult<IdentityEvent> {
+        let kind = update.kind();
+        if kind == "updateAuthorizationState" {
+            return Ok(
+                match update.project::<Auth>()?.authorization_state.kind.as_str() {
+                    "authorizationStateReady" => IdentityEvent::Ready,
+                    "authorizationStateClosed" => IdentityEvent::Closed,
+                    _ => IdentityEvent::AuthLost,
+                },
+            );
+        }
+        if kind == "updateUser" {
+            let peer = update.project::<UserId>()?.user.id.get();
+            let expected = if i64::try_from(enrolled.self_id).ok() == Some(peer) {
+                enrolled.self_id
+            } else if i64::try_from(enrolled.owner_id).ok() == Some(peer) {
+                enrolled.owner_id
+            } else {
+                return Ok(IdentityEvent::Other);
+            };
+            return Ok(
+                if update.project::<UserUpdate>()?.user.check(expected).is_ok() {
+                    IdentityEvent::Unchanged
+                } else {
+                    IdentityEvent::Revoke
+                },
+            );
+        }
+        if kind == "updateNewChat" {
+            let peer = update.project::<ChatId>()?.chat.id.get();
+            if i64::try_from(enrolled.owner_chat_id).ok() != Some(peer) {
+                return Ok(IdentityEvent::Other);
+            }
+            return Ok(
+                if update.project::<ChatUpdate>()?.chat.check(enrolled).is_ok() {
+                    IdentityEvent::Unchanged
+                } else {
+                    IdentityEvent::Revoke
+                },
+            );
+        }
+        if !matches!(
+            kind,
+            "updateChatPermissions"
+                | "updateChatHasProtectedContent"
+                | "updateChatMessageAutoDeleteTime"
+                | "updateChatBlockList"
+                | "updateChatBusinessBotManageBar"
+                | "updateChatMessageSender"
+                | "updateChatIsMarkedAsSpam"
+        ) {
+            return Ok(IdentityEvent::Other);
+        }
+        let scope = update.project::<ChatScope>()?;
+        if i64::try_from(enrolled.owner_chat_id).ok() != Some(scope.chat_id.get()) {
+            return Ok(IdentityEvent::Other);
+        }
+        let allowed = match kind {
+            "updateChatPermissions" => {
+                let p = update.project::<PermissionsUpdate>()?.permissions;
+                p.kind == "chatPermissions" && p.can_send_basic_messages
+            }
+            "updateChatHasProtectedContent" => {
+                !update.project::<ProtectedUpdate>()?.has_protected_content
+            }
+            "updateChatMessageAutoDeleteTime" => {
+                update
+                    .project::<AutoDeleteUpdate>()?
+                    .message_auto_delete_time
+                    == 0
+            }
+            "updateChatBlockList" => update.project::<BlockUpdate>()?.block_list.is_none(),
+            "updateChatBusinessBotManageBar" => update
+                .project::<BusinessUpdate>()?
+                .business_bot_manage_bar
+                .is_none(),
+            // No authority proof for these states in this narrow profile.
+            _ => false,
+        };
+        Ok(if allowed {
+            IdentityEvent::Unchanged
+        } else {
+            IdentityEvent::Revoke
+        })
+    }
+}
+
+#[cfg(all(test, feature = "native-projection"))]
+mod update_tests {
+    use super::updates::*;
+    use super::*;
+    use tdlib_native::native::Error;
+    struct Fixture<'a> {
+        kind: &'a str,
+        wire: &'a str,
+    }
+    impl MetadataUpdate for Fixture<'_> {
+        fn kind(&self) -> &str {
+            self.kind
+        }
+        fn project<P: serde::de::DeserializeOwned>(&self) -> std::result::Result<P, Error> {
+            serde_json::from_str(self.wire).map_err(|_| Error::InvalidResponse)
+        }
+    }
+    const OWNER: AccountEnrollment = AccountEnrollment {
+        account_generation: 1,
+        self_id: 11,
+        owner_id: 42,
+        owner_chat_id: 42,
+    };
+    #[test]
+    fn native_identity_updates_fail_closed_for_relevant_changes_and_malformed_fields() {
+        use IdentityEvent::*;
+        for (kind, wire, expected) in [
+            (
+                "updateAuthorizationState",
+                r#"{"authorization_state":{"@type":"authorizationStateReady"}}"#,
+                Ready,
+            ),
+            (
+                "updateAuthorizationState",
+                r#"{"authorization_state":{"@type":"authorizationStateClosed"}}"#,
+                Closed,
+            ),
+            (
+                "updateChatPermissions",
+                r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true}}"#,
+                Unchanged,
+            ),
+            (
+                "updateChatPermissions",
+                r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":false}}"#,
+                Revoke,
+            ),
+            (
+                "updateChatHasProtectedContent",
+                r#"{"chat_id":42,"has_protected_content":true}"#,
+                Revoke,
+            ),
+            (
+                "updateChatMessageAutoDeleteTime",
+                r#"{"chat_id":42,"message_auto_delete_time":30}"#,
+                Revoke,
+            ),
+            (
+                "updateChatBusinessBotManageBar",
+                r#"{"chat_id":42,"business_bot_manage_bar":{"large":1e9999}}"#,
+                Revoke,
+            ),
+            (
+                "updateChatBlockList",
+                r#"{"chat_id":42,"block_list":null}"#,
+                Unchanged,
+            ),
+            (
+                "updateChatBlockList",
+                r#"{"chat_id":42,"block_list":{"@type":"blockListMain"}}"#,
+                Revoke,
+            ),
+            (
+                "updateChatMessageSender",
+                r#"{"chat_id":42,"message_sender_id":{"@type":"messageSenderChat"}}"#,
+                Revoke,
+            ),
+            (
+                "updateUser",
+                r#"{"user":{"id":999,"private":1e9999}}"#,
+                Other,
+            ),
+            (
+                "updateUser",
+                r#"{"user":{"@type":"user","id":42,"type":{"@type":"userTypeRegular"},"have_access":false,"is_support":false,"paid_message_star_count":0}}"#,
+                Revoke,
+            ),
+            (
+                "updateChatPermissions",
+                r#"{"chat_id":999,"private":1e9999}"#,
+                Other,
+            ),
+            (
+                "updateChatLastMessage",
+                r#"{"chat_id":42,"last_message":{"private":1e9999}}"#,
+                Other,
+            ),
+        ] {
+            assert_eq!(
+                classify(&Fixture { kind, wire }, OWNER).unwrap(),
+                expected,
+                "{kind}"
+            );
+        }
+        for (kind, wire) in [
+            (
+                "updateAuthorizationState",
+                r#"{"authorization_state":null}"#,
+            ),
+            (
+                "updateChatPermissions",
+                r#"{"chat_id":42,"permissions":{"@type":"chatPermissions"}}"#,
+            ),
+            ("updateChatBlockList", r#"{"chat_id":42}"#),
+            ("updateUser", r#"{"user":{"id":42}}"#),
+            ("updateNewChat", r#"{"chat":{"id":42}}"#),
+        ] {
+            assert!(classify(&Fixture { kind, wire }, OWNER).is_err(), "{kind}");
+        }
+    }
+}

@@ -58,6 +58,9 @@ pub struct VerifiedIdentity {
 pub struct IdentityTicket(u128);
 #[derive(Clone, Copy)]
 pub struct ReceiveAuthority(Authority);
+/// Opaque exact verified account identity epoch, independent of local consent revisions.
+#[derive(Clone, Copy)]
+pub struct NativeIdentityEpoch(Authority);
 
 /// One native receive attempt, minted by the account actor before polling.
 pub struct SelectiveReceiveWindow {
@@ -531,6 +534,25 @@ impl TelegramAccountChannel {
         ))
     }
 
+    /// Trusted transport verifies it is attached to this exact actor enrollment.
+    pub async fn check_transport_enrollment(&self, enrollment: AccountEnrollment) -> Result<()> {
+        self.worker
+            .call(move |state| {
+                ensure!(
+                    state.enrollment == enrollment,
+                    "account transport enrollment mismatch"
+                );
+                Ok(())
+            })
+            .await
+    }
+
+    /// Fail closed if the sole native owner is lost or cannot confirm revocation.
+    /// This does not close native TDLib or retract already claimed I/O.
+    pub fn seal_native_transport(&self) {
+        self.worker.stop.cancel();
+    }
+
     /// Start a fresh authorization epoch and mint one-use verification ticket.
     /// The transport owns actual getMe/user/chat request tickets and privacy
     /// projections; it may not report unverified results through this seam.
@@ -559,6 +581,17 @@ impl TelegramAccountChannel {
         ticket: IdentityTicket,
         identity: VerifiedIdentity,
     ) -> Result<()> {
+        self.verify_native_identity(ticket, identity)
+            .await
+            .map(|_| ())
+    }
+    /// The exact one-use native verification ticket yields an opaque identity
+    /// epoch; the transport cannot rebind to a later actor identity.
+    pub async fn verify_native_identity(
+        &self,
+        ticket: IdentityTicket,
+        identity: VerifiedIdentity,
+    ) -> Result<NativeIdentityEpoch> {
         self.worker
             .call(move |s| {
                 ensure!(s.identity_ticket == Some(ticket.0), "stale identity ticket");
@@ -570,6 +603,10 @@ impl TelegramAccountChannel {
                         identity.owner_chat_id,
                         identity.ordinary_private,
                     )
+                    .map_err(|_| anyhow!("account identity denied"))?;
+                s.gate
+                    .capture()
+                    .map(NativeIdentityEpoch)
                     .map_err(|_| anyhow!("account identity denied"))
             })
             .await
@@ -664,12 +701,32 @@ impl TelegramAccountChannel {
     }
     /// Dedicated native owner thread only. Never calls the async runtime.
     pub fn begin_selective_receive(&self) -> Result<SelectiveReceiveWindow> {
+        self.begin_selective_receive_inner(None)
+    }
+    /// Native owner must provide the verified identity epoch, not just
+    /// whichever current local consent happens to be valid.
+    pub fn begin_selective_receive_for(
+        &self,
+        identity: NativeIdentityEpoch,
+    ) -> Result<SelectiveReceiveWindow> {
+        self.begin_selective_receive_inner(Some(identity))
+    }
+    fn begin_selective_receive_inner(
+        &self,
+        identity: Option<NativeIdentityEpoch>,
+    ) -> Result<SelectiveReceiveWindow> {
         let received = Instant::now();
         let deadline = received
             .checked_add(COMMAND_TIMEOUT)
             .ok_or_else(|| anyhow!("account receive deadline overflow"))?;
         self.worker.call_native(deadline, move |s| {
             s.selective_now()?;
+            if let Some(identity) = identity {
+                ensure!(
+                    s.gate.same_identity_epoch(identity.0),
+                    "account native identity epoch changed"
+                );
+            }
             let (authority, grant_secs) = s
                 .selective_grant
                 .ok_or_else(|| anyhow!("account selective grant absent"))?;
@@ -1366,6 +1423,65 @@ mod tests {
                 .await
                 .is_err()
         );
+        channel.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn account_native_identity_epoch_does_not_restamp_reauthorized_actor() {
+        let dir = private_test_dir();
+        let (channel, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let channel = std::sync::Arc::new(channel);
+        let identity = || VerifiedIdentity {
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+            ordinary_private: true,
+        };
+        let ticket = channel.begin_authorization().await.unwrap();
+        let old = channel
+            .verify_native_identity(ticket, identity())
+            .await
+            .unwrap();
+        channel.set_consent(true, false).await.unwrap();
+        let c = channel.clone();
+        assert!(
+            std::thread::spawn(move || c.begin_selective_receive_for(old))
+                .join()
+                .unwrap()
+                .is_ok()
+        );
+        // Local consent revision may change without changing the exact
+        // independently verified native identity epoch.
+        channel.set_consent(false, false).await.unwrap();
+        channel.set_consent(true, false).await.unwrap();
+        let c = channel.clone();
+        assert!(
+            std::thread::spawn(move || c.begin_selective_receive_for(old))
+                .join()
+                .unwrap()
+                .is_ok()
+        );
+        let ticket = channel.begin_authorization().await.unwrap();
+        let current = channel
+            .verify_native_identity(ticket, identity())
+            .await
+            .unwrap();
+        channel.set_consent(true, false).await.unwrap();
+        let c = channel.clone();
+        assert!(
+            std::thread::spawn(move || c.begin_selective_receive_for(old))
+                .join()
+                .unwrap()
+                .is_err()
+        );
+        let c = channel.clone();
+        assert!(
+            std::thread::spawn(move || c.begin_selective_receive_for(current))
+                .join()
+                .unwrap()
+                .is_ok()
+        );
+        channel.seal_native_transport();
+        assert!(channel.capture_receive_authority().await.is_err());
         channel.close().await.unwrap();
     }
     #[tokio::test]

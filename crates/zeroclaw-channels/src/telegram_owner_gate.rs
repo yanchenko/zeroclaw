@@ -261,6 +261,11 @@ impl<S: ReceiptStore> OwnerGate<S> {
         self.advance_revision()?;
         Ok(old)
     }
+    pub(crate) fn same_identity_epoch(&self, captured: Authority) -> bool {
+        self.capture().is_ok_and(|current| {
+            current.worker == captured.worker && current.auth_epoch == captured.auth_epoch
+        })
+    }
     pub(crate) fn capture(&self) -> Result<Authority, Denied> {
         if self.terminal {
             return Err(Denied::Closed);

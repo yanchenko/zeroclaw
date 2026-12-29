@@ -4,9 +4,15 @@
 //! not be wired to Native::receive for live account data: the wrapper needs
 //! selective metadata projection before content materialization. An actual
 //! transport must own exact client/receipt and receive-time authority. The
-//! optional selective callback uses real actor capture before body projection,
-//! but is not itself the native owner loop.
+//! optional native owner polls one exact client, validates identity and
+//! authority-changing metadata before subsequent polls, and submits selectively
+//! captured text. No library loading, login or native message sending is done here.
+mod identity;
+#[cfg(feature = "native-projection")]
+mod native_owner;
 mod selective;
+#[cfg(feature = "native-projection")]
+pub use native_owner::{NativeOwner, PollOutcome};
 #[cfg(feature = "native-projection")]
 pub use selective::capture_projected_text;
 
@@ -17,9 +23,8 @@ use tdlib_native::{
     api::{
         functions::SendMessage,
         types::{
-            AuthorizationState, Chat, ChatPermissions, ChatType, FormattedText,
-            InputMessageContent, LinkPreviewOptions, Message, MessageSendOptions, MessageSender,
-            MessageSendingState, Update, User, UserType,
+            AuthorizationState, Chat, FormattedText, InputMessageContent, LinkPreviewOptions,
+            Message, MessageSendOptions, MessageSender, MessageSendingState, Update, User,
         },
     },
 };
@@ -64,61 +69,13 @@ impl OwnerProjection {
             matches!(auth, AuthorizationState::AuthorizationStateReady),
             "account not Ready"
         );
-        fn ordinary(user: &User, expected: Int53) -> bool {
-            let User::User {
-                id,
-                r#type,
-                have_access,
-                restriction_info,
-                paid_message_star_count,
-                is_support,
-                ..
-            } = user;
-            *id == expected
-                && *have_access
-                && !is_support
-                && restriction_info.is_none()
-                && paid_message_star_count.get() == 0
-                && matches!(r#type.as_deref(), Some(UserType::UserTypeRegular))
-        }
-        ensure!(
-            ordinary(me, id(self.enrolled.self_id)?)
-                && ordinary(owner, id(self.enrolled.owner_id)?),
-            "account user denied"
-        );
-        let expected_owner = id(self.enrolled.owner_id)?;
-        let Chat::Chat {
-            id: chat_id,
-            r#type,
-            has_protected_content,
-            message_auto_delete_time,
-            block_list,
-            permissions,
-            business_bot_manage_bar,
-            ..
-        } = chat;
-        ensure!(
-            *chat_id == id(self.enrolled.owner_chat_id)?
-                && matches!(r#type.as_deref(),Some(ChatType::ChatTypePrivate{user_id}) if *user_id==expected_owner)
-                && !has_protected_content
-                && *message_auto_delete_time == 0
-                && block_list.is_none()
-                && business_bot_manage_bar.is_none()
-                && matches!(
-                    permissions.as_deref(),
-                    Some(ChatPermissions::ChatPermissions {
-                        can_send_basic_messages: true,
-                        ..
-                    })
-                ),
-            "account private chat denied"
-        );
-        Ok(VerifiedIdentity {
-            self_id: self.enrolled.self_id,
-            owner_id: self.enrolled.owner_id,
-            owner_chat_id: self.enrolled.owner_chat_id,
-            ordinary_private: true,
-        })
+        // Only this synthetic fixture path serializes already materialized
+        // generated objects. Native replies project the same narrow metadata
+        // directly from the borrowed wire.
+        let me = serde_json::from_value::<identity::UserMeta>(serde_json::to_value(me)?)?;
+        let owner = serde_json::from_value::<identity::UserMeta>(serde_json::to_value(owner)?)?;
+        let chat = serde_json::from_value::<identity::ChatMeta>(serde_json::to_value(chat)?)?;
+        identity::identity(self.enrolled, &me, &owner, &chat)
     }
 
     /// Only ordinary newMessage text, no history, edits, media, bots,
