@@ -9,6 +9,9 @@ use zeroclaw_config::schema::{GptLiveCapability, SpeechToSpeechConfig};
 
 const MAX_WIRE: usize = 256 * 1024;
 
+#[cfg(test)]
+mod upgrade_guard;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportUnavailable {
     Config(GptLiveCapability),

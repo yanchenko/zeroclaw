@@ -179,6 +179,36 @@ adapter intentionally treats operation cancellation as terminal. Call
 authorization, exact generation/receipt binding, media pacing and actual
 live validation remain separate from this offline transport proof.
 
+## Bounded strict upgrade guard (G6a)
+
+The pinned alternative tokio-websockets 0.13.3 was inspected against its
+Cargo.lock package checksum. It has no direct logging calls or logging
+dependency, checks individual frame length before allocation and aggregate
+continuation length before append, and performs one connection without
+redirect. However, its HTTP response decoder has no cumulative byte cap
+and does not validate several necessary upgrade response headers. The
+initial guard is therefore an offline fixture only.
+
+BoundedUpgradeIo retains at most 16 KiB of upgrade input before exposing
+any bytes to the downstream decoder, using a fixed 4 KiB read scratch.
+It requires HTTP/1.1 status 101, CRLF (no folded headers), exactly one
+valid Upgrade, Connection and canonical 20-byte accept value, and rejects
+unrequested protocol/extensions and content/transfer framing. It does
+not prove the nonce challenge: the subsequent audited WebSocket handshake
+must independently compare the actual nonce-derived accept hash (including
+a wrong-nonce regression). Bytes after the header delimiter are preserved;
+a limit/protocol/truncated-EOF fault drops the underlying stream, with no
+subsequent read/write/flush. A trusted caller must enforce an absolute
+handshake deadline. No actual network connector or credential-bearing
+stream is enabled.
+
+TDD on base b354850: 29 existing tests passed and four new guard
+tests failed as expected under the pass-through scaffold. The corrected
+test-only guard preserves these assertions and adds a positive exact-byte
+limit and request/read-ahead test. The production logging blocker remains
+until the pinned replacement, guarded TLS handshake, sentinel capture and
+concurrent media driver are independently validated.
+
 ## Open decisions before upstream submission
 
 - Supported real voice authorization and billing path, including whether official subscription entitlement becomes available.
