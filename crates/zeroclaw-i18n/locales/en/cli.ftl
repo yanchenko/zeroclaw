@@ -1590,12 +1590,14 @@ cli-telegram-account-voice-profile-invalid = Select an enabled canonical speech_
 cli-telegram-account-voice-authorization = Voice requires a configured voice profile and explicit --allow-voice-provider authorization together.
 cli-telegram-account-voice-feature = Rebuild with channel-telegram-account-calls and the verified local ABI2 shim to use voice.
 cli-telegram-account-trust-path = The selected native library is {$path}. Press Y only if you trust this code and its dependencies.
-cli-telegram-account-voice-menu = Voice controls: V grant, X revoke, A review and accept incoming call, D decline.
+cli-telegram-account-voice-menu = Voice controls: V grant, X revoke, A review and accept incoming call, D decline, O approve outgoing call.
 cli-telegram-account-voice-confirm = Grant Voice for the verified owner and configured provider? Press Y to approve; any other key denies.
 cli-telegram-account-voice-granted = Voice consent granted for this verified session; each call still requires local acceptance.
 cli-telegram-account-voice-revoked = Voice consent revoked.
 cli-telegram-account-accept-call = Accept exact incoming call {$call} from enrolled owner {$owner}? Press Y to accept; any other key declines.
 cli-telegram-account-no-call = No currently eligible incoming call.
+cli-telegram-account-outgoing-call = Call the exact enrolled owner {$owner}? Press Y to approve this one outgoing call; any other key denies.
+cli-telegram-account-outgoing-not-ready = No current eligible outgoing call reservation; verify Voice consent and that another call is not active.
 
 
 

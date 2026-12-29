@@ -108,8 +108,16 @@ denied/terminal offers never become leases. Incoming call updates do not carry
 a server creation timestamp; the grant check is at the native receive
 boundary, not proof that the server offer was created after consent. Explicit
 local acceptance is still required. Voice and Chat grants remain separate. Signaling is exact-client/current-lease only, bounded and ordered
-with one outstanding native signaling receipt. No outgoing creation or
-group/video call is supported.
+with one outstanding native signaling receipt. An explicitly approved local
+outgoing call reserves the same actor generation before the one typed
+CreateCall request. The exact returned local CallId and matching nonzero
+persistent ID/owner/direction bind that generation once; initial unique ID
+zero is not remote answer. Only bounded early metadata is retained before
+the receipt; Ready or signaling bodies cannot be replayed. The bound outgoing
+path never invokes AcceptCall, and tgcalls uses its actual outgoing direction.
+If local creation outcome is unknown, retire and end the native host rather
+than repeat it; only a known exact local ID may be discarded. Group/video
+calls are not supported.
 
 Only reference protocol 11.0.0 and layers 65–92 are advertised. Reflector
 server conversion follows the released Telegram Desktop mapping, with
@@ -205,8 +213,9 @@ provider and potentially incur usage costs. No GPT/Grok fallback is used;
 the first real bridge accepts enabled Gemini native-audio only and refuses
 a required unsupported proxy. The local operator separately grants Voice
 (V, then Y), revokes Voice (X), reviews and accepts a current incoming call
-(A, then Y), or declines it (D). No call acceptance from a chat message or
-model action. One exact registered speech Arc owns the real supervised
+(A, then Y), declines it (D), or explicitly approves a new outgoing call to
+the enrolled owner (O, then Y). No call approval or initiation from a chat
+message or model action. One exact registered speech Arc owns the real supervised
 dispatcher listener; the generic parked factory skips that alias. Native
 Accept requires live listener readiness and the exact authorized call lease.
 Only after accepted Ready and actual tgcalls engine construction does a

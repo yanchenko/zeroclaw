@@ -316,6 +316,29 @@ fn local_controller(
                     eprintln!("{}", text("cli-telegram-account-no-call"));
                 }
             }
+            Some('o') if voice_enabled => {
+                let Ok(offer) = runtime.block_on(control.prepare_outgoing_call()) else {
+                    eprintln!("{}", text("cli-telegram-account-outgoing-not-ready"));
+                    continue;
+                };
+                eprintln!(
+                    "{}",
+                    get_required_cli_string_with_args(
+                        "cli-telegram-account-outgoing-call",
+                        &[("owner", &enrollment.owner_id.to_string())],
+                    ),
+                );
+                if local_action(&cancel)? == Some('y') {
+                    if runtime
+                        .block_on(control.approve_outgoing_call(offer))
+                        .is_err()
+                    {
+                        eprintln!("{}", text("cli-telegram-account-outgoing-not-ready"));
+                    }
+                } else {
+                    let _ = runtime.block_on(control.decline_outgoing_call(offer));
+                }
+            }
             Some('q') | None => break,
             _ => {}
         }

@@ -17,7 +17,7 @@ use zeroclaw_channels::{
         },
         resolve_persona,
     },
-    telegram_account::NativeIncomingCallLease,
+    telegram_account::NativeCallLease,
 };
 use zeroclaw_config::schema::SpeechToSpeechConfig;
 use zeroclaw_gemini_live::session::{ClientConfig, Session};
@@ -66,7 +66,7 @@ pub trait VoiceMediaPort {
 pub fn tgcalls_voice_factory<R, F>(ready: R, mut media: F) -> VoiceEngineFactory
 where
     R: Fn() -> bool + Send + 'static,
-    F: FnMut(&NativeIncomingCallLease) -> Result<Box<dyn VoiceMediaPort>> + Send + 'static,
+    F: FnMut(&NativeCallLease) -> Result<Box<dyn VoiceMediaPort>> + Send + 'static,
 {
     VoiceEngineFactory::new(ready, move |ready, lease| -> Result<Box<dyn VoiceEngine>> {
         ensure!(
@@ -198,7 +198,7 @@ struct TgCallsEngine {
     stopped: bool,
 }
 impl TgCallsEngine {
-    fn create_call(ready: VoiceReady, lease: &NativeIncomingCallLease) -> Result<Call> {
+    fn create_call(ready: VoiceReady, lease: &NativeCallLease) -> Result<Call> {
         ensure!(
             !lease.cancellation().is_cancelled(),
             "native voice lease closed"
@@ -219,7 +219,7 @@ impl TgCallsEngine {
         let config = Config {
             version: VOICE_VERSION,
             key: ready.key(),
-            outgoing: false,
+            outgoing: lease.outgoing(),
             enable_p2p: ready.enable_p2p,
             max_api_layer: ready.max_layer,
             servers: &servers,

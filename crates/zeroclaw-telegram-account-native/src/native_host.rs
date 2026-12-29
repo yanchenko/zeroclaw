@@ -20,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_channels::{
     orchestrator::{NativeAccountRegistration, start_channels_with_native_account},
     telegram_account::{
-        AccountEnrollment, NativeConsentTicket, NativeIncomingCallOffer, OutboundText,
-        SubmissionOutcome, TelegramAccountChannel,
+        AccountEnrollment, NativeConsentTicket, NativeIncomingCallOffer, NativeOutgoingCallOffer,
+        OutboundText, SubmissionOutcome, TelegramAccountChannel,
     },
 };
 use zeroclaw_config::schema::Config;
@@ -107,6 +107,30 @@ impl NativeHostControl {
             .ok_or_else(|| anyhow!("native host absent"))?;
         channel.decline_native_incoming_call(offer).await
     }
+    pub async fn prepare_outgoing_call(&self) -> Result<NativeOutgoingCallOffer> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow!("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.prepare_native_outgoing_call().await
+    }
+    pub async fn approve_outgoing_call(&self, offer: NativeOutgoingCallOffer) -> Result<()> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow!("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.approve_native_outgoing_call(offer).await
+    }
+    pub async fn decline_outgoing_call(&self, offer: NativeOutgoingCallOffer) -> Result<()> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow!("native host absent"))?;
+        channel.decline_native_outgoing_call(offer).await
+    }
+
     /// Advisory status only; not authority for a later consent grant.
     pub async fn identity_available(&self) -> bool {
         if self.cancel.is_cancelled() {
@@ -256,7 +280,7 @@ impl NativeAccountHost {
         F: FnOnce() -> Result<(Native, ClientId)> + Send + 'static,
         R: Fn() -> bool + Send + 'static,
         M: FnMut(
-                &zeroclaw_channels::telegram_account::NativeIncomingCallLease,
+                &zeroclaw_channels::telegram_account::NativeCallLease,
             ) -> Result<Box<dyn super::VoiceMediaPort>>
             + Send
             + 'static,

@@ -1,4 +1,4 @@
-//! Exact incoming call signaling on the one native TDLib owner thread.
+//! Exact private call signaling on the one native TDLib owner thread.
 use super::call_wire::{
     self, CallHeader, CallHeaderEnvelope, ReadyEnvelope, SignalEnvelope, SignalHeader, VoiceReady,
 };
@@ -10,15 +10,15 @@ use std::{
 use tdlib_native::{
     Bytes, Int64,
     api::{
-        functions::{AcceptCall, DiscardCall, SendCallSignalingData},
-        types::Ok as TdOk,
+        functions::{AcceptCall, CreateCall, DiscardCall, SendCallSignalingData},
+        types::{CallId as TdCallId, Ok as TdOk},
     },
     native::{ClientId, Error, Native, Pending, ProjectedReply, ProjectedUpdate},
 };
 use tokio::runtime::Handle;
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, NativeCallObservation, NativeIdentityEpoch, NativeIncomingCallLease,
-    TelegramAccountChannel,
+    AccountEnrollment, NativeCallLease, NativeCallObservation, NativeIdentityEpoch,
+    NativeOutgoingCreateLease, TelegramAccountChannel,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -30,7 +30,7 @@ const EARLY_SIGNALS: usize = 8;
 /// The implementation must own the real media engine on this thread and
 /// bind the supplied lease cancellation to the existing voice dispatcher.
 type OpenEngine =
-    Box<dyn FnMut(VoiceReady, &NativeIncomingCallLease) -> Result<Box<dyn VoiceEngine>> + Send>;
+    Box<dyn FnMut(VoiceReady, &NativeCallLease) -> Result<Box<dyn VoiceEngine>> + Send>;
 
 /// Trusted configured media engine plus live exact-listener readiness. The
 /// latter is advisory and never substitutes for the actor's call authority.
@@ -42,9 +42,7 @@ impl VoiceEngineFactory {
     pub fn new<R, F>(ready: R, open: F) -> Self
     where
         R: Fn() -> bool + Send + 'static,
-        F: FnMut(VoiceReady, &NativeIncomingCallLease) -> Result<Box<dyn VoiceEngine>>
-            + Send
-            + 'static,
+        F: FnMut(VoiceReady, &NativeCallLease) -> Result<Box<dyn VoiceEngine>> + Send + 'static,
     {
         Self {
             ready: Box::new(ready),
@@ -56,11 +54,7 @@ impl VoiceEngineFactory {
         (self.ready)()
     }
 
-    fn open(
-        &mut self,
-        ready: VoiceReady,
-        lease: &NativeIncomingCallLease,
-    ) -> Result<Box<dyn VoiceEngine>> {
+    fn open(&mut self, ready: VoiceReady, lease: &NativeCallLease) -> Result<Box<dyn VoiceEngine>> {
         ensure!(self.is_ready(), "native voice dispatcher unavailable");
         (self.open)(ready, lease)
     }
@@ -77,6 +71,7 @@ pub trait VoiceEngine {
 pub(super) enum CallEvent {
     Offer(NativeCallObservation, CallHeader),
     Withdraw(NativeIdentityEpoch, CallHeader),
+    OutgoingMetadata(CallHeader),
     Ready(VoiceReady),
     Signal(Vec<u8>),
     Terminal,
@@ -86,7 +81,7 @@ pub(super) enum CallEvent {
 struct ActiveCall {
     client: ClientId,
     identity: NativeIdentityEpoch,
-    lease: NativeIncomingCallLease,
+    lease: NativeCallLease,
     accept: Option<Pending<TdOk>>,
     accepted: bool,
     ready: Option<VoiceReady>,
@@ -97,10 +92,54 @@ struct ActiveCall {
     early: VecDeque<Vec<u8>>,
     deadline: Instant,
 }
+/// An outgoing generation reserved before native creation. Only narrow
+/// metadata can be retained before the exact typed local CallId returns.
+struct CreatingCall {
+    client: ClientId,
+    identity: NativeIdentityEpoch,
+    lease: NativeOutgoingCreateLease,
+    pending: Option<Pending<TdCallId>>,
+    local_id: Option<i32>,
+    early: EarlyOutgoingMetadata,
+    deadline: Instant,
+}
+#[derive(Default)]
+struct EarlyOutgoingMetadata {
+    header: Option<CallHeader>,
+    lost_ready: bool,
+}
+impl EarlyOutgoingMetadata {
+    fn observe(&mut self, header: CallHeader) -> Result<()> {
+        ensure!(
+            !self.header.as_ref().is_some_and(|previous| {
+                previous.id != header.id
+                    || (previous.unique_id.0 != 0 && previous.unique_id.0 != header.unique_id.0)
+            }),
+            "outgoing call metadata ambiguous"
+        );
+        self.lost_ready |= header.state() == "callStateReady";
+        self.header = Some(header);
+        Ok(())
+    }
+
+    fn take_for(&mut self, local: i32) -> Result<Option<CallHeader>> {
+        let header = self.header.take();
+        let lost_ready = std::mem::take(&mut self.lost_ready);
+        let Some(header) = header.filter(|header| header.id == local) else {
+            return Ok(None);
+        };
+        ensure!(
+            !lost_ready || matches!(header.state(), "callStateDiscarded" | "callStateError"),
+            "outgoing Ready preceded exact native receipt"
+        );
+        Ok(Some(header))
+    }
+}
 struct Closing {
     client: ClientId,
     call_id: i32,
     unique_id: i64,
+    outgoing: bool,
     pending: Option<Pending<TdOk>>,
     ack: bool,
     terminal: bool,
@@ -109,6 +148,7 @@ struct Closing {
 pub(super) struct VoiceTransport {
     factory: VoiceEngineFactory,
     active: Option<ActiveCall>,
+    creating: Option<CreatingCall>,
     closing: Option<Closing>,
     sealed: bool,
 }
@@ -117,18 +157,66 @@ impl VoiceTransport {
         Self {
             factory,
             active: None,
+            creating: None,
             closing: None,
             sealed: false,
         }
     }
     pub(super) fn occupied(&self) -> bool {
-        self.active.is_some() || self.closing.is_some()
+        self.active.is_some() || self.creating.is_some() || self.closing.is_some()
     }
     pub(super) fn wants_offer(&self) -> bool {
         !self.sealed && !self.occupied() && self.factory.is_ready()
     }
     pub(super) fn poll_interval_ms(&self) -> u16 {
         if self.occupied() { 2 } else { 50 }
+    }
+
+    fn bind_creating(
+        &mut self,
+        header: &CallHeader,
+        channel: &TelegramAccountChannel,
+    ) -> Result<()> {
+        let creation = self
+            .creating
+            .as_ref()
+            .ok_or_else(|| anyhow!("outgoing creation absent"))?;
+        ensure!(
+            creation.pending.is_none()
+                && creation.local_id == Some(header.id)
+                && header.unique_id.0 != 0
+                && Instant::now() < creation.deadline,
+            "outgoing call receipt or metadata stale"
+        );
+        let lease = channel.bind_native_outgoing_call_now(
+            creation.identity,
+            &creation.lease,
+            header
+                .owner_id()
+                .ok_or_else(|| anyhow!("outgoing peer absent"))?,
+            header.id,
+            header.unique_id.0,
+            creation.deadline,
+        )?;
+        let creation = self
+            .creating
+            .take()
+            .ok_or_else(|| anyhow!("outgoing creation absent"))?;
+        self.active = Some(ActiveCall {
+            client: creation.client,
+            identity: creation.identity,
+            lease,
+            accept: None,   // outgoing never invokes AcceptCall
+            accepted: true, // exact native CreateCall receipt, not remote answer
+            ready: None,
+            ready_seen: false,
+            engine: None,
+            signaling: None,
+            signaling_deadline: None,
+            early: VecDeque::new(),
+            deadline: creation.deadline,
+        });
+        Ok(())
     }
 
     /// Borrowed native callback. Project Ready secrets/signaling only after
@@ -151,13 +239,52 @@ impl VoiceTransport {
                 let header = update.project::<CallHeaderEnvelope>()?.call;
                 if let Some(closing) = self.closing.as_mut() {
                     if closing.client == client
-                        && header.correct_owner(enrollment)
-                        && header.matches(closing.call_id, closing.unique_id)
+                        && header.owner_matches(enrollment, closing.outgoing)
+                        && header.id == closing.call_id
+                        && (closing.unique_id == 0 || header.unique_id.0 == closing.unique_id)
                         && matches!(header.state(), "callStateDiscarded" | "callStateError")
                     {
                         closing.terminal = true;
                     }
                     return Ok(None);
+                }
+                if let Some(creation) = self.creating.as_mut() {
+                    if creation.client != client {
+                        return Ok(Some(CallEvent::Invalid));
+                    }
+                    if let Some(local) = creation.local_id {
+                        if header.id != local {
+                            return Ok(None);
+                        }
+                        if !header.owner_matches(enrollment, true) {
+                            return Ok(Some(CallEvent::Invalid));
+                        }
+                        match header.state() {
+                            "callStateDiscarded" | "callStateError" => {
+                                return Ok(Some(CallEvent::Terminal));
+                            }
+                            "callStateHangingUp" => return Ok(Some(CallEvent::HangingUp)),
+                            "callStatePending" if header.unique_id.0 == 0 => return Ok(None),
+                            "callStatePending" | "callStateExchangingKeys" | "callStateReady" => {}
+                            _ => return Ok(Some(CallEvent::Invalid)),
+                        }
+                        // Ready may be the first observed nonzero persistent
+                        // ID. Bind synchronously before the borrowed key body.
+                        if self.bind_creating(&header, channel).is_err() {
+                            return Ok(Some(CallEvent::Invalid));
+                        }
+                    } else {
+                        if !header.owner_matches(enrollment, true) {
+                            return Ok(None);
+                        }
+                        // One bounded metadata-only candidate while the exact
+                        // CreateCall result is pending. Never retain Ready
+                        // secrets or early signaling for later replay.
+                        if creation.early.observe(header).is_err() {
+                            return Ok(Some(CallEvent::Invalid));
+                        }
+                        return Ok(None);
+                    }
                 }
                 if let Some(active) = self.active.as_ref() {
                     if active.client != client {
@@ -167,7 +294,7 @@ impl VoiceTransport {
                         return Ok(None);
                     }
                     if !header.matches(active.lease.call_id(), active.lease.unique_id())
-                        || !header.correct_owner(enrollment)
+                        || !header.owner_matches(enrollment, active.lease.outgoing())
                     {
                         return Ok(Some(CallEvent::Invalid));
                     }
@@ -180,12 +307,13 @@ impl VoiceTransport {
                             return Ok(None);
                         }
                         "callStateReady" => {
-                            if active.ready_seen {
+                            if active.ready_seen || Instant::now() >= active.deadline {
                                 return Ok(Some(CallEvent::Invalid));
                             }
                             if channel
                                 .check_native_call_now(active.identity, active.lease.authority())
                                 .is_err()
+                                || Instant::now() >= active.deadline
                             {
                                 return Ok(Some(CallEvent::Invalid));
                             }
@@ -213,6 +341,17 @@ impl VoiceTransport {
                 Ok(None)
             }
             "updateNewCallSignalingData" => {
+                if let Some(creation) = self.creating.as_ref() {
+                    let header = update.project::<SignalHeader>()?;
+                    if creation
+                        .local_id
+                        .is_none_or(|local| local == header.call_id)
+                    {
+                        // No exact bound call can authorize this signaling body.
+                        return Ok(Some(CallEvent::Invalid));
+                    }
+                    return Ok(None);
+                }
                 let Some(active) = self.active.as_ref() else {
                     return Ok(None);
                 };
@@ -223,6 +362,7 @@ impl VoiceTransport {
                 if channel
                     .check_native_call_now(active.identity, active.lease.authority())
                     .is_err()
+                    || (active.engine.is_none() && Instant::now() >= active.deadline)
                 {
                     return Ok(Some(CallEvent::Invalid));
                 }
@@ -237,15 +377,36 @@ impl VoiceTransport {
     }
 
     pub(super) fn matches_reply(&self, reply: &ProjectedReply<'_>) -> bool {
-        self.active.as_ref().is_some_and(|a| {
-            a.accept.as_ref().is_some_and(|p| reply.matches(p))
-                || a.signaling.as_ref().is_some_and(|p| reply.matches(p))
-        }) || self
-            .closing
+        self.creating
             .as_ref()
-            .is_some_and(|c| c.pending.as_ref().is_some_and(|p| reply.matches(p)))
+            .is_some_and(|creation| creation.pending.as_ref().is_some_and(|p| reply.matches(p)))
+            || self.active.as_ref().is_some_and(|a| {
+                a.accept.as_ref().is_some_and(|p| reply.matches(p))
+                    || a.signaling.as_ref().is_some_and(|p| reply.matches(p))
+            })
+            || self
+                .closing
+                .as_ref()
+                .is_some_and(|c| c.pending.as_ref().is_some_and(|p| reply.matches(p)))
     }
     pub(super) fn reply(&mut self, reply: ProjectedReply<'_>) -> Option<CallEvent> {
+        if let Some(creation) = self.creating.as_mut() {
+            if creation.pending.as_ref().is_some_and(|p| reply.matches(p)) {
+                let key = creation.pending.take()?;
+                let Ok(TdCallId::CallId { id }) = reply.decode(&key) else {
+                    return Some(CallEvent::Invalid);
+                };
+                if id <= 0 {
+                    return Some(CallEvent::Invalid);
+                }
+                creation.local_id = Some(id);
+                return match creation.early.take_for(id) {
+                    Ok(Some(header)) => Some(CallEvent::OutgoingMetadata(header)),
+                    Ok(None) => None,
+                    Err(_) => Some(CallEvent::Invalid),
+                };
+            }
+        }
         if let Some(active) = self.active.as_mut() {
             if active.accept.as_ref().is_some_and(|p| reply.matches(p)) {
                 let key = active.accept.take()?;
@@ -306,6 +467,19 @@ impl VoiceTransport {
                     header.unique_id.0,
                 ));
             }
+            CallEvent::OutgoingMetadata(header) => match header.state() {
+                "callStateDiscarded" | "callStateError" => {
+                    self.stop(native, channel, runtime, true)?
+                }
+                "callStateHangingUp" => self.hanging_up(native, channel, runtime)?,
+                "callStatePending" if header.unique_id.0 == 0 => {}
+                "callStatePending" | "callStateExchangingKeys" => {
+                    if self.bind_creating(&header, channel).is_err() {
+                        self.stop(native, channel, runtime, false)?;
+                    }
+                }
+                _ => self.stop(native, channel, runtime, false)?,
+            },
             CallEvent::Ready(ready) => {
                 let Some(active) = self.active.as_mut() else {
                     return Ok(());
@@ -334,25 +508,104 @@ impl VoiceTransport {
                 }
             }
             CallEvent::Terminal => self.stop(native, channel, runtime, true)?,
-            CallEvent::HangingUp => {
-                if let Some(active) = self.active.as_ref() {
-                    let deadline = Instant::now()
-                        .checked_add(CLOSE_TIMEOUT)
-                        .ok_or_else(|| anyhow!("call close deadline overflow"))?;
-                    self.closing = Some(Closing {
-                        client: active.client,
-                        call_id: active.lease.call_id(),
-                        unique_id: active.lease.unique_id(),
-                        pending: None,
-                        ack: true,
-                        terminal: false,
-                        deadline,
-                    });
-                }
-                self.stop(native, channel, runtime, true)?;
-            }
+            CallEvent::HangingUp => self.hanging_up(native, channel, runtime)?,
             CallEvent::Invalid => self.stop(native, channel, runtime, false)?,
         }
+        Ok(())
+    }
+
+    fn hanging_up(
+        &mut self,
+        native: &mut Native,
+        channel: &TelegramAccountChannel,
+        runtime: &Handle,
+    ) -> Result<()> {
+        let target = self
+            .active
+            .as_ref()
+            .map(|active| {
+                (
+                    active.client,
+                    active.lease.call_id(),
+                    active.lease.unique_id(),
+                    active.lease.outgoing(),
+                )
+            })
+            .or_else(|| {
+                self.creating.as_ref().and_then(|creation| {
+                    creation
+                        .local_id
+                        .map(|local| (creation.client, local, 0, true))
+                })
+            });
+        if let Some((client, call_id, unique_id, outgoing)) = target {
+            let deadline = Instant::now()
+                .checked_add(CLOSE_TIMEOUT)
+                .ok_or_else(|| anyhow!("call close deadline overflow"))?;
+            self.closing = Some(Closing {
+                client,
+                call_id,
+                unique_id,
+                outgoing,
+                pending: None,
+                ack: true,
+                terminal: false,
+                deadline,
+            });
+        }
+        self.stop(native, channel, runtime, true)
+    }
+
+    fn start_outgoing(
+        &mut self,
+        native: &mut Native,
+        client: ClientId,
+        identity: NativeIdentityEpoch,
+        channel: &TelegramAccountChannel,
+        runtime: &Handle,
+    ) -> Result<()> {
+        let Some(lease) = runtime.block_on(channel.take_native_outgoing_call(identity))? else {
+            return Ok(());
+        };
+        if Instant::now() >= lease.deadline()
+            || !self.factory.is_ready()
+            || runtime
+                .block_on(channel.check_native_call(identity, lease.authority()))
+                .is_err()
+        {
+            let _ = runtime.block_on(channel.stop_native_call(lease.authority()));
+            return Ok(());
+        }
+        let deadline = Instant::now()
+            .checked_add(HANDSHAKE_TIMEOUT)
+            .ok_or_else(|| anyhow!("outgoing call deadline overflow"))?
+            .min(lease.deadline());
+        let request = CreateCall {
+            user_id: super::id(lease.peer_id())?,
+            protocol: Some(Box::new(call_wire::protocol())),
+            is_video: false,
+        };
+        if !self.factory.is_ready() || lease.cancellation().is_cancelled() {
+            let _ = runtime.block_on(channel.stop_native_call(lease.authority()));
+            return Ok(());
+        }
+        let pending = match native.send(client, &request) {
+            Ok(pending) => pending,
+            Err(_) => {
+                let _ = runtime.block_on(channel.stop_native_call(lease.authority()));
+                self.sealed = true;
+                anyhow::bail!("native outgoing creation outcome unknown");
+            }
+        };
+        self.creating = Some(CreatingCall {
+            client,
+            identity,
+            lease,
+            pending: Some(pending),
+            local_id: None,
+            early: EarlyOutgoingMetadata::default(),
+            deadline,
+        });
         Ok(())
     }
 
@@ -369,7 +622,7 @@ impl VoiceTransport {
         idle: bool,
     ) -> Result<()> {
         self.check_lifecycle(native, channel, runtime)?;
-        if self.sealed || self.closing.is_some() {
+        if self.sealed || self.closing.is_some() || self.creating.is_some() {
             return Ok(());
         }
         if self.active.is_none() {
@@ -380,7 +633,7 @@ impl VoiceTransport {
                 return Ok(());
             };
             let Some(lease) = runtime.block_on(channel.take_native_incoming_call(identity))? else {
-                return Ok(());
+                return self.start_outgoing(native, client, identity, channel, runtime);
             };
             if Instant::now() >= lease.deadline()
                 || !self.factory.is_ready()
@@ -500,6 +753,13 @@ impl VoiceTransport {
         channel: &TelegramAccountChannel,
         runtime: &Handle,
     ) -> Result<()> {
+        if self.creating.as_ref().is_some_and(|creation| {
+            creation.lease.cancellation().is_cancelled()
+                || !self.factory.is_ready()
+                || Instant::now() >= creation.deadline
+        }) {
+            self.stop(native, channel, runtime, false)?;
+        }
         if self.active.as_ref().is_some_and(|a| {
             a.lease.cancellation().is_cancelled()
                 || !self.factory.is_ready()
@@ -533,6 +793,22 @@ impl VoiceTransport {
         runtime: &Handle,
         remote_terminal: bool,
     ) -> Result<()> {
+        if let Some(mut creation) = self.creating.take() {
+            let _ = runtime.block_on(channel.stop_native_call(creation.lease.authority()));
+            if let Some(pending) = creation.pending.take() {
+                native.retire(pending);
+            }
+            if !remote_terminal {
+                let Some(call_id) = creation.local_id else {
+                    self.sealed = true;
+                    // No exact typed local ID, so there is no safe DiscardCall.
+                    // Propagate to host shutdown; no automatic retry.
+                    anyhow::bail!("native outgoing creation outcome unknown");
+                };
+                self.discard_exact(native, creation.client, call_id, 0, true)?;
+            }
+            return Ok(());
+        }
         let Some(mut call) = self.active.take() else {
             return Ok(());
         };
@@ -543,36 +819,14 @@ impl VoiceTransport {
         if let Some(pending) = call.signaling.take() {
             native.retire(pending);
         }
-        // Discard is cleanup of this previously locally accepted exact call,
-        // not another acceptance. Never issue it twice or for a foreign call.
         if !remote_terminal {
-            let deadline = Instant::now()
-                .checked_add(CLOSE_TIMEOUT)
-                .ok_or_else(|| anyhow!("call close deadline overflow"))?;
-            match native.send(
+            self.discard_exact(
+                native,
                 call.client,
-                &DiscardCall {
-                    call_id: call.lease.call_id(),
-                    is_disconnected: true,
-                    invite_link: String::new(),
-                    duration: 0,
-                    is_video: false,
-                    connection_id: Int64(0),
-                },
-            ) {
-                Ok(pending) => {
-                    self.closing = Some(Closing {
-                        client: call.client,
-                        call_id: call.lease.call_id(),
-                        unique_id: call.lease.unique_id(),
-                        pending: Some(pending),
-                        ack: false,
-                        terminal: false,
-                        deadline,
-                    })
-                }
-                Err(_) => self.sealed = true,
-            }
+                call.lease.call_id(),
+                call.lease.unique_id(),
+                call.lease.outgoing(),
+            )?;
         }
         if let Some(mut engine) = call.engine.take() {
             if engine.stop().is_err() {
@@ -581,6 +835,46 @@ impl VoiceTransport {
         }
         Ok(())
     }
+    // Cleanup only a previously accepted or typed-created exact local call.
+    fn discard_exact(
+        &mut self,
+        native: &mut Native,
+        client: ClientId,
+        call_id: i32,
+        unique_id: i64,
+        outgoing: bool,
+    ) -> Result<()> {
+        let deadline = Instant::now()
+            .checked_add(CLOSE_TIMEOUT)
+            .ok_or_else(|| anyhow!("call close deadline overflow"))?;
+        match native.send(
+            client,
+            &DiscardCall {
+                call_id,
+                is_disconnected: true,
+                invite_link: String::new(),
+                duration: 0,
+                is_video: false,
+                connection_id: Int64(0),
+            },
+        ) {
+            Ok(pending) => {
+                self.closing = Some(Closing {
+                    client,
+                    call_id,
+                    unique_id,
+                    outgoing,
+                    pending: Some(pending),
+                    ack: false,
+                    terminal: false,
+                    deadline,
+                });
+            }
+            Err(_) => self.sealed = true,
+        }
+        Ok(())
+    }
+
     pub(super) fn shutdown(
         &mut self,
         native: &mut Native,
@@ -594,5 +888,53 @@ impl VoiceTransport {
             }
         }
         self.sealed = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outgoing_header(local: i32, unique: i64, state: &str) -> CallHeader {
+        let value = serde_json::json!({
+            "call": {
+                "@type": "call",
+                "id": local,
+                "unique_id": unique.to_string(),
+                "user_id": 42,
+                "is_outgoing": true,
+                "is_video": false,
+                "state": { "@type": state }
+            }
+        });
+        serde_json::from_value::<CallHeaderEnvelope>(value)
+            .unwrap()
+            .call
+    }
+
+    #[test]
+    fn outgoing_early_metadata_binds_only_exact_local_receipt_and_never_replays_ready() {
+        let mut early = EarlyOutgoingMetadata::default();
+        early
+            .observe(outgoing_header(7, 0, "callStatePending"))
+            .unwrap();
+        early
+            .observe(outgoing_header(7, -9, "callStateExchangingKeys"))
+            .unwrap();
+        assert!(early.take_for(8).unwrap().is_none());
+
+        early
+            .observe(outgoing_header(7, 0, "callStatePending"))
+            .unwrap();
+        early
+            .observe(outgoing_header(7, -9, "callStateExchangingKeys"))
+            .unwrap();
+        let exact = early.take_for(7).unwrap().unwrap();
+        assert_eq!((exact.id, exact.unique_id.0), (7, -9));
+
+        early
+            .observe(outgoing_header(8, -10, "callStateReady"))
+            .unwrap();
+        assert!(early.take_for(8).is_err());
     }
 }
