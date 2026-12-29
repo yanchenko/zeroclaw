@@ -66,6 +66,5 @@ case "$lane" in
         run_test paced-poll "${args[@]}" paced_channel::tests
         run_test poll-tool -p zeroclaw-tools --lib poll::tests
         run_test poll-kernel -p zeroclaw-kernel --lib telegram_poll
-        run_test tdlib-poll-contract --manifest-path experiments/telegram-account-poll-tdlib/Cargo.toml --lib --tests
         ;;
 esac

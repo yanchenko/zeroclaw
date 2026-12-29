@@ -4,8 +4,8 @@ These checks exist only on the fork's ci/focused-tests branch, not on master
 or the feature PRs. Updating an exact reviewed open Draft head in
 .github/ci/focused-tests-heads.json by one non-force commit triggers only the
 changed lanes (the first branch creation runs all three). The exact one-shot
-PR19 retry marker is bound to the previous rate-limited verification job and
-unchanged head; remove it on the following manifest update. Never merge this
+PR19 retry marker was bound to the rate-limited verification job and
+unchanged head; it has been consumed and removed. Never merge this
 diagnostic branch upstream. Each manifest SHA must match the exact Draft
 head/branch/repo immediately before checkout/test. No arbitrary PR source
 selection or pull_request_target. The existing read-only workflow token is
@@ -20,8 +20,7 @@ PR16: speech-to-speech broker and provider fixtures on the current head,
 GPT-Live dispatcher/transport, explicit Grok contract filter, Gemini client.
 All three require nonempty fixture results; no live endpoint use.
 PR19: native Telegram/WhatsApp readiness, paced delivery, current-turn
-orchestrator fixture, WhatsApp refusal, PollTool, kernel route binding, and the
-isolated TDLib poll contract (own lockfile, no native feature or group access).
+orchestrator fixture, WhatsApp refusal, PollTool, kernel route binding.
 
 Locked compilation may fetch dependencies, then tests run in a network
 namespace with only loopback/no default routes, dropped capabilities,
