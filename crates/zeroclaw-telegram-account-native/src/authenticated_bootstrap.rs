@@ -11,10 +11,10 @@ use tdlib_native::{
     Bytes,
     api::{
         functions::{
-            CheckAuthenticationCode, CheckAuthenticationPassword, SetAuthenticationPhoneNumber,
-            SetTdlibParameters,
+            CheckAuthenticationCode, CheckAuthenticationPassword, GetOption,
+            SetAuthenticationPhoneNumber, SetTdlibParameters,
         },
-        types::Ok as TdOk,
+        types::{Ok as TdOk, OptionValue},
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent},
 };
@@ -252,6 +252,7 @@ enum AuthPhase {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
+    StartupProbeAnswered,
     Authorization(AuthPhase),
     Acknowledged,
     Other,
@@ -266,6 +267,8 @@ enum Step {
 }
 struct BootstrapState {
     login: bool,
+    probe_pending: bool,
+    initial_parameters_seen: bool,
     requested: Option<AuthPhase>,
     pending: bool,
     deferred: Option<AuthPhase>,
@@ -274,6 +277,8 @@ impl BootstrapState {
     fn new(login: bool) -> Self {
         Self {
             login,
+            probe_pending: true,
+            initial_parameters_seen: false,
             requested: None,
             pending: false,
             deferred: None,
@@ -310,6 +315,25 @@ impl BootstrapState {
         }
     }
     fn advance(&mut self, event: Event) -> Step {
+        // TDLib starts emitting updates only after the first asynchronous
+        // request. A harmless version query and the first initial auth
+        // update are independent observations and may arrive in either order.
+        // Parameters and credentials remain ineligible until both settle.
+        if self.probe_pending || !self.initial_parameters_seen {
+            match event {
+                Event::StartupProbeAnswered if self.probe_pending => self.probe_pending = false,
+                Event::Authorization(AuthPhase::Parameters) if !self.initial_parameters_seen => {
+                    self.initial_parameters_seen = true;
+                }
+                Event::Other => return Step::Wait,
+                _ => return Step::Reject,
+            }
+            return if !self.probe_pending && self.initial_parameters_seen {
+                self.issue(AuthPhase::Parameters)
+            } else {
+                Step::Wait
+            };
+        }
         match event {
             Event::Authorization(phase) if self.permitted(phase) => {
                 if self.pending {
@@ -346,6 +370,56 @@ fn auth_event(kind: &str) -> Event {
     })
 }
 
+/// Official td_json_client.h at the pinned TDLib commit: a newly created
+/// instance sends no updates until its first request. A read-only version
+/// query is allowed before authorization and does not duplicate an auth update.
+fn start_client(native: &mut Native, client: ClientId) -> Result<Pending<OptionValue>> {
+    Ok(native.send(
+        client,
+        &GetOption {
+            name: "version".into(),
+        },
+    )?)
+}
+
+fn bootstrap_event(
+    event: ProjectedEvent<'_>,
+    client: ClientId,
+    probe: &mut Option<Pending<OptionValue>>,
+    pending: &mut Option<Pending<TdOk>>,
+) -> std::result::Result<Event, Error> {
+    Ok(match event {
+        ProjectedEvent::Update {
+            client: actual,
+            update,
+        } if actual == client && update.kind() == "updateAuthorizationState" => {
+            auth_event(&authorization_kind(&update)?)
+        }
+        ProjectedEvent::Reply(reply) if probe.as_ref().is_some_and(|key| reply.matches(key)) => {
+            let key = probe.take().ok_or(Error::UnexpectedResponse)?;
+            if reply.kind() != "optionValueString" {
+                return Err(Error::InvalidResponse);
+            }
+            match reply.decode(&key)? {
+                OptionValue::OptionValueString { value } if !value.is_empty() => {
+                    Event::StartupProbeAnswered
+                }
+                _ => return Err(Error::InvalidResponse),
+            }
+        }
+        ProjectedEvent::Reply(reply) if pending.as_ref().is_some_and(|key| reply.matches(key)) => {
+            let key = pending.take().ok_or(Error::UnexpectedResponse)?;
+            if reply.kind() != "ok" {
+                return Err(Error::InvalidResponse);
+            }
+            match reply.decode(&key)? {
+                TdOk::Ok => Event::Acknowledged,
+            }
+        }
+        _ => Event::Other,
+    })
+}
+
 /// # Safety
 /// The caller explicitly trusts the code at the supplied absolute library path
 /// (including its native dependencies) and is the sole TDLib user in this
@@ -365,6 +439,7 @@ pub(super) unsafe fn authenticate_local(
     let mut native = unsafe { Native::load(&parameters.library) }?;
     ensure!(!cancel.is_cancelled(), "native bootstrap cancelled");
     let client = native.create_client()?;
+    let mut probe: Option<Pending<OptionValue>> = None;
     let mut pending: Option<Pending<TdOk>> = None;
     let mut input: Option<PendingInput> = None;
     let mut state = BootstrapState::new(prompts.is_some());
@@ -376,29 +451,15 @@ pub(super) unsafe fn authenticate_local(
                 BOOTSTRAP_TIMEOUT
             })
             .ok_or_else(|| anyhow::Error::msg("native bootstrap deadline overflow"))?;
+        ensure!(
+            !cancel.is_cancelled() && Instant::now() < deadline,
+            "native bootstrap expired or cancelled"
+        );
+        probe = Some(start_client(&mut native, client)?);
         while Instant::now() < deadline {
             ensure!(!cancel.is_cancelled(), "native bootstrap cancelled");
             let event = native.receive_projected(50, |event| {
-                Ok(match event {
-                    ProjectedEvent::Update {
-                        client: actual,
-                        update,
-                    } if actual == client && update.kind() == "updateAuthorizationState" => {
-                        auth_event(&authorization_kind(&update)?)
-                    }
-                    ProjectedEvent::Reply(reply)
-                        if pending.as_ref().is_some_and(|key| reply.matches(key)) =>
-                    {
-                        let key = pending.take().ok_or(Error::UnexpectedResponse)?;
-                        if reply.kind() != "ok" {
-                            return Err(Error::InvalidResponse);
-                        }
-                        match reply.decode(&key)? {
-                            TdOk::Ok => Event::Acknowledged,
-                        }
-                    }
-                    _ => Event::Other,
-                })
+                bootstrap_event(event, client, &mut probe, &mut pending)
             })?;
             let Some(event) = event else {
                 if let Some(request) = input.as_ref()
@@ -449,6 +510,9 @@ pub(super) unsafe fn authenticate_local(
         anyhow::bail!("native bootstrap timed out")
     })();
     drop(input);
+    if let Some(key) = probe.take() {
+        native.retire(key);
+    }
     if let Some(key) = pending.take() {
         native.retire(key);
     }
@@ -496,17 +560,59 @@ mod tests {
         assert!(parameters(library, link).is_err());
     }
 
+    fn parameter_request_started(login: bool) -> BootstrapState {
+        let mut state = BootstrapState::new(login);
+        assert_eq!(state.advance(Event::StartupProbeAnswered), Step::Wait);
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Parameters)),
+            Step::SendParameters
+        );
+        state
+    }
+
+    #[test]
+    fn bootstrap_wakeup_requires_exact_probe_and_initial_update_in_either_order() {
+        for order in [
+            [
+                Event::StartupProbeAnswered,
+                Event::Authorization(AuthPhase::Parameters),
+            ],
+            [
+                Event::Authorization(AuthPhase::Parameters),
+                Event::StartupProbeAnswered,
+            ],
+        ] {
+            let mut state = BootstrapState::new(true);
+            assert_eq!(state.advance(Event::Other), Step::Wait);
+            assert_eq!(state.advance(order[0]), Step::Wait);
+            assert_eq!(state.advance(Event::Other), Step::Wait);
+            assert_eq!(state.advance(order[1]), Step::SendParameters);
+            assert_eq!(state.advance(order[0]), Step::Reject);
+        }
+        let mut state = BootstrapState::new(false);
+        assert_eq!(state.advance(Event::StartupProbeAnswered), Step::Wait);
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Ready)),
+            Step::Reject
+        );
+        let mut state = BootstrapState::new(false);
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Parameters)),
+            Step::Wait
+        );
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Parameters)),
+            Step::Reject
+        );
+    }
+
     #[test]
     fn existing_session_requires_parameters_ack_and_ready_in_either_order() {
         for order in [
             [Event::Acknowledged, Event::Authorization(AuthPhase::Ready)],
             [Event::Authorization(AuthPhase::Ready), Event::Acknowledged],
         ] {
-            let mut state = BootstrapState::new(false);
-            assert_eq!(
-                state.advance(Event::Authorization(AuthPhase::Parameters)),
-                Step::SendParameters
-            );
+            let mut state = parameter_request_started(false);
             assert_eq!(state.advance(Event::Other), Step::Wait);
             assert_eq!(state.advance(order[0]), Step::Wait);
             assert_eq!(state.advance(order[1]), Step::Authenticated);
@@ -520,11 +626,7 @@ mod tests {
             AuthPhase::Unsupported,
             AuthPhase::Parameters,
         ] {
-            let mut state = BootstrapState::new(false);
-            assert_eq!(
-                state.advance(Event::Authorization(AuthPhase::Parameters)),
-                Step::SendParameters
-            );
+            let mut state = parameter_request_started(false);
             assert_eq!(state.advance(Event::Authorization(phase)), Step::Reject);
         }
         assert_eq!(
@@ -539,11 +641,7 @@ mod tests {
 
     #[test]
     fn deliberate_login_never_prompts_early_or_replays_and_waits_for_exact_ack() {
-        let mut state = BootstrapState::new(true);
-        assert_eq!(
-            state.advance(Event::Authorization(AuthPhase::Parameters)),
-            Step::SendParameters
-        );
+        let mut state = parameter_request_started(true);
         assert_eq!(
             state.advance(auth_event("authorizationStateWaitPhoneNumber")),
             Step::Wait
@@ -571,20 +669,12 @@ mod tests {
         );
         assert_eq!(state.advance(Event::Acknowledged), Step::Authenticated);
 
-        let mut state = BootstrapState::new(true);
-        assert_eq!(
-            state.advance(Event::Authorization(AuthPhase::Parameters)),
-            Step::SendParameters
-        );
+        let mut state = parameter_request_started(true);
         assert_eq!(
             state.advance(auth_event("authorizationStateWaitEmailAddress")),
             Step::Reject
         );
-        let mut state = BootstrapState::new(true);
-        assert_eq!(
-            state.advance(Event::Authorization(AuthPhase::Parameters)),
-            Step::SendParameters
-        );
+        let mut state = parameter_request_started(true);
         assert_eq!(
             state.advance(Event::Authorization(AuthPhase::Phone)),
             Step::Wait
