@@ -145,16 +145,16 @@ reserves both qualifier forms. No live provider or credentials were involved.
 
 ## Bounded public project API WebSocket proof (G5)
 
-In the test-only module, an explicitly eligible synthetic project API
-handshake constructs the fixed public TLS WebSocket request, without
-submitting it. Existing dev-only WebSocket dependency fixtures enforce
+The original test-only proof used an explicitly eligible synthetic project API
+handshake and fixed public TLS WebSocket request, without submitting it.
+The original dev-only WebSocket dependency fixtures enforced
 256 KiB frame and message bounds before accepting payloads, then only accept
 bounded text. G1 remains responsible for validating JSON and interpreting
 protocol events. The test socket owner drops its stream on errors, timeout
 or polled-operation cancellation; partial writes are not reused or replayed.
 Transport write completion is not commentary acceptance or playback.
 
-The offline raw-duplex fixtures exercise actual RFC6455 frame exchange,
+The original offline raw-duplex fixtures exercised actual RFC6455 frame exchange,
 early oversized-header rejection, aggregate fragmented input, binary/closed
 frames, ping handling and partial-write/read cancellation. First RED on
 base ee3cc0f: 23 prior tests passed and four new transport tests failed the
@@ -167,11 +167,12 @@ and protocol/mod.rs can log frame payloads/close reasons, and
 tokio-tungstenite lib.rs logs raw errors. Global or temporary log-level
 changes are not a safety boundary. Production code therefore retains the
 nonconnecting G3 descriptor; a compile-fail API check guards against exposing
-an unaudited connector. The actual socket adapter is test-only, with no
-additional production WebSocket feature or credential path. No real project
+an unaudited connector. The original unsafe socket fixture has been retired in favor of the guarded
+tokio-websockets proof below, with no additional production WebSocket feature
+or credential path. No real project
 API connection, authentication or charges were attempted.
 
-Before call-driver integration, select or audit a nonlogging TLS/RFC6455
+Before GPT-Live call-driver integration, select or audit a nonlogging TLS/RFC6455
 transport which protects credentials, provider audio/text and errors even
 under verbose runtime logging. The driver must preserve full duplex without
 cancelling a pending read merely to process outgoing commands: the fixture
@@ -208,6 +209,40 @@ test-only guard preserves these assertions and adds a positive exact-byte
 limit and request/read-ahead test. The production logging blocker remains
 until the pinned replacement, guarded TLS handshake, sentinel capture and
 concurrent media driver are independently validated.
+
+## Guarded WebSocket transport consolidation
+
+The offline actual nonce and synthetic TLS tests use a single exclusive
+tokio-websockets stream owner with bounded text, frame and aggregate-message
+length, sanitized transport failures and terminal operation cancellation.
+The original tungstenite fixture is removed. Unique oversize-header, fragment,
+binary, ping/close and partial-operation cancellation checks target the same
+guarded implementation; shared tungstenite dependencies used by unrelated
+channels are not changed. The cryptographic client RNG uses the locked rand
+backend. This wiring is still test-only and does not authorize or activate
+project API or subscription voice.
+
+## Owned Gemini media boundary
+
+An explicitly admitted transport may create an immutable owned Gemini channel
+handle and register that exact instance with its dispatcher owner. The existing
+broker loop accepts a single-connection Gemini Session, admits one exact
+consultation receipt, and relays only the matching settled response. Capture
+is 20 ms mono PCM16 at 16 kHz; output is pulled as 20 ms mono PCM16 at 24 kHz.
+The bounded capture queue rejects expired or revoked frames at the provider
+write boundary; playback is cleared on interruption, termination, revocation or
+a stalled consumer. A bounded future playout queue is not a total response or
+call-duration limit. No automatic provider reconnect is enabled for this path.
+Queued final replies and tool acknowledgements check the exact owner token and
+deadline at write claim; cancellation cannot retract already offered writes or
+samples handed to native code. Transport admission, resampling and native
+callback ownership remain with the caller. Legacy configured Gemini listeners
+remain parked; GPT-Live and Grok are not registered automatically.
+
+The real dispatcher and Gemini Session are exercised with a synthetic provider
+transport and simulated PCM endpoint; exact-head compile/test outcomes, native
+media interoperability, physical interruption and real authorized provider
+connectivity require separate evidence.
 
 ## Open decisions before upstream submission
 

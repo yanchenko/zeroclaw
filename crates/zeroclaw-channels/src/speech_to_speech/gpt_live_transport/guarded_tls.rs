@@ -87,10 +87,16 @@ async fn verify_transport() {
     );
     let client_task = async {
         let mut socket = handshake(client).await.unwrap();
-        socket.send(Message::text(MIC)).await.unwrap();
+        socket
+            .send_text(MIC, super::guarded_handshake::deadline())
+            .await
+            .unwrap();
         assert_eq!(
-            socket.next().await.unwrap().unwrap().as_text(),
-            Some(OUTPUT)
+            socket
+                .recv_text(super::guarded_handshake::deadline())
+                .await
+                .unwrap(),
+            OUTPUT.as_bytes()
         );
     };
     let server_task = async {
