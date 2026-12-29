@@ -16,11 +16,11 @@ Extend existing `Channel` and the agent-facing derived readiness projection with
 
 ## Non-goals and rollout
 
-No separate A2UI rendering protocol, persistent duplicated catalog, raw native interface, permission bypass, or assumption that a supported schema operation is always authorized. Ordinary Telegram user-channel transport remains its own feature branch; model an interface/test adapter here and integrate the real channel only once that branch is ready. First prove one native semantic action on bot and fixture using repeatable offline tests; extend other actions only using common contract. Preserve normal text fallback honestly, distinguish unsupported from denied. No live account or upstream submission now.
+No separate A2UI rendering protocol, persistent duplicated catalog, raw native interface, permission bypass, or assumption that a supported schema operation is always authorized. Ordinary Telegram user-channel transport remains its own feature branch; integrate that real channel only once it is ready. First prove one native semantic action on the bot and test the shared readiness contract independently; extend other actions only using common contract. Preserve normal text fallback honestly, distinguish unsupported from denied. No live account or upstream submission now.
 
 ## Testing / compatibility
 
-Cover default channel backwards compatibility, exact recipient and alias, current rights revoked before action, unavailable native poll in ordinary user-to-user DMs, group capability when permitted, bot native poll and correlated updates, no false native success, preview/version/Premium changes. Run focused actual crate tests; later actual-account verification is separate. Default builds retain existing behavior except new truthful capability reporting. Rollback via revert isolated feature commits.
+Cover default channel backwards compatibility, exact recipient and alias, current rights revoked before action, the four shared readiness states, bot group capability when permitted, bot native poll and correlated updates, and no false native success. Test ordinary-user private poll refusal against the actual account adapter when it is integrated; do not assume group authority or invent account readiness evidence. Run focused actual crate tests; later actual-account verification is separate. Default builds retain existing behavior except new truthful capability reporting. Rollback via revert isolated feature commits.
 
 ## Risks and alternatives
 
@@ -59,10 +59,10 @@ allowlist bypass. Invalid or known-denied destinations are Blocked. Unknown
 and Blocked never fall back to text. Static implementation alone is Unknown;
 channels without a native implementation retain Unsupported/text fallback.
 
-The ordinary-user adapter is a **synthetic contract fixture only**; actual
-TDLib readiness requires a supported pinned schema, exact authenticated
-account/chat, current chat type/permissions and applicable account
-entitlements. The fixture exercises the existing PollTool and does not
-claim native transport or coverage for Premium dependent features, checklists,
-pinning, reactions, or correlated votes. These are follow-up owner probes
-rather than generic model access to native operations.
+Ordinary-user TDLib integration is deferred. An enrolled distinct human
+private peer cannot receive a native poll from an ordinary account; the
+actual adapter must report Blocked when that identity is confirmed, Unknown
+when readiness cannot be established. No group scope or native poll support
+is granted by this branch. The shared PollTool tests cover refusal and no
+fallback directly. Premium-dependent features, checklists, pinning, reactions,
+and correlated votes remain separate follow-up owner probes.
