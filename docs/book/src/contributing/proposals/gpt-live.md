@@ -1,0 +1,68 @@
+# Proposal: GPT-Live speech provider with native client delegation
+
+**Status:** Draft for design review and experiments in a fork; not filed or accepted upstream.
+**Related:** [#8780](https://github.com/zeroclaw-labs/zeroclaw/issues/8780), [#10406](https://github.com/zeroclaw-labs/zeroclaw/issues/10406), [#7943](https://github.com/zeroclaw-labs/zeroclaw/issues/7943), [#7944](https://github.com/zeroclaw-labs/zeroclaw/issues/7944).
+**RFC trigger to discuss:** provider-neutral realtime voice lifecycle may require a durable cross-subsystem contract if it changes established broker ownership. An ordinary new provider can proceed through an issue/PR under the [RFC process](../rfcs.md).
+
+## Problem
+
+ZeroClaw's realtime Gemini broker delegates complicated work to its established agent runtime. Users should be able to select another documented realtime speech model without rewriting agent memory, tools, permissions, or channel routing. A natural voice conversation needs interruption, cancellation and delegation while longer tasks continue in the background.
+
+## Proposal
+
+Add an independently tested, optional GPT-Live speech provider for the existing speech-to-speech broker. Preserve Gemini as the existing default and preserve the existing Channel/dispatcher and canonical runtime contracts. This work does not depend on a Telegram user-account implementation; any future Telegram or other audio transport selects a voice provider separately.
+
+The initial contract is an offline deterministic test of documented wire events and exact delegation routing, with no API credentials, real model calls, or paid fallback. Actual voice entitlement and billing are separate from use of a textual agent backend.
+
+## Design
+
+### Provider and authentication
+
+- Examine the current broker, provider/session transport, config schema and routing ownership before introducing a new seam. Keep provider-specific event parsing and lifecycle in the adapter, and use the existing agent runtime for work. Do not revive deleted gateway voice-duplex APIs or create a second dispatcher.
+- Use the documented [GPT-Live guide](https://developers.openai.com/api/docs/guides/live), [client delegation](https://developers.openai.com/api/docs/guides/live-delegation), and [primary WebSocket reference](https://developers.openai.com/api/reference/resources/live/primary-websocket). Hermes' public [voice mode](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/features/voice-mode.md) is a useful architecture reference: native realtime voice, complex work dispatched to the existing backend agent. Its implementation is not evidence that a different application is authorized to use the same authentication path.
+- Documented project API access and duration billing must be explicitly selected and approved separately from any backend model spend. [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) describes eligible textual inference and Codex use, not a confirmed subscription-entitled GPT-Live integration. Do not assume a ChatGPT subscription covers these voice calls. Until supported documentation explicitly permits it, subscription voice mode is unavailable and must fail closed. Never use undocumented endpoints, copy consumer session tokens, or silently switch to separately billed API usage.
+- Start with a fake transport implementing the public primary WebSocket contract to exercise parsing and dispatch without credentials; evaluate documented WebRTC/media controls separately for real deployment. Avoid hard-coding a service limit that may change by model and API version. Keep the provider default-off and use secret references and generated configuration surfaces, never raw credentials in diagnostics or tests.
+
+### Session, media, and delegation
+
+- Reserve an immutable call generation before any credential resolution or provider connection. Track exact physical session and epoch separately from downstream call identity. Every admitted delegation, result, acknowledgement, output offer, interruption and close must be scoped to this generation. Stale tasks cannot write into a replacement call; ambiguous accepted writes are not replayed. Bound parser input, decoded audio, transcript fragments, delegation table, control/media queues and lifetimes.
+- Initial test profile: documented 24 kHz mono PCM16-LE both directions; use exact frame validation and a bounded ingress/output path. Reject malformed or duplicate JSON keys, invalid base64, impossible timestamps and oversized inputs. Reuse broker media ownership, with exact local playback epoch, reset, bounded drop/expiry and no catch-up. Keep capture independent of playback.
+- Provider transcript deltas are incremental observed fragments, not a guaranteed complete turn or exact spoken order. A native delegation event identifies the delegation and timing; derive the bounded task context from actual observed transcript and trusted current request. No manufactured task text, user identity or arbitrary tool authority.
+- Create one ordinary backend agent work admission per exact delegation ID and call generation, dispatch through the actual ZeroClaw agent route with its normal tool approvals, and route only the resulting concise response to the exact live delegation using the documented commentary mechanism. Track matching client-event acknowledgements separately from what the user actually heard; represent unknown delivery honestly. Local cancellation and steering change task revision; an already executed backend action cannot be undone by cancel. Only verified progress may be shared, not private reasoning or secrets.
+- Do not model GPT-Live events as Gemini-specific tool calls or assume Gemini turn-complete/interrupt semantics. The public WebSocket audio stream may lack reliable turn identity; if an interruption or reconnect cannot safely attribute old versus new output, discard/close the session conservatively instead of claiming physical playback recall or replaying work. Actual native media flushing, timing and resumption require live verification.
+
+## Alternatives considered
+
+- Keep Gemini only: minimal complexity but no alternate native speech provider.
+- Reimplement agent loop inside voice transport: duplicates permissions, memory and dispatch and risks divergence; rejected.
+- Raw shell/CLI calls to a different assistant: lose exact session ownership, causal native delegation, and tool approval routing; rejected as the main integration.
+- WebRTC first: attractive for supported realtime media, but heavier than an offline public WebSocket wire contract for the initial engineering checkpoint. Choose a real transport only after supported-auth and lifecycle review.
+- Direct consumer subscription endpoint reuse: not an authorized or documented implementation path; rejected.
+
+## Non-goals
+
+No Telegram integration dependency, new agent or tool orchestration system, automatic account enrollment, consumer-session scraping, unsupported subscription auth, hidden model fallback, unapproved spending, UI overhaul, promise of complete transcripts, or physical barge-in guarantee from fake tests.
+
+## Risks and mitigations
+
+- **Authentication and cost:** fail closed when entitlement is unknown; separate opt-in authorization and cost controls for project API. No API calls in ordinary tests or default behavior.
+- **Replay and stale replies:** exact generation/session/delegation/revision; one-use admission; matching ACK acceptance only; no replay on interruption, reconnect or unknown transport state.
+- **Prompt injection and data:** existing runtime tool policy and sender identity own authorization. Bound transcript and result sizes; no secrets, real identities, raw voice data or private reasoning in logs or fixtures. Provider transfer needs explicit consent at the relevant boundary.
+- **Transport/model evolution:** validate pinned documented event shapes, explicit unsupported-state errors, independent contract tests; keep existing Gemini tests/behavior unchanged.
+- **Rollback:** feature disabled by default. Switch to existing configured Gemini path intentionally; do not silently fall back. Revert the provider feature commits if needed; no breaking shared history/config migration in the first slice.
+
+## Rollout and evidence
+
+1. Offline provider contract: actual fake setup, mic wire, bounded transcript/delegation parsing, duplicate/stale/oversize/rejected inputs, one exact result and ACK, output, cancellation and no implicit billing. No registered live route.
+2. Real ZeroClaw broker integration with deterministic fake transport and actual dispatcher/fake model, exact history and scoped reply, causal provider output after actual response wire; session expiry, queue pressure, old-generation and cancellation/ACK unknown negatives. Test feature disabled and existing Gemini regression.
+3. Review configuration, permissions, routing ownership, transport selection and rollback. Only if documented auth supports the selected mode and user explicitly approves real cost/access, conduct a bounded live call. Explicitly verify billing/entitlement, real media, tool delegation and interruption with actual user-boundary evidence.
+4. Use [contribution rules](../how-to.md), focused regression and required exact-head CI, locked minimal app check, fmt/clippy, docs/link checks and privacy scan. Do not claim historical offline prototype tests as evidence on recreated code. Separate PRs for provider contract, integration and any new project-level capability; no unrelated Telegram changes.
+
+## Open decisions before upstream submission
+
+- Supported real voice authorization and billing path, including whether official subscription entitlement becomes available.
+- Exact transport/provider-neutral contract accepted by maintainers; use existing architecture when possible.
+- Session resumption, transcript semantics and safe playback reset under actual provider behavior.
+- Real cost, latency and compatibility evidence on the selected supported model and endpoint.
+
+Drafted with AI assistance; no maintainer review or upstream ratification is implied. A sponsoring contributor must review the final issue/PR and evidence before submission.
