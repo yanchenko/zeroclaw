@@ -6,9 +6,22 @@
 //! transport must own exact client/receipt and receive-time authority. The
 //! optional native owner polls one exact client, validates identity and
 //! authority-changing metadata before subsequent polls, and submits selectively
-//! captured text and one exact outbound typed message. No library loading,
-//! login, real account execution or native voice is done here.
+//! captured text and one exact outbound typed message. Explicit optional
+//! incoming native-call transport uses the same account actor gates. No
+//! library loading, login or real account execution occurs in tests.
+#[cfg(feature = "native-projection")]
+mod call_wire;
 mod identity;
+#[cfg(feature = "native-calls")]
+mod tgcalls_engine;
+#[cfg(feature = "native-projection")]
+mod voice_call;
+#[cfg(feature = "native-projection")]
+pub use call_wire::VoiceReady;
+#[cfg(feature = "native-calls")]
+pub use tgcalls_engine::{VoiceMediaPort, tgcalls_voice_factory};
+#[cfg(feature = "native-projection")]
+pub use voice_call::{VoiceEngine, VoiceEngineFactory};
 #[cfg(feature = "native-projection")]
 mod native_host;
 #[cfg(feature = "native-projection")]

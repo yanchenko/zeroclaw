@@ -3247,6 +3247,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tgcalls-native"
+version = "0.1.0"
+source = "git+https://github.com/yanchenko/tgcalls-native?rev=df4f4a63a47677ce2958bb69018fc28793b9e486#df4f4a63a47677ce2958bb69018fc28793b9e486"
+dependencies = [
+ "tgcalls-native-sys",
+]
+
+[[package]]
+name = "tgcalls-native-sys"
+version = "0.1.0"
+source = "git+https://github.com/yanchenko/tgcalls-native?rev=df4f4a63a47677ce2958bb69018fc28793b9e486#df4f4a63a47677ce2958bb69018fc28793b9e486"
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4939,15 +4952,18 @@ name = "zeroclaw-telegram-account-tdlib-experiment"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "serde",
  "serde_json",
  "tdlib-native",
  "tempfile",
+ "tgcalls-native",
  "tokio",
  "tokio-util",
  "zeroclaw-api",
  "zeroclaw-channels",
  "zeroclaw-config",
+ "zeroize",
 ]
 
 [[package]]

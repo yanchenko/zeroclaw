@@ -6,6 +6,7 @@ use super::{
         updates::{IdentityEvent, classify},
     },
     send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
+    voice_call::{CallEvent, VoiceEngineFactory, VoiceTransport},
 };
 use anyhow::{Result, anyhow, ensure};
 use std::{
@@ -198,6 +199,7 @@ enum Decision {
     Verified,
     TextDenied,
     Text(SelectiveTextReceipt, TextUpdate),
+    Voice(CallEvent),
 }
 
 /// A native send may start only after an actual idle receive. The timeout/no
@@ -239,6 +241,7 @@ pub struct NativeOwner {
     next_sending_id: i32,
     retired_temp: BTreeSet<i64>,
     send_sealed: bool,
+    voice: Option<VoiceTransport>,
 }
 impl NativeOwner {
     pub fn new(
@@ -280,9 +283,16 @@ impl NativeOwner {
             next_sending_id: 0,
             retired_temp: BTreeSet::new(),
             send_sealed: false,
+            voice: None,
         })
     }
 
+    /// Trusted host configures a real media engine before incoming call
+    /// observation. Without it no call offer or AcceptCall is issued.
+    pub fn with_voice_factory(mut self, factory: VoiceEngineFactory) -> Self {
+        self.voice = Some(VoiceTransport::new(factory));
+        self
+    }
     fn revoke(&mut self) -> Result<()> {
         self.verified = None;
         if let Some(verification) = self.verification.take() {
@@ -291,6 +301,9 @@ impl NativeOwner {
         let invalidated = self.runtime.block_on(self.channel.invalidate_identity());
         if invalidated.is_err() {
             self.channel.seal_native_transport();
+        }
+        if let Some(voice) = self.voice.as_mut() {
+            voice.stop(&mut self.native, &self.channel, &self.runtime, false)?;
         }
         // Invalidating first guarantees the old claim cannot be completed as
         // delivered. finish_send retires its exact receipt and reports Unknown.
@@ -378,6 +391,39 @@ impl NativeOwner {
 
     /// At most one outbound command following an idle receive. Never start
     /// a handoff after an observed event while more native updates may wait.
+    fn on_idle(&mut self) -> Result<Option<PollOutcome>> {
+        if self.send.is_none() {
+            if let Some(voice) = self.voice.as_mut() {
+                voice.progress(
+                    &mut self.native,
+                    self.client,
+                    self.verified,
+                    &self.channel,
+                    &self.runtime,
+                    true,
+                )?;
+                if voice.occupied() {
+                    return Ok(None);
+                }
+            }
+        }
+        self.start_next_send()
+    }
+    fn progress_active_voice(&mut self) -> Result<()> {
+        if let Some(voice) = self.voice.as_mut() {
+            if voice.occupied() {
+                voice.progress(
+                    &mut self.native,
+                    self.client,
+                    self.verified,
+                    &self.channel,
+                    &self.runtime,
+                    false,
+                )?;
+            }
+        }
+        Ok(())
+    }
     fn start_next_send(&mut self) -> Result<Option<PollOutcome>> {
         if self.send.is_some() || self.send_sealed || self.closed {
             return Ok(None);
@@ -476,6 +522,9 @@ impl NativeOwner {
         if self.closed {
             return Ok(PollOutcome::Closed);
         }
+        if let Some(voice) = self.voice.as_mut() {
+            voice.check_lifecycle(&mut self.native, &self.channel, &self.runtime)?;
+        }
         if self
             .send
             .as_ref()
@@ -494,24 +543,62 @@ impl NativeOwner {
         }
         // No post-poll capture of an old update. Even without consent, keep
         // polling identity/lifecycle metadata so revocation cannot be missed.
-        let window = self
-            .verified
-            .and_then(|identity| self.channel.begin_selective_receive_for(identity).ok());
+        let voice_occupied = self.voice.as_ref().is_some_and(VoiceTransport::occupied);
+        let window = if voice_occupied {
+            None
+        } else {
+            self.verified
+                .and_then(|identity| self.channel.begin_selective_receive_for(identity).ok())
+        };
+        let observed_call = if self.voice.as_ref().is_some_and(VoiceTransport::wants_offer) {
+            self.verified.and_then(|identity| {
+                self.runtime
+                    .block_on(self.channel.begin_native_call_observation(identity))
+                    .ok()
+            })
+        } else {
+            None
+        };
         let client = self.client;
         let enrollment = self.enrollment;
         let channel = &self.channel;
-        let verified = self.verified.is_some();
+        let identity = self.verified;
+        let verified = identity.is_some();
+        let timeout = self
+            .voice
+            .as_ref()
+            .map_or(RECEIVE_TIMEOUT_MS, VoiceTransport::poll_interval_ms);
+        let voice = &mut self.voice;
         let verification = &mut self.verification;
         let active_send = &mut self.send;
         let retired = &self.retired_temp;
         let decision = self.native.receive_projected(
-            RECEIVE_TIMEOUT_MS,
+            timeout,
             |event| -> std::result::Result<Decision, Error> {
                 match event {
                     ProjectedEvent::Update {
                         client: actual,
                         update,
                     } if actual == client => {
+                        if let Some(voice) = voice.as_mut() {
+                            if matches!(update.kind(), "updateCall" | "updateNewCallSignalingData")
+                            {
+                                return Ok(
+                                    match voice.update(
+                                        actual,
+                                        client,
+                                        &update,
+                                        enrollment,
+                                        identity,
+                                        observed_call,
+                                        channel,
+                                    )? {
+                                        Some(event) => Decision::Voice(event),
+                                        None => Decision::Noop,
+                                    },
+                                );
+                            }
+                        }
                         match classify(&update, enrollment)? {
                             IdentityEvent::Ready => Ok(Decision::Ready),
                             IdentityEvent::AuthLost => Ok(Decision::AuthLost),
@@ -519,7 +606,9 @@ impl NativeOwner {
                             IdentityEvent::Revoke => Ok(Decision::Revoke),
                             IdentityEvent::Unchanged => Ok(Decision::Noop),
                             IdentityEvent::Other
-                                if verified && update.kind() == "updateNewMessage" =>
+                                if verified
+                                    && !voice_occupied
+                                    && update.kind() == "updateNewMessage" =>
                             {
                                 // Application policy denial is not an outer parse
                                 // failure. The structural wrapper guard already ran.
@@ -544,6 +633,14 @@ impl NativeOwner {
                         }
                     }
                     ProjectedEvent::Reply(reply) => {
+                        if let Some(voice) = voice.as_mut() {
+                            if voice.matches_reply(&reply) {
+                                return Ok(match voice.reply(reply) {
+                                    Some(event) => Decision::Voice(event),
+                                    None => Decision::Noop,
+                                });
+                            }
+                        }
                         if let Some(send) = active_send.as_mut() {
                             // Verification batch and active send never overlap.
                             send.reply(reply, retired);
@@ -570,12 +667,13 @@ impl NativeOwner {
                 return Err(error.into());
             }
         };
-        let decision = match after_receive(event, || self.start_next_send())? {
+        let decision = match after_receive(event, || self.on_idle())? {
             AfterReceive::Event(decision) => decision,
             AfterReceive::Outcome(outcome) => return Ok(outcome),
         };
         match decision {
             Decision::Noop => {
+                self.progress_active_voice()?;
                 if let Some(outcome) = self
                     .send
                     .as_ref()
@@ -583,6 +681,13 @@ impl NativeOwner {
                 {
                     return Ok(PollOutcome::NativeSendFinished(self.finish_send(outcome)?));
                 }
+                Ok(PollOutcome::Progress)
+            }
+            Decision::Voice(event) => {
+                if let Some(voice) = self.voice.as_mut() {
+                    voice.handle(event, &mut self.native, &self.channel, &self.runtime)?;
+                }
+                self.progress_active_voice()?;
                 Ok(PollOutcome::Progress)
             }
             Decision::TextDenied => Ok(PollOutcome::TextDenied),
@@ -663,6 +768,9 @@ impl NativeOwner {
         }
         if let Some(batch) = self.verification.take() {
             batch.retire(&mut self.native);
+        }
+        if let Some(voice) = self.voice.as_mut() {
+            voice.shutdown(&mut self.native, &self.channel, &self.runtime);
         }
         if self.send.is_some() {
             // Completion may already be unavailable after dispatcher teardown;

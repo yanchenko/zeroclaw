@@ -67,7 +67,7 @@ pending/quick ACK is never delivery. A bounded early map and retired temp-ID
 quarantine reject stale, ambiguous or conflicting results; Unknown seals
 send authority without retry. No message bodies or server error messages are
 decoded for outbound correlation. No host activation or native library load has been executed in tests,
-and real account authentication and voice transport remain unimplemented. No credentials, live messages, calls, or network
+and real account authentication remains unimplemented. No credentials, live messages, calls, or network
 during tests. A revocation after successful capture cannot retract already
 projected text, but makes submission fail.
 
@@ -81,6 +81,44 @@ cargo test --locked --manifest-path experiments/telegram-account-tdlib/Cargo.tom
 The owner and typed submission reducer use the same narrow metadata
 predicates. Offline fixtures exercise actor handoff and terminal completion
 and both local/terminal orders; actual native execution awaits a separately
-authorized host test. The next transport step is explicit authentication bootstrap/host packaging
-and call signaling/media. No automatic retry, arbitrary native RPC, Bot API
+authorized host test. The opt-in `native-calls` feature adds the pinned tgcalls source adapter
+(df4f4a63a47677ce2958bb69018fc28793b9e486), requiring an explicitly provided,
+locally built trusted shim. No binary download or default activation.
+`NativeAccountHost::run_with_tgcalls` receives a trusted real broker media
+port factory. Only after a pre-poll Voice grant, exact incoming owner
+metadata, explicit local acceptance and current actor lease may it issue the
+one typed AcceptCall. The matching Ready key/server projection and exact
+accept reply precede engine creation. Local call ID and nonzero signed
+persistent unique ID, actor generation and the physical ClientId are checked;
+denied/terminal offers never become leases. Incoming call updates do not carry
+a server creation timestamp; the grant check is at the native receive
+boundary, not proof that the server offer was created after consent. Explicit
+local acceptance is still required. Voice and Chat grants remain separate. Signaling is exact-client/current-lease only, bounded and ordered
+with one outstanding native signaling receipt. No outgoing creation or
+group/video call is supported.
+
+Only reference protocol 11.0.0 and layers 65–92 are advertised. Reflector
+server conversion follows the released Telegram Desktop mapping, with
+bounded host/port/credential/expanded server count; unsupported configuration
+or protocol fails closed. Call keys are not logged or persisted. Actual
+server configuration and live compatibility are not yet verified.
+
+The tgcalls engine stays on the sole native owner thread, uses the actual
+48 kHz 10 ms PCM API and one media port per accepted lease. New acceptance
+requires an idle receive; existing call media and signaling progress also
+after processing unrelated safe events. The clock uses fixed 10ms cadence;
+it stops on a missed cadence, failure/full/closed/reconnecting, and stops instead of
+pretending to retract native audio after an interruption epoch change.
+The pinned ABI2 native capture API atomically discards stale samples and
+returns monotonic native sequence and age, measured at queue pop. The owner
+rejects nonmonotonic sequences, resets local pairing on gaps and drops
+capture after a conservative 20ms deadline subtracting queue age from the
+time before FFI. The concrete broker port must preserve that deadline through
+pairing/conversion and check before enqueue. ABI1 cannot be loaded as ABI2.
+The shared speech provider's concrete PCM bridge/owned dispatcher route must
+be connected at integrated branch validation; this package does not create
+another agent loop. Native stop clears queues but its documented Drop can
+still wait; no hard wall deadline or remote audio retraction is claimed.
+Host bootstrap and real account/call execution, integrated broker path, final
+workspace packaging and user environment validation remain pending. No automatic retry, arbitrary native RPC, Bot API
 changes, tgcalls or combined distribution.

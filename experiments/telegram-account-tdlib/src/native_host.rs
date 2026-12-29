@@ -1,6 +1,6 @@
 //! Explicit programmatic host for the existing shared dispatcher. The caller
 //! provides the trusted native bootstrap on the dedicated owner thread.
-use super::{NativeOwner, PollOutcome, ShutdownStatus};
+use super::{NativeOwner, PollOutcome, ShutdownStatus, VoiceEngineFactory};
 use anyhow::{Result, anyhow, ensure};
 use std::{
     path::PathBuf,
@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_channels::{
     orchestrator::{NativeAccountRegistration, start_channels_with_native_account},
     telegram_account::{
-        AccountEnrollment, NativeConsentTicket, OutboundText, SubmissionOutcome,
-        TelegramAccountChannel,
+        AccountEnrollment, NativeConsentTicket, NativeIncomingCallOffer, OutboundText,
+        SubmissionOutcome, TelegramAccountChannel,
     },
 };
 use zeroclaw_config::schema::Config;
@@ -55,6 +55,52 @@ impl NativeHostControl {
             .upgrade()
             .ok_or_else(|| anyhow!("native host absent"))?;
         channel.revoke_native_chat_consent().await
+    }
+    pub async fn prepare_voice_consent(&self) -> Result<NativeConsentTicket> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow!("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.prepare_native_voice_consent().await
+    }
+    pub async fn grant_voice_consent(&self, ticket: NativeConsentTicket) -> Result<()> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow!("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.grant_native_voice_consent(ticket).await
+    }
+    pub async fn revoke_voice_consent(&self) -> Result<()> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow!("native host absent"))?;
+        channel.revoke_native_voice_consent().await
+    }
+    pub async fn incoming_call(&self) -> Result<Option<NativeIncomingCallOffer>> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow!("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.prepare_native_incoming_call().await
+    }
+    pub async fn accept_incoming_call(&self, offer: NativeIncomingCallOffer) -> Result<()> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow!("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.accept_native_incoming_call(offer).await
+    }
+    pub async fn decline_incoming_call(&self, offer: NativeIncomingCallOffer) -> Result<()> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow!("native host absent"))?;
+        channel.decline_native_incoming_call(offer).await
     }
     /// Advisory status only; not authority for a later consent grant.
     pub async fn identity_available(&self) -> bool {
@@ -125,6 +171,46 @@ impl NativeAccountHost {
     where
         F: FnOnce() -> Result<(Native, ClientId)> + Send + 'static,
     {
+        self.run_inner(config, bootstrap, None).await
+    }
+    #[cfg(feature = "native-calls")]
+    pub async fn run_with_tgcalls<F, M>(
+        self,
+        config: Config,
+        bootstrap: F,
+        media: M,
+    ) -> Result<ShutdownStatus>
+    where
+        F: FnOnce() -> Result<(Native, ClientId)> + Send + 'static,
+        M: FnMut(
+                &zeroclaw_channels::telegram_account::NativeIncomingCallLease,
+            ) -> Result<Box<dyn super::VoiceMediaPort>>
+            + Send
+            + 'static,
+    {
+        self.run_with_voice(config, bootstrap, super::tgcalls_voice_factory(media))
+            .await
+    }
+    pub async fn run_with_voice<F>(
+        self,
+        config: Config,
+        bootstrap: F,
+        factory: VoiceEngineFactory,
+    ) -> Result<ShutdownStatus>
+    where
+        F: FnOnce() -> Result<(Native, ClientId)> + Send + 'static,
+    {
+        self.run_inner(config, bootstrap, Some(factory)).await
+    }
+    async fn run_inner<F>(
+        self,
+        config: Config,
+        bootstrap: F,
+        voice_factory: Option<VoiceEngineFactory>,
+    ) -> Result<ShutdownStatus>
+    where
+        F: FnOnce() -> Result<(Native, ClientId)> + Send + 'static,
+    {
         let Self {
             channel,
             outbound,
@@ -153,6 +239,9 @@ impl NativeAccountHost {
                         runtime,
                         outbound,
                     )?;
+                    if let Some(factory) = voice_factory {
+                        owner = owner.with_voice_factory(factory);
+                    }
                     let mut failure = None;
                     while !native_cancel.is_cancelled() {
                         match owner.poll_once() {

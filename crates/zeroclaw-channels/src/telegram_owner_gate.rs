@@ -88,8 +88,8 @@ pub(crate) enum Direction {
 pub(crate) struct CallToken {
     authority: Authority,
     generation: u64,
-    td_client_id: i32,
     td_call_id: i32,
+    unique_call_id: i64,
     direction: Direction,
 }
 
@@ -276,6 +276,16 @@ impl<S: ReceiptStore> OwnerGate<S> {
         Ok(self.authority)
     }
     /// Verify active Chat authority for a captured admission or reply.
+    pub(crate) fn check_voice(&self, captured: Authority) -> Result<(), Denied> {
+        self.check_current(captured)?;
+        if !self.voice_consent {
+            return Err(Denied::MissingConsent);
+        }
+        Ok(())
+    }
+    pub(crate) fn consent_flags(&self) -> (bool, bool) {
+        (self.chat_consent, self.voice_consent)
+    }
     pub(crate) fn check_chat(&self, captured: Authority) -> Result<(), Denied> {
         self.check_current(captured)?;
         if !self.chat_consent {
@@ -375,17 +385,17 @@ impl<S: ReceiptStore> OwnerGate<S> {
         &mut self,
         captured: Authority,
         peer_id: u64,
-        td_client_id: i32,
         td_call_id: i32,
+        unique_call_id: i64,
         direction: Direction,
         accepted: bool,
         outgoing_approved: bool,
     ) -> Result<CallLease, Denied> {
-        self.check_current(captured)?;
-        if !self.voice_consent || !accepted {
+        self.check_voice(captured)?;
+        if !accepted {
             return Err(Denied::MissingConsent);
         }
-        if peer_id != self.enrollment.owner_id || td_client_id <= 0 || td_call_id <= 0 {
+        if peer_id != self.enrollment.owner_id || td_call_id <= 0 || unique_call_id == 0 {
             return Err(Denied::WrongPeer);
         }
         if direction == Direction::Outgoing && !outgoing_approved {
@@ -403,8 +413,8 @@ impl<S: ReceiptStore> OwnerGate<S> {
         let token = CallToken {
             authority: captured,
             generation,
-            td_client_id,
             td_call_id,
+            unique_call_id,
             direction,
         };
         let closed = CancellationToken::new();
@@ -413,6 +423,9 @@ impl<S: ReceiptStore> OwnerGate<S> {
             closed: closed.clone(),
         });
         Ok(CallLease { token, closed })
+    }
+    pub(crate) fn has_active_call(&self) -> bool {
+        self.active.is_some()
     }
     pub(crate) fn call_is_current(&self, token: CallToken) -> bool {
         self.check_current(token.authority).is_ok()
@@ -572,7 +585,7 @@ mod tests {
             let mut g = gate();
             let cap = g.capture().unwrap();
             let lease = g
-                .reserve_call(cap, 42, 1, 7, Direction::Incoming, true, false)
+                .reserve_call(cap, 42, 7, 7007, Direction::Incoming, true, false)
                 .unwrap();
             g.store.fault = Some(fault);
             assert!(matches!(
@@ -601,7 +614,7 @@ mod tests {
         g.authority.auth_epoch = u64::MAX;
         let cap = g.capture().unwrap();
         let a = g
-            .reserve_call(cap, 42, 1, 7, Direction::Incoming, true, false)
+            .reserve_call(cap, 42, 7, 7007, Direction::Incoming, true, false)
             .unwrap();
         assert_eq!(g.begin_auth(), Err(Denied::CounterExhausted));
         assert!(a.cancellation().is_cancelled());
@@ -611,7 +624,7 @@ mod tests {
         g.authority.revision = u64::MAX;
         let cap = g.capture().unwrap();
         let b = g
-            .reserve_call(cap, 42, 1, 7, Direction::Incoming, true, false)
+            .reserve_call(cap, 42, 7, 7007, Direction::Incoming, true, false)
             .unwrap();
         assert_eq!(g.set_consent(false, true), Err(Denied::CounterExhausted));
         assert!(b.cancellation().is_cancelled());
@@ -623,12 +636,12 @@ mod tests {
         g.next_generation = u64::MAX - 1;
         let cap = g.capture().unwrap();
         let previous = g
-            .reserve_call(cap, 42, 1, 7, Direction::Incoming, true, false)
+            .reserve_call(cap, 42, 7, 7007, Direction::Incoming, true, false)
             .unwrap();
         assert!(g.stop_call(previous.token()));
         assert!(previous.cancellation().is_cancelled());
         assert!(matches!(
-            g.reserve_call(cap, 42, 1, 7, Direction::Incoming, true, false),
+            g.reserve_call(cap, 42, 7, 7007, Direction::Incoming, true, false),
             Err(Denied::CounterExhausted)
         ));
         assert_eq!(g.capture(), Err(Denied::Closed));
@@ -639,21 +652,21 @@ mod tests {
         let mut g = gate();
         let cap = g.capture().unwrap();
         assert!(matches!(
-            g.reserve_call(cap, 42, 1, 7, Direction::Outgoing, true, false),
+            g.reserve_call(cap, 42, 7, 7007, Direction::Outgoing, true, false),
             Err(Denied::OutboundApprovalRequired)
         ));
         let a = g
-            .reserve_call(cap, 42, 1, 7, Direction::Incoming, true, false)
+            .reserve_call(cap, 42, 7, 7007, Direction::Incoming, true, false)
             .unwrap();
         let a_closed = a.cancellation();
         assert!(matches!(
-            g.reserve_call(cap, 42, 1, 8, Direction::Incoming, true, false),
+            g.reserve_call(cap, 42, 8, 7008, Direction::Incoming, true, false),
             Err(Denied::CallAlreadyActive)
         ));
         assert!(g.stop_call(a.token()));
         assert!(a_closed.is_cancelled());
         let b = g
-            .reserve_call(cap, 42, 1, 7, Direction::Incoming, true, false)
+            .reserve_call(cap, 42, 7, 7007, Direction::Incoming, true, false)
             .unwrap();
         assert_ne!(a.token(), b.token());
         assert!(!g.stop_call(a.token()));
@@ -682,7 +695,7 @@ mod tests {
         let mut g = gate();
         let cap = g.capture().unwrap();
         let lease = g
-            .reserve_call(cap, 42, 1, 7, Direction::Incoming, true, false)
+            .reserve_call(cap, 42, 7, 7007, Direction::Incoming, true, false)
             .unwrap();
         g.verify_identity(11, 42, 42, true).unwrap();
         assert!(g.call_is_current(lease.token()));
@@ -697,7 +710,7 @@ mod tests {
         let mut g = gate();
         let cap = g.capture().unwrap();
         let a = g
-            .reserve_call(cap, 42, 1, 7, Direction::Incoming, true, false)
+            .reserve_call(cap, 42, 7, 7007, Direction::Incoming, true, false)
             .unwrap();
         g.invalidate().unwrap();
         assert!(a.cancellation().is_cancelled());
@@ -705,7 +718,7 @@ mod tests {
         g.set_consent(true, true).unwrap();
         let cap = g.capture().unwrap();
         let b = g
-            .reserve_call(cap, 42, 1, 7, Direction::Incoming, true, false)
+            .reserve_call(cap, 42, 7, 7007, Direction::Incoming, true, false)
             .unwrap();
         drop(g);
         assert!(b.cancellation().is_cancelled());
