@@ -20626,10 +20626,6 @@ pub async fn start_channels_with_native_account(
     .await
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the existing supervised startup services and optional native registration are explicit inputs"
-)]
 async fn start_channels_with_registration(
     authority: zeroclaw_runtime::LiveConfigAuthority,
     canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
