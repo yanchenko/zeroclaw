@@ -1729,6 +1729,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
+]
+
+[[package]]
 name = "libredox"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3215,9 +3225,10 @@ dependencies = [
 [[package]]
 name = "tdlib-native"
 version = "0.1.0"
-source = "git+https://github.com/yanchenko/tdlib-native?rev=40fa3ce9b1ed1855cdeff280f95ebd63cd13a29b#40fa3ce9b1ed1855cdeff280f95ebd63cd13a29b"
+source = "git+https://github.com/yanchenko/tdlib-native?rev=9f6c37960c2709a31c260ed06ac9dd60882d7b56#9f6c37960c2709a31c260ed06ac9dd60882d7b56"
 dependencies = [
  "base64 0.22.1",
+ "libloading",
  "serde",
  "serde_json",
 ]
@@ -4928,6 +4939,7 @@ name = "zeroclaw-telegram-account-tdlib-experiment"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "serde",
  "serde_json",
  "tdlib-native",
  "tempfile",

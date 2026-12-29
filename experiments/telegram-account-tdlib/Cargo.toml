@@ -10,13 +10,18 @@ publish = false
 # or link a native or unpublished git dependency.
 [workspace]
 
+[features]
+default = []
+native-projection = ["tdlib-native/native"]
+
 [dependencies]
-tdlib-native = { git = "https://github.com/yanchenko/tdlib-native", rev = "40fa3ce9b1ed1855cdeff280f95ebd63cd13a29b", default-features = false }
+tdlib-native = { git = "https://github.com/yanchenko/tdlib-native", rev = "9f6c37960c2709a31c260ed06ac9dd60882d7b56", default-features = false }
 zeroclaw-channels = { path = "../../crates/zeroclaw-channels", default-features = false, features = ["channel-telegram-account"] }
 anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 
 [dev-dependencies]
 zeroclaw-api = { path = "../../crates/zeroclaw-api" }
-serde_json = "1.0"
 tempfile = "3.26"
 tokio = { version = "1.52", features = ["macros", "rt", "sync", "time"] }

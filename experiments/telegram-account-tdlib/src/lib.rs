@@ -4,6 +4,8 @@
 //! not be wired to Native::receive for live account data: the wrapper needs
 //! selective metadata projection before content materialization. An actual
 //! transport must own exact client/receipt and receive-time authority.
+mod selective;
+
 use anyhow::{Result, anyhow, ensure};
 use std::collections::BTreeMap;
 use tdlib_native::{
@@ -12,14 +14,14 @@ use tdlib_native::{
         functions::SendMessage,
         types::{
             AuthorizationState, Chat, ChatPermissions, ChatType, FormattedText,
-            InputMessageContent, LinkPreviewOptions, Message, MessageContent, MessageSendOptions,
-            MessageSender, MessageSendingState, Update, User, UserType,
+            InputMessageContent, LinkPreviewOptions, Message, MessageSendOptions, MessageSender,
+            MessageSendingState, Update, User, UserType,
         },
     },
 };
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, ClaimedOutboundText, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES,
-    SubmissionOutcome, TextUpdate, VerifiedIdentity,
+    AccountEnrollment, ClaimedOutboundText, MAX_ACCOUNT_TEXT_BYTES, SubmissionOutcome, TextUpdate,
+    VerifiedIdentity,
 };
 
 fn id(value: u64) -> Result<Int53> {
@@ -120,120 +122,10 @@ impl OwnerProjection {
     /// Current account capture and durable receipt are checked again by
     /// TelegramAccountChannel::submit_text; that token is not created here.
     pub fn text(&self, update: Update, now_secs: u64) -> Result<TextUpdate> {
-        let Update::UpdateNewMessage {
-            message: Some(message),
-        } = update
-        else {
-            return Err(anyhow!("account update unsupported"));
-        };
-        let Message::Message {
-            id: message_id,
-            sender_id,
-            receiver_id,
-            chat_id,
-            sending_state,
-            scheduling_state,
-            is_outgoing,
-            is_from_offline,
-            can_be_saved,
-            has_timestamped_media,
-            is_channel_post,
-            is_paid_star_suggested_post,
-            is_paid_gram_suggested_post,
-            date,
-            edit_date,
-            forward_info,
-            import_info,
-            suggested_post_info,
-            reply_to,
-            topic_id,
-            self_destruct_type,
-            self_destruct_in,
-            auto_delete_in,
-            via_bot_user_id,
-            guest_bot_caller_id,
-            sender_business_bot_user_id,
-            paid_message_star_count,
-            media_album_id,
-            restriction_info,
-            content,
-            ephemeral_content,
-            reply_markup,
-            ephemeral_message_id,
-            ..
-        } = *message;
-        let owner = id(self.enrolled.owner_id)?;
-        ensure!(
-            chat_id == id(self.enrolled.owner_chat_id)?
-                && matches!(sender_id.as_deref(),Some(MessageSender::MessageSenderUser{user_id}) if *user_id==owner),
-            "account wrong peer"
-        );
-        ensure!(
-            message_id.get() > 0
-                && date > 0
-                && edit_date == 0
-                && receiver_id.is_none()
-                && sending_state.is_none()
-                && scheduling_state.is_none()
-                && !is_outgoing
-                && !is_from_offline
-                && can_be_saved
-                && !has_timestamped_media
-                && !is_channel_post
-                && !is_paid_star_suggested_post
-                && !is_paid_gram_suggested_post
-                && forward_info.is_none()
-                && import_info.is_none()
-                && suggested_post_info.is_none()
-                && reply_to.is_none()
-                && topic_id.is_none()
-                && self_destruct_type.is_none()
-                && self_destruct_in == 0.0
-                && auto_delete_in == 0.0
-                && via_bot_user_id.get() == 0
-                && guest_bot_caller_id.is_none()
-                && sender_business_bot_user_id.get() == 0
-                && paid_message_star_count.get() == 0
-                && media_album_id.0 == 0
-                && restriction_info.is_none()
-                && ephemeral_content.is_none()
-                && reply_markup.is_none()
-                && ephemeral_message_id == 0,
-            "account message metadata denied"
-        );
-        let sent_at_secs = u64::try_from(date)?;
-        ensure!(
-            sent_at_secs <= now_secs && now_secs - sent_at_secs <= MAX_ACCOUNT_EVENT_AGE_SECS,
-            "account message stale"
-        );
-        let Some(content) = content else {
-            return Err(anyhow!("account content absent"));
-        };
-        let MessageContent::MessageText {
-            text: Some(text),
-            link_preview: None,
-            link_preview_options: None,
-        } = *content
-        else {
-            return Err(anyhow!("account text content unsupported"));
-        };
-        let FormattedText::FormattedText {
-            text: body,
-            entities,
-        } = *text;
-        ensure!(
-            entities.is_empty() && !body.trim().is_empty() && body.len() <= MAX_ACCOUNT_TEXT_BYTES,
-            "account plain text denied"
-        );
-        Ok(TextUpdate {
-            chat_id: self.enrolled.owner_chat_id,
-            sender_id: self.enrolled.owner_id,
-            message_id: u64::try_from(message_id.get())?,
-            sent_at_secs,
-            ordinary_private_human: true,
-            safe_unforwarded_non_ephemeral: true,
-            body,
-        })
+        // Compatibility for synthetic generated fixtures only. The same
+        // selective metadata predicates own validation; production must not
+        // materialize a full generated update before authorization.
+        selective::synthetic_text(&update, self.enrolled, now_secs)
     }
 }
 
