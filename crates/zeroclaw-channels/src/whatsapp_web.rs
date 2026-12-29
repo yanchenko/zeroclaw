@@ -1684,28 +1684,45 @@ impl WhatsAppWebChannel {
 
     #[cfg(feature = "whatsapp-web")]
     fn check_poll_phone(&self, normalized: &str) -> std::result::Result<(), PollTargetError> {
-        use zeroclaw_config::schema::peer_deny_identity;
+        use zeroclaw_config::schema::{peer_deny_identity, peer_grant_identity};
         let peers = (self.peer_resolver)();
-        if !Self::is_number_allowed_for_list(&peers, normalized) {
+        // PN authorization uses the canonical phone matcher only for phone
+        // identities. Equal digits in a LID do not identify the same account.
+        let phone_match = |entry: &str, id: &str| {
+            entry
+                .trim()
+                .rsplit_once('@')
+                .is_none_or(|(_, domain)| domain == "s.whatsapp.net")
+                && Self::phone_matches(entry, id)
+        };
+        let identities = &[normalized];
+        if crate::allowlist::is_identity_denied_by(&peers, identities, phone_match) {
             return Err(PollTargetError::Blocked);
         }
-        // A LID-only grant/deny cannot establish the phone account's other
-        // identity without a lookup. Preserve the canonical phone matcher
-        // for its unambiguous domain, without widening it to LID numbers.
-        if peers
+        let phone_grant = crate::allowlist::is_identity_allowed_by(&peers, identities, phone_match);
+        let is_lid = |entry: &str| entry.trim().ends_with("@lid");
+        let unresolved_lid_deny = peers
             .iter()
             .filter_map(|entry| peer_deny_identity(entry))
-            .any(|deny| deny.trim().ends_with("@lid"))
-            || !crate::allowlist::is_identity_allowed_by(&peers, &[normalized], |entry, id| {
-                entry
-                    .rsplit_once('@')
-                    .is_none_or(|(_, domain)| domain == "s.whatsapp.net")
-                    && Self::phone_matches(entry, id)
-            })
-        {
-            return Err(PollTargetError::Unverified);
+            .any(is_lid);
+        let possible_lid_grant = peers
+            .iter()
+            .filter_map(|entry| peer_grant_identity(entry))
+            .any(is_lid);
+        if phone_grant {
+            if unresolved_lid_deny {
+                return Err(PollTargetError::Unverified);
+            }
+            return Ok(());
         }
-        Ok(())
+        // An unmapped LID grant may name this PN regardless of the digits.
+        // Without a mapping it cannot authorize a poll, but it is unknown
+        // rather than a proven denial. No possible grant remains blocked.
+        Err(if possible_lid_grant {
+            PollTargetError::Unverified
+        } else {
+            PollTargetError::Blocked
+        })
     }
 
     #[cfg(feature = "whatsapp-web")]
@@ -13578,6 +13595,52 @@ mod tests {
         assert_eq!(
             channel.native_poll_readiness("15550001111@lid").await,
             Unknown
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn native_poll_phone_lid_policy_is_domain_aware_and_fail_closed() {
+        use zeroclaw_api::channel::NativePollReadiness::*;
+        for peers in [
+            vec!["*", "!15550001111@lid"],
+            vec!["*", "!19990008888@lid"],
+            vec!["19990008888@lid"],
+            vec!["15550001111@lid"],
+        ] {
+            let channel = poll_channel(&peers);
+            for recipient in ["+15550001111", "15550001111@s.whatsapp.net"] {
+                assert!(
+                    matches!(
+                        channel.validated_poll_target(recipient),
+                        Err(PollTargetError::Unverified)
+                    ),
+                    "unresolved LID must not be compared as a PN: {peers:?}"
+                );
+                assert_eq!(channel.native_poll_readiness(recipient).await, Unknown);
+                assert_eq!(
+                    poll_route_readiness(channel.validated_poll_target(recipient), true),
+                    Unknown
+                );
+                assert!(channel.send_poll(&poll_request(recipient)).await.is_err());
+            }
+        }
+        for peers in [
+            vec!["*", "!+15550001111", "19990008888@lid"],
+            vec!["19990008888@lid", "!15550001111@s.whatsapp.net"],
+            vec!["*", "!*"],
+            vec!["+15559999999"],
+        ] {
+            let channel = poll_channel(&peers);
+            assert_eq!(
+                poll_route_readiness(channel.validated_poll_target("+15550001111"), true),
+                Blocked
+            );
+        }
+        let channel = poll_channel(&["+15550001111"]);
+        assert_eq!(
+            poll_route_readiness(channel.validated_poll_target("+15550001111"), true),
+            Available
         );
     }
 
