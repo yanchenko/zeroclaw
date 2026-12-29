@@ -533,3 +533,60 @@ async fn ordinary_hook_cannot_invent_an_unregistered_speech_envelope() {
         );
     }
 }
+#[tokio::test]
+async fn owned_gemini_media_dispatcher_relays_exact_agent_result() {
+    use crate::speech_to_speech::{
+        SpeechToSpeechChannel, build_broker_setup, media::admitted_call_media,
+    };
+    use zeroclaw_gemini_live::session::{ClientConfig, Session};
+    use zeroclaw_gemini_live::transport::FakeTransport;
+    use zeroclaw_gemini_live::types::Model;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let call = Arc::new(SpeechToSpeechChannel::new_owned("gemini-media", "fixture-owner").unwrap());
+        let provider = Arc::new(HistoryCaptureModelProvider::default());
+        let channel: Arc<dyn Channel> = call.clone();
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(), provider.clone(), zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(), "test-provider", None,
+        );
+        let inner = Arc::get_mut(&mut ctx).unwrap();
+        inner.agent_alias = Arc::new("fixture-owner".into());
+        inner.channels_by_name = Arc::new(HashMap::from([("speech_to_speech.gemini-media".into(), channel)]));
+        let router = AgentRouter::multi(
+            HashMap::from([("fixture-owner".into(), ctx)]),
+            HashMap::from([("speech_to_speech.gemini-media".into(), "fixture-owner".into())]),
+            None, None, None,
+        );
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"fixture-call","args":{"prompt":"owner-media-fact-841"}}]}}"#.to_vec());
+        let sent = fake.sent.clone();
+        let config = zeroclaw_config::schema::SpeechToSpeechConfig::default();
+        let session = Session::connect_once_with_transport(ClientConfig {
+            model: Model::NativeAudio, api_key: String::new(), proxy: None,
+            setup: build_broker_setup(&config, "test broker"), max_reconnect_attempts: Some(0),
+        }, fake).await.unwrap();
+        let owner = tokio_util::sync::CancellationToken::new();
+        let (endpoint, media) = admitted_call_media("gemini-media", &owner).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let dispatcher = tokio::spawn(run_message_dispatch_loop(rx, router, 1));
+        let driver = tokio::spawn(async move { call.run_media_session(session, tx, media).await });
+        loop {
+            if sent.lock().unwrap().iter().any(|frame| frame.contains("response-1")) { break; }
+            tokio::task::yield_now().await;
+        }
+        assert!(endpoint.capture([19; 320]));
+        let expected = zeroclaw_gemini_live::wire::build_realtime_input(&[19; 320]);
+        loop {
+            if sent.lock().unwrap().iter().any(|frame| frame == &expected) { break; }
+            tokio::task::yield_now().await;
+        }
+        owner.cancel();
+        driver.await.unwrap().unwrap();
+        dispatcher.await.unwrap();
+        assert!(endpoint.is_closed());
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(format!("{:?}", calls[0]).contains("owner-media-fact-841"));
+    }).await.unwrap();
+}
