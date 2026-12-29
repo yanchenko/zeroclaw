@@ -35,7 +35,11 @@ struct MessageMeta {
     is_outgoing: bool,
     is_from_offline: bool,
     can_be_saved: bool,
-    has_timestamped_media: bool,
+    // TDLib says this selects the target of media timestamp entities (this
+    // message vs replied-to message), not whether actual media is present.
+    // Still require the boolean on the wire; content and entities decide.
+    #[serde(rename = "has_timestamped_media")]
+    _has_timestamped_media: bool,
     is_channel_post: bool,
     is_paid_star_suggested_post: bool,
     is_paid_gram_suggested_post: bool,
@@ -96,46 +100,120 @@ impl Envelope {
                 && m.sender_id.user_id == super::id(enrolled.owner_id)?,
             "account wrong peer or update"
         );
+        ensure!(m.id.get() > 0, "account message predicate message_id");
+        ensure!(m.date > 0, "account message predicate date");
+        ensure!(m.edit_date == 0, "account message predicate edit_date");
+        ensure!(!m.is_outgoing, "account message predicate is_outgoing");
         ensure!(
-            m.id.get() > 0
-                && m.date > 0
-                && m.edit_date == 0
-                && !m.is_outgoing
-                && !m.is_from_offline
-                && m.can_be_saved
-                && !m.has_timestamped_media
-                && !m.is_channel_post
-                && !m.is_paid_star_suggested_post
-                && !m.is_paid_gram_suggested_post
-                && m.self_destruct_in == 0.0
-                && m.auto_delete_in == 0.0
-                && m.via_bot_user_id.get() == 0
-                && m.sender_business_bot_user_id.get() == 0
-                && m.paid_message_star_count.get() == 0
-                && m.media_album_id.0 == 0
-                && m.ephemeral_message_id == 0
-                && m.receiver_id.is_none()
-                && m.sending_state.is_none()
-                && m.scheduling_state.is_none()
-                && m.forward_info.is_none()
-                && m.import_info.is_none()
-                && m.suggested_post_info.is_none()
-                && m.reply_to.is_none()
-                && m.topic_id.is_none()
-                && m.self_destruct_type.is_none()
-                && m.guest_bot_caller_id.is_none()
-                && m.restriction_info.is_none()
-                && m.ephemeral_content.is_none()
-                && m.reply_markup.is_none(),
-            "account message metadata denied"
+            !m.is_from_offline,
+            "account message predicate is_from_offline"
+        );
+        ensure!(m.can_be_saved, "account message predicate can_be_saved");
+        ensure!(
+            !m.is_channel_post,
+            "account message predicate is_channel_post"
         );
         ensure!(
-            m.content.kind == "messageText"
-                && m.content.text.kind == "formattedText"
-                && m.content.text.entities.is_empty()
-                && m.content.link_preview.is_none()
-                && m.content.link_preview_options.is_none(),
-            "account plain text metadata denied"
+            !m.is_paid_star_suggested_post,
+            "account message predicate is_paid_star_suggested_post"
+        );
+        ensure!(
+            !m.is_paid_gram_suggested_post,
+            "account message predicate is_paid_gram_suggested_post"
+        );
+        ensure!(
+            m.self_destruct_in == 0.0,
+            "account message predicate self_destruct_in"
+        );
+        ensure!(
+            m.auto_delete_in == 0.0,
+            "account message predicate auto_delete_in"
+        );
+        ensure!(
+            m.via_bot_user_id.get() == 0,
+            "account message predicate via_bot_user_id"
+        );
+        ensure!(
+            m.sender_business_bot_user_id.get() == 0,
+            "account message predicate sender_business_bot_user_id"
+        );
+        ensure!(
+            m.paid_message_star_count.get() == 0,
+            "account message predicate paid_message_star_count"
+        );
+        ensure!(
+            m.media_album_id.0 == 0,
+            "account message predicate media_album_id"
+        );
+        ensure!(
+            m.ephemeral_message_id == 0,
+            "account message predicate ephemeral_message_id"
+        );
+        ensure!(
+            m.receiver_id.is_none(),
+            "account message predicate receiver_id"
+        );
+        ensure!(
+            m.sending_state.is_none(),
+            "account message predicate sending_state"
+        );
+        ensure!(
+            m.scheduling_state.is_none(),
+            "account message predicate scheduling_state"
+        );
+        ensure!(
+            m.forward_info.is_none(),
+            "account message predicate forward_info"
+        );
+        ensure!(
+            m.import_info.is_none(),
+            "account message predicate import_info"
+        );
+        ensure!(
+            m.suggested_post_info.is_none(),
+            "account message predicate suggested_post_info"
+        );
+        ensure!(m.reply_to.is_none(), "account message predicate reply_to");
+        ensure!(m.topic_id.is_none(), "account message predicate topic_id");
+        ensure!(
+            m.self_destruct_type.is_none(),
+            "account message predicate self_destruct_type"
+        );
+        ensure!(
+            m.guest_bot_caller_id.is_none(),
+            "account message predicate guest_bot_caller_id"
+        );
+        ensure!(
+            m.restriction_info.is_none(),
+            "account message predicate restriction_info"
+        );
+        ensure!(
+            m.ephemeral_content.is_none(),
+            "account message predicate ephemeral_content"
+        );
+        ensure!(
+            m.reply_markup.is_none(),
+            "account message predicate reply_markup"
+        );
+        ensure!(
+            m.content.kind == "messageText",
+            "account message predicate content_kind"
+        );
+        ensure!(
+            m.content.text.kind == "formattedText",
+            "account message predicate formatted_kind"
+        );
+        ensure!(
+            m.content.text.entities.is_empty(),
+            "account message predicate entities"
+        );
+        ensure!(
+            m.content.link_preview.is_none(),
+            "account message predicate link_preview"
+        );
+        ensure!(
+            m.content.link_preview_options.is_none(),
+            "account message predicate link_preview_options"
         );
         let header = MessageHeader {
             message_id: u64::try_from(m.id.get())?,
@@ -283,12 +361,38 @@ mod native_composition {
     use zeroclaw_channels::telegram_account::{
         SelectiveReceiveWindow, SelectiveTextReceipt, TelegramAccountChannel,
     };
+
+    #[derive(Deserialize)]
+    struct PeerEnvelope {
+        message: PeerMessage,
+    }
+    #[derive(Deserialize)]
+    struct PeerMessage {
+        chat_id: Int53,
+        sender_id: SenderMeta,
+    }
+    pub(crate) fn exact_owner_message(
+        update: &ProjectedUpdate<'_>,
+        enrolled: AccountEnrollment,
+    ) -> bool {
+        update.kind() == "updateNewMessage"
+            && update.project::<PeerEnvelope>().is_ok_and(|peer| {
+                super::super::id(enrolled.owner_chat_id).ok() == Some(peer.message.chat_id)
+                    && peer.message.sender_id.kind == "messageSenderUser"
+                    && super::super::id(enrolled.owner_id).ok()
+                        == Some(peer.message.sender_id.user_id)
+            })
+    }
     impl ProjectionSource for ProjectedUpdate<'_> {
         fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
-            self.project::<Envelope>()?.validate(enrolled, now_secs)
+            self.project::<Envelope>()
+                .map_err(|_| anyhow::Error::msg("account native metadata malformed"))?
+                .validate(enrolled, now_secs)
         }
         fn body(&self) -> Result<String> {
-            Ok(self.project::<BodyEnvelope>()?.message.content.text.text)
+            self.project::<BodyEnvelope>()
+                .map(|body| body.message.content.text.text)
+                .map_err(|_| anyhow::Error::msg("account native body malformed"))
         }
     }
 
@@ -350,6 +454,81 @@ mod native_composition {
 
 #[cfg(feature = "native-projection")]
 pub use native_composition::capture_projected_text;
+#[cfg(feature = "native-projection")]
+pub(crate) use native_composition::exact_owner_message;
+
+// Local debug only: map exact known error literals to static labels. Unknown
+// errors never print their source text or any account data.
+#[cfg(feature = "native-projection")]
+pub(crate) fn inbound_debug_reason(error: &anyhow::Error) -> &'static str {
+    match error.to_string().as_str() {
+        "account message predicate message_id" => "metadata_message_id",
+        "account message predicate date" => "metadata_date",
+        "account message predicate edit_date" => "metadata_edit_date",
+        "account message predicate is_outgoing" => "metadata_is_outgoing",
+        "account message predicate is_from_offline" => "metadata_is_from_offline",
+        "account message predicate can_be_saved" => "metadata_can_be_saved",
+        "account message predicate is_channel_post" => "metadata_is_channel_post",
+        "account message predicate is_paid_star_suggested_post" => {
+            "metadata_is_paid_star_suggested_post"
+        }
+        "account message predicate is_paid_gram_suggested_post" => {
+            "metadata_is_paid_gram_suggested_post"
+        }
+        "account message predicate self_destruct_in" => "metadata_self_destruct_in",
+        "account message predicate auto_delete_in" => "metadata_auto_delete_in",
+        "account message predicate via_bot_user_id" => "metadata_via_bot_user_id",
+        "account message predicate sender_business_bot_user_id" => {
+            "metadata_sender_business_bot_user_id"
+        }
+        "account message predicate paid_message_star_count" => "metadata_paid_message_star_count",
+        "account message predicate media_album_id" => "metadata_media_album_id",
+        "account message predicate ephemeral_message_id" => "metadata_ephemeral_message_id",
+        "account message predicate receiver_id" => "metadata_receiver_id",
+        "account message predicate sending_state" => "metadata_sending_state",
+        "account message predicate scheduling_state" => "metadata_scheduling_state",
+        "account message predicate forward_info" => "metadata_forward_info",
+        "account message predicate import_info" => "metadata_import_info",
+        "account message predicate suggested_post_info" => "metadata_suggested_post_info",
+        "account message predicate reply_to" => "metadata_reply_to",
+        "account message predicate topic_id" => "metadata_topic_id",
+        "account message predicate self_destruct_type" => "metadata_self_destruct_type",
+        "account message predicate guest_bot_caller_id" => "metadata_guest_bot_caller_id",
+        "account message predicate restriction_info" => "metadata_restriction_info",
+        "account message predicate ephemeral_content" => "metadata_ephemeral_content",
+        "account message predicate reply_markup" => "metadata_reply_markup",
+        "account message predicate content_kind" => "metadata_content_kind",
+        "account message predicate formatted_kind" => "metadata_formatted_kind",
+        "account message predicate entities" => "metadata_entities",
+        "account message predicate link_preview" => "metadata_link_preview",
+        "account message predicate link_preview_options" => "metadata_link_preview_options",
+        "account native metadata malformed" => "metadata_projection",
+        "account native body malformed" => "body_projection",
+        "account wrong peer or update" => "metadata_peer",
+        "account message stale" => "freshness",
+        "account plain text denied" => "body_policy",
+        "account selective receive deadline" => "projection_deadline",
+        "account selective receive window denied" => "capture_window",
+        "account pregrant message denied" => "capture_pregrant",
+        "account selective metadata denied" => "capture_metadata",
+        "account route absent" => "route_absent",
+        "account native identity epoch changed" => "identity_epoch",
+        "account selective grant absent" => "selective_grant_absent",
+        "account Chat grant absent" => "chat_grant_absent",
+        "account selective receipt mismatch" => "admission_receipt",
+        "account ingress capacity" => "admission_capacity",
+        "account metadata denied" => "admission_metadata",
+        "account body denied" => "admission_body",
+        "account message expired" => "admission_expired",
+        "account receipt collision" => "admission_collision",
+        "account ingress queue unavailable" => "admission_queue",
+        "account worker unavailable" => "worker_unavailable",
+        "account worker closed" => "worker_closed",
+        "account worker outcome unknown" => "worker_unknown",
+        "account receive clock regressed or unavailable" => "clock_regressed",
+        _ => "unclassified",
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -509,6 +688,42 @@ mod tests {
         .join()
         .unwrap();
         channel.close().await.unwrap();
+    }
+
+    #[test]
+    fn selective_plain_text_accepts_timestamp_target_flag_but_not_media_or_entities() {
+        let mut plain = raw_message();
+        plain["message"]["has_timestamped_media"] = serde_json::json!(true);
+        let wire = plain.to_string();
+        let source = RecordedRaw {
+            inner: SyntheticProjection(&wire),
+            bodies: Cell::new(0),
+        };
+        let (_, text) = project_authorized(&source, OWNER, window(), 102, |_, _| Some(())).unwrap();
+        assert_eq!(text.body, "synthetic owner text");
+        assert_eq!(source.bodies.get(), 1);
+
+        let mut media = plain.clone();
+        media["message"]["content"] = serde_json::json!({"@type":"messagePhoto"});
+        let mut entity = plain;
+        entity["message"]["content"]["text"]["entities"] = serde_json::json!([{
+            "@type":"textEntity", "offset":0, "length":1,
+            "type":{"@type":"textEntityTypeMediaTimestamp","media_timestamp":1}
+        }]);
+        for raw in [media, entity] {
+            let wire = raw.to_string();
+            let source = RecordedRaw {
+                inner: SyntheticProjection(&wire),
+                bodies: Cell::new(0),
+            };
+            assert!(
+                project_authorized(&source, OWNER, window(), 102, |_, _| -> Option<()> {
+                    panic!("media or entity must not capture");
+                })
+                .is_err()
+            );
+            assert_eq!(source.bodies.get(), 0);
+        }
     }
 
     #[test]
