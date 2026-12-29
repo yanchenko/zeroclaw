@@ -237,3 +237,78 @@ These are actual source paths, but integrated locked build, live account and
 media execution, sequential text/call history continuity, combined
 distribution and license clearance remain unproven. No actual credentials or
 provider calls occur in source validation.
+
+
+### Local web enrollment (experimental)
+
+The separate root feature `channel-telegram-account-web` includes the
+ordinary-account text wizard in the existing daemon's Integrations page:
+
+```sh
+cargo build --locked --no-default-features --features channel-telegram-account-web
+```
+
+Start the existing paired local daemon using its normal configuration.
+This is not a second foreground dispatcher. The web wizard is available
+only to an authenticated administrator on a direct loopback browser
+connection. Open, forwarded and relay connections are refused; state-changing
+requests require the same dashboard origin. A configured enabled agent is
+required. Native code is never uploaded through the dashboard: the wizard
+uses the existing local profile's configured library, or an installed
+`lib/libtdjson.dylib` (macOS) / `lib/libtdjson.so` under the configuration
+root. Confirm its SHA-256 and trusted native dependencies before load.
+
+For a new account, select the agent, enter the official application ID/hash
+once, and choose the private peer by an active public Telegram username.
+The server generates a random 32-byte database key, saves provisional
+credentials before opening the database, and presents the exact resulting
+self/peer/private-chat IDs for confirmation. Only official phone/code/2FA
+prompts are shown when needed. No contact list or message history is read.
+The same dedicated native owner thread remains alive through confirmation
+and transfer into the ordinary supervised channel registration on config reload.
+
+To import a foreground profile, use its existing alias and owner agent.
+Enter its original API hash and database key once; the verified numerical
+enrollment, account generation, database directory, receipt database and
+canonical history route remain unchanged. The wizard does not delete,
+reset or copy the Telegram database. An existing voice association is
+preserved but its standalone voice factory is suppressed: text consent
+does not enable calling.
+
+The ordinary account uses ZeroClaw's existing SecretStore, the same
+ChaCha20-Poly1305 encrypted local storage used for application API keys.
+The master key is the existing private configuration directory's
+`.secret_key`; no additional credential backend is introduced. The
+scope-bound encrypted record is written atomically with restrictive
+permissions in the private Telegram state directory. A foreground session
+that has already remembered its exact credentials can migrate that record
+without re-entering the hash or database key. This is same-user local file
+protection, not a hardware-backed guarantee. Configuration
+contains only the non-secret web-managed marker and public enrollment
+metadata, never the application hash, database key, login code or 2FA
+password.
+A new API hash/database key are not requested every process restart. If the
+existing Telegram session needs reauthentication, the local web prompts are
+presented using the saved application credentials. A changed library digest
+requires explicit trust and renewed owner confirmation; the protected
+credentials are reused and the old remembered grant is retired.
+
+The separate private-text checkbox authorizes only the exact verified owner,
+account, private chat and registered agent. Remembered consent requires both
+the protected enrollment record and a matching private positive grant marker;
+a new process still independently revalidates identity and current local
+operator authority and sets a fresh receive-time grant. Revocation first
+revokes the live actor, then removes the marker and clears the protected
+record. If neither durable write can be confirmed, the owner stops and the
+operation reports failure rather than claiming revocation was saved. Old
+pregrant messages are never replayed. Phone/code entry, native loading and
+voice permissions remain separate from text consent.
+
+The pinned TDLib wrapper claims one process-wide native loading lifetime.
+A failed/cancelled setup or stopped native owner requires an actual daemon
+process restart before another activation; an in-process reload is not a
+second native load. The saved session and provisional recovery credentials
+are retained. Voice permissions and call acceptance remain explicit
+separate controls; the web text wizard does not enable or auto-answer calls.
+The existing terminal workflow remains available for profiles that have not
+been migrated to the web-managed daemon.

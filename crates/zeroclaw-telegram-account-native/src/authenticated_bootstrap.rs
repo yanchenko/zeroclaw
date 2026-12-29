@@ -19,7 +19,6 @@ use tdlib_native::{
     native::{ClientId, Error, Native, Pending, ProjectedEvent},
 };
 use tokio_util::sync::CancellationToken;
-use zeroclaw_channels::telegram_account::AccountEnrollment;
 use zeroize::{Zeroize, Zeroizing};
 
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -151,6 +150,8 @@ pub struct ExistingSessionParameters {
     api_id: i32,
     api_hash: Zeroizing<String>,
     database_key: Zeroizing<Vec<u8>>,
+    #[cfg(feature = "remember-credentials")]
+    library_digest: Option<[u8; 32]>,
 }
 impl ExistingSessionParameters {
     pub fn new(
@@ -197,7 +198,15 @@ impl ExistingSessionParameters {
             api_id,
             api_hash,
             database_key,
+            #[cfg(feature = "remember-credentials")]
+            library_digest: None,
         })
+    }
+
+    #[cfg(feature = "remember-credentials")]
+    pub(super) fn with_library_digest(mut self, digest: [u8; 32]) -> Self {
+        self.library_digest = Some(digest);
+        self
     }
 
     fn send_parameters(&self, native: &mut Native, client: ClientId) -> Result<Pending<TdOk>> {
@@ -236,6 +245,10 @@ pub(super) struct AuthenticatedNative {
     client: ClientId,
 }
 impl AuthenticatedNative {
+    pub(super) fn parts_mut(&mut self) -> (&mut Native, ClientId) {
+        (&mut self.native, self.client)
+    }
+
     pub(super) fn into_parts(self) -> (Native, ClientId) {
         (self.native, self.client)
     }
@@ -426,7 +439,6 @@ fn bootstrap_event(
 /// process. Must execute on its dedicated non-Tokio owner thread.
 pub(super) unsafe fn authenticate_local(
     parameters: ExistingSessionParameters,
-    enrollment: AccountEnrollment,
     cancel: &CancellationToken,
     prompts: Option<tokio::sync::mpsc::Sender<LoginPrompt>>,
 ) -> Result<AuthenticatedNative> {
@@ -435,6 +447,13 @@ pub(super) unsafe fn authenticate_local(
         tokio::runtime::Handle::try_current().is_err(),
         "native bootstrap requires dedicated owner thread"
     );
+    #[cfg(feature = "remember-credentials")]
+    if let Some(expected) = parameters.library_digest {
+        ensure!(
+            super::web_vault::digest_library(&parameters.library)? == expected,
+            "Telegram native library trust changed before load"
+        );
+    }
     // SAFETY: the trusted operator / host owns the library choice and process.
     let mut native = unsafe { Native::load(&parameters.library) }?;
     ensure!(!cancel.is_cancelled(), "native bootstrap cancelled");
@@ -521,7 +540,7 @@ pub(super) unsafe fn authenticate_local(
         Ok(())
     }) {
         if native.client_count() != 0 {
-            let _ = close_exact_native(&mut native, client, enrollment);
+            let _ = close_exact_native(&mut native, client);
         }
         return Err(error);
     }
@@ -653,13 +672,7 @@ mod tests {
         if let Some(key) = probe.take() {
             native.retire(key);
         }
-        let enrollment = AccountEnrollment {
-            account_generation: 1,
-            self_id: 11,
-            owner_id: 42,
-            owner_chat_id: 42,
-        };
-        let close = close_exact_native(&mut native, client, enrollment);
+        let close = close_exact_native(&mut native, client);
         assert_eq!(close, super::super::native_owner::ShutdownStatus::Verified);
         result.unwrap();
     }

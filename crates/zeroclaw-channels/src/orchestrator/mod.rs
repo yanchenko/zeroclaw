@@ -20626,6 +20626,37 @@ pub async fn start_channels_with_native_account(
     .await
 }
 
+/// Start the existing daemon dispatcher with its shared authority, SOP,
+/// plugin and canvas services plus one move-only native registration.
+/// This does not create a second config authority or dispatcher.
+#[cfg(feature = "channel-telegram-account")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "same supervised channel services plus exact native registration"
+)]
+pub async fn start_channels_with_authority_and_native_account(
+    authority: zeroclaw_runtime::LiveConfigAuthority,
+    canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
+    cancel: tokio_util::sync::CancellationToken,
+    sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
+    sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
+    plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
+    sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
+    registration: NativeAccountRegistration,
+) -> Result<()> {
+    Box::pin(start_channels_with_registration(
+        authority,
+        canvas_store,
+        cancel,
+        sop_engine,
+        sop_audit,
+        plugin_webhooks,
+        sop_driver_sink,
+        Some(registration),
+    ))
+    .await
+}
+
 async fn start_channels_with_registration(
     authority: zeroclaw_runtime::LiveConfigAuthority,
     canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
@@ -21087,6 +21118,18 @@ async fn start_channels_with_registration(
                 .and_then(NativeAccountRegistration::voice_alias);
             #[cfg(not(any(test, feature = "channel-telegram-account")))]
             let reserved_speech_alias = None;
+            // A web-managed account can preserve a configured voice route
+            // without granting Voice yet. Never activate that reserved
+            // alias via the independent legacy speech factory.
+            let reserved_speech_alias = reserved_speech_alias.or_else(|| {
+                config
+                    .channels
+                    .telegram_account
+                    .values()
+                    .find(|profile| profile.enabled && profile.web_vault.is_some())
+                    .and_then(|profile| profile.voice_channel.as_deref())
+                    .and_then(|route| route.strip_prefix("speech_to_speech."))
+            });
             let mut configured_channels: Vec<ConfiguredChannel> =
                 collect_configured_channels_with_authority(
                     &config_arc,

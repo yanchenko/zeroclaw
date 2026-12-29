@@ -19771,6 +19771,10 @@ impl ChannelsConfig {
     /// supervisor, otherwise it exits immediately and restarts in a tight loop.
     pub fn has_any_enabled(&self) -> bool {
         self.telegram.values().any(|c| c.enabled)
+            || self
+                .telegram_account
+                .values()
+                .any(|c| c.enabled && c.web_vault.is_some())
             || self.discord.values().any(|c| c.enabled)
             || self.slack.values().any(|c| c.enabled)
             || self.mattermost.values().any(|c| c.enabled)
@@ -20325,7 +20329,8 @@ fn parse_trusted_group_scope(entry: &str) -> Result<TrustedGroupScope, TrustedGr
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "channels.telegram_account"]
 pub struct TelegramAccountConfig {
-    /// Available for explicit foreground activation, never daemon auto-start.
+    /// Available for explicit foreground activation, or daemon startup only
+    /// with a verified local web enrollment vault.
     #[serde(default)]
     #[tab(Behavior)]
     pub enabled: bool,
@@ -20364,6 +20369,12 @@ pub struct TelegramAccountConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[tab(Behavior)]
     pub voice_channel: Option<String>,
+    /// Local onboarding vault backend, not a secret or consent grant.
+    /// Absent keeps this profile foreground-only; the daemon must also
+    /// revalidate the exact protected enrollment record before native load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tab(Connection)]
+    pub web_vault: Option<String>,
 }
 
 /// Telegram bot channel configuration.
@@ -47151,6 +47162,7 @@ access_token = "tok"
                 native_library: "/trusted/libtdjson.so".into(),
                 state_directory: "/private/account".into(),
                 voice_channel: None,
+                web_vault: None,
             },
         );
         let channel = crate::providers::ChannelRef::new("telegram_account.local");

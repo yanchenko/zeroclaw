@@ -56,6 +56,22 @@ struct PermissionMeta {
 }
 impl UserMeta {
     #[cfg(feature = "native-projection")]
+    pub(super) fn regular_id(&self) -> Result<u64> {
+        let id = u64::try_from(self.id.get())?;
+        self.check(id)?;
+        Ok(id)
+    }
+    #[cfg(feature = "native-projection")]
+    pub(super) fn has_active_username(&self, username: &str) -> bool {
+        self.usernames.as_ref().is_some_and(|names| {
+            names
+                .active_usernames
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case(username))
+        })
+    }
+
+    #[cfg(feature = "native-projection")]
     pub(super) fn primary_username(self) -> Option<String> {
         let username = self.usernames?.active_usernames.into_iter().next()?;
         (!username.is_empty()
@@ -80,6 +96,27 @@ impl UserMeta {
     }
 }
 impl ChatMeta {
+    #[cfg(feature = "native-projection")]
+    pub(super) fn discover_private(
+        &self,
+        self_id: u64,
+        generation: u64,
+    ) -> Result<AccountEnrollment> {
+        let owner_id = u64::try_from(self.chat_type.user_id.get())?;
+        let owner_chat_id = u64::try_from(self.id.get())?;
+        ensure!(
+            generation != 0 && self_id != owner_id && owner_id == owner_chat_id,
+            "native enrollment must identify a distinct ordinary private peer"
+        );
+        let enrolled = AccountEnrollment {
+            account_generation: generation,
+            self_id,
+            owner_id,
+            owner_chat_id,
+        };
+        self.check(enrolled)?;
+        Ok(enrolled)
+    }
     pub(super) fn check(&self, enrolled: AccountEnrollment) -> Result<()> {
         ensure!(
             self.kind == "chat"

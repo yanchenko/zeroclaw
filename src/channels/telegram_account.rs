@@ -48,7 +48,7 @@ impl Activation {
             .channels
             .telegram_account
             .get(alias)
-            .filter(|profile| profile.enabled)
+            .filter(|profile| profile.enabled && profile.web_vault.is_none())
             .ok_or_else(|| anyhow::Error::msg(text("cli-telegram-account-profile-invalid")))?;
         const MAX_ID: u64 = (1 << 53) - 1;
         ensure!(
@@ -541,6 +541,7 @@ mod tests {
                 native_library: "/trusted/libtdjson.so".into(),
                 state_directory: "/private/account".into(),
                 voice_channel: None,
+                web_vault: None,
             },
         );
         let owner = AliasedAgentConfig {

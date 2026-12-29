@@ -7,6 +7,7 @@ import { t } from '@/lib/i18n';
 import { Badge, Card, PageHeader } from '@/components/ui';
 import type { BadgeTone } from '@/components/ui';
 import { configHref } from '@/pages/integrations.logic';
+import { TelegramAccountOnboarding } from '@/components/TelegramAccountOnboarding';
 
 function statusBadge(status: Integration['status']) {
   switch (status) {
@@ -110,6 +111,8 @@ export default function Integrations() {
         description={t('integrations.subtitle')}
         actions={<Badge tone="neutral">{integrations.length}</Badge>}
       />
+
+      <TelegramAccountOnboarding />
 
       <div className="flex flex-wrap gap-2">
         {categories.map((cat) => {

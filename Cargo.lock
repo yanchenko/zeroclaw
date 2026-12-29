@@ -15846,6 +15846,7 @@ dependencies = [
  "zeroclaw-runtime",
  "zeroclaw-security",
  "zeroclaw-spawn",
+ "zeroclaw-telegram-account-native",
  "zeroclaw-tls",
  "zeroclaw-tools",
  "zeroclaw-tunnel",
@@ -16434,8 +16435,10 @@ version = "0.9.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "getrandom 0.4.3",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tdlib-native",
  "tempfile",
  "tgcalls-native",

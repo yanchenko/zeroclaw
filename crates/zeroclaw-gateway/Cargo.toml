@@ -26,6 +26,7 @@ zeroclaw-log.workspace = true
 zeroclaw-memory.workspace = true
 zeroclaw-providers.workspace = true
 zeroclaw-channels = { workspace = true, default-features = false, features = ["channel-acp-server"] }
+zeroclaw-telegram-account-native = { path = "../zeroclaw-telegram-account-native", default-features = false, optional = true, features = ["web-onboarding"] }
 zeroclaw-runtime.workspace = true
 zeroclaw-tools.workspace = true
 zeroclaw-plugins = { workspace = true, optional = true }
@@ -126,6 +127,7 @@ plugins-wasm = ["dep:zeroclaw-plugins"]
 webauthn = ["zeroclaw-runtime/webauthn", "zeroclaw-security/webauthn"]
 observability-prometheus = ["zeroclaw-runtime/observability-prometheus"]
 channel-acp-server = ["zeroclaw-channels/channel-acp-server"]
+channel-telegram-account-web = ["dep:zeroclaw-telegram-account-native"]
 channel-email = ["zeroclaw-channels/channel-email"]
 channel-linq = ["zeroclaw-channels/channel-linq"]
 channel-sendblue = ["zeroclaw-channels/channel-sendblue"]

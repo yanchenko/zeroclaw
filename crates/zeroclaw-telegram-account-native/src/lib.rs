@@ -12,6 +12,24 @@
 #[cfg(feature = "native-projection")]
 mod authenticated_bootstrap;
 #[cfg(feature = "native-projection")]
+mod enrollment;
+#[cfg(all(feature = "remember-credentials", unix))]
+mod remembered_credentials;
+#[cfg(feature = "web-onboarding")]
+mod web_onboarding;
+#[cfg(feature = "remember-credentials")]
+mod web_vault;
+#[cfg(feature = "native-projection")]
+pub use enrollment::{DiscoveredEnrollment, discover_local_enrollment};
+#[cfg(all(feature = "remember-credentials", unix))]
+pub use remembered_credentials::{ForegroundCredentialScope, RememberedCredentials};
+#[cfg(feature = "web-onboarding")]
+pub use web_onboarding::{
+    BeginEnrollment, ManagedAccount, SetupPreview, SetupStatus, WebAccountController,
+};
+#[cfg(feature = "web-onboarding")]
+pub use web_vault::EnrollmentScope;
+#[cfg(feature = "native-projection")]
 mod call_wire;
 mod identity;
 #[cfg(feature = "native-calls")]

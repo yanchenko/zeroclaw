@@ -4,6 +4,7 @@ use super::{
     ExistingSessionParameters, LoginPrompt, NativeOwner, PollOutcome, ShutdownStatus,
     VoiceEngineFactory,
     authenticated_bootstrap::{AuthenticatedNative, authenticate_local},
+    enrollment::{DiscoveredEnrollment, EnrolledWorker},
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -141,6 +142,21 @@ impl NativeHostControl {
             None => false,
         }
     }
+    #[cfg(all(feature = "remember-credentials", unix))]
+    pub(super) async fn check_verified_enrollment(
+        &self,
+        enrollment: AccountEnrollment,
+    ) -> Result<()> {
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        channel.check_transport_enrollment(enrollment).await?;
+        channel.native_identity_available().await?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        Ok(())
+    }
     pub fn stop(&self) {
         if let Some(channel) = self.channel.upgrade() {
             channel.seal_native_transport();
@@ -171,6 +187,29 @@ impl NativeAccountHost {
         enrollment: AccountEnrollment,
         receipt_db: PathBuf,
     ) -> Result<Self> {
+        Self::open_in_generation(
+            alias,
+            agent,
+            enrollment,
+            receipt_db,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// The daemon's existing channel-attempt cancellation owns this host.
+    /// Stopping the account cancels its child, never the daemon root.
+    pub async fn open_in_generation(
+        alias: String,
+        agent: String,
+        enrollment: AccountEnrollment,
+        receipt_db: PathBuf,
+        generation: CancellationToken,
+    ) -> Result<Self> {
+        ensure!(
+            !generation.is_cancelled(),
+            "native account generation stopped"
+        );
         let (channel, outbound) =
             TelegramAccountChannel::open(alias, enrollment, receipt_db).await?;
         let channel = Arc::new(channel);
@@ -180,9 +219,14 @@ impl NativeAccountHost {
             outbound,
             registration,
             enrollment,
-            cancel: CancellationToken::new(),
+            cancel: generation.child_token(),
         })
     }
+    #[cfg(all(test, feature = "web-onboarding"))]
+    pub(super) fn test_channel(&self) -> Arc<TelegramAccountChannel> {
+        self.channel.clone()
+    }
+
     pub fn control(&self) -> NativeHostControl {
         NativeHostControl {
             channel: Arc::downgrade(&self.channel),
@@ -370,12 +414,11 @@ impl NativeAccountHost {
         parameters: ExistingSessionParameters,
         voice_factory: Option<VoiceEngineFactory>,
     ) -> Result<ShutdownStatus> {
-        let enrollment = self.enrollment;
         self.run_inner(
             config,
             move |cancel| {
                 // SAFETY: the caller explicitly owns native library trust.
-                unsafe { authenticate_local(parameters, enrollment, cancel, None) }
+                unsafe { authenticate_local(parameters, cancel, None) }
                     .map(NativeActivation::Authenticated)
             },
             voice_factory,
@@ -396,12 +439,11 @@ impl NativeAccountHost {
         prompts: mpsc::Sender<LoginPrompt>,
         voice_factory: Option<VoiceEngineFactory>,
     ) -> Result<ShutdownStatus> {
-        let enrollment = self.enrollment;
         self.run_inner(
             config,
             move |cancel| {
                 // SAFETY: the caller explicitly owns native library trust.
-                unsafe { authenticate_local(parameters, enrollment, cancel, Some(prompts)) }
+                unsafe { authenticate_local(parameters, cancel, Some(prompts)) }
                     .map(NativeActivation::Authenticated)
             },
             voice_factory,
@@ -418,6 +460,54 @@ impl NativeAccountHost {
     where
         F: FnOnce(&CancellationToken) -> Result<NativeActivation> + Send + 'static,
     {
+        self.run_supervised(bootstrap, voice_factory, move |registration, cancel| {
+            start_channels_with_native_account(config, registration, cancel)
+        })
+        .await
+    }
+
+    /// Start the native worker under a caller-owned existing dispatcher,
+    /// preserving its live config authority and generation services. The
+    /// caller must supply the one actual channel supervisor, not a second
+    /// independent runtime.
+    ///
+    /// # Safety
+    /// Caller has verified the exact native library/dependencies and sole
+    /// TDLib ownership for this generation.
+    pub async unsafe fn run_supervised_session<S, Fut>(
+        self,
+        parameters: ExistingSessionParameters,
+        prompts: Option<mpsc::Sender<LoginPrompt>>,
+        voice_factory: Option<VoiceEngineFactory>,
+        supervisor: S,
+    ) -> Result<ShutdownStatus>
+    where
+        S: FnOnce(NativeAccountRegistration, CancellationToken) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        self.run_supervised(
+            move |cancel| {
+                // SAFETY: native loading is explicitly authorized by caller.
+                unsafe { authenticate_local(parameters, cancel, prompts) }
+                    .map(NativeActivation::Authenticated)
+            },
+            voice_factory,
+            supervisor,
+        )
+        .await
+    }
+
+    async fn run_supervised<F, S, Fut>(
+        self,
+        bootstrap: F,
+        voice_factory: Option<VoiceEngineFactory>,
+        supervise: S,
+    ) -> Result<ShutdownStatus>
+    where
+        F: FnOnce(&CancellationToken) -> Result<NativeActivation> + Send + 'static,
+        S: FnOnce(NativeAccountRegistration, CancellationToken) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         let Self {
             channel,
             outbound,
@@ -429,95 +519,174 @@ impl NativeAccountHost {
         let runtime = Handle::current();
         let native_cancel = cancel.clone();
         let native_channel = channel.clone();
-        let (done_tx, mut done_rx) = oneshot::channel::<Result<ShutdownStatus>>();
+        let (done_tx, done_rx) = oneshot::channel::<Result<ShutdownStatus>>();
         let thread = std::thread::Builder::new()
             .name("telegram-native-owner".into())
             .spawn(move || {
-                let result = (|| -> Result<ShutdownStatus> {
-                    if native_cancel.is_cancelled() {
-                        return Err(anyhow::Error::msg("native host cancelled before bootstrap"));
-                    }
-                    let mut owner = match bootstrap(&native_cancel)? {
-                        NativeActivation::AwaitReady(native, client) => NativeOwner::new(
-                            native,
-                            client,
-                            native_channel.clone(),
-                            enrollment,
-                            runtime,
-                            outbound,
-                        )?,
-                        NativeActivation::Authenticated(authenticated) => {
-                            NativeOwner::from_authenticated(
-                                authenticated,
-                                native_channel.clone(),
-                                enrollment,
-                                runtime,
-                                outbound,
-                            )?
-                        }
-                    };
-                    if let Some(factory) = voice_factory {
-                        owner = owner.with_voice_factory(factory);
-                    }
-                    let mut failure = None;
-                    while !native_cancel.is_cancelled() {
-                        match owner.poll_once() {
-                            Ok(PollOutcome::Closed) => break,
-                            Ok(PollOutcome::NativeSendFinished(SubmissionOutcome::Unknown)) => {
-                                failure =
-                                    Some(anyhow::Error::msg("native account send outcome unknown"));
-                                break;
-                            }
-                            Ok(_) => {}
-                            Err(error) => {
-                                failure = Some(error);
-                                break;
-                            }
-                        }
-                    }
-                    let status = owner.shutdown();
-                    if let Some(error) = failure {
-                        return Err(error);
-                    }
-                    ensure!(
-                        status != ShutdownStatus::Unknown,
-                        "native account shutdown unverified"
-                    );
-                    Ok(status)
-                })();
+                let activation = if native_cancel.is_cancelled() {
+                    Err(anyhow::Error::msg("native host cancelled before bootstrap"))
+                } else {
+                    bootstrap(&native_cancel)
+                };
+                let result = drive_owner(
+                    activation,
+                    native_channel.clone(),
+                    enrollment,
+                    runtime,
+                    outbound,
+                    voice_factory,
+                    &native_cancel,
+                );
                 native_channel.seal_native_transport();
                 native_cancel.cancel();
                 let _ = done_tx.send(result);
             })?;
 
-        // Run the same existing dispatcher and join both lifecycles. The
-        // native thread signals after bounded Close; the async executor is
-        // never blocked waiting for a thread which needs its actor tasks.
-        let supervisor = start_channels_with_native_account(config, registration, cancel.clone());
-        tokio::pin!(supervisor);
-        let (dispatch, native) = tokio::select! {
-            result = &mut supervisor => {
-                cancel.cancel();
-                channel.seal_native_transport();
-                let native = tokio::time::timeout(HOST_STOP_TIMEOUT, done_rx).await
-                    .map_err(|_| anyhow::Error::msg("native owner shutdown timed out; no close proof"))?;
-                (result, native)
-            }
-            result = &mut done_rx => {
-                cancel.cancel();
-                let dispatch = tokio::time::timeout(HOST_STOP_TIMEOUT, &mut supervisor).await
-                    .map_err(|_| anyhow::Error::msg("native account dispatcher shutdown timed out"))?;
-                (dispatch, result)
-            }
-        };
-        let joined = tokio::task::spawn_blocking(move || thread.join()).await;
-        channel.seal_native_transport();
-        let actor_closed = channel.close().await;
-        ensure!(matches!(joined, Ok(Ok(()))), "native owner thread failed");
-        dispatch?;
-        actor_closed?;
-        native.map_err(|_| anyhow::Error::msg("native owner exited without shutdown result"))?
+        let supervisor = supervise(registration, cancel.clone());
+        join_native_supervisor(channel, cancel, thread, done_rx, supervisor).await
     }
+
+    /// Move the exact live discovery client into the native owner on its
+    /// existing dedicated thread. No second load or unverified rebind.
+    pub async fn run_discovered_session<S, Fut>(
+        self,
+        discovered: DiscoveredEnrollment,
+        voice_factory: Option<VoiceEngineFactory>,
+        supervise: S,
+    ) -> Result<ShutdownStatus>
+    where
+        S: FnOnce(NativeAccountRegistration, CancellationToken) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let Self {
+            channel,
+            outbound,
+            registration,
+            enrollment,
+            cancel,
+        } = self;
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let runtime = Handle::current();
+        let native_channel = channel.clone();
+        let native_cancel = cancel.clone();
+        let EnrolledWorker {
+            result,
+            thread,
+            cancel: setup_cancel,
+        } = discovered.activate(
+            enrollment,
+            Box::new(move |authenticated| {
+                let result = drive_owner(
+                    Ok(NativeActivation::Authenticated(authenticated)),
+                    native_channel.clone(),
+                    enrollment,
+                    runtime,
+                    outbound,
+                    voice_factory,
+                    &native_cancel,
+                );
+                native_channel.seal_native_transport();
+                native_cancel.cancel();
+                result
+            }),
+        )?;
+        let _setup_guard = setup_cancel.drop_guard();
+        let supervisor = supervise(registration, cancel.clone());
+        join_native_supervisor(channel, cancel, thread, result, supervisor).await
+    }
+}
+
+fn drive_owner(
+    activation: Result<NativeActivation>,
+    native_channel: Arc<TelegramAccountChannel>,
+    enrollment: AccountEnrollment,
+    runtime: Handle,
+    outbound: mpsc::Receiver<OutboundText>,
+    voice_factory: Option<VoiceEngineFactory>,
+    native_cancel: &CancellationToken,
+) -> Result<ShutdownStatus> {
+    let mut owner = match activation? {
+        NativeActivation::AwaitReady(native, client) => NativeOwner::new(
+            native,
+            client,
+            native_channel.clone(),
+            enrollment,
+            runtime,
+            outbound,
+        )?,
+        NativeActivation::Authenticated(authenticated) => NativeOwner::from_authenticated(
+            authenticated,
+            native_channel.clone(),
+            enrollment,
+            runtime,
+            outbound,
+        )?,
+    };
+    if let Some(factory) = voice_factory {
+        owner = owner.with_voice_factory(factory);
+    }
+    let mut failure = None;
+    while !native_cancel.is_cancelled() {
+        match owner.poll_once() {
+            Ok(PollOutcome::Closed) => break,
+            Ok(PollOutcome::NativeSendFinished(SubmissionOutcome::Unknown)) => {
+                failure = Some(anyhow::Error::msg("native account send outcome unknown"));
+                break;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+    let status = owner.shutdown();
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    ensure!(
+        status != ShutdownStatus::Unknown,
+        "native account shutdown unverified"
+    );
+    Ok(status)
+}
+
+async fn join_native_supervisor<Fut>(
+    channel: Arc<TelegramAccountChannel>,
+    cancel: CancellationToken,
+    thread: std::thread::JoinHandle<()>,
+    mut done_rx: oneshot::Receiver<Result<ShutdownStatus>>,
+    supervisor: Fut,
+) -> Result<ShutdownStatus>
+where
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    // Run the same existing dispatcher and join both lifecycles. The
+    // native thread signals after bounded Close; the async executor is
+    // never blocked waiting for a thread which needs its actor tasks.
+    tokio::pin!(supervisor);
+    let (dispatch, native) = tokio::select! {
+        result = &mut supervisor => {
+            cancel.cancel();
+            channel.seal_native_transport();
+            let native = tokio::time::timeout(HOST_STOP_TIMEOUT, done_rx).await
+                .map_err(|_| anyhow::Error::msg("native owner shutdown timed out; no close proof"))?;
+            (result, native)
+        }
+        result = &mut done_rx => {
+            cancel.cancel();
+            let dispatch = tokio::time::timeout(HOST_STOP_TIMEOUT, &mut supervisor).await
+                .map_err(|_| anyhow::Error::msg("native account dispatcher shutdown timed out"))?;
+            (dispatch, result)
+        }
+    };
+    let joined = tokio::task::spawn_blocking(move || thread.join()).await;
+    channel.seal_native_transport();
+    let actor_closed = channel.close().await;
+    ensure!(matches!(joined, Ok(Ok(()))), "native owner thread failed");
+    dispatch?;
+    actor_closed?;
+    native.map_err(|_| anyhow::Error::msg("native owner exited without shutdown result"))?
 }
 
 #[cfg(all(test, unix))]
