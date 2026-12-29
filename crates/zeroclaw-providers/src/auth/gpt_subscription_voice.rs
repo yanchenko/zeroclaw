@@ -6,7 +6,7 @@ use super::{
     AuthService, OPENAI_CODEX_PROVIDER,
     profiles::{AccessSecretPolicy, OAuthAccessSnapshot},
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use chrono::Utc;
 use reqwest::{
     Client, Url,
@@ -61,13 +61,14 @@ fn valid_sdp(s: &str) -> bool {
 }
 
 fn client() -> Result<Client> {
-    Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(LIMIT)
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|_| anyhow!("GPT subscription transport unavailable"))
+    crate::bounded::client(
+        Client::builder()
+            .no_proxy()
+            .timeout(LIMIT)
+            .connect_timeout(Duration::from_secs(10)),
+        None,
+    )
+    .map_err(|_| anyhow::Error::msg("GPT subscription transport unavailable"))
 }
 
 /// A move-only, locally selected managed account capability. Constructing
@@ -107,45 +108,64 @@ impl GptSubscriptionExchange {
                 AccessSecretPolicy::LocalOnly,
             )
             .await;
-        stage("profile_lookup", json!(match &snapshot {
-            Err(_) => "unavailable",
-            Ok(None) => "not_found",
-            Ok(Some(OAuthAccessSnapshot::NotOAuth)) => "not_oauth",
-            Ok(Some(OAuthAccessSnapshot::MissingAccessToken)) => "missing_access",
-            Ok(Some(OAuthAccessSnapshot::ExternalReference)) => "external_reference",
-            Ok(Some(OAuthAccessSnapshot::Access { account_id: None, .. })) => "missing_account",
-            Ok(Some(OAuthAccessSnapshot::Access { account_id: Some(_), .. })) => "found",
-        }));
+        stage(
+            "profile_lookup",
+            json!(match &snapshot {
+                Err(_) => "unavailable",
+                Ok(None) => "not_found",
+                Ok(Some(OAuthAccessSnapshot::NotOAuth)) => "not_oauth",
+                Ok(Some(OAuthAccessSnapshot::MissingAccessToken)) => "missing_access",
+                Ok(Some(OAuthAccessSnapshot::ExternalReference)) => "external_reference",
+                Ok(Some(OAuthAccessSnapshot::Access {
+                    account_id: None, ..
+                })) => "missing_account",
+                Ok(Some(OAuthAccessSnapshot::Access {
+                    account_id: Some(_),
+                    ..
+                })) => "found",
+            }),
+        );
         let Some(OAuthAccessSnapshot::Access {
             account_id: Some(account),
             tokens,
-        }) = snapshot.map_err(|_| anyhow!("GPT subscription profile unavailable"))?
+        }) = snapshot.map_err(|_| anyhow::Error::msg("GPT subscription profile unavailable"))?
         else {
             anyhow::bail!("GPT subscription profile unavailable");
         };
-        let identity_matches = super::openai_oauth::extract_chatgpt_account_id_from_jwt(
-            &tokens.access_token,
-        ).as_deref() == Some(account.as_str());
-        let stored_fresh = tokens.expires_at
+        let identity_matches =
+            super::openai_oauth::extract_chatgpt_account_id_from_jwt(&tokens.access_token)
+                .as_deref()
+                == Some(account.as_str());
+        let stored_fresh = tokens
+            .expires_at
             .is_some_and(|expiry| expiry > Utc::now() + chrono::Duration::seconds(30));
         let jwt_fresh = super::openai_oauth::extract_expiry_from_jwt(&tokens.access_token)
             .is_some_and(|expiry| expiry > Utc::now() + chrono::Duration::seconds(30));
-        stage("account_expiry", json!({
-            "identity_matches": identity_matches,
-            "stored_expiry_present": tokens.expires_at.is_some(),
-            "stored_fresh": stored_fresh,
-            "jwt_fresh": jwt_fresh
-        }));
+        stage(
+            "account_expiry",
+            json!({
+                "identity_matches": identity_matches,
+                "stored_expiry_present": tokens.expires_at.is_some(),
+                "stored_fresh": stored_fresh,
+                "jwt_fresh": jwt_fresh
+            }),
+        );
         ensure!(
             identity_matches && stored_fresh && jwt_fresh,
             "GPT subscription account identity or expiry unverified"
         );
-        let bearer_type = tokens.token_type.as_deref()
+        let bearer_type = tokens
+            .token_type
+            .as_deref()
             .is_none_or(|v| v.eq_ignore_ascii_case("bearer"));
-        let scope_allowed = !tokens.scope.as_deref().is_some_and(|s| s
-            .split_ascii_whitespace()
-            .any(|scope| scope == "chatgpt.tokens.use.direct" || scope == "resource.invoke"));
-        stage("grant_check", json!({"bearer_type": bearer_type, "scope_allowed": scope_allowed}));
+        let scope_allowed = !tokens.scope.as_deref().is_some_and(|s| {
+            s.split_ascii_whitespace()
+                .any(|scope| scope == "chatgpt.tokens.use.direct" || scope == "resource.invoke")
+        });
+        stage(
+            "grant_check",
+            json!({"bearer_type": bearer_type, "scope_allowed": scope_allowed}),
+        );
         ensure!(
             bearer_type && scope_allowed,
             "Selected profile has an incompatible authorization grant"
@@ -208,7 +228,8 @@ async fn exchange_at(
 ) -> Result<String> {
     let authorization = HeaderValue::from_str(&format!("Bearer {bearer}"));
     stage("credential_header_valid", json!(authorization.is_ok()));
-    let mut authorization = authorization.map_err(|_| anyhow!("Invalid GPT subscription credential"))?;
+    let mut authorization =
+        authorization.map_err(|_| anyhow::Error::msg("Invalid GPT subscription credential"))?;
     authorization.set_sensitive(true);
     let request_id = uuid::Uuid::new_v4().to_string();
     stage("request_started", json!(true));
@@ -228,9 +249,9 @@ async fn exchange_at(
         .json(&session)
         .send()
         .await;
-    let mut response = response.map_err(|error| {
+    let response = response.map_err(|error| {
         stage("request_failed", json!(request_error_class(&error)));
-        anyhow!("GPT subscription call transport failed")
+        anyhow::Error::msg("GPT subscription call transport failed")
     })?;
     // This is service acceptance/refusal, not audible delivery. Preserve
     // the status for the operator because the owned broker sanitizes errors.
@@ -256,30 +277,18 @@ async fn exchange_at(
                 && v.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         })
-        .ok_or_else(|| anyhow!("GPT subscription call identity missing"))?;
+        .ok_or_else(|| anyhow::Error::msg("GPT subscription call identity missing"))?;
     ensure!(
         !location.is_empty(),
         "GPT subscription call identity missing"
     );
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|n| n <= MAX_SDP as u64),
-        "GPT subscription SDP exceeds limit"
-    );
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    let body = crate::compatible::read_body_capped(response, MAX_SDP as u64)
         .await
-        .map_err(|_| anyhow!("GPT subscription response failed"))?
-    {
-        ensure!(
-            body.len() + chunk.len() <= MAX_SDP,
-            "GPT subscription SDP exceeds limit"
-        );
-        body.extend_from_slice(&chunk);
-    }
-    let answer = String::from_utf8(body).map_err(|_| anyhow!("Invalid GPT subscription SDP"))?;
+        .map_err(|_| {
+            anyhow::Error::msg("GPT subscription response read failed or exceeds limit")
+        })?;
+    let answer =
+        String::from_utf8(body).map_err(|_| anyhow::Error::msg("Invalid GPT subscription SDP"))?;
     ensure!(valid_sdp(&answer), "Invalid GPT subscription SDP");
     stage("answer_valid", json!(true));
     Ok(answer)
@@ -357,6 +366,38 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response, "v=0\r\na=fixture\r\n");
+        server.verify().await;
+    }
+    #[tokio::test]
+    async fn gpt_subscription_exchange_refuses_oversized_answer_without_leaking_body() {
+        let server = MockServer::start().await;
+        let endpoint = Url::parse(&format!("{}/call", server.uri())).unwrap();
+        Mock::given(method("POST"))
+            .and(path("/call"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Location", "/v1/live/rtc_fixture")
+                    .set_body_string(format!(
+                        "v=0\r\na=synthetic-sensitive-marker{}",
+                        "a".repeat(MAX_SDP)
+                    )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = exchange_at(
+            client().unwrap(),
+            endpoint,
+            "fixture",
+            "fixture-account",
+            session("v=0\r\n", "fixture", None).unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "GPT subscription response read failed or exceeds limit"
+        );
         server.verify().await;
     }
 }
