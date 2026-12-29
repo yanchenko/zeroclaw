@@ -25,6 +25,8 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - id: heads
+        env:
+          FOCUSED_READ_TOKEN: ${{ github.token }}
         run: python3 scripts/ci/fork-focused-selection.py select
   test:
     needs: select
@@ -59,9 +61,11 @@ jobs:
           persist-credentials: false
           path: candidate
       - name: Verify current exact Draft PR head
-        run: |
-          python3 control/scripts/ci/fork-focused-selection.py verify "$PR_NUMBER" "$PR_SHA" "$TEST_LANE"
-          test "$(git -C candidate rev-parse HEAD)" = "$PR_SHA"
+        env:
+          FOCUSED_READ_TOKEN: ${{ github.token }}
+        run: python3 control/scripts/ci/fork-focused-selection.py verify "$PR_NUMBER" "$PR_SHA" "$TEST_LANE"
+      - name: Verify candidate exact commit
+        run: test "$(git -C candidate rev-parse HEAD)" = "$PR_SHA"
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with:
           toolchain: 1.96.0

@@ -3,11 +3,15 @@
 These checks exist only on the fork's ci/focused-tests branch, not on master
 or the feature PRs. Updating an exact reviewed open Draft head in
 .github/ci/focused-tests-heads.json by one non-force commit triggers only the
-changed lanes (the first branch creation runs all three). Never merge this
+changed lanes (the first branch creation runs all three). The exact one-shot
+PR19 retry marker is bound to the previous rate-limited verification job and
+unchanged head; remove it on the following manifest update. Never merge this
 diagnostic branch upstream. Each manifest SHA must match the exact Draft
 head/branch/repo immediately before checkout/test. No arbitrary PR source
-selection or pull_request_target. No write token, secrets, caches, paid or
-larger runners. Jobs are independent standard Ubuntu 24.04 runners (two
+selection or pull_request_target. The existing read-only workflow token is
+step-local to fixed GitHub PR verification (no redirects, no fallback); it is
+not persisted or passed to compile/test steps. No write token, account secrets,
+caches, paid or larger runners. Jobs are independent standard Ubuntu 24.04 runners (two
 Cargo jobs each, bounded timeout, no debug/incremental artifacts retained).
 
 PR15: account/durable dispatch, owner gate, exact nested lockfile default and
