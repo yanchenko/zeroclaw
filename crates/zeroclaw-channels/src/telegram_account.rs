@@ -2754,6 +2754,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_postclaim_revocation_before_ffi_is_unoffered_unless_timeout_won() {
+        for timeout_won in [false, true] {
+            let dir = private_test_dir();
+            let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+            let (msg, listener) = bound_text(&channel, epoch).await;
+            let response = SendMessage::reply_to(&msg, "response");
+            let mut waiter = Box::pin(channel.send_final(&response));
+            assert!(matches!(
+                std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+                Poll::Pending
+            ));
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+            channel.validate_native_claim(epoch, &claim).await.unwrap();
+
+            // Model scheduling between the irreversible marker CAS and the
+            // last local revocation check, before invoking any native RPC.
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
+            let native = std::thread::spawn(move || {
+                let result = claim.begin_native_handoff_with(|| {
+                    let _ = entered_tx.send(());
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                });
+                assert!(result.is_err());
+                (claim, result)
+            });
+            tokio::time::timeout(COMMAND_TIMEOUT, entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            channel.revoke_native_chat_consent().await.unwrap();
+            if timeout_won {
+                assert_eq!(
+                    waiter.as_mut().await.unwrap_err().to_string(),
+                    "account send outcome unknown"
+                );
+            }
+            release_tx.send(()).unwrap();
+            let (claim, _) = native.join().unwrap();
+            assert!(claim.begin_native_handoff().is_err());
+            if timeout_won {
+                assert!(channel.native_transport_is_sealed());
+            } else {
+                assert_eq!(
+                    channel
+                        .complete_native_claim(epoch, claim, SubmissionOutcome::Unknown)
+                        .await
+                        .unwrap(),
+                    SubmissionOutcome::Rejected
+                );
+                assert!(waiter.await.is_err());
+                assert!(!channel.native_transport_is_sealed());
+            }
+            channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn account_preoffer_actor_timeout_leaves_native_transport_available() {
         for before_claim in [true, false] {
             let dir = private_test_dir();
