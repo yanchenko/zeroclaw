@@ -4,6 +4,8 @@
 #![cfg(feature = "native-projection")]
 
 mod authenticated_bootstrap;
+#[cfg(test)]
+mod call_wire;
 mod identity;
 mod native_host;
 mod native_owner;
