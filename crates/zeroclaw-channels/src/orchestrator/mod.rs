@@ -5112,6 +5112,20 @@ fn strip_volatile_preamble_before_persist(
     cleaned
 }
 
+fn redact_private_photo_history(
+    retained_turns: &[ChatMessage],
+    raw: Option<&str>,
+    composed: Option<&str>,
+) -> Vec<ChatMessage> {
+    let mut cleaned = strip_volatile_preamble_before_persist(retained_turns, raw, composed);
+    for row in &mut cleaned {
+        if row.content.contains("[IMAGE:data:") {
+            row.content = strip_inline_data_image_markers(&row.content);
+        }
+    }
+    cleaned
+}
+
 /// Remove the synthetic summary prompt(s) the max-iteration exit appended
 /// after the current turn's user row. That prompt is loop scaffolding, not
 /// something the sender said. Left in place, it is the last user-role row of
@@ -9927,10 +9941,10 @@ async fn process_channel_message_with_delivery_id(
 }
 async fn process_channel_message_with_ingress(
     ctx: Arc<ChannelRuntimeContext>,
-    msg: zeroclaw_api::channel::ChannelMessage,
+    mut msg: zeroclaw_api::channel::ChannelMessage,
     cancellation_token: CancellationToken,
     delivery_message_id: String,
-    inbound_content: String,
+    mut inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
     receipt: Option<IngressReceipt>,
 ) {
@@ -9966,16 +9980,170 @@ async fn process_channel_message_with_ingress(
             return;
         }
     }
+    let mut media_lifetime = None;
+    if let Some(receipt) = &receipt
+        && is_telegram_account_namespace(&msg.channel)
+    {
+        use zeroclaw_api::channel::{ConversationCapabilityReadiness::*, DeferredMediaKind};
+        // User-authored marker strings are not typed file authority. Reuse the
+        // existing provider sanitizer before any trusted attachment is added.
+        let sanitize = zeroclaw_providers::multimodal::strip_media_markers;
+        msg.content = sanitize(&msg.content);
+        inbound_content = sanitize(&inbound_content);
+        if !zeroclaw_providers::multimodal::parse_image_markers(&msg.content)
+            .1
+            .is_empty()
+        {
+            receipt.control_returned("deferred_media_denied").await;
+            return;
+        }
+        match receipt
+            .channel
+            .inbound_media_readiness(&receipt.message)
+            .await
+        {
+            (Unsupported, None) => {}
+            (Available, Some(kind)) => {
+                // Installed hooks saw only text/caption; do not send additional
+                // attachment material around a content-filtering policy hook.
+                if ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty()) {
+                    receipt
+                        .control_returned("deferred_media_hook_unavailable")
+                        .await;
+                    return;
+                }
+                let transcriber = if kind == DeferredMediaKind::VoiceNote {
+                    channel_media_transcription_manager(&ctx)
+                } else {
+                    None
+                };
+                let usable = ctx.media_pipeline.enabled
+                    && match kind {
+                        DeferredMediaKind::VoiceNote => {
+                            ctx.media_pipeline.transcribe_audio
+                                && transcriber.as_ref().is_some_and(|m| {
+                                    m.available_providers().contains(&m.bound_provider())
+                                })
+                        }
+                        // Initial photo route requires a current known vision-capable
+                        // primary provider. Do not download on a merely possible fallback.
+                        DeferredMediaKind::Photo => {
+                            ctx.media_pipeline.describe_images
+                                && ctx.model_provider.supports_vision()
+                        }
+                    };
+                if !usable {
+                    receipt.control_returned("deferred_media_unavailable").await;
+                    return;
+                }
+                let Ok((attachment, lifetime)) = receipt
+                    .channel
+                    .materialize_inbound_media(&receipt.message, cancellation_token.clone())
+                    .await
+                else {
+                    receipt.control_returned("deferred_media_unavailable").await;
+                    return;
+                };
+                if cancellation_token.is_cancelled()
+                    || lifetime.is_cancelled()
+                    || receipt
+                        .channel
+                        .inbound_media_readiness(&receipt.message)
+                        .await
+                        != (Available, Some(kind))
+                {
+                    receipt.control_returned("deferred_media_denied").await;
+                    return;
+                }
+                match kind {
+                    DeferredMediaKind::VoiceNote => {
+                        let pipeline = media_pipeline::MediaPipeline::new(
+                            &ctx.media_pipeline,
+                            transcriber.as_ref(),
+                            false,
+                        );
+                        let transcript = tokio::select! {
+                            biased;
+                            _ = cancellation_token.cancelled() => {
+                                receipt.control_returned("deferred_media_cancelled").await; return;
+                            }
+                            _ = lifetime.cancelled() => {
+                                receipt.control_returned("deferred_media_denied").await; return;
+                            }
+                            result = pipeline.transcribe_audio_text(&attachment) => result,
+                        };
+                        if cancellation_token.is_cancelled()
+                            || lifetime.is_cancelled()
+                            || receipt
+                                .channel
+                                .inbound_media_readiness(&receipt.message)
+                                .await
+                                != (Available, Some(kind))
+                        {
+                            receipt.control_returned("deferred_media_denied").await;
+                            return;
+                        }
+                        let Ok(transcript) = transcript else {
+                            receipt.control_returned("deferred_media_unavailable").await;
+                            return;
+                        };
+                        #[cfg(any(test, feature = "channel-telegram-account"))]
+                        let valid_transcript = !transcript.is_empty()
+                            && transcript.len() <= crate::telegram_account::MAX_ACCOUNT_TEXT_BYTES;
+                        #[cfg(not(any(test, feature = "channel-telegram-account")))]
+                        let valid_transcript = false;
+                        if !valid_transcript {
+                            receipt.control_returned("deferred_media_unavailable").await;
+                            return;
+                        }
+                        msg.content = sanitize(&transcript);
+                        if !zeroclaw_providers::multimodal::parse_image_markers(&msg.content)
+                            .1
+                            .is_empty()
+                        {
+                            receipt.control_returned("deferred_media_denied").await;
+                            return;
+                        }
+                        inbound_content.clone_from(&msg.content);
+                    }
+                    DeferredMediaKind::Photo => {
+                        // The ordinary typed attachment pipeline owns image
+                        // enrichment/vision. Keep the exact receipt lifetime
+                        // through the model turn; no new cache or model route.
+                        msg.attachments.push(attachment);
+                        media_lifetime = Some(lifetime);
+                    }
+                }
+            }
+            _ => {
+                receipt.control_returned("deferred_media_denied").await;
+                return;
+            }
+        }
+    }
     let cancelled = cancellation_token.clone();
-    process_channel_message_with_delivery_id_inner(
+    let inner = process_channel_message_with_delivery_id_inner(
         ctx,
         msg,
         cancellation_token,
         delivery_message_id,
         inbound_content,
         turn_lease,
-    )
-    .await;
+    );
+    if let Some(lifetime) = media_lifetime {
+        tokio::pin!(inner);
+        tokio::select! {
+            biased;
+            _ = lifetime.cancelled() => {
+                cancelled.cancel();
+                // Drain the existing cancellation path, not a second task.
+                inner.await;
+            }
+            _ = &mut inner => {}
+        }
+    } else {
+        inner.await;
+    }
     if !cancelled.is_cancelled()
         && let Some(receipt) = receipt
         && let Err(error) = receipt.channel.inbound_returned(&receipt.message).await
@@ -9989,6 +10157,23 @@ async fn process_channel_message_with_ingress(
                 ),
             "Channel ingress return receipt failed"
         );
+    }
+}
+
+fn channel_media_transcription_manager(
+    ctx: &ChannelRuntimeContext,
+) -> Option<zeroclaw_providers::transcription::TranscriptionManager> {
+    // Typed providers can populate an otherwise unconfigured legacy manager.
+    let base =
+        zeroclaw_providers::transcription::TranscriptionManager::new(&ctx.transcription_config)
+            .unwrap_or_else(|_| zeroclaw_providers::transcription::TranscriptionManager::empty());
+    let m = base
+        .with_typed_providers(&ctx.prompt_config.providers.transcription)
+        .with_agent_transcription_provider(ctx.agent_transcription_provider.clone());
+    if m.available_providers().is_empty() {
+        None
+    } else {
+        Some(m)
     }
 }
 
@@ -11214,7 +11399,7 @@ async fn process_channel_message_body(
                 "message_id": msg.id,
                 "reply_target": msg.reply_target,
                 "thread_ts": msg.thread_ts,
-                "content": msg.content,
+                "content": if is_telegram_account_namespace(&msg.channel) { "[private account content]" } else { &msg.content },
                 "attachments_count": msg.attachments.len(),
                 "passive_context": msg.passive_context,
             })
@@ -11400,23 +11585,7 @@ async fn process_channel_message_body(
     if ctx.media_pipeline.enabled && !msg.attachments.is_empty() {
         let vision =
             ctx.model_provider.supports_vision() || ctx.multimodal.vision_model_provider.is_some();
-        // Build from legacy config; if that fails (e.g. no legacy api_key
-        // but typed providers are configured), fall back to an empty shell
-        // so with_typed_providers() can still populate the registry.
-        let transcription_manager = {
-            let base = zeroclaw_providers::transcription::TranscriptionManager::new(
-                &ctx.transcription_config,
-            )
-            .unwrap_or_else(|_| zeroclaw_providers::transcription::TranscriptionManager::empty());
-            let m = base
-                .with_typed_providers(&ctx.prompt_config.providers.transcription)
-                .with_agent_transcription_provider(ctx.agent_transcription_provider.clone());
-            if m.available_providers().is_empty() {
-                None
-            } else {
-                Some(m)
-            }
-        };
+        let transcription_manager = channel_media_transcription_manager(&ctx);
         let pipeline = media_pipeline::MediaPipeline::new(
             &ctx.media_pipeline,
             transcription_manager.as_ref(),
@@ -11660,8 +11829,17 @@ async fn process_channel_message_body(
     // Preserve the dated user turn verbatim before the LLM call so interrupted
     // requests keep the same temporal context as CLI turns. History stores the
     // full content for every marker type so a later turn can re-load it.
-    let timestamped_content =
+    let provider_timestamped_content =
         timestamped_channel_user_history_content(&msg, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
+    // A verified ordinary-account photo is for this turn only. Keep the
+    // existing memory sanitizer as the sole durable representation of
+    // inline image bytes, including interrupted and subsequently trimmed turns.
+    let private_photo = is_telegram_account_namespace(&msg.channel) && !msg.attachments.is_empty();
+    let timestamped_content = if private_photo {
+        strip_inline_data_image_markers(&provider_timestamped_content)
+    } else {
+        provider_timestamped_content.clone()
+    };
     // The returned snapshot is exactly what this turn's own append produced
     // (including any race with a concurrent same-sender worker still in
     // flight), taken under the same lock as the append itself. A separate,
@@ -11709,6 +11887,19 @@ async fn process_channel_message_body(
     // re-inflate from disk inline base64 is dropped to keep history
     // within the context budget
     collapse_inline_image_payloads(&mut prior_turns);
+    if private_photo {
+        // Never modify the admitted durable prefix. Only hydrate this exact
+        // current row in its provider-facing copy; a mismatch is not license
+        // to attach private bytes to another message.
+        let Some(last) = prior_turns
+            .last_mut()
+            .filter(|m| m.role == "user" && m.content == timestamped_content)
+        else {
+            rollback_orphan_user_turn(ctx.as_ref(), &history_key, &timestamped_content);
+            return;
+        };
+        last.content = provider_timestamped_content;
+    }
 
     let is_group_chat = is_group_reply_target(&msg.reply_target);
     let mut memory_sessions: Vec<Option<String>> = sender_memory_session_ids(&msg, &history_key)
@@ -12002,7 +12193,11 @@ async fn process_channel_message_body(
         let raw_content = last_turn.content.clone();
         last_turn.content = compose_outgoing_user_turn_with_context(&preamble, &raw_content);
         outgoing_user_turn_composed_content = Some(last_turn.content.clone());
-        outgoing_user_turn_raw_content = Some(raw_content);
+        outgoing_user_turn_raw_content = Some(if private_photo {
+            timestamped_content.clone()
+        } else {
+            raw_content
+        });
     }
 
     let matrix_single_message_streaming =
@@ -12330,9 +12525,14 @@ async fn process_channel_message_body(
         return;
     }
 
-    let use_draft_streaming = target_channel
-        .as_ref()
-        .is_some_and(|ch| ch.supports_draft_updates());
+    let use_draft_streaming = if let Some(channel) = target_channel.as_ref() {
+        !(channel.draft_previews_require_unhooked_outbound()
+            && ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty()))
+            && channel.draft_update_readiness(&msg.reply_target).await
+                == zeroclaw_api::channel::ConversationCapabilityReadiness::Available
+    } else {
+        false
+    };
 
     ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"has_target_channel": target_channel.is_some(), "use_draft_streaming": use_draft_streaming})), "Streaming decision");
 
@@ -12353,10 +12553,10 @@ async fn process_channel_message_body(
                 stop_matrix_single_message_typing_scope(scope).await;
             }
             match channel
-                .send_draft(&SendMessage::reply_to(
-                    &msg,
-                    zeroclaw_runtime::agent::loop_::DRAFT_PLACEHOLDER,
-                ))
+                .send_draft(
+                    &SendMessage::reply_to(&msg, zeroclaw_runtime::agent::loop_::DRAFT_PLACEHOLDER)
+                        .with_cancellation(cancellation_token.clone()),
+                )
                 .await
             {
                 Ok(id) => id,
@@ -12485,9 +12685,11 @@ async fn process_channel_message_body(
     // Preserve the existing typing task placement and lifecycle for all other
     // modes. Matrix single-message has already completed its short typing
     // scope before its first visible draft delivery.
-    let is_partial_draft = target_channel
-        .as_ref()
-        .is_some_and(|ch| ch.supports_draft_updates() && !ch.supports_multi_message_streaming())
+    let is_partial_draft = (draft_message_id.is_some()
+        && use_draft_streaming
+        && target_channel
+            .as_ref()
+            .is_some_and(|ch| !ch.supports_multi_message_streaming()))
         || matrix_single_message_streaming;
     let typing_controller = if is_partial_draft {
         None
@@ -13017,22 +13219,41 @@ async fn process_channel_message_body(
     // Attribute the closing event to the final route and attach aggregate
     // usage. Explicit completion records the normal duration; the guard's
     // `Drop` path supplies the same matched end on panic or early unwind.
+    let retained_history = channel_history_before_turn_delta(
+        &history,
+        &completed_turn_messages,
+        channel_injected_memory_preamble
+            .as_ref()
+            .map(|target| (target.index, target.preamble.as_str())),
+    );
+    // The tool loop may amend the composed user row (for example elicitation
+    // suffixes) so exact preamble restoration is not itself a byte-redaction
+    // guarantee. For a private photo, strip every retained row before resync.
+    let clean_private_history = private_photo.then(|| {
+        redact_private_photo_history(
+            retained_history,
+            outgoing_user_turn_raw_content.as_deref(),
+            outgoing_user_turn_composed_content.as_deref(),
+        )
+    });
     let mut history_resync_failed = resync_history_after_trim_or_evict_cache(
         ctx.as_ref(),
         &history_key,
-        channel_history_before_turn_delta(
-            &history,
-            &completed_turn_messages,
-            channel_injected_memory_preamble
-                .as_ref()
-                .map(|target| (target.index, target.preamble.as_str())),
-        ),
+        clean_private_history.as_deref().unwrap_or(retained_history),
         history_has_trim_breadcrumb,
         crumb_present_before_loop,
         prior_turns_len_before_loop,
         &known_prefix,
-        outgoing_user_turn_raw_content.as_deref(),
-        outgoing_user_turn_composed_content.as_deref(),
+        if private_photo {
+            None
+        } else {
+            outgoing_user_turn_raw_content.as_deref()
+        },
+        if private_photo {
+            None
+        } else {
+            outgoing_user_turn_composed_content.as_deref()
+        },
     );
 
     let turn_usage = cost_tracking_context

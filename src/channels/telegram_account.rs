@@ -32,6 +32,9 @@ struct Activation {
     library: PathBuf,
     state: PathBuf,
     api_id: i32,
+    draft_streaming: bool,
+    voice_notes: bool,
+    photos: bool,
 }
 impl Activation {
     fn from_config(config: &Config, alias: &str) -> Result<Self> {
@@ -108,6 +111,9 @@ impl Activation {
             library,
             state,
             api_id: profile.api_id,
+            draft_streaming: profile.draft_streaming_enabled()?,
+            voice_notes: profile.voice_notes,
+            photos: profile.photos,
         })
     }
 }
@@ -260,11 +266,16 @@ pub(super) async fn run(
         Zeroizing::new(key.as_bytes().to_vec()),
     )?;
     drop(key);
-    let host = NativeAccountHost::open(
+    let host = NativeAccountHost::open_with_options(
         activation.alias,
         activation.agent,
         activation.enrollment,
         state.join("receipts.sqlite"),
+        zeroclaw_channels::telegram_account::AccountChannelOptions {
+            draft_streaming: activation.draft_streaming,
+            voice_notes: activation.voice_notes,
+            photos: activation.photos,
+        },
     )
     .await?;
     let control = host.control();
@@ -319,7 +330,7 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeroclaw_config::schema::{AliasedAgentConfig, TelegramAccountConfig};
+    use zeroclaw_config::schema::{AliasedAgentConfig, StreamMode, TelegramAccountConfig};
 
     #[test]
     fn foreground_profile_requires_one_exact_enabled_owner_and_no_other_channel() {
@@ -328,6 +339,9 @@ mod tests {
             "local".into(),
             TelegramAccountConfig {
                 enabled: true,
+                stream_mode: StreamMode::Off,
+                voice_notes: false,
+                photos: false,
                 account_generation: 1,
                 self_id: 11,
                 owner_id: 42,
@@ -347,6 +361,35 @@ mod tests {
             Activation::from_config(&config, "local").unwrap().agent,
             "owner"
         );
+        assert!(
+            !Activation::from_config(&config, "local")
+                .unwrap()
+                .draft_streaming
+        );
+        config
+            .channels
+            .telegram_account
+            .get_mut("local")
+            .unwrap()
+            .stream_mode = StreamMode::Partial;
+        assert!(
+            Activation::from_config(&config, "local")
+                .unwrap()
+                .draft_streaming
+        );
+        config
+            .channels
+            .telegram_account
+            .get_mut("local")
+            .unwrap()
+            .stream_mode = StreamMode::MultiMessage;
+        assert!(Activation::from_config(&config, "local").is_err());
+        config
+            .channels
+            .telegram_account
+            .get_mut("local")
+            .unwrap()
+            .stream_mode = StreamMode::Off;
         config.agents.insert("other".into(), owner);
         assert!(Activation::from_config(&config, "local").is_err());
         config.agents.remove("other");

@@ -1,11 +1,14 @@
 //! One separately owned native receive loop, without loading/authentication.
 use super::{
-    PreparedSend, capture_projected_text, id,
+    PreparedSend, capture_projected_text, format_owner_content, id,
     identity::{
         ChatMeta, UserMeta,
         updates::{IdentityEvent, classify},
     },
-    selective::{exact_owner_message, inbound_debug_reason},
+    owner_text_content,
+    selective::{
+        capture_projected_media, deferred_media_kind, exact_owner_message, inbound_debug_reason,
+    },
     send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
     voice_call::{CallEvent, VoiceEngineFactory, VoiceTransport},
 };
@@ -16,16 +19,25 @@ use std::{
     time::{Duration, Instant},
 };
 use tdlib_native::{
+    Int53,
     api::{
-        functions::{Close, GetChat, GetMe, GetUser, SearchPublicChat},
-        types::{Chat, Message, Ok as TdOk, User},
+        functions::{
+            CancelDownloadFile, Close, DeleteMessages, DownloadFile, EditMessageText, GetChat,
+            GetMe, GetMessageProperties, GetUser, ReadFilePart, SearchPublicChat, SendChatAction,
+        },
+        types::{
+            Chat, ChatAction, Data, File, InputMessageContent, Message, MessageProperties,
+            Ok as TdOk, User,
+        },
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply},
 };
 use tokio::{runtime::Handle, sync::mpsc};
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, IdentityTicket, NativeIdentityEpoch, OutboundText, SelectiveReceiveWindow,
-    SelectiveTextReceipt, SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
+    AccountEnrollment, AccountOutboundAction, ClaimedDeferredMedia, ClaimedOutboundText,
+    DeferredMediaDescriptor, DeferredMediaOffer, IdentityTicket, NativeIdentityEpoch, OutboundText,
+    SelectiveMediaReceipt, SelectiveReceiveWindow, SelectiveTextReceipt, SubmissionOutcome,
+    TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -289,6 +301,258 @@ impl NativeSend {
     }
 }
 
+/// Mutations operate only on the server-confirmed message from the same
+/// receipt. The properties probe is local TDLib metadata; after its response
+/// the actual write still waits for an idle receive and fresh actor authority.
+enum DraftMutationPhase {
+    Properties(Pending<MessageProperties>),
+    Ready,
+    Edit(Pending<Message>),
+    Delete(Pending<TdOk>),
+    Done(SubmissionOutcome),
+}
+struct NativeDraftMutation {
+    claim: ClaimedOutboundText,
+    epoch: NativeIdentityEpoch,
+    message_id: Int53,
+    phase: DraftMutationPhase,
+    observed_delete: bool,
+    write_attempted: bool,
+}
+#[derive(serde::Deserialize)]
+struct DraftProperties {
+    can_be_edited: bool,
+    can_be_deleted_for_all_users: bool,
+}
+impl DraftProperties {
+    fn permits(&self, action: AccountOutboundAction) -> bool {
+        match action {
+            AccountOutboundAction::Edit { .. } => self.can_be_edited,
+            AccountOutboundAction::Delete { .. } => self.can_be_deleted_for_all_users,
+            AccountOutboundAction::Create | AccountOutboundAction::CreateDraft => false,
+        }
+    }
+}
+fn edit_draft_request(
+    chat_id: Int53,
+    message_id: Int53,
+    content: Option<Box<InputMessageContent>>,
+) -> EditMessageText {
+    EditMessageText {
+        chat_id,
+        message_id,
+        reply_markup: None,
+        input_message_content: content,
+    }
+}
+fn delete_draft_request(chat_id: Int53, message_id: Int53) -> DeleteMessages {
+    DeleteMessages {
+        chat_id,
+        message_ids: vec![message_id],
+        revoke: true,
+    }
+}
+fn edit_draft_reply(
+    expected: Int53,
+    enrollment: AccountEnrollment,
+    response: std::result::Result<MessageMeta, Error>,
+) -> SubmissionOutcome {
+    match response {
+        Ok(m) if m.id == expected && m.outgoing(enrollment) && m.succeeded() => {
+            SubmissionOutcome::Delivered
+        }
+        Err(Error::Server { .. }) => SubmissionOutcome::Rejected,
+        _ => SubmissionOutcome::Unknown,
+    }
+}
+fn delete_draft_reply(response: std::result::Result<TdOk, Error>) -> SubmissionOutcome {
+    match response {
+        Ok(TdOk::Ok) => SubmissionOutcome::Delivered,
+        Err(Error::Server { .. }) => SubmissionOutcome::Rejected,
+        _ => SubmissionOutcome::Unknown,
+    }
+}
+impl NativeDraftMutation {
+    fn reply(&mut self, reply: ProjectedReply<'_>, enrollment: AccountEnrollment) -> bool {
+        self.phase = match &self.phase {
+            DraftMutationPhase::Properties(pending) if reply.matches(pending) => {
+                let allowed = reply.kind() == "messageProperties"
+                    && reply
+                        .project::<_, DraftProperties>(pending)
+                        .is_ok_and(|p| p.permits(self.claim.action));
+                if allowed {
+                    DraftMutationPhase::Ready
+                } else {
+                    DraftMutationPhase::Done(SubmissionOutcome::Rejected)
+                }
+            }
+            DraftMutationPhase::Edit(pending) if reply.matches(pending) => {
+                DraftMutationPhase::Done(edit_draft_reply(
+                    self.message_id,
+                    enrollment,
+                    reply.project::<_, MessageMeta>(pending),
+                ))
+            }
+            DraftMutationPhase::Delete(pending) if reply.matches(pending) => {
+                DraftMutationPhase::Done(delete_draft_reply(reply.project::<_, TdOk>(pending)))
+            }
+            _ => return false,
+        };
+        true
+    }
+    fn outcome(&self) -> Option<SubmissionOutcome> {
+        if self.observed_delete {
+            return Some(match self.phase {
+                DraftMutationPhase::Properties(_) | DraftMutationPhase::Ready => {
+                    SubmissionOutcome::Rejected
+                }
+                _ => SubmissionOutcome::Unknown,
+            });
+        }
+        match self.phase {
+            DraftMutationPhase::Done(outcome) => Some(outcome),
+            _ => None,
+        }
+    }
+    fn retire(&mut self, native: &mut Native) {
+        match std::mem::replace(
+            &mut self.phase,
+            DraftMutationPhase::Done(SubmissionOutcome::Unknown),
+        ) {
+            DraftMutationPhase::Properties(p) => native.retire(p),
+            DraftMutationPhase::Edit(p) => native.retire(p),
+            DraftMutationPhase::Delete(p) => native.retire(p),
+            _ => {}
+        }
+    }
+}
+enum NativeOutbound {
+    Create(NativeSend),
+    Draft(NativeDraftMutation),
+}
+impl NativeOutbound {
+    fn cancelled_or_expired(&self) -> bool {
+        match self {
+            Self::Create(send) => send.submission.claim.cancelled_or_expired(),
+            Self::Draft(draft) => draft.claim.cancelled_or_expired(),
+        }
+    }
+    fn outcome(&self) -> Option<SubmissionOutcome> {
+        match self {
+            Self::Create(send) => send.submission.outcome(),
+            Self::Draft(draft) => draft.outcome(),
+        }
+    }
+    fn reply(
+        &mut self,
+        reply: ProjectedReply<'_>,
+        retired: &BTreeSet<i64>,
+        enrollment: AccountEnrollment,
+    ) {
+        match self {
+            Self::Create(send) => {
+                send.reply(reply, retired);
+            }
+            Self::Draft(draft) => {
+                draft.reply(reply, enrollment);
+            }
+        }
+    }
+    fn update(
+        &mut self,
+        update: &tdlib_native::native::ProjectedUpdate<'_>,
+        retired: &BTreeSet<i64>,
+    ) -> std::result::Result<bool, Error> {
+        match self {
+            Self::Create(send) => send.update(update, retired),
+            Self::Draft(draft) if update.kind() == "updateDeleteMessages" => {
+                let deleted = update.project::<DeleteMeta>()?;
+                // The expected deletion's own update may precede its exact Ok
+                // response; never infer completion from this update alone.
+                if !matches!(draft.phase, DraftMutationPhase::Delete(_))
+                    && id(draft.claim.chat_id).ok() == Some(deleted.chat_id)
+                    && deleted.message_ids.contains(&draft.message_id)
+                {
+                    draft.observed_delete = true;
+                }
+                Ok(true)
+            }
+            Self::Draft(_) => Ok(false),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct DownloadedFile {
+    id: i32,
+    size: Int53,
+    local: DownloadedLocal,
+}
+impl DownloadedFile {
+    fn exact_size(&self, d: DeferredMediaDescriptor) -> Option<usize> {
+        (self.id == d.file_id()
+            && self.local.is_downloading_completed
+            && self.size.get() > 0
+            && self.size.get() as u64 <= d.download_limit())
+        .then_some(self.size.get() as usize)
+    }
+}
+#[cfg(test)]
+#[test]
+fn voice_note_download_requires_exact_completed_bounded_file() {
+    let d = DeferredMediaDescriptor::voice_note(7, 128, 128, 1, "audio/ogg").unwrap();
+    let mut f = DownloadedFile {
+        id: 7,
+        size: Int53::new(128).unwrap(),
+        local: DownloadedLocal {
+            is_downloading_completed: true,
+        },
+    };
+    assert_eq!(f.exact_size(d), Some(128));
+    f.id = 8;
+    assert_eq!(f.exact_size(d), None);
+    f.id = 7;
+    f.local.is_downloading_completed = false;
+    assert_eq!(f.exact_size(d), None);
+    f.local.is_downloading_completed = true;
+    f.size = Int53::new(129).unwrap();
+    assert_eq!(f.exact_size(d), None);
+}
+#[derive(serde::Deserialize)]
+struct DownloadedLocal {
+    is_downloading_completed: bool,
+}
+enum DeferredMediaPhase {
+    Download(Pending<File>),
+    Ready(usize),
+    Read(Pending<Data>, usize),
+}
+struct NativeDeferredMedia {
+    claim: ClaimedDeferredMedia,
+    epoch: NativeIdentityEpoch,
+    phase: DeferredMediaPhase,
+}
+impl NativeDeferredMedia {
+    fn retire(self, native: &mut Native, client: ClientId) {
+        match self.phase {
+            DeferredMediaPhase::Download(pending) => {
+                native.retire(pending);
+                if let Ok(p) = native.send(
+                    client,
+                    &CancelDownloadFile {
+                        file_id: self.claim.descriptor().file_id(),
+                        only_if_pending: false,
+                    },
+                ) {
+                    native.retire(p);
+                }
+            }
+            DeferredMediaPhase::Read(pending, _) => native.retire(pending),
+            DeferredMediaPhase::Ready(_) => {}
+        }
+    }
+}
+
 enum Decision {
     Noop,
     Ready,
@@ -301,6 +565,8 @@ enum Decision {
     Verified,
     TextDenied,
     Text(SelectiveTextReceipt, TextUpdate),
+    Media(SelectiveMediaReceipt, DeferredMediaDescriptor, String),
+    DeferredMediaData(Option<Vec<u8>>),
     Voice(CallEvent),
 }
 
@@ -323,6 +589,15 @@ fn after_receive<T>(
     }
 }
 
+fn typing_request(enrollment: AccountEnrollment, typing: bool) -> Result<SendChatAction> {
+    Ok(SendChatAction {
+        chat_id: id(enrollment.owner_chat_id)?,
+        topic_id: None,
+        business_connection_id: String::new(),
+        action: typing.then(|| Box::new(ChatAction::ChatActionTyping)),
+    })
+}
+
 /// Owns one native instance and its exact client. Construct and drive this
 /// on the dedicated thread that created Native (which is !Send/!Sync).
 /// The supplied runtime must be actively driven by the host independently.
@@ -342,11 +617,13 @@ pub struct NativeOwner {
     identity_retry_at: Option<Instant>,
     closed: bool,
     outbound: mpsc::Receiver<OutboundText>,
-    send: Option<NativeSend>,
+    send: Option<NativeOutbound>,
     next_sending_id: i32,
     retired_temp: BTreeSet<i64>,
     send_sealed: bool,
     voice: Option<VoiceTransport>,
+    media_offers: mpsc::Receiver<DeferredMediaOffer>,
+    deferred_media: Option<NativeDeferredMedia>,
 }
 impl NativeOwner {
     pub fn new(
@@ -373,6 +650,14 @@ impl NativeOwner {
             let _ = close_exact_native(&mut native, client, enrollment);
             return Err(error);
         }
+        let media_offers = match runtime.block_on(channel.take_native_media_receiver()) {
+            Ok(rx) => rx,
+            Err(error) => {
+                channel.seal_native_transport();
+                let _ = close_exact_native(&mut native, client, enrollment);
+                return Err(error);
+            }
+        };
         Ok(Self {
             native,
             client,
@@ -392,6 +677,8 @@ impl NativeOwner {
             retired_temp: BTreeSet::new(),
             send_sealed: false,
             voice: None,
+            media_offers,
+            deferred_media: None,
         })
     }
 
@@ -422,6 +709,9 @@ impl NativeOwner {
     }
     fn revoke(&mut self) -> Result<()> {
         self.verified = None;
+        if let Some(note) = self.deferred_media.take() {
+            note.retire(&mut self.native, self.client);
+        }
         if let Some(verification) = self.verification.take() {
             verification.retire(&mut self.native);
         }
@@ -487,24 +777,41 @@ impl NativeOwner {
     }
 
     fn finish_send(&mut self, requested: SubmissionOutcome) -> Result<SubmissionOutcome> {
-        let mut send = self
+        let send = self
             .send
             .take()
             .ok_or_else(|| anyhow::Error::msg("native send absent"))?;
-        if let Some(pending) = send.pending.take() {
-            self.native.retire(pending);
-        }
-        if let Some(temp) = send.submission.temp_id
-            && (self.retired_temp.len() >= RETIRED_TEMP_CAPACITY || !self.retired_temp.insert(temp))
-        {
-            self.send_sealed = true;
-        }
-        if requested == SubmissionOutcome::Unknown {
-            send.submission.outcome = Some(SubmissionOutcome::Unknown);
-        }
-        let outcome = self
-            .runtime
-            .block_on(send.submission.complete_native(&self.channel, send.epoch));
+        let outcome = match send {
+            NativeOutbound::Create(mut send) => {
+                if let Some(pending) = send.pending.take() {
+                    self.native.retire(pending);
+                }
+                if let Some(temp) = send.submission.temp_id
+                    && (self.retired_temp.len() >= RETIRED_TEMP_CAPACITY
+                        || !self.retired_temp.insert(temp))
+                {
+                    self.send_sealed = true;
+                }
+                if requested == SubmissionOutcome::Unknown {
+                    send.submission.outcome = Some(SubmissionOutcome::Unknown);
+                }
+                self.runtime
+                    .block_on(send.submission.complete_native(&self.channel, send.epoch))
+            }
+            NativeOutbound::Draft(mut draft) => {
+                draft.retire(&mut self.native);
+                if !draft.write_attempted {
+                    self.runtime
+                        .block_on(self.channel.reject_native_draft_unsubmitted(draft.claim))
+                } else {
+                    self.runtime.block_on(self.channel.complete_native_claim(
+                        draft.epoch,
+                        draft.claim,
+                        requested,
+                    ))
+                }
+            }
+        };
         let verdict = match outcome {
             Ok(verdict) => verdict,
             Err(error) => {
@@ -617,7 +924,114 @@ impl NativeOwner {
                 return Ok(None);
             }
         }
-        self.start_next_send()
+        if let Some(outcome) = self.progress_draft_mutation()? {
+            return Ok(Some(outcome));
+        }
+        if let Some(outcome) = self.start_next_send()? {
+            return Ok(Some(outcome));
+        }
+        if let Some(outcome) = self.progress_deferred_media()? {
+            return Ok(Some(outcome));
+        }
+        self.send_pending_typing()
+    }
+
+    fn progress_deferred_media(&mut self) -> Result<Option<PollOutcome>> {
+        if self.send.is_some() || self.closed || self.send_sealed {
+            return Ok(None);
+        }
+        let Some(epoch) = self.verified else {
+            return Ok(None);
+        };
+        if let Some(mut note) = self.deferred_media.take() {
+            if note.claim.cancelled_or_expired() {
+                note.retire(&mut self.native, self.client);
+                return Ok(Some(PollOutcome::Progress));
+            }
+            if let DeferredMediaPhase::Ready(size) = note.phase {
+                if self
+                    .runtime
+                    .block_on(self.channel.authorize_media_read(epoch, &note.claim))
+                    .is_err()
+                {
+                    return Ok(Some(PollOutcome::Progress));
+                }
+                if note.claim.cancelled_or_expired() {
+                    return Ok(Some(PollOutcome::Progress));
+                }
+                let request = ReadFilePart {
+                    file_id: note.claim.descriptor().file_id(),
+                    offset: Int53::new(0).expect("constant Int53"),
+                    count: Int53::new(size as i64)
+                        .ok_or_else(|| anyhow::Error::msg("account voice size denied"))?,
+                };
+                if let Ok(pending) = self.native.send(self.client, &request) {
+                    note.phase = DeferredMediaPhase::Read(pending, size);
+                    self.deferred_media = Some(note);
+                }
+                return Ok(Some(PollOutcome::Progress));
+            }
+            self.deferred_media = Some(note);
+            return Ok(None);
+        }
+        let Ok(offer) = self.media_offers.try_recv() else {
+            return Ok(None);
+        };
+        let Ok(claim) = self
+            .runtime
+            .block_on(self.channel.claim_native_media(epoch, offer))
+        else {
+            return Ok(Some(PollOutcome::Progress));
+        };
+        if self
+            .runtime
+            .block_on(self.channel.authorize_media_download(epoch, &claim))
+            .is_err()
+        {
+            return Ok(Some(PollOutcome::Progress));
+        }
+        if claim.cancelled_or_expired() {
+            return Ok(Some(PollOutcome::Progress));
+        }
+        let d = claim.descriptor();
+        let request = DownloadFile {
+            file_id: d.file_id(),
+            priority: 16,
+            offset: Int53::new(0).expect("constant Int53"),
+            limit: Int53::new(d.download_limit() as i64)
+                .ok_or_else(|| anyhow::Error::msg("account voice size denied"))?,
+            synchronous: true,
+        };
+        if let Ok(pending) = self.native.send(self.client, &request) {
+            self.deferred_media = Some(NativeDeferredMedia {
+                claim,
+                epoch,
+                phase: DeferredMediaPhase::Download(pending),
+            });
+        }
+        Ok(Some(PollOutcome::Progress))
+    }
+
+    fn send_pending_typing(&mut self) -> Result<Option<PollOutcome>> {
+        if self.send.is_some() || self.send_sealed || self.closed {
+            return Ok(None);
+        }
+        let Some(epoch) = self.verified else {
+            return Ok(None);
+        };
+        if let Ok(Some(typing)) = self
+            .runtime
+            .block_on(self.channel.claim_native_typing(epoch))
+        {
+            let request = typing_request(self.enrollment, typing)?;
+            // Activity is ephemeral and best-effort. Never retry or report
+            // delivery from local acceptance; retire the exact reply ticket.
+            if let Ok(pending) = self.native.send(self.client, &request) {
+                self.native.retire(pending);
+            }
+            return Ok(Some(PollOutcome::Progress));
+        }
+        Ok(None)
     }
     fn progress_active_voice(&mut self) -> Result<()> {
         if let Some(voice) = self.voice.as_mut()
@@ -662,6 +1076,41 @@ impl NativeOwner {
             Ok(claim) => claim,
             Err(_) => return Ok(None),
         };
+        let message_id = match claim.action {
+            AccountOutboundAction::Create | AccountOutboundAction::CreateDraft => None,
+            AccountOutboundAction::Edit { message_id, .. }
+            | AccountOutboundAction::Delete { message_id, .. } => Some(message_id),
+        };
+        if let Some(message_id) = message_id {
+            let Some(message_id) = Int53::new(message_id).filter(|value| value.get() > 0) else {
+                claim.complete(SubmissionOutcome::Unknown);
+                self.send_sealed = true;
+                self.channel.seal_native_transport();
+                return Err(anyhow::Error::msg("native draft message ID invalid"));
+            };
+            let request = GetMessageProperties {
+                chat_id: id(self.enrollment.owner_chat_id)?,
+                message_id,
+            };
+            let phase = match self.native.send(self.client, &request) {
+                Ok(pending) => DraftMutationPhase::Properties(pending),
+                Err(_) => DraftMutationPhase::Done(SubmissionOutcome::Rejected),
+            };
+            self.send = Some(NativeOutbound::Draft(NativeDraftMutation {
+                claim,
+                epoch,
+                message_id,
+                phase,
+                observed_delete: false,
+                write_attempted: false,
+            }));
+            if let Some(outcome) = self.send.as_ref().and_then(NativeOutbound::outcome) {
+                return Ok(Some(PollOutcome::NativeSendFinished(
+                    self.finish_send(outcome)?,
+                )));
+            }
+            return Ok(Some(PollOutcome::NativeSendStarted));
+        }
         let Some(sending_id) = self.next_sending_id.checked_add(1) else {
             claim.complete(SubmissionOutcome::Unknown);
             self.send_sealed = true;
@@ -677,6 +1126,7 @@ impl NativeOwner {
                 return Err(error);
             }
         };
+        submission.apply_telegram_formatting(|html| self.native.parse_telegram_html(html).ok());
         let Some(request) = submission.take_request() else {
             self.send_sealed = true;
             self.channel.seal_native_transport();
@@ -687,36 +1137,102 @@ impl NativeOwner {
             .block_on(submission.authorize_handoff(&self.channel, epoch))
             .is_err()
         {
+            if submission.claim.action == AccountOutboundAction::CreateDraft {
+                let outcome = self.runtime.block_on(
+                    self.channel
+                        .reject_native_draft_unsubmitted(submission.claim),
+                )?;
+                return Ok(Some(PollOutcome::NativeSendFinished(outcome)));
+            }
             // No native write occurred. A cancelled/invalid claim cannot be
             // replayed. A closed waiter makes the result unknown locally.
-            self.send = Some(NativeSend {
+            self.send = Some(NativeOutbound::Create(NativeSend {
                 pending: None,
                 submission,
                 epoch,
-            });
+            }));
             self.finish_send(SubmissionOutcome::Unknown)?;
             return Ok(None);
         }
         match self.native.send(self.client, &request) {
             Ok(pending) => {
-                self.send = Some(NativeSend {
+                self.send = Some(NativeOutbound::Create(NativeSend {
                     pending: Some(pending),
                     submission,
                     epoch,
-                });
+                }));
                 Ok(Some(PollOutcome::NativeSendStarted))
             }
             Err(error) => {
                 // The caller cannot safely retry any ambiguous native result.
-                self.send = Some(NativeSend {
+                self.send = Some(NativeOutbound::Create(NativeSend {
                     pending: None,
                     submission,
                     epoch,
-                });
+                }));
                 self.finish_send(SubmissionOutcome::Unknown)?;
                 Err(error.into())
             }
         }
+    }
+
+    fn progress_draft_mutation(&mut self) -> Result<Option<PollOutcome>> {
+        let Some(NativeOutbound::Draft(draft)) = self.send.as_mut() else {
+            return Ok(None);
+        };
+        if !matches!(draft.phase, DraftMutationPhase::Ready) {
+            return Ok(None);
+        }
+        // Prepare formatting locally before the single native mutation
+        // handoff. The actor checks exact current identity/grant and receipt.
+        let content = if matches!(draft.claim.action, AccountOutboundAction::Edit { .. }) {
+            let mut content = owner_text_content(std::mem::take(&mut draft.claim.text));
+            format_owner_content(&mut content, |html| {
+                self.native.parse_telegram_html(html).ok()
+            });
+            Some(Box::new(content))
+        } else {
+            None
+        };
+        if self
+            .runtime
+            .block_on(
+                self.channel
+                    .validate_native_claim(draft.epoch, &draft.claim),
+            )
+            .is_err()
+        {
+            return Ok(Some(PollOutcome::NativeSendFinished(
+                self.finish_send(SubmissionOutcome::Unknown)?,
+            )));
+        }
+        let chat_id = id(self.enrollment.owner_chat_id)?;
+        draft.write_attempted = true;
+        draft.phase = match draft.claim.action {
+            AccountOutboundAction::Edit { .. } => match self.native.send(
+                self.client,
+                &edit_draft_request(chat_id, draft.message_id, content),
+            ) {
+                Ok(pending) => DraftMutationPhase::Edit(pending),
+                Err(_) => DraftMutationPhase::Done(SubmissionOutcome::Unknown),
+            },
+            AccountOutboundAction::Delete { .. } => match self.native.send(
+                self.client,
+                &delete_draft_request(chat_id, draft.message_id),
+            ) {
+                Ok(pending) => DraftMutationPhase::Delete(pending),
+                Err(_) => DraftMutationPhase::Done(SubmissionOutcome::Unknown),
+            },
+            AccountOutboundAction::Create | AccountOutboundAction::CreateDraft => {
+                DraftMutationPhase::Done(SubmissionOutcome::Unknown)
+            }
+        };
+        if let Some(outcome) = draft.outcome() {
+            return Ok(Some(PollOutcome::NativeSendFinished(
+                self.finish_send(outcome)?,
+            )));
+        }
+        Ok(Some(PollOutcome::Progress))
     }
 
     /// One bounded receive and at most one native outbound handoff. No retry,
@@ -733,13 +1249,22 @@ impl NativeOwner {
         if self.closed {
             return Ok(PollOutcome::Closed);
         }
+        if self
+            .deferred_media
+            .as_ref()
+            .is_some_and(|n| n.claim.cancelled_or_expired())
+            && let Some(note) = self.deferred_media.take()
+        {
+            note.retire(&mut self.native, self.client);
+        }
+
         if let Some(voice) = self.voice.as_mut() {
             voice.check_lifecycle(&mut self.native, &self.channel, &self.runtime)?;
         }
         if self
             .send
             .as_ref()
-            .is_some_and(|send| send.submission.claim.cancelled_or_expired())
+            .is_some_and(NativeOutbound::cancelled_or_expired)
         {
             let outcome = self.finish_send(SubmissionOutcome::Unknown)?;
             return Ok(PollOutcome::NativeSendFinished(outcome));
@@ -787,6 +1312,7 @@ impl NativeOwner {
         let voice = &mut self.voice;
         let verification = &mut self.verification;
         let active_send = &mut self.send;
+        let active_note = &mut self.deferred_media;
         let retired = &self.retired_temp;
         let decision = self.native.receive_projected(
             timeout,
@@ -839,6 +1365,12 @@ impl NativeOwner {
                                 let Some(window): Option<SelectiveReceiveWindow> = window else {
                                     return Ok(Decision::TextDenied);
                                 };
+                                if let Some(kind) = deferred_media_kind(&update) {
+                                    return Ok(match capture_projected_media(channel, window, client, actual, &update, kind) {
+                                        Ok((receipt, descriptor, caption)) => Decision::Media(receipt, descriptor, caption),
+                                        Err(_) => Decision::TextDenied,
+                                    });
+                                }
                                 Ok(
                                     match capture_projected_text(
                                         channel, window, client, actual, &update,
@@ -885,9 +1417,32 @@ impl NativeOwner {
                                 None => Decision::Noop,
                             });
                         }
+                        if let Some(note) = active_note.as_mut() {
+                            match &note.phase {
+                                DeferredMediaPhase::Download(pending) if reply.matches(pending) => {
+                                    let d = note.claim.descriptor();
+                                    let size = (reply.kind() == "file")
+                                        .then(|| reply.project::<_, DownloadedFile>(pending).ok())
+                                        .flatten().and_then(|file| file.exact_size(d));
+                                    if let Some(size) = size {
+                                        note.phase = DeferredMediaPhase::Ready(size);
+                                        return Ok(Decision::Noop);
+                                    }
+                                    return Ok(Decision::DeferredMediaData(None));
+                                }
+                                DeferredMediaPhase::Read(pending, size) if reply.matches(pending) => {
+                                    let bytes = if channel.native_media_read_current(note.epoch, &note.claim).unwrap_or(false) {
+                                        reply.project::<_, Data>(pending).ok().and_then(|Data::Data { data }|
+                                            (data.0.len() == *size).then_some(data.0))
+                                    } else { None };
+                                    return Ok(Decision::DeferredMediaData(bytes));
+                                }
+                                _ => {}
+                            }
+                        }
                         if let Some(send) = active_send.as_mut() {
                             // Verification batch and active send never overlap.
-                            send.reply(reply, retired);
+                            send.reply(reply, retired, enrollment);
                             return Ok(Decision::Noop);
                         }
                         if let Some(batch) = verification.as_mut() {
@@ -924,11 +1479,7 @@ impl NativeOwner {
         match decision {
             Decision::Noop => {
                 self.progress_active_voice()?;
-                if let Some(outcome) = self
-                    .send
-                    .as_ref()
-                    .and_then(|send| send.submission.outcome())
-                {
+                if let Some(outcome) = self.send.as_ref().and_then(NativeOutbound::outcome) {
                     return Ok(PollOutcome::NativeSendFinished(self.finish_send(outcome)?));
                 }
                 Ok(PollOutcome::Progress)
@@ -1037,6 +1588,26 @@ impl NativeOwner {
                 // Explicit local set_consent is still required for text.
                 Ok(PollOutcome::IdentityVerified)
             }
+            Decision::Media(receipt, descriptor, caption) => Ok(
+                match self.runtime.block_on(
+                    self.channel
+                        .submit_selective_media(receipt, descriptor, caption),
+                ) {
+                    Ok(()) => PollOutcome::TextSubmitted,
+                    Err(_) => PollOutcome::TextDenied,
+                },
+            ),
+            Decision::DeferredMediaData(data) => {
+                if let Some(note) = self.deferred_media.take()
+                    && let Some(data) = data
+                {
+                    let _ = self.runtime.block_on(
+                        self.channel
+                            .complete_native_media(note.epoch, note.claim, data),
+                    );
+                }
+                Ok(PollOutcome::Progress)
+            }
             Decision::Text(receipt, update) => Ok(
                 match self
                     .runtime
@@ -1081,6 +1652,9 @@ impl NativeOwner {
         if Handle::try_current().is_ok() {
             self.channel.seal_native_transport();
             return ShutdownStatus::Unknown;
+        }
+        if let Some(note) = self.deferred_media.take() {
+            note.retire(&mut self.native, self.client);
         }
         if let Some(batch) = self.verification.take() {
             batch.retire(&mut self.native);
@@ -1248,4 +1822,130 @@ mod shutdown_tests {
             assert!(tracker.complete());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn typing_request_uses_only_enrolled_chat_and_typed_activity() {
+    let enrollment = AccountEnrollment {
+        account_generation: 1,
+        self_id: 11,
+        owner_id: 42,
+        owner_chat_id: 42,
+    };
+    let start = serde_json::to_value(typing_request(enrollment, true).unwrap()).unwrap();
+    let stop = serde_json::to_value(typing_request(enrollment, false).unwrap()).unwrap();
+    assert_eq!(start["@type"], "sendChatAction");
+    assert_eq!(start["chat_id"], 42);
+    assert_eq!(start["action"]["@type"], "chatActionTyping");
+    assert!(start["topic_id"].is_null());
+    assert_eq!(start["business_connection_id"], "");
+    assert_eq!(stop["@type"], "sendChatAction");
+    assert_eq!(stop["chat_id"], 42);
+    assert!(stop["action"].is_null());
+}
+
+#[cfg(test)]
+#[test]
+fn draft_mutation_native_contract_checks_permissions_and_exact_reply_and_request() {
+    let owner = AccountEnrollment {
+        account_generation: 1,
+        self_id: 11,
+        owner_id: 42,
+        owner_chat_id: 42,
+    };
+    let chat_id = id(owner.owner_chat_id).unwrap();
+    let message_id = Int53::new(101).unwrap();
+    let edit = AccountOutboundAction::Edit {
+        message_id: 101,
+        revision: 1,
+    };
+    let delete = AccountOutboundAction::Delete {
+        message_id: 101,
+        revision: 2,
+    };
+    assert!(
+        DraftProperties {
+            can_be_edited: true,
+            can_be_deleted_for_all_users: false
+        }
+        .permits(edit)
+    );
+    assert!(
+        !DraftProperties {
+            can_be_edited: true,
+            can_be_deleted_for_all_users: false
+        }
+        .permits(delete)
+    );
+    assert!(
+        !DraftProperties {
+            can_be_edited: false,
+            can_be_deleted_for_all_users: true
+        }
+        .permits(edit)
+    );
+    assert!(
+        DraftProperties {
+            can_be_edited: false,
+            can_be_deleted_for_all_users: true
+        }
+        .permits(delete)
+    );
+    let edit_wire = serde_json::to_value(edit_draft_request(
+        chat_id,
+        message_id,
+        Some(Box::new(owner_text_content("response".into()))),
+    ))
+    .unwrap();
+    assert_eq!(edit_wire["@type"], "editMessageText");
+    assert_eq!(edit_wire["chat_id"], 42);
+    assert_eq!(edit_wire["message_id"], 101);
+    assert!(edit_wire["reply_markup"].is_null());
+    assert_eq!(
+        edit_wire["input_message_content"]["link_preview_options"]["is_disabled"],
+        true
+    );
+    let delete_wire = serde_json::to_value(delete_draft_request(chat_id, message_id)).unwrap();
+    assert_eq!(
+        delete_wire,
+        serde_json::json!({"@type":"deleteMessages", "chat_id":42, "message_ids":[101], "revoke":true})
+    );
+    let fixture = |chat: i64, message: i64, sender: i64| -> MessageMeta {
+        serde_json::from_value(serde_json::json!({"@type":"message", "id":message,"chat_id":chat,"sender_id":{"@type":"messageSenderUser","user_id":sender},"is_outgoing":true,"scheduling_state":null,"sending_state":null,"paid_message_star_count":0})).unwrap()
+    };
+    assert_eq!(
+        edit_draft_reply(message_id, owner, Ok(fixture(42, 101, 11))),
+        SubmissionOutcome::Delivered
+    );
+    for wrong in [
+        fixture(42, 100, 11),
+        fixture(99, 101, 11),
+        fixture(42, 101, 42),
+    ] {
+        assert_eq!(
+            edit_draft_reply(message_id, owner, Ok(wrong)),
+            SubmissionOutcome::Unknown
+        );
+    }
+    assert_eq!(
+        edit_draft_reply(message_id, owner, Err(Error::Server { code: 400 })),
+        SubmissionOutcome::Rejected
+    );
+    assert_eq!(
+        edit_draft_reply(message_id, owner, Err(Error::InvalidResponse)),
+        SubmissionOutcome::Unknown
+    );
+    assert_eq!(
+        delete_draft_reply(Ok(TdOk::Ok)),
+        SubmissionOutcome::Delivered
+    );
+    assert_eq!(
+        delete_draft_reply(Err(Error::Server { code: 400 })),
+        SubmissionOutcome::Rejected
+    );
+    assert_eq!(
+        delete_draft_reply(Err(Error::InvalidResponse)),
+        SubmissionOutcome::Unknown
+    );
 }

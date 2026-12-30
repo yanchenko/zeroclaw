@@ -20170,8 +20170,10 @@ pub enum SlashCommandScope {
     Guild,
 }
 
+/// Shared minimum default cadence between progressive draft updates.
+pub const DEFAULT_DRAFT_UPDATE_INTERVAL_MS: u64 = 1000;
 fn default_draft_update_interval_ms() -> u64 {
-    1000
+    DEFAULT_DRAFT_UPDATE_INTERVAL_MS
 }
 
 /// Default pacing between consecutive messages in MultiMessage stream mode.
@@ -20329,6 +20331,22 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Behavior)]
     pub enabled: bool,
+    /// Off keeps final-only replies. Partial explicitly opts in to one visible
+    /// draft with guarded text edits. Multi-message is not permitted for the
+    /// enrolled ordinary account's one-receipt delivery boundary.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub stream_mode: StreamMode,
+    /// Accept bounded Ogg/Opus voice notes from the enrolled owner only, using
+    /// the configured shared transcription pipeline. Disabled by default.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub voice_notes: bool,
+    /// Accept bounded static JPEG photos from the verified owner, only with
+    /// a vision-capable model and the shared image pipeline. Default off.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub photos: bool,
     /// Stable enrollment namespace for durable ingress receipts. Keep unchanged
     /// across restarts; an intentional new enrollment requires separate state.
     #[serde(default)]
@@ -20359,6 +20377,20 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Connection)]
     pub state_directory: String,
+}
+
+impl TelegramAccountConfig {
+    /// One-receipt account only supports Off and Partial, consistently for
+    /// foreground or future daemon activation.
+    pub fn draft_streaming_enabled(&self) -> Result<bool> {
+        match self.stream_mode {
+            StreamMode::Off => Ok(false),
+            StreamMode::Partial => Ok(true),
+            StreamMode::MultiMessage => anyhow::bail!(
+                "ordinary Telegram accounts do not support multi-message draft delivery"
+            ),
+        }
+    }
 }
 
 /// Telegram bot channel configuration.
@@ -30065,6 +30097,16 @@ impl Config {
                     InvalidNumericRange,
                     path,
                     "{path} = {depth} is out of range; must be 0..={REPLY_QUEUE_DEPTH_CEILING}"
+                );
+            }
+        }
+
+        for (alias, account) in &self.channels.telegram_account {
+            if let Err(error) = account.draft_streaming_enabled() {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("channels.telegram_account.{alias}.stream_mode"),
+                    "{error}"
                 );
             }
         }
@@ -47153,6 +47195,9 @@ access_token = "tok"
             "local".into(),
             TelegramAccountConfig {
                 enabled: true,
+                stream_mode: StreamMode::Off,
+                voice_notes: false,
+                photos: false,
                 account_generation: 1,
                 self_id: 11,
                 owner_id: 42,
@@ -47171,7 +47216,9 @@ access_token = "tok"
             config
                 .validate_agent_channels(
                     "owner",
-                    &[crate::providers::ChannelRef::new("telegram_account.missing")],
+                    &[crate::providers::ChannelRef::new(
+                        "telegram_account.missing"
+                    )],
                 )
                 .is_err()
         );

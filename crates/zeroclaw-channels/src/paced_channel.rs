@@ -526,6 +526,16 @@ impl Channel for PacedChannel {
     fn supports_draft_updates(&self) -> bool {
         self.inner.supports_draft_updates()
     }
+    async fn draft_update_readiness(
+        &self,
+        recipient: &str,
+    ) -> zeroclaw_api::channel::ConversationCapabilityReadiness {
+        self.inner.draft_update_readiness(recipient).await
+    }
+
+    fn draft_previews_require_unhooked_outbound(&self) -> bool {
+        self.inner.draft_previews_require_unhooked_outbound()
+    }
 
     /// Must be forwarded explicitly: the trait default is `false`, so without
     /// this a paced channel would be refused attachments its inner channel can
@@ -1137,6 +1147,22 @@ mod tests {
             assert_eq!(user_id, "@alice:example.org");
             self.invites.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+        fn supports_draft_updates(&self) -> bool {
+            true
+        }
+        fn draft_previews_require_unhooked_outbound(&self) -> bool {
+            true
+        }
+        async fn draft_update_readiness(
+            &self,
+            recipient: &str,
+        ) -> zeroclaw_api::channel::ConversationCapabilityReadiness {
+            if recipient == "15550001111" {
+                zeroclaw_api::channel::ConversationCapabilityReadiness::Available
+            } else {
+                zeroclaw_api::channel::ConversationCapabilityReadiness::Blocked
+            }
         }
         fn supports_native_polls(&self) -> bool {
             true
@@ -1976,7 +2002,17 @@ mod tests {
         );
 
         assert!(paced.supports_native_polls());
+        assert!(paced.supports_draft_updates());
+        assert!(paced.draft_previews_require_unhooked_outbound());
         use zeroclaw_api::channel::NativePollReadiness;
+        assert_eq!(
+            paced.draft_update_readiness("15550001111").await,
+            NativePollReadiness::Available
+        );
+        assert_eq!(
+            paced.draft_update_readiness("unverified").await,
+            NativePollReadiness::Blocked
+        );
         assert_eq!(
             paced.native_poll_readiness("15550001111").await,
             NativePollReadiness::Available

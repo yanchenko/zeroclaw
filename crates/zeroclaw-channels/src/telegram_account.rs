@@ -9,17 +9,189 @@ use crate::telegram_owner_gate::{
 use anyhow::{Result, anyhow, ensure};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, mpsc as async_mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::{
     attribution::{Attributable, ChannelKind, Role},
-    channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage},
+    channel::{
+        Channel, ChannelConversationScope, ChannelMessage, FinalizeUndelivered,
+        NativePollReadiness, PollRequest, SendMessage,
+    },
+    media::MediaAttachment,
 };
+
+pub use zeroclaw_api::channel::DeferredMediaKind;
 
 const KIND: &str = "telegram_account";
 const CAPACITY: usize = 8;
+/// One bounded media file; comfortably inside TDLib's JSON wire cap.
+pub const MAX_ACCOUNT_MEDIA_BYTES: u64 = 2 * 1024 * 1024;
+const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
+const VOICE_PLACEHOLDER: &str = "[Voice note]";
+
+#[derive(Clone, Copy, Default)]
+pub struct AccountChannelOptions {
+    pub draft_streaming: bool,
+    pub voice_notes: bool,
+    pub photos: bool,
+}
+
+/// The narrow native descriptor contains no local path, remote URL, waveform,
+/// transcript or arbitrary RPC method. Construct only from an authorized
+/// ordinary media projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeferredMediaDescriptor {
+    file_id: i32,
+    limit: u64,
+    kind: DeferredMediaKind,
+}
+impl DeferredMediaDescriptor {
+    pub fn voice_note(
+        file_id: i32,
+        size: i64,
+        expected_size: i64,
+        duration: i32,
+        mime: &str,
+    ) -> Result<Self> {
+        ensure!(
+            file_id > 0
+                && size >= 0
+                && expected_size >= 0
+                && (1..=300).contains(&duration)
+                && mime == "audio/ogg",
+            "account voice metadata denied"
+        );
+        Self::bounded(file_id, size, expected_size, DeferredMediaKind::VoiceNote)
+    }
+    pub fn photo(
+        file_id: i32,
+        size: i64,
+        expected_size: i64,
+        width: i32,
+        height: i32,
+    ) -> Result<Self> {
+        ensure!(
+            file_id > 0
+                && size >= 0
+                && expected_size >= 0
+                && (1..=2048).contains(&width)
+                && (1..=2048).contains(&height),
+            "account photo metadata denied"
+        );
+        Self::bounded(file_id, size, expected_size, DeferredMediaKind::Photo)
+    }
+    fn bounded(
+        file_id: i32,
+        size: i64,
+        expected_size: i64,
+        kind: DeferredMediaKind,
+    ) -> Result<Self> {
+        let limit = u64::try_from(if size > 0 { size } else { expected_size })?;
+        ensure!(
+            (1..=MAX_ACCOUNT_MEDIA_BYTES).contains(&limit)
+                && size as u64 <= MAX_ACCOUNT_MEDIA_BYTES
+                && expected_size as u64 <= MAX_ACCOUNT_MEDIA_BYTES,
+            "account media size denied"
+        );
+        Ok(Self {
+            file_id,
+            limit,
+            kind,
+        })
+    }
+    pub fn kind(self) -> DeferredMediaKind {
+        self.kind
+    }
+    fn attachment(self, data: Vec<u8>) -> Result<MediaAttachment> {
+        ensure!(
+            !data.is_empty() && data.len() as u64 <= self.limit,
+            "account media size denied"
+        );
+        let (name, mime) = match self.kind {
+            DeferredMediaKind::VoiceNote => {
+                ensure!(valid_voice_ogg(&data), "account voice data denied");
+                ("voice.ogg", "audio/ogg")
+            }
+            DeferredMediaKind::Photo => {
+                ensure!(
+                    zeroclaw_api::media::image_mime_from_magic(&data) == Some("image/jpeg")
+                        && crate::util::jpeg_dimensions(&data)
+                            .is_some_and(|(width, height)| width <= 2048 && height <= 2048),
+                    "account photo data denied"
+                );
+                ("photo.jpg", "image/jpeg")
+            }
+        };
+        Ok(MediaAttachment {
+            file_name: name.into(),
+            data,
+            mime_type: Some(mime.into()),
+            marker: None,
+        })
+    }
+    pub fn file_id(self) -> i32 {
+        self.file_id
+    }
+    pub fn download_limit(self) -> u64 {
+        self.limit
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeferredMediaStage {
+    Ready,
+    Queued,
+    Claimed,
+    Download,
+    Read,
+    Done,
+}
+struct ActiveDeferredMedia {
+    descriptor: DeferredMediaDescriptor,
+    stage: DeferredMediaStage,
+    lifetime: CancellationToken,
+}
+impl Drop for ActiveDeferredMedia {
+    fn drop(&mut self) {
+        self.lifetime.cancel();
+    }
+}
+#[derive(Clone)]
+struct MediaClaimKey {
+    id: String,
+    captured: Authority,
+    descriptor: DeferredMediaDescriptor,
+    deadline: Instant,
+    cancel: CancellationToken,
+    lifetime: CancellationToken,
+}
+impl MediaClaimKey {
+    fn expired(&self) -> bool {
+        self.cancel.is_cancelled()
+            || self.lifetime.is_cancelled()
+            || Instant::now() >= self.deadline
+    }
+}
+pub struct DeferredMediaOffer {
+    key: MediaClaimKey,
+    completion: oneshot::Sender<MediaAttachment>,
+}
+pub struct ClaimedDeferredMedia {
+    key: MediaClaimKey,
+    completion: oneshot::Sender<MediaAttachment>,
+}
+impl ClaimedDeferredMedia {
+    pub fn descriptor(&self) -> DeferredMediaDescriptor {
+        self.key.descriptor
+    }
+    pub fn cancelled_or_expired(&self) -> bool {
+        self.key.expired() || self.completion.is_closed()
+    }
+}
+
 /// Bound shared by the account worker and trusted transport projection.
 pub const MAX_ACCOUNT_TEXT_BYTES: usize = crate::telegram_owner_gate::MAX_TEXT_BYTES;
 /// Maximum freshness window for newly received account messages.
@@ -174,6 +346,13 @@ pub struct SelectiveTextReceipt {
     message_id: u64,
     sent_at_secs: u64,
 }
+/// Separate move-only capability; a text receipt cannot authorize a media read.
+pub struct SelectiveMediaReceipt(SelectiveTextReceipt, DeferredMediaKind);
+impl SelectiveMediaReceipt {
+    pub fn check_projection_deadline(&self) -> Result<()> {
+        self.0.check_projection_deadline()
+    }
+}
 impl SelectiveTextReceipt {
     /// Local monotonic bound only. The actor rechecks authority at submit.
     pub fn check_projection_deadline(&self) -> Result<()> {
@@ -218,10 +397,21 @@ pub enum SubmissionOutcome {
     Unknown,
 }
 
+/// Exactly one initial message creation per receipt; later mutations are only
+/// of the server-confirmed message created by that receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountOutboundAction {
+    Create,
+    CreateDraft,
+    Edit { message_id: i64, revision: u64 },
+    Delete { message_id: i64, revision: u64 },
+}
+
 /// A one-shot command produced only after exact current bound receipt. The
 /// transport owns final correlation; consuming this object ends the command.
 pub struct OutboundText {
     id: String,
+    action: AccountOutboundAction,
     captured: Authority,
     text: String,
     cancel: Option<CancellationToken>,
@@ -232,6 +422,7 @@ pub struct OutboundText {
 /// claimed I/O may race revocation and is not retractable.
 pub struct ClaimedOutboundText {
     pub chat_id: u64,
+    pub action: AccountOutboundAction,
     pub text: String,
     id: String,
     captured: Authority,
@@ -263,6 +454,7 @@ struct Pending {
     meta: MessageMeta,
     original: ChannelMessage,
     deadline: Instant,
+    media: Option<DeferredMediaDescriptor>,
 }
 struct Active {
     captured: Authority,
@@ -273,6 +465,52 @@ struct Active {
     sent: bool,
     claimed: bool,
     handed_off: bool,
+    draft: Option<ActiveDraft>,
+    media: Option<ActiveDeferredMedia>,
+}
+struct ActiveDraft {
+    server_id: Option<i64>,
+    pending: Option<AccountOutboundAction>,
+    revision: u64,
+    last_text: Option<String>,
+    pending_text: Option<String>,
+    last_edit: Option<Instant>,
+    cancel: Option<CancellationToken>,
+    finalizing: bool,
+    closed: bool,
+}
+impl ActiveDraft {
+    fn reject_unsubmitted(&mut self, action: AccountOutboundAction) {
+        if self.pending == Some(action) {
+            self.pending = None;
+            self.pending_text = None;
+            // A cancelled turn can still clean up its already confirmed draft
+            // under fresh authority; all text mutations retain the cancelled token.
+            self.closed |= !self
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled);
+        }
+    }
+}
+impl Active {
+    fn action_current(&self, action: AccountOutboundAction) -> bool {
+        match &self.draft {
+            None => action == AccountOutboundAction::Create,
+            Some(draft) => {
+                draft.pending == Some(action)
+                    && (!draft.closed || matches!(action, AccountOutboundAction::Delete { .. }))
+            }
+        }
+    }
+}
+
+// A single coalesced best-effort activity request, not an outbound message.
+// None receipt denotes cancellation of a previously claimed activity.
+struct TypingIntent {
+    receipt: Option<String>,
+    captured: Authority,
+    deadline: Instant,
 }
 
 struct State {
@@ -287,6 +525,8 @@ struct State {
     selective_wall_high_water: u64,
     pending: HashMap<String, Pending>,
     active: HashMap<String, Active>,
+    typing_intent: Option<TypingIntent>,
+    typing_claimed: Option<Authority>,
     route: Option<(String, String)>,
     native_registered: bool,
     // Explicit local denial invalidates presented tickets even if Chat is
@@ -378,6 +618,43 @@ impl State {
         }
         Ok(())
     }
+    fn media_claim_current(
+        &self,
+        key: &MediaClaimKey,
+        epoch: NativeIdentityEpoch,
+        stage: DeferredMediaStage,
+    ) -> bool {
+        !key.expired()
+            && self.gate.same_identity_epoch(epoch.0)
+            && self.gate.check_chat(key.captured).is_ok()
+            && self.active.get(&key.id).is_some_and(|active| {
+                active.bound
+                    && !active.sent
+                    && active.captured == key.captured
+                    && active.media.as_ref().is_some_and(|voice| {
+                        voice.descriptor == key.descriptor && voice.stage == stage
+                    })
+            })
+    }
+    fn advance_media_claim(
+        &mut self,
+        key: &MediaClaimKey,
+        epoch: NativeIdentityEpoch,
+        from: DeferredMediaStage,
+        to: DeferredMediaStage,
+    ) -> Result<()> {
+        ensure!(
+            self.media_claim_current(key, epoch, from),
+            "account voice receipt denied"
+        );
+        let voice = self
+            .active
+            .get_mut(&key.id)
+            .and_then(|a| a.media.as_mut())
+            .ok_or_else(|| anyhow::Error::msg("account voice receipt absent"))?;
+        voice.stage = to;
+        Ok(())
+    }
     fn expire(&mut self, now: Instant) {
         if self
             .pending_native_call
@@ -415,6 +692,8 @@ impl State {
     fn clear_captures(&mut self) {
         self.pending.clear();
         self.active.clear();
+        self.typing_intent = None;
+        self.typing_claimed = None;
         self.pending_native_call = None;
         if let Some(lease) = self.approved_native_call.take() {
             self.gate.stop_call(lease.lease.token());
@@ -551,6 +830,8 @@ impl Worker {
                         selective_wall_high_water: 0,
                         pending: HashMap::new(),
                         active: HashMap::new(),
+                        typing_intent: None,
+                        typing_claimed: None,
                         route: None,
                         native_registered: false,
                         native_consent_revision: 0,
@@ -689,6 +970,13 @@ pub struct TelegramAccountChannel {
     incoming_tx: async_mpsc::Sender<ChannelMessage>,
     incoming_rx: Mutex<Option<async_mpsc::Receiver<ChannelMessage>>>,
     outgoing_tx: async_mpsc::Sender<OutboundText>,
+    // Hint only, never authority: avoid an actor round trip on every idle poll.
+    typing_pending: AtomicBool,
+    draft_streaming: bool,
+    voice_notes: bool,
+    photos: bool,
+    media_tx: async_mpsc::Sender<DeferredMediaOffer>,
+    media_rx: Mutex<Option<async_mpsc::Receiver<DeferredMediaOffer>>>,
     listener_cancel: std::sync::Mutex<Option<CancellationToken>>,
 }
 impl TelegramAccountChannel {
@@ -696,6 +984,31 @@ impl TelegramAccountChannel {
         alias: String,
         enrollment: AccountEnrollment,
         db: PathBuf,
+    ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
+        Self::open_with_streaming(alias, enrollment, db, false).await
+    }
+    pub async fn open_with_streaming(
+        alias: String,
+        enrollment: AccountEnrollment,
+        db: PathBuf,
+        draft_streaming: bool,
+    ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
+        Self::open_with_options(
+            alias,
+            enrollment,
+            db,
+            AccountChannelOptions {
+                draft_streaming,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+    pub async fn open_with_options(
+        alias: String,
+        enrollment: AccountEnrollment,
+        db: PathBuf,
+        options: AccountChannelOptions,
     ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
         ensure!(
             !alias.is_empty()
@@ -708,6 +1021,7 @@ impl TelegramAccountChannel {
         let worker = Worker::start(enrollment, alias.clone(), db).await?;
         let (incoming_tx, incoming_rx) = async_mpsc::channel(CAPACITY);
         let (outgoing_tx, outgoing_rx) = async_mpsc::channel(CAPACITY);
+        let (media_tx, media_rx) = async_mpsc::channel(1);
         Ok((
             Self {
                 alias,
@@ -716,6 +1030,12 @@ impl TelegramAccountChannel {
                 incoming_tx,
                 incoming_rx: Mutex::new(Some(incoming_rx)),
                 outgoing_tx,
+                typing_pending: AtomicBool::new(false),
+                draft_streaming: options.draft_streaming,
+                voice_notes: options.voice_notes,
+                photos: options.photos,
+                media_tx,
+                media_rx: Mutex::new(Some(media_rx)),
                 listener_cancel: std::sync::Mutex::new(None),
             },
             outgoing_rx,
@@ -1515,6 +1835,73 @@ impl TelegramAccountChannel {
             })
         })
     }
+    pub fn capture_selective_media(
+        &self,
+        window: SelectiveReceiveWindow,
+        message_id: u64,
+        sent_at_secs: u64,
+        kind: DeferredMediaKind,
+    ) -> Result<SelectiveMediaReceipt> {
+        ensure!(self.media_enabled(kind), "account media disabled");
+        self.capture_selective_receive(window, message_id, sent_at_secs)
+            .map(|r| SelectiveMediaReceipt(r, kind))
+    }
+    fn media_enabled(&self, kind: DeferredMediaKind) -> bool {
+        match kind {
+            DeferredMediaKind::VoiceNote => self.voice_notes,
+            DeferredMediaKind::Photo => self.photos,
+        }
+    }
+    /// Queue safe metadata only. The dispatcher still owns durable admission,
+    /// route verification and runtime binding; no DownloadFile is issued here.
+    pub async fn submit_selective_media(
+        &self,
+        receipt: SelectiveMediaReceipt,
+        descriptor: DeferredMediaDescriptor,
+        caption: String,
+    ) -> Result<()> {
+        ensure!(
+            self.media_enabled(descriptor.kind()) && receipt.1 == descriptor.kind(),
+            "account media disabled or mismatched"
+        );
+        ensure!(
+            caption.len() <= MAX_ACCOUNT_TEXT_BYTES
+                && (descriptor.kind() != DeferredMediaKind::VoiceNote || caption.is_empty()),
+            "account media caption denied"
+        );
+        let body = if caption.trim().is_empty() {
+            match descriptor.kind() {
+                DeferredMediaKind::VoiceNote => VOICE_PLACEHOLDER,
+                DeferredMediaKind::Photo => "[Photo]",
+            }
+            .to_owned()
+        } else {
+            caption
+        };
+        let receipt = receipt.0;
+        let update = TextUpdate {
+            chat_id: receipt.window.enrollment.owner_chat_id,
+            sender_id: receipt.window.enrollment.owner_id,
+            message_id: receipt.message_id,
+            sent_at_secs: receipt.sent_at_secs,
+            ordinary_private_human: true,
+            safe_unforwarded_non_ephemeral: true,
+            body,
+        };
+        let captured = ReceiveAuthority(receipt.window.authority);
+        let received = receipt.window.received;
+        let msg = self
+            .prepare_with_receipt(
+                captured,
+                update,
+                received,
+                unix_now()?,
+                Some(receipt),
+                Some(descriptor),
+            )
+            .await?;
+        self.enqueue_prepared(msg).await
+    }
     /// Consume once and recheck before existing durable admission.
     pub async fn submit_selective_text(
         &self,
@@ -1533,7 +1920,7 @@ impl TelegramAccountChannel {
         // Move the receipt into the same actor transaction as prepare;
         // no await between grant validation and pending admission.
         let msg = self
-            .prepare_with_receipt(captured, update, received, unix_now()?, Some(receipt))
+            .prepare_with_receipt(captured, update, received, unix_now()?, Some(receipt), None)
             .await?;
         self.enqueue_prepared(msg).await
     }
@@ -1544,7 +1931,7 @@ impl TelegramAccountChannel {
         received: Instant,
         now_secs: u64,
     ) -> Result<ChannelMessage> {
-        self.prepare_with_receipt(captured, update, received, now_secs, None)
+        self.prepare_with_receipt(captured, update, received, now_secs, None, None)
             .await
     }
     async fn prepare_with_receipt(
@@ -1554,6 +1941,7 @@ impl TelegramAccountChannel {
         received: Instant,
         now_secs: u64,
         receipt: Option<SelectiveTextReceipt>,
+        media: Option<DeferredMediaDescriptor>,
     ) -> Result<ChannelMessage> {
         ensure!(
             !update.body.trim().is_empty() && update.body.len() <= MAX_TEXT,
@@ -1609,6 +1997,7 @@ impl TelegramAccountChannel {
                         meta,
                         original: msg.clone(),
                         deadline,
+                        media,
                     },
                 );
                 Ok(msg)
@@ -1661,6 +2050,7 @@ impl TelegramAccountChannel {
         );
         let id = claim.id.clone();
         let captured = claim.captured;
+        let action = claim.action;
         let deadline = claim.deadline;
         let cancel = claim.cancel.clone();
         self.worker
@@ -1682,7 +2072,8 @@ impl TelegramAccountChannel {
                         && active.bound
                         && active.sent
                         && active.claimed
-                        && !active.handed_off,
+                        && !active.handed_off
+                        && active.action_current(action),
                     "account native handoff already used or denied"
                 );
                 active.handed_off = true;
@@ -1703,6 +2094,18 @@ impl TelegramAccountChannel {
         claim: ClaimedOutboundText,
         outcome: SubmissionOutcome,
     ) -> Result<SubmissionOutcome> {
+        self.complete_native_claim_with_id(identity, claim, outcome, None)
+            .await
+    }
+    /// The native reducer supplies a final server ID only from its correlated
+    /// successful initial SendMessage update; local/temp IDs cannot bind drafts.
+    pub async fn complete_native_claim_with_id(
+        &self,
+        identity: NativeIdentityEpoch,
+        claim: ClaimedOutboundText,
+        outcome: SubmissionOutcome,
+        confirmed_id: Option<i64>,
+    ) -> Result<SubmissionOutcome> {
         self.worker
             .call(move |s| {
                 s.expire(Instant::now());
@@ -1715,17 +2118,64 @@ impl TelegramAccountChannel {
                             && a.sent
                             && a.claimed
                             && a.handed_off
+                            && a.action_current(claim.action)
                     });
-                let verdict = if allowed {
+                let mut verdict = if allowed {
                     outcome
                 } else {
                     SubmissionOutcome::Unknown
                 };
+                if let Some(draft) = s.active.get_mut(&claim.id).and_then(|a| a.draft.as_mut()) {
+                    if draft.pending == Some(claim.action) {
+                        if verdict == SubmissionOutcome::Delivered
+                            && claim.action == AccountOutboundAction::CreateDraft
+                        {
+                            match confirmed_id.filter(|id| *id > 0) {
+                                Some(id) => draft.server_id = Some(id),
+                                None => verdict = SubmissionOutcome::Unknown,
+                            }
+                        }
+                        draft.pending = None;
+                        let pending_text = draft.pending_text.take();
+                        if verdict == SubmissionOutcome::Delivered {
+                            draft.last_text = pending_text;
+                        }
+                        draft.closed |= draft.finalizing || verdict != SubmissionOutcome::Delivered;
+                    }
+                }
                 Ok(if claim.completion.send(verdict).is_ok() {
                     verdict
                 } else {
+                    if let Some(draft) = s.active.get_mut(&claim.id).and_then(|a| a.draft.as_mut())
+                    {
+                        draft.closed = true;
+                    }
                     SubmissionOutcome::Unknown
                 })
+            })
+            .await
+    }
+    /// Native owner only: finish a draft command before invoking its mutation
+    /// FFI. This never authorizes delivery or a write, including after revoke.
+    /// Do not use after a possible native submission.
+    pub async fn reject_native_draft_unsubmitted(
+        &self,
+        claim: ClaimedOutboundText,
+    ) -> Result<SubmissionOutcome> {
+        ensure!(
+            claim.action != AccountOutboundAction::Create,
+            "not a draft command"
+        );
+        self.worker
+            .call(move |s| {
+                if let Some(active) = s.active.get_mut(&claim.id)
+                    && active.captured == claim.captured
+                    && let Some(draft) = active.draft.as_mut()
+                {
+                    draft.reject_unsubmitted(claim.action);
+                }
+                let _ = claim.completion.send(SubmissionOutcome::Rejected);
+                Ok(SubmissionOutcome::Rejected)
             })
             .await
     }
@@ -1751,10 +2201,18 @@ impl TelegramAccountChannel {
                         a.bound
                             && a.sent
                             && !a.claimed
+                            && a.action_current(offer.action)
                             && a.captured == offer.captured
                             && s.gate.check_chat(a.captured).is_ok()
                     });
                 if !allowed {
+                    if let Some(active) = s.active.get_mut(&offer.id)
+                        && active.captured == offer.captured
+                        && !active.claimed
+                        && let Some(draft) = active.draft.as_mut()
+                    {
+                        draft.reject_unsubmitted(offer.action);
+                    }
                     let _ = offer.completion.send(SubmissionOutcome::Rejected);
                     return Err(anyhow!("account outbound claim denied"));
                 }
@@ -1765,6 +2223,7 @@ impl TelegramAccountChannel {
                 active.claimed = true;
                 Ok(ClaimedOutboundText {
                     chat_id: s.enrollment.owner_chat_id,
+                    action: offer.action,
                     text: offer.text,
                     id: offer.id,
                     captured: offer.captured,
@@ -1775,9 +2234,406 @@ impl TelegramAccountChannel {
             })
             .await
     }
+    fn outbound_receipt(&self, message: &SendMessage) -> Result<String> {
+        ensure!(
+            message.recipient == self.owner_chat_id.to_string()
+                && message.attachments.is_empty()
+                && message.thread_ts.is_none()
+                && message.subject.is_none()
+                && message.routed_peer.is_none()
+                && message.merged_in_reply_to.is_empty()
+                && !message.error_notice
+                && !message.force_voice
+                && !message.content.is_empty()
+                && message.content.len() <= MAX_TEXT,
+            "account send denied"
+        );
+        let id = message
+            .in_reply_to
+            .clone()
+            .ok_or_else(|| anyhow!("account reply id absent"))?;
+        // ChannelMessage.references must be empty. The shared reply_to helper
+        // appends the original id on every final reply, even for non-email
+        // channels. Accept only that exact generated singleton (or absence),
+        // never an unrelated or multi-message References chain.
+        ensure!(
+            message.references.is_empty()
+                || (message.references.len() == 1 && message.references.first() == Some(&id)),
+            "account reply references denied"
+        );
+        Ok(id)
+    }
+
+    async fn wait_outbound(
+        &self,
+        receipt: oneshot::Receiver<SubmissionOutcome>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<()> {
+        let result = tokio::select! {biased;
+            _=self.worker.stop.cancelled()=>None,
+            _=async{if let Some(c)=cancel.as_ref(){c.cancelled().await;}else{std::future::pending::<()>().await;}}=>None,
+            receipt=tokio::time::timeout(COMMAND_TIMEOUT,receipt)=>receipt.ok().and_then(|r|r.ok()),
+        };
+        match result {
+            Some(SubmissionOutcome::Delivered) => Ok(()),
+            Some(SubmissionOutcome::Rejected) => Err(anyhow!("account send rejected")),
+            _ => {
+                self.worker.stop.cancel();
+                Err(anyhow!("account send outcome unknown"))
+            }
+        }
+    }
+
+    /// Queue the one initial draft, or a mutation of the exact confirmed
+    /// server ID only. Core's draft updater already serializes/coalesces edits.
+    async fn submit_draft(
+        &self,
+        recipient: &str,
+        id: &str,
+        text: Option<&str>,
+        finalizing: bool,
+    ) -> Result<()> {
+        ensure!(
+            self.draft_streaming && recipient == self.owner_chat_id.to_string(),
+            "account draft recipient denied"
+        );
+        if let Some(text) = text {
+            ensure!(
+                !text.trim().is_empty() && text.len() <= MAX_TEXT,
+                "account draft text denied"
+            );
+        }
+        let id = id.to_owned();
+        let text = text.map(str::to_owned);
+        let (completion, receipt) = oneshot::channel();
+        let outbound = self.outgoing_tx.clone();
+        let queued = self
+            .worker
+            .call(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                let Some(active) = s.active.get_mut(&id) else {
+                    return Err(anyhow!("account draft receipt absent"));
+                };
+                ensure!(
+                    active.bound && s.gate.check_chat(active.captured).is_ok(),
+                    "account draft authority denied"
+                );
+                let draft = active
+                    .draft
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("account draft absent"))?;
+                if text.is_none() && draft.closed {
+                    return Ok(false);
+                }
+                if text.is_none() && draft.pending.is_some() {
+                    // A cancellation with uncertain native I/O cannot create a
+                    // new mutation or infer an ID. Stop all later activity.
+                    draft.closed = true;
+                    return Ok(false);
+                }
+                ensure!(
+                    !draft.closed && draft.pending.is_none(),
+                    "account draft unavailable"
+                );
+                let cancel = if text.is_some() {
+                    draft.cancel.clone()
+                } else {
+                    None
+                };
+                ensure!(
+                    !cancel.as_ref().is_some_and(CancellationToken::is_cancelled),
+                    "account draft cancelled"
+                );
+                if text
+                    .as_ref()
+                    .is_some_and(|text| draft.last_text.as_ref() == Some(text))
+                {
+                    draft.closed |= finalizing;
+                    return Ok(false);
+                }
+                if text.is_some()
+                    && !finalizing
+                    && draft.last_edit.is_some_and(|last| {
+                        now.saturating_duration_since(last)
+                            < Duration::from_millis(
+                                zeroclaw_config::schema::DEFAULT_DRAFT_UPDATE_INTERVAL_MS,
+                            )
+                    })
+                {
+                    // Core passes cumulative answer text. Skipping intermediate
+                    // frames is lossless because finalization bypasses cadence.
+                    return Ok(false);
+                }
+                let action = match (draft.server_id, text.is_some()) {
+                    (None, true) if !active.sent => AccountOutboundAction::CreateDraft,
+                    (Some(message_id), edit) => {
+                        draft.revision = draft
+                            .revision
+                            .checked_add(1)
+                            .ok_or_else(|| anyhow!("account draft revision exhausted"))?;
+                        if edit {
+                            AccountOutboundAction::Edit {
+                                message_id,
+                                revision: draft.revision,
+                            }
+                        } else {
+                            AccountOutboundAction::Delete {
+                                message_id,
+                                revision: draft.revision,
+                            }
+                        }
+                    }
+                    (None, false) => {
+                        draft.closed = true;
+                        return Ok(false);
+                    }
+                    _ => return Err(anyhow!("account draft initial send was already used")),
+                };
+                let deadline = active.deadline.min(now + COMMAND_TIMEOUT);
+                active.sent = true;
+                active.claimed = false;
+                active.handed_off = false;
+                draft.pending = Some(action);
+                draft.last_edit = Some(now);
+                draft.pending_text = text.clone();
+                draft.finalizing = finalizing;
+                if outbound
+                    .try_send(OutboundText {
+                        id,
+                        action,
+                        captured: active.captured,
+                        text: text.unwrap_or_default(),
+                        cancel: cancel.clone(),
+                        deadline,
+                        completion,
+                    })
+                    .is_err()
+                {
+                    draft.pending = None;
+                    draft.pending_text = None;
+                    draft.closed = true;
+                    return Err(anyhow!("account draft outbound queue full"));
+                }
+                Ok(true)
+            })
+            .await?;
+        if queued {
+            self.wait_outbound(receipt, None).await
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn queue_typing(&self, recipient: &str, typing: bool) -> Result<()> {
+        ensure!(
+            recipient == self.owner_chat_id.to_string(),
+            "account typing recipient denied"
+        );
+        let queued = self
+            .worker
+            .call(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                let deadline = now + COMMAND_TIMEOUT;
+                if typing {
+                    // The shared scoped typing controller calls this only after
+                    // binding the turn. Never authorize from identity alone.
+                    let Some((id, active)) = s
+                        .active
+                        .iter()
+                        .filter(|(_, a)| {
+                            a.bound && !a.sent && s.gate.check_chat(a.captured).is_ok()
+                        })
+                        .max_by_key(|(_, a)| a.deadline)
+                    else {
+                        return Ok(false);
+                    };
+                    s.typing_intent = Some(TypingIntent {
+                        receipt: Some(id.clone()),
+                        captured: active.captured,
+                        deadline: deadline.min(active.deadline),
+                    });
+                } else {
+                    // Supersede an unsent start, and only send cancellation if
+                    // there was an actual earlier native handoff in this epoch.
+                    s.typing_intent = s
+                        .typing_claimed
+                        .filter(|authority| s.gate.check_chat(*authority).is_ok())
+                        .map(|captured| TypingIntent {
+                            receipt: None,
+                            captured,
+                            deadline,
+                        });
+                }
+                Ok(s.typing_intent.is_some())
+            })
+            .await?;
+        if queued {
+            self.typing_pending.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Consume at most one action on the sole native owner after an idle
+    /// receive. Re-check captured authority and the bound receipt at handoff.
+    /// Revocation after a successful handoff cannot retract in-flight I/O.
+    pub async fn claim_native_typing(&self, epoch: NativeIdentityEpoch) -> Result<Option<bool>> {
+        if !self.typing_pending.swap(false, Ordering::AcqRel) {
+            return Ok(None);
+        }
+        self.worker
+            .call(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                let Some(intent) = s.typing_intent.take() else {
+                    return Ok(None);
+                };
+                if now >= intent.deadline
+                    || !s.gate.same_identity_epoch(epoch.0)
+                    || s.gate.check_chat(intent.captured).is_err()
+                {
+                    return Ok(None);
+                }
+                if let Some(id) = intent.receipt {
+                    if !s
+                        .active
+                        .get(&id)
+                        .is_some_and(|a| a.bound && !a.sent && a.captured == intent.captured)
+                    {
+                        return Ok(None);
+                    }
+                    s.typing_claimed = Some(intent.captured);
+                    Ok(Some(true))
+                } else {
+                    s.typing_claimed = None;
+                    Ok(Some(false))
+                }
+            })
+            .await
+    }
+
+    pub async fn take_native_media_receiver(
+        &self,
+    ) -> Result<async_mpsc::Receiver<DeferredMediaOffer>> {
+        self.media_rx
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| anyhow::Error::msg("account media receiver already claimed"))
+    }
+    pub async fn claim_native_media(
+        &self,
+        epoch: NativeIdentityEpoch,
+        offer: DeferredMediaOffer,
+    ) -> Result<ClaimedDeferredMedia> {
+        ensure!(!offer.completion.is_closed(), "account media no recipient");
+        let key = offer.key.clone();
+        self.worker
+            .call(move |s| {
+                s.advance_media_claim(
+                    &key,
+                    epoch,
+                    DeferredMediaStage::Queued,
+                    DeferredMediaStage::Claimed,
+                )
+            })
+            .await?;
+        Ok(ClaimedDeferredMedia {
+            key: offer.key,
+            completion: offer.completion,
+        })
+    }
+    pub async fn authorize_media_download(
+        &self,
+        epoch: NativeIdentityEpoch,
+        claim: &ClaimedDeferredMedia,
+    ) -> Result<()> {
+        ensure!(!claim.cancelled_or_expired(), "account media cancelled");
+        let key = claim.key.clone();
+        self.worker
+            .call(move |s| {
+                s.advance_media_claim(
+                    &key,
+                    epoch,
+                    DeferredMediaStage::Claimed,
+                    DeferredMediaStage::Download,
+                )
+            })
+            .await
+    }
+    pub async fn authorize_media_read(
+        &self,
+        epoch: NativeIdentityEpoch,
+        claim: &ClaimedDeferredMedia,
+    ) -> Result<()> {
+        ensure!(!claim.cancelled_or_expired(), "account media cancelled");
+        let key = claim.key.clone();
+        self.worker
+            .call(move |s| {
+                s.advance_media_claim(
+                    &key,
+                    epoch,
+                    DeferredMediaStage::Download,
+                    DeferredMediaStage::Read,
+                )
+            })
+            .await
+    }
+    /// Check authority before projecting the correlated reply body.
+    pub fn native_media_read_current(
+        &self,
+        epoch: NativeIdentityEpoch,
+        claim: &ClaimedDeferredMedia,
+    ) -> Result<bool> {
+        if claim.cancelled_or_expired() {
+            return Ok(false);
+        }
+        let key = claim.key.clone();
+        let deadline = key.deadline.min(Instant::now() + COMMAND_TIMEOUT);
+        self.worker.call_native(deadline, move |s| {
+            Ok(s.media_claim_current(&key, epoch, DeferredMediaStage::Read))
+        })
+    }
+    pub async fn complete_native_media(
+        &self,
+        epoch: NativeIdentityEpoch,
+        claim: ClaimedDeferredMedia,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        ensure!(!claim.cancelled_or_expired(), "account media cancelled");
+        let attachment = claim.key.descriptor.attachment(data)?;
+        let key = claim.key.clone();
+        self.worker
+            .call(move |s| {
+                s.advance_media_claim(
+                    &key,
+                    epoch,
+                    DeferredMediaStage::Read,
+                    DeferredMediaStage::Done,
+                )
+            })
+            .await?;
+        let _ = claim.completion.send(attachment);
+        Ok(())
+    }
+
     pub async fn close(&self) -> Result<()> {
         self.worker.close().await
     }
+}
+// The first Ogg page must carry the Opus identification header.
+fn valid_voice_ogg(data: &[u8]) -> bool {
+    if data.len() < 28 || &data[..4] != b"OggS" || data[4] != 0 || data[5] & 2 == 0 {
+        return false;
+    }
+    let segments = usize::from(data[26]);
+    let body = 27 + segments;
+    segments > 0
+        && data.get(27).is_some_and(|size| *size >= 19)
+        && data
+            .get(body..body + 19)
+            .is_some_and(|header| &header[..8] == b"OpusHead")
 }
 fn unix_now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
@@ -1821,6 +2677,126 @@ impl Channel for TelegramAccountChannel {
     }
     fn requires_individual_ingress(&self) -> bool {
         true
+    }
+    /// The only supported ordinary-account route is a verified human private
+    /// chat, for which TDLib does not permit native polls. Do not report an
+    /// absent identity as evidence and never fall back to another chat.
+    async fn native_poll_readiness(&self, recipient: &str) -> NativePollReadiness {
+        if recipient != self.owner_chat_id.to_string() {
+            return NativePollReadiness::Blocked;
+        }
+        self.worker
+            .call(|state| {
+                Ok(if state.gate.capture().is_ok() {
+                    NativePollReadiness::Blocked
+                } else {
+                    NativePollReadiness::Unknown
+                })
+            })
+            .await
+            .unwrap_or(NativePollReadiness::Unknown)
+    }
+    async fn inbound_media_readiness(
+        &self,
+        msg: &ChannelMessage,
+    ) -> (NativePollReadiness, Option<DeferredMediaKind>) {
+        if !self.voice_notes && !self.photos {
+            return (NativePollReadiness::Unsupported, None);
+        }
+        let msg = msg.clone();
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let Some(active) = s.active.get(&msg.id) else {
+                    return Ok((NativePollReadiness::Unknown, None));
+                };
+                if !active.bound
+                    || !projection_matches(&active.original, &msg)
+                    || s.gate.check_chat(active.captured).is_err()
+                {
+                    return Ok((NativePollReadiness::Blocked, None));
+                }
+                Ok(match &active.media {
+                    None => (NativePollReadiness::Unsupported, None),
+                    Some(v)
+                        if matches!(
+                            v.stage,
+                            DeferredMediaStage::Ready | DeferredMediaStage::Done
+                        ) && !active.sent =>
+                    {
+                        (NativePollReadiness::Available, Some(v.descriptor.kind()))
+                    }
+                    Some(_) => (NativePollReadiness::Blocked, None),
+                })
+            })
+            .await
+            .unwrap_or((NativePollReadiness::Unknown, None))
+    }
+    async fn materialize_inbound_media(
+        &self,
+        msg: &ChannelMessage,
+        cancel: CancellationToken,
+    ) -> Result<(MediaAttachment, CancellationToken)> {
+        ensure!(
+            (self.voice_notes || self.photos) && !cancel.is_cancelled(),
+            "account media disabled or cancelled"
+        );
+        let msg = msg.clone();
+        let cancel_key = cancel.clone();
+        let key = self
+            .worker
+            .call(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                let active = s
+                    .active
+                    .get_mut(&msg.id)
+                    .ok_or_else(|| anyhow::Error::msg("account media no receipt"))?;
+                ensure!(
+                    active.bound
+                        && !active.sent
+                        && projection_matches(&active.original, &msg)
+                        && s.gate.check_chat(active.captured).is_ok(),
+                    "account media receipt denied"
+                );
+                let voice = active
+                    .media
+                    .as_mut()
+                    .ok_or_else(|| anyhow::Error::msg("account media no descriptor"))?;
+                ensure!(
+                    voice.stage == DeferredMediaStage::Ready,
+                    "account media already consumed"
+                );
+                voice.stage = DeferredMediaStage::Queued;
+                Ok(MediaClaimKey {
+                    id: msg.id,
+                    captured: active.captured,
+                    descriptor: voice.descriptor,
+                    deadline: active.deadline.min(now + MEDIA_DOWNLOAD_TIMEOUT),
+                    cancel: cancel_key,
+                    lifetime: voice.lifetime.clone(),
+                })
+            })
+            .await?;
+        let deadline = key.deadline;
+        let lifetime = key.lifetime.clone();
+        let (completion, rx) = oneshot::channel();
+        self.media_tx
+            .try_send(DeferredMediaOffer { key, completion })
+            .map_err(|_| anyhow::Error::msg("account media queue unavailable"))?;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(anyhow::Error::msg("account media cancelled")),
+            _ = lifetime.cancelled() => Err(anyhow::Error::msg("account media revoked")),
+            result = tokio::time::timeout_at(deadline.into(), rx) => {
+                result.ok().and_then(|r| r.ok()).map(|data| (data, lifetime.clone())).ok_or_else(|| anyhow::Error::msg("account media unavailable"))
+            }
+        }
+    }
+    async fn send_poll(&self, _poll: &PollRequest) -> Result<()> {
+        // Ordinary human-private scope cannot become a native poll route by
+        // changing permission, Premium status, or model-selected recipient.
+        anyhow::bail!("native polls are not permitted in the enrolled ordinary private chat")
     }
     fn uses_cancel_token(&self) -> bool {
         true
@@ -1911,6 +2887,12 @@ impl Channel for TelegramAccountChannel {
                         sent: false,
                         claimed: false,
                         handed_off: false,
+                        draft: None,
+                        media: p.media.map(|descriptor| ActiveDeferredMedia {
+                            descriptor,
+                            stage: DeferredMediaStage::Ready,
+                            lifetime: CancellationToken::new(),
+                        }),
                     },
                 );
                 Ok(true)
@@ -2007,38 +2989,131 @@ impl Channel for TelegramAccountChannel {
             })
             .await
     }
+    async fn start_typing(&self, recipient: &str) -> Result<()> {
+        self.queue_typing(recipient, true).await
+    }
+    async fn stop_typing(&self, recipient: &str) -> Result<()> {
+        self.queue_typing(recipient, false).await
+    }
+    fn supports_draft_updates(&self) -> bool {
+        self.draft_streaming
+    }
+    fn draft_previews_require_unhooked_outbound(&self) -> bool {
+        true
+    }
+    async fn draft_update_readiness(
+        &self,
+        recipient: &str,
+    ) -> zeroclaw_api::channel::ConversationCapabilityReadiness {
+        use zeroclaw_api::channel::ConversationCapabilityReadiness as R;
+        if recipient != self.owner_chat_id.to_string() {
+            return R::Blocked;
+        }
+        if !self.draft_streaming {
+            return R::Unsupported;
+        }
+        self.worker
+            .call(|s| {
+                s.expire(Instant::now());
+                let Ok(authority) = s.gate.capture() else {
+                    return Ok(R::Unknown);
+                };
+                if s.gate.check_chat(authority).is_err() {
+                    return Ok(R::Blocked);
+                }
+                Ok(
+                    if s.active.values().any(|a| {
+                        a.bound
+                            && !a.sent
+                            && a.draft.is_none()
+                            && s.gate.check_chat(a.captured).is_ok()
+                    }) {
+                        R::Available
+                    } else {
+                        R::Unknown
+                    },
+                )
+            })
+            .await
+            .unwrap_or(R::Unknown)
+    }
+    async fn send_draft(&self, message: &SendMessage) -> Result<Option<String>> {
+        if !self.draft_streaming {
+            return Ok(None);
+        }
+        let id = self.outbound_receipt(message)?;
+        let receipt = id.clone();
+        let cancel = message.cancellation_token.clone();
+        ensure!(
+            !cancel.as_ref().is_some_and(CancellationToken::is_cancelled),
+            "account draft cancelled"
+        );
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let active = s
+                    .active
+                    .get_mut(&receipt)
+                    .ok_or_else(|| anyhow!("account draft receipt absent"))?;
+                ensure!(
+                    active.bound
+                        && !active.sent
+                        && active.draft.is_none()
+                        && s.gate.check_chat(active.captured).is_ok(),
+                    "account draft authority denied"
+                );
+                active.draft = Some(ActiveDraft {
+                    server_id: None,
+                    pending: None,
+                    revision: 0,
+                    last_text: None,
+                    pending_text: None,
+                    last_edit: None,
+                    cancel,
+                    finalizing: false,
+                    closed: false,
+                });
+                Ok(())
+            })
+            .await?;
+        self.submit_draft(&message.recipient, &id, Some(&message.content), false)
+            .await?;
+        Ok(Some(id))
+    }
+    async fn update_draft(&self, recipient: &str, message_id: &str, text: &str) -> Result<()> {
+        // An empty or temporarily oversized preview is not final delivery.
+        if text.trim().is_empty() || text.len() > MAX_TEXT {
+            return Ok(());
+        }
+        self.submit_draft(recipient, message_id, Some(text), false)
+            .await
+    }
+    async fn finalize_draft(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        text: &str,
+        _: bool,
+    ) -> Result<()> {
+        self.submit_draft(recipient, message_id, Some(text), true)
+            .await
+            .map_err(|_| {
+                FinalizeUndelivered {
+                    reason: "account draft final edit not confirmed; no resend".into(),
+                }
+                .into()
+            })
+    }
+    async fn cancel_draft(&self, recipient: &str, message_id: &str) -> Result<()> {
+        self.submit_draft(recipient, message_id, None, true).await
+    }
     async fn send(&self, _: &SendMessage) -> Result<()> {
         anyhow::bail!("account generic send unsupported")
     }
     /// Only shared runtime final response may consume the one-shot receipt.
     /// Progress, system notices and error routes must not consume it.
     async fn send_final(&self, message: &SendMessage) -> Result<()> {
-        ensure!(
-            message.recipient == self.owner_chat_id.to_string()
-                && message.attachments.is_empty()
-                && message.thread_ts.is_none()
-                && message.subject.is_none()
-                && message.routed_peer.is_none()
-                && message.merged_in_reply_to.is_empty()
-                && !message.error_notice
-                && !message.force_voice
-                && !message.content.is_empty()
-                && message.content.len() <= MAX_TEXT,
-            "account send denied"
-        );
-        let id = message
-            .in_reply_to
-            .clone()
-            .ok_or_else(|| anyhow!("account reply id absent"))?;
-        // ChannelMessage.references must be empty. The shared reply_to helper
-        // appends the original id on every final reply, even for non-email
-        // channels. Accept only that exact generated singleton (or absence),
-        // never an unrelated or multi-message References chain.
-        ensure!(
-            message.references.is_empty()
-                || (message.references.len() == 1 && message.references.first() == Some(&id)),
-            "account reply references denied"
-        );
+        let id = self.outbound_receipt(message)?;
         let text = message.content.clone();
         let (completion, receipt) = oneshot::channel();
         let outbound = self.outgoing_tx.clone();
@@ -2053,10 +3128,9 @@ impl Channel for TelegramAccountChannel {
                         .is_some_and(CancellationToken::is_cancelled),
                     "account send cancelled"
                 );
-                let allowed = s
-                    .active
-                    .get(&id)
-                    .is_some_and(|a| a.bound && !a.sent && s.gate.check_chat(a.captured).is_ok());
+                let allowed = s.active.get(&id).is_some_and(|a| {
+                    a.bound && !a.sent && a.draft.is_none() && s.gate.check_chat(a.captured).is_ok()
+                });
                 ensure!(allowed, "account send authority denied");
                 let active = s
                     .active
@@ -2074,6 +3148,7 @@ impl Channel for TelegramAccountChannel {
                 outbound
                     .try_send(OutboundText {
                         id,
+                        action: AccountOutboundAction::Create,
                         captured,
                         text,
                         cancel: cancel_before,
@@ -2084,19 +3159,7 @@ impl Channel for TelegramAccountChannel {
                 Ok(())
             })
             .await?;
-        let result = tokio::select! {biased;
-            _=self.worker.stop.cancelled()=>None,
-            _=async{if let Some(c)=cancel.as_ref(){c.cancelled().await;}else{std::future::pending::<()>().await;}}=>None,
-            receipt=tokio::time::timeout(COMMAND_TIMEOUT,receipt)=>receipt.ok().and_then(|r|r.ok()),
-        };
-        match result {
-            Some(SubmissionOutcome::Delivered) => Ok(()),
-            Some(SubmissionOutcome::Rejected) => Err(anyhow!("account send rejected")),
-            _ => {
-                self.worker.stop.cancel();
-                Err(anyhow!("account send outcome unknown"))
-            }
-        }
+        self.wait_outbound(receipt, cancel).await
     }
 }
 
@@ -2123,6 +3186,36 @@ impl TelegramAccountChannel {
             },
             received,
             now,
+        )
+        .await
+    }
+    pub(crate) async fn test_media_candidate(
+        &self,
+        key: u64,
+        body: &str,
+        descriptor: DeferredMediaDescriptor,
+    ) -> Result<ChannelMessage> {
+        ensure!(
+            self.media_enabled(descriptor.kind()),
+            "account media disabled"
+        );
+        let authority = self.capture_receive_authority().await?;
+        let now = unix_now()?;
+        self.prepare_with_receipt(
+            authority,
+            TextUpdate {
+                chat_id: self.owner_chat_id,
+                sender_id: 42,
+                message_id: key,
+                sent_at_secs: now,
+                ordinary_private_human: true,
+                safe_unforwarded_non_ephemeral: true,
+                body: body.into(),
+            },
+            Instant::now(),
+            now,
+            None,
+            Some(descriptor),
         )
         .await
     }
@@ -2175,7 +3268,13 @@ pub(crate) fn private_test_dir() -> tempfile::TempDir {
 mod tests {
     use super::*;
     async fn enrolled(db: PathBuf) -> (TelegramAccountChannel, async_mpsc::Receiver<OutboundText>) {
-        let (channel, rx) = TelegramAccountChannel::open(
+        enrolled_with_streaming(db, false).await
+    }
+    async fn enrolled_with_streaming(
+        db: PathBuf,
+        streaming: bool,
+    ) -> (TelegramAccountChannel, async_mpsc::Receiver<OutboundText>) {
+        let (channel, rx) = TelegramAccountChannel::open_with_streaming(
             "private".into(),
             AccountEnrollment {
                 account_generation: 1,
@@ -2184,6 +3283,7 @@ mod tests {
                 owner_chat_id: 42,
             },
             db,
+            streaming,
         )
         .await
         .unwrap();
@@ -2205,6 +3305,648 @@ mod tests {
             .unwrap();
         (channel, rx)
     }
+    #[tokio::test]
+    async fn voice_note_requires_bound_receipt_and_revoke_stops_exact_claim() {
+        deferred_media_lifecycle(
+            DeferredMediaKind::VoiceNote,
+            sample_opus_header(),
+            "audio/ogg",
+        )
+        .await;
+    }
+    #[tokio::test]
+    async fn photo_requires_bound_receipt_and_revoke_stops_exact_claim() {
+        deferred_media_lifecycle(
+            DeferredMediaKind::Photo,
+            sample_jpeg_header(640, 480),
+            "image/jpeg",
+        )
+        .await;
+    }
+    async fn deferred_media_lifecycle(kind: DeferredMediaKind, data: Vec<u8>, mime: &str) {
+        use zeroclaw_api::channel::ConversationCapabilityReadiness as R;
+        let dir = private_test_dir();
+        let (channel, _) = TelegramAccountChannel::open_with_options(
+            "private".into(),
+            AccountEnrollment {
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+            },
+            dir.path().join("voice.sqlite"),
+            AccountChannelOptions {
+                voice_notes: kind == DeferredMediaKind::VoiceNote,
+                photos: kind == DeferredMediaKind::Photo,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let ticket = channel.begin_authorization().await.unwrap();
+        let epoch = channel
+            .verify_native_identity(
+                ticket,
+                VerifiedIdentity {
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    ordinary_private: true,
+                },
+            )
+            .await
+            .unwrap();
+        channel.set_consent(true, false).await.unwrap();
+        channel
+            .bind_owner_route("agent".into(), "history".into())
+            .await
+            .unwrap();
+        let mut rx = channel.take_native_media_receiver().await.unwrap();
+        let captured = channel.capture_receive_authority().await.unwrap();
+        let now = unix_now().unwrap();
+        let descriptor = |id| {
+            match kind {
+                DeferredMediaKind::VoiceNote => DeferredMediaDescriptor::voice_note(
+                    id,
+                    data.len() as i64,
+                    data.len() as i64,
+                    2,
+                    "audio/ogg",
+                ),
+                DeferredMediaKind::Photo => DeferredMediaDescriptor::photo(
+                    id,
+                    data.len() as i64,
+                    data.len() as i64,
+                    640,
+                    480,
+                ),
+            }
+            .unwrap()
+        };
+        let d = descriptor(7);
+        let msg = channel
+            .prepare_with_receipt(
+                captured,
+                TextUpdate {
+                    chat_id: 42,
+                    sender_id: 42,
+                    message_id: 5,
+                    sent_at_secs: now,
+                    ordinary_private_human: true,
+                    safe_unforwarded_non_ephemeral: true,
+                    body: VOICE_PLACEHOLDER.into(),
+                },
+                Instant::now(),
+                now,
+                None,
+                Some(d),
+            )
+            .await
+            .unwrap();
+        assert!(
+            channel
+                .materialize_inbound_media(&msg, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(channel.admit_inbound(&msg).await.unwrap());
+        assert_eq!(
+            channel.inbound_media_readiness(&msg).await,
+            (R::Blocked, None)
+        );
+        assert!(
+            channel
+                .materialize_inbound_media(&msg, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        channel
+            .inbound_runtime_bound(&msg, "agent", "history")
+            .await
+            .unwrap();
+        assert_eq!(
+            channel.inbound_media_readiness(&msg).await,
+            (R::Available, Some(kind))
+        );
+        let receive = channel.materialize_inbound_media(&msg, CancellationToken::new());
+        let native = async {
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = channel.claim_native_media(epoch, offer).await.unwrap();
+            assert_eq!(claim.descriptor(), d);
+            channel
+                .authorize_media_download(epoch, &claim)
+                .await
+                .unwrap();
+            assert!(
+                channel
+                    .materialize_inbound_media(&msg, CancellationToken::new())
+                    .await
+                    .is_err()
+            );
+            channel.set_consent(false, false).await.unwrap();
+            assert!(claim.cancelled_or_expired());
+            assert!(channel.authorize_media_read(epoch, &claim).await.is_err());
+        };
+        let (result, _) = tokio::join!(receive, native);
+        assert!(result.is_err());
+        assert!(rx.try_recv().is_err());
+        // A distinct authorized receipt can complete once; the material
+        // carries the same revocable lifetime as its actor admission.
+        channel.set_consent(true, false).await.unwrap();
+        let captured = channel.capture_receive_authority().await.unwrap();
+        let now = unix_now().unwrap();
+        let d2 = descriptor(8);
+        let msg2 = channel
+            .prepare_with_receipt(
+                captured,
+                TextUpdate {
+                    chat_id: 42,
+                    sender_id: 42,
+                    message_id: 6,
+                    sent_at_secs: now,
+                    ordinary_private_human: true,
+                    safe_unforwarded_non_ephemeral: true,
+                    body: VOICE_PLACEHOLDER.into(),
+                },
+                Instant::now(),
+                now,
+                None,
+                Some(d2),
+            )
+            .await
+            .unwrap();
+        assert!(channel.admit_inbound(&msg2).await.unwrap());
+        channel
+            .inbound_runtime_bound(&msg2, "agent", "history")
+            .await
+            .unwrap();
+        let incoming = channel.materialize_inbound_media(&msg2, CancellationToken::new());
+        let native = async {
+            let claim = channel
+                .claim_native_media(
+                    epoch,
+                    tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(claim.descriptor(), d2);
+            channel
+                .authorize_media_download(epoch, &claim)
+                .await
+                .unwrap();
+            channel.authorize_media_read(epoch, &claim).await.unwrap();
+            channel
+                .complete_native_media(epoch, claim, data.clone())
+                .await
+                .unwrap();
+        };
+        let (result, _) = tokio::join!(incoming, native);
+        let (attachment, lifetime) = result.unwrap();
+        assert_eq!(attachment.data, data);
+        assert_eq!(attachment.mime_type.as_deref(), Some(mime));
+        assert!(!lifetime.is_cancelled());
+        assert!(
+            channel
+                .materialize_inbound_media(&msg2, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        channel.set_consent(false, false).await.unwrap();
+        assert!(lifetime.is_cancelled());
+        channel.close().await.unwrap();
+    }
+
+    fn sample_jpeg_header(width: u16, height: u16) -> Vec<u8> {
+        crate::util::jpeg_test_header(0xc0, width, height, false)
+    }
+    #[test]
+    fn photo_rejects_wrong_format_and_oversized_actual_header() {
+        let d = DeferredMediaDescriptor::photo(1, 128, 128, 640, 480).unwrap();
+        assert!(d.attachment(sample_jpeg_header(640, 480)).is_ok());
+        assert!(d.attachment(sample_jpeg_header(4096, 480)).is_err());
+        assert!(d.attachment(sample_opus_header()).is_err());
+        let mut malformed = sample_jpeg_header(640, 480);
+        let sof = malformed
+            .windows(2)
+            .position(|b| b == [0xff, 0xc0])
+            .unwrap();
+        malformed[sof + 2..sof + 4].copy_from_slice(&2u16.to_be_bytes());
+        assert!(d.attachment(malformed).is_err());
+        let mut truncated = sample_jpeg_header(640, 480);
+        truncated.truncate(20);
+        assert!(d.attachment(truncated).is_err());
+        assert!(DeferredMediaDescriptor::photo(1, 128, 128, 4096, 480).is_err());
+    }
+
+    fn sample_opus_header() -> Vec<u8> {
+        let mut page = vec![0u8; 47];
+        page[..4].copy_from_slice(b"OggS");
+        page[5] = 2;
+        page[26] = 1;
+        page[27] = 19;
+        page[28..36].copy_from_slice(b"OpusHead");
+        page
+    }
+
+    #[test]
+    fn voice_note_bounds_and_container() {
+        assert!(
+            DeferredMediaDescriptor::voice_note(
+                1,
+                MAX_ACCOUNT_MEDIA_BYTES as i64 + 1,
+                1,
+                1,
+                "audio/ogg"
+            )
+            .is_err()
+        );
+        assert!(DeferredMediaDescriptor::voice_note(1, 0, 0, 1, "audio/ogg").is_err());
+        assert!(DeferredMediaDescriptor::voice_note(1, 12, 12, 1, "audio/mpeg").is_err());
+        assert!(!valid_voice_ogg(b"not audio"));
+        assert!(valid_voice_ogg(&sample_opus_header()));
+    }
+
+    async fn bound_draft_candidate(channel: &TelegramAccountChannel, key: u64) -> ChannelMessage {
+        let msg = channel
+            .test_candidate(key, "hello", Instant::now())
+            .await
+            .unwrap();
+        assert!(channel.admit_inbound(&msg).await.unwrap());
+        channel
+            .inbound_runtime_bound(&msg, "agent", "history")
+            .await
+            .unwrap();
+        msg
+    }
+    async fn finish_draft_action(
+        channel: &TelegramAccountChannel,
+        rx: &mut async_mpsc::Receiver<OutboundText>,
+        epoch: NativeIdentityEpoch,
+        expected: AccountOutboundAction,
+        final_id: Option<i64>,
+    ) {
+        let offer = tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+        assert_eq!(claim.action, expected);
+        assert_eq!(claim.chat_id, 42);
+        channel.validate_native_claim(epoch, &claim).await.unwrap();
+        assert_eq!(
+            channel
+                .complete_native_claim_with_id(epoch, claim, SubmissionOutcome::Delivered, final_id)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Delivered
+        );
+    }
+    #[tokio::test]
+    async fn draft_receipt_creates_once_and_mutates_only_confirmed_server_id() {
+        use zeroclaw_api::channel::ConversationCapabilityReadiness as R;
+        let dir = private_test_dir();
+        let (channel, mut rx) =
+            enrolled_with_streaming(dir.path().join("receipts.sqlite"), true).await;
+        let epoch = channel
+            .worker
+            .call(|s| Ok(NativeIdentityEpoch(s.gate.capture().unwrap())))
+            .await
+            .unwrap();
+        assert_eq!(channel.draft_update_readiness("42").await, R::Unknown);
+        assert_eq!(channel.draft_update_readiness("99").await, R::Blocked);
+        let msg = bound_draft_candidate(&channel, 1).await;
+        assert_eq!(channel.draft_update_readiness("42").await, R::Available);
+        let placeholder = SendMessage::reply_to(&msg, "...");
+        let (draft, ()) = tokio::join!(
+            channel.send_draft(&placeholder),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::CreateDraft,
+                Some(100)
+            )
+        );
+        let draft = draft.unwrap().unwrap();
+        assert!(channel.send_draft(&placeholder).await.is_err());
+        assert!(
+            channel
+                .send_final(&SendMessage::reply_to(&msg, "duplicate"))
+                .await
+                .is_err()
+        );
+        assert!(
+            channel
+                .update_draft("99", &draft, "wrong peer")
+                .await
+                .is_err()
+        );
+        assert!(
+            channel
+                .update_draft("42", "native-message-id", "wrong handle")
+                .await
+                .is_err()
+        );
+        channel
+            .update_draft("42", &draft, "too soon")
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        tokio::time::sleep(Duration::from_millis(
+            zeroclaw_config::schema::DEFAULT_DRAFT_UPDATE_INTERVAL_MS + 1,
+        ))
+        .await;
+        let (edit, ()) = tokio::join!(
+            channel.update_draft("42", &draft, "response"),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::Edit {
+                    message_id: 100,
+                    revision: 1
+                },
+                None
+            )
+        );
+        edit.unwrap();
+        // Core final text frequently equals the last successful preview. No
+        // redundant native edit or second message is needed.
+        channel
+            .finalize_draft("42", &draft, "response", false)
+            .await
+            .unwrap();
+        assert!(
+            channel
+                .update_draft("42", &draft, "late edit")
+                .await
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        channel.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn draft_cancel_and_revoke_never_mutate_an_unconfirmed_or_other_message() {
+        let dir = private_test_dir();
+        let (channel, mut rx) =
+            enrolled_with_streaming(dir.path().join("receipts.sqlite"), true).await;
+        let epoch = channel
+            .worker
+            .call(|s| Ok(NativeIdentityEpoch(s.gate.capture().unwrap())))
+            .await
+            .unwrap();
+        let msg = bound_draft_candidate(&channel, 1).await;
+        let placeholder = SendMessage::reply_to(&msg, "...");
+        let (draft, ()) = tokio::join!(
+            channel.send_draft(&placeholder),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::CreateDraft,
+                Some(101)
+            )
+        );
+        let draft = draft.unwrap().unwrap();
+        let (deleted, ()) = tokio::join!(
+            channel.cancel_draft("42", &draft),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::Delete {
+                    message_id: 101,
+                    revision: 1
+                },
+                None
+            )
+        );
+        deleted.unwrap();
+        assert!(channel.update_draft("42", &draft, "late").await.is_err());
+        assert!(rx.try_recv().is_err());
+        let msg = bound_draft_candidate(&channel, 2).await;
+        let placeholder = SendMessage::reply_to(&msg, "...");
+        let (draft, ()) = tokio::join!(
+            channel.send_draft(&placeholder),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::CreateDraft,
+                Some(102)
+            )
+        );
+        let draft = draft.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(
+            zeroclaw_config::schema::DEFAULT_DRAFT_UPDATE_INTERVAL_MS + 1,
+        ))
+        .await;
+        let (edit, ()) = tokio::join!(channel.update_draft("42", &draft, "new"), async {
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+            channel.set_consent(false, false).await.unwrap();
+            assert!(channel.validate_native_claim(epoch, &claim).await.is_err());
+            assert_eq!(
+                channel
+                    .complete_native_claim(epoch, claim, SubmissionOutcome::Unknown)
+                    .await
+                    .unwrap(),
+                SubmissionOutcome::Unknown
+            );
+        });
+        assert!(edit.is_err());
+        assert!(rx.try_recv().is_err());
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_unsubmitted_draft_edit_can_cleanup_exact_message_without_stopping_actor() {
+        let dir = private_test_dir();
+        let (channel, mut rx) =
+            enrolled_with_streaming(dir.path().join("receipts.sqlite"), true).await;
+        let epoch = channel
+            .worker
+            .call(|s| Ok(NativeIdentityEpoch(s.gate.capture().unwrap())))
+            .await
+            .unwrap();
+        let msg = bound_draft_candidate(&channel, 1).await;
+        let cancel = CancellationToken::new();
+        let placeholder = SendMessage::reply_to(&msg, "...").with_cancellation(cancel.clone());
+        let (draft, ()) = tokio::join!(
+            channel.send_draft(&placeholder),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::CreateDraft,
+                Some(103)
+            )
+        );
+        let draft = draft.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(
+            zeroclaw_config::schema::DEFAULT_DRAFT_UPDATE_INTERVAL_MS + 1,
+        ))
+        .await;
+        let (edit, ()) = tokio::join!(
+            channel.update_draft("42", &draft, "cancelled text"),
+            async {
+                let offer = tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+                cancel.cancel();
+                assert!(channel.validate_native_claim(epoch, &claim).await.is_err());
+                assert_eq!(
+                    channel
+                        .reject_native_draft_unsubmitted(claim)
+                        .await
+                        .unwrap(),
+                    SubmissionOutcome::Rejected
+                );
+            }
+        );
+        assert!(edit.is_err());
+        // The cancelled turn cannot edit; cleanup is allowed for the exact
+        // previously confirmed server ID under the still valid Chat grant.
+        assert!(channel.update_draft("42", &draft, "late").await.is_err());
+        let (cleanup, ()) = tokio::join!(
+            channel.cancel_draft("42", &draft),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::Delete {
+                    message_id: 103,
+                    revision: 2
+                },
+                None
+            )
+        );
+        cleanup.unwrap();
+        let next = bound_draft_candidate(&channel, 2).await;
+        let final_reply = SendMessage::reply_to(&next, "next turn");
+        let (sent, ()) = tokio::join!(
+            channel.send_final(&final_reply),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::Create,
+                None
+            )
+        );
+        sent.unwrap();
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn typing_hooks_only_claim_current_bound_owner_activity() {
+        let dir = private_test_dir();
+        let (channel, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let epoch = channel
+            .worker
+            .call(|s| Ok(NativeIdentityEpoch(s.gate.capture().unwrap())))
+            .await
+            .unwrap();
+        assert!(channel.start_typing("99").await.is_err());
+        channel.start_typing("42").await.unwrap();
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+
+        let msg = channel
+            .test_candidate(1, "hello", Instant::now())
+            .await
+            .unwrap();
+        assert!(channel.admit_inbound(&msg).await.unwrap());
+        channel.start_typing("42").await.unwrap();
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+        channel
+            .inbound_runtime_bound(&msg, "agent", "history")
+            .await
+            .unwrap();
+
+        // Multiple refreshes coalesce; an unsent start is cancelled locally.
+        channel.start_typing("42").await.unwrap();
+        channel.stop_typing("42").await.unwrap();
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+        channel.start_typing("42").await.unwrap();
+        channel.start_typing("42").await.unwrap();
+        assert_eq!(
+            channel.claim_native_typing(epoch).await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+
+        channel.stop_typing("42").await.unwrap();
+        channel.stop_typing("42").await.unwrap();
+        assert_eq!(
+            channel.claim_native_typing(epoch).await.unwrap(),
+            Some(false)
+        );
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+        channel.start_typing("42").await.unwrap();
+        channel.inbound_returned(&msg).await.unwrap();
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+
+        let msg = channel
+            .test_candidate(2, "hello", Instant::now())
+            .await
+            .unwrap();
+        assert!(channel.admit_inbound(&msg).await.unwrap());
+        channel
+            .inbound_runtime_bound(&msg, "agent", "history")
+            .await
+            .unwrap();
+        channel.start_typing("42").await.unwrap();
+        channel.revoke_native_chat_consent().await.unwrap();
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+        channel.stop_typing("42").await.unwrap();
+        assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn actual_ordinary_account_native_poll_is_blocked_only_for_verified_scope() {
+        let dir = private_test_dir();
+        let (channel, mut outbound) = enrolled(dir.path().join("receipts.sqlite")).await;
+        assert_eq!(
+            channel.native_poll_readiness("42").await,
+            NativePollReadiness::Blocked
+        );
+        assert_eq!(
+            channel.native_poll_readiness("99").await,
+            NativePollReadiness::Blocked
+        );
+        assert!(
+            channel
+                .send_poll(&PollRequest::new(
+                    "42",
+                    "Question?",
+                    vec!["A".into(), "B".into()]
+                ))
+                .await
+                .is_err()
+        );
+        assert!(outbound.try_recv().is_err());
+        channel.invalidate_identity().await.unwrap();
+        assert_eq!(
+            channel.native_poll_readiness("42").await,
+            NativePollReadiness::Unknown
+        );
+        channel.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn account_selective_native_capture_requires_exact_grant_and_receipt() {
         use std::sync::Arc;

@@ -40,6 +40,105 @@ The direct experiment and companion share a narrow typed control/data boundary, 
 
 The initial private-account channel reserves its exact namespace, refuses missing/ambiguous composite registry ownership and malformed aliases, accepts ordinary text only, and declines early controls until separately authorized. An existing modifying hook may change bounded text, not the identity or route envelope. Recheck current admitted authority before executing the hook and again before agent binding; revocation cannot retract work already admitted to the hook or agent. Ordinary channels' existing control and fallback semantics remain unchanged.
 
+### One-message partial streaming
+
+Final-only remains the default. The explicit ordinary-account profile may
+choose `stream_mode = "partial"` to show guarded answer text while the model
+works; `multi_message` is refused. Reuse the existing shared draft lifecycle
+and [recipient readiness](./channel-interactive-capabilities.md#conversation-scoped-draft-readiness), not a new timer or raw RPC. The native Telegram composer-draft
+API is not a peer-visible draft and must not be used for that effect.
+
+An initial placeholder consumes the one exact bound receipt, just like a
+normal final send. Only the correlated native terminal success can bind its
+positive final server message ID; never its provisional local ID, another
+recipient, an arbitrary message ID, or a model-provided target. Subsequent
+progress and final answer edits use that same message through typed
+`EditMessageText`, the shared safe HTML renderer, and disabled link previews.
+Reasoning and tool/status events are not delivered. Installed outbound hooks
+that could veto or rewrite the final answer disable this speculative account
+preview; the normal final reply remains subject to those hooks. Intermediate
+frames use the existing shared default draft cadence; finalization and cleanup
+bypass it. An unchanged confirmed preview needs no duplicate edit. All mutations use the existing bounded
+outbound queue and sole native owner. Read-only `GetMessageProperties` must
+permit edit or delete, then the current identity/Chat grant/receipt and
+cancellation/deadline are rechecked immediately before the native mutation.
+Cancellation can revoke the exact confirmed draft for both parties only if
+permitted; no speculative deletion or cleanup after consent revocation.
+
+Unknown creation or edit outcomes remain unknown, never a second message or
+retry. A cancellation or denial proven before the mutation handoff is rejected
+without sealing the account; a still-authorized exact previously confirmed
+draft may be cleaned up. Cancellation after possible native handoff is
+conservatively Unknown and seals the account worker (a restart may be needed),
+not permission to replay or delete an uncertain message. Stale, wrong-peer,
+cancelled or expired receipts deny any further
+mutation. The existing receipt TTL is not enlarged. Finalization failure uses
+the shared no-resend contract and must not trigger the generic full-message
+fallback. Offline fixtures exercise the actual actor/terminal reducer and
+one-create/exact-ID mutation lifecycle; native live peer behavior requires a
+separate explicitly authorized verification.
+
+
+### Bounded inbound voice notes (separate from live calls)
+
+The foreground ordinary-account profile may opt in with `voice_notes = true`
+(default false). This requires an enabled shared media pipeline, audio
+transcription and an actual configured transcription provider bound to the
+owner agent. This is not GPT Live: a remote transcriber can receive the
+recording and incur its own charges. No provider, empty/failed transcription,
+or installed inbound hooks that cannot process deferred speech means no model
+turn. Existing text-only profiles retain their normal route.
+
+Only an ordinary unforwarded saveable private note from the exact verified
+owner, with empty caption, declared `audio/ogg` and bounded file metadata, is
+eligible. The 300-second limit is sender-declared TDLib duration, not verified
+decoded playback length; actual retrieved bytes are limited to 2 MiB and must
+start with an Ogg Opus identification header. Unknown size with no bounded
+estimate, other media, captions and attachments on outbound replies remain
+unsupported. No network file retrieval before durable receipt admission and
+exact runtime binding. Typed TDLib `DownloadFile` and `ReadFilePart` use the
+one captured file ID and positive byte bounds; only a completed exact file
+reply and matching read length can materialize the note. No arbitrary local
+path/remote URL, waveform, existing speech-recognition result or raw audio
+logging. TDLib owns its own cache; cancelling a request does not prove
+deletion or retract previously transmitted bytes. Revocation or turn
+cancellation cancels the exact active retrieval/transcription as far as
+possible and discards late results. The same shared transcription manager
+processes the audio bytes, and only intelligible nonempty text enters the
+normal agent turn, within the existing 16 KiB owner text limit. Live voice-note interoperability is not established by
+offline fixture tests.
+
+### Bounded inbound static photos
+
+Set the ordinary-account profile's separate `photos = true` (default off) to
+accept static JPEG photo messages through the same exact deferred ingress and
+file retrieval lane as voice notes. The configured shared image media pipeline
+must be enabled with image description and the currently bound primary provider
+must declare vision support; a merely possible fallback is insufficient.
+Plain bounded captions are allowed; sender-authored media references are
+neutralized before the approved image is appended. Installed policy hooks
+that could inspect or rewrite only the caption disable this deferred path.
+
+The sole selected TDLib `photoSize` is the largest eligible variant with
+positive dimensions up to 2048×2048 and a positive known/bounded estimated
+file size at most 2 MiB. No live photo video, secret/spoiler photos, stickers,
+albums, forward/import/ephemeral content, minithumbnail or neighboring file
+retrieval. The existing shared JPEG header probe must confirm bounded
+positive decoded-header dimensions, actual JPEG magic and a complete SOF
+segment; it is not a full decoder. The existing provider-side image decoder
+and byte/pixel budgets still apply. As with notes, download/read begins only
+after durable owner admission, exact agent binding and a usable pipeline;
+revocation or cancellation discards stale data and cancels the active turn.
+Already handed off provider requests cannot be recalled.
+
+Use the same existing typed image pipeline for the current model request.
+Only the existing redacted image-history representation and caption are
+retained in canonical durable history and memory; the original image is not
+reloaded on a follow-up. No new file store, model route or general access to
+Telegram attachments. Documents and outbound media remain separate work.
+Offline fixture tests are not proof of interoperability with a live Telegram
+account or external model provider.
+
 ### Calls and media
 
 - Reserve one immutable call generation before invoking any transport or provider. Distinguish the downstream Telegram call from the provider connection epoch; every callback, tool result, output offer, ACK, stop and teardown must match the correct generation. Reconnection does not authorize replay. Stale callbacks cannot mutate or terminate a replacement call.
