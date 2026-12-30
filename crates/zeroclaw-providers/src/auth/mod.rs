@@ -123,6 +123,31 @@ impl AuthService {
             .await
     }
 
+    /// Read only the explicitly selected local xAI OAuth access credential for
+    /// a voice-session mint. No refresh, migration, external secret command,
+    /// default profile, generic token or API key is consulted.
+    pub async fn get_xai_voice_oauth_access_only(
+        &self,
+        profile: &str,
+    ) -> Result<Option<Box<TokenSet>>> {
+        if !profile.starts_with("xai:") || profile.len() <= 4 {
+            return Ok(None);
+        }
+        Ok(
+            match self
+                .get_oauth_profile_access_only(
+                    XAI_PROVIDER,
+                    Some(profile),
+                    AccessSecretPolicy::LocalOnly,
+                )
+                .await?
+            {
+                Some(OAuthAccessSnapshot::Access { tokens, .. }) => Some(tokens),
+                _ => None,
+            },
+        )
+    }
+
     /// Read-only listing of persisted profile IDs (no decrypt, no migration).
     pub async fn list_profile_ids(&self) -> Result<Vec<String>> {
         self.store.list_profile_ids().await

@@ -324,6 +324,9 @@ impl Drop for MediaEndpoint {
 }
 
 impl AdmittedCallMedia {
+    pub(super) fn is_tracked(&self) -> bool {
+        self.playback.mode == PlaybackMode::Tracked
+    }
     pub(super) fn output(&self, samples: &[i16]) -> Result<()> {
         ensure!(!self.stop.is_cancelled(), "media admission closed");
         let mut queue = self
@@ -381,7 +384,7 @@ impl AdmittedCallMedia {
             self.playback.lost_since_turn.store(true, Ordering::Release);
         }
         ensure!(
-            self.playback.mode == PlaybackMode::Tracked,
+            self.is_tracked(),
             "untracked playback cannot become tracked"
         );
         ensure!(

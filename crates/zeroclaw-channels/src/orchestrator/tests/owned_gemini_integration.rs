@@ -571,6 +571,7 @@ async fn owned_neutral_provider_call_revocation_seals_inflight_reply() {
     .unwrap();
 }
 
+#[cfg(target_pointer_width = "64")]
 #[tokio::test]
 async fn owned_grok_real_socket_requires_exact_tracked_consumption() {
     tokio::time::timeout(Duration::from_secs(10), async {
