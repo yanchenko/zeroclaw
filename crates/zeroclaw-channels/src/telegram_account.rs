@@ -1277,6 +1277,41 @@ impl TelegramAccountChannel {
             Ok(())
         })
     }
+    /// Consume this exact normal call completion under the same account actor
+    /// which serializes revocation. The existing history owner serializes the
+    /// append with all other history writers. Once claimed, an unknown write
+    /// is never retried and this generation cannot finalize again.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub(crate) async fn archive_native_call(
+        &self,
+        authority: NativeCallAuthority,
+        media_stop: CancellationToken,
+        agent: String,
+        owner: std::sync::Arc<dyn zeroclaw_api::conversation_binding::ConversationBindingOwner>,
+        binding: zeroclaw_api::conversation_binding::ConversationBinding,
+        messages: [zeroclaw_api::model_provider::ChatMessage; 2],
+    ) -> Result<()> {
+        self.worker
+            .call(move |s| {
+                ensure!(
+                    !media_stop.is_cancelled()
+                        && s.route.as_ref() == Some(&(agent, binding.key.clone()))
+                        && binding.route == format!("{KIND}.{}", s.alias)
+                        && s.gate.call_is_current(authority.0),
+                    "account call completion authority denied"
+                );
+                // Linearize completion before append, not after a second async
+                // check. Revocation already processed wins; later revocation
+                // cannot undo the already claimed local history write.
+                ensure!(
+                    s.gate.stop_call(authority.0),
+                    "account call completion retired"
+                );
+                owner.append_atomic(&binding, &messages)
+            })
+            .await
+    }
+
     pub async fn stop_native_call(&self, authority: NativeCallAuthority) -> Result<()> {
         let mut guard = StopOnDrop::new(self.worker.stop.clone());
         let result = self
@@ -2501,6 +2536,170 @@ mod tests {
         assert!(channel.capture_receive_authority().await.is_ok()); // Chat still granted.
         channel.close().await.unwrap();
     }
+    #[cfg(all(
+        feature = "channel-telegram-account",
+        feature = "channel-speech-to-speech"
+    ))]
+    #[tokio::test]
+    async fn account_normal_voice_end_archives_exact_final_transcript_once() {
+        use crate::speech_to_speech::{SpeechToSpeechChannel, build_broker_setup, media};
+        use std::sync::{Arc, Mutex};
+        use zeroclaw_api::conversation_binding::{
+            ConversationBinding, ConversationBindingOwner, ConversationSurface,
+        };
+        use zeroclaw_api::model_provider::ChatMessage;
+        use zeroclaw_config::schema::SpeechToSpeechConfig;
+        use zeroclaw_gemini_live::session::{ClientConfig, Session};
+        use zeroclaw_gemini_live::transport::FakeTransport;
+        struct History(Mutex<Vec<ChatMessage>>);
+        impl ConversationBindingOwner for History {
+            fn load(&self, binding: &ConversationBinding) -> Result<Vec<ChatMessage>> {
+                ensure!(binding.key == "history", "wrong binding");
+                Ok(self.0.lock().unwrap().clone())
+            }
+            fn append(
+                &self,
+                binding: &ConversationBinding,
+                messages: &[ChatMessage],
+            ) -> Result<()> {
+                ensure!(binding.key == "history", "wrong binding");
+                self.0.lock().unwrap().extend_from_slice(messages);
+                Ok(())
+            }
+            fn append_atomic(
+                &self,
+                binding: &ConversationBinding,
+                messages: &[ChatMessage],
+            ) -> Result<()> {
+                self.append(binding, messages)
+            }
+        }
+        let dir = private_test_dir();
+        let (channel, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let account = Arc::new(channel);
+        let ticket = account.begin_authorization().await.unwrap();
+        let identity = account
+            .verify_native_identity(
+                ticket,
+                VerifiedIdentity {
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    ordinary_private: true,
+                },
+            )
+            .await
+            .unwrap();
+        let voice = account.prepare_native_voice_consent().await.unwrap();
+        account.grant_native_voice_consent(voice).await.unwrap();
+        let history = Arc::new(History(Mutex::new(vec![
+            ChatMessage::user("prior fact"),
+            ChatMessage::assistant("prior answer"),
+        ])));
+        let owner: Arc<dyn ConversationBindingOwner> = history.clone();
+        let binding = ConversationBinding {
+            surface: ConversationSurface::Channel,
+            route: "telegram_account.private".into(),
+            key: "history".into(),
+        };
+        let broker = Arc::new(SpeechToSpeechChannel::new_owned("desk", "agent").unwrap());
+        broker
+            .bind_prior_conversation(Arc::downgrade(&owner), binding.clone())
+            .unwrap();
+        let (tx, _rx) = async_mpsc::channel(1);
+        let listener = {
+            let broker = broker.clone();
+            tokio::spawn(async move { broker.listen(tx).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !broker.registered_media_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for (id, complete) in [(7, true), (8, false)] {
+            let observed = account
+                .begin_native_call_observation(identity)
+                .await
+                .unwrap();
+            assert!(
+                account
+                    .record_native_incoming_call(observed, 42, id, i64::from(id))
+                    .await
+                    .unwrap()
+            );
+            let offer = account
+                .prepare_native_incoming_call()
+                .await
+                .unwrap()
+                .unwrap();
+            account.accept_native_incoming_call(offer).await.unwrap();
+            let lease = account
+                .take_native_incoming_call(identity)
+                .await
+                .unwrap()
+                .unwrap();
+            let authority = lease.authority();
+            let (_endpoint, media) =
+                media::admitted_call_media("desk", &lease.cancellation()).unwrap();
+            let mut fake = FakeTransport::new(true);
+            fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+            fake.push_data(serde_json::to_vec(&serde_json::json!({"serverContent":{"inputTranscription":{"text":"spoken distinct fact","finished":complete}}})).unwrap());
+            fake.push_data(br#"{"serverContent":{"outputTranscription":{"text":"spoken answer","finished":true},"turnComplete":true}}"#.to_vec());
+            fake.push_data(
+                br#"{"toolCall":{"functionCalls":[{"name":"end_session","id":"end","args":{}}]}}"#
+                    .to_vec(),
+            );
+            let setup = build_broker_setup(&SpeechToSpeechConfig::default(), "broker");
+            let cfg = ClientConfig {
+                model: setup.model,
+                api_key: "fixture".into(),
+                proxy: None,
+                setup,
+                max_reconnect_attempts: Some(0),
+            };
+            broker
+                .run_registered_native_media_session(
+                    media,
+                    move || Session::connect_once_with_transport(cfg, fake),
+                    account.clone(),
+                    authority,
+                )
+                .await
+                .unwrap();
+            assert_eq!(history.0.lock().unwrap().len(), 4);
+            if complete {
+                assert!(lease.cancellation().is_cancelled());
+                assert!(
+                    account
+                        .archive_native_call(
+                            authority,
+                            CancellationToken::new(),
+                            "agent".into(),
+                            owner.clone(),
+                            binding.clone(),
+                            [
+                                ChatMessage::user("duplicate"),
+                                ChatMessage::assistant("duplicate")
+                            ]
+                        )
+                        .await
+                        .is_err()
+                );
+            } else {
+                account.stop_native_call(authority).await.unwrap();
+            }
+        }
+        let saved = history.0.lock().unwrap();
+        assert_eq!(saved[0].content, "prior fact");
+        assert_eq!(saved[2].content.matches("spoken distinct fact").count(), 1);
+        assert!(saved[3].content.contains("spoken answer"));
+        drop(saved);
+        listener.abort();
+        account.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn account_native_chat_consent_ticket_cannot_grant_reauthorized_identity() {
         let dir = private_test_dir();

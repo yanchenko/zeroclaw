@@ -112,6 +112,17 @@ pub trait ConversationBindingOwner: Send + Sync {
     /// Append `messages` contiguously, in order, as one serialized write.
     fn append(&self, binding: &ConversationBinding, messages: &[ChatMessage])
     -> anyhow::Result<()>;
+
+    /// Append only where the existing owner can commit the complete exchange
+    /// atomically. Consumers that cannot admit partial exchanges must use this
+    /// operation; default denial preserves existing owners' semantics.
+    fn append_atomic(
+        &self,
+        _binding: &ConversationBinding,
+        _messages: &[ChatMessage],
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("atomic conversation exchange unavailable")
+    }
 }
 
 #[cfg(test)]

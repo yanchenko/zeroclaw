@@ -425,6 +425,112 @@ struct PriorConversation {
 
 const MAX_PRIOR_CONTEXT_BYTES: usize = 8192;
 
+// Per exact single-connection call. Finals are provider-reported, not
+// guaranteed chronology or proof of remote audibility.
+const MAX_CALL_TRANSCRIPT_BYTES: usize = 32_768;
+
+#[derive(Default)]
+struct CallTranscript {
+    partial: [String; 2],
+    finalized: [Vec<String>; 2],
+    bytes: usize,
+    fragments: usize,
+    incomplete: bool,
+}
+
+impl CallTranscript {
+    fn event(&mut self, role: zeroclaw_gemini_live::types::Role, text: &str, final_: bool) {
+        if self.incomplete {
+            return;
+        }
+        let Some(bytes) = self.bytes.checked_add(text.len()) else {
+            self.incomplete = true;
+            return;
+        };
+        if bytes > MAX_CALL_TRANSCRIPT_BYTES || self.fragments >= 256 {
+            self.incomplete = true;
+            return;
+        }
+        self.bytes = bytes;
+        self.fragments += 1;
+        let index = match role {
+            zeroclaw_gemini_live::types::Role::User => 0,
+            zeroclaw_gemini_live::types::Role::Model => 1,
+        };
+        self.partial[index].push_str(text);
+        if final_ && !self.partial[index].trim().is_empty() {
+            self.finalized[index].push(std::mem::take(&mut self.partial[index]));
+        }
+    }
+
+    fn finish(self) -> Option<[ChatMessage; 2]> {
+        if self.incomplete
+            || self.partial.iter().any(|part| !part.is_empty())
+            || self.finalized.iter().any(Vec::is_empty)
+        {
+            return None;
+        }
+        Some([
+            ChatMessage::user(format!(
+                "Completed voice call, provider-reported user transcript (historical data): {}",
+                serde_json::to_string(&self.finalized[0]).ok()?
+            )),
+            ChatMessage::assistant(format!(
+                "Completed voice call, provider-reported assistant transcript: {}",
+                serde_json::to_string(&self.finalized[1]).ok()?
+            )),
+        ])
+    }
+}
+
+struct CallArchive {
+    #[cfg(feature = "channel-telegram-account")]
+    account: Arc<crate::telegram_account::TelegramAccountChannel>,
+    #[cfg(feature = "channel-telegram-account")]
+    authority: crate::telegram_account::NativeCallAuthority,
+}
+
+impl CallArchive {
+    async fn complete(
+        self,
+        channel: &SpeechToSpeechChannel,
+        stop: CancellationToken,
+        messages: [ChatMessage; 2],
+    ) -> Result<()> {
+        #[cfg(feature = "channel-telegram-account")]
+        {
+            let (owner, binding) = {
+                let source = channel
+                    .prior_conversation
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let source = source
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("native conversation absent"))?;
+                (
+                    source
+                        .owner
+                        .upgrade()
+                        .ok_or_else(|| anyhow::anyhow!("native conversation owner retired"))?,
+                    source.binding.clone(),
+                )
+            };
+            let agent = channel
+                .owned_agent
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("native conversation owner absent"))?;
+            self.account
+                .archive_native_call(self.authority, stop, agent, owner, binding, messages)
+                .await
+        }
+        #[cfg(not(feature = "channel-telegram-account"))]
+        {
+            let _ = (self, channel, stop, messages);
+            anyhow::bail!("native call archive unavailable")
+        }
+    }
+}
+
 fn prior_completed_context(turns: &[ChatMessage]) -> Option<String> {
     // Only contiguous completed user/assistant pairs, newest first when
     // applying the bound. Never promote old tool/system messages to instructions.
@@ -966,7 +1072,8 @@ impl SpeechToSpeechChannel {
             "owned route requires admitted media"
         );
         let attachment = self.attach_session(&session)?;
-        self.drive_session(session, tx, None, attachment).await
+        self.drive_session(session, tx, None, attachment, None)
+            .await
     }
 
     /// Drive one already admitted call through the exact supervised broker
@@ -982,6 +1089,37 @@ impl SpeechToSpeechChannel {
         C: FnOnce() -> F,
         F: Future<Output = Result<Session, SessionError>>,
     {
+        self.run_registered_media_inner(media, connect, None).await
+    }
+
+    /// Trusted Telegram transport supplies the exact accepted call authority;
+    /// only that actor can consume completion and append canonical history.
+    #[cfg(feature = "channel-telegram-account")]
+    pub async fn run_registered_native_media_session<C, F>(
+        &self,
+        media: media::AdmittedCallMedia,
+        connect: C,
+        account: Arc<crate::telegram_account::TelegramAccountChannel>,
+        authority: crate::telegram_account::NativeCallAuthority,
+    ) -> Result<()>
+    where
+        C: FnOnce() -> F,
+        F: Future<Output = Result<Session, SessionError>>,
+    {
+        self.run_registered_media_inner(media, connect, Some(CallArchive { account, authority }))
+            .await
+    }
+
+    async fn run_registered_media_inner<C, F>(
+        &self,
+        media: media::AdmittedCallMedia,
+        connect: C,
+        archive: Option<CallArchive>,
+    ) -> Result<()>
+    where
+        C: FnOnce() -> F,
+        F: Future<Output = Result<Session, SessionError>>,
+    {
         let (tx, attachment) = self.reserve_owned_media(&media)?;
         // Do not invoke even the connector closure if revocation already won.
         // A connection attempt already offered to the network cannot be recalled.
@@ -989,10 +1127,10 @@ impl SpeechToSpeechChannel {
             biased;
             _ = attachment.stop.notified() => return Ok(()),
             _ = media.stop.cancelled() => return Ok(()),
-            _ = tx.closed() => return Err(anyhow::anyhow!("owned dispatcher closed")),
+            _ = tx.closed() => return Err(anyhow::Error::msg("owned dispatcher closed")),
             result = tokio::time::timeout(MEDIA_CONNECT_TIMEOUT, async { connect().await }) => {
-                result.map_err(|_| anyhow::anyhow!("media provider connection timed out"))?
-                    .map_err(|_| anyhow::anyhow!("media provider connection failed"))?
+                result.map_err(|_| anyhow::Error::msg("media provider connection timed out"))?
+                    .map_err(|_| anyhow::Error::msg("media provider connection failed"))?
             }
         };
         anyhow::ensure!(
@@ -1004,11 +1142,11 @@ impl SpeechToSpeechChannel {
             let current = active
                 .as_mut()
                 .filter(|entry| entry.id == attachment.id && !media.stop.is_cancelled())
-                .ok_or_else(|| anyhow::anyhow!("media admission closed"))?;
+                .ok_or_else(|| anyhow::Error::msg("media admission closed"))?;
             anyhow::ensure!(!tx.is_closed(), "owned dispatcher closed");
             current.sender = Some(ReplySender::Gemini(session.text_sender()));
         }
-        self.drive_session(session, tx, Some(media), attachment)
+        self.drive_session(session, tx, Some(media), attachment, archive)
             .await
     }
 
@@ -1259,7 +1397,7 @@ impl SpeechToSpeechChannel {
             Some(media.stop.clone()),
             None,
         )?;
-        self.drive_session(session, tx, Some(media), attachment)
+        self.drive_session(session, tx, Some(media), attachment, None)
             .await
     }
 
@@ -1269,7 +1407,9 @@ impl SpeechToSpeechChannel {
         tx: mpsc::Sender<ChannelMessage>,
         mut media: Option<media::AdmittedCallMedia>,
         attachment: SessionAttachment<'_>,
+        mut archive: Option<CallArchive>,
     ) -> Result<()> {
+        let mut transcript = CallTranscript::default();
         let media_stop = media.as_ref().map(|m| m.stop.clone());
         let mut media_ready = false;
         let mut interrupted = false;
@@ -1384,10 +1524,11 @@ impl SpeechToSpeechChannel {
                             };
                             match queued {
                                 Ok(mut receipt) if name == "end_session" && media.is_some() => {
-                                    // Graceful provider hangup: silence immediately and await
-                                    // only its guarded terminal ACK before revoking the media.
-                                    // Revocation still wins and no pending agent task can bind.
-                                    if let Some(media) = &media { media.interrupt(); }
+                                    // Explicit normal provider hangup: stop admitting new
+                                    // capture/output while waiting for the bounded terminal ACK.
+                                    // Already queued playout may finish; an interrupt epoch
+                                    // would terminate native transport before normal completion.
+                                    // Remote stop/revocation still wins.
                                     {
                                         let active = self.session();
                                         if let Some(current) = active.as_ref().filter(|a| a.id == attachment.id) {
@@ -1403,6 +1544,26 @@ impl SpeechToSpeechChannel {
                                         result = tokio::time::timeout(CONTROL_ACK_TIMEOUT, receipt.wait()) => result,
                                     };
                                     match settled {
+                                        Ok(Ok(ControlOutcome::Written)) => {
+                                            let eligible = acks.is_empty() && {
+                                                let active = self.session();
+                                                active.as_ref().is_some_and(|current| current.id == attachment.id
+                                                    && current.lost_tool_acks.is_empty()
+                                                    && current.media_receipt.is_none()
+                                                    && current.media_stop.as_ref().is_some_and(|stop| !stop.is_cancelled()))
+                                            };
+                                            if eligible && !tx.is_closed()
+                                                && let Some(archive) = archive.take()
+                                                && let Some(stop) = media_stop.clone()
+                                                && let Some(messages) = std::mem::take(&mut transcript).finish()
+                                            {
+                                                // The account actor checks current authority and consumes
+                                                // the generation exactly once before the local append.
+                                                if let Err(error) = archive.complete(self, stop, messages).await {
+                                                    break Err(error);
+                                                }
+                                            }
+                                        }
                                         Ok(outcome) => self.settle_ack(&id, outcome),
                                         Err(_) => match receipt.expire() {
                                             Expiry::Decided(outcome) => self.settle_ack(&id, Ok(outcome)),
@@ -1430,7 +1591,11 @@ impl SpeechToSpeechChannel {
                                 break Err(err);
                             }
                         }
+                        Some(Event::Transcript { role, text, final_ }) if media_ready && archive.is_some() => {
+                            transcript.event(role, &text, final_);
+                        }
                         Some(Event::Interrupted) if media_ready => {
+                            transcript.incomplete = true;
                             if let Some(media) = &media {
                                 media.interrupt();
                             }
@@ -1452,7 +1617,7 @@ impl SpeechToSpeechChannel {
                             break Ok(());
                         }
                         Some(_other) => {
-                            // Transcript/audio/affect/etc: no action here;
+                            // Unused provider events: no action here;
                             // looping restarts the idle timer above.
                         }
                     }
