@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_channels::telegram_account::AccountEnrollment;
 use zeroclaw_runtime::i18n::{get_required_cli_string, get_required_cli_string_with_args};
 use zeroclaw_telegram_account_native::{
-    ExistingSessionParameters, LoginPrompt, LoginPromptKind, NativeAccountHost, NativeHostControl,
-    ShutdownStatus,
+    ExistingSessionParameters, ForegroundCredentialScope, LoginPrompt, LoginPromptKind,
+    NativeAccountHost, NativeHostControl, RememberedCredentials, ShutdownStatus,
 };
 use zeroize::Zeroizing;
 
@@ -32,6 +32,7 @@ struct Activation {
     library: PathBuf,
     state: PathBuf,
     api_id: i32,
+    voice_channel: Option<String>,
 }
 impl Activation {
     fn from_config(config: &Config, alias: &str) -> Result<Self> {
@@ -47,8 +48,8 @@ impl Activation {
             .channels
             .telegram_account
             .get(alias)
-            .filter(|profile| profile.enabled)
-            .ok_or_else(|| anyhow!(text("cli-telegram-account-profile-invalid")))?;
+            .filter(|profile| profile.enabled && profile.web_vault.is_none())
+            .ok_or_else(|| anyhow::Error::msg(text("cli-telegram-account-profile-invalid")))?;
         const MAX_ID: u64 = (1 << 53) - 1;
         ensure!(
             profile.account_generation != 0
@@ -108,6 +109,7 @@ impl Activation {
             library,
             state,
             api_id: profile.api_id,
+            voice_channel: profile.voice_channel.clone(),
         })
     }
 }
@@ -182,6 +184,7 @@ fn local_controller(
     enrollment: AccountEnrollment,
     runtime: Handle,
     cancel: CancellationToken,
+    remember_after_verify: Option<RememberedCredentials>,
 ) -> Result<()> {
     eprintln!("{}", text("cli-telegram-account-waiting"));
     while !cancel.is_cancelled() {
@@ -192,6 +195,12 @@ fn local_controller(
         } else {
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+    if !cancel.is_cancelled()
+        && let Some(credentials) = remember_after_verify
+    {
+        runtime.block_on(credentials.save_verified(&control))?;
+        eprintln!("{}", text("cli-telegram-account-credentials-saved"));
     }
     while !cancel.is_cancelled() {
         eprintln!("{}", text("cli-telegram-account-menu"));
@@ -233,6 +242,7 @@ pub(super) async fn run(
     alias: &str,
     login: bool,
     trust_native_library: bool,
+    remember_credentials: bool,
 ) -> Result<()> {
     ensure!(trust_native_library, text("cli-telegram-account-trust"));
     ensure!(
@@ -242,24 +252,59 @@ pub(super) async fn run(
     let activation = Activation::from_config(config, alias)?;
     let state = private_directory(&activation.state, login)?;
     let database = private_directory(&state.join("tdlib"), login)?;
-    let api_hash = Zeroizing::new(
-        SecretInput::new()
-            .with_prompt(text("cli-telegram-account-api-hash"))
-            .interact()?,
-    );
-    let key = Zeroizing::new(
-        SecretInput::new()
-            .with_prompt(text("cli-telegram-account-db-key"))
-            .interact()?,
-    );
-    let parameters = ExistingSessionParameters::new(
-        activation.library,
-        database,
-        activation.api_id,
-        api_hash,
-        Zeroizing::new(key.as_bytes().to_vec()),
-    )?;
-    drop(key);
+    let scope = if remember_credentials {
+        Some(ForegroundCredentialScope::new(
+            &config.config_path,
+            &activation.alias,
+            &activation.agent,
+            activation.enrollment,
+            activation.api_id,
+            &activation.library,
+            &state,
+            activation.voice_channel.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let remembered = scope
+        .as_ref()
+        .map(ForegroundCredentialScope::load)
+        .transpose()?
+        .flatten();
+    let (parameters, remember_after_verify) = if let Some(credentials) = remembered {
+        eprintln!("{}", text("cli-telegram-account-credentials-reused"));
+        (credentials.parameters()?, None)
+    } else {
+        // Only an absent record reaches these masked prompts. Mismatched,
+        // corrupted, or unavailable protected storage fails closed above.
+        let api_hash = Zeroizing::new(
+            SecretInput::new()
+                .with_prompt(text("cli-telegram-account-api-hash"))
+                .interact()?,
+        );
+        let key = Zeroizing::new(
+            SecretInput::new()
+                .with_prompt(text("cli-telegram-account-db-key"))
+                .interact()?,
+        );
+        let database_key = Zeroizing::new(key.as_bytes().to_vec());
+        drop(key);
+        if let Some(scope) = scope {
+            let credentials = scope.prepare(api_hash, database_key)?;
+            (credentials.parameters()?, Some(credentials))
+        } else {
+            (
+                ExistingSessionParameters::new(
+                    activation.library,
+                    database,
+                    activation.api_id,
+                    api_hash,
+                    database_key,
+                )?,
+                None,
+            )
+        }
+    };
     let host = NativeAccountHost::open(
         activation.alias,
         activation.agent,
@@ -274,7 +319,16 @@ pub(super) async fn run(
     let mut controller = tokio::task::spawn_blocking({
         let control = control.clone();
         let cancel = cancel.clone();
-        move || local_controller(control, input, activation.enrollment, runtime, cancel)
+        move || {
+            local_controller(
+                control,
+                input,
+                activation.enrollment,
+                runtime,
+                cancel,
+                remember_after_verify,
+            )
+        }
     });
     let native = async move {
         // SAFETY: the foreground operator explicitly confirmed the native
@@ -335,6 +389,8 @@ mod tests {
                 api_id: 1,
                 native_library: "/trusted/libtdjson.so".into(),
                 state_directory: "/private/account".into(),
+                voice_channel: None,
+                web_vault: None,
             },
         );
         let owner = AliasedAgentConfig {

@@ -286,6 +286,9 @@ pub enum ChannelCommands {
         /// Confirm that the configured native library and its dependencies are trusted code.
         #[arg(long)]
         trust_native_library: bool,
+        /// Remember credentials in ZeroClaw's existing local encrypted secret store after identity verification.
+        #[arg(long)]
+        remember_credentials: bool,
     },
     /// Start all configured channels (handled in main.rs for async)
     Start,

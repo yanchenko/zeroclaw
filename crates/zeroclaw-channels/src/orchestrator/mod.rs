@@ -19385,7 +19385,18 @@ fn collect_configured_channels_with_authority(
 
     #[cfg(feature = "channel-speech-to-speech")]
     for (alias, s2s) in &config.channels.speech_to_speech {
-        if !active_channel_aliases.contains(&format!("speech_to_speech.{alias}")) {
+        let canonical = format!("speech_to_speech.{alias}");
+        // A web-managed ordinary account may preserve its existing voice
+        // association without any Voice grant. Do not activate that exact
+        // reserved route through the independent speech factory.
+        if config.channels.telegram_account.values().any(|profile| {
+            profile.enabled
+                && profile.web_vault.is_some()
+                && profile.voice_channel.as_deref() == Some(canonical.as_str())
+        }) {
+            continue;
+        }
+        if !active_channel_aliases.contains(&canonical) {
             continue;
         }
         if !s2s.enabled {
@@ -20235,7 +20246,33 @@ pub async fn start_channels_with_native_account(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Start the existing daemon dispatcher with its shared authority, SOP,
+/// plugin and canvas services plus one move-only native registration.
+/// This does not create a second config authority or dispatcher.
+#[cfg(feature = "channel-telegram-account")]
+pub async fn start_channels_with_authority_and_native_account(
+    authority: zeroclaw_runtime::LiveConfigAuthority,
+    canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
+    cancel: tokio_util::sync::CancellationToken,
+    sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
+    sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
+    plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
+    sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
+    registration: NativeAccountRegistration,
+) -> Result<()> {
+    Box::pin(start_channels_with_registration(
+        authority,
+        canvas_store,
+        cancel,
+        sop_engine,
+        sop_audit,
+        plugin_webhooks,
+        sop_driver_sink,
+        Some(registration),
+    ))
+    .await
+}
+
 async fn start_channels_with_registration(
     authority: zeroclaw_runtime::LiveConfigAuthority,
     canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
@@ -62231,6 +62268,33 @@ This is an example JSON object for profile settings."#;
             map.contains_key("speech_to_speech.desk"),
             "enabled Speech-to-Speech alias must be collected into the channel map"
         );
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[test]
+    fn web_managed_text_account_reserves_only_its_existing_speech_route() {
+        let mut config = Config::default();
+        for alias in ["reserved", "independent"] {
+            config.channels.speech_to_speech.insert(
+                alias.into(),
+                zeroclaw_config::schema::SpeechToSpeechConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+            );
+        }
+        config.channels.telegram_account.insert(
+            "local".into(),
+            zeroclaw_config::schema::TelegramAccountConfig {
+                enabled: true,
+                web_vault: Some("encrypted_file".into()),
+                voice_channel: Some("speech_to_speech.reserved".into()),
+                ..Default::default()
+            },
+        );
+        let map = build_channel_map(&config);
+        assert!(!map.contains_key("speech_to_speech.reserved"));
+        assert!(map.contains_key("speech_to_speech.independent"));
     }
 
     #[cfg(feature = "channel-voice-call")]

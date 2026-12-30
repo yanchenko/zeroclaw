@@ -61,7 +61,7 @@ native request must have its exact successful reply before the next request,
 and only one move-only local input prompt can be outstanding. The native owner
 continues receiving auth metadata while waiting; a queued auth change must be
 processed before submitting a credential, and any auth change during a prompt
-denies it. Other states (email, QR, registration, premium purchase) and failed
+denies it. Other states (email, QR in foreground/phone mode, registration, premium purchase) and failed
 requests are unsupported, fail closed with attempted exact Close and never
 retry automatically. The bootstrap checks cancellation and deadline.
 No default credentials or app identity copying.
@@ -169,9 +169,12 @@ cargo run --locked --features channel-telegram-account -- channel telegram-accou
 
 Add `--login` only to deliberately permit first-use phone/code/password
 authentication and create missing private state directories. The local
-terminal asks for application API hash and database encryption key on each
-start; authentication secrets are masked, not command-line arguments or
-persisted profile values. The operator explicitly trusts the library and its
+terminal asks for application API hash and database encryption key when no
+remembered record is available. An explicit `--remember-credentials` uses
+ZeroClaw’s existing encrypted local SecretStore; records are saved only
+after exact identity verification, reused without re-entry, and never grant
+Chat or Voice. Authentication secrets are masked, not command-line
+arguments or plaintext profile values. The operator explicitly trusts the library and its
 native dependencies. After verification, press G and approve the exact
 displayed owner to grant Chat, R to revoke, or Q to stop. Entering login
 credentials never grants Chat. The daemon and generic one-shot send do not
@@ -180,6 +183,92 @@ activate this account.
 This foreground command presently connects the real text host; actual
 tgcalls/provider media routing is a separate integrated verification stage
 and is not advertised as available from this command yet. The opt-in native
-calls package feature needs a separately verified local ABI2 shim. No
+calls package feature needs a separately verified local ABI3 scheduler shim. No
 runtime/account execution, combined distribution or license clearance is
 claimed by this source checkpoint.
+
+### Local web enrollment (experimental)
+
+The separate root feature `channel-telegram-account-web` includes the
+ordinary-account text wizard in the existing daemon's Integrations page:
+
+```sh
+cargo build --locked --no-default-features --features channel-telegram-account-web
+```
+
+Start the existing paired local daemon using its normal configuration.
+This is not a second foreground dispatcher. The web wizard is available
+only to an authenticated administrator on a direct loopback browser
+connection. Open, forwarded and relay connections are refused; state-changing
+requests require the same dashboard origin. A configured enabled agent is
+required. Native code is never uploaded through the dashboard: the wizard
+uses the existing local profile's configured library, or an installed
+`lib/libtdjson.dylib` (macOS) / `lib/libtdjson.so` under the configuration
+root. Confirm its SHA-256 and trusted native dependencies before load.
+
+For a new account, select the agent, enter the official application ID/hash
+once, and choose the private peer by an active public Telegram username.
+The server generates a random 32-byte database key, saves provisional
+credentials before opening the database, and presents the exact resulting
+self/peer/private-chat IDs for confirmation. A saved authorized session is
+reused without a login prompt. For first-time authorization, the default
+is TDLib's official QR login: scan it in a signed-in Telegram app under
+Settings → Devices → Link Desktop Device. Choose phone and verification
+code before Connect if QR is unavailable; TDLib does not support switching
+from its active QR confirmation state to a phone request. Restart the
+process after canceling an already started setup to try the other method.
+A requested two-step password is still collected locally. Native TDLib
+rotates QR links; only the latest locally encoded matrix reaches the
+paired, no-store web dashboard, and it is cleared when authorization
+changes or the attempt ends. Never share a login QR. No external QR service,
+contact list or message history is used. The registered Telegram application's
+API ID/hash remain required by TDLib for either login method; they are
+not the user's phone credentials.
+The same dedicated native owner thread remains alive through confirmation
+and transfer into the ordinary supervised channel registration on config reload.
+
+To import a foreground profile, use its existing alias and owner agent.
+Enter its original API hash and database key once; the verified numerical
+enrollment, account generation, database directory, receipt database and
+canonical history route remain unchanged. The wizard does not delete,
+reset or copy the Telegram database. An existing voice association is
+preserved but its standalone voice factory is suppressed: text consent
+does not enable calling.
+
+The ordinary account uses ZeroClaw's existing SecretStore, the same
+ChaCha20-Poly1305 encrypted local storage used for application API keys.
+The master key is the existing private configuration directory's
+`.secret_key`; no additional credential backend is introduced. The
+scope-bound encrypted record is written atomically with restrictive
+permissions in the private Telegram state directory. A foreground session
+that has already remembered its exact credentials can migrate that record
+without re-entering the hash or database key. This is same-user local file
+protection, not a hardware-backed guarantee. Configuration
+contains only the non-secret web-managed marker and public enrollment
+metadata, never the application hash, database key, login code or 2FA
+password.
+A new API hash/database key are not requested every process restart. If the
+existing Telegram session needs reauthentication, the local web prompts are
+presented using the saved application credentials. A changed library digest
+requires explicit trust and renewed owner confirmation; the protected
+credentials are reused and the old remembered grant is retired.
+
+The separate private-text checkbox authorizes only the exact verified owner,
+account, private chat and registered agent. Remembered consent requires both
+the protected enrollment record and a matching private positive grant marker;
+a new process still independently revalidates identity and current local
+operator authority and sets a fresh receive-time grant. Revocation first
+revokes the live actor, then removes the marker and clears the protected
+record. If neither durable write can be confirmed, the owner stops and the
+operation reports failure rather than claiming revocation was saved. Old
+pregrant messages are never replayed. Phone/code entry, native loading and
+voice permissions remain separate from text consent.
+
+The pinned TDLib wrapper claims one process-wide native loading lifetime.
+A failed/cancelled setup or stopped native owner requires an actual daemon
+process restart before another activation; an in-process reload is not a
+second native load. The saved session and provisional recovery credentials
+are retained. Voice permissions and call acceptance remain explicit
+separate controls; the web text wizard does not enable or auto-answer calls.
+The existing terminal workflow remains available for profiles that have not
+been migrated to the web-managed daemon.
