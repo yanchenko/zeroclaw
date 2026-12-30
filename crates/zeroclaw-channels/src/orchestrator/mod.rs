@@ -1213,6 +1213,9 @@ struct ConversationLaneRegistry {
     semaphore: Arc<tokio::sync::Semaphore>,
     agent_lifecycle: zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator,
     cancel: CancellationToken,
+    // The native account registration supplies a child of this generation.
+    // Only its exact admitted private text/voice receipts use that child.
+    native_cancel: Option<CancellationToken>,
     tasks: Arc<IngressTaskTracker>,
 }
 
@@ -1290,6 +1293,7 @@ impl ConversationLaneRegistry {
         semaphore: Arc<tokio::sync::Semaphore>,
         agent_lifecycle: zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator,
         cancel: CancellationToken,
+        native_cancel: Option<CancellationToken>,
     ) -> Arc<Self> {
         Arc::new(Self {
             lanes: std::sync::Mutex::new(HashMap::new()),
@@ -1297,8 +1301,25 @@ impl ConversationLaneRegistry {
             semaphore,
             agent_lifecycle,
             cancel,
+            native_cancel,
             tasks: IngressTaskTracker::new(),
         })
+    }
+
+    fn native_turn_cancel(&self, turn: &PendingTurn) -> Option<&CancellationToken> {
+        let receipt = turn.ingress_receipt.as_ref()?;
+        let kind = receipt.channel.name();
+        if matches!(kind, TELEGRAM_ACCOUNT_KIND | TELEGRAM_ACCOUNT_VOICE_KIND)
+            && receipt.message.channel == kind
+        {
+            self.native_cancel.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn turn_cancel(&self, turn: &PendingTurn) -> &CancellationToken {
+        self.native_turn_cancel(turn).unwrap_or(&self.cancel)
     }
 
     /// Append a turn to its conversation lane, starting the lane if idle.
@@ -1325,6 +1346,7 @@ impl ConversationLaneRegistry {
         // the same lane — the completion could then only be marked by a queue
         // position that never drains: a permanently wedged lane.
         if self.cancel.is_cancelled()
+            || self.turn_cancel(&turn).is_cancelled()
             || turn
                 .registration
                 .as_ref()
@@ -1402,10 +1424,12 @@ impl ConversationLaneRegistry {
     /// Process one post-hook turn. The caller awaits this task, so turns of
     /// one final conversation lane still run strictly one at a time.
     async fn process_turn(self: Arc<Self>, mut turn: Box<PendingTurn>) {
+        let turn_cancel = self.turn_cancel(&turn).clone();
         // `/stop` or a superseding message may have cancelled this turn
         // while it waited in the queue; drop it before it waits for a
         // predecessor or takes an execution permit.
         if self.cancel.is_cancelled()
+            || turn_cancel.is_cancelled()
             || turn
                 .registration
                 .as_ref()
@@ -1440,7 +1464,11 @@ impl ConversationLaneRegistry {
         // The execution permit is taken here and nowhere earlier: waiting
         // in a conversation-local queue must never consume the global
         // in-flight budget.
-        let permit = match Arc::clone(&self.semaphore).acquire_owned().await {
+        let permit = match tokio::select! {
+            biased;
+            () = turn_cancel.cancelled() => return,
+            permit = Arc::clone(&self.semaphore).acquire_owned() => permit,
+        } {
             Ok(permit) => permit,
             // The runtime is shutting down and no further turn can start.
             // The registration is released so nothing ever waits on a
@@ -1461,7 +1489,7 @@ impl ConversationLaneRegistry {
             }
             return;
         };
-        run_conversation_turn(*turn, permit, self.cancel.clone(), Arc::new(turn_lease)).await;
+        run_conversation_turn(*turn, permit, turn_cancel, Arc::new(turn_lease)).await;
     }
 
     fn reserve_turn(
@@ -1605,10 +1633,14 @@ async fn route_inbound_slot(
         },
     };
 
-    if turn
-        .registration
+    let scoped_native_cancel = lanes.native_turn_cancel(&turn).cloned();
+    if scoped_native_cancel
         .as_ref()
-        .is_some_and(|registration| registration.cancellation.is_cancelled())
+        .is_some_and(CancellationToken::is_cancelled)
+        || turn
+            .registration
+            .as_ref()
+            .is_some_and(|registration| registration.cancellation.is_cancelled())
     {
         if !lanes.cancel.is_cancelled()
             && let Some(receipt) = &turn.ingress_receipt
@@ -1654,7 +1686,18 @@ async fn route_inbound_slot(
             receipt.control_returned("authority_revoked").await;
             return;
         }
-        run_inbound_message_hook(&ctx, turn.msg).await
+        // A native transport can be revoked while a modifying hook is
+        // already awaiting work. Do not let that private hook outlive its
+        // receipt authority; ordinary hooks retain their existing lifecycle.
+        if let Some(cancel) = scoped_native_cancel.as_ref() {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                hooked = run_inbound_message_hook(&ctx, turn.msg) => hooked,
+            }
+        } else {
+            run_inbound_message_hook(&ctx, turn.msg).await
+        }
     };
     let Some(hooked) = hooked else {
         if let Some(receipt) = &turn.ingress_receipt {
@@ -12108,9 +12151,25 @@ async fn process_channel_message_body(
                 let precheck_future =
                     zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
                         .scope(cost_tracking_context.clone(), precheck_future);
-                match tokio::time::timeout(Duration::from_secs(precheck.timeout_secs), precheck_future)
-                    .await
-                {
+                let timed_precheck =
+                    tokio::time::timeout(Duration::from_secs(precheck.timeout_secs), precheck_future);
+                let precheck_result = if is_private_account_namespace(&msg.channel) {
+                    // A private native turn can lose its transport while the
+                    // reply-intent model is still awaiting an answer.
+                    tokio::select! {
+                        biased;
+                        () = cancellation_token.cancelled() => {
+                            return AssistantChannelOutcome::NoReply {
+                                kind: NoReplyKind::Informational,
+                                reason: None,
+                            };
+                        }
+                        result = timed_precheck => result,
+                    }
+                } else {
+                    timed_precheck.await
+                };
+                match precheck_result {
                     Ok(Ok((outcome, usage))) => {
                         ::zeroclaw_log::record!(
                             INFO,
@@ -14847,6 +14906,7 @@ async fn run_message_dispatch_loop(
         router,
         max_in_flight_messages,
         CancellationToken::new(),
+        None,
     )
     .await;
 }
@@ -14856,6 +14916,7 @@ async fn run_message_dispatch_loop_until_cancelled(
     router: AgentRouter,
     max_in_flight_messages: usize,
     cancel: CancellationToken,
+    native_cancel: Option<CancellationToken>,
 ) {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(max_in_flight_messages));
     let pending_budget = Arc::new(tokio::sync::Semaphore::new(GLOBAL_PENDING_TURN_LIMIT));
@@ -14875,6 +14936,7 @@ async fn run_message_dispatch_loop_until_cancelled(
         Arc::clone(&semaphore),
         router.agent_lifecycle.clone(),
         cancel.clone(),
+        native_cancel,
     );
     // Open debounce buckets, keyed by debounce key: the channel that feeds the
     // lane position reserved by the bucket's first message.
@@ -21488,7 +21550,14 @@ async fn start_channels_with_registration(
     // picker ack registrations are reclaimed.
     #[cfg(feature = "channel-telegram")]
     let _picker_ack_cleanup = ModelPickerAckCleanupGuard;
-    run_message_dispatch_loop_until_cancelled(rx, router, max_in_flight, cancel.clone()).await;
+    run_message_dispatch_loop_until_cancelled(
+        rx,
+        router,
+        max_in_flight,
+        cancel.clone(),
+        native_cancel.cloned(),
+    )
+    .await;
 
     for h in listener_handles {
         let _ = h.await;
@@ -33757,7 +33826,8 @@ api_key = "anthropic-key"
             }
             if lane_worker {
                 drop(lease);
-                let lanes = ConversationLaneRegistry::new(execution.clone(), lifecycle, generation);
+                let lanes =
+                    ConversationLaneRegistry::new(execution.clone(), lifecycle, generation, None);
                 lanes.process_turn(Box::new(turn)).await;
             } else {
                 run_conversation_turn(
@@ -46353,6 +46423,7 @@ api_key = "other-key"
                 router,
                 2,
                 dispatch_cancel,
+                None,
             ));
             tokio::time::timeout(Duration::from_secs(1), async {
                 while peak_in_flight.load(Ordering::SeqCst) < 2 {
@@ -52759,6 +52830,7 @@ api_key = "other-key"
             Arc::new(tokio::sync::Semaphore::new(4)),
             Default::default(),
             CancellationToken::new(),
+            None,
         );
         let budget = Arc::new(tokio::sync::Semaphore::new(4));
         let pending_work = Arc::clone(&budget).try_acquire_owned().unwrap();
@@ -52838,6 +52910,7 @@ api_key = "other-key"
             Arc::clone(&execution),
             lifecycle.clone(),
             CancellationToken::new(),
+            None,
         );
         let budget = Arc::new(tokio::sync::Semaphore::new(1));
         let msg = shared_topic_message("alice", "stale", "must not run");
@@ -57677,6 +57750,7 @@ api_key = "other-key"
             Arc::new(tokio::sync::Semaphore::new(1)),
             zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator::default(),
             CancellationToken::new(),
+            None,
         );
         let worker = zeroclaw_spawn::spawn!(Arc::clone(&lanes).process_turn(turn));
 
@@ -64554,6 +64628,7 @@ This is an example JSON object for profile settings."#;
             AgentRouter::single(ctx),
             1,
             dispatch_cancel,
+            None,
         ));
 
         // Keep the sender alive exactly as a listener/router does. Generation

@@ -1195,10 +1195,15 @@ async fn native_voice_stop_cancels_active_consult_without_stopping_ordinary_turn
     .await;
     let generation = CancellationToken::new();
     let native = generation.child_token();
-    voice.broker().set_cancel_token(native.clone());
     let (tx, mut pending) = tokio::sync::mpsc::channel(4);
-    let broker = voice.broker().clone();
-    let listener = ::zeroclaw_spawn::spawn!(async move { broker.listen(tx).await });
+    let listener = spawn_supervised_listener(
+        voice.broker().clone(),
+        Some(ALIAS.into()),
+        tx,
+        1,
+        1,
+        native.clone(),
+    );
     tokio::time::timeout(Duration::from_secs(2), async {
         while !voice.is_ready() {
             tokio::task::yield_now().await;
@@ -1251,7 +1256,7 @@ async fn native_voice_stop_cancels_active_consult_without_stopping_ordinary_turn
         .await
         .unwrap()
         .unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(2), listener)
+    tokio::time::timeout(Duration::from_secs(2), listener)
         .await
         .unwrap()
         .unwrap();
