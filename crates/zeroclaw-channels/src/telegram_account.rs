@@ -1144,6 +1144,7 @@ impl TelegramAccountChannel {
         }
         result
     }
+    #[cfg(any(test, feature = "test-util"))]
     pub async fn verify_identity(
         &self,
         ticket: IdentityTicket,
@@ -1198,7 +1199,8 @@ impl TelegramAccountChannel {
         }
         result
     }
-    /// Trusted local consent, independent from native identity verification.
+    /// Synthetic fixture consent; production uses exact native consent tickets.
+    #[cfg(any(test, feature = "test-util"))]
     pub async fn set_consent(&self, chat: bool, voice: bool) -> Result<()> {
         let mut guard = (!chat || !voice).then(|| StopOnDrop::new(self.worker.stop.clone()));
         let result = self
@@ -1790,8 +1792,8 @@ impl TelegramAccountChannel {
             .await
     }
 
-    /// Capture at the trusted receive boundary, before handing the update to
-    /// any backlog. Never recapture old raw messages after consent changes.
+    /// Synthetic fixture capture; native ingress requires a verified epoch.
+    #[cfg(any(test, feature = "test-util"))]
     pub async fn capture_receive_authority(&self) -> Result<ReceiveAuthority> {
         self.worker
             .call(|s| {
@@ -1806,7 +1808,8 @@ impl TelegramAccountChannel {
             })
             .await
     }
-    /// Dedicated native owner thread only. Never calls the async runtime.
+    /// Synthetic owner-thread fixture without a verified native epoch.
+    #[cfg(any(test, feature = "test-util"))]
     pub fn begin_selective_receive(&self) -> Result<SelectiveReceiveWindow> {
         self.begin_selective_receive_inner(None)
     }
@@ -1959,6 +1962,7 @@ impl TelegramAccountChannel {
             .await?;
         self.enqueue_prepared(msg).await
     }
+    #[cfg(any(test, feature = "test-util"))]
     async fn prepare(
         &self,
         captured: ReceiveAuthority,
@@ -2039,6 +2043,7 @@ impl TelegramAccountChannel {
             })
             .await
     }
+    #[cfg(any(test, feature = "test-util"))]
     pub async fn submit_text(
         &self,
         captured: ReceiveAuthority,
@@ -2214,6 +2219,7 @@ impl TelegramAccountChannel {
             })
             .await
     }
+    #[cfg(test)]
     pub async fn claim_outbound(&self, offer: OutboundText) -> Result<ClaimedOutboundText> {
         self.claim_outbound_inner(None, offer).await
     }
