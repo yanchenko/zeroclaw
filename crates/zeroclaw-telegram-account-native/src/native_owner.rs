@@ -603,14 +603,14 @@ impl NativeOwner {
                 anyhow::bail!("native account identity or authorization lost");
             }
             Decision::DocumentPermission(permission) => {
-                if let Some(batch) = self.verification.as_mut() {
-                    if batch.chat_requested {
-                        // No version orders an overlapping GetChat snapshot
-                        // against an intervening permission update. Deny
-                        // documents until a fresh post-verification update.
-                        batch.permission_changed_while_reading = true;
-                        batch.document_permission = None;
-                    }
+                if let Some(batch) = self.verification.as_mut()
+                    && batch.chat_requested
+                {
+                    // No version orders an overlapping verified chat snapshot
+                    // against an intervening permission update. Deny
+                    // documents until a fresh post-verification update.
+                    batch.permission_changed_while_reading = true;
+                    batch.document_permission = None;
                 }
                 if let Some(epoch) = self.verified {
                     self.runtime.block_on(
