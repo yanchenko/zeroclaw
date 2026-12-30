@@ -1177,6 +1177,35 @@ fn raw_checklist_fixture(date: u64, id: u64) -> serde_json::Value {
 }
 
 #[cfg(all(test, unix, feature = "native-calls"))]
+fn raw_live_attachment_fixtures(date: u64) -> Vec<(i32, serde_json::Value, &'static str)> {
+    let caption =
+        serde_json::json!({"@type":"formattedText","text":"private caption","entities":[]});
+    [
+        (30, serde_json::json!({
+            "@type":"messagePhoto","photo":{"@type":"photo","has_stickers":false,"sizes":[{"@type":"photoSize","photo":{"@type":"file","id":7,"local":{"path":"/private"}}}]},
+            "video":null,"caption":caption.clone(),"has_spoiler":false,"is_secret":false
+        }), "[Photo received; contents unavailable in this live session]"),
+        (31, serde_json::json!({
+            "@type":"messageDocument","document":{"@type":"document","file_name":"private.txt","document":{"@type":"file","id":9}},
+            "caption":caption.clone()
+        }), "[Document received; contents unavailable in this live session]"),
+        (32, serde_json::json!({
+            "@type":"messageAudio","audio":{"@type":"audio","title":"private audio","audio":{"@type":"file","id":10}},
+            "caption":caption.clone()
+        }), "[Audio file received; contents unavailable in this live session]"),
+        (33, serde_json::json!({
+            "@type":"messageVoiceNote","voice_note":{"@type":"voiceNote","voice":{"@type":"file","id":11}},
+            "caption":caption
+        }), "[Voice note received; contents unavailable in this live session]"),
+    ].into_iter().map(|(id, content, expected)| {
+        let mut raw = raw_fixture(date);
+        raw["message"]["id"] = id.into();
+        raw["message"]["content"] = content;
+        (id, raw, expected)
+    }).collect()
+}
+
+#[cfg(all(test, unix, feature = "native-calls"))]
 #[tokio::test]
 async fn active_native_sticker_and_checklist_reach_one_registered_gemini_session_only() {
     use crate::test_support::{Actor, now};
@@ -1257,7 +1286,7 @@ async fn active_native_sticker_and_checklist_reach_one_registered_gemini_session
     observe_audio(&endpoint, &sent, 9).await;
     let (_ingress, deliveries, forbidden_ordinary) = std::thread::spawn(move || {
         let date = now();
-        let capture = |raw: serde_json::Value, expected: &str| {
+        let capture = |raw: serde_json::Value, expected: &str, body_calls: usize| {
             let wire = raw.to_string();
             let source = RawFixture {
                 wire: &wire,
@@ -1269,7 +1298,7 @@ async fn active_native_sticker_and_checklist_reach_one_registered_gemini_session
             else {
                 panic!("supported metadata was not routed to live text")
             };
-            assert_eq!(source.body_calls.get(), 1);
+            assert_eq!(source.body_calls.get(), body_calls);
             assert_eq!(update.body, expected);
             (receipt, update)
         };
@@ -1281,12 +1310,19 @@ async fn active_native_sticker_and_checklist_reach_one_registered_gemini_session
             ),
             (raw_checklist_fixture(date, 20), checklist),
         ] {
-            let (receipt, update) = capture(raw, expected);
+            let (receipt, update) = capture(raw, expected, 1);
+            deliveries.push(ingress.offer(receipt, update).unwrap());
+        }
+        // Unsupported binary contents still truthfully report attachment
+        // arrival as a fixed metadata user turn on the capable live model.
+        for (_, raw, expected) in raw_live_attachment_fixtures(date) {
+            let (receipt, update) = capture(raw, expected, 0);
             deliveries.push(ingress.offer(receipt, update).unwrap());
         }
         let forbidden_ordinary = capture(
             raw_sticker_fixture(date, 21, "stickerFormatTgs", "🐱"),
             sticker,
+            1,
         );
         (ingress, deliveries, forbidden_ordinary)
     })
@@ -1311,12 +1347,16 @@ async fn active_native_sticker_and_checklist_reach_one_registered_gemini_session
     observe_audio(&endpoint, &sent, 10).await;
     {
         let frames = sent.lock().unwrap();
-        for expected in [sticker, checklist] {
+        for expected in [sticker, checklist].into_iter().chain(
+            raw_live_attachment_fixtures(0)
+                .into_iter()
+                .map(|(_, _, text)| text),
+        ) {
             let expected = wire::build_client_content(expected);
             assert_eq!(frames.iter().filter(|frame| **frame == expected).count(), 1);
         }
-        // Exactly these two user-role controls; no duplicate text turn or
-        // other provider frame exposing artwork/identity metadata.
+        // Exactly these six user-role controls; no duplicate text turn or
+        // other provider frame exposing artwork, caption or identity metadata.
         assert_eq!(
             frames
                 .iter()
@@ -1325,7 +1365,7 @@ async fn active_native_sticker_and_checklist_reach_one_registered_gemini_session
                         .is_ok_and(|value| value.get("client_content").is_some())
                 })
                 .count(),
-            2
+            6
         );
     }
     assert!(matches!(
@@ -1363,48 +1403,38 @@ async fn live_attachments_are_local_metadata_refusals_never_body_or_ordinary_dis
     let epoch = actor.epoch;
     let channel = actor.channel.clone();
     let notices = std::thread::spawn(move || {
-        let (_endpoint, _media, ingress) = route.admit_gemini_media_now(&lease).unwrap();
+        let (_endpoint, _media, permit) = route.admit_unsupported_media_now(&lease).unwrap();
+        let permit = permit.unwrap();
         let date = now();
-        let caption = serde_json::json!({"@type":"formattedText","text":"private caption","entities":[]});
+        let caption =
+            serde_json::json!({"@type":"formattedText","text":"private caption","entities":[]});
         let mut notices = Vec::new();
-        for (id, content) in [
-            (30, serde_json::json!({
-                "@type":"messagePhoto","photo":{"@type":"photo","has_stickers":false,"sizes":[{"@type":"photoSize","photo":{"@type":"file","id":7,"local":{"path":"/private"}}}]},
-                "video":null,"caption":caption.clone(),"has_spoiler":false,"is_secret":false
-            })),
-            (31, serde_json::json!({
-                "@type":"messageDocument","document":{"@type":"document","file_name":"private.txt","document":{"@type":"file","id":9}},
-                "caption":caption.clone()
-            })),
-            (32, serde_json::json!({
-                "@type":"messageAudio","audio":{"@type":"audio","title":"private audio","audio":{"@type":"file","id":10}},
-                "caption":caption.clone()
-            })),
-            (33, serde_json::json!({
-                "@type":"messageVoiceNote","voice_note":{"@type":"voiceNote","voice":{"@type":"file","id":11}},
-                "caption":caption.clone()
-            })),
-        ] {
-            let mut raw = raw_fixture(date);
-            raw["message"]["id"] = id.into();
-            raw["message"]["content"] = content;
+        for (id, mut raw, _) in raw_live_attachment_fixtures(date) {
             let wire = raw.to_string();
-            let source = RawFixture { wire: &wire, body_calls: std::cell::Cell::new(0) };
+            let source = RawFixture {
+                wire: &wire,
+                body_calls: std::cell::Cell::new(0),
+            };
             // Existing ordinary parsing remains strict; no new attachment
             // body/download capability is implied by live metadata refusal.
             assert!(source.header(ENROLLMENT, date, false).is_err());
-            let window = ingress.begin_receive(epoch).unwrap();
-            let LiveProjectedInput::Notice(notice) = capture_actor_live_input(
-                &source, &channel, window, date, true,
-            ).unwrap() else { panic!("attachment unexpectedly became live text") };
+            let window = permit.begin_receive(epoch).unwrap();
+            let LiveProjectedInput::Notice(notice) =
+                capture_actor_live_input(&source, &channel, window, date, false).unwrap()
+            else {
+                panic!("attachment unexpectedly became live text")
+            };
             assert_eq!(source.body_calls.get(), 0);
             notices.push((id, notice));
 
             raw["message"]["sender_id"]["user_id"] = 43.into();
             let wire = raw.to_string();
-            let source = RawFixture { wire: &wire, body_calls: std::cell::Cell::new(0) };
-            let window = ingress.begin_receive(epoch).unwrap();
-            assert!(capture_actor_live_input(&source, &channel, window, date, true).is_err());
+            let source = RawFixture {
+                wire: &wire,
+                body_calls: std::cell::Cell::new(0),
+            };
+            let window = permit.begin_receive(epoch).unwrap();
+            assert!(capture_actor_live_input(&source, &channel, window, date, false).is_err());
             assert_eq!(source.body_calls.get(), 0);
         }
         let mut malformed = raw_fixture(date);
@@ -1414,9 +1444,12 @@ async fn live_attachments_are_local_metadata_refusals_never_body_or_ordinary_dis
             "caption":caption.clone()
         });
         let wire = malformed.to_string();
-        let source = RawFixture { wire: &wire, body_calls: std::cell::Cell::new(0) };
-        let window = ingress.begin_receive(epoch).unwrap();
-        assert!(capture_actor_live_input(&source, &channel, window, date, true).is_err());
+        let source = RawFixture {
+            wire: &wire,
+            body_calls: std::cell::Cell::new(0),
+        };
+        let window = permit.begin_receive(epoch).unwrap();
+        assert!(capture_actor_live_input(&source, &channel, window, date, false).is_err());
         assert_eq!(source.body_calls.get(), 0);
         // Protected/secret media must not even create a local refusal.
         let mut secret = raw_fixture(date);
@@ -1426,12 +1459,17 @@ async fn live_attachments_are_local_metadata_refusals_never_body_or_ordinary_dis
             "video":null,"caption":caption,"has_spoiler":false,"is_secret":true
         });
         let wire = secret.to_string();
-        let source = RawFixture { wire: &wire, body_calls: std::cell::Cell::new(0) };
-        let window = ingress.begin_receive(epoch).unwrap();
-        assert!(capture_actor_live_input(&source, &channel, window, date, true).is_err());
+        let source = RawFixture {
+            wire: &wire,
+            body_calls: std::cell::Cell::new(0),
+        };
+        let window = permit.begin_receive(epoch).unwrap();
+        assert!(capture_actor_live_input(&source, &channel, window, date, false).is_err());
         assert_eq!(source.body_calls.get(), 0);
         notices
-    }).join().unwrap();
+    })
+    .join()
+    .unwrap();
     actor.channel.stop_native_call(authority).await.unwrap();
 
     for (id, notice) in notices {
