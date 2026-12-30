@@ -259,6 +259,10 @@ jobs:
               if voice_profile(('speech-to-speech', 'speech_to_speech', 'owned_gemini', 'owned_gpt', 'owned_grok', 'gpt-subscription', 'gpt_subscription', 'grok_subscription', 'voice', 'speech-session')): profiles.add('voice')
               if profile(('telegram-account', 'telegram_account', 'telegram_owner_gate')): profiles.add('account')
               if profile(('typing',)): profiles.add('typing')
+              if any(f in ('crates/zeroclaw-channels/src/telegram.rs', 'crates/zeroclaw-channels/src/telegram_sticker.rs') for f in files):
+                  profiles.add('telegram-bot')
+              if 'telegram-bot' in profiles and ('crates/zeroclaw-channels/src/telegram_sticker.rs' in files or 'telegram-sticker' in ref):
+                  profiles.add('telegram-stickers')
               if profile(('postgres',)): profiles.add('postgres')
           # Preserve native-calls checks for existing native PRs. A web-only
           # PR may carry the same manifest but does not require the ABI shim
@@ -283,7 +287,7 @@ jobs:
           if 'sop' in profiles:
               pkgs.update(('zeroclaw-config', 'zeroclaw-gateway'))
               special.update(('zeroclaw-config', 'zeroclaw-gateway', 'zeroclaw-runtime', 'zeroclaw-sop'))
-          if profiles & {'voice', 'account', 'typing'}:
+          if profiles & {'voice', 'account', 'typing', 'telegram-bot'}:
               pkgs.add('zeroclaw-channels')
               special.add('zeroclaw-channels')
           if 'postgres' in profiles:
@@ -465,6 +469,7 @@ jobs:
             if [[ "$pkg" == zeroclaw-channels ]]; then
               if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
               if has_profile account; then add_feature channel-telegram-account; fi
+              if has_profile telegram-bot; then enabled+=(channel-telegram); fi
             elif [[ "$pkg" == zeroclaw-memory ]] && has_profile postgres; then add_feature memory-postgres
             elif [[ "$pkg" == zeroclaw-telegram-account-native ]]; then
               add_feature native-projection
@@ -537,6 +542,12 @@ jobs:
                 fi
               fi
               if has_profile typing; then fast_test zeroclaw-channels --lib typing; fi
+              if has_profile telegram-stickers; then
+                fast_test zeroclaw-channels --lib telegram::tests::inbound_stickers_dispatch_metadata_without_file_download
+                fast_test zeroclaw-channels --lib telegram::tests::listen_notifies_only_unauthorized_update_with_processable_content
+              elif has_profile telegram-bot; then
+                fast_test zeroclaw-channels --lib telegram::tests::
+              fi
               if has_profile account; then
                 fast_test zeroclaw-channels --lib telegram_owner_gate::
                 if [[ -f crates/zeroclaw-channels/src/telegram_account.rs ]]; then fast_test zeroclaw-channels --lib telegram_account; fi
