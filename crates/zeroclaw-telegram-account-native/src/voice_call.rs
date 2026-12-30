@@ -687,7 +687,7 @@ impl VoiceTransport {
         }
         if active.engine.is_none() && active.accepted {
             if let Some(ready) = active.ready.take() {
-                match (self.factory)(ready, &active.lease) {
+                match self.factory.open(ready, &active.lease) {
                     Ok(mut engine) => {
                         while let Some(bytes) = active.early.pop_front() {
                             if engine.receive_signaling(&bytes).is_err() {
