@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use zeroclaw_api::channel::{
     Channel, ConversationCapabilityReadiness, PollRequest, PollVoteReply, SendMessage,
 };
@@ -141,8 +141,10 @@ impl Tool for PollTool {
     }
 
     fn description(&self) -> &str {
-        "Create a poll in a messaging channel. Channels that support native polls get a native poll card; the rest get a numbered text message with emoji reactions for voting. \
-On ACP channels that advertise elicitation.form, the tool blocks until the user picks and returns a JSON-encoded result string with keys `question`, `answer` (or `answers` for multi-select), and `channel`; otherwise it returns a human-readable confirmation string."
+        static DESCRIPTION: OnceLock<String> = OnceLock::new();
+        DESCRIPTION
+            .get_or_init(|| crate::i18n::get_required_tool_string("tool-poll-description"))
+            .as_str()
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -355,7 +357,19 @@ On ACP channels that advertise elicitation.form, the tool blocks until the user 
             }
         }
 
-        if channel.supports_native_polls() {
+        use ConversationCapabilityReadiness::{Available, Blocked, Unknown};
+        let readiness = channel.native_poll_readiness(&recipient_id).await;
+        if matches!(readiness, Some(Blocked | Unknown)) {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_tool_string(
+                    "tool-poll-readiness-unavailable",
+                )),
+            });
+        }
+        if readiness == Some(Available) || (readiness.is_none() && channel.supports_native_polls())
+        {
             let selectable_count = if multi_select {
                 u32::try_from(options.len()).unwrap_or(1)
             } else {

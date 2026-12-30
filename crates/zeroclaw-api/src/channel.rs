@@ -5,6 +5,21 @@ use tokio_util::sync::CancellationToken;
 
 use crate::media::MediaAttachment;
 
+/// On-demand evidence owned by the channel for one conversation. This is
+/// not a capability catalog or authorization to perform an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversationCapabilityReadiness {
+    /// Current adapter-owned evidence admits the capability for this exact
+    /// recipient. Delivery and remote permission are still checked at execution.
+    Available,
+    /// No native implementation for this recipient; ordinary text fallback is possible.
+    Unsupported,
+    /// The adapter cannot safely establish readiness.
+    Unknown,
+    /// The adapter knows the conversation or peer disallows the action.
+    Blocked,
+}
+
 /// Reserved `ChannelMessage.subject` prefix the git/forge channel uses to
 /// label SOP-ingress events. Routing is NOT keyed on this (see
 /// `ChannelMessage::internal_sop_event`); it exists so channels that fill
@@ -1337,6 +1352,16 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// polls keeps whatever fallback the caller already had.
     fn supports_native_polls(&self) -> bool {
         false
+    }
+
+    /// Optional exact-recipient evidence. None means the adapter has not
+    /// implemented this probe; existing legacy send_poll behavior remains.
+    /// Some(Unknown) is not a legacy capability and must not send or fall back.
+    async fn native_poll_readiness(
+        &self,
+        _recipient: &str,
+    ) -> Option<ConversationCapabilityReadiness> {
+        None
     }
 
     /// Whether `send` actually delivers a message OUTBOUND on this channel. Default

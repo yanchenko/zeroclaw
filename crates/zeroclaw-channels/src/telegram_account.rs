@@ -15,7 +15,10 @@ use tokio::sync::{Mutex, mpsc as async_mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::{
     attribution::{Attributable, ChannelKind, Role},
-    channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage},
+    channel::{
+        Channel, ChannelConversationScope, ChannelMessage, ConversationCapabilityReadiness,
+        SendMessage,
+    },
 };
 const KIND: &str = "telegram_account";
 const CAPACITY: usize = 8;
@@ -1130,6 +1133,30 @@ impl Channel for TelegramAccountChannel {
     }
     fn requires_individual_ingress(&self) -> bool {
         true
+    }
+
+    /// TDLib permits native polls in private chats only with bots or Saved
+    /// Messages; this adapter verifies a distinct ordinary private human.
+    async fn native_poll_readiness(
+        &self,
+        recipient: &str,
+    ) -> Option<ConversationCapabilityReadiness> {
+        use ConversationCapabilityReadiness::{Blocked, Unknown};
+        if recipient != self.owner_chat_id.to_string() {
+            return Some(Blocked);
+        }
+        Some(
+            self.worker
+                .call(|state| {
+                    Ok(if state.gate.capture().is_ok() {
+                        Blocked
+                    } else {
+                        Unknown
+                    })
+                })
+                .await
+                .unwrap_or(Unknown),
+        )
     }
     fn uses_cancel_token(&self) -> bool {
         true
