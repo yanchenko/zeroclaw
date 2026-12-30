@@ -2733,6 +2733,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_preoffer_actor_timeout_leaves_native_transport_available() {
+        for before_claim in [true, false] {
+            let dir = private_test_dir();
+            let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+            let (msg, listener) = bound_text(&channel, epoch).await;
+            let response = SendMessage::reply_to(&msg, "response");
+            let mut waiter = Box::pin(channel.send_final(&response));
+            assert!(matches!(
+                std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+                Poll::Pending
+            ));
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (offer, claim) = if before_claim {
+                (Some(offer), None)
+            } else {
+                (
+                    None,
+                    Some(channel.claim_outbound_for(epoch, offer).await.unwrap()),
+                )
+            };
+            // Park the actual actor, not the external native owner. Its
+            // preparation reply times out before the sole native handoff.
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
+            channel
+                .worker
+                .tx
+                .try_send(Box::new(move |_| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                }))
+                .unwrap();
+            tokio::time::timeout(COMMAND_TIMEOUT, entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(offer) = offer {
+                assert!(channel.claim_outbound_for(epoch, offer).await.is_err());
+            }
+            if let Some(claim) = claim {
+                assert!(channel.validate_native_claim(epoch, &claim).await.is_err());
+                assert!(claim.begin_native_handoff().is_err());
+                assert_eq!(
+                    channel
+                        .complete_native_claim(epoch, claim, SubmissionOutcome::Unknown)
+                        .await
+                        .unwrap(),
+                    SubmissionOutcome::Rejected
+                );
+            }
+            assert!(!channel.native_transport_is_sealed());
+            release_tx.send(()).unwrap();
+            assert!(waiter.await.is_err());
+            // No stale side effect and the same current Chat authority still
+            // answers another actual actor command.
+            channel.prepare_native_chat_consent().await.unwrap();
+            assert!(!channel.native_transport_is_sealed());
+            channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn account_database_exclusive_until_worker_closed() {
         let dir = private_test_dir();
         let db = dir.path().join("receipts.sqlite");
