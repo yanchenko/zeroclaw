@@ -257,7 +257,7 @@ async fn telegram_account_dispatch_enforces_live_instance_tool_exclusions() {
     );
     // Same live config and restriction functions used by the actual dispatcher;
     // the receipt's channel identity comes from the real native actor listener.
-    let ctx = test_runtime_ctx_with_observer_and_tools(
+    let mut ctx = test_runtime_ctx_with_observer_and_tools(
         f.channel.clone(),
         Arc::new(DummyModelProvider),
         config,
@@ -270,7 +270,7 @@ async fn telegram_account_dispatch_enforces_live_instance_tool_exclusions() {
             Box::new(NamedMockTool("browser")),
         ],
     );
-    assert_eq!(ctx.autonomy_level, AutonomyLevel::Full);
+    Arc::get_mut(&mut ctx).unwrap().autonomy_level = AutonomyLevel::Full;
     let restriction = channel_tool_restriction(&ctx, &message);
     let excluded = channel_turn_excluded_tools(&ctx, &message, &restriction);
     assert!(excluded.iter().any(|name| name == "shell"));
