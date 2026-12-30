@@ -3198,12 +3198,22 @@ mod tests {
         channel: &Arc<TelegramAccountChannel>,
         epoch: NativeIdentityEpoch,
     ) -> (NativeCallLease, NativeLiveReceivePermit, CancellationToken) {
+        accepted_live_receive_permit_for(channel, epoch, 7, -9).await
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    async fn accepted_live_receive_permit_for(
+        channel: &Arc<TelegramAccountChannel>,
+        epoch: NativeIdentityEpoch,
+        call_id: i32,
+        unique_id: i64,
+    ) -> (NativeCallLease, NativeLiveReceivePermit, CancellationToken) {
         let voice = channel.prepare_native_voice_consent().await.unwrap();
         channel.grant_native_voice_consent(voice).await.unwrap();
         let observation = channel.begin_native_call_observation(epoch).await.unwrap();
         assert!(
             channel
-                .record_native_incoming_call(observation, 42, 7, -9)
+                .record_native_incoming_call(observation, 42, call_id, unique_id)
                 .await
                 .unwrap()
         );
@@ -3230,6 +3240,34 @@ mod tests {
         })
         .join()
         .unwrap()
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn active_native_lease_check_never_waits_for_actor_and_rejects_old_generation() {
+        let dir = private_test_dir();
+        let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let (first, _, _) = accepted_live_receive_permit(&channel, epoch).await;
+        let release = park_worker_for_timeout(&channel).await;
+        // Current committed call remains locally checkable while the actor is
+        // genuinely unavailable; no new acceptance or secret projection.
+        assert!(first.check_current(epoch).is_ok());
+        release.send(()).unwrap();
+        channel.revoke_native_voice_consent().await.unwrap();
+        assert!(first.check_current(epoch).is_err());
+
+        let (replacement, _, _) = accepted_live_receive_permit_for(&channel, epoch, 8, -10).await;
+        assert_ne!(first.generation(), replacement.generation());
+        assert!(first.check_current(epoch).is_err());
+        assert!(replacement.check_current(epoch).is_ok());
+
+        // Sealing a parked actor must invalidate its exact lease immediately,
+        // even before OwnerGate Drop gets a chance to cancel the call.
+        let release = park_worker_for_timeout(&channel).await;
+        channel.seal_native_transport();
+        assert!(replacement.check_current(epoch).is_err());
+        release.send(()).unwrap();
+        channel.close().await.unwrap();
     }
 
     #[cfg(feature = "channel-speech-to-speech")]
