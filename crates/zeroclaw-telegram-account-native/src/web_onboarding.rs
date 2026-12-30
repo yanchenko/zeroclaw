@@ -149,7 +149,6 @@ async fn voice_binding(config: &Config, scope: &EnrollmentScope) -> Result<Voice
         gpt_subscription_voice::{GptSubscriptionExchange, direct_subscription_available},
     };
 
-    scope_matches(config, scope)?;
     ensure!(
         !(config.proxy.enabled && config.proxy.has_any_proxy_url())
             && direct_subscription_available(),
@@ -184,23 +183,44 @@ async fn voice_binding(_config: &Config, _scope: &EnrollmentScope) -> Result<Voi
     anyhow::bail!("Telegram GPT subscription voice not built")
 }
 
+/// The caller has validated the exact protected scope at the current
+/// configuration revision (or is performing an explicit full preflight).
+/// Recheck only the current durable marker and local account/profile here;
+/// an already-loaded native image does not need rehashing every poll.
+async fn inspect_voice_grant(
+    config: &Config,
+    scope: &EnrollmentScope,
+    config_dir: &Path,
+) -> (bool, Option<VoiceGrant>) {
+    let Some((vault, record, grant)) = (|| {
+        if self::config_dir(config).ok()? != config_dir {
+            return None;
+        }
+        let vault = Vault::open(config_dir, &scope.state_directory, &scope.alias).ok()?;
+        let record = vault.read().ok()?;
+        if record.scope != *scope {
+            return None;
+        }
+        let grant = vault.remembered_voice(&record)?;
+        Some((vault, record, grant))
+    })() else {
+        return (false, None);
+    };
+    let Ok(mut expected) = voice_binding(config, scope).await else {
+        return (true, None);
+    };
+    expected.nonce.clone_from(&grant.nonce);
+    let current = (expected == grant && vault.remembered_voice(&record).as_ref() == Some(&grant))
+        .then_some(grant);
+    (true, current)
+}
+
 async fn current_voice_grant(
     config: &Config,
     scope: &EnrollmentScope,
     config_dir: &Path,
 ) -> Option<VoiceGrant> {
-    if self::config_dir(config).ok()? != config_dir {
-        return None;
-    }
-    let vault = Vault::open(config_dir, &scope.state_directory, &scope.alias).ok()?;
-    let record = vault.read().ok()?;
-    if record.scope != *scope {
-        return None;
-    }
-    let grant = vault.remembered_voice(&record)?;
-    let mut expected = voice_binding(config, scope).await.ok()?;
-    expected.nonce.clone_from(&grant.nonce);
-    (expected == grant && vault.remembered_voice(&record).as_ref() == Some(&grant)).then_some(grant)
+    inspect_voice_grant(config, scope, config_dir).await.1
 }
 
 #[derive(Clone, Serialize)]
@@ -1460,6 +1480,10 @@ impl WebAccountController {
 
     async fn operator_current(&self, live: &zeroclaw_config::live::LiveConfigHandle) -> bool {
         let mut state = self.0.lock().await;
+        let monitor_voice = matches!(
+            state.phase,
+            "connected" | "needs_consent" | "needs_reverification"
+        );
         let Some(active) = state.active.as_mut() else {
             return false;
         };
@@ -1468,27 +1492,17 @@ impl WebAccountController {
             active.voice_allowed = false;
             return false;
         }
-        let revision = live.revision();
-        if active.operator_revision != Some(revision) {
-            let (config, revision) = live.snapshot_with_revision();
-            if !Self::recheck_active_scope(active, &config, revision).await {
-                state.phase = "restart_required";
-                return false;
-            }
+        let (config, revision) = live.snapshot_with_revision();
+        if !Self::recheck_active_scope(active, &config, revision).await {
+            state.phase = "restart_required";
+            return false;
         }
-        let has_voice_marker = Vault::open(
-            &active.config_dir,
-            &active.scope.state_directory,
-            &active.scope.alias,
-        )
-        .and_then(|vault| {
-            let record = vault.read()?;
-            Ok(vault.remembered_voice(&record).is_some())
-        })
-        .unwrap_or(false);
+        let (has_voice_marker, current) = if active.voice_allowed || monitor_voice {
+            inspect_voice_grant(&config, &active.scope, &active.config_dir).await
+        } else {
+            (false, None)
+        };
         if active.voice_allowed || has_voice_marker {
-            let (config, revision) = live.snapshot_with_revision();
-            let current = current_voice_grant(&config, &active.scope, &active.config_dir).await;
             if current.is_none()
                 || (active.voice_allowed && current != active.installed_voice_grant)
                 || live.revision() != revision
@@ -1646,6 +1660,7 @@ impl ManagedAccount {
         let active = state.active.as_mut()?;
         let scope = active.scope.clone();
         let root = active.config_dir.clone();
+        scope_matches(config, &scope).ok()?;
         let grant = current_voice_grant(config, &scope, &root).await?;
         let selected = grant.provider.clone()?;
         let account = grant.account_binding?;
@@ -1674,6 +1689,7 @@ impl ManagedAccount {
                         (live.clone(), scope.clone(), root.clone(), expected.clone());
                     Ok(move |offer| async move {
                         let (config, revision) = live.snapshot_with_revision();
+                        scope_matches(&config, &scope)?;
                         ensure!(
                             current_voice_grant(&config, &scope, &root).await.as_ref()
                                 == Some(&expected)
