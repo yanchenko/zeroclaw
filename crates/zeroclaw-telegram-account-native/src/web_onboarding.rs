@@ -20,7 +20,7 @@ use std::{
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_channels::{orchestrator::NativeAccountRegistration, telegram_account::AccountEnrollment};
-use zeroclaw_config::{providers::SpeechToSpeechProviderRef, schema::{Config, TelegramAccountConfig}};
+use zeroclaw_config::{live::{ConfigRevision, LiveConfigHandle}, providers::SpeechToSpeechProviderRef, schema::{Config, TelegramAccountConfig}};
 use zeroize::Zeroizing;
 
 fn nonce() -> Result<String> {
@@ -304,6 +304,7 @@ struct Draft {
     operator: String,
     owner_username: String,
     plan: SetupPlan,
+    config_revision: Option<ConfigRevision>,
     api_id: i32,
     api_hash: Zeroizing<String>,
     database_key: Zeroizing<Vec<u8>>,
@@ -350,31 +351,100 @@ impl WebAccountController {
     pub fn preview(&self, config: &Config, alias: &str, agent: &str) -> Result<SetupPreview> {
         Ok(plan(config, alias, agent)?.preview)
     }
-    /// Only the exact current controller owner sees enrollment or prompts.
-    pub async fn status(&self, config: &Config, operator: &str) -> SetupStatus {
-        let mut state = self.0.lock().await;
-        if state.phase == "confirm_owner"
-            && state.draft.as_ref().is_some_and(|draft| {
-                draft.candidate.as_ref().is_some_and(|candidate| !candidate.is_current())
-            })
-        {
+    /// Retire a draft if its exact owner/configuration binding is no longer
+    /// valid. A successful confirmation changes the shape of config itself,
+    /// so the published protected scope is the sole valid handoff on close.
+    fn recheck_draft(
+        state: &mut State,
+        config: &Config,
+        revision: ConfigRevision,
+        generation_closed: bool,
+    ) {
+        let phase = state.phase;
+        let Some(draft) = state.draft.as_mut() else { return; };
+        let candidate_expired = matches!(phase, "confirm_owner" | "starting")
+            && draft.candidate.as_ref().is_some_and(|candidate| !candidate.is_current());
+        let stale = if candidate_expired || !operator_still_allowed(config, &draft.operator) {
+            true
+        } else if generation_closed || draft.config_revision != Some(revision) {
+            let published = phase == "starting" && draft.record.as_ref()
+                .is_some_and(|record| scope_matches(config, &record.scope).is_ok());
+            let previous = !generation_closed && plan(config, &draft.plan.preview.alias, &draft.plan.preview.agent)
+                .is_ok_and(|current| draft.plan.same_binding(&current));
+            !published && !previous
+        } else {
+            false
+        };
+        if stale {
             if let Some(draft) = state.draft.take() {
                 draft.cancel.cancel();
-            }
-            state.phase = "restart_required";
-        }
-        if state.draft.as_ref().is_some_and(|draft| {
-            !operator_still_allowed(config, &draft.operator)
-        }) {
-            if let Some(draft) = state.draft.take() {
                 if let Some(record) = draft.record.as_ref() {
                     let _ = revoke_remembered(&draft.plan.config_dir, &record.scope);
                     let _ = revoke_remembered_voice(&draft.plan.config_dir, &record.scope);
                 }
-                draft.cancel.cancel();
             }
             state.phase = "restart_required";
+        } else {
+            draft.config_revision = Some(revision);
         }
+    }
+
+    async fn recheck_active_scope(
+        active: &mut Active,
+        config: &Config,
+        revision: ConfigRevision,
+    ) -> bool {
+        if active.operator_revision != Some(revision) {
+            if scope_matches(config, &active.scope).is_err() {
+                // Chat must not survive a changed owner/account/provider/path,
+                // even when no Voice grant was ever present.
+                let _ = active.control.revoke_chat_consent().await;
+                let _ = revoke_remembered(&active.config_dir, &active.scope);
+                let _ = revoke_remembered_voice(&active.config_dir, &active.scope);
+                active.chat_allowed = false;
+                active.pending = None;
+                active.qr = None;
+                active.control.stop();
+                return false;
+            }
+            active.operator_revision = Some(revision);
+        }
+        true
+    }
+
+    /// The exact setup owns a publication subscription, independent of HTTP
+    /// polling and native prompt callbacks. No timer or second native owner.
+    async fn watch_draft(
+        self,
+        live: LiveConfigHandle,
+        setup_id: String,
+        cancel: CancellationToken,
+        mut revision: ConfigRevision,
+    ) {
+        loop {
+            let change = tokio::select! {
+                _ = cancel.cancelled() => return,
+                change = live.changed_since(revision) => change,
+            };
+            let mut state = self.0.lock().await;
+            if !state.draft.as_ref().is_some_and(|draft| draft.setup_id == setup_id) {
+                return;
+            }
+            let (config, current) = live.snapshot_with_revision();
+            Self::recheck_draft(&mut state, &config, current, change.is_none());
+            if change.is_none() || state.draft.is_none() {
+                return;
+            }
+            revision = current;
+        }
+    }
+
+    /// Only the exact current controller owner sees enrollment or prompts.
+    pub async fn status(&self, live: &LiveConfigHandle, operator: &str) -> SetupStatus {
+        let mut state = self.0.lock().await;
+        let (config, revision) = live.snapshot_with_revision();
+        let config = &config;
+        Self::recheck_draft(&mut state, config, revision, false);
         if !operator_still_allowed(config, operator) {
             return empty_status("unavailable");
         }
@@ -407,7 +477,8 @@ impl WebAccountController {
             if active.scope.operator != operator {
                 return empty_status("unavailable");
             }
-            if config.telegram_account_web_profile(&active.scope.alias, &active.scope.agent).is_err() {
+            if !Self::recheck_active_scope(active, config, revision).await {
+                state.phase = "restart_required";
                 return empty_status("unavailable");
             }
             let mut phase = phase;
@@ -455,8 +526,10 @@ impl WebAccountController {
         }
         empty_status(phase)
     }
-    pub async fn begin(&self, config: &Config, form: BeginEnrollment) -> Result<()> {
+    pub async fn begin(&self, live: &LiveConfigHandle, form: BeginEnrollment) -> Result<()> {
         let mut state = self.0.lock().await;
+        let (config, revision) = live.snapshot_with_revision();
+        let config = &config;
         ensure!(
             !state.native_claimed && state.draft.is_none() && state.active.is_none(),
             "Telegram owner already active or restart required"
@@ -635,6 +708,7 @@ impl WebAccountController {
             operator: form.operator,
             owner_username: form.owner_username,
             plan,
+            config_revision: Some(revision),
             api_id: form.api_id,
             api_hash,
             database_key: key,
@@ -645,6 +719,11 @@ impl WebAccountController {
             candidate: None,
             record: None,
         });
+        // The live publication observer owns stale-scope cancellation even
+        // if the browser disconnects or scans a QR without a prompt callback.
+        tokio::spawn(self.clone().watch_draft(
+            live.clone(), task_id.clone(), task_cancel.clone(), revision,
+        ));
         // This task is intentionally retained if the HTTP request disconnects;
         // the local setup ID, cancellation and native input deadlines own it.
         tokio::spawn(async move {
@@ -694,6 +773,7 @@ impl WebAccountController {
                     state.phase = "confirm_owner";
                 }
                 _ => {
+                    draft.cancel.cancel();
                     state.draft = None;
                     state.phase = "restart_required";
                 }
@@ -1058,20 +1138,12 @@ impl WebAccountController {
             return false;
         }
         let revision = live.revision();
-        if active.operator_revision.as_ref() != Some(&revision) {
+        if active.operator_revision != Some(revision) {
             let (config, revision) = live.snapshot_with_revision();
-            if scope_matches(&config, &active.scope).is_err() {
-                // Chat must not survive a changed owner/account/provider/path,
-                // even when no Voice grant was ever present.
-                let _ = active.control.revoke_chat_consent().await;
-                let _ = revoke_remembered(&active.config_dir, &active.scope);
-                let _ = revoke_remembered_voice(&active.config_dir, &active.scope);
-                active.chat_allowed = false;
-                active.control.stop();
+            if !Self::recheck_active_scope(active, &config, revision).await {
                 state.phase = "restart_required";
                 return false;
             }
-            active.operator_revision = Some(revision);
         }
         if active.chat_allowed {
             let current = Vault::open(&active.config_dir, &active.scope.state_directory, &active.scope.alias)
@@ -1313,6 +1385,7 @@ mod tests {
                 operator: "shared-operator".into(),
                 owner_username: "fixture_owner".into(),
                 plan,
+                config_revision: None,
                 api_id: 1,
                 api_hash: Zeroizing::new("synthetic-fixture-secret".into()),
                 database_key: Zeroizing::new(vec![7; 32]),
@@ -1365,10 +1438,10 @@ mod tests {
         let (prompt, receiver) =
             super::super::authenticated_bootstrap::test_login_prompt(LoginPromptKind::Code);
         tx.send(prompt).await.unwrap();
-        let own = controller.status(&cfg, "shared-operator").await;
+        let own = controller.status(&zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(), "shared-operator").await;
         assert_eq!(own.prompt, Some("code"));
         let id = own.prompt_id.unwrap();
-        let other = controller.status(&cfg, "other-operator").await;
+        let other = controller.status(&zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(), "other-operator").await;
         assert!(other.prompt_id.is_none() && other.candidate.is_none());
         assert!(controller.answer(&cfg, "other-operator", "setup-fixture", &id, Zeroizing::new("test".into())).await.is_err());
         assert!(controller.answer(&cfg, "shared-operator", "wrong", &id, Zeroizing::new("test".into())).await.is_err());
@@ -1378,7 +1451,7 @@ mod tests {
         assert!(controller.cancel("shared-operator", "wrong").await.is_err());
         controller.cancel("shared-operator", "setup-fixture").await.unwrap();
         assert!(cancel.is_cancelled());
-        assert_eq!(controller.status(&cfg, "shared-operator").await.phase, "restart_required");
+        assert_eq!(controller.status(&zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(), "shared-operator").await.phase, "restart_required");
         assert!(controller.cancel("shared-operator", "setup-fixture").await.is_err());
     }
 
@@ -1483,12 +1556,12 @@ mod tests {
             login_method: LoginMethod::Qr,
         };
         let controller = WebAccountController::default();
-        assert!(controller.begin(&cfg, form()).await.is_err());
+        assert!(controller.begin(&zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(), form()).await.is_err());
         assert!(!controller.0.lock().await.native_claimed);
         pending.operator = "shared-operator".into();
         pending.voice_provider = Some(SpeechToSpeechProviderRef::new("gpt_live.other"));
         vault.write_pending(&pending).unwrap();
-        assert!(controller.begin(&cfg, form()).await.is_err());
+        assert!(controller.begin(&zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(), form()).await.is_err());
         assert!(!controller.0.lock().await.native_claimed);
         // Never call begin with the correct pending scope: that would reach
         // the native loading boundary, which this offline fixture cannot prove.
@@ -1528,7 +1601,7 @@ mod tests {
         let managed = controller.claim(&committed, CancellationToken::new()).await.unwrap().unwrap();
         assert!(!controller.has_claim_candidate(&committed).await);
         assert!(controller.claim(&committed, CancellationToken::new()).await.unwrap().is_none());
-        assert!(controller.status(&committed, "other-operator").await.candidate.is_none());
+        assert!(controller.status(&zeroclaw_config::live::LiveConfig::new(committed.clone()).handle(), "other-operator").await.candidate.is_none());
         drop(managed);
     }
 
@@ -1564,11 +1637,11 @@ mod tests {
             });
         }
         controller.restore_consent(&live.handle()).await.unwrap();
-        assert!(controller.status(&cfg, "shared-operator").await.chat_allowed);
+        assert!(controller.status(&live.handle(), "shared-operator").await.chat_allowed);
         assert!(channel.begin_native_call_observation(epoch).await.is_err());
         vault.revoke_record(&scope).unwrap();
         assert!(controller.operator_current(&live.handle()).await);
-        assert!(!controller.status(&cfg, "shared-operator").await.chat_allowed);
+        assert!(!controller.status(&live.handle(), "shared-operator").await.chat_allowed);
         controller.set_chat(&cfg, "shared-operator", true).await.unwrap();
         let mut changed = cfg.clone();
         changed.channels.telegram_account.get_mut("private").unwrap().owner_id = 43;
