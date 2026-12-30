@@ -4,7 +4,9 @@
 
 use super::approval_gate::{ApprovalGateOutcome, gate_tool_approval};
 use super::context::TurnCtx;
-use super::delivery_defaults::maybe_inject_channel_delivery_defaults;
+use super::delivery_defaults::{
+    bind_conversation_poll_route, maybe_inject_channel_delivery_defaults,
+};
 use super::events::{
     ProgressEvent, StreamDelta, emit_tool_call_pair, emit_tool_call_pending, emit_tool_result,
     send_progress,
@@ -319,6 +321,36 @@ pub(crate) async fn prepare_tool_calls(
                     tool_args = args;
                 }
             }
+        }
+
+        // Bind after modifying hooks, before defaults, approval or dispatch:
+        // neither a model nor a rewritten call can choose another Telegram
+        // recipient for a conversational poll.
+        if let Err(reason) = bind_conversation_poll_route(
+            &tool_name,
+            &mut tool_args,
+            ctx.channel_name,
+            ctx.channel_alias,
+            ctx.channel_reply_target,
+        ) {
+            let outcome = ToolExecutionOutcome {
+                output: crate::i18n::get_required_cli_string(reason),
+                attachments: Vec::new(),
+                success: false,
+                error_reason: Some(reason.into()),
+                duration: Duration::ZERO,
+                receipt: None,
+                output_data: None,
+            };
+            record_undispatchable_tool_call(ctx, &tool_name, &outcome, iteration).await;
+            if let Some(hook_context) = hook_context.as_ref() {
+                abandon_prepared_context(ctx, hook_context, &tool_name).await;
+            }
+            if let Some(tx) = ctx.event_tx {
+                emit_tool_call_pair(tx, call, &outcome).await;
+            }
+            ordered_results[idx] = Some((tool_name.clone(), call.tool_call_id.clone(), outcome));
+            continue;
         }
 
         maybe_inject_channel_delivery_defaults(

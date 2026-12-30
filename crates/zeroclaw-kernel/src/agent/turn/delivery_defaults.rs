@@ -52,6 +52,47 @@ pub(crate) fn maybe_inject_originating_channel(
     }
 }
 
+/// Bind a conversational Telegram poll to the host-owned exact channel
+/// instance and reply target. An explicit conflicting model or hook target
+/// is denied, never silently retargeted. Non-Telegram delivery is unchanged.
+pub(crate) fn bind_conversation_poll_route(
+    tool_name: &str,
+    tool_args: &mut serde_json::Value,
+    channel_name: &str,
+    channel_alias: Option<&str>,
+    channel_reply_target: Option<&str>,
+) -> Result<(), &'static str> {
+    if tool_name != "poll" || !matches!(channel_name, "telegram" | "telegram_account") {
+        return Ok(());
+    }
+    let target = channel_reply_target
+        .filter(|value| !value.is_empty() && *value == value.trim())
+        .ok_or("turn-poll-route-unavailable")?;
+    let alias = channel_alias
+        .filter(|value| zeroclaw_config::helpers::validate_alias_key(value).is_ok())
+        .ok_or("turn-poll-account-unavailable")?;
+    let exact = format!("{channel_name}.{alias}");
+    let args = tool_args
+        .as_object_mut()
+        .ok_or("turn-poll-invalid-arguments")?;
+    for (key, expected) in [("channel", exact.as_str()), ("recipient", target)] {
+        match args.get(key) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(value))
+                if value.trim().is_empty()
+                    || value.trim() == expected
+                    || (key == "channel" && value.trim() == channel_name) => {}
+            _ => return Err("turn-poll-cross-route-refused"),
+        }
+    }
+    args.insert("channel".into(), serde_json::Value::String(exact));
+    args.insert(
+        "recipient".into(),
+        serde_json::Value::String(target.to_owned()),
+    );
+    Ok(())
+}
+
 pub(crate) fn maybe_inject_channel_delivery_defaults(
     tool_name: &str,
     tool_args: &mut serde_json::Value,

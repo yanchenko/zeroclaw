@@ -2243,3 +2243,9 @@ service-control-active-turn-refused = Service stop, restart, or uninstall was no
 # Durable transcript recovery record only; hydration does not send a message or
 # automatically replay tools. The preceding durable user row owns the request.
 channel-runtime-interrupted-request = [Request interrupted before a final result was recorded. Your preceding request is preserved. Some actions may already have completed; their outcomes are unverified here. Ask to continue from that request, first checking current state and operation receipts before repeating any external action. No automatic retry was started.]
+
+
+turn-poll-route-unavailable = Current Telegram conversation route is unavailable.
+turn-poll-account-unavailable = Current Telegram conversation account is unavailable.
+turn-poll-invalid-arguments = Invalid Telegram poll arguments.
+turn-poll-cross-route-refused = Telegram poll must target the exact current conversation.
