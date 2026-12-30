@@ -1,10 +1,7 @@
 name: Fork Rust validation
 on:
-  workflow_run:
-    workflows: [Validate PR title]
-    types: [completed]
   pull_request_target:
-    types: [ready_for_review, converted_to_draft]
+    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
       pr:
@@ -18,11 +15,11 @@ on:
         type: boolean
 permissions: {}
 concurrency:
-  group: fork-rust-${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha || inputs.pr }}
+  group: fork-rust-pr-${{ github.event.pull_request.number || inputs.pr }}
   cancel-in-progress: false
 jobs:
   resolve:
-    if: github.repository == 'yanchenko/zeroclaw' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository) || (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))
+    if: github.repository == 'yanchenko/zeroclaw' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -57,38 +54,36 @@ jobs:
               return isinstance(value, str) and re.fullmatch('[0-9a-f]{40}', value)
           def own(p):
               return p['state'] == 'open' and p['base']['repo']['full_name'] == repo and (p['head'].get('repo') or {}).get('full_name') == repo
-          expected = expected_base = None
+          expected = expected_base = expected_draft = None
           force_full = False
-          run = event.get('workflow_run')
-          if run:
-              assert run['event'] == 'pull_request' and run['head_repository']['full_name'] == repo
-              expected = run['head_sha']
-              assert hexsha(expected)
-              numbers = {p['number'] for p in run.get('pull_requests', [])}
-              if not numbers:
-                  numbers = {p['number'] for page in pages(f'repos/{repo}/commits/{expected}/pulls?per_page=100') for p in page}
-          elif os.environ['GITHUB_EVENT_NAME'] == 'pull_request_target':
-              assert event['action'] in ('ready_for_review', 'converted_to_draft')
-              p = event['pull_request']
-              assert own(p)
-              expected = p['head']['sha']
-              expected_base = p['base']['sha']
-              assert hexsha(expected) and hexsha(expected_base)
-              numbers = {p['number']}
+          event_name = os.environ['GITHUB_EVENT_NAME']
+          if event_name == 'pull_request_target':
+              assert event['action'] in ('opened', 'reopened', 'synchronize', 'edited', 'ready_for_review', 'converted_to_draft')
+              source = event['pull_request']
+              assert own(source), 'External or closed PR event'
+              pr = source['number']
+              assert type(pr) is int and pr > 0
+              expected, expected_base, expected_draft = source['head']['sha'], source['base']['sha'], source['draft']
+              assert hexsha(expected) and hexsha(expected_base) and type(expected_draft) is bool
           else:
+              assert event_name == 'workflow_dispatch'
               raw = event['inputs']['pr']
               assert re.fullmatch('[1-9][0-9]{0,8}', raw)
-              numbers = {int(raw)}
+              pr = int(raw)
               flag = event['inputs'].get('full', 'false')
               assert flag in (True, False, 'true', 'false')
               force_full = flag in (True, 'true')
-          matches = []
-          for n in sorted(numbers):
-              p = api(f'repos/{repo}/pulls/{n}')
-              if own(p) and (expected is None or p['head']['sha'] == expected) and (expected_base is None or p['base']['sha'] == expected_base):
-                  matches.append(p)
-          assert len(matches) == 1, 'No unique current own-fork PR at trigger SHA; dispatch explicitly by PR number'
-          p = matches[0]
+          # Read the named PR directly. Never scan commit-to-PR associations:
+          # unrelated stacked PRs can share commits. Retry only briefly for API lag.
+          for attempt in range(3):
+              p = api(f'repos/{repo}/pulls/{pr}')
+              assert own(p) and p['number'] == pr, 'Not an open same-repository PR'
+              if expected is None or (p['head']['sha'] == expected and p['base']['sha'] == expected_base and p['draft'] == expected_draft):
+                  break
+              if attempt < 2:
+                  time.sleep(2)
+          else:
+              raise RuntimeError(f'PR #{pr} no longer matches event head/base/draft: expected {expected}/{expected_base}/{expected_draft}, current {p["head"]["sha"]}/{p["base"]["sha"]}/{p["draft"]}')
           pr, sha, base, draft = p['number'], p['head']['sha'], p['base']['sha'], p['draft']
           assert hexsha(sha) and hexsha(base) and type(draft) is bool
           tier = 'full' if force_full or not draft else 'fast'
