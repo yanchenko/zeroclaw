@@ -1516,6 +1516,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn typing_only_handoffs_current_bound_owner_activity() {
+        for revoke in [false, true] {
+            let dir = private_test_dir();
+            let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+            assert!(channel.start_typing("99").await.is_err());
+            channel.start_typing("42").await.unwrap();
+            assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+
+            let (tx, mut rx) = async_mpsc::channel(1);
+            let worker = channel.clone();
+            let listener = ::zeroclaw_spawn::spawn!(async move { worker.listen(tx).await });
+            let (receipt, update) = capture(&channel, epoch, "fixture".into());
+            channel
+                .submit_selective_text(receipt, update)
+                .await
+                .unwrap();
+            let msg = tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(channel.admit_inbound(&msg).await.unwrap());
+            channel.start_typing("42").await.unwrap();
+            assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+            let projection = ChannelMessage {
+                content: String::new(),
+                platform_sender_id: None,
+                ..msg
+            };
+            channel
+                .inbound_runtime_bound(&projection, "agent", "history")
+                .await
+                .unwrap();
+
+            // An unsent start may be cancelled; repeated updates coalesce.
+            channel.start_typing("42").await.unwrap();
+            channel.stop_typing("42").await.unwrap();
+            assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+            channel.start_typing("42").await.unwrap();
+            channel.start_typing("42").await.unwrap();
+            assert_eq!(
+                channel.claim_native_typing(epoch).await.unwrap(),
+                Some(true)
+            );
+            assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+            channel.stop_typing("42").await.unwrap();
+            channel.stop_typing("42").await.unwrap();
+            assert_eq!(
+                channel.claim_native_typing(epoch).await.unwrap(),
+                Some(false)
+            );
+            assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+
+            channel.start_typing("42").await.unwrap();
+            if revoke {
+                channel.revoke_native_chat_consent().await.unwrap();
+                grant(&channel).await;
+            } else {
+                channel.inbound_returned(&projection).await.unwrap();
+            }
+            assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+            channel.stop_typing("42").await.unwrap();
+            assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+            channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn account_oversized_typed_update_refused_before_actor_queue() {
         let dir = private_test_dir();
         let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;

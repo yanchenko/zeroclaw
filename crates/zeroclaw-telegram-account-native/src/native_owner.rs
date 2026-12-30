@@ -637,6 +637,27 @@ pub(super) fn close_exact_native(native: &mut Native, client_id: ClientId) -> Sh
     }
 }
 #[cfg(test)]
+#[test]
+fn typing_request_uses_only_enrolled_chat_and_typed_activity() {
+    let enrollment = AccountEnrollment {
+        account_generation: 1,
+        self_id: 11,
+        owner_id: 42,
+        owner_chat_id: 42,
+    };
+    let start = serde_json::to_value(typing_request(enrollment, true).unwrap()).unwrap();
+    let stop = serde_json::to_value(typing_request(enrollment, false).unwrap()).unwrap();
+    assert_eq!(start["@type"], "sendChatAction");
+    assert_eq!(start["chat_id"], 42);
+    assert_eq!(start["action"]["@type"], "chatActionTyping");
+    assert!(start["topic_id"].is_null());
+    assert_eq!(start["business_connection_id"], "");
+    assert_eq!(stop["@type"], "sendChatAction");
+    assert_eq!(stop["chat_id"], 42);
+    assert!(stop["action"].is_null());
+}
+
+#[cfg(test)]
 mod scheduling_tests {
     use super::*;
     use std::{cell::Cell, collections::VecDeque};
