@@ -3,7 +3,7 @@ use super::{
     PreparedSend, capture_projected_text, format_owner_content, id,
     identity::{
         ChatMeta, UserMeta,
-        updates::{IdentityEvent, classify},
+        updates::{IdentityEvent, authorization_kind, classify},
     },
     owner_text_content,
     selective::{
@@ -647,7 +647,7 @@ impl NativeOwner {
             .and_then(|_| runtime.block_on(channel.invalidate_identity()));
         if let Err(error) = validated {
             channel.seal_native_transport();
-            let _ = close_exact_native(&mut native, client, enrollment);
+            let _ = close_exact_native(&mut native, client);
             return Err(error);
         }
         let media_offers = match runtime.block_on(channel.take_native_media_receiver()) {
@@ -1671,14 +1671,10 @@ impl NativeOwner {
         if self.closed {
             return ShutdownStatus::AlreadyClosed;
         }
-        close_exact_native(&mut self.native, self.client, self.enrollment)
+        close_exact_native(&mut self.native, self.client)
     }
 }
-pub(super) fn close_exact_native(
-    native: &mut Native,
-    client_id: ClientId,
-    enrollment: AccountEnrollment,
-) -> ShutdownStatus {
+pub(super) fn close_exact_native(native: &mut Native, client_id: ClientId) -> ShutdownStatus {
     let Some(deadline) = Instant::now().checked_add(SHUTDOWN_TIMEOUT) else {
         return ShutdownStatus::Unknown;
     };
@@ -1710,7 +1706,7 @@ pub(super) fn close_exact_native(
                 ProjectedEvent::Update { client, update }
                     if client == client_id
                         && update.kind() == "updateAuthorizationState"
-                        && classify(&update, enrollment)? == IdentityEvent::Closed =>
+                        && authorization_kind(&update)? == "authorizationStateClosed" =>
                 {
                     tracker.closed();
                 }

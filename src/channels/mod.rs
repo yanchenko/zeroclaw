@@ -30,7 +30,17 @@ pub async fn handle_command(command: crate::ChannelCommands, config: &Config) ->
             alias,
             login,
             trust_native_library,
-        } => telegram_account::run(config, &alias, login, trust_native_library).await,
+            remember_credentials,
+        } => {
+            telegram_account::run(
+                config,
+                &alias,
+                login,
+                trust_native_library,
+                remember_credentials,
+            )
+            .await
+        }
         crate::ChannelCommands::Start => {
             anyhow::bail!("Start must be handled in main.rs (requires async runtime)")
         }

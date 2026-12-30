@@ -11,6 +11,8 @@ publish = false
 [features]
 default = ["native-projection"]
 native-projection = ["tdlib-native/native", "dep:tokio", "dep:tokio-util", "dep:zeroclaw-config", "dep:base64", "dep:zeroize", "dep:zeroclaw-log"]
+remember-credentials = ["native-projection", "dep:getrandom", "dep:sha2", "dep:tempfile"]
+web-onboarding = ["remember-credentials", "dep:qrcode"]
 # Explicit local shim required. Never enabled by default or distribution.
 native-calls = ["native-projection", "dep:tgcalls-native", "tgcalls-native/native", "zeroclaw-channels/channel-speech-to-speech", "zeroclaw-channels/grok-subscription-ws", "dep:zeroclaw-gemini-live", "dep:zeroclaw-providers", "dep:zeroclaw-spawn"]
 # Explicit trusted one-shot subscription exchange.
@@ -25,6 +27,11 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 base64 = { version = "0.22", optional = true }
 zeroize = { version = "1.8", optional = true }
+getrandom = { version = "0.4", optional = true }
+sha2 = { version = "0.10", optional = true }
+tempfile = { version = "3.26", optional = true }
+qrcode = { version = "0.14", default-features = false, optional = true }
+
 tokio = { version = "1.52", features = ["macros", "rt", "sync", "time"], optional = true }
 tokio-util = { version = "0.7", default-features = false, optional = true }
 zeroclaw-config = { workspace = true, optional = true }
