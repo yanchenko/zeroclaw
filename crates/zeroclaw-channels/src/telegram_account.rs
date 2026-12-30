@@ -1845,8 +1845,11 @@ mod tests {
         let (disabled, _, epoch) = enrolled(dir.path().join("disabled.sqlite")).await;
         let (msg, listener) = bound_text(&disabled, epoch).await;
         assert!(
-            disabled
-                .add_explicit_reaction("42", &msg.id, "👍")
+            zeroclaw_api::TOOL_LOOP_INGRESS
+                .scope(
+                    Some(crate::orchestrator::channel_ingress_context(&msg)),
+                    disabled.add_explicit_reaction("42", &msg.id, "👍"),
+                )
                 .await
                 .is_err()
         );
@@ -1859,28 +1862,40 @@ mod tests {
                     .await;
             let mut native = channel.take_native_reaction_receiver().await.unwrap();
             let (msg, listener) = bound_text(&channel, epoch).await;
+            let ingress = crate::orchestrator::channel_ingress_context(&msg);
             // Automatic acknowledgement and arbitrary external IDs must never
             // enqueue a native side effect, even on an opted-in account.
             assert!(channel.add_reaction("42", &msg.id, "👍").await.is_err());
             assert!(channel.remove_reaction("42", &msg.id, "👍").await.is_err());
             assert!(
                 channel
-                    .add_explicit_reaction("99", &msg.id, "👍")
+                    .add_explicit_reaction("42", &msg.id, "👍")
                     .await
                     .is_err()
             );
-            assert!(
-                channel
-                    .add_explicit_reaction("42", "7", "👍")
-                    .await
-                    .is_err()
-            );
+            for (recipient, receipt) in [("99", msg.id.as_str()), ("42", "7")] {
+                assert!(
+                    zeroclaw_api::TOOL_LOOP_INGRESS
+                        .scope(
+                            Some(ingress.clone()),
+                            channel.add_explicit_reaction(recipient, receipt, "👍"),
+                        )
+                        .await
+                        .is_err()
+                );
+            }
             assert!(native.try_recv().is_err());
 
             let worker = channel.clone();
             let receipt = msg.id.clone();
+            let scoped = ingress.clone();
             let waiter = ::zeroclaw_spawn::spawn!(async move {
-                worker.add_explicit_reaction("42", &receipt, "👍").await
+                zeroclaw_api::TOOL_LOOP_INGRESS
+                    .scope(
+                        Some(scoped),
+                        worker.add_explicit_reaction("42", &receipt, "👍"),
+                    )
+                    .await
             });
             let mut offer = tokio::time::timeout(COMMAND_TIMEOUT, native.recv())
                 .await
@@ -1893,8 +1908,11 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                channel
-                    .add_explicit_reaction("42", &msg.id, "👍")
+                zeroclaw_api::TOOL_LOOP_INGRESS
+                    .scope(
+                        Some(ingress),
+                        channel.add_explicit_reaction("42", &msg.id, "👍"),
+                    )
                     .await
                     .is_err()
             );

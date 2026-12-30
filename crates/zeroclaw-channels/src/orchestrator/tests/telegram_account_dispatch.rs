@@ -35,7 +35,11 @@ fn wall() -> u64 {
 }
 impl AccountFixture {
     async fn open(db: &std::path::Path) -> Self {
-        let (channel, mut outbound) = TelegramAccountChannel::open(
+        Self::open_with_reactions(db, false).await
+    }
+
+    async fn open_with_reactions(db: &std::path::Path, explicit_reactions: bool) -> Self {
+        let (channel, mut outbound) = TelegramAccountChannel::open_with_explicit_reactions(
             ALIAS.into(),
             AccountEnrollment {
                 account_generation: 1,
@@ -44,6 +48,7 @@ impl AccountFixture {
                 owner_chat_id: 42,
             },
             db.to_owned(),
+            explicit_reactions,
         )
         .await
         .unwrap();
@@ -217,6 +222,121 @@ async fn dispatch(ctx: Arc<ChannelRuntimeContext>, msgs: Vec<ChannelMessage>) {
     }
     drop(tx);
     run_message_dispatch_loop(rx, router, 1).await;
+}
+
+#[tokio::test]
+async fn telegram_account_explicit_reaction_tool_is_owner_and_ingress_scoped() {
+    use zeroclaw_api::{ingress::IngressContext, tool::Tool};
+    use zeroclaw_tools::reaction::ReactionTool;
+
+    for revoke_after_handoff in [false, true] {
+        let dir = crate::telegram_account::private_test_dir();
+        let f = Arc::new(
+            AccountFixture::open_with_reactions(&dir.path().join("receipts.sqlite"), true).await,
+        );
+        let mut native = f.take_native_reaction_receiver().await.unwrap();
+        let ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
+        let key = f.registration.key();
+        let msg = f.candidate(23, "please add a reaction").await.unwrap();
+        assert!(f.admit_inbound(&msg).await.unwrap());
+        let receipt = IngressReceipt::new(f.channel.clone(), &msg);
+        let history = runtime_conversation_history_key(&ctx, &f.registration.projection);
+        f.inbound_runtime_bound(&receipt.message, ctx.agent_alias.as_str(), &history)
+            .await
+            .unwrap();
+        let ingress = channel_ingress_context(&msg);
+        let tool_for = |agent: &str| {
+            let map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
+            populate_reaction_tool_channels(
+                &mut map.write(),
+                &ctx.channels_by_name,
+                Some(&f.registration),
+                agent,
+            );
+            ReactionTool::new(
+                Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+                map,
+            )
+        };
+        let owner = Arc::new(tool_for(&f.registration.agent));
+        let other = tool_for("other-agent");
+        let args = serde_json::json!({"channel":key, "channel_id":"42", "message_id":msg.id, "emoji":"👍"});
+
+        // A different agent has no native handle even when given the live
+        // private receipt ID. The exact task-local ingress is required even
+        // on the owner's own tool handle, and nested turns cannot inherit it.
+        assert!(
+            !zeroclaw_api::TOOL_LOOP_INGRESS
+                .scope(Some(ingress.clone()), other.execute(args.clone()))
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(!owner.execute(args.clone()).await.unwrap().success);
+        let mut foreign = ingress.clone();
+        foreign.sender = Some("99".into());
+        assert!(
+            !zeroclaw_api::TOOL_LOOP_INGRESS
+                .scope(Some(foreign), owner.execute(args.clone()))
+                .await
+                .unwrap()
+                .success
+        );
+        let mut foreign_route = ingress.clone();
+        foreign_route.transport = zeroclaw_api::ingress::Transport::Channel {
+            kind: "telegram".into(),
+            alias: "private".into(),
+        };
+        assert!(
+            !zeroclaw_api::TOOL_LOOP_INGRESS
+                .scope(Some(foreign_route), owner.execute(args.clone()))
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(
+            !zeroclaw_api::TOOL_LOOP_INGRESS
+                .scope(
+                    Some(IngressContext::derived_from(&ingress)),
+                    owner.execute(args.clone())
+                )
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(native.try_recv().is_err());
+
+        let waiter = ::zeroclaw_spawn::spawn!(async move {
+            zeroclaw_api::TOOL_LOOP_INGRESS
+                .scope(Some(ingress), owner.execute(args))
+                .await
+                .unwrap()
+        });
+        let mut offer = tokio::time::timeout(std::time::Duration::from_secs(2), native.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(offer.target(), (42, 23));
+        f.validate_native_reaction(f.epoch, &offer).await.unwrap();
+        f.authorize_native_reaction(f.epoch, &mut offer)
+            .await
+            .unwrap();
+        if revoke_after_handoff {
+            f.revoke().await;
+            let ticket = f.prepare_native_chat_consent().await.unwrap();
+            f.grant_native_chat_consent(ticket).await.unwrap();
+        }
+        assert!(!offer.cancelled_or_expired());
+        // Terminal native success is deliberately synthetic; the actual tool,
+        // registry, ingress and receipt path must still reject old authority.
+        f.complete_native_reaction(f.epoch, offer, true).await;
+        assert_eq!(waiter.await.unwrap().success, !revoke_after_handoff);
+        if !revoke_after_handoff {
+            f.inbound_returned(&receipt.message).await.unwrap();
+        }
+        assert!(native.try_recv().is_err());
+        f.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
