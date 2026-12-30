@@ -1032,6 +1032,7 @@ async fn telegram_account_delete_retires_only_matching_pending_photo() {
     let dir = crate::telegram_account::private_test_dir();
     let f =
         Arc::new(AccountFixture::open_with_photos(&dir.path().join("receipts.sqlite"), true).await);
+    let _ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
     let descriptor = PhotoDescriptor::new(7, 128, 128, 1, 1).unwrap();
     let deleted = f.photo_candidate(7, "deleted", descriptor).await.unwrap();
     let other = f
