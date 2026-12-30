@@ -9,7 +9,11 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroclaw_channels::telegram_account::AccountEnrollment;
-use zeroclaw_config::{providers::SpeechToSpeechProviderRef, schema::Config, secrets::SecretStore};
+use zeroclaw_config::{
+    providers::SpeechToSpeechProviderRef,
+    schema::{Config, TelegramAccountCapabilities},
+    secrets::SecretStore,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 pub(super) use zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT as VAULT_FORMAT;
@@ -29,6 +33,8 @@ pub struct EnrollmentScope {
     pub state_directory: PathBuf,
     #[serde(default)]
     pub voice_provider: Option<SpeechToSpeechProviderRef>,
+    #[serde(default)]
+    pub capabilities: TelegramAccountCapabilities,
 }
 impl EnrollmentScope {
     pub fn enrollment(&self) -> AccountEnrollment {
@@ -53,6 +59,7 @@ impl EnrollmentScope {
                 && profile.owner_chat_id == self.owner_chat_id
                 && profile.api_id == self.api_id
                 && profile.voice_provider == self.voice_provider
+                && profile.capabilities == self.capabilities
                 && Path::new(&profile.state_directory).canonicalize()? == self.state_directory
                 && Path::new(&profile.native_library).canonicalize()? == self.native_library,
             "Telegram protected enrollment no longer matches configuration"
@@ -218,6 +225,8 @@ pub(super) struct PendingCredentials {
     pub operator: String,
     #[serde(default)]
     pub voice_provider: Option<SpeechToSpeechProviderRef>,
+    #[serde(default)]
+    pub capabilities: TelegramAccountCapabilities,
     pub api_id: i32,
     pub generation: u64,
     pub library_digest: [u8; 32],
@@ -631,6 +640,7 @@ mod tests {
             native_digest: digest_library(&library).unwrap(),
             state_directory: root.clone(),
             voice_provider: Some(provider.clone()),
+            capabilities: Default::default(),
         };
         let mut cfg = Config::default();
         cfg.agents.insert(
@@ -660,10 +670,28 @@ mod tests {
                 native_library: library.to_str().unwrap().into(),
                 state_directory: root.to_str().unwrap().into(),
                 voice_provider: Some(provider.clone()),
+                capabilities: Default::default(),
                 web_vault: Some(VAULT_FORMAT.into()),
             },
         );
         assert!(scope.validate_config(&cfg).is_ok());
+        let mut legacy = serde_json::to_value(&scope).unwrap();
+        legacy.as_object_mut().unwrap().remove("capabilities");
+        let old_scope: EnrollmentScope = serde_json::from_value(legacy).unwrap();
+        assert_eq!(old_scope.capabilities, Default::default());
+        cfg.channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .capabilities
+            .photos = true;
+        assert!(scope.validate_config(&cfg).is_err());
+        cfg.channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .capabilities
+            .photos = false;
         cfg.channels
             .telegram_account
             .get_mut("private")
@@ -716,6 +744,7 @@ mod tests {
                 native_digest: [0; 32],
                 state_directory: root.clone(),
                 voice_provider: Some(SpeechToSpeechProviderRef::new("gpt_live.personal")),
+                capabilities: Default::default(),
             },
             backend: VAULT_FORMAT.into(),
             api_hash: "fixture-secret".into(),
