@@ -654,7 +654,7 @@ impl NativeOwner {
             Ok(rx) => rx,
             Err(error) => {
                 channel.seal_native_transport();
-                let _ = close_exact_native(&mut native, client, enrollment);
+                let _ = close_exact_native(&mut native, client);
                 return Err(error);
             }
         };
