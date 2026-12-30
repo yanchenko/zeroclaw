@@ -1,0 +1,207 @@
+name: Fork Rust validation
+on:
+  workflow_run:
+    workflows: [Validate PR title]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open pull request number in this fork
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: fork-rust-${{ github.event.workflow_run.head_sha || inputs.pr }}
+  cancel-in-progress: false
+jobs:
+  resolve:
+    if: github.repository == 'yanchenko/zeroclaw' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+      contents: read
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      lanes: ${{ steps.resolve.outputs.lanes }}
+    steps:
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          repo = os.environ['REPO']
+          event = json.load(open(os.environ['GITHUB_EVENT_PATH']))
+          def api(path):
+              return json.loads(subprocess.check_output(['gh', 'api', path]))
+          def pages(path):
+              return json.loads(subprocess.check_output(['gh', 'api', '--paginate', '--slurp', path]))
+          run = event.get('workflow_run')
+          expected = None
+          if run:
+              assert run['event'] == 'pull_request' and run['head_repository']['full_name'] == repo
+              expected = run['head_sha']
+              assert re.fullmatch('[0-9a-f]{40}', expected)
+              numbers = {p['number'] for p in run.get('pull_requests', [])}
+              if not numbers:
+                  numbers = {p['number'] for page in pages(f'repos/{repo}/commits/{expected}/pulls?per_page=100') for p in page}
+          else:
+              raw = event['inputs']['pr']
+              assert re.fullmatch('[1-9][0-9]{0,8}', raw)
+              numbers = {int(raw)}
+          matches = []
+          for n in sorted(numbers):
+              p = api(f'repos/{repo}/pulls/{n}')
+              if p['state'] == 'open' and p['base']['repo']['full_name'] == repo and (p['head'].get('repo') or {}).get('full_name') == repo and (expected is None or p['head']['sha'] == expected):
+                  matches.append(p)
+          assert matches, 'No current open own-fork PR at trigger SHA'
+          shas = {p['head']['sha'] for p in matches}
+          assert len(shas) == 1, 'Ambiguous PR head'
+          sha = shas.pop()
+          assert re.fullmatch('[0-9a-f]{40}', sha)
+          files = [f['filename'] for p in matches for page in pages(f'repos/{repo}/pulls/{p["number"]}/files?per_page=100') for f in page]
+          lanes = {'unit', 'format'}
+          if any('speech_to_speech' in path or 'owned_gpt_integration' in path or 'owned_gemini_integration' in path or 'owned_grok_integration' in path or 'grok_subscription' in path for path in files):
+              lanes.add('voice')
+          if any('/sop/' in path or path.startswith('crates/zeroclaw-sop/') or 'sop_webhook' in path for path in files):
+              lanes.add('sop')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              print(f'sha={sha}', file=out)
+              print('lanes='+json.dumps(sorted(lanes),separators=(',',':')), file=out)
+          PY
+  mark-pending:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          gh api --method POST "repos/$REPO/statuses/$SHA" -f state=pending -f context='fork/rust-ci' -f description='Rust validation queued' -f target_url="$RUN_URL"
+  test:
+    needs: [resolve, mark-pending]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        lane: ${{ fromJSON(needs.resolve.outputs.lanes) }}
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+          submodules: false
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - name: Prepare standard hosted runner
+        if: matrix.lane != 'format'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only unused preinstalled SDKs on this disposable hosted Linux image.
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends lld clang expect libudev-dev cmake pkg-config
+          df -h .
+          mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Validate exact PR head
+        env:
+          LANE: ${{ matrix.lane }}
+          EXPECTED: ${{ needs.resolve.outputs.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          printf 'Testing %s (%s)\n' "$EXPECTED" "$LANE"
+          run_cargo() {
+            setsid cargo "$@" & pid=$!
+            while kill -0 "$pid" 2>/dev/null; do
+              if (( $(df -Pk . | awk 'NR==2 {print $4}') < 2097152 )); then
+                echo 'Disk guard: less than 2 GiB available' >&2
+                kill -TERM -- "-$pid" || true; wait "$pid" || true; return 1
+              fi
+              sleep 5
+            done
+            wait "$pid"
+          }
+          checked_tests() {
+            local log
+            log=$(mktemp)
+            run_cargo test "$@" 2>&1 | tee "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log"
+          }
+          case "$LANE" in
+            format) cargo fmt --all -- --check ;;
+            unit)
+              checked_tests --locked --workspace --exclude zeroclaw-desktop --lib --bins --no-fail-fast
+              ;;
+            voice)
+              features=channel-speech-to-speech
+              manifest=crates/zeroclaw-channels/Cargo.toml
+              for f in gpt-subscription-rtc grok-subscription-ws; do
+                if grep -q "^$f[[:space:]]*=" "$manifest"; then features="$features,$f"; fi
+              done
+              checked_tests --locked -p zeroclaw-channels --no-default-features --features "$features" --lib speech_to_speech::
+              checked_tests --locked -p zeroclaw-channels --no-default-features --features "$features" --lib owned_gemini_integration::
+              if [[ "$features" == *gpt-subscription-rtc* ]]; then
+                checked_tests --locked -p zeroclaw-channels --no-default-features --features "$features" --lib owned_gpt_integration::
+              fi
+              run_cargo clippy --locked -p zeroclaw-channels --no-default-features --features "$features" --all-targets -- -D warnings
+              ;;
+            sop)
+              if test -f crates/zeroclaw-sop/Cargo.toml; then
+                checked_tests --locked -p zeroclaw-sop --lib
+              else
+                checked_tests --locked -p zeroclaw-runtime --lib sop::
+              fi
+              checked_tests --locked -p zeroclaw-gateway --no-default-features --lib sop_
+              ;;
+            *) exit 2 ;;
+          esac
+  status:
+    needs: [resolve, mark-pending, test]
+    if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.sha != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          RESULT: ${{ needs.test.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          case "$RESULT" in
+            success) state=success;; failure) state=failure;; *) state=error;;
+          esac
+          gh api --method POST "repos/$REPO/statuses/$SHA" \
+            -f state="$state" -f context='fork/rust-ci' \
+            -f description="Rust validation: $RESULT" -f target_url="$RUN_URL"
