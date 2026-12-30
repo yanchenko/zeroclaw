@@ -94,7 +94,7 @@ owner, with empty caption, declared `audio/ogg` and bounded file metadata, is
 eligible. The 300-second limit is sender-declared TDLib duration, not verified
 decoded playback length; actual retrieved bytes are limited to 2 MiB and must
 start with an Ogg Opus identification header. Unknown size with no bounded
-estimate, other media, captions and attachments on outbound replies remain
+estimate, other media and captions on inbound voice notes remain
 unsupported. No network file retrieval before durable receipt admission and
 exact runtime binding. Typed TDLib `DownloadFile` and `ReadFilePart` use the
 one captured file ID and positive byte bounds; only a completed exact file
@@ -143,10 +143,37 @@ ID3-tagged or FF FB-header MP3; some otherwise valid untagged MPEG variants
 are refused conservatively. Sniffing is not compressed-audio decoding;
 the transcriber remains responsible for decoding. A failed or empty
 transcription does not run the model. No music analysis, other audio-container
-acceptance, or filename-based routing is inferred. Documents and outbound media
-remain separate work.
+acceptance, or filename-based routing is inferred. Inbound documents and
+specialized outbound photo/audio/voice messages remain separate work.
 Offline fixture tests are not proof of interoperability with a live Telegram
 account or external model provider.
+
+### One outbound document on an exact final reply
+
+Set the ordinary-account profile's separate `outbound_documents = true`
+(default off) with stream mode Off. The selected agent must have the existing
+`send_via` file-read permissions and a peer group with `attachments_enabled`
+for the exact enrolled owner's private chat. The verified TDLib chat must
+also currently declare `can_send_documents`. Missing permission is unknown,
+denial is blocked, and neither permits staging. The existing live permission
+projection invalidates the document attempt before native handoff or terminal
+completion; ordinary text remains governed by its original gate.
+
+Within an eligible verified turn, `send_via` may stage exactly one workspace
+file without a body, addressed to the unchanged owner reply (not an immediate
+or generic send). Reuse its bounded approved file bytes; the ordinary account
+accepts at most 2 MiB, a safe portable basename, no inline markers, and a
+nonempty caption fitting the same trimmed UTF-16 media-caption limit as
+Telegram Bot API. Long captions, drafts, mixed routing and installed outbound
+hooks are refused, not split into additional messages. The native owner
+constructs exactly one typed TDLib `InputMessageDocument`, with automatic
+content-type detection disabled and no thumbnail; no alternate file path,
+URL, retry or second text message. A private temporary snapshot lives through
+the correlated local/terminal send reducer. An ambiguous handoff seals the
+submission and retains its temporary snapshot until native close/owner
+teardown; normal completion releases it. This only governs the application's
+own snapshot, not any copy already handed to TDLib's cache or Telegram.
+Offline typed fixtures exercise this path, not live document delivery.
 
 ### Calls and media
 

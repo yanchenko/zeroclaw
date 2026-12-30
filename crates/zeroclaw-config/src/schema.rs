@@ -20357,6 +20357,12 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Behavior)]
     pub photos: bool,
+    /// Allow one bounded document to accompany an exact verified owner final
+    /// reply. Requires stream mode Off and peer-group attachment permission.
+    /// Disabled by default; does not permit generic or unsolicited sends.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub outbound_documents: bool,
     /// Stable enrollment namespace for durable ingress receipts. Keep unchanged
     /// across restarts; an intentional new enrollment requires separate state.
     #[serde(default)]
@@ -47238,6 +47244,7 @@ access_token = "tok"
                 voice_notes: false,
                 audio_files: false,
                 photos: false,
+                outbound_documents: false,
                 account_generation: 1,
                 self_id: 11,
                 owner_id: 42,

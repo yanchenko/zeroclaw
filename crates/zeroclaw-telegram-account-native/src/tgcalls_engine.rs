@@ -872,6 +872,7 @@ mod tests {
                     owner_id: 42,
                     owner_chat_id: 42,
                     ordinary_private: true,
+                    document_permission: None,
                 },
             )
             .await

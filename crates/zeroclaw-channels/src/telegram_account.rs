@@ -32,12 +32,40 @@ pub const MAX_ACCOUNT_MEDIA_BYTES: u64 = 2 * 1024 * 1024;
 const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
 const VOICE_PLACEHOLDER: &str = "[Voice note]";
 
+/// Native files use an owned private temporary basename, not an original
+/// workspace path. Restrict portable names; reject instead of silently renaming
+/// or deriving a new attachment from untrusted marker syntax.
+pub fn valid_outbound_document(document: &MediaAttachment) -> bool {
+    let name = document.file_name.as_str();
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !document.data.is_empty()
+        && document.data.len() as u64 <= MAX_ACCOUNT_MEDIA_BYTES
+        && document.marker.is_none()
+        && !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b' '))
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name.as_bytes()[name.len() - 1].is_ascii_alphanumeric()
+        && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct AccountChannelOptions {
     pub draft_streaming: bool,
     pub voice_notes: bool,
     pub audio_files: bool,
     pub photos: bool,
+    pub outbound_documents: bool,
 }
 
 /// The narrow native descriptor contains no local path, remote URL, waveform,
@@ -255,6 +283,8 @@ pub struct VerifiedIdentity {
     pub owner_id: u64,
     pub owner_chat_id: u64,
     pub ordinary_private: bool,
+    /// Exact verified chat's native document permission; absent is unknown.
+    pub document_permission: Option<bool>,
 }
 pub struct IdentityTicket(u128);
 #[derive(Clone, Copy)]
@@ -442,6 +472,7 @@ pub struct OutboundText {
     action: AccountOutboundAction,
     captured: Authority,
     text: String,
+    document: Option<MediaAttachment>,
     cancel: Option<CancellationToken>,
     deadline: Instant,
     completion: oneshot::Sender<SubmissionOutcome>,
@@ -452,6 +483,8 @@ pub struct ClaimedOutboundText {
     pub chat_id: u64,
     pub action: AccountOutboundAction,
     pub text: String,
+    document: Option<MediaAttachment>,
+    is_document: bool,
     id: String,
     captured: Authority,
     cancel: Option<CancellationToken>,
@@ -459,6 +492,10 @@ pub struct ClaimedOutboundText {
     completion: oneshot::Sender<SubmissionOutcome>,
 }
 impl ClaimedOutboundText {
+    /// Move the one already authorized native document; never reload a path.
+    pub fn take_document(&mut self) -> Option<MediaAttachment> {
+        self.document.take()
+    }
     pub fn deadline(&self) -> Instant {
         self.deadline
     }
@@ -548,6 +585,7 @@ struct State {
     enrollment: AccountEnrollment,
     alias: String,
     identity_ticket: Option<u128>,
+    document_permission: Option<bool>,
     // Wall time is an actor-owned fact of the exact consent revision.
     selective_grant: Option<(Authority, u64)>,
     selective_wall_high_water: u64,
@@ -854,6 +892,7 @@ impl Worker {
                         enrollment,
                         alias,
                         identity_ticket: None,
+                        document_permission: None,
                         selective_grant: None,
                         selective_wall_high_water: 0,
                         pending: HashMap::new(),
@@ -1004,6 +1043,7 @@ pub struct TelegramAccountChannel {
     voice_notes: bool,
     audio_files: bool,
     photos: bool,
+    outbound_documents: bool,
     media_tx: async_mpsc::Sender<DeferredMediaOffer>,
     media_rx: Mutex<Option<async_mpsc::Receiver<DeferredMediaOffer>>>,
     listener_cancel: std::sync::Mutex<Option<CancellationToken>>,
@@ -1064,6 +1104,7 @@ impl TelegramAccountChannel {
                 voice_notes: options.voice_notes,
                 audio_files: options.audio_files,
                 photos: options.photos,
+                outbound_documents: options.outbound_documents,
                 media_tx,
                 media_rx: Mutex::new(Some(media_rx)),
                 listener_cancel: std::sync::Mutex::new(None),
@@ -1136,6 +1177,7 @@ impl TelegramAccountChannel {
                 s.selective_grant = None;
                 let ticket = uuid::Uuid::new_v4().as_u128();
                 s.identity_ticket = Some(ticket);
+                s.document_permission = None;
                 Ok(IdentityTicket(ticket))
             })
             .await;
@@ -1172,10 +1214,29 @@ impl TelegramAccountChannel {
                         identity.ordinary_private,
                     )
                     .map_err(|_| anyhow!("account identity denied"))?;
+                s.document_permission = identity.document_permission;
                 s.gate
                     .capture()
                     .map(NativeIdentityEpoch)
                     .map_err(|_| anyhow!("account identity denied"))
+            })
+            .await
+    }
+    /// Native owner only, after observing the exact enrolled chat's permission
+    /// update on the same verified client. Never grants chat consent.
+    pub async fn update_native_document_permission(
+        &self,
+        identity: NativeIdentityEpoch,
+        permission: Option<bool>,
+    ) -> Result<()> {
+        self.worker
+            .call(move |s| {
+                ensure!(
+                    s.gate.same_identity_epoch(identity.0),
+                    "stale account document permission"
+                );
+                s.document_permission = permission;
+                Ok(())
             })
             .await
     }
@@ -1185,6 +1246,7 @@ impl TelegramAccountChannel {
             .worker
             .call(|s| {
                 s.identity_ticket = None;
+                s.document_permission = None;
                 s.selective_grant = None;
                 s.clear_captures();
                 s.gate
@@ -2086,6 +2148,7 @@ impl TelegramAccountChannel {
         let id = claim.id.clone();
         let captured = claim.captured;
         let action = claim.action;
+        let is_document = claim.is_document;
         let deadline = claim.deadline;
         let cancel = claim.cancel.clone();
         self.worker
@@ -2095,7 +2158,8 @@ impl TelegramAccountChannel {
                     Instant::now() < deadline
                         && !cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
                         && s.gate.same_identity_epoch(identity.0)
-                        && s.gate.check_chat(captured).is_ok(),
+                        && s.gate.check_chat(captured).is_ok()
+                        && (!is_document || s.document_permission == Some(true)),
                     "account native handoff authority denied"
                 );
                 let active = s
@@ -2147,6 +2211,7 @@ impl TelegramAccountChannel {
                 let allowed = !claim.cancelled_or_expired()
                     && s.gate.same_identity_epoch(identity.0)
                     && s.gate.check_chat(claim.captured).is_ok()
+                    && (!claim.is_document || s.document_permission == Some(true))
                     && s.active.get(&claim.id).is_some_and(|a| {
                         a.captured == claim.captured
                             && a.bound
@@ -2228,6 +2293,7 @@ impl TelegramAccountChannel {
                 let allowed = !offer.completion.is_closed()
                     && Instant::now() < offer.deadline
                     && identity.is_none_or(|epoch| s.gate.same_identity_epoch(epoch.0))
+                    && (offer.document.is_none() || s.document_permission == Some(true))
                     && !offer
                         .cancel
                         .as_ref()
@@ -2260,6 +2326,8 @@ impl TelegramAccountChannel {
                     chat_id: s.enrollment.owner_chat_id,
                     action: offer.action,
                     text: offer.text,
+                    is_document: offer.document.is_some(),
+                    document: offer.document,
                     id: offer.id,
                     captured: offer.captured,
                     cancel: offer.cancel,
@@ -2269,10 +2337,18 @@ impl TelegramAccountChannel {
             })
             .await
     }
-    fn outbound_receipt(&self, message: &SendMessage) -> Result<String> {
+    fn outbound_receipt(&self, message: &SendMessage, final_reply: bool) -> Result<String> {
+        let document_allowed = message.attachments.is_empty()
+            || (final_reply
+                && self.outbound_documents
+                && !self.draft_streaming
+                && !message.inline_attachments
+                && message.suppress_voice
+                && crate::util::media_caption(&message.content).is_some()
+                && matches!(message.attachments.as_slice(), [document] if valid_outbound_document(document)));
         ensure!(
             message.recipient == self.owner_chat_id.to_string()
-                && message.attachments.is_empty()
+                && document_allowed
                 && message.thread_ts.is_none()
                 && message.subject.is_none()
                 && message.routed_peer.is_none()
@@ -2439,6 +2515,7 @@ impl TelegramAccountChannel {
                         action,
                         captured: active.captured,
                         text: text.unwrap_or_default(),
+                        document: None,
                         cancel: cancel.clone(),
                         deadline,
                         completion,
@@ -3030,6 +3107,45 @@ impl Channel for TelegramAccountChannel {
     async fn stop_typing(&self, recipient: &str) -> Result<()> {
         self.queue_typing(recipient, false).await
     }
+    async fn final_reply_attachment_readiness(
+        &self,
+        recipient: &str,
+        receipt: &str,
+    ) -> zeroclaw_api::channel::ConversationCapabilityReadiness {
+        use zeroclaw_api::channel::ConversationCapabilityReadiness as R;
+        if recipient != self.owner_chat_id.to_string() {
+            return R::Blocked;
+        }
+        if !self.outbound_documents || self.draft_streaming {
+            return R::Unsupported;
+        }
+        let receipt = receipt.to_owned();
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let Some(active) = s.active.get(&receipt) else {
+                    return Ok(R::Unknown);
+                };
+                match s.document_permission {
+                    Some(true) => {}
+                    Some(false) => return Ok(R::Blocked),
+                    None => return Ok(R::Unknown),
+                }
+                Ok(
+                    if active.bound
+                        && !active.sent
+                        && active.draft.is_none()
+                        && s.gate.check_chat(active.captured).is_ok()
+                    {
+                        R::Available
+                    } else {
+                        R::Blocked
+                    },
+                )
+            })
+            .await
+            .unwrap_or(R::Unknown)
+    }
     fn supports_draft_updates(&self) -> bool {
         self.draft_streaming
     }
@@ -3076,7 +3192,7 @@ impl Channel for TelegramAccountChannel {
         if !self.draft_streaming {
             return Ok(None);
         }
-        let id = self.outbound_receipt(message)?;
+        let id = self.outbound_receipt(message, false)?;
         let receipt = id.clone();
         let cancel = message.cancellation_token.clone();
         ensure!(
@@ -3148,8 +3264,9 @@ impl Channel for TelegramAccountChannel {
     /// Only shared runtime final response may consume the one-shot receipt.
     /// Progress, system notices and error routes must not consume it.
     async fn send_final(&self, message: &SendMessage) -> Result<()> {
-        let id = self.outbound_receipt(message)?;
+        let id = self.outbound_receipt(message, true)?;
         let text = message.content.clone();
+        let document = message.attachments.first().cloned();
         let (completion, receipt) = oneshot::channel();
         let outbound = self.outgoing_tx.clone();
         let cancel = message.cancellation_token.clone();
@@ -3166,7 +3283,10 @@ impl Channel for TelegramAccountChannel {
                 let allowed = s.active.get(&id).is_some_and(|a| {
                     a.bound && !a.sent && a.draft.is_none() && s.gate.check_chat(a.captured).is_ok()
                 });
-                ensure!(allowed, "account send authority denied");
+                ensure!(
+                    allowed && (document.is_none() || s.document_permission == Some(true)),
+                    "account send authority denied"
+                );
                 let active = s
                     .active
                     .get_mut(&id)
@@ -3186,6 +3306,7 @@ impl Channel for TelegramAccountChannel {
                         action: AccountOutboundAction::Create,
                         captured,
                         text,
+                        document,
                         cancel: cancel_before,
                         deadline,
                         completion,
@@ -3329,6 +3450,7 @@ mod tests {
             owner_id: 42,
             owner_chat_id: 42,
             ordinary_private: true,
+            document_permission: None,
         };
         assert!(channel.verify_identity(old, identity()).await.is_err());
         channel.verify_identity(ticket, identity()).await.unwrap();
@@ -3414,6 +3536,7 @@ mod tests {
                     owner_id: 42,
                     owner_chat_id: 42,
                     ordinary_private: true,
+                    document_permission: None,
                 },
             )
             .await
@@ -4117,6 +4240,7 @@ mod tests {
                     owner_id: 42,
                     owner_chat_id: 42,
                     ordinary_private: true,
+                    document_permission: None,
                 },
             )
             .await
@@ -4240,6 +4364,7 @@ mod tests {
                     owner_id: 42,
                     owner_chat_id: 42,
                     ordinary_private: true,
+                    document_permission: None,
                 },
             )
             .await
@@ -4401,6 +4526,7 @@ mod tests {
                     owner_id: 42,
                     owner_chat_id: 42,
                     ordinary_private: true,
+                    document_permission: None,
                 },
             )
             .await
@@ -4524,6 +4650,7 @@ mod tests {
             owner_id: 42,
             owner_chat_id: 42,
             ordinary_private: true,
+            document_permission: None,
         };
         let a = channel.begin_authorization().await.unwrap();
         channel.verify_native_identity(a, identity()).await.unwrap();
@@ -4565,6 +4692,7 @@ mod tests {
             owner_id: 42,
             owner_chat_id: 42,
             ordinary_private: true,
+            document_permission: None,
         };
         let ticket = channel.begin_authorization().await.unwrap();
         let old = channel
@@ -4767,6 +4895,7 @@ mod tests {
                         owner_id: 42,
                         owner_chat_id: 42,
                         ordinary_private: true,
+                        document_permission: None,
                     },
                 )
                 .await

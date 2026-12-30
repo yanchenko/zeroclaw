@@ -1188,6 +1188,7 @@ mod tests {
                     owner_id: OWNER.owner_id,
                     owner_chat_id: OWNER.owner_chat_id,
                     ordinary_private: true,
+                    document_permission: None,
                 },
             )
             .await

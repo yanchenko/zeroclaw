@@ -944,6 +944,7 @@ impl WebAccountController {
                 voice_notes: profile.voice_notes,
                 audio_files: profile.audio_files,
                 photos: profile.photos,
+                outbound_documents: profile.outbound_documents,
             },
         )
         .await?;
@@ -1168,6 +1169,24 @@ mod tests {
     use zeroclaw_config::schema::AliasedAgentConfig;
 
     #[test]
+    fn outbound_document_profile_requires_persisted_explicit_opt_in() {
+        // Old serialized account profiles without the new field remain off;
+        // the same actual profile type consumed on web activation persists an
+        // explicit opt-in, not a second enrollment/consent record.
+        let previous: TelegramAccountConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true, "stream_mode": "off"
+        }))
+        .unwrap();
+        assert!(!previous.outbound_documents);
+        let mut profile = previous;
+        profile.outbound_documents = true;
+        let stored = serde_json::to_value(&profile).unwrap();
+        let restored: TelegramAccountConfig = serde_json::from_value(stored).unwrap();
+        assert!(restored.outbound_documents);
+        assert!(!restored.draft_streaming_enabled().unwrap());
+    }
+
+    #[test]
     fn remembered_scope_rejects_replaced_library_and_owner_or_operator() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1280,6 +1299,7 @@ mod tests {
                     owner_id: 20,
                     owner_chat_id: 20,
                     ordinary_private: true,
+                    document_permission: None,
                 },
             )
             .await

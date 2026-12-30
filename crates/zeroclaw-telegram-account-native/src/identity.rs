@@ -53,6 +53,7 @@ struct PermissionMeta {
     #[serde(rename = "@type")]
     kind: String,
     can_send_basic_messages: bool,
+    can_send_documents: Option<bool>,
 }
 impl UserMeta {
     #[cfg(feature = "native-projection")]
@@ -96,6 +97,9 @@ impl UserMeta {
     }
 }
 impl ChatMeta {
+    pub(super) fn document_permission(&self) -> Option<bool> {
+        self.permissions.can_send_documents
+    }
     #[cfg(feature = "native-projection")]
     pub(super) fn discover_private(
         &self,
@@ -148,6 +152,7 @@ pub(super) fn identity(
         owner_id: enrolled.owner_id,
         owner_chat_id: enrolled.owner_chat_id,
         ordinary_private: true,
+        document_permission: chat.document_permission(),
     })
 }
 
@@ -199,6 +204,7 @@ pub(super) mod updates {
         AuthLost,
         Revoke,
         Unchanged,
+        DocumentPermission(Option<bool>),
         Other,
     }
     #[derive(Deserialize)]
@@ -307,13 +313,12 @@ pub(super) mod updates {
             if i64::try_from(enrolled.owner_chat_id).ok() != Some(peer) {
                 return Ok(IdentityEvent::Other);
             }
-            return Ok(
-                if update.project::<ChatUpdate>()?.chat.check(enrolled).is_ok() {
-                    IdentityEvent::Unchanged
-                } else {
-                    IdentityEvent::Revoke
-                },
-            );
+            let chat = update.project::<ChatUpdate>()?.chat;
+            return Ok(if chat.check(enrolled).is_ok() {
+                IdentityEvent::DocumentPermission(chat.document_permission())
+            } else {
+                IdentityEvent::Revoke
+            });
         }
         if !matches!(
             kind,
@@ -334,7 +339,13 @@ pub(super) mod updates {
         let allowed = match kind {
             "updateChatPermissions" => {
                 let p = update.project::<PermissionsUpdate>()?.permissions;
-                p.kind == "chatPermissions" && p.can_send_basic_messages
+                return Ok(
+                    if p.kind == "chatPermissions" && p.can_send_basic_messages {
+                        IdentityEvent::DocumentPermission(p.can_send_documents)
+                    } else {
+                        IdentityEvent::Revoke
+                    },
+                );
             }
             "updateChatHasProtectedContent" => {
                 !update.project::<ProtectedUpdate>()?.has_protected_content
@@ -401,7 +412,17 @@ mod update_tests {
             (
                 "updateChatPermissions",
                 r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true}}"#,
-                Unchanged,
+                DocumentPermission(None),
+            ),
+            (
+                "updateChatPermissions",
+                r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true,"can_send_documents":false}}"#,
+                DocumentPermission(Some(false)),
+            ),
+            (
+                "updateChatPermissions",
+                r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true,"can_send_documents":true}}"#,
+                DocumentPermission(Some(true)),
             ),
             (
                 "updateChatPermissions",

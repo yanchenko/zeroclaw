@@ -138,6 +138,7 @@ struct Verification {
     me_ok: bool,
     owner_ok: bool,
     chat_ok: bool,
+    document_permission: Option<bool>,
 }
 impl Verification {
     fn retire(self, native: &mut Native) {
@@ -218,9 +219,14 @@ impl Verification {
             .is_some_and(|pending| reply.matches(pending))
             && let Some(pending) = self.chat.take()
         {
-            verify_reply::<_, ChatMeta>(reply, &pending, IdentityCheck::GetChat, "chat", |meta| {
-                meta.check(enrollment)
-            })?;
+            let chat = verify_reply::<_, ChatMeta>(
+                reply,
+                &pending,
+                IdentityCheck::GetChat,
+                "chat",
+                |meta| meta.check(enrollment),
+            )?;
+            self.document_permission = chat.document_permission();
             self.chat_ok = true;
             return Ok(());
         }
@@ -559,6 +565,7 @@ enum Decision {
     AuthLost,
     Closed,
     Revoke,
+    DocumentPermission(Option<bool>),
     VerificationFailed(IdentityFailure),
     ProbeChat,
     WarmedChat,
@@ -618,6 +625,9 @@ pub struct NativeOwner {
     closed: bool,
     outbound: mpsc::Receiver<OutboundText>,
     send: Option<NativeOutbound>,
+    // A post-handoff ambiguous upload must retain its local snapshot until
+    // this sealed native owner shuts down. There can be at most one.
+    _unresolved_upload: Option<tempfile::TempDir>,
     next_sending_id: i32,
     retired_temp: BTreeSet<i64>,
     send_sealed: bool,
@@ -673,6 +683,7 @@ impl NativeOwner {
             closed: false,
             outbound,
             send: None,
+            _unresolved_upload: None,
             next_sending_id: 0,
             retired_temp: BTreeSet::new(),
             send_sealed: false,
@@ -755,6 +766,7 @@ impl NativeOwner {
             me_ok: false,
             owner_ok: false,
             chat_ok: false,
+            document_permission: None,
         });
         let result = (|| -> Result<()> {
             let v = self
@@ -781,8 +793,10 @@ impl NativeOwner {
             .send
             .take()
             .ok_or_else(|| anyhow::Error::msg("native send absent"))?;
+        let mut upload_dir = None;
         let outcome = match send {
             NativeOutbound::Create(mut send) => {
+                upload_dir = send.submission.take_upload_dir();
                 if let Some(pending) = send.pending.take() {
                     self.native.retire(pending);
                 }
@@ -815,11 +829,15 @@ impl NativeOwner {
         let verdict = match outcome {
             Ok(verdict) => verdict,
             Err(error) => {
+                self._unresolved_upload = upload_dir;
                 self.send_sealed = true;
                 self.channel.seal_native_transport();
                 return Err(error);
             }
         };
+        if verdict == SubmissionOutcome::Unknown && upload_dir.is_some() {
+            self._unresolved_upload = upload_dir;
+        }
         if verdict == SubmissionOutcome::Unknown || self.send_sealed {
             self.send_sealed = true;
             self.channel.seal_native_transport();
@@ -1144,8 +1162,10 @@ impl NativeOwner {
                 )?;
                 return Ok(Some(PollOutcome::NativeSendFinished(outcome)));
             }
-            // No native write occurred. A cancelled/invalid claim cannot be
-            // replayed. A closed waiter makes the result unknown locally.
+            // No native write occurred. Release any private upload snapshot
+            // now: the request never reached TDLib. A cancelled/invalid claim
+            // cannot be replayed; a closed waiter is Unknown locally.
+            drop(submission.take_upload_dir());
             self.send = Some(NativeOutbound::Create(NativeSend {
                 pending: None,
                 submission,
@@ -1355,6 +1375,9 @@ impl NativeOwner {
                             IdentityEvent::Closed => Ok(Decision::Closed),
                             IdentityEvent::Revoke => Ok(Decision::Revoke),
                             IdentityEvent::Unchanged => Ok(Decision::Noop),
+                            IdentityEvent::DocumentPermission(permission) => {
+                                Ok(Decision::DocumentPermission(permission))
+                            }
                             IdentityEvent::Other
                                 if verified
                                     && !voice_occupied
@@ -1533,6 +1556,26 @@ impl NativeOwner {
                 self.revoke()?;
                 Ok(PollOutcome::IdentityRevoked)
             }
+            Decision::DocumentPermission(permission) => {
+                if let Some(batch) = self.verification.as_mut() {
+                    batch.document_permission = permission;
+                }
+                if let Some(epoch) = self.verified {
+                    if let Err(error) = self.runtime.block_on(
+                        self.channel
+                            .update_native_document_permission(epoch, permission),
+                    ) {
+                        self.revoke()?;
+                        return Err(error);
+                    }
+                    if permission != Some(true) && self.send.as_ref().is_some_and(|send| {
+                        matches!(send, NativeOutbound::Create(send) if send.submission.has_upload())
+                    }) {
+                        return Ok(PollOutcome::NativeSendFinished(self.finish_send(SubmissionOutcome::Unknown)?));
+                    }
+                }
+                Ok(PollOutcome::Progress)
+            }
             Decision::VerificationFailed(failure) => self.verification_failed(failure),
             Decision::ProbeChat => {
                 let batch = self
@@ -1576,6 +1619,7 @@ impl NativeOwner {
                         owner_id: enrollment.owner_id,
                         owner_chat_id: enrollment.owner_chat_id,
                         ordinary_private: true,
+                        document_permission: batch.document_permission,
                     },
                 ));
                 match result {

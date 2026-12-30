@@ -64,14 +64,15 @@ use tdlib_native::{
     api::{
         functions::SendMessage,
         types::{
-            AuthorizationState, Chat, FormattedText, InputMessageContent, LinkPreviewOptions,
-            Message, MessageSendOptions, TextEntity, TextEntityType, Update, User,
+            AuthorizationState, Chat, FormattedText, InputDocument, InputFile, InputMessageContent,
+            LinkPreviewOptions, Message, MessageSendOptions, TextEntity, TextEntityType, Update,
+            User,
         },
     },
 };
 use zeroclaw_channels::telegram_account::{
     AccountEnrollment, AccountOutboundAction, ClaimedOutboundText, MAX_ACCOUNT_TEXT_BYTES,
-    SubmissionOutcome, TextUpdate, VerifiedIdentity,
+    SubmissionOutcome, TextUpdate, VerifiedIdentity, valid_outbound_document,
 };
 
 fn id(value: u64) -> Result<Int53> {
@@ -156,6 +157,9 @@ pub struct PreparedSend {
     owner: AccountEnrollment,
     claim: ClaimedOutboundText,
     request: Option<SendMessage>,
+    // TDLib reads InputFileLocal asynchronously. Keep the private snapshot
+    // alive until the correlated terminal result or native-owner teardown.
+    _upload_dir: Option<tempfile::TempDir>,
     sending_id: i32,
     temp_id: Option<i64>,
     early: BTreeMap<i64, Terminal>,
@@ -243,12 +247,70 @@ fn owner_text_content(text: String) -> InputMessageContent {
         clear_draft: false,
     }
 }
+fn owner_document_content(
+    document: zeroclaw_api::media::MediaAttachment,
+    caption: String,
+) -> Result<(InputMessageContent, tempfile::TempDir)> {
+    use std::io::Write;
+    ensure!(
+        valid_outbound_document(&document),
+        "account document denied"
+    );
+    let caption = zeroclaw_channels::util::media_caption(&caption)
+        .ok_or_else(|| anyhow::Error::msg("account document caption denied"))?
+        .to_owned();
+    let mut directory = tempfile::Builder::new();
+    directory.prefix("zeroclaw-telegram-upload-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        directory.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let directory = directory
+        .tempdir()
+        .map_err(|_| anyhow::Error::msg("account upload directory unavailable"))?;
+    let path = directory.path().join(&document.file_name);
+    let native_path = path
+        .to_str()
+        .ok_or_else(|| anyhow::Error::msg("account upload path unsupported"))?
+        .to_owned();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|_| anyhow::Error::msg("account upload snapshot unavailable"))?;
+    file.write_all(&document.data)
+        .map_err(|_| anyhow::Error::msg("account upload snapshot failed"))?;
+    drop(file);
+    Ok((
+        InputMessageContent::InputMessageDocument {
+            document: Some(Box::new(InputDocument::InputDocument {
+                document: Some(Box::new(InputFile::InputFileLocal { path: native_path })),
+                thumbnail: None,
+                disable_content_type_detection: true,
+            })),
+            caption: Some(Box::new(FormattedText::FormattedText {
+                text: caption,
+                entities: vec![],
+            })),
+        },
+        directory,
+    ))
+}
+
 fn format_owner_content(
     content: &mut InputMessageContent,
     parse: impl FnOnce(String) -> Option<FormattedText>,
 ) {
-    let InputMessageContent::InputMessageText { text, .. } = content else {
-        return;
+    let (text, is_caption) = match content {
+        InputMessageContent::InputMessageText { text, .. } => (text, false),
+        InputMessageContent::InputMessageDocument { caption, .. } => (caption, true),
+        _ => return,
     };
     let Some(FormattedText::FormattedText { text: original, .. }) = text.as_deref() else {
         return;
@@ -258,7 +320,13 @@ fn format_owner_content(
         return;
     }
     if let Some(formatted) = parse(html).filter(valid_owner_formatting) {
-        *text = Some(Box::new(formatted));
+        let FormattedText::FormattedText { text: parsed, .. } = &formatted;
+        // Entity offsets refer to the exact parsed text. Do not trim it after
+        // parsing; accept only if the shared caption helper would leave it
+        // unchanged and within the same UTF-16 bound.
+        if !is_caption || zeroclaw_channels::util::media_caption(parsed) == Some(parsed.as_str()) {
+            *text = Some(Box::new(formatted));
+        }
     }
 }
 
@@ -280,6 +348,17 @@ impl PreparedSend {
                 && claim.text.len() <= MAX_ACCOUNT_TEXT_BYTES,
             "account claimed send denied"
         );
+        let text = std::mem::take(&mut claim.text);
+        let (content, upload_dir) = if let Some(document) = claim.take_document() {
+            ensure!(
+                claim.action == AccountOutboundAction::Create,
+                "account document draft denied"
+            );
+            let (content, directory) = owner_document_content(document, text)?;
+            (content, Some(directory))
+        } else {
+            (owner_text_content(text), None)
+        };
         let zero = Int53::new(0).ok_or_else(|| anyhow!("invalid zero TDLib ID"))?;
         let request = SendMessage {
             chat_id: id(owner.owner_chat_id)?,
@@ -299,14 +378,13 @@ impl PreparedSend {
                 only_preview: false,
             })),
             reply_markup: None,
-            input_message_content: Some(Box::new(owner_text_content(std::mem::take(
-                &mut claim.text,
-            )))),
+            input_message_content: Some(Box::new(content)),
         };
         Ok(Self {
             owner,
             claim,
             request: Some(request),
+            _upload_dir: upload_dir,
             sending_id,
             temp_id: None,
             early: BTreeMap::new(),
@@ -328,6 +406,14 @@ impl PreparedSend {
         {
             format_owner_content(content, parse);
         }
+    }
+    #[cfg(feature = "native-projection")]
+    fn take_upload_dir(&mut self) -> Option<tempfile::TempDir> {
+        self._upload_dir.take()
+    }
+    #[cfg(feature = "native-projection")]
+    fn has_upload(&self) -> bool {
+        self._upload_dir.is_some()
     }
     pub fn take_request(&mut self) -> Option<SendMessage> {
         if self.outcome.is_some() {
