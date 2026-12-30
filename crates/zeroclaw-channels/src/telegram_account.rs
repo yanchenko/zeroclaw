@@ -1210,6 +1210,7 @@ impl TelegramAccountChannel {
             Ok(NativeCallLease {
                 lease,
                 deadline: offer.deadline,
+                #[cfg(feature = "channel-speech-to-speech")]
                 media_claimed: AtomicBool::new(false),
             })
         })
