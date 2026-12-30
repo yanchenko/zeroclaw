@@ -21,6 +21,7 @@ pub mod paced_channel;
 /// Sentence and paragraph boundaries for streaming voice replies.
 #[cfg(feature = "channel-telegram")]
 pub(crate) mod speech_segment;
+pub mod telegram_text;
 #[cfg(feature = "channel-telegram")]
 pub(crate) mod tts;
 pub mod util;
