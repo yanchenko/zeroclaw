@@ -885,6 +885,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn audio_projection_only_captures_ordinary_owner_voice_or_audio_metadata() {
+        use zeroclaw_api::channel::Channel;
+        use zeroclaw_channels::telegram_account::AccountChannelOptions;
+        let actor = Actor::open_with_options(AccountChannelOptions {
+            voice_notes: true,
+            audio_files: true,
+            ..Default::default()
+        })
+        .await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        std::thread::spawn(move || {
+            for (id, kind, content, file) in [
+                (7, DeferredMediaKind::VoiceNote, serde_json::json!({
+                    "@type":"messageVoiceNote", "is_listened":false,
+                    "voice_note":{"@type":"voiceNote","duration":2,"mime_type":"audio/ogg","voice":{"@type":"file","id":9,"size":128,"expected_size":128,"local":{"path":"/untrusted"}}}
+                }), "voice_note"),
+                (8, DeferredMediaKind::AudioFile, serde_json::json!({
+                    "@type":"messageAudio",
+                    "audio":{"@type":"audio","duration":2,"mime_type":"audio/mpeg","file_name":"../../untrusted.mp3","audio":{"@type":"file","id":9,"size":128,"expected_size":128,"local":{"path":"/untrusted"}}}
+                }), "audio"),
+            ] {
+                let mut raw = raw_fixture(now());
+                raw["message"]["id"] = id.into();
+                raw["message"]["content"] = content;
+                raw["message"]["content"]["caption"] = serde_json::json!({"@type":"formattedText","text":"","entities":[]});
+                for (field, value) in [
+                    ("photo", serde_json::json!({"@type":"photo","has_stickers":false,"sizes":[]})),
+                    ("text", serde_json::json!({"@type":"formattedText","text":"injected","entities":[]})),
+                ] {
+                    let mut mixed = raw.clone();
+                    mixed["message"]["content"][field] = value;
+                    let wire = mixed.to_string();
+                    let source = RawFixture { wire: &wire, body_calls: Cell::new(0) };
+                    let window = channel.begin_selective_receive_for(epoch).unwrap();
+                    assert!(capture_actor_message(&source, &channel, window, now()).is_err());
+                    assert_eq!(source.body_calls.get(), 0);
+                }
+                let mut denied = raw.clone();
+                denied["message"]["content"][file]["mime_type"] = "audio/wav".into();
+                let wire = denied.to_string();
+                let source = RawFixture { wire: &wire, body_calls: Cell::new(0) };
+                let window = channel.begin_selective_receive_for(epoch).unwrap();
+                assert!(capture_actor_message(&source, &channel, window, now()).is_err());
+                assert_eq!(source.body_calls.get(), 1);
+                let wire = raw.to_string();
+                let source = RawFixture { wire:&wire, body_calls:Cell::new(0) };
+                let window = channel.begin_selective_receive_for(epoch).unwrap();
+                match capture_actor_message(&source, &channel, window, now()).unwrap() {
+                    ProjectedInbound::Media(_, descriptor, caption) => {
+                        assert_eq!(descriptor.kind(), kind);
+                        assert_eq!(descriptor.file_id(), 9);
+                        assert!(caption.is_empty());
+                    }
+                    _ => panic!("expected account audio descriptor"),
+                }
+            }
+        }).join().unwrap();
+        actor.channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn document_projection_checks_owner_before_body_and_never_uses_filename() {
         use zeroclaw_api::channel::Channel;
         use zeroclaw_channels::telegram_account::AccountChannelOptions;

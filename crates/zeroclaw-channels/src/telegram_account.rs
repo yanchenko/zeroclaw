@@ -2005,6 +2005,24 @@ mod tests {
     }
 
     #[test]
+    fn audio_descriptor_rejects_unrecognized_bytes_and_unbounded_metadata() {
+        let voice = DeferredMediaDescriptor::voice_note(7, 128, 128, 2, "audio/ogg").unwrap();
+        let audio = DeferredMediaDescriptor::audio_file(8, 128, 128, 2, "audio/mpeg").unwrap();
+        for descriptor in [voice, audio] {
+            assert!(
+                descriptor
+                    .attachment(b"arbitrary unauthenticated body".to_vec())
+                    .is_err()
+            );
+            assert!(descriptor.attachment(vec![0; 129]).is_err());
+        }
+        assert!(DeferredMediaDescriptor::voice_note(7, 128, 128, 0, "audio/ogg").is_err());
+        assert!(DeferredMediaDescriptor::voice_note(7, 128, 128, 2, "audio/mpeg").is_err());
+        assert!(DeferredMediaDescriptor::audio_file(8, 128, 128, 301, "audio/mpeg").is_err());
+        assert!(DeferredMediaDescriptor::audio_file(8, 128, 3_000_000, 2, "audio/mpeg").is_err());
+    }
+
+    #[test]
     fn document_descriptor_accepts_only_bounded_plain_text_bytes() {
         let doc = DeferredMediaDescriptor::document(7, 128, 128, "text/markdown").unwrap();
         assert_eq!(doc.kind(), DeferredMediaKind::Document);
