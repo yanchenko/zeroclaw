@@ -17845,6 +17845,13 @@ async fn run_sop_maintenance_tick(
     match queued_actions {
         Some(Ok(actions)) => {
             for action in actions {
+                if let Some(audit) = audit {
+                    let run_id = zeroclaw_runtime::sop::dispatch::extract_run_id_from_action(&action);
+                    let run = engine.lock().ok().and_then(|e| e.get_run(run_id).cloned());
+                    if let Some(run) = run {
+                        zeroclaw_runtime::sop::dispatch::audit_initial_run(audit, &run).await;
+                    }
+                }
                 if matches!(
                     action,
                     zeroclaw_runtime::sop::SopRunAction::ExecuteStep { .. }
@@ -23614,6 +23621,75 @@ mod tests {
             step.output.contains("step one done"),
             "step output should carry the agent turn's result, got {:?}",
             step.output
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "agent-runtime")]
+    async fn sop_maintenance_tick_drives_durable_webhook_and_audits_terminal_run() {
+        use zeroclaw_runtime::sop::{
+            SopEngine, SopRunStatus, SopTrigger, queue::WebhookAcceptance, store::SqliteRunStore,
+        };
+        let mut harness = cron_sop_harness(Some(CRON_SOP_AGENT)).await;
+        let mut sop = harness.engine.lock().unwrap().get_sop("cron-sop").unwrap().clone();
+        sop.triggers = vec![SopTrigger::Webhook {
+            path: "/sop/deploy".into(),
+        }];
+        harness.config.sop.max_queued_runs = 2;
+        harness.config.gateway.require_pairing = false;
+        harness.config.gateway.webhook_secret = Some("test-secret".into());
+        let binding = zeroclaw_runtime::sop::queue::webhook_authority_hash("test-secret");
+        let store = Arc::new(
+            SqliteRunStore::open(&harness._tmp.path().join("queued-runs.db")).unwrap(),
+        );
+        let mut engine = SopEngine::new(harness.config.sop.clone()).with_store(store);
+        engine.set_sops_for_test(vec![sop]);
+        let WebhookAcceptance::Accepted(receipt) = engine
+            .enqueue_webhook("/sop/deploy", Some("{}"), "ticket", &binding)
+            .unwrap()
+        else {
+            panic!("expected durable admission")
+        };
+        harness.engine = Arc::new(Mutex::new(engine));
+        assert!(harness.audit.get_run(&receipt.run_id).await.unwrap().is_none());
+        let mut last_cron_check = chrono::Utc::now();
+        run_sop_maintenance_tick(
+            &harness.config,
+            &harness.engine,
+            Some(&harness.audit),
+            None,
+            &mut last_cron_check,
+            &harness.drivers,
+        )
+        .await
+        .expect("maintenance tick should complete");
+        let completed = await_terminal_cron_run(&harness).await;
+        assert_eq!(completed.run_id, receipt.run_id);
+        assert_eq!(completed.status, SopRunStatus::Completed);
+        // Wait for the registered driver, including its final audit write.
+        let drivers = harness.drivers.lock().unwrap().close_and_take();
+        assert_eq!(drivers.len(), 1);
+        for driver in drivers {
+            driver.await.unwrap();
+        }
+        harness.drivers = SopDriverSet::default();
+        let audited = harness.audit.get_run(&receipt.run_id).await.unwrap().unwrap();
+        assert_eq!(audited.status, SopRunStatus::Completed);
+        assert_eq!(audited.step_results.len(), 1);
+        run_sop_maintenance_tick(
+            &harness.config,
+            &harness.engine,
+            Some(&harness.audit),
+            None,
+            &mut last_cron_check,
+            &harness.drivers,
+        )
+        .await
+        .expect("second maintenance tick should complete");
+        assert!(harness.drivers.lock().unwrap().is_empty());
+        assert_eq!(
+            harness.engine.lock().unwrap().finished_runs(Some("cron-sop")).len(),
+            1
         );
     }
 

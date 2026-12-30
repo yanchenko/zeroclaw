@@ -46,9 +46,7 @@ pub trait SopRunStore: Send + Sync {
         ))
     }
     fn queued_webhooks(&self) -> Result<Vec<(WebhookReceipt, PersistedRun)>, StoreError> {
-        Err(StoreError::Backend(
-            "durable webhook queue unavailable".into(),
-        ))
+        Ok(Vec::new())
     }
     fn claim_queued_webhook(
         &self,

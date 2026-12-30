@@ -190,9 +190,9 @@ fn dispatch_queued_webhook(
     auth: super::WebhookAuthVerdict,
 ) -> WebhookJsonResponse {
     use zeroclaw_runtime::sop::queue::{
-        WebhookAcceptance, configured_webhook_authority, webhook_authority_hash,
+        WebhookAcceptance, webhook_authority_hash,
     };
-    let (Some(engine), Some(audit), Some(drivers)) = (
+    let (Some(engine), Some(_audit), Some(_drivers)) = (
         &state.sop_engine,
         &state.sop_audit,
         &state.sop_driver_handles,
@@ -229,36 +229,8 @@ fn dispatch_queued_webhook(
     };
     match result {
         Ok(WebhookAcceptance::Accepted(receipt)) => {
-            // A committed receipt remains valid even if dispatch waits for the tick.
-            let config = state.config.read().clone();
-            let current = configured_webhook_authority(&config);
-            let actions = match engine.lock() {
-                Ok(mut e) => e.drain_queued_webhooks(current.as_deref()),
-                Err(_) => Err(anyhow::anyhow!("SOP engine unavailable")),
-            };
-            match actions {
-                Ok(actions) => {
-                    for action in actions {
-                        if matches!(
-                            action,
-                            SopRunAction::ExecuteStep { .. }
-                                | SopRunAction::DeterministicStep { .. }
-                        ) {
-                            zeroclaw_runtime::sop::spawn_and_register_sop_driver(
-                                drivers,
-                                config.clone(),
-                                std::sync::Arc::clone(engine),
-                                Some(std::sync::Arc::clone(audit)),
-                                action,
-                            );
-                        }
-                    }
-                }
-                Err(_) => zeroclaw_runtime::health::mark_component_error(
-                    "sop_dispatch",
-                    "durably accepted webhook awaiting queue reconciliation",
-                ),
-            }
+            // Maintenance is the single owner of dequeue/driver handoff.
+            // Cancellation of this HTTP request cannot interrupt that handoff.
             queued_receipt_response(path, receipt)
         }
         Ok(WebhookAcceptance::Full) => (

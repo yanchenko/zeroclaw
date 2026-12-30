@@ -41,6 +41,7 @@ pub struct SopEngine {
     /// Durable run-state store. Defaults to an ephemeral in-memory store
     /// (current behavior); `build_sop_engine` injects the configured backend.
     store: Arc<dyn SopRunStore>,
+    queue_store_open_failed: bool,
     /// Run-execution metrics collector. Per-engine fresh in `new()` (test
     /// isolation); `build_sop_engine` swaps in the process-shared collector.
     metrics: Arc<SopMetricsCollector>,
@@ -486,6 +487,7 @@ impl SopEngine {
             run_counter: 0,
             deterministic_savings: DeterministicSavings::default(),
             store: Arc::new(InMemoryRunStore::new()),
+            queue_store_open_failed: false,
             metrics: Arc::new(SopMetricsCollector::new()),
             run_notifier: None,
             capabilities: Arc::new(SopCapabilityRegistry::with_builtins()),
@@ -527,6 +529,13 @@ impl SopEngine {
     /// behavior exactly.
     pub fn with_store(mut self, store: Arc<dyn SopRunStore>) -> Self {
         self.store = store;
+        self
+    }
+
+    /// A persistent-store startup failure must not be mistaken for a missing
+    /// previously accepted webhook receipt by the volatile fallback.
+    pub(crate) fn with_queue_store_open_failed(mut self, failed: bool) -> Self {
+        self.queue_store_open_failed = failed;
         self
     }
 
@@ -2421,6 +2430,10 @@ impl SopEngine {
         authority_hash: &str,
     ) -> Result<Option<super::queue::WebhookAcceptance>> {
         use super::queue::{WebhookAcceptance as Outcome, digest_json};
+        anyhow::ensure!(
+            !self.queue_store_open_failed,
+            "durable webhook receipt store unavailable"
+        );
         if key.is_empty() || key.len() > super::dispatch::MAX_ACTIVE_DEDUP_KEY_BYTES {
             return Ok(None);
         }
@@ -2445,10 +2458,30 @@ impl SopEngine {
     ) -> Result<super::queue::WebhookAcceptance> {
         use super::queue::{WebhookAcceptance as Outcome, digest_json};
         use super::store::{WebhookQueueAdmission, WebhookReceipt};
-        if self.config.max_queued_runs == 0 || self.config.maintenance_interval_secs == 0 {
+        let live_handle = self
+            .execution_capability
+            .as_ref()
+            .map(|c| c.config_handle());
+        let live_guard = live_handle.as_ref().map(|h| h.read());
+        let queue_config = live_guard.as_ref().map_or(&self.config, |g| &g.sop);
+        let max_queued = queue_config.max_queued_runs;
+        if max_queued == 0
+            || queue_config.maintenance_interval_secs == 0
+            || self.config.maintenance_interval_secs == 0
+        {
             return Ok(Outcome::Unsupported);
         }
-        let cap = self.config.untrusted_payload_max_bytes;
+        if live_guard.as_ref().is_some_and(|g| {
+            super::queue::configured_webhook_authority(g).as_deref() != Some(authority_hash)
+        }) {
+            return Ok(Outcome::BlockedUnsafe);
+        }
+        let cap = queue_config.untrusted_payload_max_bytes;
+        let queue_store = if live_guard.is_some() {
+            self.store.nonblocking()?
+        } else {
+            self.store.clone()
+        };
         if key.is_empty()
             || key.len() > super::dispatch::MAX_ACTIVE_DEDUP_KEY_BYTES
             || path.len() > cap
@@ -2457,18 +2490,26 @@ impl SopEngine {
             return Ok(Outcome::InvalidInput);
         }
         // Lookup accepted receipts before current matching.
-        if let Some(replay) = self.replay_queued_webhook(path, payload, key, authority_hash)? {
-            return Ok(replay);
-        }
+        anyhow::ensure!(
+            !self.queue_store_open_failed,
+            "durable webhook receipt store unavailable"
+        );
         let key_hash = digest_json(&(path, key, authority_hash))?;
         let request_hash = digest_json(&(path, payload))?;
+        if let Some(existing) = queue_store.webhook_receipt(&key_hash)? {
+            return Ok(if existing.request_hash == request_hash {
+                Outcome::Accepted(existing)
+            } else {
+                Outcome::Conflict
+            });
+        }
         let event = SopEvent {
             source: SopTriggerSource::Webhook,
             topic: Some(path.to_string()),
             payload: payload.map(str::to_string),
             timestamp: now_iso8601(),
         };
-        let event = match ContentSafety::from_sop_config(&self.config).screen_event(&event) {
+        let event = match ContentSafety::from_sop_config(queue_config).screen_event(&event) {
             super::external_content::ScreenVerdict::Allow {
                 event,
                 outcome: crate::security::ScanOutcome::Safe,
@@ -2524,10 +2565,9 @@ impl SopEngine {
         };
         let mut persisted = PersistedRun::new(run.clone(), now, SopTriggerSource::Webhook);
         persisted.writer = Some(self.writer_id.clone());
-        match self
-            .store
-            .accept_queued_webhook(&persisted, &receipt, self.config.max_queued_runs)?
-        {
+        let admission = queue_store.accept_queued_webhook(&persisted, &receipt, max_queued)?;
+        drop(live_guard);
+        match admission {
             WebhookQueueAdmission::Accepted(receipt) => {
                 self.note_run_revision(&run.run_id, persisted.revision);
                 self.notify_run(&run, true);
@@ -2546,13 +2586,6 @@ impl SopEngine {
         &mut self,
         current_authority_hash: Option<&str>,
     ) -> Result<Vec<SopRunAction>> {
-        if !self
-            .active_runs
-            .values()
-            .any(|r| r.status == SopRunStatus::Queued)
-        {
-            return Ok(Vec::new());
-        }
         let queued = self.store.queued_webhooks()?;
         let mut actions = Vec::new();
         for (receipt, prior) in queued {
@@ -2604,6 +2637,22 @@ impl SopEngine {
         let Some(sop) = sop else {
             return Ok(None);
         };
+        // Reject revoked custody even while execution slots are occupied.
+        let current_binding = self.execution_capability.as_ref().map(|c| {
+            super::queue::configured_webhook_authority(&c.config_handle().read())
+        });
+        let current = match &current_binding {
+            Some(binding) => binding.as_deref(),
+            None => current_authority_hash,
+        };
+        if current != Some(receipt.authority_hash.as_str()) {
+            self.finish_run(
+                &id,
+                SopRunStatus::Failed,
+                Some("queued webhook authority changed".into()),
+            )?;
+            return Ok(None);
+        }
         if !matches!(self.evaluate_admission(&sop.name), SopAdmission::Admit) {
             return Ok(None);
         }
@@ -9773,6 +9822,14 @@ mod tests {
         else {
             panic!("not accepted")
         };
+        config.sop.max_queued_runs = 1;
+        authority.publish_for_test(config.clone());
+        assert!(matches!(
+            engine
+                .enqueue_webhook("/sop/queued", Some("{}"), "second", &original)
+                .unwrap(),
+            WebhookAcceptance::Full
+        ));
         config.gateway.webhook_secret = Some("rotated-secret".into());
         authority.publish_for_test(config);
         assert!(
@@ -9786,6 +9843,40 @@ mod tests {
             SopRunStatus::Failed
         );
         assert_eq!(store.claim_counts("queued").unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn drain_reconciles_durable_queue_without_an_active_snapshot() {
+        use super::super::queue::{WebhookAcceptance, webhook_authority_hash};
+        use super::super::store::SqliteRunStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("runs.db");
+        let mut sop = test_sop("queued", SopExecutionMode::Auto, SopPriority::Normal);
+        sop.triggers = vec![SopTrigger::Webhook {
+            path: "/sop/queued".into(),
+        }];
+        let config = SopConfig {
+            max_queued_runs: 2,
+            ..SopConfig::default()
+        };
+        let auth = webhook_authority_hash("test-secret");
+        let mut accepting =
+            engine_with_config_sops(config.clone(), vec![sop.clone()])
+                .with_store(Arc::new(SqliteRunStore::open(&db).unwrap()));
+        let WebhookAcceptance::Accepted(receipt) = accepting
+            .enqueue_webhook("/sop/queued", Some("{}"), "one", &auth)
+            .unwrap()
+        else {
+            panic!("not accepted")
+        };
+        drop(accepting);
+        let mut rebuilt = engine_with_config_sops(config, vec![sop])
+            .with_store(Arc::new(SqliteRunStore::open(&db).unwrap()));
+        assert!(rebuilt.get_run(&receipt.run_id).is_none());
+        let actions = rebuilt.drain_queued_webhooks(Some(&auth)).unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(extract_run_id(&actions[0]), receipt.run_id);
+        assert!(rebuilt.drain_queued_webhooks(Some(&auth)).unwrap().is_empty());
     }
 
     #[test]
@@ -9832,6 +9923,16 @@ mod tests {
             rebuilt.get_run(&first.run_id).unwrap().status,
             SopRunStatus::Queued
         );
+        assert!(
+            rebuilt
+                .advance_step(&first.run_id, completed_step_result(0, "unadmitted"))
+                .is_err()
+        );
+        assert_eq!(
+            rebuilt.get_run(&first.run_id).unwrap().status,
+            SopRunStatus::Queued
+        );
+        assert_eq!(store.claim_counts("queued").unwrap(), (0, 0));
         assert!(
             matches!(rebuilt.enqueue_webhook("/sop/queued",Some("{}"),"one",&auth).unwrap(),WebhookAcceptance::Accepted(receipt) if receipt.run_id==first.run_id)
         );
@@ -9978,16 +10079,6 @@ mod tests {
         let action = owner
             .advance_step(&run_id, completed_step_result(4, "removed worktree"))
             .unwrap();
-        assert!(
-            rebuilt
-                .advance_step(&first.run_id, completed_step_result(0, "unadmitted"))
-                .is_err()
-        );
-        assert_eq!(
-            rebuilt.get_run(&first.run_id).unwrap().status,
-            SopRunStatus::Queued
-        );
-        assert_eq!(store.claim_counts("queued").unwrap(), (0, 0));
         assert!(matches!(action, SopRunAction::Completed { .. }));
 
         let replay = stale.advance_step(&run_id, completed_step_result(1, "removed worktree"));

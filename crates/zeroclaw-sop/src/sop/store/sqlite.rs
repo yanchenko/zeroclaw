@@ -321,9 +321,7 @@ impl SopRunStore for SqliteRunStore {
 
     fn queued_webhooks(&self) -> Result<Vec<(WebhookReceipt, PersistedRun)>, StoreError> {
         if !self.durable {
-            return Err(StoreError::Backend(
-                "durable webhook queue unavailable".into(),
-            ));
+            return Ok(Vec::new());
         }
         let db = self.lock()?;
         let mut stmt = db.prepare("SELECT q.json,r.json FROM sop_webhook_receipts q JOIN sop_runs r ON q.run_id=r.run_id WHERE r.terminal=0 AND json_extract(r.json,'$.run.status')='queued' ORDER BY q.seq").map_err(sql_err)?;
