@@ -759,6 +759,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn telegram_poll_context_binds_exact_origin_and_preserves_headless_delivery() {
+        use zeroclaw_api::tool::{TelegramPollOrigin, ToolExecutionContext};
+        let origin = Arc::new(NativePollChannel::new("telegram.origin", false));
+        let other = Arc::new(NativePollChannel::new("telegram.other", false));
+        let tool = PollTool::new(
+            Arc::new(SecurityPolicy::default()),
+            make_channel_map(vec![origin.clone(), other.clone()]),
+        );
+        let context = ToolExecutionContext::default().with_telegram_poll_origin(Some(
+            TelegramPollOrigin::exact("telegram", "origin", "123:456"),
+        ));
+        let base = json!({"question":"Choose","options":["A","B"]});
+        for (channel, recipient) in [
+            ("telegram.other", "123:456"),
+            ("telegram.origin", "123:789"),
+        ] {
+            let mut args = base.clone();
+            args["channel"] = json!(channel);
+            args["recipient"] = json!(recipient);
+            assert!(
+                !tool
+                    .execute_with_context(args, &context)
+                    .await
+                    .unwrap()
+                    .success
+            );
+        }
+        let unavailable = ToolExecutionContext::default().with_telegram_poll_origin(Some(
+            TelegramPollOrigin::Unavailable("turn-poll-route-unavailable"),
+        ));
+        assert!(
+            !tool
+                .execute_with_context(base.clone(), &unavailable)
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(origin.polls.read().is_empty());
+        assert!(other.polls.read().is_empty());
+        assert!(origin.sent.read().is_empty());
+        assert!(other.sent.read().is_empty());
+        assert!(
+            tool.execute_with_context(base.clone(), &context)
+                .await
+                .unwrap()
+                .success
+        );
+        assert_eq!(origin.polls.read()[0].recipient, "123:456");
+        let mut explicit = base;
+        explicit["channel"] = json!("telegram.other");
+        explicit["recipient"] = json!("987");
+        assert!(tool.execute(explicit).await.unwrap().success);
+        assert_eq!(other.polls.read()[0].recipient, "987");
+    }
+
+    #[tokio::test]
     async fn explicit_poll_readiness_distinguishes_block_unknown_and_fallback() {
         use ConversationCapabilityReadiness::{Available, Blocked, Unknown, Unsupported};
         let channel = Arc::new(NativePollChannel::new("poll-fixture", false));
