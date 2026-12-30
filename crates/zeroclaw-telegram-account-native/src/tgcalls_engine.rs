@@ -226,7 +226,7 @@ impl TgCallsEngine {
         let config = Config {
             version: VOICE_VERSION,
             key: ready.key(),
-            outgoing: false,
+            outgoing: lease.outgoing(),
             enable_p2p: ready.enable_p2p,
             max_api_layer: ready.max_layer,
             servers: &servers,

@@ -112,6 +112,40 @@ impl NativeCallLease {
     pub fn deadline(&self) -> Instant {
         self.deadline
     }
+    pub fn outgoing(&self) -> bool {
+        self.lease.outgoing()
+    }
+}
+
+/// Local outgoing approval has no destination supplied by the model: only
+/// the enrolled exact ordinary owner and current Voice grant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OutgoingOffer {
+    authority: Authority,
+    nonce: u128,
+    deadline: Instant,
+}
+pub struct NativeOutgoingCallOffer(OutgoingOffer);
+/// One-use native create reservation with the immutable call generation.
+/// Local/persistent native IDs are not known until the exact receipt binds.
+pub struct NativeOutgoingCreateLease {
+    lease: CallLease,
+    offer: OutgoingOffer,
+    peer_id: u64,
+}
+impl NativeOutgoingCreateLease {
+    pub fn authority(&self) -> NativeCallAuthority {
+        NativeCallAuthority(self.lease.token())
+    }
+    pub fn cancellation(&self) -> CancellationToken {
+        self.lease.cancellation()
+    }
+    pub fn deadline(&self) -> Instant {
+        self.offer.deadline
+    }
+    pub fn peer_id(&self) -> u64 {
+        self.peer_id
+    }
 }
 
 /// One native receive attempt, minted by the account actor before polling.
@@ -251,6 +285,8 @@ struct State {
     native_consent_revision: u64,
     pending_native_call: Option<CallOffer>,
     approved_native_call: Option<NativeCallLease>,
+    pending_native_outgoing: Option<OutgoingOffer>,
+    approved_native_outgoing: Option<NativeOutgoingCreateLease>,
     seen_native_calls: HashSet<(i32, i64)>,
 }
 impl State {
@@ -346,10 +382,28 @@ impl State {
         {
             self.gate.stop_call(lease.lease.token());
         }
+        if self
+            .pending_native_outgoing
+            .is_some_and(|offer| now >= offer.deadline)
+        {
+            self.pending_native_outgoing = None;
+        }
+        if self
+            .approved_native_outgoing
+            .as_ref()
+            .is_some_and(|lease| now >= lease.deadline())
+            && let Some(lease) = self.approved_native_outgoing.take()
+        {
+            self.gate.stop_call(lease.lease.token());
+        }
         self.pending.retain(|_, p| now < p.deadline);
         self.active.retain(|_, a| now < a.deadline);
     }
     fn clear_captures(&mut self) {
+        self.pending_native_outgoing = None;
+        if let Some(lease) = self.approved_native_outgoing.take() {
+            self.gate.stop_call(lease.lease.token());
+        }
         self.pending.clear();
         self.active.clear();
         self.pending_native_call = None;
@@ -487,6 +541,8 @@ impl Worker {
                         native_consent_revision: 0,
                         pending_native_call: None,
                         approved_native_call: None,
+                        pending_native_outgoing: None,
+                        approved_native_outgoing: None,
                         seen_native_calls: HashSet::new(),
                     })
                 })();
@@ -848,6 +904,7 @@ impl TelegramAccountChannel {
                 ensure!(
                     s.pending_native_call.is_none()
                         && s.approved_native_call.is_none()
+                        && s.pending_native_outgoing.is_none()
                         && !s.gate.has_active_call(),
                     "account incoming call capacity"
                 );
@@ -994,6 +1051,163 @@ impl TelegramAccountChannel {
         guard.disarm();
         result
     }
+    /// Prepare an exact local approval prompt, never an agent tool.
+    pub async fn prepare_native_outgoing_call(&self) -> Result<NativeOutgoingCallOffer> {
+        self.worker
+            .call(|s| {
+                s.expire(Instant::now());
+                let authority = s
+                    .gate
+                    .capture()
+                    .map_err(|_| anyhow::Error::msg("account identity unverified"))?;
+                s.gate
+                    .check_voice(authority)
+                    .map_err(|_| anyhow::Error::msg("account Voice grant absent"))?;
+                ensure!(
+                    s.native_registered && s.route.is_some(),
+                    "native outgoing route unbound"
+                );
+                ensure!(
+                    s.pending_native_call.is_none()
+                        && s.approved_native_call.is_none()
+                        && s.pending_native_outgoing.is_none()
+                        && !s.gate.has_active_call(),
+                    "account call slot occupied"
+                );
+                let offer = OutgoingOffer {
+                    authority,
+                    nonce: uuid::Uuid::new_v4().as_u128(),
+                    deadline: Instant::now()
+                        .checked_add(TTL)
+                        .ok_or_else(|| anyhow::Error::msg("outgoing approval deadline overflow"))?,
+                };
+                s.pending_native_outgoing = Some(offer);
+                Ok(NativeOutgoingCallOffer(offer))
+            })
+            .await
+    }
+
+    /// Consume the presented prompt and reserve the call generation before
+    /// any CreateCall can be handed to the native transport.
+    pub async fn approve_native_outgoing_call(&self, offer: NativeOutgoingCallOffer) -> Result<()> {
+        let mut guard = StopOnDrop::new(self.worker.stop.clone());
+        let result = self
+            .worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                ensure!(
+                    s.native_registered
+                        && s.route.is_some()
+                        && s.pending_native_outgoing == Some(offer.0),
+                    "account outgoing approval stale"
+                );
+                s.pending_native_outgoing = None;
+                let lease = s
+                    .gate
+                    .reserve_outgoing_create(offer.0.authority, s.enrollment.owner_id)
+                    .map_err(|_| anyhow::Error::msg("account outgoing approval denied"))?;
+                s.approved_native_outgoing = Some(NativeOutgoingCreateLease {
+                    lease,
+                    offer: offer.0,
+                    peer_id: s.enrollment.owner_id,
+                });
+                Ok(())
+            })
+            .await;
+        guard.disarm();
+        result
+    }
+
+    pub async fn decline_native_outgoing_call(&self, offer: NativeOutgoingCallOffer) -> Result<()> {
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                ensure!(
+                    s.pending_native_outgoing == Some(offer.0),
+                    "account outgoing approval stale"
+                );
+                s.pending_native_outgoing = None;
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn take_native_outgoing_call(
+        &self,
+        identity: NativeIdentityEpoch,
+    ) -> Result<Option<NativeOutgoingCreateLease>> {
+        let mut guard = StopOnDrop::new(self.worker.stop.clone());
+        let result = self
+            .worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                ensure!(
+                    s.gate.same_identity_epoch(identity.0),
+                    "account outgoing epoch stale"
+                );
+                if s.native_registered
+                    && s.route.is_some()
+                    && s.approved_native_outgoing
+                        .as_ref()
+                        .is_some_and(|lease| s.gate.call_is_current(lease.lease.token()))
+                {
+                    Ok(s.approved_native_outgoing.take())
+                } else {
+                    Ok(None)
+                }
+            })
+            .await;
+        guard.disarm();
+        result
+    }
+
+    /// The sole native owner has already verified the exact typed physical
+    /// client, CreateCall receipt and matching outgoing metadata. Bind the
+    /// same call generation once, inside the callback before any Ready body.
+    pub fn bind_native_outgoing_call_now(
+        &self,
+        identity: NativeIdentityEpoch,
+        creation: &NativeOutgoingCreateLease,
+        peer: u64,
+        local: i32,
+        unique: i64,
+        transport_deadline: Instant,
+    ) -> Result<NativeCallLease> {
+        let token = creation.lease.token();
+        let offer = creation.offer;
+        let deadline = Instant::now()
+            .checked_add(COMMAND_TIMEOUT)
+            .ok_or_else(|| anyhow::Error::msg("outgoing call binding deadline overflow"))?
+            .min(offer.deadline)
+            .min(transport_deadline);
+        self.worker.call_native(deadline, move |s| {
+            ensure!(
+                Instant::now() < deadline
+                    && s.native_registered
+                    && s.route.is_some()
+                    && s.gate.same_identity_epoch(identity.0)
+                    && peer == s.enrollment.owner_id
+                    && local > 0
+                    && unique != 0
+                    && s.seen_native_calls.len() < 1024
+                    && !s
+                        .seen_native_calls
+                        .iter()
+                        .any(|(id, server)| *id == local || *server == unique),
+                "account outgoing call binding denied"
+            );
+            let lease = s
+                .gate
+                .bind_outgoing_create(token, local, unique)
+                .map_err(|_| anyhow::Error::msg("account outgoing call binding stale"))?;
+            s.seen_native_calls.insert((local, unique));
+            Ok(NativeCallLease {
+                lease,
+                deadline: offer.deadline,
+            })
+        })
+    }
+
     pub async fn check_native_call(
         &self,
         identity: NativeIdentityEpoch,
@@ -2246,6 +2460,181 @@ mod tests {
         assert!(second.cancellation().is_cancelled());
         grant(&channel).await;
         assert!(channel.begin_native_call_observation(epoch).await.is_err());
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_outgoing_idle_poll_before_owner_route_binding_is_inert() {
+        let dir = private_test_dir();
+        let (channel, _) = TelegramAccountChannel::open(
+            "private".into(),
+            ENROLLMENT,
+            dir.path().join("receipts.sqlite"),
+        )
+        .await
+        .unwrap();
+        let ticket = channel.begin_authorization().await.unwrap();
+        let epoch = channel
+            .verify_native_identity(
+                ticket,
+                VerifiedIdentity {
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    ordinary_private: true,
+                },
+            )
+            .await
+            .unwrap();
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        assert!(channel.prepare_native_outgoing_call().await.is_err());
+        assert!(
+            channel
+                .take_native_outgoing_call(epoch)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!channel.native_transport_is_sealed());
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_outgoing_call_reserves_before_create_and_binds_only_once() {
+        let dir = private_test_dir();
+        let (channel, _, identity) = enrolled(dir.path().join("receipts.sqlite")).await;
+        assert!(channel.prepare_native_outgoing_call().await.is_err());
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        // A prepared local ticket excludes incoming offers; neither has native I/O yet.
+        let declined = channel.prepare_native_outgoing_call().await.unwrap();
+        let observed = channel
+            .begin_native_call_observation(identity)
+            .await
+            .unwrap();
+        assert!(
+            channel
+                .record_native_incoming_call(observed, 42, 91, -19)
+                .await
+                .is_err()
+        );
+        channel
+            .decline_native_outgoing_call(declined)
+            .await
+            .unwrap();
+        assert!(
+            channel
+                .take_native_outgoing_call(identity)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // A definitive native refusal before a local ID is assigned can stop
+        // the unbound reservation without losing the owner grant or text actor.
+        let refused = channel.prepare_native_outgoing_call().await.unwrap();
+        channel.approve_native_outgoing_call(refused).await.unwrap();
+        let refused = channel
+            .take_native_outgoing_call(identity)
+            .await
+            .unwrap()
+            .unwrap();
+        let refused_generation = refused.lease.generation();
+        channel.stop_native_call(refused.authority()).await.unwrap();
+        assert!(refused.cancellation().is_cancelled());
+        assert!(!channel.native_transport_is_sealed());
+
+        let approved = channel.prepare_native_outgoing_call().await.unwrap();
+        channel
+            .approve_native_outgoing_call(approved)
+            .await
+            .unwrap();
+        let create = channel
+            .take_native_outgoing_call(identity)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(create.peer_id(), 42);
+        assert!(
+            channel
+                .take_native_outgoing_call(identity)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let old = create.authority();
+        let expected_generation = create.lease.generation();
+        assert!(expected_generation > refused_generation);
+        let cancel = create.cancellation();
+        assert!(channel.check_native_call(identity, old).await.is_ok());
+        assert!(channel.prepare_native_outgoing_call().await.is_err());
+
+        let bound = {
+            let channel = channel.clone();
+            std::thread::spawn(move || {
+                assert!(
+                    channel
+                        .bind_native_outgoing_call_now(
+                            identity,
+                            &create,
+                            42,
+                            7,
+                            0,
+                            create.deadline()
+                        )
+                        .is_err()
+                );
+                assert!(
+                    channel
+                        .bind_native_outgoing_call_now(
+                            identity,
+                            &create,
+                            43,
+                            7,
+                            -9,
+                            create.deadline()
+                        )
+                        .is_err()
+                );
+                let bound = channel
+                    .bind_native_outgoing_call_now(identity, &create, 42, 7, -9, create.deadline())
+                    .unwrap();
+                assert!(
+                    channel
+                        .bind_native_outgoing_call_now(
+                            identity,
+                            &create,
+                            42,
+                            8,
+                            -10,
+                            create.deadline()
+                        )
+                        .is_err()
+                );
+                bound
+            })
+            .join()
+            .unwrap()
+        };
+        assert!(bound.outgoing());
+        assert_eq!(bound.generation(), expected_generation);
+        assert_eq!((bound.call_id(), bound.unique_id()), (7, -9));
+        assert!(channel.check_native_call(identity, old).await.is_err());
+        assert!(
+            channel
+                .check_native_call(identity, bound.authority())
+                .await
+                .is_ok()
+        );
+        assert!(!cancel.is_cancelled());
+        channel.revoke_native_voice_consent().await.unwrap();
+        assert!(cancel.is_cancelled() && bound.cancellation().is_cancelled());
+        assert!(
+            channel
+                .check_native_call(identity, bound.authority())
+                .await
+                .is_err()
+        );
         channel.close().await.unwrap();
     }
 }
