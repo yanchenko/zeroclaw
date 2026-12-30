@@ -101,11 +101,36 @@ impl NativeAccountHost {
         receipt_db: PathBuf,
         outbound_documents: bool,
     ) -> Result<Self> {
-        let (channel, outbound) = TelegramAccountChannel::open_with_outbound_documents(
+        Self::open_with_outbound_media(
+            alias,
+            agent,
+            enrollment,
+            receipt_db,
+            outbound_documents,
+            None,
+        )
+        .await
+    }
+
+    /// Trusted host may bind a configured owning-agent voice-note provider.
+    /// This constructor grants neither Chat nor native voice permissions.
+    pub async fn open_with_outbound_media(
+        alias: String,
+        agent: String,
+        enrollment: AccountEnrollment,
+        receipt_db: PathBuf,
+        outbound_documents: bool,
+        voice_config: Option<&Config>,
+    ) -> Result<Self> {
+        let voice_tts = voice_config.and_then(|config| {
+            zeroclaw_channels::telegram_account::configured_voice_tts(config, &agent, true)
+        });
+        let (channel, outbound) = TelegramAccountChannel::open_with_outbound_media(
             alias,
             enrollment,
             receipt_db,
             outbound_documents,
+            voice_tts,
         )
         .await?;
         let channel = Arc::new(channel);

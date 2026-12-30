@@ -6,18 +6,19 @@ use super::{
 use anyhow::{Result, ensure};
 use std::collections::BTreeMap;
 use tdlib_native::{
-    Int53, Int64,
+    Bytes, Int53, Int64,
     api::{
         functions::SendMessage,
         types::{
-            FormattedText, InputDocument, InputFile, InputMessageContent, LinkPreviewOptions,
-            MessageSendOptions,
+            FormattedText, InputDocument, InputFile, InputMessageContent, InputVoiceNote,
+            LinkPreviewOptions, MessageSendOptions,
         },
     },
 };
 use zeroclaw_channels::telegram_account::{
     AccountEnrollment, ClaimedOutboundText, MAX_ACCOUNT_TEXT_BYTES, NativeIdentityEpoch,
-    SubmissionOutcome, TelegramAccountChannel, valid_outbound_document,
+    OutboundMedia, OutboundMediaKind, SubmissionOutcome, TelegramAccountChannel,
+    outbound_voice_duration, valid_outbound_document,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,17 +48,37 @@ pub(super) struct PreparedSend {
     early: BTreeMap<i64, Terminal>,
     outcome: Option<SubmissionOutcome>,
 }
-fn owner_document_content(
-    document: zeroclaw_api::media::MediaAttachment,
+fn owner_media_content(
+    media: OutboundMedia,
     caption: &str,
 ) -> Result<(InputMessageContent, tempfile::TempDir)> {
     use std::io::Write;
-    ensure!(
-        valid_outbound_document(&document),
-        "account document denied"
-    );
-    let caption = zeroclaw_channels::util::media_caption(caption)
-        .ok_or_else(|| anyhow::Error::msg("account document caption denied"))?;
+    let (filename, data, duration, caption) = match media {
+        OutboundMedia::Document(document) => {
+            ensure!(
+                valid_outbound_document(&document),
+                "account document denied"
+            );
+            let caption = zeroclaw_channels::util::media_caption(caption)
+                .ok_or_else(|| anyhow::Error::msg("account document caption denied"))?;
+            (
+                document.file_name,
+                document.data,
+                None,
+                Some(caption.to_owned()),
+            )
+        }
+        OutboundMedia::VoiceNote {
+            data,
+            duration_secs,
+        } => {
+            ensure!(
+                outbound_voice_duration(&data) == Some(duration_secs),
+                "account voice note denied"
+            );
+            ("voice.ogg".into(), data, Some(duration_secs), None)
+        }
+    };
     let mut directory = tempfile::Builder::new();
     directory.prefix("zeroclaw-telegram-upload-");
     #[cfg(unix)]
@@ -68,7 +89,7 @@ fn owner_document_content(
     let directory = directory
         .tempdir()
         .map_err(|_| anyhow::Error::msg("account upload directory unavailable"))?;
-    let path = directory.path().join(&document.file_name);
+    let path = directory.path().join(filename);
     let native_path = path
         .to_str()
         .ok_or_else(|| anyhow::Error::msg("account upload path unsupported"))?
@@ -83,23 +104,36 @@ fn owner_document_content(
     let mut file = options
         .open(&path)
         .map_err(|_| anyhow::Error::msg("account upload snapshot unavailable"))?;
-    file.write_all(&document.data)
+    file.write_all(&data)
         .map_err(|_| anyhow::Error::msg("account upload snapshot failed"))?;
     drop(file);
-    Ok((
+    let file = Some(Box::new(InputFile::InputFileLocal { path: native_path }));
+    let content = if let Some(duration) = duration {
+        InputMessageContent::InputMessageVoiceNote {
+            voice_note: Some(Box::new(InputVoiceNote::InputVoiceNote {
+                voice_note: file,
+                duration,
+                waveform: Bytes(vec![]),
+            })),
+            caption: None,
+            self_destruct_type: None,
+        }
+    } else {
         InputMessageContent::InputMessageDocument {
             document: Some(Box::new(InputDocument::InputDocument {
-                document: Some(Box::new(InputFile::InputFileLocal { path: native_path })),
+                document: file,
                 thumbnail: None,
                 disable_content_type_detection: true,
             })),
-            caption: Some(Box::new(FormattedText::FormattedText {
-                text: caption.to_owned(),
-                entities: vec![],
-            })),
-        },
-        directory,
-    ))
+            caption: caption.map(|text| {
+                Box::new(FormattedText::FormattedText {
+                    text,
+                    entities: vec![],
+                })
+            }),
+        }
+    };
+    Ok((content, directory))
 }
 
 impl PreparedSend {
@@ -116,8 +150,8 @@ impl PreparedSend {
             "account claimed send denied"
         );
         let zero = Int53::new(0).ok_or_else(|| anyhow::Error::msg("invalid zero TDLib ID"))?;
-        let (content, upload_dir) = if let Some(document) = claim.take_document() {
-            match owner_document_content(document, claim.text()) {
+        let (content, upload_dir) = if let Some(media) = claim.take_media() {
+            match owner_media_content(media, claim.text()) {
                 Ok((content, dir)) => (content, Some(dir)),
                 Err(_) => {
                     return Ok(Self {
@@ -182,15 +216,15 @@ impl PreparedSend {
             outcome: None,
         })
     }
-    pub(super) fn is_document(&self) -> bool {
-        self.claim.is_document()
+    pub(super) fn media_kind(&self) -> Option<OutboundMediaKind> {
+        self.claim.media_kind()
     }
     pub(super) fn take_upload_dir(&mut self) -> Option<tempfile::TempDir> {
         self.upload_dir.take()
     }
-    /// Exact typed direct SendMessage rejection before any local/early receipt.
-    pub(super) fn reject_initial_document(&mut self) -> bool {
-        if self.is_document()
+    /// Exact typed direct media SendMessage rejection before any local/early receipt.
+    pub(super) fn reject_initial_media(&mut self) -> bool {
+        if self.media_kind().is_some()
             && self.request.is_none()
             && self.temp_id.is_none()
             && self.early.is_empty()
@@ -207,7 +241,7 @@ impl PreparedSend {
         channel: &TelegramAccountChannel,
         epoch: NativeIdentityEpoch,
     ) -> Result<SubmissionOutcome> {
-        channel.reject_unsubmitted_document(epoch, self.claim).await
+        channel.reject_unsubmitted_media(epoch, self.claim).await
     }
     pub(super) fn take_request(&mut self) -> Option<SendMessage> {
         if self.outcome.is_some() {
@@ -816,6 +850,18 @@ mod tests {
                         ..Default::default()
                     },
                 },
+            );
+            assert!(
+                zeroclaw_channels::telegram_account::configured_voice_tts(&config, "agent", false)
+                    .is_none()
+            );
+            assert!(
+                zeroclaw_channels::telegram_account::configured_voice_tts(
+                    &config,
+                    "different-agent",
+                    true
+                )
+                .is_none()
             );
             let mut actor = Actor::open_with_voice_config(&config).await;
             let (msg, listener) = actor.bound_text().await;
