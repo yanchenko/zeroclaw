@@ -20,7 +20,6 @@ pub enum ConversationCapabilityReadiness {
     Blocked,
 }
 
-
 /// Reserved `ChannelMessage.subject` prefix the git/forge channel uses to
 /// label SOP-ingress events. Routing is NOT keyed on this (see
 /// `ChannelMessage::internal_sop_event`); it exists so channels that fill

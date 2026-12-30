@@ -91,8 +91,23 @@ impl NativeAccountHost {
         enrollment: AccountEnrollment,
         receipt_db: PathBuf,
     ) -> Result<Self> {
-        let (channel, outbound) =
-            TelegramAccountChannel::open(alias, enrollment, receipt_db).await?;
+        Self::open_with_outbound_documents(alias, agent, enrollment, receipt_db, false).await
+    }
+    /// Trusted explicit opt-in; never grants Chat or native document permission.
+    pub async fn open_with_outbound_documents(
+        alias: String,
+        agent: String,
+        enrollment: AccountEnrollment,
+        receipt_db: PathBuf,
+        outbound_documents: bool,
+    ) -> Result<Self> {
+        let (channel, outbound) = TelegramAccountChannel::open_with_outbound_documents(
+            alias,
+            enrollment,
+            receipt_db,
+            outbound_documents,
+        )
+        .await?;
         let channel = Arc::new(channel);
         let registration = NativeAccountRegistration::new(channel.clone(), agent).await?;
         Ok(Self {

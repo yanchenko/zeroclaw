@@ -48,3 +48,26 @@ actor capture and bound final receipts, and the actual shared dispatcher
 registration. They do not load TDLib or log in. Actual library compatibility
 and live existing-session operation require a separately authorized local
 smoke test. No live feature claim is made by these fixtures.
+
+
+## Experimental outbound document
+
+A trusted host may explicitly opt in by calling
+`NativeAccountHost::open_with_outbound_documents`. Ordinary text is unchanged
+and no daemon/configuration factory enables this by default. Fresh exact
+owner-chat verification must report native document permission, and later
+permission updates can refuse a document without revoking ordinary Chat.
+The runtime's existing `send_via` tool may stage one policy-authorized file from
+the canonical current workspace for this exact bound final reply; it does
+not send directly, accept raw paths through the native API, or retry.
+The native owner uses the staged bytes in a private 0700 directory/0600
+file on Unix, a single typed TDLib document request and exact terminal
+receipt. Document attempts allow up to 15 seconds within the existing
+receipt lifetime; no duplicate text fallback on failure. A confirmed
+terminal success/refusal removes its local snapshot. An ambiguous handoff
+seals the owner; verified native shutdown removes the snapshot. If closure
+cannot be verified, a private snapshot is retained rather than removed
+while TDLib may still be reading it; an operator may clean
+`zeroclaw-telegram-upload-*` directories after the process is definitely
+closed. TDLib's own file cache is independent. Synthetic native fixtures
+prove request construction/receipt behavior, not a live Telegram upload.
