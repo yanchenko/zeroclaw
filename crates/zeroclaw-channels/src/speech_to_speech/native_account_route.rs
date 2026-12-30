@@ -13,8 +13,8 @@ use anyhow::{Result, ensure};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use zeroclaw_gemini_live::session::{ClientTextSender, ControlOutcome, Expiry};
 use zeroclaw_api::attribution::Attributable;
+use zeroclaw_gemini_live::session::{ClientTextSender, ControlOutcome, Expiry};
 
 /// Cloneable handle to the one actor-owned broker. It cannot issue a media
 /// pair from an alias alone; each accepted native lease is checked exactly
@@ -122,7 +122,8 @@ impl NativeLiveTextIngress {
     /// grants and this exact active call before body projection.
     pub fn begin_receive(&self, identity: NativeIdentityEpoch) -> Result<SelectiveReceiveWindow> {
         ensure!(!self.stop.is_cancelled(), "live text input closed");
-        self.actor.begin_selective_receive_for_call(identity, self.authority)
+        self.actor
+            .begin_selective_receive_for_call(identity, self.authority)
     }
 
     /// Never wait for the provider or actor on the native media owner.
@@ -141,14 +142,16 @@ impl NativeLiveTextIngress {
         );
         receipt.check_projection_deadline()?;
         let (completion, outcome) = oneshot::channel();
-        self.tx.try_send(LiveTextInput {
-            receipt,
-            update,
-            completion: LiveTextCompletion {
-                tx: Some(completion),
-                unsettled: LiveTextOutcome::Rejected,
-            },
-        }).map_err(|_| anyhow::Error::msg("live text inbox unavailable"))?;
+        self.tx
+            .try_send(LiveTextInput {
+                receipt,
+                update,
+                completion: LiveTextCompletion {
+                    tx: Some(completion),
+                    unsettled: LiveTextOutcome::Rejected,
+                },
+            })
+            .map_err(|_| anyhow::Error::msg("live text inbox unavailable"))?;
         Ok(outcome)
     }
 }
@@ -205,7 +208,12 @@ impl LiveTextInbox {
                 _ = stop.cancelled() => return,
                 input = self.rx.recv() => input,
             };
-            let Some(LiveTextInput { receipt, update, mut completion }) = input else {
+            let Some(LiveTextInput {
+                receipt,
+                update,
+                mut completion,
+            }) = input
+            else {
                 return;
             };
             if completion.is_closed() {
@@ -221,7 +229,10 @@ impl LiveTextInbox {
                 completion.settle(LiveTextOutcome::Rejected);
                 continue;
             };
-            if completion.is_closed() || stop.is_cancelled() || std::time::Instant::now() >= deadline {
+            if completion.is_closed()
+                || stop.is_cancelled()
+                || std::time::Instant::now() >= deadline
+            {
                 completion.settle(LiveTextOutcome::Rejected);
                 continue;
             }

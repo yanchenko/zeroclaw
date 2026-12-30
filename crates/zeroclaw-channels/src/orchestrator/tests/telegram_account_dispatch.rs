@@ -647,17 +647,24 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
         transport::FakeTransport,
     };
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::telegram_account::private_test_dir();
     let mut f = AccountFixture::open(&dir.path().join("owner.sqlite")).await;
-    let route = f.registration.register_voice_route(PlaybackMode::Legacy).unwrap();
+    let route = f
+        .registration
+        .register_voice_route(PlaybackMode::Legacy)
+        .unwrap();
     let f = Arc::new(f);
     let _ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
     let lease = accepted_voice_call(&f, 7, -9).await;
     // Voice consent changes the exact Chat grant revision; old dates fail closed.
     let cutoff = wall();
-    while wall() <= cutoff {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while wall() <= cutoff {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
 
     let (tx, mut pending) = tokio::sync::mpsc::channel(4);
     let broker = route.broker().clone();
@@ -697,18 +704,31 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
         std::thread::spawn(move || {
             let date = wall();
             let window = ingress.begin_receive(epoch).unwrap();
-            let receipt = channel.capture_selective_receive(window, key, date).unwrap();
+            let receipt = channel
+                .capture_selective_receive(window, key, date)
+                .unwrap();
             let update = TextUpdate {
-                chat_id: 42, sender_id: 42, message_id: key, sent_at_secs: date,
-                ordinary_private_human: true, safe_unforwarded_non_ephemeral: true,
+                chat_id: 42,
+                sender_id: 42,
+                message_id: key,
+                sent_at_secs: date,
+                ordinary_private_human: true,
+                safe_unforwarded_non_ephemeral: true,
                 body: body.into(),
             };
             (receipt, update)
-        }).join().unwrap()
+        })
+        .join()
+        .unwrap()
     };
     let (receipt, update) = capture(8, "typed clarification");
     // Call-bound capture cannot fall back to an independent chat agent.
-    assert!(f.channel.submit_selective_text(receipt, update).await.is_err());
+    assert!(
+        f.channel
+            .submit_selective_text(receipt, update)
+            .await
+            .is_err()
+    );
 
     let (receipt, update) = capture(8, "typed clarification");
     let mut result = ingress.offer(receipt, update).unwrap();
@@ -736,7 +756,9 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
     });
     assert_eq!(
         tokio::time::timeout(std::time::Duration::from_secs(2), result)
-            .await.unwrap().unwrap(),
+            .await
+            .unwrap()
+            .unwrap(),
         LiveTextOutcome::Written
     );
     assert!(endpoint.capture([7; 320]));
@@ -749,9 +771,15 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
             }
             tokio::task::yield_now().await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(
-        sent.lock().unwrap().iter().filter(|frame| **frame == expected).count(),
+        sent.lock()
+            .unwrap()
+            .iter()
+            .filter(|frame| **frame == expected)
+            .count(),
         1
     );
     assert!(!sent.lock().unwrap().iter().any(|frame| {
@@ -763,7 +791,9 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
     let result = ingress.offer(receipt, update).unwrap();
     assert_eq!(
         tokio::time::timeout(std::time::Duration::from_secs(2), result)
-            .await.unwrap().unwrap(),
+            .await
+            .unwrap()
+            .unwrap(),
         LiveTextOutcome::Rejected
     );
     assert!(pending.try_recv().is_err());

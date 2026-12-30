@@ -291,7 +291,9 @@ impl State {
                 && window.enrollment == self.enrollment
                 && self.selective_grant == Some((window.authority, window.grant_secs))
                 && self.gate.check_chat(window.authority).is_ok()
-                && window.live_call.is_none_or(|call| self.gate.call_is_current(call)),
+                && window
+                    .live_call
+                    .is_none_or(|call| self.gate.call_is_current(call)),
             "account selective receive window denied"
         );
         Ok(now)
@@ -1375,7 +1377,9 @@ impl TelegramAccountChannel {
                     }
                     Err(_) => anyhow::bail!("account live admission denied"),
                 };
-                let body = s.gate.bind_text(admitted)
+                let body = s
+                    .gate
+                    .bind_text(admitted)
                     .map_err(|_| anyhow::Error::msg("account live bind denied"))?;
                 Ok((body, receipt.window.deadline))
             })

@@ -32,7 +32,10 @@ pub mod native_account_route;
 pub mod owned_provider;
 #[cfg(any(
     feature = "gpt-subscription-rtc",
-    all(target_pointer_width = "64", any(test, feature = "grok-subscription-ws"))
+    all(
+        target_pointer_width = "64",
+        any(test, feature = "grok-subscription-ws")
+    )
 ))]
 mod voice_wire_json;
 #[cfg(all(
@@ -871,7 +874,8 @@ impl SpeechToSpeechChannel {
             "owned route requires admitted media"
         );
         let attachment = self.attach_session(&session)?;
-        self.drive_session(session, tx, None, attachment, None).await
+        self.drive_session(session, tx, None, attachment, None)
+            .await
     }
 
     /// Drive one already admitted call through the exact supervised broker
@@ -1017,7 +1021,10 @@ impl SpeechToSpeechChannel {
         F: Future<Output = Result<OwnedVoiceSession>>,
     {
         #[cfg(any(test, feature = "channel-telegram-account"))]
-        anyhow::ensure!(media.live_text.is_none(), "provider user text capability unavailable");
+        anyhow::ensure!(
+            media.live_text.is_none(),
+            "provider user text capability unavailable"
+        );
         let (tx, attachment) = self.reserve_owned_media(&media)?;
         let stop = media.stop.clone();
         let mut provider = tokio::select! {
