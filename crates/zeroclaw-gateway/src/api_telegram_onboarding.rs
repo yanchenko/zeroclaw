@@ -124,9 +124,9 @@ async fn status(
     headers: HeaderMap,
     principal: RequestPrincipal,
 ) -> HttpResult<Response> {
-    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::GET).await?;
+    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::GET).await?;
     Ok(no_store(Json(
-        controller.status(&guard.current_config(), &id).await,
+        controller.status(&state.config, &id).await,
     )))
 }
 #[derive(Deserialize)]
@@ -174,10 +174,10 @@ async fn begin(
 ) -> HttpResult<Response> {
     let Json(form) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
     // Zeroize every write-only form secret even when authorization fails.
-    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
     controller
         .begin(
-            &guard.current_config(),
+            &state.config,
             BeginEnrollment {
                 alias: form.alias,
                 agent: form.agent,
