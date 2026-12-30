@@ -2256,6 +2256,212 @@ async fn native_voice_stop_cancels_active_consult_without_stopping_ordinary_turn
         .unwrap();
 }
 
+#[tokio::test]
+async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/selected"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"text": "spoken owner fixture"})),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::path("/unused"))
+        .respond_with(wiremock::ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let request_started = started.clone();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/delayed"))
+        .respond_with(move |_: &wiremock::Request| {
+            request_started.notify_one();
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"text": "/new"}))
+                .set_delay(Duration::from_secs(10))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    for (enabled, owner_enabled, collision, binding) in [
+        (false, true, false, "local_whisper.selected"),
+        (true, true, false, "local_whisper.missing"),
+        (true, false, false, "local_whisper.selected"),
+        (true, true, true, "local_whisper.selected"),
+        (true, true, false, "local_whisper.selected"),
+        (true, true, false, "local_whisper.delayed"),
+    ] {
+        let delayed = binding == "local_whisper.delayed";
+        let dir = crate::telegram_account::private_test_dir();
+        let f = Arc::new(
+            AccountFixture::open_with_options(
+                &dir.path().join("receipts.sqlite"),
+                AccountChannelOptions {
+                    voice_notes: true,
+                    audio_files: true,
+                    ..Default::default()
+                },
+            )
+            .await,
+        );
+        let provider = Arc::new(HistoryCaptureModelProvider::default());
+        let mut ctx = context_with_provider(
+            f.clone(),
+            Arc::new(RecordingObserver::default()),
+            None,
+            provider.clone(),
+        )
+        .await;
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.media_pipeline.enabled = enabled;
+        config.media_pipeline.transcribe_audio = true;
+        config.transcription.enabled = true;
+        for alias in ["selected", "unused", "delayed"] {
+            config.providers.transcription.local_whisper.insert(
+                alias.into(),
+                zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig {
+                    uri: format!("{}/{alias}", server.uri()),
+                    ..Default::default()
+                },
+            );
+        }
+        config.agents.insert(
+            "test-agent".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                enabled: owner_enabled,
+                transcription_provider: binding.into(),
+                ..Default::default()
+            },
+        );
+        if collision {
+            config.agents.insert(
+                "other-agent".into(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    enabled: true,
+                    channels: vec![format!("{KIND}.{ALIAS}").into()],
+                    ..Default::default()
+                },
+            );
+        }
+        let inner = Arc::get_mut(&mut ctx).unwrap();
+        inner.media_pipeline = config.media_pipeline.clone();
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        inner.live_config = live.handle();
+        inner.prompt_config = Arc::new(config.clone());
+        let ogg = include_bytes!("../../testdata/voice_note.ogg").to_vec();
+        let mut mp3 = b"ID3\x04\0\0\0\0\0\0".to_vec();
+        mp3.extend_from_slice(include_bytes!("../../../../../tests/fixtures/hello.mp3"));
+        let mut offers = f.take_native_media_receiver().await.unwrap();
+        for (id, data, descriptor, filename) in [
+            (
+                7,
+                ogg.clone(),
+                DeferredMediaDescriptor::voice_note(
+                    7,
+                    ogg.len() as i64,
+                    ogg.len() as i64,
+                    1,
+                    "audio/ogg",
+                )
+                .unwrap(),
+                "voice.ogg",
+            ),
+            (
+                8,
+                mp3.clone(),
+                DeferredMediaDescriptor::audio_file(
+                    8,
+                    mp3.len() as i64,
+                    mp3.len() as i64,
+                    1,
+                    "audio/mpeg",
+                )
+                .unwrap(),
+                "audio.mp3",
+            ),
+        ] {
+            let msg = f.media_candidate(id, "", descriptor).await.unwrap();
+            provider.calls.lock().unwrap().clear();
+            if !enabled || !owner_enabled || collision || binding == "local_whisper.missing" {
+                dispatch(ctx.clone(), vec![msg]).await;
+                assert!(offers.try_recv().is_err());
+                assert!(provider.calls.lock().unwrap().is_empty());
+                break;
+            }
+            let native = async {
+                let offer = tokio::time::timeout(Duration::from_secs(3), offers.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let claim = f.claim_native_media(f.epoch, offer).await.unwrap();
+                assert_eq!(claim.descriptor(), descriptor);
+                f.authorize_media_download(f.epoch, &claim).await.unwrap();
+                f.authorize_media_read(f.epoch, &claim).await.unwrap();
+                f.complete_native_media(f.epoch, claim, data.clone())
+                    .await
+                    .unwrap();
+                if delayed {
+                    tokio::time::timeout(Duration::from_secs(3), started.notified())
+                        .await
+                        .unwrap();
+                    let mut updated = config.clone();
+                    updated.media_pipeline.transcribe_audio = false;
+                    live.publish(live.next_revision().unwrap(), updated)
+                        .unwrap();
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(dispatch(ctx.clone(), vec![msg]), native);
+            })
+            .await
+            .unwrap();
+            if delayed {
+                assert!(provider.calls.lock().unwrap().is_empty());
+                assert_eq!(f.sent_count(), 0);
+                break;
+            }
+            assert!(
+                provider
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .flatten()
+                    .any(|(_, text)| text.contains("spoken owner fixture"))
+            );
+            let requests = server.received_requests().await.unwrap();
+            let upload = requests.last().unwrap();
+            assert!(
+                upload
+                    .body
+                    .windows(data.len())
+                    .any(|window| window == data.as_slice())
+            );
+            assert!(
+                upload
+                    .body
+                    .windows(filename.len())
+                    .any(|window| window == filename.as_bytes())
+            );
+        }
+        assert_eq!(
+            f.sent_count(),
+            if enabled && owner_enabled && !collision && binding == "local_whisper.selected" {
+                2
+            } else {
+                0
+            }
+        );
+        f.close().await.unwrap();
+    }
+    server.verify().await;
+}
+
 #[derive(Default)]
 struct BlockingPhotoProvider {
     started: tokio::sync::Notify,

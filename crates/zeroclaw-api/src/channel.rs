@@ -16,6 +16,8 @@ pub enum DeferredMediaStatus {
 pub enum DeferredMediaKind {
     Photo,
     Document,
+    VoiceNote,
+    AudioFile,
 }
 
 /// Reserved `ChannelMessage.subject` prefix the git/forge channel uses to
