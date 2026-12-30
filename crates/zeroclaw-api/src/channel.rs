@@ -1142,6 +1142,11 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     async fn admit_inbound(&self, _message: &ChannelMessage) -> anyhow::Result<bool> {
         Ok(true)
     }
+    /// Revalidate a strictly owned ingress before a modifying hook can execute.
+    /// Default deny; only explicit strict ingress uses this optional check.
+    async fn inbound_authority_current(&self, _message: &ChannelMessage) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// Records only that shared processing returned, not action or delivery success.
     async fn inbound_returned(&self, _message: &ChannelMessage) -> anyhow::Result<()> {
         Ok(())
