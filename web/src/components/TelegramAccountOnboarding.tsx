@@ -67,6 +67,7 @@ export function TelegramAccountOnboarding() {
   const [allowChat, setAllowChat] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
+  const [authVersion, setAuthVersion] = useState(0);
   const refreshSequence = useRef(0);
   const authorityGeneration = useRef(0);
   const statusRequest = useRef<AbortController | null>(null);
@@ -79,15 +80,17 @@ export function TelegramAccountOnboarding() {
   }, []);
   const invalidate = useCallback(() => {
     authorityGeneration.current++;
+    setAuthVersion(authorityGeneration.current);
     refreshSequence.current++;
     statusRequest.current?.abort();
+    statusRequest.current = null;
     busyRef.current = false;
     freshRef.current = false;
     setBusy(false); setFresh(false); setStatus(null); setError(false);
     setAgents([]); setAgent(''); setAlias('personal'); clearInputs();
   }, [clearInputs]);
   const refresh = useCallback(async () => {
-    if (busyRef.current) return;
+    if (busyRef.current || (statusRequest.current && !statusRequest.current.signal.aborted)) return;
     const sequence = ++refreshSequence.current;
     const generation = authorityGeneration.current;
     statusRequest.current?.abort();
@@ -123,6 +126,8 @@ export function TelegramAccountOnboarding() {
         } : null);
         setError(true);
       }
+    } finally {
+      if (statusRequest.current === controller) statusRequest.current = null;
     }
   }, [clearInputs, invalidate]);
   useEffect(() => {
@@ -168,7 +173,7 @@ export function TelegramAccountOnboarding() {
       if (onlyAgent !== undefined) setAgent(onlyAgent);
     }).catch(() => {});
     return () => { alive = false; };
-  }, [available]);
+  }, [available, authVersion]);
   useEffect(() => { setPromptValue(''); }, [status?.setup_id, status?.prompt_id]);
   useEffect(() => { setAllowChat(false); }, [status?.setup_id, status?.candidate?.alias, status?.candidate?.agent,
     status?.candidate?.self_id, status?.candidate?.owner_id, status?.candidate?.owner_chat_id]);

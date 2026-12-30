@@ -181,10 +181,12 @@ test('credential change discards typed secrets and ignores an older status reply
   let holdStatus=false;
   let resolveOld: ((r:Response)=>void)|undefined;
   let phase='idle';
+  let statusReads=0;
   globalThis.fetch=async(input,init)=>{
     const path=new URL(String(input),'http://localhost:42617').pathname;
     if(path==='/api/agents/available') return json({agents:[{alias:'agent',enabled:true}]});
     if(path===root+'/status'){
+      statusReads++;
       if(holdStatus){
         holdStatus=false;
         return new Promise<Response>(resolve=>{resolveOld=resolve;});
@@ -203,6 +205,9 @@ test('credential change discards typed secrets and ignores an older status reply
   holdStatus=true;
   await act(async()=>{intervalCallback?.();await flush();});
   assert.ok(resolveOld);
+  const inFlightReads=statusReads;
+  await act(async()=>{intervalCallback?.();await flush();});
+  assert.equal(statusReads,inFlightReads,'a slow status request must not spawn an overlapping poll');
   phase='unavailable';
   await act(async()=>{fakeWindow.dispatchEvent(new Event('zeroclaw-credentials-changed'));await flush();});
   await act(async()=>{resolveOld!(json({phase:'confirm_owner',setup_id:'stale-setup',candidate:{alias:'private',agent:'agent',self_id:11,owner_id:999999,owner_chat_id:999999},prompt:null,prompt_id:null,qr_matrix:null,verified_username:'old-secret-user',chat_allowed:false}));await flush();});
