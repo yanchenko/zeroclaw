@@ -939,11 +939,22 @@ impl WebAccountController {
         // exact stored choices. A legacy client omitting choices must not
         // accidentally reset a previously confirmed enrollment.
         if vault.record_exists()? {
+            let stored = vault.read()?;
+            // A process may have saved the protected choices on the first
+            // confirmation but stopped before publishing its config entry.
+            // Only a newly reverified, otherwise identical enrollment may
+            // resume that interrupted first publication. Never use this
+            // path to change an existing managed configuration.
+            let mut expected = record.scope.clone();
+            if draft.plan.existing.is_none() {
+                expected.capabilities = stored.scope.capabilities;
+            }
             ensure!(
-                vault.read()?.scope == record.scope
-                    && capabilities.is_none_or(|selected| selected == record.scope.capabilities),
+                stored.scope == expected
+                    && capabilities.is_none_or(|selected| selected == stored.scope.capabilities),
                 "Telegram protected capability selection changed"
             );
+            record.scope.capabilities = stored.scope.capabilities;
         } else {
             record.scope.capabilities = capabilities.unwrap_or_default();
         }
@@ -2073,6 +2084,88 @@ mod tests {
                 .is_none()
         );
         drop(managed);
+    }
+
+    #[tokio::test]
+    async fn interrupted_first_publication_preserves_protected_capability_selection() {
+        let (_dir, cfg) = fixture();
+        let selected = TelegramAccountCapabilities {
+            documents: true,
+            ..Default::default()
+        };
+        let (mut first, _tx) = draft(&cfg);
+        let enrollment = first.record.as_ref().unwrap().scope.enrollment();
+        first.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
+            enrollment,
+        ));
+        let controller = WebAccountController::default();
+        {
+            let mut state = controller.0.lock().await;
+            state.phase = "confirm_owner";
+            state.native_claimed = true;
+            state.draft = Some(first);
+        }
+        let scope = controller
+            .confirm(
+                &cfg,
+                "shared-operator",
+                "setup-fixture",
+                true,
+                Some(selected),
+            )
+            .await
+            .unwrap();
+        // Config was never published. Reopen the controller after dropping
+        // the old candidate and freshly verify the same enrolled identity.
+        drop(controller);
+        let (mut resumed, _tx) = draft(&cfg);
+        resumed.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
+            enrollment,
+        ));
+        let resumed_controller = WebAccountController::default();
+        {
+            let mut state = resumed_controller.0.lock().await;
+            state.phase = "confirm_owner";
+            state.native_claimed = true;
+            state.draft = Some(resumed);
+        }
+        let vault = Vault::open(
+            config_dir(&cfg).unwrap(),
+            &scope.state_directory,
+            &scope.alias,
+        )
+        .unwrap();
+        assert!(
+            resumed_controller
+                .confirm(
+                    &cfg,
+                    "shared-operator",
+                    "setup-fixture",
+                    false,
+                    Some(TelegramAccountCapabilities::default()),
+                )
+                .await
+                .is_err()
+        );
+        let unchanged = vault.read().unwrap();
+        assert_eq!(unchanged.scope, scope);
+        assert!(vault.remembered(&unchanged));
+        assert_eq!(
+            resumed_controller
+                .confirm(&cfg, "shared-operator", "setup-fixture", false, None,)
+                .await
+                .unwrap(),
+            scope
+        );
+        let confirmed = vault.read().unwrap();
+        assert_eq!(confirmed.scope, scope);
+        assert!(!vault.remembered(&confirmed));
+        assert!(confirmed.voice_grant.is_none());
+        assert!(
+            resumed_controller
+                .has_claim_candidate(&committed_config(&cfg, &scope))
+                .await
+        );
     }
 
     #[tokio::test]
