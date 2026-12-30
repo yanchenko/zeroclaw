@@ -815,8 +815,6 @@ enum CloseState {
 }
 
 type Work = Box<dyn FnOnce(&mut State) + Send>;
-/// All state/SQLite operations execute on one bounded dedicated worker; no DB
-/// operation runs on the async executor or holds a lock across await.
 #[derive(Clone, Copy)]
 enum ActorTimeoutPolicy {
     FailClosed,
@@ -825,6 +823,8 @@ enum ActorTimeoutPolicy {
     DurableNotice,
 }
 
+/// All state/SQLite operations execute on one bounded dedicated worker; no DB
+/// operation runs on the async executor or holds a lock across await.
 struct Worker {
     tx: SyncSender<Work>,
     stop: CancellationToken,
@@ -943,11 +943,11 @@ impl Worker {
         // Only the durable notice needs to distinguish never-started from
         // possibly committed SQLite work. The actor and timeout race this
         // single start gate; the loser cannot run or cancel started work.
-        let start_gate: Option<Arc<AtomicBool>> = match policy {
-            #[cfg(feature = "channel-speech-to-speech")]
-            ActorTimeoutPolicy::DurableNotice => Some(Arc::new(AtomicBool::new(false))),
-            _ => None,
-        };
+        #[cfg(feature = "channel-speech-to-speech")]
+        let start_gate = matches!(policy, ActorTimeoutPolicy::DurableNotice)
+            .then(|| Arc::new(AtomicBool::new(false)));
+        #[cfg(not(feature = "channel-speech-to-speech"))]
+        let start_gate: Option<Arc<AtomicBool>> = None;
         let actor_start_gate = start_gate.clone();
         self.tx
             .try_send(Box::new(move |state| {
