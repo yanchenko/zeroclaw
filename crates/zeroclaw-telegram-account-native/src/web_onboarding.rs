@@ -1899,6 +1899,24 @@ mod tests {
         assert!(status.chat_allowed && status.voice_restart_required && !status.voice_allowed);
         assert!(channel.begin_native_call_observation(epoch).await.is_err());
         assert!(vault.remembered_voice(&vault.read().unwrap()).is_some());
+
+        // Status on an unchanged live revision observes the running host,
+        // not a newly loaded file. A fresh explicit grant must still verify
+        // the on-disk native library before promising a later activation.
+        std::fs::write(&scope.native_library, b"different native bytes").unwrap();
+        assert!(
+            first
+                .status(&live.handle(), "shared-operator")
+                .await
+                .voice_restart_required
+        );
+        assert!(
+            first
+                .set_voice(&config, "shared-operator", true)
+                .await
+                .is_err()
+        );
+        std::fs::write(&scope.native_library, b"fixture native bytes").unwrap();
         drop(managed);
         channel.close().await.unwrap();
 
