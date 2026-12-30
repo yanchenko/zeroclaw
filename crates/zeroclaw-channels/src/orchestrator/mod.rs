@@ -1631,6 +1631,25 @@ async fn route_inbound_slot(
             }
             return;
         };
+        if !speech_ingress_matches(&ctx, &turn.msg, turn.ingress_receipt.as_ref()) {
+            if let Some(receipt) = &turn.ingress_receipt {
+                receipt.control_returned("speech_route_changed").await;
+            }
+            return;
+        }
+        if let Some(receipt) = &turn.ingress_receipt
+            && receipt.strict_speech()
+            && !matches!(
+                receipt
+                    .channel
+                    .inbound_authority_current(&receipt.message)
+                    .await,
+                Ok(true)
+            )
+        {
+            receipt.control_returned("authority_revoked").await;
+            return;
+        }
         run_inbound_message_hook(&ctx, turn.msg).await
     };
     let Some(hooked) = hooked else {
@@ -1639,6 +1658,12 @@ async fn route_inbound_slot(
         }
         return;
     };
+    if !speech_ingress_matches(&ctx, &hooked, turn.ingress_receipt.as_ref()) {
+        if let Some(receipt) = &turn.ingress_receipt {
+            receipt.control_returned("speech_route_changed").await;
+        }
+        return;
+    }
     turn.msg = hooked;
 
     let routed_key = routed_conversation_key(&ctx, &turn.msg);
@@ -9660,6 +9685,10 @@ struct IngressReceipt {
     message: zeroclaw_api::channel::ChannelMessage,
 }
 impl IngressReceipt {
+    fn strict_speech(&self) -> bool {
+        is_speech_broker_channel(&self.message.channel)
+            && self.channel.requires_individual_ingress()
+    }
     async fn control_returned(&self, control: &str) {
         if let Err(error) = self
             .channel
@@ -9687,6 +9716,63 @@ impl IngressReceipt {
         Self { channel, message }
     }
 }
+/// Strict speech calls cannot acquire or change authority through a modifying hook.
+/// The admitted receipt is the source of the exact route identity; ordinary
+/// channels, including the existing Gemini broker, keep their hook routing semantics.
+fn speech_ingress_matches(
+    ctx: &ChannelRuntimeContext,
+    message: &ChannelMessage,
+    receipt: Option<&IngressReceipt>,
+) -> bool {
+    let source_strict = receipt.is_some_and(IngressReceipt::strict_speech);
+    let voice_target = is_speech_broker_channel(&message.channel);
+    let target = voice_target
+        .then(|| find_channel_for_message(&ctx.channels_by_name, message))
+        .flatten();
+    let target_strict = target.is_some_and(|channel| channel.requires_individual_ingress());
+    // Hooks run after initial dispatch routing. They cannot invent a bare,
+    // malformed or unregistered speech envelope even from legacy channels.
+    if voice_target && target.is_none() {
+        return false;
+    }
+    if !source_strict && !target_strict {
+        return true;
+    }
+    let Some(receipt) = receipt else {
+        return false;
+    };
+    let original = &receipt.message;
+    if !source_strict
+        || !target_strict
+        || original.id != message.id
+        || original.sender != message.sender
+        || original.channel != message.channel
+        || original.channel_alias != message.channel_alias
+        || original.reply_target != message.reply_target
+        || original.timestamp != message.timestamp
+        || !target.is_some_and(|channel| Arc::ptr_eq(channel, &receipt.channel))
+    {
+        return false;
+    }
+    // Per-delegation adapters authorize a plain, sender-scoped broker task,
+    // not an early dispatcher control or a hook-manufactured platform event.
+    message.explicitly_addressed
+        && !message.passive_context
+        && message.conversation_scope == zeroclaw_api::channel::ChannelConversationScope::Sender
+        && message.platform_sender_id.is_none()
+        && message.thread_ts.is_none()
+        && message.interruption_scope_id.is_none()
+        && message.attachments.is_empty()
+        && message.subject.is_none()
+        && message.internal_sop_event.is_none()
+        && message.references.is_empty()
+        && message.merged_message_ids.is_empty()
+        && !message.voice_origin
+        && !message.content.trim().is_empty()
+        && !is_stop_command(&message.content)
+        && parse_runtime_command(&message.channel, &message.content).is_none()
+}
+
 #[cfg(test)]
 async fn process_channel_message_with_delivery_id(
     ctx: Arc<ChannelRuntimeContext>,
@@ -9730,6 +9816,12 @@ async fn process_channel_message_with_ingress(
     receipt: Option<IngressReceipt>,
 ) {
     if cancellation_token.is_cancelled() {
+        return;
+    }
+    if !speech_ingress_matches(&ctx, &msg, receipt.as_ref()) {
+        if let Some(receipt) = &receipt {
+            receipt.control_returned("speech_route_changed").await;
+        }
         return;
     }
     if let Some(receipt) = &receipt {
@@ -14656,12 +14748,26 @@ async fn run_message_dispatch_loop_until_cancelled(
             .or_else(|| router.by_agent.values().next().cloned());
         let mut ingress_receipt = None;
         let resolved_owner = router.resolve(&msg);
-        if is_speech_broker_channel(&msg.channel)
-            && !resolved_owner
-                .as_ref()
-                .is_some_and(|ctx| find_channel_for_message(&ctx.channels_by_name, &msg).is_some())
-        {
-            continue;
+        if is_speech_broker_channel(&msg.channel) {
+            let Some(ctx) = resolved_owner.as_ref() else {
+                continue;
+            };
+            let Some(channel) = find_channel_for_message(&ctx.channels_by_name, &msg) else {
+                continue;
+            };
+            if channel.requires_individual_ingress()
+                && (router
+                    .owner_by_channel_key
+                    .get(&channel_key_for_message(&msg))
+                    .map(String::as_str)
+                    != Some(ctx.agent_alias.as_str())
+                    || gate_ctx.as_ref().is_some_and(|global| {
+                        !find_channel_for_message(&global.channels_by_name, &msg)
+                            .is_some_and(|candidate| Arc::ptr_eq(candidate, channel))
+                    }))
+            {
+                continue;
+            }
         }
         let ingress_ctx = resolved_owner.or_else(|| gate_ctx.clone());
         if let Some(ctx) = ingress_ctx
@@ -14678,6 +14784,9 @@ async fn run_message_dispatch_loop_until_cancelled(
                 }
             }
         }
+        let strict_voice = ingress_receipt
+            .as_ref()
+            .is_some_and(IngressReceipt::strict_speech);
         // Gate answers (button-click markers / `approve <ref>` text replies)
         // resolve a PARKED run and must never start one, so they are consumed
         // BEFORE agent ownership lookup. A configured approval route may be
@@ -14686,7 +14795,8 @@ async fn run_message_dispatch_loop_until_cancelled(
         // this global channel registry and prompt config.
         // Guarded here, not in the worker: these paths answer and cancel before
         // the worker runs. The worker still records the passive turn.
-        if !msg.passive_context
+        if !strict_voice
+            && !msg.passive_context
             && let Some(gate_ctx) = gate_ctx
         {
             let gate_channel = find_channel_for_message(&gate_ctx.channels_by_name, &msg).cloned();
@@ -14740,7 +14850,8 @@ async fn run_message_dispatch_loop_until_cancelled(
         // Gate answers were already considered against the global approval
         // channel registry above. The remaining path only dispatches events and
         // ordinary messages to an agent-owned runtime.
-        if !msg.passive_context && dispatch_channel_sop_event(&router, &msg).await {
+        if !strict_voice && !msg.passive_context && dispatch_channel_sop_event(&router, &msg).await
+        {
             if let Some(receipt) = &ingress_receipt {
                 receipt.control_returned("event").await;
             }
@@ -14753,7 +14864,11 @@ async fn run_message_dispatch_loop_until_cancelled(
         // each cancelled turn removes its own entry when it releases.
         // A passive observation carries no turn of its own and must not cancel
         // the sender's live turns or answer in the room.
-        if msg.channel != "cli" && !msg.passive_context && is_stop_command(&msg.content) {
+        if !strict_voice
+            && msg.channel != "cli"
+            && !msg.passive_context
+            && is_stop_command(&msg.content)
+        {
             let scope_key = runtime_interruption_scope_key(ctx.as_ref(), &msg);
             let states = {
                 let active = in_flight_by_sender
@@ -16742,7 +16857,9 @@ fn configured_channel_map(configured: &[ConfiguredChannel]) -> HashMap<String, A
         let name = cc.channel.name();
         let composite = composite_channel_key(name, cc.alias.as_deref());
         map.insert(composite, Arc::clone(&cc.channel));
-        if name_counts.get(name).copied().unwrap_or(0) == 1 {
+        if name_counts.get(name).copied().unwrap_or(0) == 1
+            && !(is_speech_broker_channel(name) && cc.channel.requires_individual_ingress())
+        {
             map.entry(name.to_string())
                 .or_insert_with(|| Arc::clone(&cc.channel));
         }
@@ -24319,6 +24436,8 @@ fixture output",
     mod debounce_batches;
     mod history_breadcrumb;
     mod max_iteration_history;
+    #[cfg(feature = "channel-speech-to-speech")]
+    mod owned_gemini_integration;
     mod turn_delegate_cancellation;
 
     #[test]
