@@ -327,6 +327,232 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(feature = "native-calls")]
+    fn named_provider_config(dir: &std::path::Path) -> Config {
+        use zeroclaw_config::{providers::ModelProviderRef, schema::AliasedAgentConfig};
+        let mut config = Config::default();
+        config.config_path = dir.join("config.toml");
+        config.agents.insert(
+            "agent".into(),
+            AliasedAgentConfig {
+                channels: vec!["telegram_account.private".into()],
+                model_provider: ModelProviderRef::new("openai.fixture"),
+                ..Default::default()
+            },
+        );
+        config
+            .providers
+            .models
+            .openai
+            .entry("fixture".into())
+            .or_default()
+            .base
+            .model = Some("fixture-model".into());
+        config
+    }
+
+    #[cfg(feature = "native-calls")]
+    async fn open_named_provider_host(dir: &std::path::Path) -> NativeAccountHost {
+        NativeAccountHost::open(
+            "private".into(),
+            "agent".into(),
+            AccountEnrollment {
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+            },
+            dir.join("receipt.sqlite"),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[cfg(feature = "native-calls")]
+    #[tokio::test]
+    async fn named_voice_host_selects_exact_family_without_legacy_or_credential_fallback() {
+        use zeroclaw_config::providers::{
+            GeminiLiveSpeechProviderConfig, SpeechToSpeechProviderRef,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut host = open_named_provider_host(dir.path()).await;
+        let mut config = named_provider_config(dir.path());
+        let selected = SpeechToSpeechProviderRef::new("gemini_live.personal");
+        config.providers.speech_to_speech.gemini_live.insert(
+            "personal".into(),
+            GeminiLiveSpeechProviderConfig {
+                api_key: Some("synthetic-key".into()),
+                ..Default::default()
+            },
+        );
+        for missing in ["personal", "gemini_live.unknown", "gpt_live.personal"] {
+            assert!(
+                host.register_named_voice_provider(
+                    &config,
+                    &SpeechToSpeechProviderRef::new(missing),
+                    true,
+                    false,
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(
+            host.register_named_voice_provider(&config, &selected, false, false)
+                .await
+                .is_err()
+        );
+        assert!(!host.registration.has_voice_route());
+        let _factory = host
+            .register_named_voice_provider(&config, &selected, true, false)
+            .await
+            .unwrap();
+        assert!(host.registration.has_voice_route());
+        assert!(!host.control().identity_available().await);
+        assert!(
+            host.register_named_voice_provider(&config, &selected, true, false)
+                .await
+                .is_err()
+        );
+        let channel = host.channel.clone();
+        drop(host);
+        channel.close().await.unwrap();
+    }
+
+    #[cfg(feature = "gpt-subscription-rtc")]
+    #[tokio::test]
+    async fn named_gpt_profile_rejects_missing_or_wrong_profile_and_does_not_open_before_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zeroclaw_config::providers::{GptLiveSpeechProviderConfig, SpeechToSpeechProviderRef};
+        use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut host = open_named_provider_host(dir.path()).await;
+        let mut config = named_provider_config(dir.path());
+        let reference = SpeechToSpeechProviderRef::new("gpt_live.personal");
+        config.providers.speech_to_speech.gpt_live.insert(
+            "personal".into(),
+            GptLiveSpeechProviderConfig {
+                auth_profile: Some("openai-codex:fixture".into()),
+                model: Some(GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()),
+                voice: Some("sol".into()),
+            },
+        );
+        let makers = Arc::new(AtomicUsize::new(0));
+        let make = || {
+            let makers = makers.clone();
+            move |_: &str, _: &str, _: Option<&str>, _: &str| {
+                makers.fetch_add(1, Ordering::SeqCst);
+                Ok(|_: String| async { anyhow::bail!("synthetic exchange refused") })
+            }
+        };
+        assert!(
+            host.register_named_voice_provider(&config, &reference, true, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            host.register_named_gpt_subscription(&config, &reference, false, make())
+                .await
+                .is_err()
+        );
+        assert!(
+            host.register_named_gpt_subscription(&config, &reference, true, make())
+                .await
+                .is_err()
+        );
+        assert!(!host.registration.has_voice_route());
+        let auth = AuthService::from_config(&config);
+        let tokens: TokenSet = serde_json::from_value(serde_json::json!({
+            "access_token":"synthetic-fixture", "expires_at":"2099-01-01T00:00:00Z",
+            "token_type":"Bearer"
+        }))
+        .unwrap();
+        auth.store_openai_tokens("fixture", tokens, Some("synthetic-account".into()), false)
+            .await
+            .unwrap();
+        let _factory = host
+            .register_named_gpt_subscription(&config, &reference, true, make())
+            .await
+            .unwrap();
+        assert!(host.registration.has_voice_route());
+        assert_eq!(makers.load(Ordering::SeqCst), 0);
+        assert!(!host.control().identity_available().await);
+        let channel = host.channel.clone();
+        drop(host);
+        channel.close().await.unwrap();
+    }
+
+    #[cfg(feature = "grok-subscription-ws")]
+    #[tokio::test]
+    async fn named_grok_profile_requires_attested_supported_subscription() {
+        use zeroclaw_config::providers::{GrokLiveSpeechProviderConfig, SpeechToSpeechProviderRef};
+        use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut host = open_named_provider_host(dir.path()).await;
+        let mut config = named_provider_config(dir.path());
+        let reference = SpeechToSpeechProviderRef::new("grok_live.personal");
+        config.providers.speech_to_speech.grok_live.insert(
+            "personal".into(),
+            GrokLiveSpeechProviderConfig {
+                auth_profile: Some("xai:fixture".into()),
+                model: Some("grok-voice-3.0".into()),
+                voice: Some("eve".into()),
+            },
+        );
+        assert!(
+            host.register_named_voice_provider(&config, &reference, true, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            host.register_named_voice_provider(&config, &reference, true, true)
+                .await
+                .is_err()
+        );
+        assert!(!host.registration.has_voice_route());
+        let auth = AuthService::from_config(&config);
+        let tokens: TokenSet = serde_json::from_value(serde_json::json!({
+            "access_token":"synthetic-fixture", "expires_at":"2099-01-01T00:00:00Z",
+            "token_type":"Bearer", "scope":"api:access"
+        }))
+        .unwrap();
+        auth.store_xai_tokens("fixture", tokens, None, false)
+            .await
+            .unwrap();
+        config
+            .providers
+            .speech_to_speech
+            .grok_live
+            .get_mut("personal")
+            .unwrap()
+            .voice = Some("unsupported".into());
+        assert!(
+            host.register_named_voice_provider(&config, &reference, true, true)
+                .await
+                .is_err()
+        );
+        assert!(!host.registration.has_voice_route());
+        config
+            .providers
+            .speech_to_speech
+            .grok_live
+            .get_mut("personal")
+            .unwrap()
+            .voice = Some("eve".into());
+        let _factory = host
+            .register_named_voice_provider(&config, &reference, true, true)
+            .await
+            .unwrap();
+        assert!(host.registration.has_voice_route());
+        assert!(!host.control().identity_available().await);
+        let channel = host.channel.clone();
+        drop(host);
+        channel.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn explicit_host_open_has_no_verified_identity_or_consent() {
         let dir = tempfile::tempdir().unwrap();

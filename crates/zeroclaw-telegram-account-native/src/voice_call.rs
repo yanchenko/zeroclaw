@@ -686,3 +686,146 @@ impl VoiceTransport {
         self.sealed = true;
     }
 }
+
+#[cfg(all(test, feature = "gpt-subscription-rtc", unix))]
+mod named_factory_tests {
+    use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::{os::unix::fs::PermissionsExt, sync::Arc};
+    use zeroclaw_api::channel::Channel;
+    use zeroclaw_channels::{
+        orchestrator::NativeAccountRegistration, speech_to_speech::media::PlaybackMode,
+        telegram_account::VerifiedIdentity,
+    };
+
+    #[tokio::test]
+    #[ignore = "run explicitly with the pinned C ABI test fixture, not an official native shim"]
+    async fn native_gpt_factory_refusal_closes_the_exact_owned_call() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let enrollment = AccountEnrollment {
+            account_generation: 1,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+        };
+        let (channel, _outbound) = TelegramAccountChannel::open(
+            "private".into(),
+            enrollment,
+            dir.path().join("receipt.sqlite"),
+        )
+        .await
+        .unwrap();
+        let channel = Arc::new(channel);
+        let mut registration = NativeAccountRegistration::new(channel.clone(), "agent".into())
+            .await
+            .unwrap();
+        let route = registration
+            .register_voice_route(PlaybackMode::Legacy)
+            .unwrap();
+        channel
+            .bind_owner_route("agent".into(), "history".into())
+            .await
+            .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let broker = route.broker().clone();
+        let listener = ::zeroclaw_spawn::spawn!(async move { broker.listen(tx).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !route.is_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let identity = channel.begin_authorization().await.unwrap();
+        let epoch = channel
+            .verify_native_identity(
+                identity,
+                VerifiedIdentity {
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    ordinary_private: true,
+                },
+            )
+            .await
+            .unwrap();
+        let consent = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(consent).await.unwrap();
+        let observed = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(
+            channel
+                .record_native_incoming_call(observed, 42, 7, -9)
+                .await
+                .unwrap()
+        );
+        let offer = channel
+            .prepare_native_incoming_call()
+            .await
+            .unwrap()
+            .unwrap();
+        channel.accept_native_incoming_call(offer).await.unwrap();
+        let lease = channel
+            .take_native_incoming_call(epoch)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let ready = serde_json::from_value::<ReadyEnvelope>(serde_json::json!({
+            "call": {"id":7, "unique_id":"-9", "state":{
+                "@type":"callStateReady", "encryption_key":STANDARD.encode([0u8;256]),
+                "allow_p2p":true, "servers":[],
+                "protocol":{"@type":"callProtocol","udp_p2p":true,"udp_reflector":true,
+                    "min_layer":65,"max_layer":92,"library_versions":["11.0.0"]}
+            }}
+        }))
+        .unwrap()
+        .into_ready(7, -9)
+        .unwrap();
+
+        let (exchange_tx, mut exchange_rx) = tokio::sync::mpsc::channel(2);
+        let runtime = Handle::current();
+        let thread = std::thread::spawn(move || {
+            let mut factory =
+                super::super::tgcalls_engine::registered_gpt_voice(route, runtime, move || {
+                    let events = exchange_tx.clone();
+                    Ok(move |offer: String| async move {
+                        // Only inspect the synthetic local SDP shape. Never
+                        // send it to a provider or expose its content in logs.
+                        ensure!(offer.starts_with("v=0"), "fixture local offer absent");
+                        events.send(()).await?;
+                        anyhow::bail!("synthetic subscription exchange refused")
+                    })
+                });
+            let mut engine = factory.open(ready, &lease).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !engine.is_closed() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let closed = engine.is_closed();
+            engine.stop().unwrap();
+            assert!(closed, "refused exact provider did not close native media");
+            lease
+        });
+        let offered = tokio::time::timeout(Duration::from_secs(25), exchange_rx.recv()).await;
+        let lease = tokio::task::spawn_blocking(move || thread.join().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            matches!(offered, Ok(Some(()))),
+            "local synthetic exchange not reached"
+        );
+        assert!(
+            matches!(
+                tokio::time::timeout(Duration::from_secs(2), exchange_rx.recv()).await,
+                Ok(None)
+            ),
+            "exchange was repeated or retained"
+        );
+        channel.stop_native_call(lease.authority()).await.unwrap();
+        listener.abort();
+        drop(registration);
+        channel.close().await.unwrap();
+    }
+}
