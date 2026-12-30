@@ -2874,6 +2874,12 @@ fn build_channel_turn_context_preamble(
         delivery_hint = delivery_hint,
     );
 
+    if msg.channel == TELEGRAM_ACCOUNT_KIND {
+        preamble.push_str(&format!(
+            "Use `{delivery_channel}` as the exact `channel` argument when calling the reaction tool for this message. Account reactions are explicit add-only when enabled.\n\n"
+        ));
+    }
+
     if let Some(channel) = target_channel
         && let Some(mention) = channel.self_addressed_mention()
     {
@@ -10924,6 +10930,11 @@ fn resolve_channel_ack_reactions(
     ctx: &ChannelRuntimeContext,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> bool {
+    // An ordinary account shares the user's own reaction identity. Explicit
+    // add-only requests must not inherit automatic acknowledgement cleanup.
+    if msg.channel == TELEGRAM_ACCOUNT_KIND {
+        return false;
+    }
     let Some(ref alias) = msg.channel_alias else {
         return ctx.ack_reactions;
     };
@@ -17688,6 +17699,44 @@ pub fn register_channels_for_tools(
     names
 }
 
+/// Populate the existing per-agent reaction handle without exposing an
+/// enrolled private account to another agent. Exact current ingress is then
+/// checked by that account's explicit reaction hook.
+fn populate_reaction_tool_channels(
+    map: &mut HashMap<String, Arc<dyn Channel>>,
+    channels: &HashMap<String, Arc<dyn Channel>>,
+    native: Option<&NativeAccountRegistration>,
+    agent: &str,
+) {
+    map.retain(|key, _| {
+        !is_telegram_account_namespace(key) && !is_native_account_voice_namespace(key)
+    });
+    for (key, channel) in channels {
+        if is_native_account_voice_namespace(key) {
+            continue;
+        }
+        if is_telegram_account_namespace(key) {
+            #[cfg(any(test, feature = "channel-telegram-account"))]
+            {
+                let Some(registration) = native else { continue };
+                let exact: Arc<dyn Channel> = registration.channel.clone();
+                if registration.agent != agent
+                    || registration.key() != *key
+                    || !Arc::ptr_eq(channel, &exact)
+                {
+                    continue;
+                }
+            }
+            #[cfg(not(any(test, feature = "channel-telegram-account")))]
+            {
+                let _ = (native, agent);
+                continue;
+            }
+        }
+        map.insert(key.clone(), Arc::clone(channel));
+    }
+}
+
 /// Resolve the `transcription_provider` configured on the enabled agent that
 /// owns `channel_key` (for example `"telegram.support"`, `"discord.community"`,
 /// or `"voice_wake.frontdoor"`). Returns an empty string when no owning agent
@@ -21219,12 +21268,12 @@ async fn start_channels_with_registration(
         // Wire this agent's reaction / ask_user / channel room / escalate tool handles
         // into the shared `channels_by_name` map.
         {
-            let mut map = reaction_handle_ch.write();
-            for (name, ch) in channels_by_name.as_ref() {
-                if !is_native_account_voice_namespace(name) {
-                    map.insert(name.clone(), Arc::clone(ch));
-                }
-            }
+            populate_reaction_tool_channels(
+                &mut reaction_handle_ch.write(),
+                channels_by_name.as_ref(),
+                native_account.as_ref(),
+                agent_alias,
+            );
         }
         if let Some(ref handle) = ask_user_handle_ch {
             let mut map = handle.write();
@@ -73219,6 +73268,27 @@ Done."#;
         assert!(
             !prompt.contains("Channel context:"),
             "system prompt must not carry the legacy Channel context block: {prompt}"
+        );
+    }
+
+    #[test]
+    fn account_explicit_reaction_route_does_not_enable_automatic_ack() {
+        let ctx = ChannelRuntimeContext {
+            ack_reactions: true,
+            ..(*router_test_ctx()).clone()
+        };
+        let account = channel_message("telegram_account", Some("private"));
+        let bot = channel_message("telegram", Some("private"));
+        assert!(!resolve_channel_ack_reactions(&ctx, &account));
+        assert!(resolve_channel_ack_reactions(&ctx, &bot));
+        let preamble = build_channel_turn_context_preamble(&account, None);
+        assert!(
+            preamble.contains("Use `telegram_account.private` as the exact `channel` argument")
+        );
+        assert!(preamble.contains(&format!("message_id={}", account.id)));
+        assert!(
+            !build_channel_turn_context_preamble(&bot, None)
+                .contains("Account reactions are explicit add-only")
         );
     }
 

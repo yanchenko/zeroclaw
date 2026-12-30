@@ -702,6 +702,17 @@ impl Channel for PacedChannel {
         self.inner.add_reaction(channel_id, message_id, emoji).await
     }
 
+    async fn add_explicit_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<()> {
+        self.inner
+            .add_explicit_reaction(channel_id, message_id, emoji)
+            .await
+    }
+
     async fn remove_reaction(&self, channel_id: &str, message_id: &str, emoji: &str) -> Result<()> {
         self.inner
             .remove_reaction(channel_id, message_id, emoji)

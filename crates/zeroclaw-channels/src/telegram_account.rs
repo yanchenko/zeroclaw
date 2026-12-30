@@ -584,6 +584,8 @@ struct Pending {
 }
 struct Active {
     captured: Authority,
+    native_message_id: u64,
+    reaction_started: bool,
     original: ChannelMessage,
     deadline: Instant,
     admitted: Option<AdmittedText>,
@@ -633,6 +635,35 @@ impl Drop for SelectiveGrant {
     }
 }
 
+/// Move-only requested reaction, with no model-supplied native identifier.
+pub struct NativeReactionOffer {
+    id: String,
+    captured: Authority,
+    chat_id: u64,
+    message_id: u64,
+    emoji: String,
+    deadline: Instant,
+    handed_off: bool,
+    completion: oneshot::Sender<bool>,
+}
+impl NativeReactionOffer {
+    pub fn target(&self) -> (u64, u64) {
+        (self.chat_id, self.message_id)
+    }
+    pub fn emoji(&self) -> &str {
+        &self.emoji
+    }
+    pub fn cancelled_or_expired(&self) -> bool {
+        self.completion.is_closed() || Instant::now() >= self.deadline
+    }
+}
+
+struct TypingIntent {
+    receipt: Option<String>,
+    captured: Authority,
+    deadline: Instant,
+}
+
 struct State {
     gate: OwnerGate<SqliteStore>,
     // Dropped after the gate/connection, keeping receipt ownership until close.
@@ -647,6 +678,8 @@ struct State {
     active: HashMap<String, Active>,
     route: Option<(String, String)>,
     native_registered: bool,
+    typing_intent: Option<TypingIntent>,
+    typing_claimed: Option<Authority>,
     // Explicit local denial invalidates presented tickets even if Chat is
     // already disabled and the generic gate's consent revision is unchanged.
     native_consent_revision: u64,
@@ -795,6 +828,8 @@ impl State {
         if let Some(lease) = self.approved_native_call.take() {
             self.gate.stop_call(lease.lease.token());
         }
+        self.typing_intent = None;
+        self.typing_claimed = None;
     }
 }
 /// Single-process receipt ownership, not the TDLib database lease.
@@ -935,6 +970,8 @@ impl Worker {
                         active: HashMap::new(),
                         route: None,
                         native_registered: false,
+                        typing_intent: None,
+                        typing_claimed: None,
                         native_consent_revision: 0,
                         pending_native_call: None,
                         approved_native_call: None,
@@ -1125,6 +1162,10 @@ pub struct TelegramAccountChannel {
     incoming_rx: Mutex<Option<async_mpsc::Receiver<ChannelMessage>>>,
     outgoing_tx: async_mpsc::Sender<OutboundText>,
     listener_cancel: std::sync::Mutex<Option<CancellationToken>>,
+    typing_pending: AtomicBool,
+    explicit_reactions: bool,
+    reaction_tx: async_mpsc::Sender<NativeReactionOffer>,
+    reaction_rx: Mutex<Option<async_mpsc::Receiver<NativeReactionOffer>>>,
 }
 impl TelegramAccountChannel {
     pub async fn open(
@@ -1132,11 +1173,24 @@ impl TelegramAccountChannel {
         enrollment: AccountEnrollment,
         db: PathBuf,
     ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
+        Self::open_with_explicit_reactions(alias, enrollment, db, false).await
+    }
+
+    /// Explicit local opt-in for a dedicated ordinary account. TDLib has no
+    /// atomic compare-and-set reaction operation across other logged-in clients.
+    /// Never enable on an account whose reactions are being manually changed.
+    pub async fn open_with_explicit_reactions(
+        alias: String,
+        enrollment: AccountEnrollment,
+        db: PathBuf,
+        explicit_reactions: bool,
+    ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
         zeroclaw_config::helpers::validate_alias_key(&alias)
             .map_err(|_| anyhow::Error::msg("invalid account alias"))?;
         let worker = Worker::start(enrollment, alias.clone(), db).await?;
         let (incoming_tx, incoming_rx) = async_mpsc::channel(CAPACITY);
         let (outgoing_tx, outgoing_rx) = async_mpsc::channel(CAPACITY);
+        let (reaction_tx, reaction_rx) = async_mpsc::channel(1);
         Ok((
             Self {
                 alias,
@@ -1146,9 +1200,179 @@ impl TelegramAccountChannel {
                 incoming_rx: Mutex::new(Some(incoming_rx)),
                 outgoing_tx,
                 listener_cancel: std::sync::Mutex::new(None),
+                typing_pending: AtomicBool::new(false),
+                explicit_reactions,
+                reaction_tx,
+                reaction_rx: Mutex::new(Some(reaction_rx)),
             },
             outgoing_rx,
         ))
+    }
+
+    /// Taken only by the sole native owner together with the outbound lane.
+    pub async fn take_native_reaction_receiver(
+        &self,
+    ) -> Result<async_mpsc::Receiver<NativeReactionOffer>> {
+        self.reaction_rx
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| anyhow::Error::msg("account reaction receiver already taken"))
+    }
+
+    async fn reaction_current(
+        &self,
+        epoch: NativeIdentityEpoch,
+        offer: &NativeReactionOffer,
+    ) -> Result<()> {
+        ensure!(!offer.cancelled_or_expired(), "account reaction expired");
+        let receipt = offer.id.clone();
+        let captured = offer.captured;
+        let deadline = offer.deadline;
+        let (chat, native_message_id) = offer.target();
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                ensure!(
+                    Instant::now() < deadline
+                        && s.enrollment.owner_chat_id == chat
+                        && s.gate.same_identity_epoch(epoch.0)
+                        && s.gate.check_chat(captured).is_ok()
+                        && s.active.get(&receipt).is_some_and(|a| {
+                            a.bound
+                                && !a.sent
+                                && a.captured == captured
+                                && a.native_message_id == native_message_id
+                                && a.reaction_started
+                        }),
+                    "account reaction authority denied"
+                );
+                Ok(())
+            })
+            .await?;
+        ensure!(!offer.cancelled_or_expired(), "account reaction expired");
+        Ok(())
+    }
+
+    /// The read-only selection check may proceed only under current authority.
+    pub async fn validate_native_reaction(
+        &self,
+        epoch: NativeIdentityEpoch,
+        offer: &NativeReactionOffer,
+    ) -> Result<()> {
+        self.reaction_current(epoch, offer).await
+    }
+
+    /// A single actual add handoff, after the native owner checked selection.
+    pub async fn authorize_native_reaction(
+        &self,
+        epoch: NativeIdentityEpoch,
+        offer: &mut NativeReactionOffer,
+    ) -> Result<()> {
+        ensure!(!offer.handed_off, "account reaction already handed off");
+        self.reaction_current(epoch, offer).await?;
+        offer.handed_off = true;
+        Ok(())
+    }
+
+    /// Only exact terminal Ok on an authorized native handoff can succeed.
+    pub async fn complete_native_reaction(
+        &self,
+        epoch: NativeIdentityEpoch,
+        offer: NativeReactionOffer,
+        delivered: bool,
+    ) {
+        let accepted =
+            delivered && offer.handed_off && self.reaction_current(epoch, &offer).await.is_ok();
+        let _ = offer.completion.send(accepted);
+    }
+
+    async fn queue_typing(&self, recipient: &str, typing: bool) -> Result<()> {
+        ensure!(
+            recipient == self.owner_chat_id.to_string(),
+            "account typing recipient denied"
+        );
+        let queued = self
+            .worker
+            .call(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                let deadline = now + COMMAND_TIMEOUT;
+                if typing {
+                    // The shared scoped typing controller calls this only after
+                    // binding the turn. Never authorize from identity alone.
+                    let Some((id, active)) = s
+                        .active
+                        .iter()
+                        .filter(|(_, a)| {
+                            a.bound && !a.sent && s.gate.check_chat(a.captured).is_ok()
+                        })
+                        .max_by_key(|(_, a)| a.deadline)
+                    else {
+                        return Ok(false);
+                    };
+                    s.typing_intent = Some(TypingIntent {
+                        receipt: Some(id.clone()),
+                        captured: active.captured,
+                        deadline: deadline.min(active.deadline),
+                    });
+                } else {
+                    // Supersede an unsent start, and only send cancellation if
+                    // there was an actual earlier native handoff in this epoch.
+                    s.typing_intent = s
+                        .typing_claimed
+                        .filter(|authority| s.gate.check_chat(*authority).is_ok())
+                        .map(|captured| TypingIntent {
+                            receipt: None,
+                            captured,
+                            deadline,
+                        });
+                }
+                Ok(s.typing_intent.is_some())
+            })
+            .await?;
+        if queued {
+            self.typing_pending.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Consume at most one action on the sole native owner after an idle
+    /// receive. Re-check captured authority and the bound receipt at handoff.
+    /// Revocation after a successful handoff cannot retract in-flight I/O.
+    pub async fn claim_native_typing(&self, epoch: NativeIdentityEpoch) -> Result<Option<bool>> {
+        if !self.typing_pending.swap(false, Ordering::AcqRel) {
+            return Ok(None);
+        }
+        self.worker
+            .call(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                let Some(intent) = s.typing_intent.take() else {
+                    return Ok(None);
+                };
+                if now >= intent.deadline
+                    || !s.gate.same_identity_epoch(epoch.0)
+                    || s.gate.check_chat(intent.captured).is_err()
+                {
+                    return Ok(None);
+                }
+                if let Some(id) = intent.receipt {
+                    if !s
+                        .active
+                        .get(&id)
+                        .is_some_and(|a| a.bound && !a.sent && a.captured == intent.captured)
+                    {
+                        return Ok(None);
+                    }
+                    s.typing_claimed = Some(intent.captured);
+                    Ok(Some(true))
+                } else {
+                    s.typing_claimed = None;
+                    Ok(Some(false))
+                }
+            })
+            .await
     }
 
     /// One-shot trusted supervisor registration; no model-supplied scope.
@@ -2590,6 +2814,8 @@ impl Channel for TelegramAccountChannel {
                     msg.id,
                     Active {
                         captured: p.captured,
+                        native_message_id: p.meta.message_id,
+                        reaction_started: false,
                         original,
                         deadline: p.deadline,
                         admitted: Some(admitted),
@@ -2681,6 +2907,109 @@ impl Channel for TelegramAccountChannel {
                 Ok(())
             })
             .await
+    }
+    async fn add_reaction(&self, _: &str, _: &str, _: &str) -> Result<()> {
+        anyhow::bail!("account automatic acknowledgement unsupported")
+    }
+    async fn remove_reaction(&self, _: &str, _: &str, _: &str) -> Result<()> {
+        anyhow::bail!("account reaction removal unsupported")
+    }
+    async fn add_explicit_reaction(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<()> {
+        ensure!(
+            self.explicit_reactions,
+            "account explicit reactions disabled"
+        );
+        let ingress = zeroclaw_api::current_turn_ingress().ok_or_else(|| {
+            anyhow::Error::msg("account reaction requires current channel ingress")
+        })?;
+        use zeroclaw_api::ingress::{SourceClass, Transport, TurnOrigin};
+        ensure!(
+            ingress.source_class == SourceClass::External
+                && ingress.origin == TurnOrigin::Channel
+                && ingress.thread_ts.is_none()
+                && ingress.message_id.as_deref() == Some(message_id)
+                && matches!(
+                    &ingress.transport,
+                    Transport::Channel { kind, alias } if kind == KIND && alias == &self.alias
+                ),
+            "account reaction ingress denied"
+        );
+        let sender = ingress
+            .sender
+            .ok_or_else(|| anyhow::Error::msg("account reaction sender absent"))?;
+        ensure!(
+            recipient == self.owner_chat_id.to_string(),
+            "account reaction recipient denied"
+        );
+        // The typed native request is always ReactionTypeEmoji, never paid or
+        // custom. TDLib validates the actual supported emoji for the message.
+        ensure!(
+            !emoji.is_empty()
+                && emoji.len() <= 64
+                && !emoji.is_ascii()
+                && !emoji.chars().any(char::is_control),
+            "account reaction emoji denied"
+        );
+        let id = message_id.to_owned();
+        let emoji = emoji.to_owned();
+        let (completion, receipt) = oneshot::channel();
+        let outbound = self.reaction_tx.clone();
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let chat_id = s.enrollment.owner_chat_id;
+                ensure!(
+                    sender == s.enrollment.owner_id.to_string(),
+                    "account reaction ingress sender denied"
+                );
+                let active = s
+                    .active
+                    .get_mut(&id)
+                    .ok_or_else(|| anyhow::Error::msg("account reaction receipt absent"))?;
+                ensure!(
+                    active.bound
+                        && !active.sent
+                        && !active.reaction_started
+                        && s.gate.check_chat(active.captured).is_ok(),
+                    "account reaction receipt denied"
+                );
+                let offer = NativeReactionOffer {
+                    id,
+                    captured: active.captured,
+                    chat_id,
+                    message_id: active.native_message_id,
+                    emoji,
+                    deadline: active.deadline.min(Instant::now() + COMMAND_TIMEOUT),
+                    handed_off: false,
+                    completion,
+                };
+                outbound
+                    .try_send(offer)
+                    .map_err(|_| anyhow::Error::msg("account reaction queue unavailable"))?;
+                active.reaction_started = true;
+                Ok(())
+            })
+            .await?;
+        // Unknown is not a successful reaction. The same receipt cannot be
+        // replayed even if the waiter times out while the write is in flight.
+        let delivered = tokio::select! {biased;
+            _ = self.worker.stop.cancelled() => false,
+            result = tokio::time::timeout(COMMAND_TIMEOUT, receipt) => matches!(result, Ok(Ok(true))),
+        };
+        ensure!(delivered, "account reaction not confirmed");
+        Ok(())
+    }
+
+    async fn start_typing(&self, recipient: &str) -> Result<()> {
+        self.queue_typing(recipient, true).await
+    }
+    async fn stop_typing(&self, recipient: &str) -> Result<()> {
+        self.queue_typing(recipient, false).await
     }
     async fn send(&self, _: &SendMessage) -> Result<()> {
         anyhow::bail!("account generic send unsupported")
@@ -2775,9 +3104,25 @@ mod tests {
         async_mpsc::Receiver<OutboundText>,
         NativeIdentityEpoch,
     ) {
-        let (channel, outbound) = TelegramAccountChannel::open("private".into(), ENROLLMENT, db)
-            .await
-            .unwrap();
+        enrolled_with_reactions(db, false).await
+    }
+
+    async fn enrolled_with_reactions(
+        db: PathBuf,
+        explicit_reactions: bool,
+    ) -> (
+        Arc<TelegramAccountChannel>,
+        async_mpsc::Receiver<OutboundText>,
+        NativeIdentityEpoch,
+    ) {
+        let (channel, outbound) = TelegramAccountChannel::open_with_explicit_reactions(
+            "private".into(),
+            ENROLLMENT,
+            db,
+            explicit_reactions,
+        )
+        .await
+        .unwrap();
         channel.claim_native_registration().await.unwrap();
         channel
             .bind_owner_route("agent".into(), "history".into())
@@ -2900,6 +3245,182 @@ mod tests {
             .await
             .unwrap();
         channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_reaction_requires_opt_in_and_exact_current_receipt() {
+        let dir = private_test_dir();
+        let (disabled, _, epoch) = enrolled(dir.path().join("disabled.sqlite")).await;
+        let (msg, listener) = bound_text(&disabled, epoch).await;
+        assert!(
+            zeroclaw_api::TOOL_LOOP_INGRESS
+                .scope(
+                    Some(crate::orchestrator::channel_ingress_context(&msg)),
+                    disabled.add_explicit_reaction("42", &msg.id, "👍"),
+                )
+                .await
+                .is_err()
+        );
+        disabled.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+
+        for revoke in [false, true] {
+            let (channel, _, epoch) =
+                enrolled_with_reactions(dir.path().join(format!("enabled-{revoke}.sqlite")), true)
+                    .await;
+            let mut native = channel.take_native_reaction_receiver().await.unwrap();
+            let (msg, listener) = bound_text(&channel, epoch).await;
+            let ingress = crate::orchestrator::channel_ingress_context(&msg);
+            // Automatic acknowledgement and arbitrary external IDs must never
+            // enqueue a native side effect, even on an opted-in account.
+            assert!(channel.add_reaction("42", &msg.id, "👍").await.is_err());
+            assert!(channel.remove_reaction("42", &msg.id, "👍").await.is_err());
+            assert!(
+                channel
+                    .add_explicit_reaction("42", &msg.id, "👍")
+                    .await
+                    .is_err()
+            );
+            for (recipient, receipt) in [("99", msg.id.as_str()), ("42", "7")] {
+                assert!(
+                    zeroclaw_api::TOOL_LOOP_INGRESS
+                        .scope(
+                            Some(ingress.clone()),
+                            channel.add_explicit_reaction(recipient, receipt, "👍"),
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+            assert!(native.try_recv().is_err());
+
+            let worker = channel.clone();
+            let receipt = msg.id.clone();
+            let scoped = ingress.clone();
+            let waiter = ::zeroclaw_spawn::spawn!(async move {
+                zeroclaw_api::TOOL_LOOP_INGRESS
+                    .scope(
+                        Some(scoped),
+                        worker.add_explicit_reaction("42", &receipt, "👍"),
+                    )
+                    .await
+            });
+            let mut offer = tokio::time::timeout(COMMAND_TIMEOUT, native.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(offer.target(), (42, 7));
+            assert_eq!(offer.emoji(), "👍");
+            channel
+                .validate_native_reaction(epoch, &offer)
+                .await
+                .unwrap();
+            assert!(
+                zeroclaw_api::TOOL_LOOP_INGRESS
+                    .scope(
+                        Some(ingress),
+                        channel.add_explicit_reaction("42", &msg.id, "👍"),
+                    )
+                    .await
+                    .is_err()
+            );
+            if revoke {
+                channel.revoke_native_chat_consent().await.unwrap();
+                grant(&channel).await;
+                assert!(
+                    channel
+                        .authorize_native_reaction(epoch, &mut offer)
+                        .await
+                        .is_err()
+                );
+            } else {
+                channel
+                    .authorize_native_reaction(epoch, &mut offer)
+                    .await
+                    .unwrap();
+                assert!(
+                    channel
+                        .authorize_native_reaction(epoch, &mut offer)
+                        .await
+                        .is_err()
+                );
+            }
+            // The actor rechecks the exact handed-off receipt when the
+            // native owner reports terminal delivery; not a live TDLib test.
+            channel.complete_native_reaction(epoch, offer, true).await;
+            assert_eq!(waiter.await.unwrap().is_ok(), !revoke);
+            assert!(native.try_recv().is_err());
+            channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn typing_only_handoffs_current_bound_owner_activity() {
+        for revoke in [false, true] {
+            let dir = private_test_dir();
+            let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+            assert!(channel.start_typing("99").await.is_err());
+            channel.start_typing("42").await.unwrap();
+            assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+
+            let (tx, mut rx) = async_mpsc::channel(1);
+            let worker = channel.clone();
+            let listener = ::zeroclaw_spawn::spawn!(async move { worker.listen(tx).await });
+            let (receipt, update) = capture(&channel, epoch, "fixture".into());
+            channel
+                .submit_selective_text(receipt, update)
+                .await
+                .unwrap();
+            let msg = tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(channel.admit_inbound(&msg).await.unwrap());
+            channel.start_typing("42").await.unwrap();
+            assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+            let projection = ChannelMessage {
+                content: String::new(),
+                platform_sender_id: None,
+                ..msg
+            };
+            channel
+                .inbound_runtime_bound(&projection, "agent", "history")
+                .await
+                .unwrap();
+
+            // An unsent start may be cancelled; repeated updates coalesce.
+            channel.start_typing("42").await.unwrap();
+            channel.stop_typing("42").await.unwrap();
+            assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+            channel.start_typing("42").await.unwrap();
+            channel.start_typing("42").await.unwrap();
+            assert_eq!(
+                channel.claim_native_typing(epoch).await.unwrap(),
+                Some(true)
+            );
+            assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+            channel.stop_typing("42").await.unwrap();
+            channel.stop_typing("42").await.unwrap();
+            assert_eq!(
+                channel.claim_native_typing(epoch).await.unwrap(),
+                Some(false)
+            );
+            assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+
+            channel.start_typing("42").await.unwrap();
+            if revoke {
+                channel.revoke_native_chat_consent().await.unwrap();
+                grant(&channel).await;
+            } else {
+                channel.inbound_returned(&projection).await.unwrap();
+            }
+            assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+            channel.stop_typing("42").await.unwrap();
+            assert_eq!(channel.claim_native_typing(epoch).await.unwrap(), None);
+            channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]

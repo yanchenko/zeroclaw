@@ -181,6 +181,25 @@ impl NativeAccountHost {
         .await
     }
 
+    /// Trusted programmatic opt-in; no implicit automatic acknowledgement.
+    pub async fn open_with_explicit_reactions(
+        alias: String,
+        agent: String,
+        enrollment: AccountEnrollment,
+        receipt_db: PathBuf,
+        explicit_reactions: bool,
+    ) -> Result<Self> {
+        Self::open_in_generation_with_reactions(
+            alias,
+            agent,
+            enrollment,
+            receipt_db,
+            CancellationToken::new(),
+            explicit_reactions,
+        )
+        .await
+    }
+
     /// Attach to an existing daemon generation. The host owns only a child
     /// cancellation token: stopping the native actor must not stop other
     /// channels or the daemon's shared services.
@@ -191,10 +210,29 @@ impl NativeAccountHost {
         receipt_db: PathBuf,
         generation: CancellationToken,
     ) -> Result<Self> {
+        Self::open_in_generation_with_reactions(
+            alias, agent, enrollment, receipt_db, generation, false,
+        )
+        .await
+    }
+
+    async fn open_in_generation_with_reactions(
+        alias: String,
+        agent: String,
+        enrollment: AccountEnrollment,
+        receipt_db: PathBuf,
+        generation: CancellationToken,
+        explicit_reactions: bool,
+    ) -> Result<Self> {
         let cancel = generation.child_token();
         ensure!(!cancel.is_cancelled(), "native account generation stopped");
-        let (channel, outbound) =
-            TelegramAccountChannel::open(alias, enrollment, receipt_db).await?;
+        let (channel, outbound) = TelegramAccountChannel::open_with_explicit_reactions(
+            alias,
+            enrollment,
+            receipt_db,
+            explicit_reactions,
+        )
+        .await?;
         let channel = Arc::new(channel);
         let registration = NativeAccountRegistration::new(channel.clone(), agent).await?;
         ensure!(!cancel.is_cancelled(), "native account generation stopped");
