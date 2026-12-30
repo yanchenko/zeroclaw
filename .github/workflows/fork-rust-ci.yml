@@ -3,8 +3,6 @@ on:
   workflow_run:
     workflows: [Validate PR title]
     types: [completed]
-  pull_request_target:
-    types: [ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
       pr:
@@ -18,11 +16,11 @@ on:
         type: boolean
 permissions: {}
 concurrency:
-  group: fork-rust-${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha || inputs.pr }}
-  cancel-in-progress: false
+  group: fork-rust-${{ github.event.workflow_run.head_branch || inputs.pr }}
+  cancel-in-progress: true
 jobs:
   resolve:
-    if: github.repository == 'yanchenko/zeroclaw' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository) || (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))
+    if: github.repository == 'yanchenko/zeroclaw' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -47,6 +45,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, re, subprocess, time
+          from urllib.parse import urlencode
           repo = os.environ['REPO']
           event = json.load(open(os.environ['GITHUB_EVENT_PATH']))
           def api(path):
@@ -57,38 +56,80 @@ jobs:
               return isinstance(value, str) and re.fullmatch('[0-9a-f]{40}', value)
           def own(p):
               return p['state'] == 'open' and p['base']['repo']['full_name'] == repo and (p['head'].get('repo') or {}).get('full_name') == repo
-          expected = expected_base = None
           force_full = False
-          run = event.get('workflow_run')
-          if run:
+          event_name = os.environ['GITHUB_EVENT_NAME']
+          if event_name == 'workflow_run':
+              run = event['workflow_run']
               assert run['event'] == 'pull_request' and run['head_repository']['full_name'] == repo
               expected = run['head_sha']
-              assert hexsha(expected)
-              numbers = {p['number'] for p in run.get('pull_requests', [])}
-              if not numbers:
-                  numbers = {p['number'] for page in pages(f'repos/{repo}/commits/{expected}/pulls?per_page=100') for p in page}
-          elif os.environ['GITHUB_EVENT_NAME'] == 'pull_request_target':
-              assert event['action'] in ('ready_for_review', 'converted_to_draft')
-              p = event['pull_request']
-              assert own(p)
-              expected = p['head']['sha']
-              expected_base = p['base']['sha']
-              assert hexsha(expected) and hexsha(expected_base)
-              numbers = {p['number']}
+              branch = run['head_branch']
+              assert hexsha(expected) and isinstance(branch, str) and 0 < len(branch) <= 1024
+              repo_id = run['head_repository'].get('id')
+              snapshots = {p['number']:p for p in run.get('pull_requests', []) if type(p.get('number')) is int and p['number'] > 0}
+              owner = repo.split('/',1)[0]
+              query = urlencode({'state':'open', 'head':f'{owner}:{branch}', 'per_page':100})
+              # A verified event PR snapshot may identify a test merge rather
+              # than the PR head. It must bind the same branch, repo IDs and
+              # exact head/base as the current API record.
+              def snapshot_matches(p):
+                  s = snapshots.get(p['number'], {})
+                  h, b = s.get('head', {}), s.get('base', {})
+                  return (repo_id is not None and (h.get('repo') or {}).get('id') == repo_id
+                          and (b.get('repo') or {}).get('id') == repo_id
+                          and h.get('ref') == branch and h.get('sha') == p['head']['sha']
+                          and b.get('sha') == p['base']['sha'])
+              merge_parents = None
+              merge_checked = False
+              def matches_snapshot_merge(p):
+                  # The event commit is inspected at most once for all candidates.
+                  if not snapshot_matches(p):
+                      return False
+                  return merge_parents == [p['base']['sha'], p['head']['sha']]
+              for attempt in range(3):
+                  listed = [p for page in pages(f'repos/{repo}/pulls?{query}') for p in page]
+                  nums = {p['number'] for p in listed if type(p.get('number')) is int and p['number'] > 0} | set(snapshots)
+                  candidates = []
+                  for n in sorted(nums):
+                      try:
+                          p = api(f'repos/{repo}/pulls/{n}')
+                      except subprocess.CalledProcessError:
+                          # An associated PR may have disappeared. The exact
+                          # branch API lookup remains the canonical fallback.
+                          continue
+                      if own(p) and p['number'] == n and p['head']['ref'] == branch:
+                          candidates.append(p)
+                  # Diagnostic includes only public PR numbers and commit IDs.
+                  print(f'Title workflow head {expected}, branch {branch!r}, candidate heads {[(p["number"],p["head"]["sha"]) for p in candidates]}')
+                  if not merge_checked and any(p['head']['sha'] != expected and snapshot_matches(p) for p in candidates):
+                      merge_checked = True
+                      try:
+                          c = api(f'repos/{repo}/git/commits/{expected}')
+                          if c['sha'] == expected:
+                              merge_parents = [x['sha'] for x in c['parents']]
+                      except subprocess.CalledProcessError:
+                          pass
+                  matches = [p for p in candidates if p['head']['sha'] == expected or matches_snapshot_merge(p)]
+                  if len(matches) > 1:
+                      associated = [p for p in matches if snapshot_matches(p)]
+                      assert len(associated) == 1, 'Multiple current own-fork PRs on exact title head; dispatch explicitly by PR number'
+                      matches = associated
+                  if len(matches) == 1:
+                      p = matches[0]
+                      break
+                  if attempt < 2:
+                      time.sleep(2)
+              else:
+                  raise RuntimeError('No current own-fork PR matching title branch and exact head or verified test merge; dispatch explicitly by PR number')
           else:
+              assert event_name == 'workflow_dispatch'
               raw = event['inputs']['pr']
               assert re.fullmatch('[1-9][0-9]{0,8}', raw)
-              numbers = {int(raw)}
+              pr = int(raw)
               flag = event['inputs'].get('full', 'false')
               assert flag in (True, False, 'true', 'false')
               force_full = flag in (True, 'true')
-          matches = []
-          for n in sorted(numbers):
-              p = api(f'repos/{repo}/pulls/{n}')
-              if own(p) and (expected is None or p['head']['sha'] == expected) and (expected_base is None or p['base']['sha'] == expected_base):
-                  matches.append(p)
-          assert len(matches) == 1, 'No unique current own-fork PR at trigger SHA; dispatch explicitly by PR number'
-          p = matches[0]
+              p = api(f'repos/{repo}/pulls/{pr}')
+              assert own(p) and p['number'] == pr, 'Not an open same-repository PR'
           pr, sha, base, draft = p['number'], p['head']['sha'], p['base']['sha'], p['draft']
           assert hexsha(sha) and hexsha(base) and type(draft) is bool
           tier = 'full' if force_full or not draft else 'fast'
@@ -149,16 +190,45 @@ jobs:
               if app:
                   pkgs.add(app)
                   continue
+              # Config editor web fields consume gateway's shared typed section API.
+              # There is no Rust source in this UI path; don't infer a root Rust package
+              # test from it (frontend QA remains in the full gate).
+              if f.startswith('web/src/components/sections/'):
+                  pkgs.add('zeroclaw-gateway')
+                  continue
               pkgs.add('zeroclaw')
               m = re.match(r'^src/([a-zA-Z_][a-zA-Z0-9_]*)(?:/|\.rs$)', f)
               if m and m[1] not in ('lib', 'main'):
                   tests.add(('zeroclaw', 'lib', m[1] + '::'))
           def profile(aliases):
               return any(a in ref or any(a in f for f in files) for a in aliases)
+
+          # Voice profile selection follows runtime ownership; a config profile itself
+          # cannot activate a voice transport. Preserve branch hints for generic runtime
+          # files and shared API/manifest changes where diff names alone are insufficient.
+          voice_paths = [
+              f.lower() for f in files
+              if f.startswith((
+                  'crates/zeroclaw-channels/', 'crates/zeroclaw-runtime/',
+                  'crates/zeroclaw-providers/', 'crates/zeroclaw-gemini-live/',
+                  'crates/zeroclaw-telegram-account-native/', 'crates/zeroclaw-api/',
+                  'src/', 'tests/',
+              )) or f in ('Cargo.toml', 'Cargo.lock')
+              or (f.startswith('crates/') and f.endswith('/Cargo.toml'))
+          ]
+          # Gateway and web voice-specific paths are direct hints; generic config
+          # editor paths do not inherit the branch's runtime feature profile.
+          voice_file_hints = voice_paths + [
+              f.lower() for f in files
+              if f.startswith(('crates/zeroclaw-gateway/', 'web/src/'))
+          ]
+          def voice_profile(aliases):
+              return (any(a in f for a in aliases for f in voice_file_hints)
+                      or (bool(voice_paths) and any(a in ref for a in aliases)))
           if pkgs:
               if profile(('sop', 'SOP')): profiles.add('sop')
               if profile(('sop-durable-queue',)): profiles.add('sop-durable-queue')
-              if profile(('speech-to-speech', 'speech_to_speech', 'owned_gemini', 'owned_gpt', 'owned_grok', 'gpt-subscription', 'gpt_subscription', 'grok_subscription', 'voice', 'speech-session')): profiles.add('voice')
+              if voice_profile(('speech-to-speech', 'speech_to_speech', 'owned_gemini', 'owned_gpt', 'owned_grok', 'gpt-subscription', 'gpt_subscription', 'grok_subscription', 'voice', 'speech-session')): profiles.add('voice')
               if profile(('telegram-account', 'telegram_account', 'telegram_owner_gate')): profiles.add('account')
               if profile(('typing',)): profiles.add('typing')
               if profile(('postgres',)): profiles.add('postgres')
@@ -259,6 +329,41 @@ jobs:
           if jq -e '.packages | index("zeroclaw-desktop") != null' <<<"$PLAN" >/dev/null; then
             sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
           fi
+          # The opt-in native-calls crate links a deterministic ABI test fixture,
+          # not a Telegram implementation or a deployable native library.
+          if jq -e '.packages | index("zeroclaw-telegram-account-native") != null' <<<"$PLAN" >/dev/null; then
+            native_manifest=crates/zeroclaw-telegram-account-native/Cargo.toml
+            native_calls=$(python3 - "$native_manifest" <<'PY'
+          import sys, tomllib
+          with open(sys.argv[1], "rb") as f:
+              manifest = tomllib.load(f)
+          calls = manifest.get("features", {}).get("native-calls")
+          if calls is None:
+              print("no")
+          else:
+              dep = manifest.get("dependencies", {}).get("tgcalls-native", {})
+              assert isinstance(calls, list) and {"dep:tgcalls-native", "tgcalls-native/native"}.issubset(calls), "native-calls must link the native shim"
+              assert isinstance(dep, dict) and dep.get("git") == "https://github.com/yanchenko/tgcalls-native" and dep.get("rev") == "7df0e81382fb9939fb37fe28537a6bd4ce0e03d2", "unapproved tgcalls-native dependency pin"
+              print("yes")
+          PY
+            )
+            if [[ "$native_calls" == yes ]]; then
+              src="$RUNNER_TEMP/tgcalls-fixture-source"
+              shim="$RUNNER_TEMP/tgcalls-fixture-shim"
+              rev=7df0e81382fb9939fb37fe28537a6bd4ce0e03d2
+              git init -q "$src"
+              git -C "$src" -c credential.helper= fetch --no-tags --depth 1 https://github.com/yanchenko/tgcalls-native "$rev"
+              git -C "$src" checkout --detach FETCH_HEAD
+              test "$(git -C "$src" rev-parse HEAD)" = "$rev"
+              mkdir -p "$shim"
+              cc -I"$src/crates/tgcalls-native-sys/include" -std=c11 -Wall -Wextra -Werror -fPIC -shared "$src/native/tests/abi_fixture.c" -o "$shim/libtgcalls_native_shim.so"
+              test -s "$shim/libtgcalls_native_shim.so"
+              printf 'TGCALLS_NATIVE_LIB_DIR=%s\nLD_LIBRARY_PATH=%s%s\n' "$shim" "$shim" "${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+              echo "Native calls: linked deterministic ABI fixture at pinned $rev; not real peer media."
+            elif [[ "$native_calls" != no ]]; then
+              echo 'Invalid native feature probe result' >&2; exit 1
+            fi
+          fi
           df -h .
           mkdir -p web/dist && touch web/dist/.gitkeep
       - name: Validate exact Draft PR head
@@ -272,7 +377,9 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED"
           printf 'Testing %s (%s)\n' "$EXPECTED" "$LANE"
           run_cargo() {
-            setsid cargo "$@" & pid=$!
+            # Noninteractive Bash backgrounds otherwise inherit ignored SIGINT/SIGQUIT.
+            # Keep normal child signal semantics while retaining the disk-guard process group.
+            env --default-signal=INT,QUIT setsid cargo "$@" & pid=$!
             while kill -0 "$pid" 2>/dev/null; do
               if (( $(df -Pk . | awk 'NR==2 {print $4}') < 2097152 )); then
                 echo 'Disk guard: less than 2 GiB available' >&2
@@ -304,7 +411,15 @@ jobs:
               if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
               if has_profile account; then add_feature channel-telegram-account; fi
             elif [[ "$pkg" == zeroclaw-memory ]] && has_profile postgres; then add_feature memory-postgres
-            elif [[ "$pkg" == zeroclaw-telegram-account-native ]]; then add_feature native-projection
+            elif [[ "$pkg" == zeroclaw-telegram-account-native ]]; then
+              add_feature native-projection
+              if [[ -n "${TGCALLS_NATIVE_LIB_DIR:-}" ]]; then
+                [[ -s "$TGCALLS_NATIVE_LIB_DIR/libtgcalls_native_shim.so" ]] || { echo 'Verified ABI fixture missing' >&2; return 1; }
+                add_feature native-calls
+                [[ " ${enabled[*]} " == *" native-calls "* ]] || { echo 'Verified manifest feature not recognized by Cargo selector' >&2; return 1; }
+              elif grep -qE '^native-calls[[:space:]]*=' "$manifest"; then
+                echo 'Native-calls declared but verified ABI fixture missing' >&2; return 1
+              fi
             elif [[ "$pkg" == zeroclaw ]]; then
               if has_profile account; then add_feature channel-telegram-account; add_feature channel-telegram-account-native; fi
               if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
@@ -325,6 +440,9 @@ jobs:
               # This RED regression must execute before unrelated broader checks.
               if has_profile sop-durable-queue; then
                 fast_test zeroclaw-gateway --lib tests::sop_webhook_durably_accepts_at_capacity_and_replays_receipt -- --exact
+                if grep -Fq 'async fn sop_maintenance_tick_drives_durable_webhook_and_audits_terminal_run(' src/main.rs; then
+                  fast_test zeroclaw --bin zeroclaw tests::sop_maintenance_tick_drives_durable_webhook_and_audits_terminal_run -- --exact
+                fi
               fi
               mapfile -t pkgs < <(printf '%s\n' "${pkgs[@]}" | sort -u)
               for pkg in "${pkgs[@]}"; do
@@ -343,6 +461,9 @@ jobs:
                   *) exit 2;;
                 esac
               done < <(jq -r '.tests[] | @tsv' <<<"$PLAN")
+              if [[ -n "${TGCALLS_NATIVE_LIB_DIR:-}" ]] && ! jq -e 'any(.tests[]; .[0] == "zeroclaw-telegram-account-native" and (.[1] == "package" or (.[1] == "lib" and (.[2] == "tgcalls_engine::" or .[2] == "tgcalls_engine::tests" or .[2] == "tgcalls_engine::tests::"))))' <<<"$PLAN" >/dev/null; then
+                fast_test zeroclaw-telegram-account-native --lib tgcalls_engine::tests
+              fi
               if has_profile typing; then fast_test zeroclaw-channels --lib typing; fi
               if has_profile account; then
                 fast_test zeroclaw-channels --lib telegram_owner_gate::
