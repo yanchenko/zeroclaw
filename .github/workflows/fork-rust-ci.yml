@@ -174,7 +174,11 @@ jobs:
                   pkgs.add(pkg)
                   module = re.match(r'^src/([a-zA-Z_][a-zA-Z0-9_]*)(?:/|\.rs$)', m[2])
                   if module and module[1] not in ('lib', 'main'):
-                      tests.add((pkg, 'lib', module[1] + '::'))
+                      # The native formatter has no test module; its actual
+                      # caller's typed submission tests own this contract.
+                      name = ('submission' if pkg == 'zeroclaw-telegram-account-native'
+                              and module[1] == 'telegram_formatting' else module[1])
+                      tests.add((pkg, 'lib', name + '::'))
                   test = re.match(r'^tests/([a-zA-Z_][a-zA-Z0-9_]*)\.rs$', m[2])
                   if test:
                       tests.add((pkg, 'crate-test', test[1]))
@@ -286,6 +290,8 @@ jobs:
                   profiles.add('telegram-stickers')
               if 'telegram-bot' in profiles and 'crates/zeroclaw-channels/src/telegram_checklist.rs' in files:
                   profiles.add('telegram-checklist')
+              if 'crates/zeroclaw-channels/src/telegram_text.rs' in files:
+                  profiles.add('telegram-text')
               if profile(('postgres',)): profiles.add('postgres')
           native_call_delta = any(
               f.startswith(native_src) and f[len(native_src):] in {
@@ -320,7 +326,7 @@ jobs:
           if 'sop' in profiles:
               pkgs.update(('zeroclaw-config', 'zeroclaw-gateway'))
               special.update(('zeroclaw-config', 'zeroclaw-gateway', 'zeroclaw-runtime', 'zeroclaw-sop'))
-          if profiles & {'voice', 'account', 'typing', 'telegram-bot', 'final-document'}:
+          if profiles & {'voice', 'account', 'typing', 'telegram-bot', 'telegram-text', 'final-document'}:
               pkgs.add('zeroclaw-channels')
               special.add('zeroclaw-channels')
           if 'postgres' in profiles:
@@ -341,6 +347,8 @@ jobs:
               tests.add(('zeroclaw-telegram-account-native', 'lib', 'voice_call::'))
           if 'final-document' in profiles:
               tests.add(('zeroclaw-channels', 'lib', 'actual_dispatcher_consumes_staged_attachment_only_in_exact_final_reply'))
+          if 'telegram-text' in profiles:
+              tests.add(('zeroclaw-channels', 'lib', 'telegram_text::tests::'))
           if 'account-voice-note' in profiles:
               tests.update({
                   ('zeroclaw-channels', 'lib', 'ogg_opus::tests::'),
@@ -513,7 +521,7 @@ jobs:
             if [[ "$pkg" == zeroclaw-channels ]]; then
               if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
               if has_profile account; then add_feature channel-telegram-account; fi
-              if has_profile telegram-bot; then enabled+=(channel-telegram); fi
+              if has_profile telegram-bot || { has_profile telegram-text && ! has_profile account; }; then enabled+=(channel-telegram); fi
               if has_profile account-voice-note; then enabled+=(channel-matrix); fi
             elif [[ "$pkg" == zeroclaw-memory ]] && has_profile postgres; then add_feature memory-postgres
             elif [[ "$pkg" == zeroclaw-telegram-account-native ]]; then
