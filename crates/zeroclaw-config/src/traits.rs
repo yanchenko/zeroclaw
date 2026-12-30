@@ -28,6 +28,7 @@ pub enum AliasSource {
     ModelProviders,
     TtsProviders,
     TranscriptionProviders,
+    SpeechToSpeechProviders,
     Channels,
     RiskProfiles,
     RuntimeProfiles,
@@ -45,6 +46,7 @@ impl AliasSource {
             Self::ModelProviders => "providers.models",
             Self::TtsProviders => "providers.tts",
             Self::TranscriptionProviders => "providers.transcription",
+            Self::SpeechToSpeechProviders => "providers.speech_to_speech",
             Self::Channels => "channels",
             Self::RiskProfiles => "risk_profiles",
             Self::RuntimeProfiles => "runtime_profiles",
@@ -63,6 +65,7 @@ impl AliasSource {
             Self::ModelProviders
                 | Self::TtsProviders
                 | Self::TranscriptionProviders
+                | Self::SpeechToSpeechProviders
                 | Self::Channels
         )
     }
@@ -154,6 +157,10 @@ impl HasPropKind for crate::providers::TtsProviderRef {
 impl HasPropKind for crate::providers::TranscriptionProviderRef {
     const PROP_KIND: PropKind = PropKind::AliasRef;
     const ALIAS_SOURCE: Option<AliasSource> = Some(AliasSource::TranscriptionProviders);
+}
+impl HasPropKind for crate::providers::SpeechToSpeechProviderRef {
+    const PROP_KIND: PropKind = PropKind::AliasRef;
+    const ALIAS_SOURCE: Option<AliasSource> = Some(AliasSource::SpeechToSpeechProviders);
 }
 impl HasPropKind for crate::providers::ChannelRef {
     const PROP_KIND: PropKind = PropKind::AliasRef;

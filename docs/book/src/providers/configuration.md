@@ -2,6 +2,17 @@
 
 Every model provider lives at `[providers.models.<type>.<alias>]`. `<type>` is a canonical family slot (see the [Catalog](./catalog.md#all-slots) for every slot with its endpoint). `<alias>` is your operator-assigned instance name, pick any descriptive name (`home`, `work`, `cn`, `gpt5`, ...).
 
+## Named speech-to-speech profiles
+
+The typed namespace `providers.speech_to_speech.<family>.<alias>` reserves
+named model, voice and credential profiles for bidirectional voice models. A
+profile does not enable a channel, establish a call or enable a provider
+implementation. The existing standalone `channels.speech_to_speech`
+configuration remains unchanged. The named families are
+`gemini_live` (API key) and `gpt_live` / `grok_live` (explicit native
+authentication profile identifier). These configuration entries do not imply
+that the latter two runtime integrations are available.
+
 ## Minimal working example
 
 The smallest config that loads clean has four section headers: a provider entry, an agent that references it, and a risk profile the agent gates against. Configure them through the gateway, zerocode, or `zeroclaw config set`; the [config reference](../reference/config.md#providers) has the full field index.

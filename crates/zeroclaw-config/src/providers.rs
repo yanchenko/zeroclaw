@@ -143,6 +143,7 @@ macro_rules! define_provider_ref {
 define_provider_ref!(ModelProviderRef, "providers.models");
 define_provider_ref!(TtsProviderRef, "providers.tts");
 define_provider_ref!(TranscriptionProviderRef, "providers.transcription");
+define_provider_ref!(SpeechToSpeechProviderRef, "providers.speech_to_speech");
 define_provider_ref!(ChannelRef, "channels");
 define_provider_ref!(RiskProfileRef, "risk_profiles");
 define_provider_ref!(RuntimeProfileRef, "runtime_profiles");
@@ -902,6 +903,106 @@ mod tests {
     }
 }
 
+/// Named provider profiles are deliberately separate from the existing standalone
+/// channel configuration. These definitions do not activate a transport.
+macro_rules! define_speech_to_speech_providers {
+    ($(($family:ident, $variant:ident, $config:ident, $prefix:literal, {
+        $($credential:tt)*
+    })),+ $(,)?) => {
+        $(
+            #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+            #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+            #[prefix = $prefix]
+            pub struct $config {
+                /// Model identifier for this provider profile.
+                #[serde(default)]
+                pub model: Option<String>,
+                /// Preferred provider voice.
+                #[serde(default)]
+                pub voice: Option<String>,
+                $($credential)*
+            }
+        )+
+
+        /// Typed speech-to-speech profile maps; no runtime session is implied.
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+        #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+        #[prefix = "providers.speech_to_speech"]
+        pub struct SpeechToSpeechProviders {
+            $(
+                #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+                #[nested]
+                pub $family: HashMap<String, $config>,
+            )+
+        }
+
+        /// Borrow the exact selected family profile, without substituting
+        /// credentials or selecting a different family when an alias is missing.
+        #[derive(Debug, Clone, Copy)]
+        pub enum SpeechToSpeechProviderEntry<'a> {
+            $($variant(&'a $config),)+
+        }
+
+        impl SpeechToSpeechProviders {
+            #[must_use]
+            pub fn slot_names() -> &'static [&'static str] {
+                &[$(stringify!($family)),+]
+            }
+
+            #[must_use]
+            pub fn is_empty(&self) -> bool {
+                $(self.$family.is_empty())&&+
+            }
+
+            pub fn iter_aliases(&self) -> impl Iterator<Item = (&'static str, &str)> {
+                std::iter::empty()$(.chain(self.$family.keys().map(|alias| {
+                    (stringify!($family), alias.as_str())
+                })))+
+            }
+
+            /// Resolve an exact dotted reference to a named profile.
+            #[must_use]
+            pub fn find(
+                &self,
+                reference: &SpeechToSpeechProviderRef,
+            ) -> Option<SpeechToSpeechProviderEntry<'_>> {
+                let (family, alias) = reference.as_str().split_once('.')?;
+                match family {
+                    $(stringify!($family) => self.$family.get(alias)
+                        .map(SpeechToSpeechProviderEntry::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+define_speech_to_speech_providers! {
+    (gemini_live, GeminiLive, GeminiLiveSpeechProviderConfig,
+        "providers.speech_to_speech.gemini_live", {
+            /// API key for the selected Gemini Live profile.
+            #[serde(default)]
+            #[secret]
+            #[credential_class = "encrypted_secret"]
+            #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+            pub api_key: Option<String>,
+    }),
+    (gpt_live, GptLive, GptLiveSpeechProviderConfig,
+        "providers.speech_to_speech.gpt_live", {
+            /// Explicit native authentication profile identifier (not a token).
+            #[serde(default)]
+            #[credential_class = "external_auth_store"]
+            pub auth_profile: Option<String>,
+    }),
+    (grok_live, GrokLive, GrokLiveSpeechProviderConfig,
+        "providers.speech_to_speech.grok_live", {
+            /// Explicit native authentication profile identifier (not a token).
+            #[serde(default)]
+            #[credential_class = "external_auth_store"]
+            pub auth_profile: Option<String>,
+    }),
+}
+
 /// Top-level wrapper for every configured provider category.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -921,6 +1022,11 @@ pub struct Providers {
     #[serde(default)]
     #[nested]
     pub transcription: TranscriptionProviders,
+
+    /// Named speech-to-speech profiles. Runtime selection is a separate concern.
+    #[serde(default, skip_serializing_if = "SpeechToSpeechProviders::is_empty")]
+    #[nested]
+    pub speech_to_speech: SpeechToSpeechProviders,
 }
 
 macro_rules! emit_model_cost_rates_struct {
