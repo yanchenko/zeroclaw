@@ -747,6 +747,115 @@ mod scheduling_tests {
     use super::*;
     use std::{cell::Cell, collections::VecDeque};
 
+    use crate::tests_support::{Actor, ENROLLMENT};
+    use std::{future::Future, task::Poll};
+    use zeroclaw_api::channel::{Channel, SendMessage as ChannelSend};
+
+    async fn wait_task<T>(task: &mut OwnerTask<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(result) = task.try_take().unwrap() {
+                    return result;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn owner_prepares_send_off_receive_lane_and_rechecks_revocation_on_idle() {
+        let mut actor = Actor::open().await;
+        let (msg, listener) = actor.bound_text().await;
+        let response = ChannelSend::reply_to(&msg, "literal fixture");
+        let mut waiter = Box::pin(actor.channel.send_final(&response));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = actor.outbound.recv().await.unwrap();
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let mut task = OwnerTask::spawn(&Handle::current(), async move {
+            gate.await.unwrap();
+            prepare_send(channel, ENROLLMENT, epoch, offer, 1).await
+        });
+        // Receive owner never waits for pending actor work.
+        assert!(task.try_take().unwrap().is_none());
+        release.send(()).unwrap();
+        let mut submission = wait_task(&mut task).await.unwrap().unwrap();
+        assert!(submission.take_request().is_some());
+
+        // A finished background authorization still cannot bypass an actual
+        // queued update or a subsequent actor revocation before native I/O.
+        assert!(matches!(
+            after_receive(Some(Decision::Noop), || panic!("not idle")).unwrap(),
+            AfterReceive::Event(Decision::Noop)
+        ));
+        assert!(matches!(
+            after_receive(Some(Decision::Revoke), || panic!("not idle")).unwrap(),
+            AfterReceive::Event(Decision::Revoke)
+        ));
+        actor.channel.revoke_native_chat_consent().await.unwrap();
+        assert!(matches!(
+            after_receive(None::<Decision>, || {
+                assert!(submission.begin_native_handoff().is_err());
+                Ok(None)
+            })
+            .unwrap(),
+            AfterReceive::Outcome(PollOutcome::Idle)
+        ));
+        let channel = actor.channel.clone();
+        let mut completing = OwnerTask::spawn(&Handle::current(), async move {
+            submission.complete_native(&channel, epoch).await
+        });
+        assert_eq!(
+            wait_task(&mut completing).await.unwrap(),
+            SubmissionOutcome::Rejected
+        );
+        assert!(waiter.await.is_err());
+        assert!(!actor.channel.native_transport_is_sealed());
+        actor.channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_drop_cancels_pending_preparation_without_external_offer() {
+        let mut actor = Actor::open().await;
+        let (msg, listener) = actor.bound_text().await;
+        let response = ChannelSend::reply_to(&msg, "literal fixture");
+        let mut waiter = Box::pin(actor.channel.send_final(&response));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = actor.outbound.recv().await.unwrap();
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let (entered, running) = tokio::sync::oneshot::channel();
+        let task = OwnerTask::spawn(&Handle::current(), async move {
+            let _ = entered.send(());
+            std::future::pending::<()>().await;
+            prepare_send(channel, ENROLLMENT, epoch, offer, 1).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), running)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(task);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(!actor.channel.native_transport_is_sealed());
+        actor.channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
     #[test]
     fn queued_unrelated_event_then_revocation_precedes_any_outbound_handoff() {
         // Exercise the actual receive-to-handoff dispatcher with a fake
