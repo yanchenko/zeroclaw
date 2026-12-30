@@ -188,12 +188,28 @@ displayed owner to grant Chat, R to revoke, or Q to stop. Entering login
 credentials never grants Chat. The daemon and generic one-shot send do not
 activate this account.
 
-This foreground command presently connects the real text host; actual
-tgcalls/provider media routing is a separate integrated verification stage
-and is not advertised as available from this command yet. The opt-in native
-calls package feature needs a separately verified local ABI3 scheduler shim. No
-runtime/account execution, combined distribution or license clearance is
-claimed by this source checkpoint.
+For an explicitly configured voice route, build with
+`channel-telegram-account-calls` and use the separately verified local ABI3
+scheduler shim. Set `voice_channel = "speech_to_speech.<alias>"` and add
+that exact enabled voice alias to the same owner agent. Start the same
+foreground command with `--allow-voice-provider`; each session still needs
+an explicit Chat/Voice grant and an individual incoming/outgoing call
+approval. Grant V, revoke X, review an incoming call A/D, approve an
+outgoing call O, or stop Q. A remembered credential record is not a grant.
+
+The experimental subscription-only GPT route additionally requires
+`channel-telegram-account-gpt-subscription`, the eligible GPT voice profile,
+and an exact existing `--gpt-subscription-profile openai-codex:NAME` plus
+explicit confirmation. One authorized exchange is consumed per process;
+no paid API fallback or retries. Grok requires an eligible named subscription
+and independently verified inclusion, explicitly acknowledged with
+`--confirm-grok-subscription-entitlement`; no API-key fallback. The local
+Grok call cap is 15 minutes. Gemini uses its configured explicit native-audio
+provider authorization, not a substitution for a subscription route.
+
+This opt-in source integration is not a combined binary distribution or
+license clearance. The web-managed daemon remains text-only: a configured
+voice profile does not imply a web Voice grant or automatic call acceptance.
 
 ### Local web enrollment (experimental)
 
