@@ -35,11 +35,12 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::transport::{ProxyConfig, Transport, TransportError, WsTransport};
 use crate::types::{AffectLabel, CloseReason, Model, Role, ServerEvent, SetupConfig};
@@ -235,23 +236,47 @@ const CONTROL_EXPIRED: u8 = 2;
 
 /// The driver's half of one control's receipt: where the verdict goes, and
 /// the claim it must win before writing.
+struct Freshness {
+    expires: std::time::Instant,
+    owner: CancellationToken,
+    turn: Option<CancellationToken>,
+}
+
+impl Freshness {
+    fn current(&self) -> bool {
+        std::time::Instant::now() < self.expires
+            && !self.owner.is_cancelled()
+            && !self
+                .turn
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+}
+
 struct Ack {
     verdict: Option<oneshot::Sender<ControlOutcome>>,
     state: Arc<AtomicU8>,
+    freshness: Option<Freshness>,
 }
 
 impl Ack {
     /// Claim the control for writing. `false` means the caller expired it
     /// first; the driver must not write it.
     fn begin_write(&self) -> bool {
-        self.state
-            .compare_exchange(
-                CONTROL_PENDING,
-                CONTROL_WRITING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+        self.current()
+            && self
+                .state
+                .compare_exchange(
+                    CONTROL_PENDING,
+                    CONTROL_WRITING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+    }
+
+    fn current(&self) -> bool {
+        self.freshness.as_ref().is_none_or(Freshness::current)
     }
 }
 
@@ -298,13 +323,14 @@ pub struct ControlReceipt {
 }
 
 impl ControlReceipt {
-    fn pair() -> (Ack, Self) {
+    fn pair(freshness: Option<Freshness>) -> (Ack, Self) {
         let (tx, rx) = oneshot::channel();
         let state = Arc::new(AtomicU8::new(CONTROL_PENDING));
         (
             Ack {
                 verdict: Some(tx),
                 state: Arc::clone(&state),
+                freshness,
             },
             Self { verdict: rx, state },
         )
@@ -409,7 +435,7 @@ enum EndKind {
 /// An outbound request from the caller to the driver task. The task performs the
 /// actual transport write (byte-identical to the old inline builders).
 enum Command {
-    Audio(Vec<i16>),
+    Audio(Vec<i16>, Option<Freshness>),
     /// Non-audio controls carry the channel the driver reports their
     /// [`ControlOutcome`] on, so "accepted into the queue" never passes for
     /// "written to the wire".
@@ -430,7 +456,7 @@ fn report(outcome: ControlOutcome, mut ack: Ack) {
 /// caller the reply was accepted.
 fn discard(cmd: Command) {
     match cmd {
-        Command::Audio(_) => {}
+        Command::Audio(..) => {}
         Command::ClientText(_, ack) | Command::ToolResponse(_, ack) => {
             report(ControlOutcome::Discarded, ack);
         }
@@ -446,6 +472,7 @@ fn discard(cmd: Command) {
 pub struct Session {
     cmd_tx: mpsc::Sender<Command>,
     events: mpsc::Receiver<Event>,
+    single_connection: bool,
 }
 
 impl Session {
@@ -494,7 +521,12 @@ impl Session {
         };
 
         Ok(Self::spawn(
-            cfg, transport, reconnect, handle, backoff, rstate,
+            cfg,
+            transport,
+            Some(reconnect),
+            handle,
+            backoff,
+            rstate,
         ))
     }
 
@@ -512,15 +544,54 @@ impl Session {
         let backoff = Backoff::new(300, 5000);
         let rstate = ReconnectState::new(HANDLE_DROP_AFTER);
         Ok(Self::spawn(
-            cfg, transport, reconnect, handle, backoff, rstate,
+            cfg,
+            transport,
+            Some(reconnect),
+            handle,
+            backoff,
+            rstate,
         ))
+    }
+
+    /// Open one explicitly selected provider connection. A media owner that
+    /// cannot safely resume an old call uses this instead of automatic retry.
+    pub async fn connect_once(cfg: ClientConfig) -> Result<Self, SessionError> {
+        let transport = tokio::time::timeout(
+            CONNECT_BUDGET,
+            WsTransport::connect(cfg.model, &cfg.api_key, cfg.proxy.as_ref()),
+        )
+        .await
+        .map_err(|_| TransportError::Connect("connection attempt timed out".into()))??;
+        Self::connect_once_with_transport(cfg, transport).await
+    }
+
+    /// Same single-connection driver over an already established transport.
+    #[doc(hidden)]
+    pub async fn connect_once_with_transport<T: Transport + 'static>(
+        mut cfg: ClientConfig,
+        transport: T,
+    ) -> Result<Self, SessionError> {
+        // A media owner cannot replay a previous caller's provider context.
+        cfg.setup.resume_handle = None;
+        Ok(Self::spawn(
+            cfg,
+            transport,
+            None,
+            None,
+            Backoff::new(300, 5000),
+            ReconnectState::new(HANDLE_DROP_AFTER),
+        ))
+    }
+
+    pub fn is_single_connection(&self) -> bool {
+        self.single_connection
     }
 
     /// Wire up the channels and spawn the driver task.
     fn spawn<T: Transport + 'static>(
         cfg: ClientConfig,
         transport: T,
-        reconnect: Reconnector<T>,
+        reconnect: Option<Reconnector<T>>,
         handle: Option<String>,
         backoff: Backoff,
         rstate: ReconnectState,
@@ -529,12 +600,14 @@ impl Session {
         let (event_tx, event_rx) = mpsc::channel::<Event>(EVENT_CAPACITY);
         // Detached: the task self-terminates when the caller drops the Session
         // (its `cmd_rx`/`events` close), after draining queued commands.
+        let single_connection = reconnect.is_none();
         tokio::spawn(driver_task(
             transport, cfg, reconnect, handle, backoff, rstate, cmd_rx, event_tx,
         ));
         Session {
             cmd_tx,
             events: event_rx,
+            single_connection,
         }
     }
 
@@ -553,7 +626,29 @@ impl Session {
     /// caller). Returns `Err(SessionError::Closed)` once the task has ended.
     pub async fn send_audio(&self, pcm16_16k: &[i16]) -> Result<(), SessionError> {
         self.cmd_tx
-            .send(Command::Audio(pcm16_16k.to_vec()))
+            .send(Command::Audio(pcm16_16k.to_vec(), None))
+            .await
+            .map_err(|_| SessionError::Closed)
+    }
+
+    /// Enqueue capture that expires before the provider claims it. The local
+    /// owner may revoke the exact call after enqueue; neither stale nor
+    /// revoked audio is subsequently offered to the socket.
+    pub async fn send_audio_fresh(
+        &self,
+        pcm16_16k: &[i16; 320],
+        expires: std::time::Instant,
+        owner: CancellationToken,
+    ) -> Result<(), SessionError> {
+        self.cmd_tx
+            .send(Command::Audio(
+                pcm16_16k.to_vec(),
+                Some(Freshness {
+                    expires,
+                    owner,
+                    turn: None,
+                }),
+            ))
             .await
             .map_err(|_| SessionError::Closed)
     }
@@ -564,19 +659,40 @@ impl Session {
     /// says whether the driver later wrote, dropped, or failed it. An error
     /// here means the queue itself is gone (the driver has ended).
     pub async fn send_client_text(&self, text: &str) -> Result<ControlReceipt, SessionError> {
-        let (ack, receipt) = ControlReceipt::pair();
-        self.cmd_tx
-            .send(Command::ClientText(text.to_string(), ack))
-            .await
-            .map_err(|_| SessionError::Closed)?;
-        Ok(receipt)
+        self.text_sender().send_client_text(text).await
     }
 
     /// Acknowledge a tool call by id (kutsu owns the tool's semantics).
     /// Carries the same delivery receipt as [`Self::send_client_text`]: an
     /// acknowledgement the driver never writes is a model turn left waiting.
     pub async fn send_tool_response(&self, call_id: &str) -> Result<ControlReceipt, SessionError> {
-        let (ack, receipt) = ControlReceipt::pair();
+        self.queue_tool_response(call_id, None).await
+    }
+
+    /// Acknowledge only while the exact caller is still admitted.
+    pub async fn send_tool_response_guarded(
+        &self,
+        call_id: &str,
+        expires: std::time::Instant,
+        owner: CancellationToken,
+    ) -> Result<ControlReceipt, SessionError> {
+        self.queue_tool_response(
+            call_id,
+            Some(Freshness {
+                expires,
+                owner,
+                turn: None,
+            }),
+        )
+        .await
+    }
+
+    async fn queue_tool_response(
+        &self,
+        call_id: &str,
+        freshness: Option<Freshness>,
+    ) -> Result<ControlReceipt, SessionError> {
+        let (ack, receipt) = ControlReceipt::pair(freshness);
         self.cmd_tx
             .send(Command::ToolResponse(call_id.to_string(), ack))
             .await
@@ -611,7 +727,35 @@ impl ClientTextSender {
     /// Send a client text turn. Identical wire effect to
     /// [`Session::send_client_text`], including its delivery receipt.
     pub async fn send_client_text(&self, text: &str) -> Result<ControlReceipt, SessionError> {
-        let (ack, receipt) = ControlReceipt::pair();
+        self.queue_text(text, None).await
+    }
+
+    /// Send only while the admitted caller and exact agent turn remain live.
+    /// The driver checks the guard at its own write claim, not merely enqueue.
+    pub async fn send_client_text_guarded(
+        &self,
+        text: &str,
+        expires: std::time::Instant,
+        owner: CancellationToken,
+        turn: Option<CancellationToken>,
+    ) -> Result<ControlReceipt, SessionError> {
+        self.queue_text(
+            text,
+            Some(Freshness {
+                expires,
+                owner,
+                turn,
+            }),
+        )
+        .await
+    }
+
+    async fn queue_text(
+        &self,
+        text: &str,
+        freshness: Option<Freshness>,
+    ) -> Result<ControlReceipt, SessionError> {
+        let (ack, receipt) = ControlReceipt::pair(freshness);
         self.cmd_tx
             .send(Command::ClientText(text.to_string(), ack))
             .await
@@ -627,7 +771,7 @@ impl ClientTextSender {
 async fn driver_task<T: Transport>(
     mut transport: T,
     cfg: ClientConfig,
-    mut reconnect: Reconnector<T>,
+    mut reconnect: Option<Reconnector<T>>,
     mut handle: Option<String>,
     mut backoff: Backoff,
     mut rstate: ReconnectState,
@@ -742,18 +886,20 @@ async fn driver_task<T: Transport>(
         // setup schema). Only fatal before any progress — a permanent-coded drop
         // on a session that already reached setupComplete stays retryable.
         let ready = opening.is_none();
-        if ready || !is_permanent_close(reason.code) {
-            let next = tokio::select! {
-                _ = events.closed() => return,
-                result = reconnect_loop(
-                    &mut reconnect, &mut backoff, &mut rstate, &cfg,
-                    &mut handle, ready, end, &mut cmd_rx,
-                ) => result,
-            };
-            if let Ok(next) = next {
-                transport = next;
-                is_reconnect |= ready;
-                continue;
+        if let Some(reconnect) = reconnect.as_mut() {
+            if ready || !is_permanent_close(reason.code) {
+                let next = tokio::select! {
+                    _ = events.closed() => return,
+                    result = reconnect_loop(
+                        reconnect, &mut backoff, &mut rstate, &cfg,
+                        &mut handle, ready, end, &mut cmd_rx,
+                    ) => result,
+                };
+                if let Ok(next) = next {
+                    transport = next;
+                    is_reconnect |= ready;
+                    continue;
+                }
             }
         }
 
@@ -853,7 +999,10 @@ fn write_budget_expired() -> TransportError {
 /// Perform the byte-identical transport write for one outbound command.
 async fn write_cmd<T: Transport>(transport: &mut T, cmd: Command) -> Result<(), TransportError> {
     match cmd {
-        Command::Audio(pcm) => {
+        Command::Audio(pcm, freshness) => {
+            if freshness.as_ref().is_some_and(|guard| !guard.current()) {
+                return Ok(());
+            }
             // DIAG (KUTSU_GEMINI_DIAG=1): a per-frame WS write should be near-
             // instant (~50 frames/s). If it takes long the socket is
             // backpressuring — uplink audio isn't leaving fast enough, pointing
@@ -873,10 +1022,18 @@ async fn write_cmd<T: Transport>(transport: &mut T, cmd: Command) -> Result<(), 
             if !ack.begin_write() {
                 return Ok(());
             }
+            if !ack.current() {
+                report(ControlOutcome::Discarded, ack);
+                return Ok(());
+            }
             write_control(transport, wire::build_client_content(&t), ack).await
         }
         Command::ToolResponse(id, ack) => {
             if !ack.begin_write() {
+                return Ok(());
+            }
+            if !ack.current() {
+                report(ControlOutcome::Discarded, ack);
                 return Ok(());
             }
             write_control(transport, wire::build_tool_response(&id), ack).await
@@ -1038,7 +1195,7 @@ async fn drain_queued_controls<T: Transport>(
             // rather than skipping the variant keeps the decision exhaustive:
             // a later command that does carry a receipt cannot slip through
             // into the write unexamined.
-            if matches!(cmd, Command::Audio(_)) {
+            if matches!(cmd, Command::Audio(..)) {
                 discard(cmd);
                 continue;
             }
@@ -1174,6 +1331,139 @@ mod tests {
             // that need deterministic termination override with `Some(n)`.
             max_reconnect_attempts: None,
         }
+    }
+
+    #[tokio::test]
+    async fn single_connection_discards_revoked_or_expired_audio_at_write_boundary() {
+        let mut fake = FakeTransport::stalling_writes_after(1, true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        let sent = fake.sent.clone();
+        let stall = fake.stall.clone();
+        let mut session = Session::connect_once_with_transport(cfg(), fake)
+            .await
+            .unwrap();
+        assert!(session.is_single_connection());
+        assert!(matches!(
+            session.recv_event().await,
+            Some(Event::SessionOpened {
+                is_reconnect: false,
+                ..
+            })
+        ));
+        let first = session.send_client_text("blocked control").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.contains("blocked control"))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let revoked = CancellationToken::new();
+        let expires = std::time::Instant::now() + Duration::from_secs(2);
+        session
+            .send_audio_fresh(&[1; 320], expires, revoked.clone())
+            .await
+            .unwrap();
+        revoked.cancel();
+        session
+            .send_audio_fresh(
+                &[2; 320],
+                std::time::Instant::now(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        session
+            .send_audio_fresh(&[3; 320], expires, CancellationToken::new())
+            .await
+            .unwrap();
+        let cancelled_owner = CancellationToken::new();
+        let guarded_reply = session
+            .text_sender()
+            .send_client_text_guarded("revoked final", expires, cancelled_owner.clone(), None)
+            .await
+            .unwrap();
+        let guarded_ack = session
+            .send_tool_response_guarded("revoked ack", expires, cancelled_owner.clone())
+            .await
+            .unwrap();
+        cancelled_owner.cancel();
+        let cancelled_turn = CancellationToken::new();
+        let guarded_turn = session
+            .text_sender()
+            .send_client_text_guarded(
+                "cancelled turn",
+                expires,
+                CancellationToken::new(),
+                Some(cancelled_turn.clone()),
+            )
+            .await
+            .unwrap();
+        cancelled_turn.cancel();
+        let last = session.send_client_text("after audio").await.unwrap();
+        stall.add_permits(10);
+        assert_eq!(first.outcome().await.unwrap(), ControlOutcome::Written);
+        assert_eq!(last.outcome().await.unwrap(), ControlOutcome::Written);
+        assert_eq!(
+            guarded_reply.outcome().await.unwrap(),
+            ControlOutcome::Discarded
+        );
+        assert_eq!(
+            guarded_ack.outcome().await.unwrap(),
+            ControlOutcome::Discarded
+        );
+        assert_eq!(
+            guarded_turn.outcome().await.unwrap(),
+            ControlOutcome::Discarded
+        );
+        let frames = sent.lock().unwrap();
+        assert!(!frames.iter().any(|frame| frame.contains("revoked final")
+            || frame.contains("revoked ack")
+            || frame.contains("cancelled turn")));
+        assert!(
+            !frames
+                .iter()
+                .any(|f| f == &wire::build_realtime_input(&[1; 320]))
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|f| f == &wire::build_realtime_input(&[2; 320]))
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|f| f == &wire::build_realtime_input(&[3; 320]))
+        );
+    }
+
+    #[tokio::test]
+    async fn single_connection_closes_after_provider_disconnect_without_reconnect() {
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        fake.push_close(1000, "closed");
+        let mut session = Session::connect_once_with_transport(cfg(), fake)
+            .await
+            .unwrap();
+        assert!(matches!(
+            session.recv_event().await,
+            Some(Event::SessionOpened { .. })
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), session.recv_event())
+                .await
+                .unwrap(),
+            Some(Event::SessionClosed { .. })
+        ));
+        assert!(session.recv_event().await.is_none());
     }
 
     /// A reconnector that always fails.

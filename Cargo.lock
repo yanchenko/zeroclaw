@@ -14947,6 +14947,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tokio-tungstenite 0.29.0",
  "tracing",
 ]
