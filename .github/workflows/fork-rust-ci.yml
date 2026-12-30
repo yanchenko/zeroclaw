@@ -17,7 +17,7 @@ on:
 permissions: {}
 concurrency:
   group: fork-rust-${{ github.event.workflow_run.head_branch || inputs.pr }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   resolve:
     if: github.repository == 'yanchenko/zeroclaw' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository))
@@ -329,6 +329,41 @@ jobs:
           if jq -e '.packages | index("zeroclaw-desktop") != null' <<<"$PLAN" >/dev/null; then
             sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
           fi
+          # The opt-in native-calls crate links a deterministic ABI test fixture,
+          # not a Telegram implementation or a deployable native library.
+          if jq -e '.packages | index("zeroclaw-telegram-account-native") != null' <<<"$PLAN" >/dev/null; then
+            native_manifest=crates/zeroclaw-telegram-account-native/Cargo.toml
+            native_calls=$(python3 - "$native_manifest" <<'PY'
+          import sys, tomllib
+          with open(sys.argv[1], "rb") as f:
+              manifest = tomllib.load(f)
+          calls = manifest.get("features", {}).get("native-calls")
+          if calls is None:
+              print("no")
+          else:
+              dep = manifest.get("dependencies", {}).get("tgcalls-native", {})
+              assert isinstance(calls, list) and {"dep:tgcalls-native", "tgcalls-native/native"}.issubset(calls), "native-calls must link the native shim"
+              assert isinstance(dep, dict) and dep.get("git") == "https://github.com/yanchenko/tgcalls-native" and dep.get("rev") == "7df0e81382fb9939fb37fe28537a6bd4ce0e03d2", "unapproved tgcalls-native dependency pin"
+              print("yes")
+          PY
+            )
+            if [[ "$native_calls" == yes ]]; then
+              src="$RUNNER_TEMP/tgcalls-fixture-source"
+              shim="$RUNNER_TEMP/tgcalls-fixture-shim"
+              rev=7df0e81382fb9939fb37fe28537a6bd4ce0e03d2
+              git init -q "$src"
+              git -C "$src" -c credential.helper= fetch --no-tags --depth 1 https://github.com/yanchenko/tgcalls-native "$rev"
+              git -C "$src" checkout --detach FETCH_HEAD
+              test "$(git -C "$src" rev-parse HEAD)" = "$rev"
+              mkdir -p "$shim"
+              cc -I"$src/crates/tgcalls-native-sys/include" -std=c11 -Wall -Wextra -Werror -fPIC -shared "$src/native/tests/abi_fixture.c" -o "$shim/libtgcalls_native_shim.so"
+              test -s "$shim/libtgcalls_native_shim.so"
+              printf 'TGCALLS_NATIVE_LIB_DIR=%s\nLD_LIBRARY_PATH=%s%s\n' "$shim" "$shim" "${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+              echo "Native calls: linked deterministic ABI fixture at pinned $rev; not real peer media."
+            elif [[ "$native_calls" != no ]]; then
+              echo 'Invalid native feature probe result' >&2; exit 1
+            fi
+          fi
           df -h .
           mkdir -p web/dist && touch web/dist/.gitkeep
       - name: Validate exact Draft PR head
@@ -342,7 +377,9 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED"
           printf 'Testing %s (%s)\n' "$EXPECTED" "$LANE"
           run_cargo() {
-            setsid cargo "$@" & pid=$!
+            # Noninteractive Bash backgrounds otherwise inherit ignored SIGINT/SIGQUIT.
+            # Keep normal child signal semantics while retaining the disk-guard process group.
+            env --default-signal=INT,QUIT setsid cargo "$@" & pid=$!
             while kill -0 "$pid" 2>/dev/null; do
               if (( $(df -Pk . | awk 'NR==2 {print $4}') < 2097152 )); then
                 echo 'Disk guard: less than 2 GiB available' >&2
@@ -374,7 +411,15 @@ jobs:
               if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
               if has_profile account; then add_feature channel-telegram-account; fi
             elif [[ "$pkg" == zeroclaw-memory ]] && has_profile postgres; then add_feature memory-postgres
-            elif [[ "$pkg" == zeroclaw-telegram-account-native ]]; then add_feature native-projection
+            elif [[ "$pkg" == zeroclaw-telegram-account-native ]]; then
+              add_feature native-projection
+              if [[ -n "${TGCALLS_NATIVE_LIB_DIR:-}" ]]; then
+                [[ -s "$TGCALLS_NATIVE_LIB_DIR/libtgcalls_native_shim.so" ]] || { echo 'Verified ABI fixture missing' >&2; return 1; }
+                add_feature native-calls
+                [[ " ${enabled[*]} " == *" native-calls "* ]] || { echo 'Verified manifest feature not recognized by Cargo selector' >&2; return 1; }
+              elif grep -qE '^native-calls[[:space:]]*=' "$manifest"; then
+                echo 'Native-calls declared but verified ABI fixture missing' >&2; return 1
+              fi
             elif [[ "$pkg" == zeroclaw ]]; then
               if has_profile account; then add_feature channel-telegram-account; add_feature channel-telegram-account-native; fi
               if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
@@ -416,6 +461,9 @@ jobs:
                   *) exit 2;;
                 esac
               done < <(jq -r '.tests[] | @tsv' <<<"$PLAN")
+              if [[ -n "${TGCALLS_NATIVE_LIB_DIR:-}" ]] && ! jq -e 'any(.tests[]; .[0] == "zeroclaw-telegram-account-native" and (.[1] == "package" or (.[1] == "lib" and (.[2] == "tgcalls_engine::" or .[2] == "tgcalls_engine::tests" or .[2] == "tgcalls_engine::tests::"))))' <<<"$PLAN" >/dev/null; then
+                fast_test zeroclaw-telegram-account-native --lib tgcalls_engine::tests
+              fi
               if has_profile typing; then fast_test zeroclaw-channels --lib typing; fi
               if has_profile account; then
                 fast_test zeroclaw-channels --lib telegram_owner_gate::
