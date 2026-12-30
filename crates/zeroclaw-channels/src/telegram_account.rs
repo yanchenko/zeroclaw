@@ -97,6 +97,7 @@ pub struct NativeCallAuthority(CallToken);
 /// One-use accepted reservation, consumed by the native owner.
 pub struct NativeCallLease {
     lease: CallLease,
+    actor_stop: CancellationToken,
     deadline: Instant,
     #[cfg(feature = "channel-speech-to-speech")]
     media_claimed: AtomicBool,
@@ -120,6 +121,17 @@ impl NativeCallLease {
     }
     pub fn deadline(&self) -> Instant {
         self.deadline
+    }
+    /// Nonblocking liveness of the already transferred exact call. Every
+    /// authority mutation cancels its token before changing the gate. Worker
+    /// stop also denies immediately, even if its actor is still parked.
+    /// This is not new call admission, secret projection or a write barrier.
+    pub fn check_current(&self, identity: NativeIdentityEpoch) -> Result<()> {
+        ensure!(
+            !self.actor_stop.is_cancelled() && self.lease.is_current_for(identity.0),
+            "account native call authority denied"
+        );
+        Ok(())
     }
 }
 
@@ -1314,7 +1326,8 @@ impl TelegramAccountChannel {
     /// Explicit local acceptance, not a remotely supplied flag. No native
     /// acceptance is issued until the sole owner takes this exact lease.
     pub async fn accept_native_incoming_call(&self, offer: NativeIncomingCallOffer) -> Result<()> {
-        let mut guard = StopOnDrop::new(self.worker.stop.clone());
+        let actor_stop = self.worker.stop.clone();
+        let mut guard = StopOnDrop::new(actor_stop.clone());
         let result = self
             .worker
             .call(move |s| {
@@ -1335,6 +1348,7 @@ impl TelegramAccountChannel {
                 s.pending_native_call = None;
                 s.approved_native_call = Some(NativeCallLease {
                     lease,
+                    actor_stop,
                     deadline: offer.0.deadline,
                     #[cfg(feature = "channel-speech-to-speech")]
                     media_claimed: AtomicBool::new(false),

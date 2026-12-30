@@ -460,10 +460,10 @@ impl VoiceTransport {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
-        if runtime
-            .block_on(channel.check_native_call(active.identity, active.lease.authority()))
-            .is_err()
-        {
+        // This liveness test is on every active receive iteration. Do
+        // not block the paced media owner on the actor queue for a grant
+        // whose exact lease token already carries committed revocation.
+        if !identity.is_some_and(|identity| active.lease.check_current(identity).is_ok()) {
             report_stop("native_actor_authority");
             return self.stop(native, channel, runtime, false);
         }
@@ -471,6 +471,15 @@ impl VoiceTransport {
             && active.accepted
             && let Some(ready) = active.ready.take()
         {
+            // Opening a real or custom factory remains a new privileged
+            // boundary, unlike the subsequent routine PCM cadence.
+            if runtime
+                .block_on(channel.check_native_call(active.identity, active.lease.authority()))
+                .is_err()
+            {
+                report_stop("native_actor_authority");
+                return self.stop(native, channel, runtime, false);
+            }
             match self.factory.open(ready, &active.lease) {
                 Ok(mut engine) => {
                     while let Some(bytes) = active.early.pop_front() {

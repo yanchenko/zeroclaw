@@ -102,6 +102,9 @@ impl CallLease {
     pub(crate) fn unique_id(&self) -> i64 {
         self.token.unique_call_id
     }
+    pub(crate) fn is_current_for(&self, identity: Authority) -> bool {
+        self.token.authority.same_identity_epoch(identity) && !self.closed.is_cancelled()
+    }
     pub(crate) fn cancellation(&self) -> CancellationToken {
         self.closed.clone()
     }
