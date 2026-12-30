@@ -1359,6 +1359,19 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         false
     }
 
+    /// Recipient- and ingress-receipt-scoped readiness for one attachment on
+    /// the current final reply. Not generic send permission. An opting-in
+    /// adapter must revalidate the exact receipt and deliver the given bytes
+    /// through `send_final` once, never silently drop them or retry an uncertain
+    /// mutation. Existing channels do not gain this capability.
+    async fn final_reply_attachment_readiness(
+        &self,
+        _recipient: &str,
+        _receipt: &str,
+    ) -> ConversationCapabilityReadiness {
+        ConversationCapabilityReadiness::Unsupported
+    }
+
     /// Whether this channel identifies external peers by user rather than by a
     /// place to post, so reaching one needs a peer route: the channel or thread
     /// an operator configured in `peer_groups.<name>.routes`. Default `false`:
