@@ -9,6 +9,7 @@ use crate::telegram_owner_gate::{
 use anyhow::{Result, ensure};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, mpsc as async_mpsc, oneshot};
@@ -180,6 +181,12 @@ struct Active {
     claimed: bool,
     handed_off: bool,
 }
+struct TypingIntent {
+    receipt: Option<String>,
+    captured: Authority,
+    deadline: Instant,
+}
+
 struct State {
     gate: OwnerGate<SqliteStore>,
     // Dropped after the gate/connection, keeping receipt ownership until close.
@@ -194,6 +201,8 @@ struct State {
     active: HashMap<String, Active>,
     route: Option<(String, String)>,
     native_registered: bool,
+    typing_intent: Option<TypingIntent>,
+    typing_claimed: Option<Authority>,
     // Explicit local denial invalidates presented tickets even if Chat is
     // already disabled and the generic gate's consent revision is unchanged.
     native_consent_revision: u64,
@@ -283,6 +292,8 @@ impl State {
     fn clear_captures(&mut self) {
         self.pending.clear();
         self.active.clear();
+        self.typing_intent = None;
+        self.typing_claimed = None;
     }
 }
 /// Single-process receipt ownership, not the TDLib database lease.
@@ -411,6 +422,8 @@ impl Worker {
                         active: HashMap::new(),
                         route: None,
                         native_registered: false,
+                        typing_intent: None,
+                        typing_claimed: None,
                         native_consent_revision: 0,
                     })
                 })();
@@ -543,6 +556,7 @@ pub struct TelegramAccountChannel {
     incoming_rx: Mutex<Option<async_mpsc::Receiver<ChannelMessage>>>,
     outgoing_tx: async_mpsc::Sender<OutboundText>,
     listener_cancel: std::sync::Mutex<Option<CancellationToken>>,
+    typing_pending: AtomicBool,
 }
 impl TelegramAccountChannel {
     pub async fn open(
@@ -564,9 +578,98 @@ impl TelegramAccountChannel {
                 incoming_rx: Mutex::new(Some(incoming_rx)),
                 outgoing_tx,
                 listener_cancel: std::sync::Mutex::new(None),
+                typing_pending: AtomicBool::new(false),
             },
             outgoing_rx,
         ))
+    }
+
+    async fn queue_typing(&self, recipient: &str, typing: bool) -> Result<()> {
+        ensure!(
+            recipient == self.owner_chat_id.to_string(),
+            "account typing recipient denied"
+        );
+        let queued = self
+            .worker
+            .call(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                let deadline = now + COMMAND_TIMEOUT;
+                if typing {
+                    // The shared scoped typing controller calls this only after
+                    // binding the turn. Never authorize from identity alone.
+                    let Some((id, active)) = s
+                        .active
+                        .iter()
+                        .filter(|(_, a)| {
+                            a.bound && !a.sent && s.gate.check_chat(a.captured).is_ok()
+                        })
+                        .max_by_key(|(_, a)| a.deadline)
+                    else {
+                        return Ok(false);
+                    };
+                    s.typing_intent = Some(TypingIntent {
+                        receipt: Some(id.clone()),
+                        captured: active.captured,
+                        deadline: deadline.min(active.deadline),
+                    });
+                } else {
+                    // Supersede an unsent start, and only send cancellation if
+                    // there was an actual earlier native handoff in this epoch.
+                    s.typing_intent = s
+                        .typing_claimed
+                        .filter(|authority| s.gate.check_chat(*authority).is_ok())
+                        .map(|captured| TypingIntent {
+                            receipt: None,
+                            captured,
+                            deadline,
+                        });
+                }
+                Ok(s.typing_intent.is_some())
+            })
+            .await?;
+        if queued {
+            self.typing_pending.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Consume at most one action on the sole native owner after an idle
+    /// receive. Re-check captured authority and the bound receipt at handoff.
+    /// Revocation after a successful handoff cannot retract in-flight I/O.
+    pub async fn claim_native_typing(&self, epoch: NativeIdentityEpoch) -> Result<Option<bool>> {
+        if !self.typing_pending.swap(false, Ordering::AcqRel) {
+            return Ok(None);
+        }
+        self.worker
+            .call(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                let Some(intent) = s.typing_intent.take() else {
+                    return Ok(None);
+                };
+                if now >= intent.deadline
+                    || !s.gate.same_identity_epoch(epoch.0)
+                    || s.gate.check_chat(intent.captured).is_err()
+                {
+                    return Ok(None);
+                }
+                if let Some(id) = intent.receipt {
+                    if !s
+                        .active
+                        .get(&id)
+                        .is_some_and(|a| a.bound && !a.sent && a.captured == intent.captured)
+                    {
+                        return Ok(None);
+                    }
+                    s.typing_claimed = Some(intent.captured);
+                    Ok(Some(true))
+                } else {
+                    s.typing_claimed = None;
+                    Ok(Some(false))
+                }
+            })
+            .await
     }
 
     /// One-shot trusted supervisor registration; no model-supplied scope.
@@ -1304,6 +1407,12 @@ impl Channel for TelegramAccountChannel {
                 Ok(())
             })
             .await
+    }
+    async fn start_typing(&self, recipient: &str) -> Result<()> {
+        self.queue_typing(recipient, true).await
+    }
+    async fn stop_typing(&self, recipient: &str) -> Result<()> {
+        self.queue_typing(recipient, false).await
     }
     async fn send(&self, _: &SendMessage) -> Result<()> {
         anyhow::bail!("account generic send unsupported")

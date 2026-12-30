@@ -18,8 +18,8 @@ use std::{
 };
 use tdlib_native::{
     api::{
-        functions::{Close, GetChat, GetMe, GetUser},
-        types::{Chat, Message, Ok as TdOk, User},
+        functions::{Close, GetChat, GetMe, GetUser, SendChatAction},
+        types::{Chat, ChatAction, Message, Ok as TdOk, User},
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply},
 };
@@ -207,6 +207,15 @@ fn after_receive<T>(
     }
 }
 
+fn typing_request(enrollment: AccountEnrollment, typing: bool) -> Result<SendChatAction> {
+    Ok(SendChatAction {
+        chat_id: id(enrollment.owner_chat_id)?,
+        topic_id: None,
+        business_connection_id: String::new(),
+        action: typing.then(|| Box::new(ChatAction::ChatActionTyping)),
+    })
+}
+
 pub(super) struct NativeOwner {
     native: Native,
     client: ClientId,
@@ -377,6 +386,34 @@ impl NativeOwner {
         result
     }
 
+    fn on_idle(&mut self) -> Result<Option<PollOutcome>> {
+        if let Some(outcome) = self.start_next_send()? {
+            return Ok(Some(outcome));
+        }
+        self.send_pending_typing()
+    }
+
+    fn send_pending_typing(&mut self) -> Result<Option<PollOutcome>> {
+        if self.send.is_some() || self.closed {
+            return Ok(None);
+        }
+        let Some(epoch) = self.verified else {
+            return Ok(None);
+        };
+        if let Ok(Some(typing)) = self
+            .runtime
+            .block_on(self.channel.claim_native_typing(epoch))
+        {
+            let request = typing_request(self.enrolled, typing)?;
+            // Activity is ephemeral and best-effort. Never retry or report
+            // delivery from local acceptance; retire the exact reply ticket.
+            if let Ok(pending) = self.native.send(self.client, &request) {
+                self.native.retire(pending);
+            }
+            return Ok(Some(PollOutcome::Progress));
+        }
+        Ok(None)
+    }
     fn start_next_send(&mut self) -> Result<Option<PollOutcome>> {
         if self.send.is_some() || self.closed {
             return Ok(None);
@@ -527,7 +564,7 @@ impl NativeOwner {
         })?;
         // Complete an observed send only under fresh actor authority. A
         // structural parse failure from the wrapper is never a policy denial.
-        let decision = match after_receive(event, || self.start_next_send())? {
+        let decision = match after_receive(event, || self.on_idle())? {
             AfterReceive::Outcome(outcome) => return Ok(outcome),
             AfterReceive::Event(decision) => decision,
         };
