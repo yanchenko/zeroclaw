@@ -10,6 +10,9 @@ use zeroclaw_channels::telegram_account::{
     AccountEnrollment, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES, SelectiveReceiveWindow,
     SelectiveTextReceipt, TelegramAccountChannel, TextUpdate,
 };
+use zeroclaw_channels::telegram_checklist::{
+    ChecklistTask, bounded_task_count, describe as describe_checklist,
+};
 use zeroclaw_channels::telegram_sticker::{StickerFormat, is_bounded_emoji};
 /// Required scalar facts have no serde defaults. Unknown/forbidden object
 /// fields are skipped instead of materialized. Do not use internally tagged
@@ -80,6 +83,7 @@ struct ContentMeta {
     audio: Option<IgnoredAny>,
     photo: Option<IgnoredAny>,
     sticker: Option<StickerMeta>,
+    list: Option<IgnoredAny>,
     is_premium: Option<bool>,
     link_preview: Option<IgnoredAny>,
     link_preview_options: Option<IgnoredAny>,
@@ -141,6 +145,7 @@ enum TextKind {
     Plain,
     RegularEmoji,
     Sticker(StickerFormat),
+    Checklist,
 }
 #[derive(Clone, Copy)]
 struct MessageHeader {
@@ -276,6 +281,7 @@ impl Envelope {
                             && m.content.photo.is_none()
                             && m.content.audio.is_none()
                             && m.content.sticker.is_none()
+                            && m.content.list.is_none()
                             && m.content.is_premium.is_none(),
                         "account message predicate content_kind"
                     );
@@ -295,6 +301,7 @@ impl Envelope {
                             && m.content.photo.is_none()
                             && m.content.audio.is_none()
                             && m.content.sticker.is_none()
+                            && m.content.list.is_none()
                             && m.content.is_premium.is_none(),
                         "account message predicate regular_emoji"
                     );
@@ -309,7 +316,8 @@ impl Envelope {
                             && m.content.caption.is_none()
                             && m.content.voice_note.is_none()
                             && m.content.photo.is_none()
-                            && m.content.audio.is_none(),
+                            && m.content.audio.is_none()
+                            && m.content.list.is_none(),
                         "account message predicate content_kind"
                     );
                     let sticker =
@@ -317,6 +325,24 @@ impl Envelope {
                             anyhow::Error::msg("account sticker metadata missing")
                         })?;
                     TextKind::Sticker(sticker.format()?)
+                }
+                "messageChecklist" => {
+                    // Presence only: the native body and task text must wait
+                    // until the exact owner/Chat receipt has been captured.
+                    ensure!(
+                        m.content.list.is_some()
+                            && m.content.text.is_none()
+                            && m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account checklist metadata denied"
+                    );
+                    TextKind::Checklist
                 }
                 _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
             };
@@ -424,6 +450,73 @@ struct StickerBody {
     emoji: String,
 }
 
+#[derive(Deserialize)]
+struct ChecklistEnvelope {
+    message: ChecklistMessage,
+}
+#[derive(Deserialize)]
+struct ChecklistMessage {
+    content: ChecklistContent,
+}
+#[derive(Deserialize)]
+struct ChecklistContent {
+    #[serde(rename = "@type")]
+    kind: String,
+    list: ChecklistBody,
+}
+#[derive(Deserialize)]
+struct ChecklistBody {
+    #[serde(rename = "@type")]
+    kind: String,
+    title: ChecklistText,
+    tasks: Vec<ChecklistBodyTask>,
+}
+#[derive(Deserialize)]
+struct ChecklistText {
+    #[serde(rename = "@type")]
+    kind: String,
+    text: String,
+    entities: Vec<IgnoredAny>,
+}
+#[derive(Deserialize)]
+struct ChecklistBodyTask {
+    #[serde(rename = "@type")]
+    kind: String,
+    id: i32,
+    text: ChecklistText,
+    completion_date: i32,
+}
+impl ChecklistContent {
+    fn describe(self) -> Result<String> {
+        ensure!(
+            self.kind == "messageChecklist"
+                && self.list.kind == "checklist"
+                && self.list.title.kind == "formattedText"
+                && self.list.title.entities.is_empty()
+                && bounded_task_count(self.list.tasks.len()),
+            "account checklist title denied"
+        );
+        let tasks = self
+            .list
+            .tasks
+            .into_iter()
+            .map(|task| {
+                ensure!(
+                    task.kind == "checklistTask"
+                        && task.text.kind == "formattedText"
+                        && task.text.entities.is_empty()
+                        && task.completion_date >= 0,
+                    "account checklist task denied"
+                );
+                ChecklistTask::new(task.id, &task.text.text, task.completion_date != 0)
+                    .ok_or_else(|| anyhow::Error::msg("account checklist task denied"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        describe_checklist(&self.list.title.text, &tasks)
+            .ok_or_else(|| anyhow::Error::msg("account checklist snapshot denied"))
+    }
+}
+
 trait ProjectionSource {
     fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader>;
     fn body(&self, kind: TextKind) -> Result<String>;
@@ -462,6 +555,14 @@ impl ProjectionSource for ProjectedUpdate<'_> {
             TextKind::Sticker(_) => self
                 .project::<StickerEnvelope>()
                 .map(|body| body.message.content.sticker.emoji),
+            TextKind::Checklist => {
+                return self
+                    .project::<ChecklistEnvelope>()
+                    .map_err(|_| anyhow::Error::msg("account checklist body malformed"))?
+                    .message
+                    .content
+                    .describe();
+            }
         }
         .map_err(|_| anyhow::Error::msg("account native body malformed"))
     }
@@ -525,6 +626,13 @@ impl ProjectionSource for RawFixture<'_> {
                 .map(|body| body.message.content.emoji),
             TextKind::Sticker(_) => serde_json::from_str::<StickerEnvelope>(self.wire)
                 .map(|body| body.message.content.sticker.emoji),
+            TextKind::Checklist => {
+                return serde_json::from_str::<ChecklistEnvelope>(self.wire)
+                    .map_err(|_| anyhow::Error::msg("fixture checklist body malformed"))?
+                    .message
+                    .content
+                    .describe();
+            }
         }
         .map_err(|_| anyhow::Error::msg("fixture body malformed"))
     }

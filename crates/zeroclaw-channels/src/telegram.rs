@@ -1443,12 +1443,13 @@ fn project_rich_message(value: &serde_json::Value) -> Option<String> {
 /// A plain `text` string wins. Rich-only messages, and messages whose `text`
 /// is itself a RichText value (string, array, or typed object), become
 /// GitHub-flavored markdown. Models and the WebUI already consume that form.
-/// A regular sticker contributes only its format and associated emoji.
+/// A regular sticker contributes only its format and associated emoji. A plain
+/// private checklist contributes only its bounded title, tasks and done states.
 fn incoming_message_text(message: &serde_json::Value) -> Option<String> {
     incoming_message_body(message).map(|(text, _)| text)
 }
 
-// Preserve whether the rendered body came from a sticker, not typing.
+// Preserve whether a rendered body came from a metadata snapshot, not typing.
 fn incoming_message_body(message: &serde_json::Value) -> Option<(String, bool)> {
     if let Some(text) = message.get("text") {
         let rendered = match text {
@@ -1466,6 +1467,7 @@ fn incoming_message_body(message: &serde_json::Value) -> Option<(String, bool)> 
         .and_then(project_rich_message)
         .map(|text| (text, false))
         .or_else(|| incoming_sticker_text(message.get("sticker")?).map(|text| (text, true)))
+        .or_else(|| incoming_checklist_text(message).map(|text| (text, true)))
 }
 
 fn incoming_sticker_text(sticker: &serde_json::Value) -> Option<String> {
@@ -1493,6 +1495,65 @@ fn incoming_sticker_text(sticker: &serde_json::Value) -> Option<String> {
         None => None,
     };
     format.describe(emoji)
+}
+
+fn incoming_checklist_text(message: &serde_json::Value) -> Option<String> {
+    use crate::telegram_checklist::{ChecklistTask, bounded_task_count, describe};
+
+    // Unlike ordinary Bot text, this first snapshot slice is strictly a
+    // direct private human message. Do not project forwarded/protected or
+    // business messages and never infer checklist support for groups.
+    let chat = message.get("chat")?;
+    let sender = message.get("from")?;
+    let chat_id = chat.get("id")?.as_i64()?;
+    if chat.get("type")?.as_str()? != "private"
+        || chat_id <= 0
+        || sender.get("id")?.as_i64()? != chat_id
+        || sender.get("is_bot")?.as_bool()?
+        || message.get("forward_origin").is_some()
+        || message.get("reply_to_message").is_some()
+        || message.get("external_reply").is_some()
+        || message
+            .get("has_protected_content")
+            .is_some_and(|value| value.as_bool() != Some(false))
+        || message.get("business_connection_id").is_some()
+        || message.get("sender_chat").is_some()
+        || message.get("via_bot").is_some()
+    {
+        return None;
+    }
+    let checklist = message.get("checklist")?;
+    let no_entities = |object: &serde_json::Value, key: &str| {
+        object
+            .get(key)
+            .is_none_or(|entities| entities.as_array().is_some_and(Vec::is_empty))
+    };
+    if !no_entities(checklist, "title_entities") {
+        return None;
+    }
+    let title = checklist.get("title")?.as_str()?;
+    let tasks = checklist.get("tasks")?.as_array()?;
+    if !bounded_task_count(tasks.len()) {
+        return None;
+    }
+    let tasks = tasks
+        .iter()
+        .map(|task| {
+            if !no_entities(task, "text_entities") {
+                return None;
+            }
+            let completion_date = match task.get("completion_date") {
+                None => 0,
+                Some(date) => date.as_i64().filter(|date| *date >= 0)?,
+            };
+            ChecklistTask::new(
+                i32::try_from(task.get("id")?.as_i64()?).ok()?,
+                task.get("text")?.as_str()?,
+                completion_date != 0,
+            )
+        })
+        .collect::<Option<Vec<_>>>()?;
+    describe(title, &tasks)
 }
 
 fn project_blocks(blocks: &[serde_json::Value]) -> String {
@@ -8444,7 +8505,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     fn parse_update_message(&self, update: &serde_json::Value) -> Option<ChannelMessage> {
         let message = update.get("message")?;
 
-        let (text_owned, is_sticker) = incoming_message_body(message)?;
+        let (text_owned, is_metadata_snapshot) = incoming_message_body(message)?;
         let text = text_owned.as_str();
 
         let (_, sender_id, sender_identity) = Self::extract_sender_info(message);
@@ -8530,7 +8591,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 .as_deref()
                 .is_some_and(|id| self.is_voice_peer(id));
         if !passive_context
-            && !is_sticker
+            && !is_metadata_snapshot
             && !sender_is_voice_peer
             && let Ok(mut vc) = self.voice_chats.lock()
         {
