@@ -541,7 +541,11 @@ impl NativeOwner {
                     .send(self.client, &SearchPublicChat { username })?,
             );
             batch.deadline = Instant::now() + IDENTITY_TIMEOUT;
-            eprintln!("Telegram identity verification: targeted owner chat cache warmup");
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start),
+                "Telegram identity verification: targeted owner chat cache warmup"
+            );
             return Ok(PollOutcome::Progress);
         }
         self.revoke()?;
@@ -549,9 +553,26 @@ impl NativeOwner {
             && !self.send_sealed
             && self.verification_attempts < IDENTITY_MAX_ATTEMPTS
             && failure.retryable();
-        eprintln!(
-            "Telegram identity verification: operation={:?}, reason={:?}, attempt={}, retry={retry}",
-            failure.check, failure.reason, self.verification_attempts
+        let (reason, server_code) = match failure.reason {
+            IdentityFailureReason::ServerCode(code) => ("server_code", Some(code)),
+            IdentityFailureReason::UnexpectedReply => ("unexpected_reply", None),
+            IdentityFailureReason::MalformedMetadata => ("malformed_metadata", None),
+            IdentityFailureReason::MetadataMismatch => ("metadata_mismatch", None),
+            IdentityFailureReason::Timeout => ("timeout", None),
+            IdentityFailureReason::AuthorizationLost => ("authorization_lost", None),
+        };
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Validate)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(serde_json::json!({
+                    "operation": format!("{:?}", failure.check),
+                    "reason": reason,
+                    "server_code": server_code,
+                    "attempt": self.verification_attempts,
+                    "retry": retry,
+                })),
+            "Telegram identity verification failed"
         );
         if retry {
             self.identity_retry_at = Some(
@@ -704,6 +725,7 @@ impl NativeOwner {
     /// Outer receive errors invalidate all authority for this sole client
     /// before returning; valid but disallowed text is an inner decision.
     pub fn poll_once(&mut self) -> Result<PollOutcome> {
+        let _channel_span = ::zeroclaw_log::attribution_span!(self.channel.as_ref()).entered();
         ensure!(
             Handle::try_current().is_err(),
             "account native owner requires dedicated thread"
@@ -794,7 +816,12 @@ impl NativeOwner {
                         }
                         let debug_owner = exact_owner_message(&update, enrollment);
                         if debug_owner {
-                            eprintln!("Telegram inbound owner message: window={window_reason}");
+                            ::zeroclaw_log::record!(
+                                DEBUG,
+                                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Inbound)
+                                    .with_attrs(serde_json::json!({"window": window_reason})),
+                                "Telegram inbound owner message"
+                            );
                         }
                         match classify(&update, enrollment)? {
                             IdentityEvent::Ready => Ok(Decision::Ready),
@@ -818,13 +845,23 @@ impl NativeOwner {
                                     ) {
                                         Ok((receipt, update)) => {
                                             if debug_owner {
-                                                eprintln!("Telegram inbound owner message: receipt_and_body=accepted");
+                                                ::zeroclaw_log::record!(
+                                                    DEBUG,
+                                                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Validate)
+                                                        .with_outcome(::zeroclaw_log::EventOutcome::Success),
+                                                    "Telegram inbound owner message receipt and body accepted"
+                                                );
                                             }
                                             Decision::Text(receipt, update)
                                         }
                                         Err(error) => {
                                             if debug_owner {
-                                                eprintln!("Telegram inbound owner message: denied={}", inbound_debug_reason(&error));
+                                                ::zeroclaw_log::record!(
+                                                    DEBUG,
+                                                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                                                        .with_attrs(serde_json::json!({"reason": inbound_debug_reason(&error)})),
+                                                    "Telegram inbound owner message denied"
+                                                );
                                             }
                                             Decision::TextDenied
                                         },
@@ -961,7 +998,10 @@ impl NativeOwner {
                 Ok(PollOutcome::Progress)
             }
             Decision::WarmedChat => {
-                eprintln!(
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Validate)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Success),
                     "Telegram identity verification: owner chat cache warmup matched, rechecking"
                 );
                 self.begin_verification()?;
@@ -1003,13 +1043,28 @@ impl NativeOwner {
                     .block_on(self.channel.submit_selective_text(receipt, update))
                 {
                     Ok(()) => {
-                        eprintln!("Telegram inbound owner message: admission_queue=accepted");
+                        ::zeroclaw_log::record!(
+                            DEBUG,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Dispatch
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Success),
+                            "Telegram inbound owner message admitted to queue"
+                        );
                         PollOutcome::TextSubmitted
                     }
                     Err(error) => {
-                        eprintln!(
-                            "Telegram inbound owner message: admission_denied={}",
-                            inbound_debug_reason(&error)
+                        ::zeroclaw_log::record!(
+                            DEBUG,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Reject
+                            )
+                            .with_attrs(
+                                serde_json::json!({"reason": inbound_debug_reason(&error)})
+                            ),
+                            "Telegram inbound owner message queue admission denied"
                         );
                         PollOutcome::TextDenied
                     }

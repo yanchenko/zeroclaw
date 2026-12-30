@@ -11050,7 +11050,7 @@ dependencies = [
 [[package]]
 name = "tgcalls-native"
 version = "0.1.0"
-source = "git+https://github.com/yanchenko/tgcalls-native?rev=df4f4a63a47677ce2958bb69018fc28793b9e486#df4f4a63a47677ce2958bb69018fc28793b9e486"
+source = "git+https://github.com/yanchenko/tgcalls-native?rev=7df0e81382fb9939fb37fe28537a6bd4ce0e03d2#7df0e81382fb9939fb37fe28537a6bd4ce0e03d2"
 dependencies = [
  "tgcalls-native-sys",
 ]
@@ -11058,7 +11058,7 @@ dependencies = [
 [[package]]
 name = "tgcalls-native-sys"
 version = "0.1.0"
-source = "git+https://github.com/yanchenko/tgcalls-native?rev=df4f4a63a47677ce2958bb69018fc28793b9e486#df4f4a63a47677ce2958bb69018fc28793b9e486"
+source = "git+https://github.com/yanchenko/tgcalls-native?rev=7df0e81382fb9939fb37fe28537a6bd4ce0e03d2#7df0e81382fb9939fb37fe28537a6bd4ce0e03d2"
 
 [[package]]
 name = "thiserror"
@@ -15562,6 +15562,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-channels",
  "zeroclaw-config",
+ "zeroclaw-log",
  "zeroize",
 ]
 

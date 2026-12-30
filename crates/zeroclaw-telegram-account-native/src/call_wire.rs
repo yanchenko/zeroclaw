@@ -219,11 +219,18 @@ impl SignalEnvelope {
     }
 }
 
-/// Already-authorized negotiated secrets. Never Debug, Serialize or log.
+/// Already-authorized negotiated readiness. Never Debug, Serialize or log.
+/// Only the actual opted-in media engine (or offline fixture) retains its
+/// negotiated connection material; projection-only builds discard it.
+#[non_exhaustive]
 pub struct VoiceReady {
+    #[cfg(any(test, feature = "native-calls"))]
     key: Key,
+    #[cfg(any(test, feature = "native-calls"))]
     pub(super) servers: Vec<VoiceServer>,
+    #[cfg(any(test, feature = "native-calls"))]
     pub(super) max_layer: i32,
+    #[cfg(any(test, feature = "native-calls"))]
     pub(super) enable_p2p: bool,
 }
 impl VoiceReady {
@@ -233,14 +240,56 @@ impl VoiceReady {
     }
 }
 pub(super) struct VoiceServer {
+    #[cfg(any(test, feature = "native-calls"))]
     pub id: u8,
+    #[cfg(any(test, feature = "native-calls"))]
     pub host: String,
+    #[cfg(any(test, feature = "native-calls"))]
     pub port: u16,
+    #[cfg(any(test, feature = "native-calls"))]
     pub login: String,
+    #[cfg(any(test, feature = "native-calls"))]
     pub password: String,
+    #[cfg(any(test, feature = "native-calls"))]
     pub is_turn: bool,
+    #[cfg(any(test, feature = "native-calls"))]
     pub is_tcp: bool,
 }
+impl VoiceServer {
+    fn mapped(
+        id: u8,
+        host: String,
+        port: u16,
+        credentials: (String, String),
+        is_turn: bool,
+        is_tcp: bool,
+    ) -> Self {
+        #[cfg(any(test, feature = "native-calls"))]
+        {
+            let (login, password) = credentials;
+            Self {
+                id,
+                host,
+                port,
+                login,
+                password,
+                is_turn,
+                is_tcp,
+            }
+        }
+        #[cfg(not(any(test, feature = "native-calls")))]
+        {
+            // The text/projection build checks mapping before discarding it.
+            // Do not retain a second copy of any negotiated credentials.
+            let mut credentials = credentials;
+            credentials.0.zeroize();
+            credentials.1.zeroize();
+            drop((id, host, port, credentials, is_turn, is_tcp));
+            Self {}
+        }
+    }
+}
+#[cfg(any(test, feature = "native-calls"))]
 impl Drop for VoiceServer {
     fn drop(&mut self) {
         self.login.zeroize();
@@ -278,12 +327,23 @@ impl ReadyEnvelope {
         let servers = map_servers(state.servers)?;
         let enable_p2p = state.allow_p2p && p.udp_p2p;
         ensure!(enable_p2p || !servers.is_empty(), "no supported call route");
-        Ok(VoiceReady {
-            key: state.encryption_key,
-            servers,
-            max_layer: p.max_layer.min(MAX_LAYER),
-            enable_p2p,
-        })
+        #[cfg(any(test, feature = "native-calls"))]
+        {
+            Ok(VoiceReady {
+                key: state.encryption_key,
+                servers,
+                max_layer: p.max_layer.min(MAX_LAYER),
+                enable_p2p,
+            })
+        }
+        #[cfg(not(any(test, feature = "native-calls")))]
+        {
+            // The Key's Drop zeroizes the validated bytes immediately when
+            // this build has no media engine to consume them.
+            drop(state.encryption_key);
+            drop(servers);
+            Ok(VoiceReady {})
+        }
     }
 }
 fn map_servers(input: Vec<Server>) -> Result<Vec<VoiceServer>> {
@@ -316,51 +376,50 @@ fn map_servers(input: Vec<Server>) -> Result<Vec<VoiceServer>> {
                         .peer_tag
                         .as_ref()
                         .filter(|tag| tag.0.len() == 16)
-                        .ok_or_else(|| anyhow::anyhow!("invalid reflector peer tag"))?;
+                        .ok_or_else(|| anyhow::Error::msg("invalid reflector peer tag"))?;
                     let position = reflector_ids
                         .binary_search(&s.id.0)
-                        .map_err(|_| anyhow::anyhow!("reflector ID absent"))?;
+                        .map_err(|_| anyhow::Error::msg("reflector ID absent"))?;
                     let id = u8::try_from(position + 1)?;
+                    let is_tcp = st
+                        .is_tcp
+                        .ok_or_else(|| anyhow::Error::msg("reflector transport absent"))?;
                     let password = tag.0.iter().map(|b| format!("{b:02x}")).collect::<String>();
-                    result.push(VoiceServer {
+                    result.push(VoiceServer::mapped(
                         id,
                         host,
                         port,
-                        login: "reflector".into(),
-                        password,
-                        is_turn: true,
-                        is_tcp: st
-                            .is_tcp
-                            .ok_or_else(|| anyhow::anyhow!("reflector transport absent"))?,
-                    });
+                        ("reflector".into(), password),
+                        true,
+                        is_tcp,
+                    ));
                 }
                 "callServerTypeWebrtc" => {
                     let turn = st
                         .supports_turn
-                        .ok_or_else(|| anyhow::anyhow!("TURN capability absent"))?;
+                        .ok_or_else(|| anyhow::Error::msg("TURN capability absent"))?;
                     let stun = st
                         .supports_stun
-                        .ok_or_else(|| anyhow::anyhow!("STUN capability absent"))?;
+                        .ok_or_else(|| anyhow::Error::msg("STUN capability absent"))?;
                     if stun {
-                        result.push(VoiceServer {
-                            id: 0,
-                            host: host.clone(),
+                        result.push(VoiceServer::mapped(
+                            0,
+                            host.clone(),
                             port,
-                            login: String::new(),
-                            password: String::new(),
-                            is_turn: false,
-                            is_tcp: false,
-                        });
+                            (String::new(), String::new()),
+                            false,
+                            false,
+                        ));
                     }
                     if turn {
                         let login = st
                             .username
                             .as_ref()
-                            .ok_or_else(|| anyhow::anyhow!("TURN user absent"))?;
+                            .ok_or_else(|| anyhow::Error::msg("TURN user absent"))?;
                         let password = st
                             .password
                             .as_ref()
-                            .ok_or_else(|| anyhow::anyhow!("TURN password absent"))?;
+                            .ok_or_else(|| anyhow::Error::msg("TURN password absent"))?;
                         ensure!(
                             login.len() <= 1024
                                 && password.len() <= 1024
@@ -368,15 +427,14 @@ fn map_servers(input: Vec<Server>) -> Result<Vec<VoiceServer>> {
                                 && !password.contains('\0'),
                             "invalid TURN credentials"
                         );
-                        result.push(VoiceServer {
-                            id: 0,
+                        result.push(VoiceServer::mapped(
+                            0,
                             host,
                             port,
-                            login: login.clone(),
-                            password: password.clone(),
-                            is_turn: true,
-                            is_tcp: false,
-                        });
+                            (login.clone(), password.clone()),
+                            true,
+                            false,
+                        ));
                     }
                 }
                 _ => anyhow::bail!("unsupported call server type"),

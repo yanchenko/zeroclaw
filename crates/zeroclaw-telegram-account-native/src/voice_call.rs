@@ -2,7 +2,7 @@
 use super::call_wire::{
     self, CallHeader, CallHeaderEnvelope, ReadyEnvelope, SignalEnvelope, SignalHeader, VoiceReady,
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
