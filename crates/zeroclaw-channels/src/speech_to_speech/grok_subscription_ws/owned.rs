@@ -23,7 +23,7 @@ impl OwnedVoiceControl for OwnedGrokControl {
         self.inner
             .send_pcm(frame, self.deadline.min(deadline.into()))
             .await
-            .map_err(|e| anyhow::anyhow!("Grok PCM write refused: {e:?}"))
+            .map_err(|e| anyhow::Error::msg(format!("Grok PCM write refused: {e:?}")))
     }
 
     async fn send_reply(
@@ -49,7 +49,7 @@ impl OwnedVoiceControl for OwnedGrokControl {
                 cancellation,
             )
             .await
-            .map_err(|e| anyhow::anyhow!("Grok reply write refused: {e:?}"))
+            .map_err(|e| anyhow::Error::msg(format!("Grok reply write refused: {e:?}")))
     }
 }
 
@@ -71,7 +71,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> GrokSession<S> {
             deadline,
         });
         let (events, rx) = mpsc::channel(16);
-        tokio::spawn(async move {
+        ::zeroclaw_spawn::spawn!(level = DEBUG, async move {
             // The mapper owns the event handle. Every exit revokes the exact
             // socket generation; cancellation and the absolute deadline are
             // also observed while waiting on physical-consumption receipts.

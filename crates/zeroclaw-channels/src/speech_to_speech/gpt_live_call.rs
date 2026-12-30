@@ -1,7 +1,7 @@
 //! Offline, exact-call consumer of the GPT-Live contract. No registered route.
 //! Bounded in-process wire queues model admission, not actual socket writes.
 use super::gpt_live_contract::{AuthMode, Event, LiveContract, Role, TaskKey, Work};
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::{
@@ -95,7 +95,8 @@ impl GptCall {
             grant && !alias.is_empty() && !owner.is_empty(),
             "no local synthetic grant"
         );
-        let protocol = LiveContract::new(AuthMode::OfflineFixture).map_err(|e| anyhow!("{e:?}"))?;
+        let protocol = LiveContract::new(AuthMode::OfflineFixture)
+            .map_err(|e| anyhow::Error::msg(format!("{e:?}")))?;
         let (commands, rx) = mpsc::channel(2);
         let call = Arc::new(Self {
             alias: alias.into(),
@@ -237,7 +238,7 @@ impl GptCall {
         ensure!(Self::usable(&g), "call not ready");
         self.commands
             .try_send(Command::Mic(Box::new(samples)))
-            .map_err(|_| anyhow!("input full"))
+            .map_err(|_| anyhow::Error::msg("input full"))
     }
     pub(crate) fn ready(&self) -> bool {
         Self::usable(&self.lock())
@@ -250,7 +251,7 @@ impl GptCall {
         );
         self.commands
             .try_send(Command::Close)
-            .map_err(|_| anyhow!("close queue full"))?;
+            .map_err(|_| anyhow::Error::msg("close queue full"))?;
         g.closing_requested = true;
         Ok(())
     }
@@ -330,7 +331,7 @@ impl Channel for GptCall {
         let a = g
             .active
             .as_mut()
-            .ok_or_else(|| anyhow!("no active delegation"))?;
+            .ok_or_else(|| anyhow::Error::msg("no active delegation"))?;
         ensure!(
             a.stage == Admission::Admitted
                 && Self::exact_receipt(&a.message, message)
@@ -367,7 +368,7 @@ impl Channel for GptCall {
             let a = g
                 .active
                 .as_mut()
-                .ok_or_else(|| anyhow!("no active delegation"))?;
+                .ok_or_else(|| anyhow::Error::msg("no active delegation"))?;
             ensure!(
                 a.stage == Admission::Bound
                     && message.in_reply_to.as_deref() == Some(&a.message.id)
@@ -411,7 +412,7 @@ impl Channel for GptCall {
             _ = self.shutdown.cancelled() => bail!("call revoked; result unconfirmed"),
             _ = cancellation => bail!("caller cancelled; result unconfirmed"),
             _ = sleep_until(deadline) => bail!("result acknowledgement unconfirmed"),
-            r = ack => r.map_err(|_| anyhow!("result unconfirmed"))?,
+            r = ack => r.map_err(|_| anyhow::Error::msg("result unconfirmed"))?,
         }
         lease.armed = false;
         Ok(())
@@ -432,13 +433,13 @@ impl Driver {
         self.wire
             .to_provider
             .try_send(value)
-            .map_err(|_| anyhow!("wire admission failed"))
+            .map_err(|_| anyhow::Error::msg("wire admission failed"))
     }
     pub(crate) async fn run(mut self, tx: mpsc::Sender<ChannelMessage>) -> Result<()> {
         let initial = self
             .protocol
             .start("Speak naturally. Delegate complex requests to the existing agent.")
-            .map_err(|e| anyhow!("{e:?}"))?;
+            .map_err(|e| anyhow::Error::msg(format!("{e:?}")))?;
         {
             let g = self.call.lock();
             ensure!(
@@ -464,14 +465,14 @@ impl Driver {
                 _ = self.call.shutdown.cancelled() => bail!("call revoked"),
                 _ = sleep_until(deadline) => bail!("call or result deadline"),
                 inbound = self.wire.from_provider.recv() => {
-                    let raw = inbound.ok_or_else(|| anyhow!("provider disconnected"))?;
+                    let raw = inbound.ok_or_else(|| anyhow::Error::msg("provider disconnected"))?;
                     ensure!(raw.len() <= MAX_WIRE, "wire over limit");
-                    let event = self.protocol.receive(&raw).map_err(|e| anyhow!("{e:?}"))?;
+                    let event = self.protocol.receive(&raw).map_err(|e| anyhow::Error::msg(format!("{e:?}")))?;
                     match event {
                         Event::Ready => {
-                            let expires = self.protocol.expires_at().ok_or_else(|| anyhow!("missing expiry"))?;
+                            let expires = self.protocol.expires_at().ok_or_else(|| anyhow::Error::msg("missing expiry"))?;
                             let seconds = expires.checked_sub(self.local_unix).filter(|n| *n > 0)
-                                .ok_or_else(|| anyhow!("expired provider session"))?;
+                                .ok_or_else(|| anyhow::Error::msg("expired provider session"))?;
                             let mut g = self.call.lock();
                             ensure!(g.open && Instant::now() < g.deadline, "setup expired");
                             // Fixed trusted fixture clock at driver creation; monotonic
@@ -485,7 +486,7 @@ impl Driver {
                             let message = self.call.message(&work, prev_offset)?;
                             let mut g = self.call.lock();
                             ensure!(GptCall::usable(&g) && g.active.is_none() && !closing, "call unavailable");
-                            let permit = tx.try_reserve().map_err(|_| anyhow!("dispatcher full"))?;
+                            let permit = tx.try_reserve().map_err(|_| anyhow::Error::msg("dispatcher full"))?;
                             g.active = Some(Active { message:message.clone(), key:work.key, stage:Admission::Offered, ack_deadline:None });
                             prev_offset = Some(work.offset_ms);
                             permit.send(message);
@@ -493,10 +494,10 @@ impl Driver {
                         Event::CommentaryAccepted => {
                             let mut g = self.call.lock();
                             ensure!(GptCall::usable(&g) && g.active.as_ref().is_some_and(|a| a.stage == Admission::Claimed), "late result ACK");
-                            let (ack, cancellation) = waiting_ack.take().ok_or_else(|| anyhow!("no result waiter"))?;
+                            let (ack, cancellation) = waiting_ack.take().ok_or_else(|| anyhow::Error::msg("no result waiter"))?;
                             ensure!(!cancellation.as_ref().is_some_and(CancellationToken::is_cancelled), "result cancelled");
                             g.active = None;
-                            ack.send(()).map_err(|_| anyhow!("result waiter lost"))?;
+                            ack.send(()).map_err(|_| anyhow::Error::msg("result waiter lost"))?;
                         }
                         Event::Audio(samples) => {
                             let g = self.call.lock();
@@ -504,7 +505,7 @@ impl Driver {
                             // handed-off samples cannot be recalled.
                             if g.closing_requested { continue; }
                             ensure!(GptCall::usable(&g) && !closing, "call unavailable");
-                            self.wire.output.try_send(samples).map_err(|_| anyhow!("output full"))?;
+                            self.wire.output.try_send(samples).map_err(|_| anyhow::Error::msg("output full"))?;
                         }
                         Event::Closed {requested} => {
                             ensure!(closing && requested, "unconfirmed close");
@@ -514,7 +515,7 @@ impl Driver {
                     }
                 }
                 command = self.commands.recv() => {
-                    let command = command.ok_or_else(|| anyhow!("command source closed"))?;
+                    let command = command.ok_or_else(|| anyhow::Error::msg("command source closed"))?;
                     let mut g = self.call.lock();
                     ensure!(g.open && !closing && Instant::now() < g.deadline, "call unavailable");
                     // Close intentionally discards earlier queued microphone
@@ -524,19 +525,19 @@ impl Driver {
                         ensure!(GptCall::usable(&g), "call unavailable");
                     }
                     match command {
-                        Command::Mic(samples) => self.offer(self.protocol.input_pcm(&samples).map_err(|e| anyhow!("{e:?}"))?)?,
+                        Command::Mic(samples) => self.offer(self.protocol.input_pcm(&samples).map_err(|e| anyhow::Error::msg(format!("{e:?}")))?)?,
                         Command::Result {id,key,text,ack,cancellation} => {
-                            let a = g.active.as_mut().ok_or_else(|| anyhow!("result no delegation"))?;
+                            let a = g.active.as_mut().ok_or_else(|| anyhow::Error::msg("result no delegation"))?;
                             ensure!(a.stage == Admission::Queued && a.message.id == id && a.key == key
                                 && !ack.is_closed() && waiting_ack.is_none() && !cancellation.as_ref().is_some_and(CancellationToken::is_cancelled), "stale result");
-                            let value = self.protocol.result(key, &text).map_err(|e| anyhow!("{e:?}"))?;
+                            let value = self.protocol.result(key, &text).map_err(|e| anyhow::Error::msg(format!("{e:?}")))?;
                             self.offer(value)?;
                             a.stage = Admission::Claimed;
                             waiting_ack = Some((ack,cancellation));
                         }
                         Command::Close => {
                             ensure!(g.active.is_none() && g.closing_requested, "active delegation");
-                            let value = self.protocol.close().map_err(|e| anyhow!("{e:?}"))?;
+                            let value = self.protocol.close().map_err(|e| anyhow::Error::msg(format!("{e:?}")))?;
                             self.offer(value)?;
                             closing = true;
                             g.ready = false;

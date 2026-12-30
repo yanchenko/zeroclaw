@@ -895,10 +895,10 @@ impl SpeechToSpeechChannel {
             biased;
             _ = attachment.stop.notified() => return Ok(()),
             _ = media.stop.cancelled() => return Ok(()),
-            _ = tx.closed() => return Err(anyhow::anyhow!("owned dispatcher closed")),
+            _ = tx.closed() => return Err(anyhow::Error::msg("owned dispatcher closed")),
             result = tokio::time::timeout(MEDIA_CONNECT_TIMEOUT, async { connect().await }) => {
-                result.map_err(|_| anyhow::anyhow!("media provider connection timed out"))?
-                    .map_err(|_| anyhow::anyhow!("media provider connection failed"))?
+                result.map_err(|_| anyhow::Error::msg("media provider connection timed out"))?
+                    .map_err(|_| anyhow::Error::msg("media provider connection failed"))?
             }
         };
         anyhow::ensure!(
@@ -910,7 +910,7 @@ impl SpeechToSpeechChannel {
             let current = active
                 .as_mut()
                 .filter(|entry| entry.id == attachment.id && !media.stop.is_cancelled())
-                .ok_or_else(|| anyhow::anyhow!("media admission closed"))?;
+                .ok_or_else(|| anyhow::Error::msg("media admission closed"))?;
             anyhow::ensure!(!tx.is_closed(), "owned dispatcher closed");
             current.sender = Some(ReplySender::Gemini(session.text_sender()));
         }
@@ -931,7 +931,7 @@ impl SpeechToSpeechChannel {
             let entry = listener
                 .as_ref()
                 .filter(|entry| !entry.tx.is_closed())
-                .ok_or_else(|| anyhow::anyhow!("owned listener unavailable"))?;
+                .ok_or_else(|| anyhow::Error::msg("owned listener unavailable"))?;
             let attachment = self.reserve_session(
                 None,
                 Some(media.stop.clone()),
@@ -1196,7 +1196,7 @@ impl SpeechToSpeechChannel {
                     break Ok(());
                 }
                 _ = tx.closed(), if media.is_some() => {
-                    break Err(anyhow::anyhow!("owned dispatcher closed"));
+                    break Err(anyhow::Error::msg("owned dispatcher closed"));
                 }
 
                 // The driver decides a refused or discarded acknowledgement
@@ -1226,7 +1226,7 @@ impl SpeechToSpeechChannel {
                                         break Ok(());
                                     };
                                     if current.media_receipt.is_some() || prompt.trim().is_empty() || prompt.len() > 16_384 {
-                                        break Err(anyhow::anyhow!("invalid or overlapping media delegation"));
+                                        break Err(anyhow::Error::msg("invalid or overlapping media delegation"));
                                     }
                                     current.media_receipt = Some(MediaReceipt {
                                         message: msg.clone(),
@@ -1296,7 +1296,7 @@ impl SpeechToSpeechChannel {
                                         let active = self.session();
                                         if let Some(current) = active.as_ref().filter(|a| a.id == attachment.id) {
                                             if current.media_receipt.is_some() {
-                                                break Err(anyhow::anyhow!("provider ended during media delegation"));
+                                                break Err(anyhow::Error::msg("provider ended during media delegation"));
                                             }
                                         }
                                     }
@@ -1324,7 +1324,7 @@ impl SpeechToSpeechChannel {
                         }
                         Some(Event::SessionOpened { is_reconnect, .. }) if media.is_some() => {
                             if is_reconnect {
-                                break Err(anyhow::anyhow!("media provider reopened"));
+                                break Err(anyhow::Error::msg("media provider reopened"));
                             }
                             media_ready = true;
                         }
@@ -1349,7 +1349,7 @@ impl SpeechToSpeechChannel {
                         }
                         Some(Event::SessionClosed { .. }) | None => {
                             if media.is_some() {
-                                break Err(anyhow::anyhow!("media provider closed"));
+                                break Err(anyhow::Error::msg("media provider closed"));
                             }
                             // Provider-initiated close (terminal, or
                             // reconnects exhausted): nothing left to drive.
@@ -1365,7 +1365,7 @@ impl SpeechToSpeechChannel {
                 _ = idle => {
                     // Capture alone cannot keep a dead provider alive.
                     if media.is_some() {
-                        break Err(anyhow::anyhow!("media provider idle timeout"));
+                        break Err(anyhow::Error::msg("media provider idle timeout"));
                     }
                     break Ok(());
                 }
@@ -1492,7 +1492,7 @@ impl SpeechToSpeechChannel {
                     let sender = active
                         .sender
                         .clone()
-                        .ok_or_else(|| anyhow::anyhow!("media provider not connected"))?;
+                        .ok_or_else(|| anyhow::Error::msg("media provider not connected"))?;
                     let expected = format!("{}:{}", self.alias, active.id);
                     let mut provider_delegation = None;
                     if let Some(stop) = &active.media_stop {
@@ -1503,7 +1503,7 @@ impl SpeechToSpeechChannel {
                         let receipt = active
                             .media_receipt
                             .as_mut()
-                            .ok_or_else(|| anyhow::anyhow!("no admitted media delegation"))?;
+                            .ok_or_else(|| anyhow::Error::msg("no admitted media delegation"))?;
                         anyhow::ensure!(
                             receipt.stage == MediaReceiptStage::Bound
                                 && message.in_reply_to.as_deref()
@@ -1556,14 +1556,14 @@ impl SpeechToSpeechChannel {
                         anyhow::bail!("media reply cancelled; delivery unconfirmed"),
                     result = tokio::time::timeout_at(deadline.into(), sender.send_reply(
                         &delegation, &message.content, deadline, message.cancellation_token.clone()
-                    )) => result.map_err(|_| anyhow::anyhow!("media reply write unconfirmed"))?,
+                    )) => result.map_err(|_| anyhow::Error::msg("media reply write unconfirmed"))?,
                 };
                 result?;
                 let mut active = self.session();
                 let current = active
                     .as_mut()
                     .filter(|a| a.id == session_id && !stop.is_cancelled())
-                    .ok_or_else(|| anyhow::anyhow!("media call revoked; reply unconfirmed"))?;
+                    .ok_or_else(|| anyhow::Error::msg("media call revoked; reply unconfirmed"))?;
                 current.media_receipt = None;
                 release.disarm();
                 Ok(())
@@ -1793,7 +1793,7 @@ impl Channel for SpeechToSpeechChannel {
         };
         let mut active = self.session();
         let receipt = current_media_receipt(&mut active, message)
-            .ok_or_else(|| anyhow::anyhow!("media delegation expired"))?;
+            .ok_or_else(|| anyhow::Error::msg("media delegation expired"))?;
         anyhow::ensure!(
             receipt.stage == MediaReceiptStage::Admitted
                 && owner == agent
