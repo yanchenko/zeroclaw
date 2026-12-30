@@ -9981,6 +9981,8 @@ async fn process_channel_message_with_ingress(
         }
     }
     let mut media_lifetime = None;
+    let mut document_ingress = None;
+    let mut document_lifetime = None;
     if let Some(receipt) = &receipt
         && is_telegram_account_namespace(&msg.channel)
     {
@@ -10003,6 +10005,22 @@ async fn process_channel_message_with_ingress(
             .await
         {
             (Unsupported, None) => {}
+            (Available, Some(DeferredMediaKind::Document)) => {
+                // Document bytes must wait for the actual routed model and
+                // agent file-reader capability, not just ingress admission.
+                if ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
+                    || ctx.sop_engine.is_some()
+                    || ctx.sop_audit.is_some()
+                {
+                    receipt
+                        .control_returned("deferred_document_unavailable")
+                        .await;
+                    return;
+                }
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                document_ingress = Some((receipt.clone(), tx));
+                document_lifetime = Some(rx);
+            }
             (Available, Some(kind)) => {
                 // Installed hooks saw only text/caption; do not send additional
                 // attachment material around a content-filtering policy hook.
@@ -10034,6 +10052,7 @@ async fn process_channel_message_with_ingress(
                             ctx.media_pipeline.describe_images
                                 && ctx.model_provider.supports_vision()
                         }
+                        DeferredMediaKind::Document => false,
                     };
                 if !usable {
                     receipt.control_returned("deferred_media_unavailable").await;
@@ -10116,6 +10135,7 @@ async fn process_channel_message_with_ingress(
                         msg.attachments.push(attachment);
                         media_lifetime = Some(lifetime);
                     }
+                    DeferredMediaKind::Document => return,
                 }
             }
             _ => {
@@ -10132,8 +10152,27 @@ async fn process_channel_message_with_ingress(
         delivery_message_id,
         inbound_content,
         turn_lease,
+        document_ingress,
     );
-    if let Some(lifetime) = media_lifetime {
+    // Documents obtain their lifetime only after the route is resolved.
+    if let Some(rx) = document_lifetime {
+        tokio::pin!(inner);
+        tokio::select! {
+            biased;
+            result = rx => {
+                if let Ok(lifetime) = result {
+                    tokio::select! {
+                        biased;
+                        _ = lifetime.cancelled() => { cancelled.cancel(); inner.await; }
+                        _ = &mut inner => {}
+                    }
+                } else {
+                    inner.await;
+                }
+            }
+            _ = &mut inner => {}
+        }
+    } else if let Some(lifetime) = media_lifetime {
         tokio::pin!(inner);
         tokio::select! {
             biased;
@@ -10180,6 +10219,78 @@ fn channel_media_transcription_manager(
     }
 }
 
+/// Materialize an admitted document into the same workspace substrate used
+/// by existing resource delivery. Only a generated relative hash reference
+/// reaches the provider; neither remote names nor attachment bytes enter the
+/// conversation history.
+#[cfg(feature = "channel-telegram-account")]
+async fn materialize_channel_document(
+    ctx: &ChannelRuntimeContext,
+    receipt: &IngressReceipt,
+    lifetime_tx: tokio::sync::oneshot::Sender<CancellationToken>,
+    cancel: &CancellationToken,
+    authorized: impl Fn() -> bool,
+) -> Option<String> {
+    use zeroclaw_api::channel::{ConversationCapabilityReadiness::Available, DeferredMediaKind};
+    use zeroclaw_tools::embedded_resource::{content_hash_name, persist_content_addressed};
+
+    let workspace = ctx.workspace_dir.canonicalize().ok()?;
+    if ctx.security.workspace_dir.canonicalize().ok()? != workspace {
+        return None;
+    }
+    let (attachment, lifetime) = receipt
+        .channel
+        .materialize_inbound_media(&receipt.message, cancel.clone())
+        .await
+        .ok()?;
+    if cancel.is_cancelled()
+        || lifetime.is_cancelled()
+        || attachment.mime_type.as_deref() != Some("text/plain")
+        || attachment.file_name != "attachment.txt"
+        || receipt
+            .channel
+            .inbound_media_readiness(&receipt.message)
+            .await
+            != (Available, Some(DeferredMediaKind::Document))
+    {
+        return None;
+    }
+    let name = content_hash_name(&attachment.data, "txt");
+    let relative = format!("uploads/{name}");
+    let target = workspace.join(&relative);
+    if !authorized()
+        || !ctx.security.is_resolved_path_readable(&target)
+        || !ctx.security.is_file_read_pattern_allowed(&target)
+        || !ctx.security.is_resolved_path_allowed(&target)
+        || cancel.is_cancelled()
+        || lifetime.is_cancelled()
+    {
+        return None;
+    }
+    // Register the already-existing receipt lifetime before handing private
+    // bytes to the persistent workspace. The outer turn drains cancellation.
+    lifetime_tx.send(lifetime.clone()).ok()?;
+    if cancel.is_cancelled() || lifetime.is_cancelled() {
+        return None;
+    }
+    let path = persist_content_addressed(&workspace, &attachment.data, "txt").ok()?;
+    if path != target || cancel.is_cancelled() || lifetime.is_cancelled() {
+        return None;
+    }
+    Some(format!("[Document: attachment.txt] {relative}"))
+}
+
+#[cfg(not(feature = "channel-telegram-account"))]
+async fn materialize_channel_document(
+    _ctx: &ChannelRuntimeContext,
+    _receipt: &IngressReceipt,
+    _lifetime_tx: tokio::sync::oneshot::Sender<CancellationToken>,
+    _cancel: &CancellationToken,
+    _authorized: impl Fn() -> bool,
+) -> Option<String> {
+    None
+}
+
 async fn process_channel_message_with_delivery_id_inner(
     ctx: Arc<ChannelRuntimeContext>,
     msg: zeroclaw_api::channel::ChannelMessage,
@@ -10187,6 +10298,10 @@ async fn process_channel_message_with_delivery_id_inner(
     delivery_message_id: String,
     inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
+    document_ingress: Option<(
+        IngressReceipt,
+        tokio::sync::oneshot::Sender<CancellationToken>,
+    )>,
 ) {
     if cancellation_token.is_cancelled() {
         return;
@@ -10215,6 +10330,7 @@ async fn process_channel_message_with_delivery_id_inner(
                 delivery_message_id,
                 inbound_content,
                 turn_lease,
+                document_ingress,
             )
             .await;
         }
@@ -11393,6 +11509,10 @@ async fn process_channel_message_body(
     delivery_message_id: String,
     inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
+    document_ingress: Option<(
+        IngressReceipt,
+        tokio::sync::oneshot::Sender<CancellationToken>,
+    )>,
 ) {
     ::zeroclaw_log::record!(
         INFO,
@@ -11780,6 +11900,49 @@ async fn process_channel_message_body(
             return;
         }
     };
+    let document_reference = if let Some((receipt, lifetime_tx)) = document_ingress {
+        // Compute the same exclusions and actual native provider capability
+        // the tool loop uses; text-only tool protocol is not enough for this
+        // initial narrow document capability. Do not retrieve any bytes yet.
+        let native_protocol = active_model_provider
+            .capabilities_for_model(route.model.as_str())
+            .native_tool_calling;
+        let authorized = || {
+            let restriction = channel_tool_restriction(ctx.as_ref(), &msg);
+            let excluded = channel_turn_excluded_tools(ctx.as_ref(), &msg, &restriction);
+            let approved = ctx.approval_manager.for_new_turn();
+            native_protocol
+                && ctx
+                    .tools_registry
+                    .persistent_file_read_available(&excluded, &approved)
+                && ctx.security.is_tool_allowed("file_read")
+                && ctx
+                    .security
+                    .authorize_tool_operation(
+                        zeroclaw_config::policy::ToolOperation::Act,
+                        "telegram document storage",
+                    )
+                    .is_ok()
+                && !cancellation_token.is_cancelled()
+        };
+        if !authorized() {
+            return;
+        }
+        let Some(reference) = materialize_channel_document(
+            ctx.as_ref(),
+            &receipt,
+            lifetime_tx,
+            &cancellation_token,
+            authorized,
+        )
+        .await
+        else {
+            return;
+        };
+        Some(reference)
+    } else {
+        None
+    };
     let history_user_content = msg.content.clone();
     // Autosave must not persist heavy/private inline `data:` image bytes into
     // durable memory. Strip them here (path/markers are preserved) before the
@@ -12137,6 +12300,10 @@ async fn process_channel_message_body(
     // row even when the loop appended user-role rows after it.
     let mut outgoing_user_turn_composed_content: Option<String> = None;
     let mut preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref());
+    if let Some(reference) = document_reference {
+        preamble.push_str(&reference);
+        preamble.push_str("\n\n");
+    }
     if let Some(context) = target_channel
         .as_ref()
         .and_then(|channel| channel.inbound_transient_context(&msg))
@@ -37444,6 +37611,7 @@ BTC is currently around $65,000 based on latest tool output."#
     struct HistoryCaptureModelProvider {
         calls: std::sync::Mutex<Vec<Vec<(String, String)>>>,
         vision: bool,
+        native_tools: bool,
     }
 
     #[async_trait::async_trait]
@@ -37480,6 +37648,9 @@ BTC is currently around $65,000 based on latest tool output."#
 
         fn supports_vision(&self) -> bool {
             self.vision
+        }
+        fn supports_native_tools(&self) -> bool {
+            self.native_tools
         }
     }
     impl ::zeroclaw_api::attribution::Attributable for HistoryCaptureModelProvider {
@@ -65587,6 +65758,7 @@ This is an example JSON object for profile settings."#;
         let provider_impl = Arc::new(HistoryCaptureModelProvider {
             calls: std::sync::Mutex::new(Vec::new()),
             vision: true,
+            native_tools: false,
         });
         let base_ctx = peer_prompt_test_context(
             channels_by_name,
@@ -65753,6 +65925,7 @@ This is an example JSON object for profile settings."#;
             let provider_impl = Arc::new(HistoryCaptureModelProvider {
                 calls: std::sync::Mutex::new(Vec::new()),
                 vision: true,
+                native_tools: false,
             });
             let base_ctx = peer_prompt_test_context(
                 channels_by_name,

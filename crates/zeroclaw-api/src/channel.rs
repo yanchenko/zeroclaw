@@ -652,6 +652,7 @@ pub enum DeferredMediaKind {
     VoiceNote,
     AudioFile,
     Photo,
+    Document,
 }
 
 /// A native poll to post in a chat.

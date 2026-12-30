@@ -38,6 +38,7 @@ pub struct AccountChannelOptions {
     pub voice_notes: bool,
     pub audio_files: bool,
     pub photos: bool,
+    pub documents: bool,
 }
 
 /// The narrow native descriptor contains no local path, remote URL, waveform,
@@ -102,6 +103,18 @@ impl DeferredMediaDescriptor {
         );
         Self::bounded(file_id, size, expected_size, DeferredMediaKind::Photo)
     }
+    /// Only a bounded plain-text document. Sender names and MIME are not
+    /// trusted as file paths or proof of format; bytes are checked separately.
+    pub fn document(file_id: i32, size: i64, expected_size: i64, mime: &str) -> Result<Self> {
+        ensure!(
+            file_id > 0
+                && size >= 0
+                && expected_size >= 0
+                && matches!(mime, "text/plain" | "text/markdown"),
+            "account document metadata denied"
+        );
+        Self::bounded(file_id, size, expected_size, DeferredMediaKind::Document)
+    }
     fn bounded(
         file_id: i32,
         size: i64,
@@ -151,6 +164,17 @@ impl DeferredMediaDescriptor {
                     "account photo data denied"
                 );
                 ("photo.jpg", "image/jpeg")
+            }
+            DeferredMediaKind::Document => {
+                ensure!(
+                    std::str::from_utf8(&data).is_ok_and(|text| {
+                        !text
+                            .chars()
+                            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+                    }),
+                    "account document data denied"
+                );
+                ("attachment.txt", "text/plain")
             }
         };
         Ok(MediaAttachment {
@@ -1004,6 +1028,7 @@ pub struct TelegramAccountChannel {
     voice_notes: bool,
     audio_files: bool,
     photos: bool,
+    documents: bool,
     media_tx: async_mpsc::Sender<DeferredMediaOffer>,
     media_rx: Mutex<Option<async_mpsc::Receiver<DeferredMediaOffer>>>,
     listener_cancel: std::sync::Mutex<Option<CancellationToken>>,
@@ -1064,6 +1089,7 @@ impl TelegramAccountChannel {
                 voice_notes: options.voice_notes,
                 audio_files: options.audio_files,
                 photos: options.photos,
+                documents: options.documents,
                 media_tx,
                 media_rx: Mutex::new(Some(media_rx)),
                 listener_cancel: std::sync::Mutex::new(None),
@@ -1881,6 +1907,7 @@ impl TelegramAccountChannel {
             DeferredMediaKind::VoiceNote => self.voice_notes,
             DeferredMediaKind::AudioFile => self.audio_files,
             DeferredMediaKind::Photo => self.photos,
+            DeferredMediaKind::Document => self.documents,
         }
     }
     /// Queue safe metadata only. The dispatcher still owns durable admission,
@@ -1908,6 +1935,7 @@ impl TelegramAccountChannel {
                 DeferredMediaKind::VoiceNote => VOICE_PLACEHOLDER,
                 DeferredMediaKind::AudioFile => "[Audio file]",
                 DeferredMediaKind::Photo => "[Photo]",
+                DeferredMediaKind::Document => "[Document]",
             }
             .to_owned()
         } else {
@@ -2735,7 +2763,7 @@ impl Channel for TelegramAccountChannel {
         &self,
         msg: &ChannelMessage,
     ) -> (NativePollReadiness, Option<DeferredMediaKind>) {
-        if !self.voice_notes && !self.audio_files && !self.photos {
+        if !self.voice_notes && !self.audio_files && !self.photos && !self.documents {
             return (NativePollReadiness::Unsupported, None);
         }
         let msg = msg.clone();
@@ -2773,7 +2801,8 @@ impl Channel for TelegramAccountChannel {
         cancel: CancellationToken,
     ) -> Result<(MediaAttachment, CancellationToken)> {
         ensure!(
-            (self.voice_notes || self.audio_files || self.photos) && !cancel.is_cancelled(),
+            (self.voice_notes || self.audio_files || self.photos || self.documents)
+                && !cancel.is_cancelled(),
             "account media disabled or cancelled"
         );
         let msg = msg.clone();
@@ -3384,6 +3413,19 @@ mod tests {
         )
         .await;
     }
+    #[tokio::test]
+    async fn text_document_uses_exact_deferred_media_lifecycle() {
+        deferred_media_lifecycle(
+            DeferredMediaKind::Document,
+            b"document text\n".to_vec(),
+            "text/plain",
+        )
+        .await;
+        assert!(DeferredMediaDescriptor::document(1, 12, 12, "application/pdf").is_err());
+        let descriptor = DeferredMediaDescriptor::document(1, 12, 12, "text/plain").unwrap();
+        assert!(descriptor.attachment(vec![0, 255]).is_err());
+    }
+
     async fn deferred_media_lifecycle(kind: DeferredMediaKind, data: Vec<u8>, mime: &str) {
         use zeroclaw_api::channel::ConversationCapabilityReadiness as R;
         let dir = private_test_dir();
@@ -3400,6 +3442,7 @@ mod tests {
                 voice_notes: kind == DeferredMediaKind::VoiceNote,
                 audio_files: kind == DeferredMediaKind::AudioFile,
                 photos: kind == DeferredMediaKind::Photo,
+                documents: kind == DeferredMediaKind::Document,
                 ..Default::default()
             },
         )
@@ -3448,6 +3491,12 @@ mod tests {
                     data.len() as i64,
                     640,
                     480,
+                ),
+                DeferredMediaKind::Document => DeferredMediaDescriptor::document(
+                    id,
+                    data.len() as i64,
+                    data.len() as i64,
+                    "text/plain",
                 ),
             }
             .unwrap()

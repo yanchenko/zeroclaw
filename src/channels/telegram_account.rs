@@ -36,6 +36,7 @@ struct Activation {
     voice_notes: bool,
     audio_files: bool,
     photos: bool,
+    documents: bool,
     voice_channel: Option<String>,
 }
 impl Activation {
@@ -174,6 +175,7 @@ impl Activation {
             voice_notes: profile.voice_notes,
             audio_files: profile.audio_files,
             photos: profile.photos,
+            documents: profile.documents,
             voice_channel: profile.voice_channel.clone(),
         })
     }
@@ -521,6 +523,7 @@ pub(super) async fn run(
             voice_notes: activation.voice_notes,
             audio_files: activation.audio_files,
             photos: activation.photos,
+            documents: activation.documents,
         },
     )
     .await?;
@@ -627,6 +630,7 @@ mod tests {
                 voice_notes: false,
                 audio_files: false,
                 photos: false,
+                documents: false,
                 account_generation: 1,
                 self_id: 11,
                 owner_id: 42,

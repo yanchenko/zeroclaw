@@ -462,6 +462,150 @@ async fn telegram_account_photo_without_vision_does_not_download() {
     f.close().await.unwrap();
 }
 
+#[cfg(feature = "channel-telegram-account")]
+#[test]
+fn telegram_account_document_requires_selected_native_reader_and_exact_path() {
+    run_channel_dispatch_test(|| async {
+        for (native_tools, reader, deny_path, revoke) in [
+            (true, true, false, false),
+            (false, true, false, false),
+            (true, false, false, false),
+            (true, true, true, false),
+            (true, true, false, true),
+        ] {
+            let dir = crate::telegram_account::private_test_dir();
+            let workspace = dir.path().join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            let f = Arc::new(
+                AccountFixture::open_with_options(
+                    &dir.path().join("receipts.sqlite"),
+                    AccountChannelOptions {
+                        documents: true,
+                        ..Default::default()
+                    },
+                )
+                .await,
+            );
+            let provider = Arc::new(HistoryCaptureModelProvider {
+                native_tools,
+                ..Default::default()
+            });
+            let mut ctx = context_with_provider(
+                f.clone(),
+                Arc::new(RecordingObserver::default()),
+                None,
+                provider.clone(),
+            )
+            .await;
+            let store =
+                Arc::new(zeroclaw_infra::session_store::SessionStore::new(dir.path()).unwrap());
+            let inner = Arc::get_mut(&mut ctx).unwrap();
+            inner.session_store = Some(store.clone());
+            let security = Arc::new(SecurityPolicy {
+                workspace_dir: workspace.clone(),
+                autonomy: AutonomyLevel::Full,
+                file_read_allowed_patterns: if deny_path {
+                    vec!["**/unrelated.txt".into()]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            });
+            let profile = zeroclaw_config::schema::RiskProfileConfig {
+                level: AutonomyLevel::Full,
+                ..Default::default()
+            };
+            inner.security = security.clone();
+            inner.workspace_dir = Arc::new(workspace.clone());
+            inner.approval_manager = Arc::new(ApprovalManager::for_non_interactive(&profile));
+            let raw: Vec<Box<dyn Tool>> = if reader {
+                vec![Box::new(zeroclaw_runtime::tools::FileReadTool::new(
+                    security.clone(),
+                ))]
+            } else {
+                vec![]
+            };
+            let assembled = assemble_channel_agent_tools(
+                inner.prompt_config.as_ref(),
+                inner.agent_alias.as_str(),
+                "test-provider",
+                inner.model.as_str(),
+                &security,
+                channel_all_tools_result(raw),
+                &[],
+                Arc::new(platform::NativeRuntime::new()),
+            )
+            .await;
+            inner.tools_registry = Arc::new(assembled.tools);
+            let data = b"private document fixture bytes".to_vec();
+            let name = zeroclaw_tools::embedded_resource::content_hash_name(&data, "txt");
+            let reference = format!("uploads/{name}");
+            let descriptor = DeferredMediaDescriptor::document(
+                7,
+                data.len() as i64,
+                data.len() as i64,
+                "text/plain",
+            )
+            .unwrap();
+            let msg = f
+                .test_media_candidate(7, "read this file", descriptor)
+                .await
+                .unwrap();
+            let history_key = runtime_conversation_history_key(&ctx, &msg);
+            let mut rx = f.take_native_media_receiver().await.unwrap();
+            if native_tools && reader {
+                let native = async {
+                    let offer = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let claim = f.claim_native_media(f.epoch, offer).await.unwrap();
+                    f.authorize_media_download(f.epoch, &claim).await.unwrap();
+                    if revoke {
+                        f.revoke().await;
+                        assert!(f.authorize_media_read(f.epoch, &claim).await.is_err());
+                    } else {
+                        f.authorize_media_read(f.epoch, &claim).await.unwrap();
+                        f.complete_native_media(f.epoch, claim, data.clone())
+                            .await
+                            .unwrap();
+                    }
+                };
+                tokio::join!(dispatch(ctx.clone(), vec![msg]), native);
+            } else {
+                dispatch(ctx.clone(), vec![msg]).await;
+                assert!(rx.try_recv().is_err());
+            }
+            let allowed = native_tools && reader && !deny_path && !revoke;
+            assert_eq!(workspace.join(&reference).exists(), allowed);
+            let calls = provider.calls.lock().unwrap();
+            if allowed {
+                assert_eq!(std::fs::read(workspace.join(&reference)).unwrap(), data);
+                assert!(
+                    calls
+                        .iter()
+                        .flatten()
+                        .any(|(_, text)| text.contains(&reference))
+                );
+                assert!(
+                    calls
+                        .iter()
+                        .flatten()
+                        .all(|(_, text)| !text.contains("private document fixture bytes"))
+                );
+            } else {
+                assert!(calls.is_empty());
+            }
+            drop(calls);
+            assert!(store.load(&history_key).iter().all(|row| {
+                !row.content.contains("private document fixture bytes")
+                    && !row.content.contains(&reference)
+            }));
+            f.close().await.unwrap();
+        }
+    });
+}
+
 #[test]
 fn private_photo_trim_redaction_does_not_depend_on_exact_composed_suffix() {
     let composed = "context [IMAGE:data:image/jpeg;base64,privatebytes]";

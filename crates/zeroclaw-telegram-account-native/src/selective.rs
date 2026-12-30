@@ -77,6 +77,7 @@ struct ContentMeta {
     voice_note: Option<IgnoredAny>,
     audio: Option<IgnoredAny>,
     photo: Option<IgnoredAny>,
+    document: Option<IgnoredAny>,
     link_preview: Option<IgnoredAny>,
     link_preview_options: Option<IgnoredAny>,
 }
@@ -234,16 +235,25 @@ impl Envelope {
                                 m.content.kind == "messageVoiceNote"
                                     && m.content.voice_note.is_some()
                                     && m.content.photo.is_none()
-                                    && m.content.audio.is_none(),
+                                    && m.content.audio.is_none()
+                                    && m.content.document.is_none(),
                             DeferredMediaKind::AudioFile =>
                                 m.content.kind == "messageAudio"
                                     && m.content.audio.is_some()
                                     && m.content.voice_note.is_none()
-                                    && m.content.photo.is_none(),
+                                    && m.content.photo.is_none()
+                                    && m.content.document.is_none(),
                             DeferredMediaKind::Photo =>
                                 m.content.kind == "messagePhoto"
                                     && m.content.photo.is_some()
                                     && m.content.voice_note.is_none()
+                                    && m.content.audio.is_none()
+                                    && m.content.document.is_none(),
+                            DeferredMediaKind::Document =>
+                                m.content.kind == "messageDocument"
+                                    && m.content.document.is_some()
+                                    && m.content.voice_note.is_none()
+                                    && m.content.photo.is_none()
                                     && m.content.audio.is_none(),
                         },
                     "account message predicate content_kind"
@@ -276,7 +286,8 @@ impl Envelope {
                             && m.content.caption.is_none()
                             && m.content.voice_note.is_none()
                             && m.content.photo.is_none()
-                            && m.content.audio.is_none(),
+                            && m.content.audio.is_none()
+                            && m.content.document.is_none(),
                         "account message predicate content_kind"
                     );
                     TextKind::Plain
@@ -293,7 +304,8 @@ impl Envelope {
                             && m.content.caption.is_none()
                             && m.content.voice_note.is_none()
                             && m.content.photo.is_none()
-                            && m.content.audio.is_none(),
+                            && m.content.audio.is_none()
+                            && m.content.document.is_none(),
                         "account message predicate regular_emoji"
                     );
                     TextKind::RegularEmoji
@@ -565,6 +577,7 @@ mod native_composition {
             "messageVoiceNote" => Some(DeferredMediaKind::VoiceNote),
             "messageAudio" => Some(DeferredMediaKind::AudioFile),
             "messagePhoto" => Some(DeferredMediaKind::Photo),
+            "messageDocument" => Some(DeferredMediaKind::Document),
             _ => None,
         }
     }
@@ -647,6 +660,46 @@ mod native_composition {
                     self.audio.audio.expected_size.get(),
                     self.audio.duration,
                     &self.audio.mime_type,
+                )?,
+                caption,
+            ))
+        }
+    }
+    #[derive(Deserialize)]
+    struct DocumentContent {
+        #[serde(rename = "@type")]
+        kind: String,
+        document: DocumentMeta,
+        caption: MediaCaption,
+    }
+    #[derive(Deserialize)]
+    struct DocumentMeta {
+        #[serde(rename = "@type")]
+        kind: String,
+        mime_type: String,
+        document: MediaFile,
+    }
+    impl DocumentContent {
+        fn descriptor(
+            self,
+        ) -> Result<(
+            zeroclaw_channels::telegram_account::DeferredMediaDescriptor,
+            String,
+        )> {
+            use zeroclaw_channels::telegram_account::DeferredMediaDescriptor;
+            let caption = self.caption.into_plain()?;
+            ensure!(
+                self.kind == "messageDocument"
+                    && self.document.kind == "document"
+                    && self.document.document.kind == "file",
+                "account document descriptor denied"
+            );
+            Ok((
+                DeferredMediaDescriptor::document(
+                    self.document.document.id,
+                    self.document.document.size.get(),
+                    self.document.document.expected_size.get(),
+                    &self.document.mime_type,
                 )?,
                 caption,
             ))
@@ -738,6 +791,32 @@ mod native_composition {
             Ok((descriptor, caption))
         }
     }
+    #[cfg(test)]
+    #[test]
+    fn ordinary_document_projection_uses_only_bounded_text_descriptor() {
+        let mut content = serde_json::json!({
+            "@type":"messageDocument",
+            "document":{"@type":"document","mime_type":"text/plain",
+                "file_name":"../../untrusted.txt",
+                "document":{"@type":"file","id":9,"size":128,"expected_size":128}},
+            "caption":{"@type":"formattedText","text":"read this","entities":[]}
+        });
+        let (d, caption) = serde_json::from_value::<DocumentContent>(content.clone())
+            .unwrap()
+            .descriptor()
+            .unwrap();
+        assert_eq!(d.kind(), DeferredMediaKind::Document);
+        assert_eq!(d.file_id(), 9);
+        assert_eq!(caption, "read this");
+        content["document"]["mime_type"] = serde_json::json!("application/pdf");
+        assert!(
+            serde_json::from_value::<DocumentContent>(content)
+                .unwrap()
+                .descriptor()
+                .is_err()
+        );
+    }
+
     #[cfg(test)]
     #[test]
     fn ordinary_audio_projection_only_recognizes_bounded_mpeg_without_caption() {
@@ -872,6 +951,12 @@ mod native_composition {
             DeferredMediaKind::AudioFile => update
                 .project::<MediaEnvelope<AudioContent>>()
                 .map_err(|_| anyhow::Error::msg("account audio descriptor malformed"))?
+                .message
+                .content
+                .descriptor()?,
+            DeferredMediaKind::Document => update
+                .project::<MediaEnvelope<DocumentContent>>()
+                .map_err(|_| anyhow::Error::msg("account document descriptor malformed"))?
                 .message
                 .content
                 .descriptor()?,

@@ -20357,6 +20357,12 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Behavior)]
     pub photos: bool,
+    /// Accept bounded UTF-8 text documents from the verified owner and
+    /// save them in the selected agent's uploads workspace when its actual
+    /// native file reader and path policy allow it. Default off.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub documents: bool,
     /// Stable enrollment namespace for durable ingress receipts. Keep unchanged
     /// across restarts; an intentional new enrollment requires separate state.
     #[serde(default)]
@@ -47238,6 +47244,7 @@ access_token = "tok"
                 voice_notes: false,
                 audio_files: false,
                 photos: false,
+                documents: false,
                 account_generation: 1,
                 self_id: 11,
                 owner_id: 42,

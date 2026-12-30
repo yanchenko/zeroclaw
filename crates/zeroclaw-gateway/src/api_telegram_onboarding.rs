@@ -384,18 +384,21 @@ mod tests {
         };
         let fresh = confirmed_profile(&scope, None);
         assert!(!fresh.draft_streaming_enabled().unwrap());
-        assert!(!fresh.voice_notes && !fresh.audio_files && !fresh.photos);
+        assert!(!fresh.voice_notes && !fresh.audio_files && !fresh.photos && !fresh.documents);
         let previous = TelegramAccountConfig {
             stream_mode: StreamMode::Partial,
             voice_notes: true,
             audio_files: true,
             photos: true,
+            documents: true,
             owner_id: 999,
             ..Default::default()
         };
         let imported = confirmed_profile(&scope, Some(&previous));
         assert!(imported.draft_streaming_enabled().unwrap());
-        assert!(imported.voice_notes && imported.audio_files && imported.photos);
+        assert!(
+            imported.voice_notes && imported.audio_files && imported.photos && imported.documents
+        );
         assert_eq!(imported.owner_id, scope.owner_id);
         assert_eq!(imported.account_generation, scope.account_generation);
         assert_eq!(imported.voice_channel, scope.voice_channel);

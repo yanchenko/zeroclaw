@@ -944,6 +944,7 @@ impl WebAccountController {
                 voice_notes: profile.voice_notes,
                 audio_files: profile.audio_files,
                 photos: profile.photos,
+                documents: profile.documents,
             },
         )
         .await?;
