@@ -871,7 +871,7 @@ impl SpeechToSpeechChannel {
             "owned route requires admitted media"
         );
         let attachment = self.attach_session(&session)?;
-        self.drive_session(session, tx, None, attachment).await
+        self.drive_session(session, tx, None, attachment, None).await
     }
 
     /// Drive one already admitted call through the exact supervised broker
@@ -913,7 +913,30 @@ impl SpeechToSpeechChannel {
             anyhow::ensure!(!tx.is_closed(), "owned dispatcher closed");
             current.sender = Some(ReplySender::Gemini(session.text_sender()));
         }
-        self.drive_session(session, tx, Some(media), attachment)
+        #[cfg(any(test, feature = "channel-telegram-account"))]
+        let mut media = media;
+        #[cfg(any(test, feature = "channel-telegram-account"))]
+        if let Some(inbox) = media.live_text.take() {
+            let (ready, opened) = tokio::sync::oneshot::channel();
+            let stop = media.stop.clone();
+            let sender = session.text_sender();
+            let input = async move {
+                // The same driver must first observe the provider's setup
+                // acknowledgement, not just successful WebSocket creation.
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return,
+                    result = opened => if result.is_err() { return; },
+                }
+                inbox.drive(sender, stop).await;
+            };
+            let (result, ()) = tokio::join!(
+                self.drive_session(session, tx, Some(media), attachment, Some(ready)),
+                input,
+            );
+            return result;
+        }
+        self.drive_session(session, tx, Some(media), attachment, None)
             .await
     }
 
@@ -993,6 +1016,8 @@ impl SpeechToSpeechChannel {
         C: FnOnce(CancellationToken) -> F,
         F: Future<Output = Result<OwnedVoiceSession>>,
     {
+        #[cfg(any(test, feature = "channel-telegram-account"))]
+        anyhow::ensure!(media.live_text.is_none(), "provider user text capability unavailable");
         let (tx, attachment) = self.reserve_owned_media(&media)?;
         let stop = media.stop.clone();
         let mut provider = tokio::select! {
@@ -1087,6 +1112,7 @@ impl SpeechToSpeechChannel {
         tx: mpsc::Sender<ChannelMessage>,
         mut media: Option<media::AdmittedCallMedia>,
         attachment: SessionAttachment<'_>,
+        mut user_text_ready: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<()> {
         let media_stop = media.as_ref().map(|m| m.stop.clone());
         let mut media_ready = false;
@@ -1236,6 +1262,9 @@ impl SpeechToSpeechChannel {
                                 break Err(anyhow::Error::msg("media provider reopened"));
                             }
                             media_ready = true;
+                            if let Some(ready) = user_text_ready.take() {
+                                let _ = ready.send(());
+                            }
                         }
                         Some(Event::OutputAudio(samples)) if media_ready && !interrupted => {
                             if let Some(media) = &media

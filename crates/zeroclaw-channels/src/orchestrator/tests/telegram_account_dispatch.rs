@@ -670,8 +670,9 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
     .await
     .unwrap();
     let handle = route.clone();
-    let (endpoint, media, ingress) = std::thread::spawn(move || {
-        handle.admit_gemini_media_now(&lease).unwrap()
+    let (_lease, endpoint, media, ingress) = std::thread::spawn(move || {
+        let (endpoint, media, ingress) = handle.admit_gemini_media_now(&lease).unwrap();
+        (lease, endpoint, media, ingress)
     })
     .join()
     .unwrap();
@@ -689,13 +690,6 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
         proxy: None,
         max_reconnect_attempts: Some(0),
     };
-    let broker = route.broker().clone();
-    let call = ::zeroclaw_spawn::spawn!(async move {
-        broker.run_registered_media_session(media, || {
-            Session::connect_once_with_transport(client, fake)
-        }).await
-    });
-
     let capture = |key, body: &'static str| {
         let ingress = ingress.clone();
         let channel = f.channel.clone();
@@ -717,7 +711,29 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
     assert!(f.channel.submit_selective_text(receipt, update).await.is_err());
 
     let (receipt, update) = capture(8, "typed clarification");
-    let result = ingress.offer(receipt, update).unwrap();
+    let mut result = ingress.offer(receipt, update).unwrap();
+    assert!(matches!(
+        result.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    // A finite backlog cannot indefinitely delay the native media owner.
+    // These queued attempts are abandoned before the provider opens.
+    for id in 20..27 {
+        let (receipt, update) = capture(id, "abandoned before opening");
+        drop(ingress.offer(receipt, update).unwrap());
+    }
+    let (receipt, update) = capture(27, "full inbox");
+    assert!(ingress.offer(receipt, update).is_err());
+    // The queued text is not a provider write; only the same registered
+    // connection can consume it after acknowledging setup.
+    let broker = route.broker().clone();
+    let call = ::zeroclaw_spawn::spawn!(async move {
+        broker
+            .run_registered_media_session(media, || {
+                Session::connect_once_with_transport(client, fake)
+            })
+            .await
+    });
     assert_eq!(
         tokio::time::timeout(std::time::Duration::from_secs(2), result)
             .await.unwrap().unwrap(),
@@ -734,7 +750,13 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
             tokio::task::yield_now().await;
         }
     }).await.unwrap();
-    assert_eq!(sent.lock().unwrap().iter().filter(|frame| **frame == expected).count(), 1);
+    assert_eq!(
+        sent.lock().unwrap().iter().filter(|frame| **frame == expected).count(),
+        1
+    );
+    assert!(!sent.lock().unwrap().iter().any(|frame| {
+        frame.contains("abandoned before opening") || frame.contains("full inbox")
+    }));
 
     // The same TDLib message ID cannot be claimed again or sent via ordinary chat.
     let (receipt, update) = capture(8, "duplicate");

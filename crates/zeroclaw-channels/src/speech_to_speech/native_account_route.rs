@@ -5,9 +5,15 @@ use super::{
     SpeechToSpeechChannel,
     media::{self, AdmittedCallMedia, MediaEndpoint, PlaybackMode},
 };
-use crate::telegram_account::{NativeCallLease, TelegramAccountChannel};
+use crate::telegram_account::{
+    MAX_ACCOUNT_TEXT_BYTES, NativeCallAuthority, NativeCallLease, NativeIdentityEpoch,
+    SelectiveReceiveWindow, SelectiveTextReceipt, TelegramAccountChannel, TextUpdate,
+};
 use anyhow::{Result, ensure};
 use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use zeroclaw_gemini_live::session::{ClientTextSender, ControlOutcome, Expiry};
 use zeroclaw_api::attribution::Attributable;
 
 /// Cloneable handle to the one actor-owned broker. It cannot issue a media
@@ -52,6 +58,30 @@ impl NativeVoiceRoute {
         &self.broker
     }
 
+    /// Internal opt-in typed-input path for Gemini only. The pair still
+    /// consumes the same one-use native media claim; no second session or
+    /// ordinary dispatcher route is created.
+    pub fn admit_gemini_media_now(
+        &self,
+        lease: &NativeCallLease,
+    ) -> Result<(MediaEndpoint, AdmittedCallMedia, NativeLiveTextIngress)> {
+        let (endpoint, mut media) = self.admit_media_now(lease)?;
+        let (tx, rx) = mpsc::channel(8);
+        let authority = lease.authority();
+        media.live_text = Some(LiveTextInbox {
+            actor: self.actor.clone(),
+            authority,
+            rx,
+        });
+        let ingress = NativeLiveTextIngress {
+            actor: self.actor.clone(),
+            authority,
+            stop: media.stop.clone(),
+            tx,
+        };
+        Ok((endpoint, media, ingress))
+    }
+
     /// Dedicated native owner thread only; no provider work before this.
     pub fn admit_media_now(
         &self,
@@ -67,5 +97,171 @@ impl NativeVoiceRoute {
         )?;
         ensure!(!endpoint.is_closed(), "native voice media revoked");
         Ok((endpoint, media))
+    }
+}
+
+/// Local write outcome, not proof the model understood or replied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveTextOutcome {
+    Written,
+    Rejected,
+    Unknown,
+}
+
+/// Exact call-local ingress. It accepts only the opaque capture and body
+/// from this admitted actor. A full queue rejects before a durable claim.
+pub struct NativeLiveTextIngress {
+    actor: Arc<TelegramAccountChannel>,
+    authority: NativeCallAuthority,
+    stop: CancellationToken,
+    tx: mpsc::Sender<LiveTextInput>,
+}
+
+impl NativeLiveTextIngress {
+    /// Dedicated native thread before polling; the actor still checks both
+    /// grants and this exact active call before body projection.
+    pub fn begin_receive(&self, identity: NativeIdentityEpoch) -> Result<SelectiveReceiveWindow> {
+        ensure!(!self.stop.is_cancelled(), "live text input closed");
+        self.actor.begin_selective_receive_for_call(identity, self.authority)
+    }
+
+    /// Never wait for the provider or actor on the native media owner.
+    pub fn offer(
+        &self,
+        receipt: SelectiveTextReceipt,
+        update: TextUpdate,
+    ) -> Result<oneshot::Receiver<LiveTextOutcome>> {
+        ensure!(
+            !self.stop.is_cancelled()
+                && receipt.matches_live_call(self.authority)
+                && !update.body.trim().is_empty()
+                && update.body.len() <= MAX_ACCOUNT_TEXT_BYTES
+                && !update.body.contains('\0'),
+            "live text input denied"
+        );
+        receipt.check_projection_deadline()?;
+        let (completion, outcome) = oneshot::channel();
+        self.tx.try_send(LiveTextInput {
+            receipt,
+            update,
+            completion: LiveTextCompletion {
+                tx: Some(completion),
+                unsettled: LiveTextOutcome::Rejected,
+            },
+        }).map_err(|_| anyhow::Error::msg("live text inbox unavailable"))?;
+        Ok(outcome)
+    }
+}
+
+struct LiveTextInput {
+    receipt: SelectiveTextReceipt,
+    update: TextUpdate,
+    completion: LiveTextCompletion,
+}
+
+/// A queued input dropped before handing off is known unoffered. Once the
+/// provider control is offered, an abandoned receipt is unknown, not retryable.
+struct LiveTextCompletion {
+    tx: Option<oneshot::Sender<LiveTextOutcome>>,
+    unsettled: LiveTextOutcome,
+}
+impl LiveTextCompletion {
+    fn is_closed(&self) -> bool {
+        self.tx.as_ref().is_none_or(oneshot::Sender::is_closed)
+    }
+    async fn closed(&mut self) {
+        if let Some(tx) = self.tx.as_mut() {
+            tx.closed().await;
+        }
+    }
+
+    fn settle(mut self, outcome: LiveTextOutcome) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(outcome);
+        }
+    }
+}
+impl Drop for LiveTextCompletion {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(self.unsettled);
+        }
+    }
+}
+
+pub(super) struct LiveTextInbox {
+    actor: Arc<TelegramAccountChannel>,
+    authority: NativeCallAuthority,
+    rx: mpsc::Receiver<LiveTextInput>,
+}
+
+impl LiveTextInbox {
+    /// Scoped sibling of the actual broker driver; one queued control at a
+    /// time, never block its audio/event loop on a provider write receipt.
+    pub(super) async fn drive(mut self, sender: ClientTextSender, stop: CancellationToken) {
+        loop {
+            let input = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return,
+                input = self.rx.recv() => input,
+            };
+            let Some(LiveTextInput { receipt, update, mut completion }) = input else {
+                return;
+            };
+            if completion.is_closed() {
+                continue;
+            }
+            let claimed = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return,
+                _ = completion.closed() => continue,
+                result = self.actor.claim_live_user_text(self.authority, receipt, update) => result,
+            };
+            let Ok((text, deadline)) = claimed else {
+                completion.settle(LiveTextOutcome::Rejected);
+                continue;
+            };
+            if completion.is_closed() || stop.is_cancelled() || std::time::Instant::now() >= deadline {
+                completion.settle(LiveTextOutcome::Rejected);
+                continue;
+            }
+            let queued = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return,
+                _ = completion.closed() => continue,
+                result = tokio::time::timeout_at(deadline.into(), sender.send_client_text_guarded(
+                    &text, deadline, stop.clone(), None,
+                )) => result,
+            };
+            let Ok(Ok(mut receipt)) = queued else {
+                completion.settle(LiveTextOutcome::Rejected);
+                continue;
+            };
+            completion.unsettled = LiveTextOutcome::Unknown;
+            let verdict = tokio::select! {
+                biased;
+                _ = stop.cancelled() => None,
+                _ = completion.closed() => None,
+                outcome = tokio::time::timeout_at(deadline.into(), receipt.wait()) => outcome.ok(),
+            };
+            let outcome = match verdict {
+                Some(Ok(outcome)) => control_outcome(outcome),
+                Some(Err(_)) => LiveTextOutcome::Unknown,
+                None => match receipt.expire() {
+                    Expiry::Unwritten => LiveTextOutcome::Rejected,
+                    Expiry::InFlight => LiveTextOutcome::Unknown,
+                    Expiry::Decided(outcome) => control_outcome(outcome),
+                },
+            };
+            completion.settle(outcome);
+        }
+    }
+}
+
+fn control_outcome(outcome: ControlOutcome) -> LiveTextOutcome {
+    match outcome {
+        ControlOutcome::Written => LiveTextOutcome::Written,
+        ControlOutcome::Discarded => LiveTextOutcome::Rejected,
+        ControlOutcome::Failed(_) | ControlOutcome::Unknown => LiveTextOutcome::Unknown,
     }
 }

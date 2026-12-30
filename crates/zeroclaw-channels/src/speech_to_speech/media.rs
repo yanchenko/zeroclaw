@@ -120,6 +120,8 @@ pub struct AdmittedCallMedia {
     playback: Arc<PlaybackState>,
     pub(super) stop: CancellationToken,
     pub(super) native_route: Option<Arc<()>>,
+    #[cfg(any(test, feature = "channel-telegram-account"))]
+    pub(super) live_text: Option<super::native_account_route::LiveTextInbox>,
 }
 
 /// Called only by an already admitted transport owner, with its current
@@ -183,6 +185,8 @@ fn admitted_media(
             playback,
             stop,
             native_route: None,
+            #[cfg(any(test, feature = "channel-telegram-account"))]
+            live_text: None,
         },
     ))
 }

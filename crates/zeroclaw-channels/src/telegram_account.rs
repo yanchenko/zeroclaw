@@ -125,6 +125,8 @@ pub struct SelectiveReceiveWindow {
     grant_secs: u64,
     received: Instant,
     deadline: Instant,
+    // A live capture must never be reinterpreted as an ordinary chat turn.
+    live_call: Option<CallToken>,
 }
 impl SelectiveReceiveWindow {
     pub fn enrollment(&self) -> AccountEnrollment {
@@ -139,6 +141,11 @@ pub struct SelectiveTextReceipt {
 }
 impl SelectiveTextReceipt {
     /// Local monotonic bound only. The actor rechecks authority at submit.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub(crate) fn matches_live_call(&self, call: NativeCallAuthority) -> bool {
+        self.window.live_call == Some(call.0)
+    }
+
     pub fn check_projection_deadline(&self) -> Result<()> {
         ensure!(
             Instant::now() < self.window.deadline,
@@ -283,7 +290,8 @@ impl State {
             Instant::now() < window.deadline
                 && window.enrollment == self.enrollment
                 && self.selective_grant == Some((window.authority, window.grant_secs))
-                && self.gate.check_chat(window.authority).is_ok(),
+                && self.gate.check_chat(window.authority).is_ok()
+                && window.live_call.is_none_or(|call| self.gate.call_is_current(call)),
             "account selective receive window denied"
         );
         Ok(now)
@@ -1198,6 +1206,23 @@ impl TelegramAccountChannel {
         &self,
         identity: NativeIdentityEpoch,
     ) -> Result<SelectiveReceiveWindow> {
+        self.begin_selective_receive(identity, None)
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub(crate) fn begin_selective_receive_for_call(
+        &self,
+        identity: NativeIdentityEpoch,
+        call: NativeCallAuthority,
+    ) -> Result<SelectiveReceiveWindow> {
+        self.begin_selective_receive(identity, Some(call.0))
+    }
+
+    fn begin_selective_receive(
+        &self,
+        identity: NativeIdentityEpoch,
+        live_call: Option<CallToken>,
+    ) -> Result<SelectiveReceiveWindow> {
         let received = Instant::now();
         let deadline = received
             .checked_add(COMMAND_TIMEOUT)
@@ -1205,7 +1230,8 @@ impl TelegramAccountChannel {
         self.worker.call_native(deadline, move |s| {
             s.selective_now()?;
             ensure!(
-                s.gate.same_identity_epoch(identity.0),
+                s.gate.same_identity_epoch(identity.0)
+                    && live_call.is_none_or(|call| s.gate.call_is_current(call)),
                 "account native identity epoch changed"
             );
             let (authority, grant_secs) = s
@@ -1220,6 +1246,7 @@ impl TelegramAccountChannel {
                 grant_secs,
                 received,
                 deadline,
+                live_call,
             })
         })
     }
@@ -1245,7 +1272,8 @@ impl TelegramAccountChannel {
         update: TextUpdate,
     ) -> Result<()> {
         ensure!(
-            update.message_id == receipt.message_id
+            receipt.window.live_call.is_none()
+                && update.message_id == receipt.message_id
                 && update.sent_at_secs == receipt.sent_at_secs
                 && update.chat_id == receipt.window.enrollment.owner_chat_id
                 && update.sender_id == receipt.window.enrollment.owner_id,
@@ -1312,6 +1340,48 @@ impl TelegramAccountChannel {
             .await?;
         self.enqueue_prepared(msg).await
     }
+    /// The live provider owns this receipt instead of the normal dispatcher.
+    /// It claims the same durable inbound key and rechecks both current grants
+    /// under the exact call token. No result can be dispatched a second way.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub(crate) async fn claim_live_user_text(
+        &self,
+        authority: NativeCallAuthority,
+        receipt: SelectiveTextReceipt,
+        update: TextUpdate,
+    ) -> Result<(String, Instant)> {
+        ensure!(
+            receipt.matches_live_call(authority)
+                && update.message_id == receipt.message_id
+                && update.sent_at_secs == receipt.sent_at_secs
+                && update.chat_id == receipt.window.enrollment.owner_chat_id
+                && update.sender_id == receipt.window.enrollment.owner_id,
+            "account live receipt mismatch"
+        );
+        self.worker
+            .call(move |s| {
+                let now = s.check_selective_window(&receipt.window)?;
+                s.check_selective_meta(&receipt.window, receipt.message_id, receipt.sent_at_secs)?;
+                let admitted = match s.gate.admit_text(
+                    receipt.window.authority,
+                    &update.meta(),
+                    now,
+                    update.body,
+                ) {
+                    Ok(admitted) => admitted,
+                    Err(Denied::StoreUnknown) => {
+                        s.clear_captures();
+                        anyhow::bail!("account live admission unknown");
+                    }
+                    Err(_) => anyhow::bail!("account live admission denied"),
+                };
+                let body = s.gate.bind_text(admitted)
+                    .map_err(|_| anyhow::Error::msg("account live bind denied"))?;
+                Ok((body, receipt.window.deadline))
+            })
+            .await
+    }
+
     async fn enqueue_prepared(&self, msg: ChannelMessage) -> Result<()> {
         let id = msg.id.clone();
         if self.incoming_tx.try_send(msg).is_err() {
