@@ -189,7 +189,21 @@ impl Tool for PollTool {
         })
     }
 
-    async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+    async fn execute(&self, mut args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        // Wrappers and pipelines may merge arguments after preflight approval.
+        // Enforce the trusted origin before any action budget, lookup or probe.
+        if let Some(context) = zeroclaw_api::tool::ToolExecutionContext::current()
+            && let Some(origin) = context.telegram_poll_origin()
+            && origin.bind(&mut args).is_err()
+        {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_tool_string(
+                    "tool-poll-current-conversation-refused",
+                )),
+            });
+        }
         // Security gate: Act operation
         if let Err(e) = self
             .security
