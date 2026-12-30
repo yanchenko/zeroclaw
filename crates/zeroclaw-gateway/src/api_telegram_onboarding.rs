@@ -398,7 +398,13 @@ mod tests {
             state_directory: "/private/account".into(),
             voice_provider: None,
         };
-        let profile = confirmed_profile(&scope);
+        let existing = TelegramAccountConfig {
+            excluded_tools: vec!["shell".into(), "http_request".into()],
+            ..Default::default()
+        };
+        let profile = confirmed_profile(&scope, Some(&existing));
+        assert_eq!(profile.excluded_tools, existing.excluded_tools);
+        assert!(confirmed_profile(&scope, None).excluded_tools.is_empty());
         assert!(profile.enabled);
         assert_eq!(profile.owner_id, scope.owner_id);
         assert_eq!(profile.account_generation, scope.account_generation);

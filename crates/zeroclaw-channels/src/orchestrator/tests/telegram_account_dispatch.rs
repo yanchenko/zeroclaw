@@ -233,6 +233,52 @@ async fn dispatch(ctx: Arc<ChannelRuntimeContext>, msgs: Vec<ChannelMessage>) {
 }
 
 #[tokio::test]
+async fn telegram_account_dispatch_enforces_live_instance_tool_exclusions() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let message = f.candidate(7, "synthetic private question").await.unwrap();
+    assert_eq!(message.channel, KIND);
+    assert_eq!(message.channel_alias.as_deref(), Some(ALIAS));
+
+    let mut config = zeroclaw_config::schema::Config::default();
+    config.channels.telegram_account.insert(
+        ALIAS.into(),
+        zeroclaw_config::schema::TelegramAccountConfig {
+            excluded_tools: vec!["shell".into()],
+            ..Default::default()
+        },
+    );
+    config.channels.telegram_account.insert(
+        "other".into(),
+        zeroclaw_config::schema::TelegramAccountConfig {
+            excluded_tools: vec!["browser".into()],
+            ..Default::default()
+        },
+    );
+    // Same live config and restriction functions used by the actual dispatcher;
+    // the receipt's channel identity comes from the real native actor listener.
+    let ctx = test_runtime_ctx_with_observer_and_tools(
+        f.channel.clone(),
+        Arc::new(DummyModelProvider),
+        config,
+        zeroclaw_config::schema::AliasedAgentConfig::default(),
+        "test-provider",
+        None,
+        Arc::new(NoopObserver),
+        vec![
+            Box::new(NamedMockTool("shell")),
+            Box::new(NamedMockTool("browser")),
+        ],
+    );
+    assert_eq!(ctx.autonomy_level, AutonomyLevel::Full);
+    let restriction = channel_tool_restriction(&ctx, &message);
+    let excluded = channel_turn_excluded_tools(&ctx, &message, &restriction);
+    assert!(excluded.iter().any(|name| name == "shell"));
+    assert!(!excluded.iter().any(|name| name == "browser"));
+    assert!(excluded.iter().any(|name| name == "execute_pipeline"));
+}
+
+#[tokio::test]
 async fn telegram_account_dispatch_single_real_agent_bracket_and_durable_reopen() {
     let dir = crate::telegram_account::private_test_dir();
     let db = dir.path().join("receipts.sqlite");

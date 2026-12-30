@@ -69888,6 +69888,50 @@ model_provider = \"ollama.default\"
     }
 
     #[::core::prelude::v1::test]
+    fn telegram_account_excluded_tools_follow_current_instance_policy() {
+        let mut channels = ChannelsConfig::default();
+        let profile: TelegramAccountConfig =
+            toml::from_str("excluded_tools = [\"shell\", \"http_request\"]").unwrap();
+        let roundtrip: TelegramAccountConfig =
+            toml::from_str(&toml::to_string(&profile).unwrap()).unwrap();
+        assert_eq!(roundtrip.excluded_tools, profile.excluded_tools);
+        assert!(
+            toml::from_str::<TelegramAccountConfig>("")
+                .unwrap()
+                .excluded_tools
+                .is_empty()
+        );
+        channels.telegram_account.insert("private".into(), profile);
+        channels.telegram_account.insert(
+            "other".into(),
+            TelegramAccountConfig {
+                excluded_tools: vec!["shell".into(), "browser".into()],
+                ..Default::default()
+            },
+        );
+        channels
+            .telegram_account
+            .insert("ordinary".into(), Default::default());
+        assert_eq!(
+            channels.excluded_tools_for("telegram_account", Some("private")),
+            Some(vec!["http_request".into(), "shell".into()]),
+        );
+        assert_eq!(
+            channels.excluded_tools_for("telegram_account", Some("ordinary")),
+            Some(vec![]),
+        );
+        assert_eq!(
+            channels.excluded_tools_for("telegram_account", None),
+            Some(vec![
+                "browser".into(),
+                "http_request".into(),
+                "shell".into()
+            ]),
+        );
+        assert_eq!(channels.excluded_tools_for("telegram", None), Some(vec![]));
+    }
+
+    #[::core::prelude::v1::test]
     fn xmpp_excluded_tools_follow_current_instance_policy() {
         let mut channels = ChannelsConfig::default();
         channels.xmpp.insert(
