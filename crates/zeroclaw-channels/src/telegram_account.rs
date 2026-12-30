@@ -158,7 +158,7 @@ impl SelectiveReceiveWindow {
 /// each poll without an actor round-trip. Call/grant revocation cancels all
 /// of these windows; the actor still exclusively claims the durable receipt.
 #[cfg(feature = "channel-speech-to-speech")]
-pub(crate) struct NativeLiveReceivePermit {
+pub struct NativeLiveReceivePermit {
     authority: Authority,
     enrollment: AccountEnrollment,
     grant_secs: u64,
@@ -167,10 +167,7 @@ pub(crate) struct NativeLiveReceivePermit {
 }
 #[cfg(feature = "channel-speech-to-speech")]
 impl NativeLiveReceivePermit {
-    pub(crate) fn begin_receive(
-        &self,
-        identity: NativeIdentityEpoch,
-    ) -> Result<SelectiveReceiveWindow> {
+    pub fn begin_receive(&self, identity: NativeIdentityEpoch) -> Result<SelectiveReceiveWindow> {
         self.begin_receive_with_clock(identity, unix_now)
     }
 
