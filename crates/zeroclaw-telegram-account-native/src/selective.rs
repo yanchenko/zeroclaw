@@ -254,71 +254,72 @@ impl Envelope {
             m.reply_markup.is_none(),
             "account message predicate reply_markup"
         );
-        let kind = match m.content.kind.as_str() {
-            "messageText" => {
-                let text = m.content.text.as_ref().ok_or_else(|| {
-                    anyhow::Error::msg("account message predicate formatted_kind")
-                })?;
-                ensure!(
-                    text.kind == "formattedText",
-                    "account message predicate formatted_kind"
-                );
-                ensure!(
-                    text.entities.is_empty(),
-                    "account message predicate entities"
-                );
-                ensure!(
-                    m.content.animated_emoji.is_none()
-                        && m.content.emoji.is_none()
-                        && m.content.caption.is_none()
-                        && m.content.voice_note.is_none()
-                        && m.content.photo.is_none()
-                        && m.content.audio.is_none()
-                        && m.content.sticker.is_none()
-                        && m.content.is_premium.is_none(),
-                    "account message predicate content_kind"
-                );
-                TextKind::Plain
-            }
-            "messageAnimatedEmoji" => {
-                let animation =
-                    m.content.animated_emoji.as_ref().ok_or_else(|| {
+        let kind =
+            match m.content.kind.as_str() {
+                "messageText" => {
+                    let text = m.content.text.as_ref().ok_or_else(|| {
+                        anyhow::Error::msg("account message predicate formatted_kind")
+                    })?;
+                    ensure!(
+                        text.kind == "formattedText",
+                        "account message predicate formatted_kind"
+                    );
+                    ensure!(
+                        text.entities.is_empty(),
+                        "account message predicate entities"
+                    );
+                    ensure!(
+                        m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account message predicate content_kind"
+                    );
+                    TextKind::Plain
+                }
+                "messageAnimatedEmoji" => {
+                    let animation = m.content.animated_emoji.as_ref().ok_or_else(|| {
                         anyhow::Error::msg("account message predicate regular_emoji")
                     })?;
-                ensure!(
-                    animation.kind == "animatedEmoji"
-                        && animation.is_regular_emoji
-                        && m.content.emoji.is_some()
-                        && m.content.text.is_none()
-                        && m.content.caption.is_none()
-                        && m.content.voice_note.is_none()
-                        && m.content.photo.is_none()
-                        && m.content.audio.is_none()
-                        && m.content.sticker.is_none()
-                        && m.content.is_premium.is_none(),
-                    "account message predicate regular_emoji"
-                );
-                TextKind::RegularEmoji
-            }
-            "messageSticker" => {
-                ensure!(
-                    m.content.is_premium.is_some()
-                        && m.content.text.is_none()
-                        && m.content.animated_emoji.is_none()
-                        && m.content.emoji.is_none()
-                        && m.content.caption.is_none()
-                        && m.content.voice_note.is_none()
-                        && m.content.photo.is_none()
-                        && m.content.audio.is_none(),
-                    "account message predicate content_kind"
-                );
-                let sticker = m.content.sticker.as_ref().ok_or_else(|| {
-                    anyhow::Error::msg("account sticker metadata missing")
-                })?;
-                TextKind::Sticker(sticker.format()?)
-            }
-            _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
-        };
+                    ensure!(
+                        animation.kind == "animatedEmoji"
+                            && animation.is_regular_emoji
+                            && m.content.emoji.is_some()
+                            && m.content.text.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account message predicate regular_emoji"
+                    );
+                    TextKind::RegularEmoji
+                }
+                "messageSticker" => {
+                    ensure!(
+                        m.content.is_premium.is_some()
+                            && m.content.text.is_none()
+                            && m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.audio.is_none(),
+                        "account message predicate content_kind"
+                    );
+                    let sticker =
+                        m.content.sticker.as_ref().ok_or_else(|| {
+                            anyhow::Error::msg("account sticker metadata missing")
+                        })?;
+                    TextKind::Sticker(sticker.format()?)
+                }
+                _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
+            };
         ensure!(
             m.content.link_preview.is_none(),
             "account message predicate link_preview"
@@ -363,10 +364,7 @@ impl MessageHeader {
             // The pinned TDLib schema identifies a regular emoji (not custom)
             // and supplies its corresponding Unicode string. Keep only that
             // small text representation; no sticker, sound, or file fetch.
-            ensure!(
-                is_bounded_emoji(&body),
-                "account regular emoji text denied"
-            );
+            ensure!(is_bounded_emoji(&body), "account regular emoji text denied");
         }
         Ok(TextUpdate {
             chat_id: enrolled.owner_chat_id,
