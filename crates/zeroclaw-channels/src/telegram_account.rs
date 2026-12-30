@@ -3354,7 +3354,7 @@ impl TelegramAccountChannel {
         let cancellation = cancel.clone();
         let (captured, revision, deadline, lifetime) = self
             .worker
-            .call(move |s| {
+            .call_before_native_handoff(move |s| {
                 s.expire(Instant::now());
                 ensure!(
                     !cancellation
