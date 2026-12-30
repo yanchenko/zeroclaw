@@ -1804,9 +1804,21 @@ async fn live_attachments_are_local_metadata_refusals_never_body_or_ordinary_dis
                 wire: &wire,
                 body_calls: std::cell::Cell::new(0),
             };
-            // Existing ordinary parsing remains strict; no new attachment
-            // body/download capability is implied by live metadata refusal.
-            assert!(source.header(ENROLLMENT, date, false).is_err());
+            // Ordinary photo/document metadata is eligible, but its body
+            // still requires the separate exact typed media receipt and
+            // configured option. Live refusal does not materialize it.
+            match id {
+                30 => assert!(matches!(
+                    source.header(ENROLLMENT, date, false).unwrap().kind,
+                    TextKind::Media(DeferredMediaKind::Photo)
+                )),
+                31 => assert!(matches!(
+                    source.header(ENROLLMENT, date, false).unwrap().kind,
+                    TextKind::Media(DeferredMediaKind::Document)
+                )),
+                _ => assert!(source.header(ENROLLMENT, date, false).is_err()),
+            }
+            assert_eq!(source.body_calls.get(), 0);
             let window = permit.begin_receive(epoch).unwrap();
             let LiveProjectedInput::Notice(notice) =
                 capture_actor_live_input(&source, &channel, window, date, false).unwrap()
