@@ -983,7 +983,7 @@ pub async fn run_with_authority(
     }
 
     if let Some(channels_start) = registry.take_channels_start() {
-        if has_supervised_channels(&config) {
+        if has_supervised_channels(&config) || registry.managed_channel_candidate {
             let channels_start = std::sync::Arc::new(channels_start);
             let cancel_for_supervisor = channels_cancel.clone();
             let generation_control = channel_generation_control.clone();
