@@ -34925,6 +34925,10 @@ pub struct SopConfig {
     #[serde(default = "default_sop_max_concurrent_total")]
     pub max_concurrent_total: usize,
 
+    /// Maximum durable queued webhook invocations. Zero preserves legacy admission.
+    #[serde(default)]
+    pub max_queued_runs: usize,
+
     /// Approval timeout in seconds. When a run waits for approval longer than
     /// this, the configured `approval_timeout_action` is applied (default
     /// `escalate`: re-surface the gate to the out-of-band approver and never
@@ -35322,6 +35326,7 @@ impl Default for SopConfig {
             sops_dir: default_sop_sops_dir(),
             default_execution_mode: default_sop_execution_mode(),
             max_concurrent_total: default_sop_max_concurrent_total(),
+            max_queued_runs: 0,
             approval_timeout_secs: default_sop_approval_timeout_secs(),
             max_finished_runs: default_sop_max_finished_runs(),
             maintenance_interval_secs: default_sop_maintenance_interval_secs(),
