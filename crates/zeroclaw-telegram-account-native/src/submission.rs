@@ -1,0 +1,399 @@
+//! One native SendMessage attempt; local acceptance is not delivery.
+use super::{
+    id,
+    send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
+};
+use anyhow::{Result, ensure};
+use std::collections::BTreeMap;
+use tdlib_native::{
+    Int53, Int64,
+    api::{
+        functions::SendMessage,
+        types::{FormattedText, InputMessageContent, LinkPreviewOptions, MessageSendOptions},
+    },
+};
+use zeroclaw_channels::telegram_account::{
+    AccountEnrollment, ClaimedOutboundText, MAX_ACCOUNT_TEXT_BYTES, NativeIdentityEpoch,
+    SubmissionOutcome, TelegramAccountChannel,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Terminal {
+    Success(i64),
+    Rejected,
+    Unknown,
+}
+impl From<Terminal> for SubmissionOutcome {
+    fn from(value: Terminal) -> Self {
+        match value {
+            Terminal::Success(_) => Self::Delivered,
+            Terminal::Rejected => Self::Rejected,
+            Terminal::Unknown => Self::Unknown,
+        }
+    }
+}
+const EARLY_CAPACITY: usize = 8;
+
+pub(super) struct PreparedSend {
+    owner: AccountEnrollment,
+    claim: ClaimedOutboundText,
+    request: Option<SendMessage>,
+    sending_id: i32,
+    temp_id: Option<i64>,
+    early: BTreeMap<i64, Terminal>,
+    outcome: Option<SubmissionOutcome>,
+}
+impl PreparedSend {
+    pub(super) fn new(
+        owner: AccountEnrollment,
+        claim: ClaimedOutboundText,
+        sending_id: i32,
+    ) -> Result<Self> {
+        ensure!(
+            claim.chat_id() == owner.owner_chat_id
+                && sending_id > 0
+                && claim.text().len() <= MAX_ACCOUNT_TEXT_BYTES
+                && !claim.text().trim().is_empty(),
+            "account claimed send denied"
+        );
+        let zero = Int53::new(0).ok_or_else(|| anyhow::Error::msg("invalid zero TDLib ID"))?;
+        let request = SendMessage {
+            chat_id: id(owner.owner_chat_id)?,
+            topic_id: None,
+            reply_to: None,
+            options: Some(Box::new(MessageSendOptions::MessageSendOptions {
+                suggested_post_info: None,
+                disable_notification: false,
+                from_background: false,
+                protect_content: false,
+                allow_paid_broadcast: false,
+                paid_message_star_count: zero,
+                update_order_of_installed_sticker_sets: false,
+                scheduling_state: None,
+                effect_id: Int64(0),
+                sending_id,
+                only_preview: false,
+            })),
+            reply_markup: None,
+            input_message_content: Some(Box::new(InputMessageContent::InputMessageText {
+                text: Some(Box::new(FormattedText::FormattedText {
+                    text: claim.text().to_owned(),
+                    entities: vec![],
+                })),
+                link_preview_options: Some(Box::new(LinkPreviewOptions::LinkPreviewOptions {
+                    is_disabled: true,
+                    url: String::new(),
+                    force_small_media: false,
+                    force_large_media: false,
+                    show_above_text: false,
+                })),
+                clear_draft: false,
+            })),
+        };
+        Ok(Self {
+            owner,
+            claim,
+            request: Some(request),
+            sending_id,
+            temp_id: None,
+            early: BTreeMap::new(),
+            outcome: None,
+        })
+    }
+    pub(super) fn take_request(&mut self) -> Option<SendMessage> {
+        if self.outcome.is_some() {
+            None
+        } else {
+            self.request.take()
+        }
+    }
+    pub(super) fn temp_id(&self) -> Option<i64> {
+        self.temp_id
+    }
+    pub(super) fn cancelled_or_expired(&self) -> bool {
+        self.claim.cancelled_or_expired()
+    }
+    pub(super) fn outcome(&self) -> Option<SubmissionOutcome> {
+        self.outcome
+    }
+
+    pub(super) fn bind_local_meta(&mut self, message: MessageMeta) -> Result<()> {
+        ensure!(
+            self.request.is_none() && self.temp_id.is_none() && self.outcome.is_none(),
+            "account local response state denied"
+        );
+        if !message.outgoing(self.owner) || !message.pending(self.sending_id) {
+            self.unknown();
+            anyhow::bail!("account local pending response denied");
+        }
+        let temp = message.id.get();
+        self.temp_id = Some(temp);
+        if let Some(terminal) = self.early.remove(&temp) {
+            self.outcome = Some(terminal.into());
+        }
+        self.early.clear();
+        Ok(())
+    }
+
+    pub(super) fn unknown(&mut self) {
+        // Revocation, cancellation or uncertain shutdown supersede an
+        // observed native success before the actor's final authority check.
+        self.outcome = Some(SubmissionOutcome::Unknown);
+        self.early.clear();
+    }
+
+    fn observe_terminal(&mut self, old: i64, terminal: Terminal) {
+        if self.outcome.is_some() {
+            return;
+        }
+        if old <= 0 {
+            self.unknown();
+            return;
+        }
+        if let Some(temp) = self.temp_id {
+            if old == temp {
+                self.outcome = Some(terminal.into());
+            }
+            return;
+        }
+        // Bounded early metadata; no bodies or raw events. Both orders are
+        // supported; conflicting results for the matching ID fail closed.
+        if let Some(previous) = self.early.get_mut(&old) {
+            if *previous != terminal {
+                *previous = Terminal::Unknown;
+            }
+        } else if self.early.len() >= EARLY_CAPACITY {
+            self.unknown();
+        } else {
+            self.early.insert(old, terminal);
+        }
+    }
+
+    pub(super) fn observe_terminal_meta(&mut self, meta: TerminalMeta) {
+        if self.request.is_some()
+            || self.outcome.is_some()
+            || id(self.owner.owner_chat_id).ok() != Some(meta.message.chat_id)
+        {
+            return;
+        }
+        let terminal = if meta.message.outgoing(self.owner) {
+            match meta.kind.as_str() {
+                "updateMessageSendSucceeded"
+                    if meta.message.succeeded()
+                        && meta.error.is_none()
+                        && meta.message.id != meta.old_message_id =>
+                {
+                    Terminal::Success(meta.message.id.get())
+                }
+                "updateMessageSendFailed" if meta.message.failed() && meta.error.is_some() => {
+                    Terminal::Rejected
+                }
+                _ => Terminal::Unknown,
+            }
+        } else {
+            Terminal::Unknown
+        };
+        self.observe_terminal(meta.old_message_id.get(), terminal);
+    }
+    pub(super) fn observe_delete_meta(&mut self, meta: DeleteMeta) {
+        if self.request.is_some()
+            || self.outcome.is_some()
+            || meta.kind != "updateDeleteMessages"
+            || id(self.owner.owner_chat_id).ok() != Some(meta.chat_id)
+        {
+            return;
+        }
+        let _flags = (meta.is_permanent, meta.from_cache);
+        for old in meta.message_ids {
+            self.observe_terminal(old.get(), Terminal::Unknown);
+        }
+    }
+
+    pub(super) async fn authorize_handoff(
+        &self,
+        channel: &TelegramAccountChannel,
+        epoch: NativeIdentityEpoch,
+    ) -> Result<()> {
+        channel.validate_native_claim(epoch, &self.claim).await
+    }
+    pub(super) async fn complete_native(
+        self,
+        channel: &TelegramAccountChannel,
+        epoch: NativeIdentityEpoch,
+    ) -> Result<SubmissionOutcome> {
+        channel
+            .complete_native_claim(
+                epoch,
+                self.claim,
+                self.outcome.unwrap_or(SubmissionOutcome::Unknown),
+            )
+            .await
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::test_support::{Actor, ENROLLMENT};
+    use std::{future::Future, task::Poll, time::Duration};
+    use zeroclaw_api::channel::{Channel, SendMessage as ChannelSend};
+
+    fn message(id: i64, sending: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "@type":"message","id":id,"chat_id":42,"sender_id":{"@type":"messageSenderUser","user_id":11},
+            "is_outgoing":true,"paid_message_star_count":0,"sending_state":sending,
+            "content":{"ignored":true},
+        })
+    }
+    fn local(sending_id: i32) -> MessageMeta {
+        serde_json::from_value(message(
+            123,
+            serde_json::json!({"@type":"messageSendingStatePending","sending_id":sending_id}),
+        ))
+        .unwrap()
+    }
+    fn success(final_id: i64) -> TerminalMeta {
+        serde_json::from_value(serde_json::json!({
+            "@type":"updateMessageSendSucceeded","old_message_id":123,
+            "message":message(final_id,serde_json::Value::Null)
+        }))
+        .unwrap()
+    }
+    fn failed() -> TerminalMeta {
+        let error = serde_json::json!({"@type":"error","code":400,"message":"fixture rejection"});
+        serde_json::from_value(serde_json::json!({
+            "@type":"updateMessageSendFailed","old_message_id":123,
+            "message":message(123,serde_json::json!({"@type":"messageSendingStateFailed","error":error.clone()})),
+            "error":error
+        })).unwrap()
+    }
+    fn deleted() -> DeleteMeta {
+        serde_json::from_value(serde_json::json!({
+            "@type":"updateDeleteMessages","chat_id":42,"message_ids":[123],
+            "is_permanent":false,"from_cache":true
+        }))
+        .unwrap()
+    }
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        LocalFirst,
+        TerminalFirst,
+        Rejected,
+        Conflict,
+        CachedDelete,
+        WrongSendingId,
+    }
+    async fn actual_flow(case: Case) {
+        let mut actor = Actor::open().await;
+        let (msg, listener) = actor.bound_text().await;
+        let response = ChannelSend::reply_to(&msg, "literal fixture");
+        let mut waiter = Box::pin(actor.channel.send_final(&response));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = actor
+            .channel
+            .claim_outbound_for(actor.epoch, offer)
+            .await
+            .unwrap();
+        let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+        let request = submission.take_request().unwrap();
+        assert!(submission.take_request().is_none());
+        let wire = serde_json::to_value(request).unwrap();
+        assert_eq!(wire["chat_id"], 42);
+        assert_eq!(wire["options"]["sending_id"], 1);
+        assert_eq!(
+            wire["input_message_content"]["text"]["text"],
+            "literal fixture"
+        );
+        assert_eq!(
+            wire["input_message_content"]["link_preview_options"]["is_disabled"],
+            true
+        );
+        submission
+            .authorize_handoff(&actor.channel, actor.epoch)
+            .await
+            .unwrap();
+        assert!(
+            submission
+                .authorize_handoff(&actor.channel, actor.epoch)
+                .await
+                .is_err()
+        );
+        let expected = match case {
+            Case::LocalFirst => {
+                submission.bind_local_meta(local(1)).unwrap();
+                assert_eq!(submission.outcome(), None);
+                submission.observe_terminal_meta(success(456));
+                SubmissionOutcome::Delivered
+            }
+            Case::TerminalFirst => {
+                submission.observe_terminal_meta(success(456));
+                assert_eq!(submission.outcome(), None);
+                submission.bind_local_meta(local(1)).unwrap();
+                SubmissionOutcome::Delivered
+            }
+            Case::Rejected => {
+                submission.bind_local_meta(local(1)).unwrap();
+                assert_eq!(submission.outcome(), None);
+                submission.observe_terminal_meta(failed());
+                SubmissionOutcome::Rejected
+            }
+            Case::Conflict => {
+                submission.observe_terminal_meta(success(456));
+                submission.observe_terminal_meta(success(457));
+                submission.bind_local_meta(local(1)).unwrap();
+                SubmissionOutcome::Unknown
+            }
+            Case::CachedDelete => {
+                submission.observe_delete_meta(deleted());
+                submission.bind_local_meta(local(1)).unwrap();
+                SubmissionOutcome::Unknown
+            }
+            Case::WrongSendingId => {
+                assert!(submission.bind_local_meta(local(2)).is_err());
+                SubmissionOutcome::Unknown
+            }
+        };
+        assert_eq!(submission.outcome(), Some(expected));
+        assert_eq!(
+            submission
+                .complete_native(&actor.channel, actor.epoch)
+                .await
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            waiter.await.is_ok(),
+            expected == SubmissionOutcome::Delivered
+        );
+        if expected == SubmissionOutcome::Rejected {
+            // A correlated failure is not an ambiguous send or host seal.
+            assert!(!actor.channel.native_transport_is_sealed());
+        }
+        actor.channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_terminal_and_local_receipts_are_both_required_in_either_order() {
+        actual_flow(Case::LocalFirst).await;
+        actual_flow(Case::TerminalFirst).await;
+    }
+    #[tokio::test]
+    async fn exact_pending_and_failed_terminal_receipts_are_rejected_not_unknown() {
+        actual_flow(Case::Rejected).await;
+    }
+    #[tokio::test]
+    async fn conflicting_early_or_cached_delete_or_wrong_sending_id_is_unknown() {
+        for case in [Case::Conflict, Case::CachedDelete, Case::WrongSendingId] {
+            actual_flow(case).await;
+        }
+    }
+}

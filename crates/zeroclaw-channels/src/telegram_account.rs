@@ -3,8 +3,8 @@
 //! No account login, raw RPC, native dependency, or configuration factory here.
 
 use crate::telegram_owner_gate::{
-    AdmittedText, Authority, Denied, Enrollment, MAX_TEXT_BYTES, MessageMeta, OwnerGate,
-    SqliteStore,
+    AdmittedText, Authority, Denied, Enrollment, MAX_EVENT_AGE_SECS, MAX_TEXT_BYTES, MessageMeta,
+    OwnerGate, SqliteStore,
 };
 use anyhow::{Result, ensure};
 use std::collections::HashMap;
@@ -20,6 +20,7 @@ use zeroclaw_api::{
 const KIND: &str = "telegram_account";
 const CAPACITY: usize = 8;
 pub const MAX_ACCOUNT_TEXT_BYTES: usize = MAX_TEXT_BYTES;
+pub const MAX_ACCOUNT_EVENT_AGE_SECS: u64 = MAX_EVENT_AGE_SECS;
 const TTL: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -613,6 +614,9 @@ impl TelegramAccountChannel {
 
     /// Fail closed if the sole native owner is lost or cannot confirm revocation.
     /// This does not close native TDLib or retract already claimed I/O.
+    pub fn native_transport_is_sealed(&self) -> bool {
+        self.worker.stop.is_cancelled()
+    }
     pub fn seal_native_transport(&self) {
         self.worker.stop.cancel();
     }

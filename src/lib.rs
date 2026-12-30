@@ -72,6 +72,8 @@ pub(crate) mod tunnel;
 pub mod plugins;
 
 pub use config::Config;
+#[cfg(feature = "channel-telegram-account-native")]
+pub use zeroclaw_telegram_account_native as telegram_account_native;
 
 /// Gateway management subcommands
 #[derive(Subcommand, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

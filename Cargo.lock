@@ -5577,7 +5577,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b76d3d67eb285f611b14654cd097f52eb7e83acc2b59913147f8ac695b61149"
 dependencies = [
  "gtk-sys",
- "libloading",
+ "libloading 0.9.1",
 ]
 
 [[package]]
@@ -5593,6 +5593,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "328c4789d42200f1eeec05bd86c9c13c7f091d2ba9a6ea35acdf51f31bc0f043"
 dependencies = [
  "pkg-config",
+]
+
+[[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -10919,6 +10929,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tdlib-native"
+version = "0.1.0"
+source = "git+https://github.com/yanchenko/tdlib-native?rev=3b4a1eb75c495308ffb41ead7b38740b8d01f06a#3b4a1eb75c495308ffb41ead7b38740b8d01f06a"
+dependencies = [
+ "base64 0.22.1",
+ "libloading 0.8.9",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14566,6 +14587,7 @@ dependencies = [
  "zeroclaw-providers",
  "zeroclaw-runtime",
  "zeroclaw-spawn",
+ "zeroclaw-telegram-account-native",
  "zeroclaw-tls",
  "zeroclaw-tool-call-parser",
  "zeroclaw-tools",
@@ -15558,6 +15580,24 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zeroclaw-log",
+]
+
+[[package]]
+name = "zeroclaw-telegram-account-native"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tdlib-native",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "zeroclaw-api",
+ "zeroclaw-channels",
+ "zeroclaw-config",
+ "zeroclaw-spawn",
+ "zeroize",
 ]
 
 [[package]]
