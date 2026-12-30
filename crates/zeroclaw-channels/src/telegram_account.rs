@@ -2282,6 +2282,72 @@ mod tests {
         channel.close().await.unwrap();
     }
 
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn live_receive_permit_captures_without_waiting_for_actor_and_revokes_exact_call() {
+        let dir = private_test_dir();
+        let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        let observation = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(
+            channel.record_native_incoming_call(observation, 42, 7, -9)
+                .await.unwrap()
+        );
+        let offer = channel.prepare_native_incoming_call().await.unwrap().unwrap();
+        channel.accept_native_incoming_call(offer).await.unwrap();
+        let lease = channel.take_native_incoming_call(epoch).await.unwrap().unwrap();
+        let cancellation = lease.cancellation();
+        let worker = channel.clone();
+        let permit = std::thread::spawn(move || {
+            worker.claim_native_voice_media_now(&lease).unwrap();
+            worker.prepare_live_receive_permit(&lease, lease.cancellation()).unwrap()
+        }).join().unwrap();
+        let cutoff = unix_now().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while unix_now().unwrap() <= cutoff {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+
+        // Simulate an actor busy with another operation: the native receive
+        // boundary must not enqueue or wait for an actor round-trip.
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        channel.worker.tx.try_send(Box::new(move |_| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        })).unwrap();
+        started_rx.await.unwrap();
+        let worker = channel.clone();
+        let (done_tx, done_rx) = oneshot::channel();
+        let capture_thread = std::thread::spawn(move || {
+            let now = unix_now().unwrap();
+            let capture = permit.begin_receive(epoch).and_then(|window| {
+                worker.capture_selective_receive(window, 19, now)
+            });
+            let stale = permit.begin_receive(epoch);
+            let _ = done_tx.send((permit, capture, stale));
+        });
+        let result = tokio::time::timeout(Duration::from_secs(1), done_rx).await;
+        let _ = release_tx.try_send(());
+        capture_thread.join().unwrap();
+        let (permit, captured, stale) = result.expect("native receive waited for actor").unwrap();
+        let receipt = captured.unwrap();
+        assert!(receipt.check_projection_deadline().is_ok());
+        let stale = stale.unwrap();
+
+        channel.revoke_native_chat_consent().await.unwrap();
+        assert!(cancellation.is_cancelled());
+        assert!(permit.begin_receive(epoch).is_err());
+        assert!(receipt.check_projection_deadline().is_err());
+        let worker = channel.clone();
+        assert!(std::thread::spawn(move || {
+            worker.capture_selective_receive(stale, 20, unix_now().unwrap())
+        }).join().unwrap().is_err());
+        channel.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn account_voice_consent_independent_and_stale_call_cannot_stop_replacement() {
         let dir = private_test_dir();
