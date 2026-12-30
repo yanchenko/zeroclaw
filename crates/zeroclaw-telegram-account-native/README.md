@@ -32,8 +32,9 @@ use a fresh move-only Chat consent ticket. Native receipt capture precedes
 body projection; grant, timestamp, metadata, deadline, durable admission and
 canonical runtime binding are reapplied by the actor. Only plain ordinary
 private text and the Unicode representation of regular emoji are supported.
-No file, sticker, sound, attachment, group, voice, media, draft, QR, credential
-persistence, or arbitrary RPC is provided.
+Beyond the explicit final media extensions below, no file, sticker, sound,
+attachment, group, voice, media, draft, QR, credential persistence, or
+arbitrary RPC is provided.
 
 One final reply can claim one exact actor receipt. Outbound text is a literal
 typed SendMessage with link previews disabled. The native owner starts
@@ -71,3 +72,33 @@ while TDLib may still be reading it; an operator may clean
 `zeroclaw-telegram-upload-*` directories after the process is definitely
 closed. TDLib's own file cache is independent. Synthetic native fixtures
 prove request construction/receipt behavior, not a live Telegram upload.
+
+
+## Experimental outbound voice note
+
+The explicit trusted-host `NativeAccountHost::open_with_outbound_media`
+constructor accepts an optional configuration from which it selects only the
+exact owning agent's configured, enabled TTS provider. This is not a new live
+voice provider or a daemon/configuration factory. Ordinary text and document
+delivery are unchanged. The existing bound reply must explicitly request
+voice-only modality, not an attachment, error notice, generic send, or another
+recipient. No alternate provider or text fallback is attempted.
+
+Native permission requires both the exact private chat's
+`can_send_voice_notes` and the enrolled owner's fresh
+`has_restricted_voice_and_video_note_messages = false` metadata. Unknown is
+denied; an optional correlated full-info query after text identity verification
+never blocks text readiness. Later scoped metadata supersedes the query.
+Reserve the one exact bound reply before synthesis, and cancel on expired
+receipt, turn/host cancellation or lost voice permission. A request already
+handed to the configured TTS provider may incur its own charges.
+
+The existing TTS synthesis/Opus conversion is reused. Only bounded, nonempty
+single-stream mono Ogg/Opus output up to 2 MiB and 300 seconds of measured
+container playback is accepted (metadata validation, not full decoding; the
+provider may buffer more bytes before the acceptance check). A typed TDLib
+voice note has no caption, generated waveform, self-destruct, or second text
+message. It uses the same immutable private snapshot, one-shot receipt and
+verified-close cleanup as documents. Post-handoff permission loss seals the
+owner with Unknown, never replaying a later grant. Local wiremock/typed native
+fixtures do not contact a real TTS provider or TDLib.

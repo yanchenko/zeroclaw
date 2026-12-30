@@ -68,13 +68,26 @@ mod test_support {
             Self::open_with_documents(false, None).await
         }
         pub async fn open_with_documents(enabled: bool, permission: Option<bool>) -> Self {
+            Self::open_with_media(enabled, permission, None).await
+        }
+        pub async fn open_with_voice_config(config: &zeroclaw_config::schema::Config) -> Self {
+            Self::open_with_media(false, None, Some(config)).await
+        }
+        async fn open_with_media(
+            enabled: bool,
+            permission: Option<bool>,
+            voice_config: Option<&zeroclaw_config::schema::Config>,
+        ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-            let (channel, outbound) = TelegramAccountChannel::open_with_outbound_documents(
+            let (channel, outbound) = TelegramAccountChannel::open_with_outbound_media(
                 "private".into(),
                 ENROLLMENT,
                 dir.path().join("receipts.sqlite"),
                 enabled,
+                voice_config.and_then(|config| {
+                    zeroclaw_channels::telegram_account::configured_voice_tts(config, "agent", true)
+                }),
             )
             .await
             .unwrap();

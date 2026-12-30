@@ -3,7 +3,7 @@ use super::{
     authenticated_bootstrap::AuthenticatedNative,
     id,
     identity::{
-        ChatMeta, UserMeta,
+        ChatMeta, UserMeta, VoicePrivacyMeta,
         updates::{IdentityEvent, authorization_kind, classify},
     },
     selective::capture_projected_text,
@@ -18,15 +18,15 @@ use std::{
 };
 use tdlib_native::{
     api::{
-        functions::{Close, GetChat, GetMe, GetUser},
-        types::{Chat, Message, Ok as TdOk, User},
+        functions::{Close, GetChat, GetMe, GetUser, GetUserFullInfo},
+        types::{Chat, Message, Ok as TdOk, User, UserFullInfo},
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply},
 };
 use tokio::{runtime::Handle, sync::mpsc};
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, IdentityTicket, NativeIdentityEpoch, OutboundText, SelectiveTextReceipt,
-    SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
+    AccountEnrollment, IdentityTicket, NativeIdentityEpoch, OutboundMediaKind, OutboundText,
+    SelectiveTextReceipt, SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -60,6 +60,7 @@ struct Verification {
     chat: Option<Pending<Chat>>,
     chat_requested: bool,
     document_permission: Option<bool>,
+    voice_permission: Option<bool>,
     permission_changed_while_reading: bool,
 }
 impl Verification {
@@ -124,11 +125,13 @@ impl Verification {
             }
             let meta = reply.project::<_, ChatMeta>(&pending)?;
             meta.check(enrolled).map_err(|_| Error::InvalidResponse)?;
-            self.document_permission = if self.permission_changed_while_reading {
-                None
+            if self.permission_changed_while_reading {
+                self.document_permission = None;
+                self.voice_permission = None;
             } else {
-                meta.document_permission()
-            };
+                self.document_permission = meta.document_permission();
+                self.voice_permission = meta.voice_note_permission();
+            }
         }
         // Unrelated replies do not change any proof.
         Ok(())
@@ -155,7 +158,7 @@ impl NativeSend {
         if reply.kind() != "message" {
             if reply.kind() == "error"
                 && matches!(reply.decode(&pending), Err(Error::Server { .. }))
-                && self.submission.reject_initial_document()
+                && self.submission.reject_initial_media()
             {
                 return;
             }
@@ -198,7 +201,8 @@ enum Decision {
     Noop,
     Closed,
     Revoke,
-    DocumentPermission(Option<bool>),
+    ChatMediaPermissions(Option<bool>, Option<bool>),
+    VoicePrivacy(Option<bool>),
     TextDenied,
     Text(SelectiveTextReceipt, TextUpdate),
 }
@@ -229,6 +233,9 @@ pub(super) struct NativeOwner {
     runtime: Handle,
     verification: Option<Verification>,
     verified: Option<NativeIdentityEpoch>,
+    voice_permission: Option<bool>,
+    voice_restriction: Option<bool>,
+    voice_privacy_query: Option<(Pending<UserFullInfo>, Instant)>,
     closed: bool,
     outbound: mpsc::Receiver<OutboundText>,
     send: Option<NativeSend>,
@@ -270,6 +277,9 @@ impl NativeOwner {
             runtime,
             verification: None,
             verified: None,
+            voice_permission: None,
+            voice_restriction: None,
+            voice_privacy_query: None,
             closed: false,
             outbound,
             send: None,
@@ -297,6 +307,7 @@ impl NativeOwner {
             chat: None,
             chat_requested: false,
             document_permission: None,
+            voice_permission: None,
             permission_changed_while_reading: false,
         });
         let batch = self
@@ -352,6 +363,19 @@ impl NativeOwner {
                         ),
                 )?,
             );
+            self.voice_permission = batch.voice_permission;
+            // Optional evidence is never a basic text startup dependency.
+            if self.channel.outbound_voice_notes_enabled()
+                && let Some(deadline) = Instant::now().checked_add(IDENTITY_TIMEOUT)
+                && let Ok(pending) = self.native.send(
+                    self.client,
+                    &GetUserFullInfo {
+                        user_id: id(self.enrolled.owner_id)?,
+                    },
+                )
+            {
+                self.voice_privacy_query = Some((pending, deadline));
+            }
         }
         Ok(())
     }
@@ -392,6 +416,11 @@ impl NativeOwner {
 
     fn lose_authority(&mut self) -> Result<()> {
         self.verified = None;
+        self.voice_permission = None;
+        self.voice_restriction = None;
+        if let Some((pending, _)) = self.voice_privacy_query.take() {
+            self.native.retire(pending);
+        }
         // Invalidation is serialized with receipt claims. Failure seals the
         // old authority instead of leaving the previous grant eligible.
         let result = self.runtime.block_on(self.channel.invalidate_identity());
@@ -440,7 +469,9 @@ impl NativeOwner {
             .checked_add(1)
             .ok_or_else(|| anyhow::Error::msg("native sending ID exhausted"))?;
         let mut submission = PreparedSend::new(self.enrolled, claim, self.next_sending_id)?;
-        if submission.is_document() && submission.outcome() == Some(SubmissionOutcome::Rejected) {
+        if submission.media_kind().is_some()
+            && submission.outcome() == Some(SubmissionOutcome::Rejected)
+        {
             let verdict = self
                 .runtime
                 .block_on(submission.reject_before_handoff(&self.channel, epoch))?;
@@ -469,7 +500,7 @@ impl NativeOwner {
             .is_err()
             || send.submission.cancelled_or_expired()
         {
-            if send.submission.is_document() {
+            if send.submission.media_kind().is_some() {
                 let send = self
                     .send
                     .take()
@@ -519,6 +550,14 @@ impl NativeOwner {
         {
             anyhow::bail!("account identity verification expired");
         }
+        if self
+            .voice_privacy_query
+            .as_ref()
+            .is_some_and(|(_, deadline)| Instant::now() >= *deadline)
+            && let Some((pending, _)) = self.voice_privacy_query.take()
+        {
+            self.native.retire(pending);
+        }
         // Capture before every native poll, never after seeing a buffered text.
         // Even with no grant, keep receiving identity/authorization metadata.
         let window = self
@@ -533,6 +572,7 @@ impl NativeOwner {
         let channel = &self.channel;
         let verification = &mut self.verification;
         let active_send = &mut self.send;
+        let voice_query = &mut self.voice_privacy_query;
         let retired = &self.retired_temp;
         let event = self.native.receive_projected(RECEIVE_TIMEOUT_MS, |event| {
             match event {
@@ -545,8 +585,11 @@ impl NativeOwner {
                         // redundant Ready does not recreate authorization/consent.
                         IdentityEvent::Ready | IdentityEvent::Unchanged => Ok(Decision::Noop),
                         IdentityEvent::Closed => Ok(Decision::Closed),
-                        IdentityEvent::DocumentPermission(permission) => {
-                            Ok(Decision::DocumentPermission(permission))
+                        IdentityEvent::ChatMediaPermissions(document, voice) => {
+                            Ok(Decision::ChatMediaPermissions(document, voice))
+                        }
+                        IdentityEvent::VoicePrivacy(restricted) => {
+                            Ok(Decision::VoicePrivacy(restricted))
                         }
                         IdentityEvent::AuthLost | IdentityEvent::Revoke => Ok(Decision::Revoke),
                         IdentityEvent::Other if update.kind() == "updateNewMessage" => {
@@ -571,6 +614,23 @@ impl NativeOwner {
                     }
                 }
                 ProjectedEvent::Reply(reply) => {
+                    if voice_query
+                        .as_ref()
+                        .is_some_and(|(pending, _)| reply.matches(pending))
+                    {
+                        let (pending, deadline) =
+                            voice_query.take().ok_or(Error::UnexpectedResponse)?;
+                        let restriction =
+                            if Instant::now() < deadline && reply.kind() == "userFullInfo" {
+                                reply
+                                    .project::<_, VoicePrivacyMeta>(&pending)
+                                    .ok()
+                                    .and_then(|meta| meta.restriction())
+                            } else {
+                                None
+                            };
+                        return Ok(Decision::VoicePrivacy(restriction));
+                    }
                     if let Some(send) = active_send.as_mut() {
                         send.reply(reply, retired);
                     } else if let Some(batch) = verification.as_mut() {
@@ -597,29 +657,63 @@ impl NativeOwner {
                 self.lose_authority()?;
                 anyhow::bail!("native account identity or authorization lost");
             }
-            Decision::DocumentPermission(permission) => {
-                if let Some(batch) = self.verification.as_mut() {
-                    if batch.chat_requested {
-                        // No version orders an overlapping GetChat snapshot
-                        // against an intervening permission update. Deny
-                        // documents until a fresh post-verification update.
-                        batch.permission_changed_while_reading = true;
-                        batch.document_permission = None;
-                    }
+            Decision::ChatMediaPermissions(document, voice) => {
+                if let Some(batch) = self.verification.as_mut()
+                    && batch.chat_requested
+                {
+                    // No ordering between the pending snapshot and update.
+                    batch.permission_changed_while_reading = true;
+                    batch.document_permission = None;
+                    batch.voice_permission = None;
                 }
                 if let Some(epoch) = self.verified {
                     self.runtime.block_on(
                         self.channel
-                            .update_native_document_permission(epoch, permission),
+                            .update_native_document_permission(epoch, document),
                     )?;
-                    if permission != Some(true)
+                    self.voice_permission = voice;
+                    self.runtime
+                        .block_on(self.channel.update_native_voice_permissions(
+                            epoch,
+                            self.voice_permission,
+                            self.voice_restriction,
+                        ))?;
+                    let denied = match self
+                        .send
+                        .as_ref()
+                        .and_then(|send| send.submission.media_kind())
+                    {
+                        Some(OutboundMediaKind::Document) => document != Some(true),
+                        Some(OutboundMediaKind::VoiceNote) => {
+                            voice != Some(true) || self.voice_restriction != Some(false)
+                        }
+                        None => false,
+                    };
+                    if denied {
+                        return Ok(PollOutcome::SendFinished(self.finish_send(true)?));
+                    }
+                }
+            }
+            Decision::VoicePrivacy(restricted) => {
+                // A later scoped update supersedes any outstanding snapshot.
+                if let Some((pending, _)) = self.voice_privacy_query.take() {
+                    self.native.retire(pending);
+                }
+                if let Some(epoch) = self.verified {
+                    self.voice_restriction = restricted;
+                    self.runtime
+                        .block_on(self.channel.update_native_voice_permissions(
+                            epoch,
+                            self.voice_permission,
+                            self.voice_restriction,
+                        ))?;
+                    if (self.voice_permission != Some(true) || restricted != Some(false))
                         && self
                             .send
                             .as_ref()
-                            .is_some_and(|send| send.submission.is_document())
+                            .and_then(|send| send.submission.media_kind())
+                            == Some(OutboundMediaKind::VoiceNote)
                     {
-                        // This exact handoff may already mutate native state.
-                        // Do not wait for re-enable or a later success receipt.
                         return Ok(PollOutcome::SendFinished(self.finish_send(true)?));
                     }
                 }
