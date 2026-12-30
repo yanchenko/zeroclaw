@@ -75,6 +75,7 @@ pub(crate) struct CallToken {
     generation: u64,
     td_call_id: i32,
     unique_call_id: i64,
+    outgoing: bool,
 }
 
 /// Owned signal for one exact reservation. Cancellation is not a physical
@@ -95,6 +96,9 @@ impl CallLease {
     }
     pub(crate) fn unique_id(&self) -> i64 {
         self.token.unique_call_id
+    }
+    pub(crate) fn outgoing(&self) -> bool {
+        self.token.outgoing
     }
     pub(crate) fn cancellation(&self) -> CancellationToken {
         self.closed.clone()
@@ -377,6 +381,29 @@ impl<S: ReceiptStore> OwnerGate<S> {
         if peer_id != self.enrollment.owner_id || td_call_id <= 0 || unique_call_id == 0 {
             return Err(Denied::WrongPeer);
         }
+        self.reserve_slot(captured, td_call_id, unique_call_id, false)
+    }
+
+    /// Reserve the same call generation before issuing a typed CreateCall.
+    pub(crate) fn reserve_outgoing_create(
+        &mut self,
+        captured: Authority,
+        peer_id: u64,
+    ) -> Result<CallLease, Denied> {
+        self.check_voice(captured)?;
+        if peer_id != self.enrollment.owner_id {
+            return Err(Denied::WrongPeer);
+        }
+        self.reserve_slot(captured, 0, 0, true)
+    }
+
+    fn reserve_slot(
+        &mut self,
+        captured: Authority,
+        td_call_id: i32,
+        unique_call_id: i64,
+        outgoing: bool,
+    ) -> Result<CallLease, Denied> {
         if self.active.is_some() {
             return Err(Denied::CallAlreadyActive);
         }
@@ -391,6 +418,7 @@ impl<S: ReceiptStore> OwnerGate<S> {
             generation,
             td_call_id,
             unique_call_id,
+            outgoing,
         };
         let closed = CancellationToken::new();
         self.active = Some(ActiveCall {
@@ -399,6 +427,36 @@ impl<S: ReceiptStore> OwnerGate<S> {
         });
         Ok(CallLease { token, closed })
     }
+    /// Bind the exact typed CreateCall receipt and persistent ID once.
+    /// Preserve generation and cancellation; the old unbound token expires.
+    pub(crate) fn bind_outgoing_create(
+        &mut self,
+        token: CallToken,
+        local: i32,
+        unique: i64,
+    ) -> Result<CallLease, Denied> {
+        if !self.call_is_current(token)
+            || !token.outgoing
+            || token.td_call_id != 0
+            || token.unique_call_id != 0
+            || local <= 0
+            || unique == 0
+        {
+            return Err(Denied::StaleAuthority);
+        }
+        let active = self.active.as_mut().ok_or(Denied::StaleAuthority)?;
+        let bound = CallToken {
+            td_call_id: local,
+            unique_call_id: unique,
+            ..token
+        };
+        active.token = bound;
+        Ok(CallLease {
+            token: bound,
+            closed: active.closed.clone(),
+        })
+    }
+
     pub(crate) fn has_active_call(&self) -> bool {
         self.active.is_some()
     }

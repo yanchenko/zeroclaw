@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_channels::{
     orchestrator::{NativeAccountRegistration, start_channels_with_native_account},
     telegram_account::{
-        AccountEnrollment, NativeConsentTicket, NativeIncomingCallOffer, OutboundText,
-        SubmissionOutcome, TelegramAccountChannel,
+        AccountEnrollment, NativeConsentTicket, NativeIncomingCallOffer, NativeOutgoingCallOffer,
+        OutboundText, SubmissionOutcome, TelegramAccountChannel,
     },
 };
 use zeroclaw_config::schema::Config;
@@ -112,6 +112,30 @@ impl NativeHostControl {
             .upgrade()
             .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         channel.decline_native_incoming_call(offer).await
+    }
+    /// Trusted local approval; no recipient supplied by a model or remote message.
+    pub async fn prepare_outgoing_call(&self) -> Result<NativeOutgoingCallOffer> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.prepare_native_outgoing_call().await
+    }
+    pub async fn approve_outgoing_call(&self, offer: NativeOutgoingCallOffer) -> Result<()> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.approve_native_outgoing_call(offer).await
+    }
+    pub async fn decline_outgoing_call(&self, offer: NativeOutgoingCallOffer) -> Result<()> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        channel.decline_native_outgoing_call(offer).await
     }
     pub fn stop(&self) {
         self.cancel.cancel();
