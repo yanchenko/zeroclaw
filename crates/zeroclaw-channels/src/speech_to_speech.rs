@@ -30,9 +30,9 @@ pub mod media;
 #[cfg(any(test, feature = "channel-telegram-account"))]
 pub mod native_account_route;
 pub mod owned_provider;
-#[cfg(all(
-    target_pointer_width = "64",
-    any(test, feature = "grok-subscription-ws")
+#[cfg(any(
+    feature = "gpt-subscription-rtc",
+    all(target_pointer_width = "64", any(test, feature = "grok-subscription-ws"))
 ))]
 mod voice_wire_json;
 #[cfg(all(
@@ -44,8 +44,6 @@ use owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession};
 
 #[cfg(feature = "gpt-subscription-rtc")]
 pub mod gpt_subscription_rtc;
-#[cfg(feature = "gpt-subscription-rtc")]
-mod voice_wire_json;
 
 use zeroclaw_api::channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage};
 use zeroclaw_config::paths::{normalize_lexical, resolve_under};
