@@ -19,6 +19,8 @@ pub use authenticated_bootstrap::ExistingSessionParameters;
 pub use call_wire::{VoiceReady, VoiceServer};
 pub use native_host::{NativeAccountHost, NativeHostControl};
 pub use native_owner::ShutdownStatus;
+#[cfg(feature = "native-calls")]
+pub use tgcalls_engine::tgcalls_voice_factory;
 pub use voice_call::{VoiceEngine, VoiceEngineFactory};
 
 use anyhow::{Result, ensure};

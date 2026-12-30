@@ -164,6 +164,11 @@ impl Pcm48kBridge {
         }
     }
 
+    /// Immutable playback receipt mode selected at call admission.
+    pub fn is_tracked(&self) -> bool {
+        self.endpoint.is_tracked()
+    }
+
     pub fn is_closed(&self) -> bool {
         self.endpoint.is_closed()
     }
