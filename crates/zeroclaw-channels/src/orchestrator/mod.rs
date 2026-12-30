@@ -5070,6 +5070,20 @@ fn strip_volatile_preamble_before_persist(
     cleaned
 }
 
+fn redact_private_photo_history(
+    retained_turns: &[ChatMessage],
+    raw: Option<&str>,
+    composed: Option<&str>,
+) -> Vec<ChatMessage> {
+    let mut cleaned = strip_volatile_preamble_before_persist(retained_turns, raw, composed);
+    for row in &mut cleaned {
+        if row.content.contains("[IMAGE:data:") {
+            row.content = strip_inline_data_image_markers(&row.content);
+        }
+    }
+    cleaned
+}
+
 /// Remove the synthetic summary prompt(s) the max-iteration exit appended
 /// after the current turn's user row. That prompt is loop scaffolding, not
 /// something the sender said. Left in place, it is the last user-role row of
@@ -9868,16 +9882,71 @@ async fn process_channel_message_with_ingress(
             return;
         }
     }
+    let mut media_lifetime = None;
+    if let Some(receipt) = &receipt
+        && is_telegram_account_namespace(&msg.channel)
+    {
+        use zeroclaw_api::channel::DeferredMediaStatus;
+        match receipt.channel.inbound_media_status(&receipt.message).await {
+            DeferredMediaStatus::None => {}
+            DeferredMediaStatus::PhotoReady => {
+                // The existing hook saw caption text only. Do not route bytes
+                // around an installed content filter or a non-vision provider.
+                if ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
+                    || !ctx.media_pipeline.enabled
+                    || !ctx.media_pipeline.describe_images
+                    || !ctx.model_provider.supports_vision()
+                {
+                    receipt.control_returned("deferred_media_unavailable").await;
+                    return;
+                }
+                let Ok((attachment, lifetime)) = receipt
+                    .channel
+                    .materialize_inbound_media(&receipt.message, cancellation_token.clone())
+                    .await
+                else {
+                    receipt.control_returned("deferred_media_unavailable").await;
+                    return;
+                };
+                if cancellation_token.is_cancelled()
+                    || lifetime.is_cancelled()
+                    || receipt.channel.inbound_media_status(&receipt.message).await
+                        != DeferredMediaStatus::PhotoReady
+                {
+                    receipt.control_returned("deferred_media_denied").await;
+                    return;
+                }
+                msg.attachments.push(attachment);
+                media_lifetime = Some(lifetime);
+            }
+            DeferredMediaStatus::Blocked => {
+                receipt.control_returned("deferred_media_denied").await;
+                return;
+            }
+        }
+    }
     let cancelled = cancellation_token.clone();
-    process_channel_message_with_delivery_id_inner(
+    let inner = process_channel_message_with_delivery_id_inner(
         ctx,
         msg,
         cancellation_token,
         delivery_message_id,
         inbound_content,
         turn_lease,
-    )
-    .await;
+    );
+    if let Some(lifetime) = media_lifetime {
+        tokio::pin!(inner);
+        tokio::select! {
+            biased;
+            _ = lifetime.cancelled() => {
+                cancelled.cancel();
+                inner.await;
+            }
+            _ = &mut inner => {}
+        }
+    } else {
+        inner.await;
+    }
     if !cancelled.is_cancelled()
         && let Some(receipt) = receipt
         && let Err(error) = receipt.channel.inbound_returned(&receipt.message).await
@@ -11562,8 +11631,15 @@ async fn process_channel_message_body(
     // Preserve the dated user turn verbatim before the LLM call so interrupted
     // requests keep the same temporal context as CLI turns. History stores the
     // full content for every marker type so a later turn can re-load it.
-    let timestamped_content =
+    let provider_timestamped_content =
         timestamped_channel_user_history_content(&msg, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
+    // Private account photo bytes are for this turn only, not durable history.
+    let private_photo = is_telegram_account_namespace(&msg.channel) && !msg.attachments.is_empty();
+    let timestamped_content = if private_photo {
+        strip_inline_data_image_markers(&provider_timestamped_content)
+    } else {
+        provider_timestamped_content.clone()
+    };
     // The returned snapshot is exactly what this turn's own append produced
     // (including any race with a concurrent same-sender worker still in
     // flight), taken under the same lock as the append itself. A separate,
@@ -11611,6 +11687,16 @@ async fn process_channel_message_body(
     // re-inflate from disk inline base64 is dropped to keep history
     // within the context budget
     collapse_inline_image_payloads(&mut prior_turns);
+    if private_photo {
+        let Some(last) = prior_turns
+            .last_mut()
+            .filter(|m| m.role == "user" && m.content == timestamped_content)
+        else {
+            rollback_orphan_user_turn(ctx.as_ref(), &history_key, &timestamped_content);
+            return;
+        };
+        last.content = provider_timestamped_content;
+    }
 
     let is_group_chat = is_group_reply_target(&msg.reply_target);
     let mut memory_sessions: Vec<Option<String>> = sender_memory_session_ids(&msg, &history_key)
@@ -11851,7 +11937,11 @@ async fn process_channel_message_body(
         let raw_content = last_turn.content.clone();
         last_turn.content = compose_outgoing_user_turn_with_context(&preamble, &raw_content);
         outgoing_user_turn_composed_content = Some(last_turn.content.clone());
-        outgoing_user_turn_raw_content = Some(raw_content);
+        outgoing_user_turn_raw_content = Some(if private_photo {
+            timestamped_content.clone()
+        } else {
+            raw_content
+        });
     }
 
     let matrix_single_message_streaming =
@@ -12866,20 +12956,36 @@ async fn process_channel_message_body(
     // Attribute the closing event to the final route and attach aggregate
     // usage. Explicit completion records the normal duration; the guard's
     // `Drop` path supplies the same matched end on panic or early unwind.
+    let retained_history = channel_history_before_turn_delta(
+        &history,
+        &completed_turn_messages,
+        channel_injected_memory_preamble.as_ref(),
+    );
+    let clean_private_history = private_photo.then(|| {
+        redact_private_photo_history(
+            retained_history,
+            outgoing_user_turn_raw_content.as_deref(),
+            outgoing_user_turn_composed_content.as_deref(),
+        )
+    });
     let mut history_resync_failed = resync_history_after_trim_or_evict_cache(
         ctx.as_ref(),
         &history_key,
-        channel_history_before_turn_delta(
-            &history,
-            &completed_turn_messages,
-            channel_injected_memory_preamble.as_ref(),
-        ),
+        clean_private_history.as_deref().unwrap_or(retained_history),
         history_has_trim_breadcrumb,
         crumb_present_before_loop,
         prior_turns_len_before_loop,
         &known_prefix,
-        outgoing_user_turn_raw_content.as_deref(),
-        outgoing_user_turn_composed_content.as_deref(),
+        if private_photo {
+            None
+        } else {
+            outgoing_user_turn_raw_content.as_deref()
+        },
+        if private_photo {
+            None
+        } else {
+            outgoing_user_turn_composed_content.as_deref()
+        },
     );
 
     let turn_usage = cost_tracking_context

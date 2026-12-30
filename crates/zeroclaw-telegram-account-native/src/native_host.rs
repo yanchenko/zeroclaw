@@ -91,8 +91,20 @@ impl NativeAccountHost {
         enrollment: AccountEnrollment,
         receipt_db: PathBuf,
     ) -> Result<Self> {
+        Self::open_with_photo_ingress(alias, agent, enrollment, receipt_db, false).await
+    }
+
+    /// Trusted, explicit photo opt-in; freshly confirmed Chat consent is still required.
+    pub async fn open_with_photo_ingress(
+        alias: String,
+        agent: String,
+        enrollment: AccountEnrollment,
+        receipt_db: PathBuf,
+        photos: bool,
+    ) -> Result<Self> {
         let (channel, outbound) =
-            TelegramAccountChannel::open(alias, enrollment, receipt_db).await?;
+            TelegramAccountChannel::open_with_photo_ingress(alias, enrollment, receipt_db, photos)
+                .await?;
         let channel = Arc::new(channel);
         let registration = NativeAccountRegistration::new(channel.clone(), agent).await?;
         Ok(Self {

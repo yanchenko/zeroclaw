@@ -35,9 +35,24 @@ ordinary private text, the Unicode representation of regular emoji, and
 metadata-only regular stickers (static, TGS animation, or WebM video).
 The sticker's format and associated emoji reach the agent; artwork, file
 identifiers, sticker-set names, and premium animation bytes do not. It does
-not download or visually interpret stickers. No outbound sticker, file,
-sound, attachment, group, voice, media, draft, QR, credential persistence,
-or arbitrary RPC is provided.
+not download or visually interpret stickers. A trusted local caller may
+separately opt in to static photo ingress using
+`NativeAccountHost::open_with_photo_ingress`. The default host remains
+text/sticker-only. Photo media is unavailable unless the exact receipt is
+admitted and runtime-bound, Chat consent is current, the current media
+pipeline describes images and its primary provider supports vision.
+The owner selects a bounded ordinary JPEG variant (at most 2 MiB and
+2048 pixels per side); spoiler, secret, animated, sticker-bearing,
+forwarded, album, and unsupported variants are rejected. The sole
+native owner verifies correlated DownloadFile and ReadFilePart replies,
+without accepting a remote or native filesystem path. Revocation stops
+unclaimed work and prevents projecting or delivering late results; no
+retry or automatic fallback is added. ZeroClaw does not retain the
+photo's inline bytes in its conversation history. TDLib manages its
+own local cache independently.
+
+No outbound sticker, file, sound, attachment, group, voice, other media,
+draft, QR, credential persistence, or arbitrary RPC is provided.
 
 One final reply can claim one exact actor receipt. Outbound text is a literal
 typed SendMessage with link previews disabled. The native owner starts

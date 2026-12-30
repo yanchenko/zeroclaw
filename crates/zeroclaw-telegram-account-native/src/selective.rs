@@ -7,8 +7,9 @@ use tdlib_native::{
     native::{ClientId, ProjectedUpdate},
 };
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES, SelectiveReceiveWindow,
-    SelectiveTextReceipt, TelegramAccountChannel, TextUpdate,
+    AccountEnrollment, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES, PhotoDescriptor,
+    SelectivePhotoReceipt, SelectiveReceiveWindow, SelectiveTextReceipt, TelegramAccountChannel,
+    TextUpdate,
 };
 use zeroclaw_channels::telegram_sticker::{StickerFormat, is_bounded_emoji};
 /// Required scalar facts have no serde defaults. Unknown/forbidden object
@@ -78,11 +79,22 @@ struct ContentMeta {
     caption: Option<FormattedMeta>,
     voice_note: Option<IgnoredAny>,
     audio: Option<IgnoredAny>,
-    photo: Option<IgnoredAny>,
+    photo: Option<PhotoHeaderMeta>,
+    video: Option<IgnoredAny>,
+    has_spoiler: Option<bool>,
+    is_secret: Option<bool>,
     sticker: Option<StickerMeta>,
     is_premium: Option<bool>,
     link_preview: Option<IgnoredAny>,
     link_preview_options: Option<IgnoredAny>,
+}
+#[derive(Deserialize)]
+struct PhotoHeaderMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    has_stickers: bool,
+    #[serde(rename = "sizes")]
+    _sizes_presence: IgnoredAny,
 }
 #[derive(Deserialize)]
 struct StickerMeta {
@@ -141,6 +153,7 @@ enum TextKind {
     Plain,
     RegularEmoji,
     Sticker(StickerFormat),
+    Photo,
 }
 #[derive(Clone, Copy)]
 struct MessageHeader {
@@ -254,71 +267,108 @@ impl Envelope {
             m.reply_markup.is_none(),
             "account message predicate reply_markup"
         );
-        let kind = match m.content.kind.as_str() {
-            "messageText" => {
-                let text = m.content.text.as_ref().ok_or_else(|| {
-                    anyhow::Error::msg("account message predicate formatted_kind")
-                })?;
-                ensure!(
-                    text.kind == "formattedText",
-                    "account message predicate formatted_kind"
-                );
-                ensure!(
-                    text.entities.is_empty(),
-                    "account message predicate entities"
-                );
-                ensure!(
-                    m.content.animated_emoji.is_none()
-                        && m.content.emoji.is_none()
-                        && m.content.caption.is_none()
-                        && m.content.voice_note.is_none()
-                        && m.content.photo.is_none()
-                        && m.content.audio.is_none()
-                        && m.content.sticker.is_none()
-                        && m.content.is_premium.is_none(),
-                    "account message predicate content_kind"
-                );
-                TextKind::Plain
-            }
-            "messageAnimatedEmoji" => {
-                let animation =
-                    m.content.animated_emoji.as_ref().ok_or_else(|| {
+        let kind =
+            match m.content.kind.as_str() {
+                "messageText" => {
+                    let text = m.content.text.as_ref().ok_or_else(|| {
+                        anyhow::Error::msg("account message predicate formatted_kind")
+                    })?;
+                    ensure!(
+                        text.kind == "formattedText",
+                        "account message predicate formatted_kind"
+                    );
+                    ensure!(
+                        text.entities.is_empty(),
+                        "account message predicate entities"
+                    );
+                    ensure!(
+                        m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.video.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account message predicate content_kind"
+                    );
+                    TextKind::Plain
+                }
+                "messageAnimatedEmoji" => {
+                    let animation = m.content.animated_emoji.as_ref().ok_or_else(|| {
                         anyhow::Error::msg("account message predicate regular_emoji")
                     })?;
-                ensure!(
-                    animation.kind == "animatedEmoji"
-                        && animation.is_regular_emoji
-                        && m.content.emoji.is_some()
-                        && m.content.text.is_none()
-                        && m.content.caption.is_none()
-                        && m.content.voice_note.is_none()
-                        && m.content.photo.is_none()
-                        && m.content.audio.is_none()
-                        && m.content.sticker.is_none()
-                        && m.content.is_premium.is_none(),
-                    "account message predicate regular_emoji"
-                );
-                TextKind::RegularEmoji
-            }
-            "messageSticker" => {
-                ensure!(
-                    m.content.is_premium.is_some()
-                        && m.content.text.is_none()
-                        && m.content.animated_emoji.is_none()
-                        && m.content.emoji.is_none()
-                        && m.content.caption.is_none()
-                        && m.content.voice_note.is_none()
-                        && m.content.photo.is_none()
-                        && m.content.audio.is_none(),
-                    "account message predicate content_kind"
-                );
-                let sticker = m.content.sticker.as_ref().ok_or_else(|| {
-                    anyhow::Error::msg("account sticker metadata missing")
-                })?;
-                TextKind::Sticker(sticker.format()?)
-            }
-            _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
-        };
+                    ensure!(
+                        animation.kind == "animatedEmoji"
+                            && animation.is_regular_emoji
+                            && m.content.emoji.is_some()
+                            && m.content.text.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.video.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account message predicate regular_emoji"
+                    );
+                    TextKind::RegularEmoji
+                }
+                "messagePhoto" => {
+                    let caption = m
+                        .content
+                        .caption
+                        .as_ref()
+                        .ok_or_else(|| anyhow::Error::msg("account photo caption missing"))?;
+                    ensure!(
+                        caption.kind == "formattedText"
+                            && caption.entities.is_empty()
+                            && m.content
+                                .photo
+                                .as_ref()
+                                .is_some_and(|photo| photo.kind == "photo" && !photo.has_stickers)
+                            && m.content.has_spoiler == Some(false)
+                            && m.content.is_secret == Some(false)
+                            && m.content.video.is_none()
+                            && m.content.text.is_none()
+                            && m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account photo metadata denied"
+                    );
+                    TextKind::Photo
+                }
+                "messageSticker" => {
+                    ensure!(
+                        m.content.is_premium.is_some()
+                            && m.content.text.is_none()
+                            && m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.video.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none()
+                            && m.content.audio.is_none(),
+                        "account message predicate content_kind"
+                    );
+                    let sticker =
+                        m.content.sticker.as_ref().ok_or_else(|| {
+                            anyhow::Error::msg("account sticker metadata missing")
+                        })?;
+                    TextKind::Sticker(sticker.format()?)
+                }
+                _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
+            };
         ensure!(
             m.content.link_preview.is_none(),
             "account message predicate link_preview"
@@ -348,6 +398,7 @@ impl MessageHeader {
         Ok(())
     }
     fn into_text(self, enrolled: AccountEnrollment, body: String) -> Result<TextUpdate> {
+        ensure!(self.kind != TextKind::Photo, "photo is not text");
         let body = if let TextKind::Sticker(format) = self.kind {
             format
                 .describe(Some(&body))
@@ -363,10 +414,7 @@ impl MessageHeader {
             // The pinned TDLib schema identifies a regular emoji (not custom)
             // and supplies its corresponding Unicode string. Keep only that
             // small text representation; no sticker, sound, or file fetch.
-            ensure!(
-                is_bounded_emoji(&body),
-                "account regular emoji text denied"
-            );
+            ensure!(is_bounded_emoji(&body), "account regular emoji text denied");
         }
         Ok(TextUpdate {
             chat_id: enrolled.owner_chat_id,
@@ -426,26 +474,147 @@ struct StickerBody {
     emoji: String,
 }
 
+#[derive(Deserialize)]
+struct PhotoEnvelope {
+    message: PhotoMessage,
+}
+#[derive(Deserialize)]
+struct PhotoMessage {
+    content: PhotoContent,
+}
+#[derive(Deserialize)]
+struct PhotoContent {
+    #[serde(rename = "@type")]
+    kind: String,
+    photo: PhotoMeta,
+    video: Option<IgnoredAny>,
+    caption: CaptionBody,
+    has_spoiler: bool,
+    is_secret: bool,
+}
+#[derive(Deserialize)]
+struct CaptionBody {
+    #[serde(rename = "@type")]
+    kind: String,
+    text: String,
+    entities: Vec<IgnoredAny>,
+}
+#[derive(Deserialize)]
+struct PhotoMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    has_stickers: bool,
+    sizes: Vec<Option<PhotoSize>>,
+}
+#[derive(Deserialize)]
+struct PhotoSize {
+    #[serde(rename = "@type")]
+    kind: String,
+    photo: PhotoFile,
+    width: i32,
+    height: i32,
+}
+#[derive(Deserialize)]
+struct PhotoFile {
+    #[serde(rename = "@type")]
+    kind: String,
+    id: i32,
+    size: Int53,
+    expected_size: Int53,
+}
+impl PhotoContent {
+    fn descriptor(self) -> Result<(PhotoDescriptor, String)> {
+        ensure!(
+            self.kind == "messagePhoto"
+                && self.photo.kind == "photo"
+                && !self.has_spoiler
+                && !self.is_secret
+                && self.video.is_none()
+                && !self.photo.has_stickers
+                && !self.photo.sizes.is_empty()
+                && self.photo.sizes.len() <= 16
+                && self.caption.kind == "formattedText"
+                && self.caption.entities.is_empty()
+                && self.caption.text.len() <= MAX_ACCOUNT_TEXT_BYTES,
+            "account photo descriptor denied"
+        );
+        let descriptor = self
+            .photo
+            .sizes
+            .into_iter()
+            .flatten()
+            .filter(|s| s.kind == "photoSize" && s.photo.kind == "file")
+            .filter_map(|s| {
+                PhotoDescriptor::new(
+                    s.photo.id,
+                    s.photo.size.get(),
+                    s.photo.expected_size.get(),
+                    s.width,
+                    s.height,
+                )
+                .ok()
+                .map(|d| {
+                    (
+                        (
+                            i64::from(s.width) * i64::from(s.height),
+                            s.width,
+                            s.height,
+                            -i64::from(s.photo.id),
+                        ),
+                        d,
+                    )
+                })
+            })
+            .max_by_key(|(key, _)| *key)
+            .map(|(_, d)| d)
+            .ok_or_else(|| anyhow::Error::msg("account photo no bounded variant"))?;
+        Ok((descriptor, self.caption.text))
+    }
+}
+
+pub(super) enum ProjectedInbound {
+    Text(SelectiveTextReceipt, TextUpdate),
+    Photo(SelectivePhotoReceipt, PhotoDescriptor, String),
+}
+
 trait ProjectionSource {
     fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader>;
     fn body(&self, kind: TextKind) -> Result<String>;
+    fn photo(&self) -> Result<(PhotoDescriptor, String)>;
 }
-fn capture_actor_text<S: ProjectionSource>(
+fn capture_actor_message<S: ProjectionSource>(
     source: &S,
-    channel: &zeroclaw_channels::telegram_account::TelegramAccountChannel,
-    window: zeroclaw_channels::telegram_account::SelectiveReceiveWindow,
+    channel: &TelegramAccountChannel,
+    window: SelectiveReceiveWindow,
     now_secs: u64,
-) -> Result<(
-    zeroclaw_channels::telegram_account::SelectiveTextReceipt,
-    TextUpdate,
-)> {
+) -> Result<ProjectedInbound> {
     let enrolled = window.enrollment();
     let header = source.header(enrolled, now_secs)?;
+    if header.kind == TextKind::Photo {
+        let receipt =
+            channel.capture_selective_photo(window, header.message_id, header.sent_at_secs)?;
+        receipt.check_projection_deadline()?;
+        // Same borrowed update and receive window; never project a file or caption before capture.
+        let (descriptor, caption) = source.photo()?;
+        return Ok(ProjectedInbound::Photo(receipt, descriptor, caption));
+    }
     let receipt =
         channel.capture_selective_receive(window, header.message_id, header.sent_at_secs)?;
     receipt.check_projection_deadline()?;
     let text = header.into_text(enrolled, source.body(header.kind)?)?;
-    Ok((receipt, text))
+    Ok(ProjectedInbound::Text(receipt, text))
+}
+#[cfg(all(test, unix))]
+fn capture_actor_text<S: ProjectionSource>(
+    source: &S,
+    channel: &TelegramAccountChannel,
+    window: SelectiveReceiveWindow,
+    now_secs: u64,
+) -> Result<(SelectiveTextReceipt, TextUpdate)> {
+    match capture_actor_message(source, channel, window, now_secs)? {
+        ProjectedInbound::Text(receipt, text) => Ok((receipt, text)),
+        ProjectedInbound::Photo(..) => anyhow::bail!("photo is not text"),
+    }
 }
 impl ProjectionSource for ProjectedUpdate<'_> {
     fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
@@ -464,8 +633,16 @@ impl ProjectionSource for ProjectedUpdate<'_> {
             TextKind::Sticker(_) => self
                 .project::<StickerEnvelope>()
                 .map(|body| body.message.content.sticker.emoji),
+            TextKind::Photo => anyhow::bail!("photo is not text"),
         }
         .map_err(|_| anyhow::Error::msg("account native body malformed"))
+    }
+    fn photo(&self) -> Result<(PhotoDescriptor, String)> {
+        self.project::<PhotoEnvelope>()
+            .map_err(|_| anyhow::Error::msg("account photo body malformed"))?
+            .message
+            .content
+            .descriptor()
     }
 }
 /// Call only within the same borrowed native receive callback, on the
@@ -473,19 +650,19 @@ impl ProjectionSource for ProjectedUpdate<'_> {
 /// authorization updates before requesting another window; this routine
 /// is not itself a receive loop. The exact ClientId must be independently
 /// correlated by that owner with the verified account enrollment.
-pub(super) fn capture_projected_text(
+pub(super) fn capture_projected_message(
     channel: &TelegramAccountChannel,
     window: SelectiveReceiveWindow,
     expected_client: ClientId,
     actual_client: ClientId,
     update: &ProjectedUpdate<'_>,
-) -> Result<(SelectiveTextReceipt, TextUpdate)> {
+) -> Result<ProjectedInbound> {
     ensure!(
         actual_client == expected_client && update.kind() == "updateNewMessage",
         "account native receive client/update denied"
     );
     let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    capture_actor_text(update, channel, window, now_secs)
+    capture_actor_message(update, channel, window, now_secs)
 }
 
 #[cfg(all(test, unix))]
@@ -527,8 +704,17 @@ impl ProjectionSource for RawFixture<'_> {
                 .map(|body| body.message.content.emoji),
             TextKind::Sticker(_) => serde_json::from_str::<StickerEnvelope>(self.wire)
                 .map(|body| body.message.content.sticker.emoji),
+            TextKind::Photo => anyhow::bail!("photo is not text"),
         }
         .map_err(|_| anyhow::Error::msg("fixture body malformed"))
+    }
+    fn photo(&self) -> Result<(PhotoDescriptor, String)> {
+        self.body_calls.set(self.body_calls.get() + 1);
+        serde_json::from_str::<PhotoEnvelope>(self.wire)
+            .map_err(|_| anyhow::Error::msg("fixture photo malformed"))?
+            .message
+            .content
+            .descriptor()
     }
 }
 #[cfg(all(test, unix))]
@@ -551,6 +737,54 @@ mod tests {
     use super::*;
     use crate::test_support::{Actor, ENROLLMENT, now};
     use std::cell::Cell;
+
+    #[tokio::test]
+    async fn photo_projection_captures_only_enrolled_owner_and_bounded_static_variant() {
+        let actor = Actor::open_with_photos(true).await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let (receipt,descriptor,caption)=std::thread::spawn(move || {
+            let size=|id,bytes,width,height| serde_json::json!({"@type":"photoSize","width":width,"height":height,"photo":{"@type":"file","id":id,"size":bytes,"expected_size":bytes,"local":{"path":"/ignored"}}});
+            let mut raw=raw_fixture(now());
+            raw["message"]["content"]=serde_json::json!({
+                "@type":"messagePhoto","photo":{"@type":"photo","has_stickers":false,"sizes":[size(7,128,320,240),size(8,256,640,480),size(9,3_000_000,1280,960)]},
+                "video":null,"caption":{"@type":"formattedText","text":"what is this?","entities":[]},"has_spoiler":false,"is_secret":false
+            });
+            let mut wrong=raw.clone();
+            wrong["message"]["chat_id"]=43.into();
+            let wire=wrong.to_string();
+            let source=RawFixture { wire:&wire,body_calls:Cell::new(0) };
+            let window=channel.begin_selective_receive_for(epoch).unwrap();
+            assert!(capture_actor_message(&source,&channel,window,now()).is_err());
+            assert_eq!(source.body_calls.get(),0);
+            for flag in ["has_spoiler","is_secret"] {
+                let mut denied=raw.clone();
+                denied["message"]["content"][flag]=true.into();
+                let wire=denied.to_string();
+                let source=RawFixture {wire:&wire,body_calls:Cell::new(0)};
+                let window=channel.begin_selective_receive_for(epoch).unwrap();
+                assert!(capture_actor_message(&source,&channel,window,now()).is_err());
+            }
+            let wire=raw.to_string();
+            let source=RawFixture {wire:&wire,body_calls:Cell::new(0)};
+            let window=channel.begin_selective_receive_for(epoch).unwrap();
+            match capture_actor_message(&source,&channel,window,now()).unwrap() {
+                ProjectedInbound::Photo(receipt,descriptor,caption)=>(receipt,descriptor,caption),
+                _=>panic!("expected photo"),
+            }
+        }).join().unwrap();
+        assert_eq!(descriptor.file_id(), 8);
+        assert_eq!(caption, "what is this?");
+        actor.channel.revoke_native_chat_consent().await.unwrap();
+        assert!(
+            actor
+                .channel
+                .submit_selective_photo(receipt, descriptor, caption)
+                .await
+                .is_err()
+        );
+        actor.channel.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn owner_stickers_dispatch_metadata_without_projecting_file_or_bypassing_grant() {

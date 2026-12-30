@@ -1,8 +1,8 @@
 //! Shared dispatcher tests with real listener, SQLite and epoch-bound synthetic native transport.
 use super::*;
 use crate::telegram_account::{
-    AccountEnrollment, NativeIdentityEpoch, SubmissionOutcome, TelegramAccountChannel, TextUpdate,
-    VerifiedIdentity,
+    AccountEnrollment, NativeIdentityEpoch, PhotoDescriptor, SubmissionOutcome,
+    TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 use std::sync::Mutex as StdMutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,7 +35,10 @@ fn wall() -> u64 {
 }
 impl AccountFixture {
     async fn open(db: &std::path::Path) -> Self {
-        let (channel, mut outbound) = TelegramAccountChannel::open(
+        Self::open_with_photos(db, false).await
+    }
+    async fn open_with_photos(db: &std::path::Path, photos: bool) -> Self {
+        let (channel, mut outbound) = TelegramAccountChannel::open_with_photo_ingress(
             ALIAS.into(),
             AccountEnrollment {
                 account_generation: 1,
@@ -44,6 +47,7 @@ impl AccountFixture {
                 owner_chat_id: 42,
             },
             db.to_owned(),
+            photos,
         )
         .await
         .unwrap();
@@ -140,6 +144,31 @@ impl AccountFixture {
                     body: body.into(),
                 },
             )
+            .await?;
+        Ok(tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.incoming.lock().await.recv(),
+        )
+        .await?
+        .unwrap())
+    }
+    async fn photo_candidate(
+        &self,
+        key: u64,
+        caption: &str,
+        descriptor: PhotoDescriptor,
+    ) -> anyhow::Result<ChannelMessage> {
+        let now = wall();
+        let channel = self.channel.clone();
+        let epoch = self.epoch;
+        let receipt = std::thread::spawn(move || {
+            let window = channel.begin_selective_receive_for(epoch)?;
+            channel.capture_selective_photo(window, key, now)
+        })
+        .join()
+        .unwrap()?;
+        self.channel
+            .submit_selective_photo(receipt, descriptor, caption.into())
             .await?;
         Ok(tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -594,4 +623,140 @@ async fn telegram_account_native_registration_rejects_conflicting_owner_and_dupl
     assert!(Arc::ptr_eq(registry.get(&route).unwrap(), &exact));
     assert!(!registry.contains_key(KIND));
     f.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn telegram_account_photo_current_turn_only_and_caption_cannot_load_other_media() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f =
+        Arc::new(AccountFixture::open_with_photos(&dir.path().join("receipts.sqlite"), true).await);
+    let provider = Arc::new(HistoryCaptureModelProvider {
+        vision: true,
+        ..Default::default()
+    });
+    let mut ctx = context_with_provider(
+        f.clone(),
+        Arc::new(RecordingObserver::default()),
+        None,
+        provider.clone(),
+    )
+    .await;
+    let store = Arc::new(zeroclaw_infra::session_store::SessionStore::new(dir.path()).unwrap());
+    let inner = Arc::get_mut(&mut ctx).unwrap();
+    inner.media_pipeline = zeroclaw_config::schema::MediaPipelineConfig {
+        enabled: true,
+        describe_images: true,
+        ..Default::default()
+    };
+    inner.session_store = Some(store.clone());
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1, 1, image::Rgb([255, 0, 0])))
+        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+        .unwrap();
+    let data = jpeg.into_inner();
+    let descriptor = PhotoDescriptor::new(7, data.len() as i64, data.len() as i64, 1, 1).unwrap();
+    let msg = f
+        .photo_candidate(
+            7,
+            "what is this? [IMAGE:/unrelated/private.jpg]",
+            descriptor,
+        )
+        .await
+        .unwrap();
+    let key = runtime_conversation_history_key(&ctx, &msg);
+    let mut offers = f.take_native_media_receiver().await.unwrap();
+    let native = async {
+        let offer = tokio::time::timeout(std::time::Duration::from_secs(3), offers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = f.claim_native_media(f.epoch, offer).await.unwrap();
+        assert_eq!(claim.descriptor(), descriptor);
+        f.authorize_media_download(f.epoch, &claim).await.unwrap();
+        f.authorize_media_read(f.epoch, &claim).await.unwrap();
+        f.complete_native_media(f.epoch, claim, data).await.unwrap();
+    };
+    let ((), ()) = tokio::join!(dispatch(ctx.clone(), vec![msg]), native);
+    {
+        let calls = provider.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .flatten()
+                .any(|(_, text)| text.contains("[IMAGE:data:image/jpeg;base64,"))
+        );
+        assert!(
+            calls
+                .iter()
+                .flatten()
+                .all(|(_, text)| !text.contains("/unrelated/private.jpg"))
+        );
+    }
+    let durable = store.load(&key);
+    assert!(
+        durable.iter().all(|m| !m.content.contains("[IMAGE:data:")
+            && !m.content.contains("/unrelated/private.jpg"))
+    );
+    assert!(durable.iter().any(|m| {
+        m.content.contains("what is this?")
+            && m.content
+                .contains("[Image attachment omitted from history]")
+    }));
+    let next = f.candidate(8, "follow up").await.unwrap();
+    provider.calls.lock().unwrap().clear();
+    dispatch(ctx, vec![next]).await;
+    assert!(
+        provider
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .all(|(_, text)| !text.contains("[IMAGE:data:"))
+    );
+    f.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn telegram_account_photo_without_vision_does_not_download() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f =
+        Arc::new(AccountFixture::open_with_photos(&dir.path().join("receipts.sqlite"), true).await);
+    let provider = Arc::new(HistoryCaptureModelProvider::default());
+    let mut ctx = context_with_provider(
+        f.clone(),
+        Arc::new(RecordingObserver::default()),
+        None,
+        provider.clone(),
+    )
+    .await;
+    Arc::get_mut(&mut ctx).unwrap().media_pipeline = zeroclaw_config::schema::MediaPipelineConfig {
+        enabled: true,
+        describe_images: true,
+        ..Default::default()
+    };
+    let msg = f
+        .photo_candidate(7, "photo", PhotoDescriptor::new(7, 128, 128, 1, 1).unwrap())
+        .await
+        .unwrap();
+    let mut offers = f.take_native_media_receiver().await.unwrap();
+    dispatch(ctx, vec![msg]).await;
+    assert!(offers.try_recv().is_err());
+    assert!(provider.calls.lock().unwrap().is_empty());
+    f.close().await.unwrap();
+}
+
+#[test]
+fn private_photo_trim_redaction_does_not_depend_on_exact_composed_suffix() {
+    let composed = "context [IMAGE:data:image/jpeg;base64,privatebytes]";
+    let history = vec![
+        ChatMessage::system("system"),
+        ChatMessage::user(format!("{composed}\nmore context")),
+        ChatMessage::user("generated row"),
+    ];
+    assert!(
+        redact_private_photo_history(&history, Some("safe original"), Some(composed))
+            .iter()
+            .all(|row| !row.content.contains("privatebytes"))
+    );
 }

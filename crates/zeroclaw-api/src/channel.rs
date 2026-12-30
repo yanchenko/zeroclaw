@@ -5,6 +5,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::media::MediaAttachment;
 
+/// Receipt-specific deferred inbound media status, not a transport-wide grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredMediaStatus {
+    None,
+    PhotoReady,
+    Blocked,
+}
+
 /// Reserved `ChannelMessage.subject` prefix the git/forge channel uses to
 /// label SOP-ingress events. Routing is NOT keyed on this (see
 /// `ChannelMessage::internal_sop_event`); it exists so channels that fill
@@ -1172,6 +1180,20 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         _history_key: &str,
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Query deferred media only for the exact bound inbound receipt.
+    async fn inbound_media_status(&self, _message: &ChannelMessage) -> DeferredMediaStatus {
+        DeferredMediaStatus::None
+    }
+
+    /// Materialize a bound, current inbound media receipt once.
+    async fn materialize_inbound_media(
+        &self,
+        _message: &ChannelMessage,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<(MediaAttachment, tokio_util::sync::CancellationToken)> {
+        anyhow::bail!("deferred media unsupported")
     }
 
     /// Send a message through this channel

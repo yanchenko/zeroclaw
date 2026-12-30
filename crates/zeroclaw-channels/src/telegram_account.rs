@@ -15,7 +15,10 @@ use tokio::sync::{Mutex, mpsc as async_mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::{
     attribution::{Attributable, ChannelKind, Role},
-    channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage},
+    channel::{
+        Channel, ChannelConversationScope, ChannelMessage, DeferredMediaStatus, SendMessage,
+    },
+    media::MediaAttachment,
 };
 const KIND: &str = "telegram_account";
 const CAPACITY: usize = 8;
@@ -23,6 +26,107 @@ pub const MAX_ACCOUNT_TEXT_BYTES: usize = MAX_TEXT_BYTES;
 pub const MAX_ACCOUNT_EVENT_AGE_SECS: u64 = MAX_EVENT_AGE_SECS;
 const TTL: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_PHOTO_BYTES: u64 = 2 * 1024 * 1024;
+const MEDIA_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Only scalar TDLib metadata crosses the native projection boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhotoDescriptor {
+    file_id: i32,
+    limit: u64,
+}
+impl PhotoDescriptor {
+    pub fn new(file_id: i32, size: i64, expected: i64, width: i32, height: i32) -> Result<Self> {
+        ensure!(
+            file_id > 0
+                && size >= 0
+                && expected >= 0
+                && (1..=2048).contains(&width)
+                && (1..=2048).contains(&height),
+            "account photo metadata denied"
+        );
+        let limit = u64::try_from(if size > 0 { size } else { expected })?;
+        ensure!(
+            (1..=MAX_PHOTO_BYTES).contains(&limit)
+                && size as u64 <= MAX_PHOTO_BYTES
+                && expected as u64 <= MAX_PHOTO_BYTES,
+            "account photo size denied"
+        );
+        Ok(Self { file_id, limit })
+    }
+    pub fn file_id(self) -> i32 {
+        self.file_id
+    }
+    pub fn download_limit(self) -> u64 {
+        self.limit
+    }
+    fn attachment(self, data: Vec<u8>) -> Result<MediaAttachment> {
+        ensure!(
+            !data.is_empty()
+                && data.len() as u64 <= self.limit
+                && zeroclaw_api::media::image_mime_from_magic(&data) == Some("image/jpeg")
+                && crate::util::jpeg_dimensions(&data).is_some_and(|(w, h)| w <= 2048 && h <= 2048),
+            "account photo data denied"
+        );
+        Ok(MediaAttachment {
+            file_name: "photo.jpg".into(),
+            data,
+            mime_type: Some("image/jpeg".into()),
+            marker: None,
+        })
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaStage {
+    Ready,
+    Queued,
+    Claimed,
+    Download,
+    Read,
+    Done,
+}
+struct ActiveMedia {
+    descriptor: PhotoDescriptor,
+    stage: MediaStage,
+    lifetime: CancellationToken,
+}
+impl Drop for ActiveMedia {
+    fn drop(&mut self) {
+        self.lifetime.cancel();
+    }
+}
+#[derive(Clone)]
+struct MediaKey {
+    id: String,
+    captured: Authority,
+    descriptor: PhotoDescriptor,
+    deadline: Instant,
+    cancel: CancellationToken,
+    lifetime: CancellationToken,
+}
+impl MediaKey {
+    fn expired(&self) -> bool {
+        self.cancel.is_cancelled()
+            || self.lifetime.is_cancelled()
+            || Instant::now() >= self.deadline
+    }
+}
+pub struct DeferredMediaOffer {
+    key: MediaKey,
+    completion: oneshot::Sender<MediaAttachment>,
+}
+pub struct ClaimedDeferredMedia {
+    key: MediaKey,
+    completion: oneshot::Sender<MediaAttachment>,
+}
+impl ClaimedDeferredMedia {
+    pub fn descriptor(&self) -> PhotoDescriptor {
+        self.key.descriptor
+    }
+    pub fn cancelled_or_expired(&self) -> bool {
+        self.key.expired() || self.completion.is_closed()
+    }
+}
 
 /// Persistent local enrollment. IDs must come from explicit enrollment, not a
 /// remotely supplied message, username or inference.
@@ -76,6 +180,13 @@ impl SelectiveReceiveWindow {
     }
 }
 /// Move-only admission metadata; never a transferable native client handle.
+pub struct SelectivePhotoReceipt(SelectiveTextReceipt);
+impl SelectivePhotoReceipt {
+    pub fn check_projection_deadline(&self) -> Result<()> {
+        self.0.check_projection_deadline()
+    }
+}
+
 pub struct SelectiveTextReceipt {
     window: SelectiveReceiveWindow,
     message_id: u64,
@@ -165,12 +276,14 @@ impl ClaimedOutboundText {
     }
 }
 struct Pending {
+    photo: Option<PhotoDescriptor>,
     captured: Authority,
     meta: MessageMeta,
     original: ChannelMessage,
     deadline: Instant,
 }
 struct Active {
+    media: Option<ActiveMedia>,
     captured: Authority,
     original: ChannelMessage,
     deadline: Instant,
@@ -274,6 +387,39 @@ impl State {
         } else {
             self.selective_grant = None;
         }
+        Ok(())
+    }
+    fn media_current(&self, key: &MediaKey, epoch: NativeIdentityEpoch, stage: MediaStage) -> bool {
+        !key.expired()
+            && self.gate.same_identity_epoch(epoch.0)
+            && self.gate.check_chat(key.captured).is_ok()
+            && self.active.get(&key.id).is_some_and(|a| {
+                a.bound
+                    && !a.sent
+                    && a.captured == key.captured
+                    && a.media
+                        .as_ref()
+                        .is_some_and(|m| m.descriptor == key.descriptor && m.stage == stage)
+            })
+    }
+    fn advance_media(
+        &mut self,
+        key: &MediaKey,
+        epoch: NativeIdentityEpoch,
+        from: MediaStage,
+        to: MediaStage,
+    ) -> Result<()> {
+        self.expire(Instant::now());
+        ensure!(
+            self.media_current(key, epoch, from),
+            "account media receipt denied"
+        );
+        let media = self
+            .active
+            .get_mut(&key.id)
+            .and_then(|a| a.media.as_mut())
+            .ok_or_else(|| anyhow::Error::msg("account media receipt absent"))?;
+        media.stage = to;
         Ok(())
     }
     fn expire(&mut self, now: Instant) {
@@ -542,6 +688,9 @@ pub struct TelegramAccountChannel {
     incoming_tx: async_mpsc::Sender<ChannelMessage>,
     incoming_rx: Mutex<Option<async_mpsc::Receiver<ChannelMessage>>>,
     outgoing_tx: async_mpsc::Sender<OutboundText>,
+    photos: bool,
+    media_tx: async_mpsc::Sender<DeferredMediaOffer>,
+    media_rx: Mutex<Option<async_mpsc::Receiver<DeferredMediaOffer>>>,
     listener_cancel: std::sync::Mutex<Option<CancellationToken>>,
 }
 impl TelegramAccountChannel {
@@ -550,11 +699,22 @@ impl TelegramAccountChannel {
         enrollment: AccountEnrollment,
         db: PathBuf,
     ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
+        Self::open_with_photo_ingress(alias, enrollment, db, false).await
+    }
+
+    /// Explicit trusted opt-in; not a model tool or an account-wide grant.
+    pub async fn open_with_photo_ingress(
+        alias: String,
+        enrollment: AccountEnrollment,
+        db: PathBuf,
+        photos: bool,
+    ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
         zeroclaw_config::helpers::validate_alias_key(&alias)
             .map_err(|_| anyhow::Error::msg("invalid account alias"))?;
         let worker = Worker::start(enrollment, alias.clone(), db).await?;
         let (incoming_tx, incoming_rx) = async_mpsc::channel(CAPACITY);
         let (outgoing_tx, outgoing_rx) = async_mpsc::channel(CAPACITY);
+        let (media_tx, media_rx) = async_mpsc::channel(CAPACITY);
         Ok((
             Self {
                 alias,
@@ -563,6 +723,9 @@ impl TelegramAccountChannel {
                 incoming_tx,
                 incoming_rx: Mutex::new(Some(incoming_rx)),
                 outgoing_tx,
+                photos,
+                media_tx,
+                media_rx: Mutex::new(Some(media_rx)),
                 listener_cancel: std::sync::Mutex::new(None),
             },
             outgoing_rx,
@@ -825,10 +988,56 @@ impl TelegramAccountChannel {
             })
         })
     }
+    pub fn capture_selective_photo(
+        &self,
+        window: SelectiveReceiveWindow,
+        message_id: u64,
+        sent_at_secs: u64,
+    ) -> Result<SelectivePhotoReceipt> {
+        ensure!(self.photos, "account photo ingress disabled");
+        self.capture_selective_receive(window, message_id, sent_at_secs)
+            .map(SelectivePhotoReceipt)
+    }
+    pub async fn submit_selective_photo(
+        &self,
+        receipt: SelectivePhotoReceipt,
+        descriptor: PhotoDescriptor,
+        caption: String,
+    ) -> Result<()> {
+        ensure!(
+            self.photos && caption.len() <= MAX_ACCOUNT_TEXT_BYTES,
+            "account photo caption denied"
+        );
+        let receipt = receipt.0;
+        let update = TextUpdate {
+            chat_id: receipt.window.enrollment.owner_chat_id,
+            sender_id: receipt.window.enrollment.owner_id,
+            message_id: receipt.message_id,
+            sent_at_secs: receipt.sent_at_secs,
+            ordinary_private_human: true,
+            safe_unforwarded_non_ephemeral: true,
+            body: if caption.trim().is_empty() {
+                "[Photo]".into()
+            } else {
+                caption
+            },
+        };
+        self.submit_selective(receipt, update, Some(descriptor))
+            .await
+    }
     pub async fn submit_selective_text(
         &self,
         receipt: SelectiveTextReceipt,
         update: TextUpdate,
+    ) -> Result<()> {
+        self.submit_selective(receipt, update, None).await
+    }
+
+    async fn submit_selective(
+        &self,
+        receipt: SelectiveTextReceipt,
+        update: TextUpdate,
+        photo: Option<PhotoDescriptor>,
     ) -> Result<()> {
         ensure!(
             update.message_id == receipt.message_id
@@ -887,6 +1096,7 @@ impl TelegramAccountChannel {
                 s.pending.insert(
                     id,
                     Pending {
+                        photo,
                         captured,
                         meta,
                         original: msg.clone(),
@@ -1084,6 +1294,84 @@ impl TelegramAccountChannel {
             }
         }
     }
+    pub async fn take_native_media_receiver(
+        &self,
+    ) -> Result<async_mpsc::Receiver<DeferredMediaOffer>> {
+        self.media_rx
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| anyhow::Error::msg("account media receiver already claimed"))
+    }
+    pub async fn claim_native_media(
+        &self,
+        epoch: NativeIdentityEpoch,
+        offer: DeferredMediaOffer,
+    ) -> Result<ClaimedDeferredMedia> {
+        ensure!(!offer.completion.is_closed(), "account media no recipient");
+        let key = offer.key.clone();
+        self.worker
+            .call(move |s| s.advance_media(&key, epoch, MediaStage::Queued, MediaStage::Claimed))
+            .await?;
+        Ok(ClaimedDeferredMedia {
+            key: offer.key,
+            completion: offer.completion,
+        })
+    }
+    pub async fn authorize_media_download(
+        &self,
+        epoch: NativeIdentityEpoch,
+        claim: &ClaimedDeferredMedia,
+    ) -> Result<()> {
+        ensure!(!claim.cancelled_or_expired(), "account media cancelled");
+        let key = claim.key.clone();
+        self.worker
+            .call(move |s| s.advance_media(&key, epoch, MediaStage::Claimed, MediaStage::Download))
+            .await
+    }
+    pub async fn authorize_media_read(
+        &self,
+        epoch: NativeIdentityEpoch,
+        claim: &ClaimedDeferredMedia,
+    ) -> Result<()> {
+        ensure!(!claim.cancelled_or_expired(), "account media cancelled");
+        let key = claim.key.clone();
+        self.worker
+            .call(move |s| s.advance_media(&key, epoch, MediaStage::Download, MediaStage::Read))
+            .await
+    }
+    pub fn native_media_read_current(
+        &self,
+        epoch: NativeIdentityEpoch,
+        claim: &ClaimedDeferredMedia,
+    ) -> Result<bool> {
+        if claim.cancelled_or_expired() {
+            return Ok(false);
+        }
+        let key = claim.key.clone();
+        let deadline = key.deadline.min(Instant::now() + COMMAND_TIMEOUT);
+        self.worker.call_native(deadline, move |s| {
+            Ok(s.media_current(&key, epoch, MediaStage::Read))
+        })
+    }
+    pub async fn complete_native_media(
+        &self,
+        epoch: NativeIdentityEpoch,
+        claim: ClaimedDeferredMedia,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        ensure!(!claim.cancelled_or_expired(), "account media cancelled");
+        let attachment = claim.key.descriptor.attachment(data)?;
+        let key = claim.key.clone();
+        self.worker
+            .call(move |s| s.advance_media(&key, epoch, MediaStage::Read, MediaStage::Done))
+            .await?;
+        ensure!(!claim.cancelled_or_expired(), "account media cancelled");
+        claim
+            .completion
+            .send(attachment)
+            .map_err(|_| anyhow::Error::msg("account media receiver lost"))
+    }
     pub async fn close(&self) -> Result<()> {
         self.worker.close().await
     }
@@ -1212,6 +1500,11 @@ impl Channel for TelegramAccountChannel {
                 s.active.insert(
                     msg.id,
                     Active {
+                        media: p.photo.map(|descriptor| ActiveMedia {
+                            descriptor,
+                            stage: MediaStage::Ready,
+                            lifetime: CancellationToken::new(),
+                        }),
                         captured: p.captured,
                         original,
                         deadline: p.deadline,
@@ -1239,6 +1532,99 @@ impl Channel for TelegramAccountChannel {
             })
             .await
     }
+    async fn inbound_media_status(&self, msg: &ChannelMessage) -> DeferredMediaStatus {
+        if !self.photos {
+            return DeferredMediaStatus::None;
+        }
+        let msg = msg.clone();
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let Some(a) = s.active.get(&msg.id) else {
+                    return Ok(DeferredMediaStatus::Blocked);
+                };
+                if !a.bound
+                    || !projection_matches(&a.original, &msg)
+                    || s.gate.check_chat(a.captured).is_err()
+                {
+                    return Ok(DeferredMediaStatus::Blocked);
+                }
+                Ok(match &a.media {
+                    None => DeferredMediaStatus::None,
+                    Some(m)
+                        if matches!(m.stage, MediaStage::Ready | MediaStage::Done) && !a.sent =>
+                    {
+                        DeferredMediaStatus::PhotoReady
+                    }
+                    Some(_) => DeferredMediaStatus::Blocked,
+                })
+            })
+            .await
+            .unwrap_or(DeferredMediaStatus::Blocked)
+    }
+
+    async fn materialize_inbound_media(
+        &self,
+        msg: &ChannelMessage,
+        cancel: CancellationToken,
+    ) -> Result<(MediaAttachment, CancellationToken)> {
+        ensure!(
+            self.photos && !cancel.is_cancelled(),
+            "account media disabled or cancelled"
+        );
+        let msg = msg.clone();
+        let cancel_key = cancel.clone();
+        let key = self
+            .worker
+            .call(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                let a = s
+                    .active
+                    .get_mut(&msg.id)
+                    .ok_or_else(|| anyhow::Error::msg("account media receipt absent"))?;
+                ensure!(
+                    a.bound
+                        && !a.sent
+                        && projection_matches(&a.original, &msg)
+                        && s.gate.check_chat(a.captured).is_ok(),
+                    "account media receipt denied"
+                );
+                let m = a
+                    .media
+                    .as_mut()
+                    .ok_or_else(|| anyhow::Error::msg("account media descriptor absent"))?;
+                ensure!(
+                    m.stage == MediaStage::Ready,
+                    "account media already consumed"
+                );
+                m.stage = MediaStage::Queued;
+                Ok(MediaKey {
+                    id: msg.id,
+                    captured: a.captured,
+                    descriptor: m.descriptor,
+                    deadline: a.deadline.min(now + MEDIA_TIMEOUT),
+                    cancel: cancel_key,
+                    lifetime: m.lifetime.clone(),
+                })
+            })
+            .await?;
+        let deadline = key.deadline;
+        let lifetime = key.lifetime.clone();
+        let (completion, rx) = oneshot::channel();
+        self.media_tx
+            .try_send(DeferredMediaOffer { key, completion })
+            .map_err(|_| anyhow::Error::msg("account media queue unavailable"))?;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => anyhow::bail!("account media cancelled"),
+            _ = lifetime.cancelled() => anyhow::bail!("account media revoked"),
+            _ = self.worker.stop.cancelled() => anyhow::bail!("account media actor closed"),
+            result = tokio::time::timeout_at(deadline.into(), rx) =>
+                result.ok().and_then(|r| r.ok()).map(|data| (data, lifetime.clone())).ok_or_else(|| anyhow::Error::msg("account media unavailable")),
+        }
+    }
+
     async fn inbound_runtime_bound(
         &self,
         msg: &ChannelMessage,
@@ -1388,9 +1774,25 @@ mod tests {
         async_mpsc::Receiver<OutboundText>,
         NativeIdentityEpoch,
     ) {
-        let (channel, outbound) = TelegramAccountChannel::open("private".into(), ENROLLMENT, db)
-            .await
-            .unwrap();
+        enrolled_with_photo_ingress(db, false).await
+    }
+
+    async fn enrolled_with_photo_ingress(
+        db: PathBuf,
+        photos: bool,
+    ) -> (
+        Arc<TelegramAccountChannel>,
+        async_mpsc::Receiver<OutboundText>,
+        NativeIdentityEpoch,
+    ) {
+        let (channel, outbound) = TelegramAccountChannel::open_with_photo_ingress(
+            "private".into(),
+            ENROLLMENT,
+            db,
+            photos,
+        )
+        .await
+        .unwrap();
         channel.claim_native_registration().await.unwrap();
         channel
             .bind_owner_route("agent".into(), "history".into())
@@ -1501,70 +1903,94 @@ mod tests {
 
     #[tokio::test]
     async fn photo_materialization_requires_exact_bound_receipt_and_revocation_retires_it() {
-        use zeroclaw_api::channel::DeferredMediaStatus;
-        let dir = private_test_dir();
-        let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
-        let (tx, mut inbound) = async_mpsc::channel(1);
-        let worker = channel.clone();
-        let listener = ::zeroclaw_spawn::spawn!(async move { worker.listen(tx).await });
-        let mut offers = channel.take_native_media_receiver().await.unwrap();
-        let now = unix_now().unwrap();
-        let worker = channel.clone();
-        let receipt = std::thread::spawn(move || {
-            let window = worker.begin_selective_receive_for(epoch)?;
-            worker.capture_selective_photo(window, 7, now)
-        })
-        .join()
-        .unwrap()
-        .unwrap();
-        let descriptor = PhotoDescriptor::new(17, 128, 128, 16, 16).unwrap();
-        channel
-            .submit_selective_photo(receipt, descriptor, "caption".into())
-            .await
-            .unwrap();
-        let msg = tokio::time::timeout(COMMAND_TIMEOUT, inbound.recv())
-            .await
+        for revoke in [false, true] {
+            use zeroclaw_api::channel::DeferredMediaStatus;
+            let dir = private_test_dir();
+            let (channel, _, epoch) =
+                enrolled_with_photo_ingress(dir.path().join("receipts.sqlite"), true).await;
+            let (tx, mut inbound) = async_mpsc::channel(1);
+            let worker = channel.clone();
+            let listener = ::zeroclaw_spawn::spawn!(async move { worker.listen(tx).await });
+            let mut offers = channel.take_native_media_receiver().await.unwrap();
+            let now = unix_now().unwrap();
+            let worker = channel.clone();
+            let receipt = std::thread::spawn(move || {
+                let window = worker.begin_selective_receive_for(epoch)?;
+                worker.capture_selective_photo(window, 7, now)
+            })
+            .join()
             .unwrap()
             .unwrap();
-        assert!(msg.attachments.is_empty());
-        assert_eq!(
-            channel.inbound_media_status(&msg).await,
-            DeferredMediaStatus::Blocked
-        );
-        assert!(channel.admit_inbound(&msg).await.unwrap());
-        assert!(
+            let data = crate::util::jpeg_test_header(0xc0, 16, 16, false);
+            let descriptor =
+                PhotoDescriptor::new(17, data.len() as i64, data.len() as i64, 16, 16).unwrap();
             channel
-                .materialize_inbound_media(&msg, CancellationToken::new())
+                .submit_selective_photo(receipt, descriptor, "caption".into())
                 .await
-                .is_err()
-        );
-        channel
-            .inbound_runtime_bound(&msg, "agent", "history")
-            .await
-            .unwrap();
-        assert_eq!(
-            channel.inbound_media_status(&msg).await,
-            DeferredMediaStatus::PhotoReady
-        );
-        let cancel = CancellationToken::new();
-        let work = channel.materialize_inbound_media(&msg, cancel.clone());
-        tokio::pin!(work);
-        let offer = tokio::select! {
-            offer = offers.recv() => offer.unwrap(),
-            _ = &mut work => panic!("materialization completed before native claim"),
-        };
-        let claim = channel.claim_native_media(epoch, offer).await.unwrap();
-        assert_eq!(claim.descriptor(), descriptor);
-        channel
-            .authorize_media_download(epoch, &claim)
-            .await
-            .unwrap();
-        channel.revoke_native_chat_consent().await.unwrap();
-        assert!(channel.authorize_media_read(epoch, &claim).await.is_err());
-        assert!(work.await.is_err());
-        assert!(offers.try_recv().is_err());
-        channel.close().await.unwrap();
-        listener.abort();
+                .unwrap();
+            let msg = tokio::time::timeout(COMMAND_TIMEOUT, inbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(msg.attachments.is_empty());
+            assert_eq!(
+                channel.inbound_media_status(&msg).await,
+                DeferredMediaStatus::Blocked
+            );
+            assert!(channel.admit_inbound(&msg).await.unwrap());
+            assert!(
+                channel
+                    .materialize_inbound_media(&msg, CancellationToken::new())
+                    .await
+                    .is_err()
+            );
+            channel
+                .inbound_runtime_bound(&msg, "agent", "history")
+                .await
+                .unwrap();
+            assert_eq!(
+                channel.inbound_media_status(&msg).await,
+                DeferredMediaStatus::PhotoReady
+            );
+            let cancel = CancellationToken::new();
+            let work = channel.materialize_inbound_media(&msg, cancel.clone());
+            tokio::pin!(work);
+            let offer = tokio::select! {
+                offer = offers.recv() => offer.unwrap(),
+                _ = &mut work => panic!("materialization completed before native claim"),
+            };
+            let claim = channel.claim_native_media(epoch, offer).await.unwrap();
+            assert_eq!(claim.descriptor(), descriptor);
+            channel
+                .authorize_media_download(epoch, &claim)
+                .await
+                .unwrap();
+            if revoke {
+                channel.revoke_native_chat_consent().await.unwrap();
+                assert!(channel.authorize_media_read(epoch, &claim).await.is_err());
+                assert!(work.await.is_err());
+            } else {
+                channel.authorize_media_read(epoch, &claim).await.unwrap();
+                channel
+                    .complete_native_media(epoch, claim, data.clone())
+                    .await
+                    .unwrap();
+                let (attachment, lifetime) = work.await.unwrap();
+                assert_eq!(attachment.data, data);
+                assert!(!lifetime.is_cancelled());
+                assert!(
+                    channel
+                        .materialize_inbound_media(&msg, CancellationToken::new())
+                        .await
+                        .is_err()
+                );
+                channel.inbound_returned(&msg).await.unwrap();
+                assert!(lifetime.is_cancelled());
+            }
+            assert!(offers.try_recv().is_err());
+            channel.close().await.unwrap();
+            listener.abort();
+        }
     }
 
     #[test]

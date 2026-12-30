@@ -187,6 +187,15 @@ sticker, its thumbnail, or its premium animation, or treat it as a GIF.
 The existing sender, chat, topic, and group mention rules apply. Mask and
 custom-emoji sticker types are not processed as regular stickers.
 
+### Experimental ordinary-account photo ingress
+
+The optional programmatic native account host supports static JPEG photos
+when a trusted caller explicitly enables it. It does not enable a new Bot
+API feature or an ordinary-account daemon/configuration factory. Photo bytes
+are acquired only for the bound current owner receipt and an eligible vision
+pipeline, not for an album, sticker, or arbitrary file path.
+See the native account host README for its trust and lifecycle contract.
+
 ### Voice-note transcripts
 
 When `[transcription]` is enabled, ZeroClaw transcribes eligible Telegram voice notes and audio file messages and passes the text to the agent as `[Voice] ...`. In an active turn, the sender does not see that text by default, so a misheard word only shows up in the agent's answer.
