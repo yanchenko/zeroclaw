@@ -760,6 +760,176 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_voice_note_uses_owner_tts_and_one_exact_native_receipt() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, OpenAITtsProviderConfig, TtsProviderConfig,
+        };
+        const AUDIO: &[u8] = include_bytes!("../../zeroclaw-channels/src/testdata/voice_note.ogg");
+        const SPEECH: &str =
+            "This verified owner reply is long enough for the configured speech provider.";
+        for mode in [
+            "success",
+            "revoke_synthesis",
+            "revoke_handoff",
+            "invalid_audio",
+            "stereo",
+        ] {
+            let server = MockServer::start().await;
+            let mut audio = AUDIO.to_vec();
+            if mode == "invalid_audio" {
+                audio = b"not Ogg".to_vec();
+            } else if mode == "stereo" {
+                let channel_byte = 27 + usize::from(audio[26]) + 9;
+                audio[channel_byte] = 2;
+            }
+            let mut response = ResponseTemplate::new(200).set_body_bytes(audio);
+            if mode == "revoke_synthesis" {
+                response = response.set_delay(Duration::from_secs(3));
+            }
+            Mock::given(method("POST"))
+                .and(path("/v1/audio/speech"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut config = Config::default();
+            config.tts.enabled = true;
+            config.agents.insert(
+                "agent".into(),
+                AliasedAgentConfig {
+                    tts_provider: "openai.fixture".into(),
+                    ..Default::default()
+                },
+            );
+            config.providers.tts.openai.insert(
+                "fixture".into(),
+                OpenAITtsProviderConfig {
+                    base: TtsProviderConfig {
+                        api_key: Some("fixture-key".into()),
+                        model: Some("fixture-model".into()),
+                        uri: Some(format!("{}/v1/audio/speech", server.uri())),
+                        response_format: Some("opus".into()),
+                        ..Default::default()
+                    },
+                },
+            );
+            let mut actor = Actor::open_with_voice_config(&config).await;
+            let (msg, listener) = actor.bound_text().await;
+            let reply = ChannelSend::reply_to(&msg, SPEECH).force_voice();
+            assert!(actor.channel.send_final(&reply).await.is_err());
+            actor
+                .channel
+                .update_native_voice_permissions(actor.epoch, Some(true), None)
+                .await
+                .unwrap();
+            assert!(actor.channel.send_final(&reply).await.is_err());
+            actor
+                .channel
+                .update_native_voice_permissions(actor.epoch, Some(true), Some(false))
+                .await
+                .unwrap();
+            assert!(server.received_requests().await.unwrap().is_empty());
+            let channel = actor.channel.clone();
+            let send = reply.clone();
+            let task = ::zeroclaw_spawn::spawn!(async move { channel.send_final(&send).await });
+            if mode == "revoke_synthesis" {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while server.received_requests().await.unwrap().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                actor
+                    .channel
+                    .update_native_voice_permissions(actor.epoch, Some(true), Some(true))
+                    .await
+                    .unwrap();
+                actor
+                    .channel
+                    .update_native_voice_permissions(actor.epoch, Some(true), Some(false))
+                    .await
+                    .unwrap();
+                assert!(task.await.unwrap().is_err());
+                assert!(actor.outbound.try_recv().is_err());
+            } else if matches!(mode, "invalid_audio" | "stereo") {
+                assert!(task.await.unwrap().is_err());
+                assert!(actor.outbound.try_recv().is_err());
+            } else {
+                let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let claim = actor
+                    .channel
+                    .claim_outbound_for(actor.epoch, offer)
+                    .await
+                    .unwrap();
+                let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+                let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+                let content = &wire["input_message_content"];
+                assert_eq!(wire["chat_id"], 42);
+                assert_eq!(content["@type"], "inputMessageVoiceNote");
+                assert!(content["caption"].is_null() && content["self_destruct_type"].is_null());
+                assert_eq!(content["voice_note"]["duration"], 1);
+                assert_eq!(content["voice_note"]["waveform"], "");
+                let snapshot = std::path::PathBuf::from(
+                    content["voice_note"]["voice_note"]["path"]
+                        .as_str()
+                        .unwrap(),
+                );
+                assert_eq!(snapshot.file_name().unwrap(), "voice.ogg");
+                assert_eq!(std::fs::read(&snapshot).unwrap(), AUDIO);
+                submission
+                    .authorize_handoff(&actor.channel, actor.epoch)
+                    .await
+                    .unwrap();
+                submission.bind_local_meta(local(1)).unwrap();
+                if mode == "revoke_handoff" {
+                    actor
+                        .channel
+                        .update_native_voice_permissions(actor.epoch, Some(true), Some(true))
+                        .await
+                        .unwrap();
+                    actor
+                        .channel
+                        .update_native_voice_permissions(actor.epoch, Some(true), Some(false))
+                        .await
+                        .unwrap();
+                }
+                submission.observe_terminal_meta(success(456));
+                let expected = if mode == "success" {
+                    SubmissionOutcome::Delivered
+                } else {
+                    SubmissionOutcome::Unknown
+                };
+                // Keep the upload owned until exact terminal/verified close, as the real NativeOwner does.
+                let upload = submission.take_upload_dir().unwrap();
+                assert_eq!(
+                    submission
+                        .complete_native(&actor.channel, actor.epoch)
+                        .await
+                        .unwrap(),
+                    expected
+                );
+                assert_eq!(task.await.unwrap().is_ok(), mode == "success");
+                assert!(snapshot.exists());
+                // The fixture owns no actual TDLib client; dropping its snapshot is safe.
+                drop(upload);
+                assert!(!snapshot.exists());
+            }
+            assert!(actor.channel.send_final(&reply).await.is_err());
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            actor.channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn exact_terminal_and_local_receipts_are_both_required_in_either_order() {
         actual_flow(Case::LocalFirst).await;
         actual_flow(Case::TerminalFirst).await;
