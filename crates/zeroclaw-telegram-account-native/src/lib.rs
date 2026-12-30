@@ -13,6 +13,7 @@ mod native_owner;
 mod selective;
 mod send_meta;
 mod submission;
+mod telegram_formatting;
 #[cfg(feature = "native-calls")]
 mod tgcalls_engine;
 mod voice_call;
