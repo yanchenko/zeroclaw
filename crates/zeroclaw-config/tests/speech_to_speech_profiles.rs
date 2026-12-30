@@ -1,4 +1,4 @@
-use zeroclaw_config::{schema::Config, traits::Configurable};
+use zeroclaw_config::schema::Config;
 
 const PROFILE_TOML: &str = r#"
 [providers.speech_to_speech.gemini_live.personal]
