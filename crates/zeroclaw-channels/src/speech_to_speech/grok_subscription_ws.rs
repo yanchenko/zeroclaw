@@ -552,6 +552,30 @@ impl<S> Drop for GrokSession<S> {
     }
 }
 
+pub(crate) async fn registered_grok_loopback(
+    broker: &crate::speech_to_speech::SpeechToSpeechChannel,
+    media: crate::speech_to_speech::media::AdmittedCallMedia,
+    io: tokio::io::DuplexStream,
+    deadline: std::time::Instant,
+) -> anyhow::Result<()> {
+    broker
+        .run_registered_owned_provider(media, move |stop| async move {
+            GrokSession::handshake(
+                io,
+                HeaderValue::from_static("Bearer synthetic"),
+                1,
+                "Delegate to the agent",
+                stop,
+                deadline.into(),
+            )
+            .await
+            .map_err(|e| anyhow::Error::msg(format!("Grok test handshake: {e:?}")))?
+            .into_owned(deadline)
+            .map_err(|e| anyhow::Error::msg(format!("Grok test attach: {e:?}")))
+        })
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1093,28 +1117,4 @@ mod tests {
             );
         }
     }
-}
-
-pub(crate) async fn registered_grok_loopback(
-    broker: &crate::speech_to_speech::SpeechToSpeechChannel,
-    media: crate::speech_to_speech::media::AdmittedCallMedia,
-    io: tokio::io::DuplexStream,
-    deadline: std::time::Instant,
-) -> anyhow::Result<()> {
-    broker
-        .run_registered_owned_provider(media, move |stop| async move {
-            GrokSession::handshake(
-                io,
-                HeaderValue::from_static("Bearer synthetic"),
-                1,
-                "Delegate to the agent",
-                stop,
-                deadline.into(),
-            )
-            .await
-            .map_err(|e| anyhow::Error::msg(format!("Grok test handshake: {e:?}")))?
-            .into_owned(deadline)
-            .map_err(|e| anyhow::Error::msg(format!("Grok test attach: {e:?}")))
-        })
-        .await
 }

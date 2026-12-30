@@ -618,7 +618,20 @@ async fn owned_grok_real_socket_requires_exact_tracked_consumption() {
         assert_eq!(bridge.capture_remote(2,[700;480],capture_deadline),CaptureDisposition::Submitted);
         let msg=pending.recv().await.unwrap();let(tx,rx)=mpsc::channel(1);tx.send(msg).await.unwrap();drop(tx);let dispatcher=::zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx,router,1));dispatcher.await.unwrap();
         let mut tick=0u64; let mut accepted=0u64;let mut signal=false;
-        let receipt=loop {tick+=1; let frame=bridge.playback_local(tick); if let Some(offer)=bridge.take_current_tracked(frame) {if offer.needs_native_enqueue(){signal |= offer.samples.iter().any(|x|*x!=0); accepted+=1;if let Some(receipt)=offer.mark_enqueued(NonZeroU64::new(accepted).unwrap()){break receipt;}}} tokio::task::yield_now().await;};
+        let receipt = loop {
+            tick += 1;
+            let frame = bridge.playback_local(tick);
+            if let Some(offer) = bridge.take_current_tracked(frame)
+                && offer.needs_native_enqueue()
+            {
+                signal |= offer.samples.iter().any(|x| *x != 0);
+                accepted += 1;
+                if let Some(receipt) = offer.mark_enqueued(NonZeroU64::new(accepted).unwrap()) {
+                    break receipt;
+                }
+            }
+            tokio::task::yield_now().await;
+        };
         assert!(signal); assert!(accepted>=4);marker_ready.send(()).unwrap();proof.await.unwrap();
         // Synthetic ordered consumer sequence, not real native playout or remote hearing.
         assert!(bridge.confirm_consumed(receipt,accepted)); peer.await.unwrap(); owner.cancel(); let _=driver.await.unwrap(); listener.abort(); let _=listener.await; assert!(bridge.is_closed());let calls=model.calls.lock().unwrap();assert_eq!(calls.len(),1);assert!(format!("{:?}",calls[0]).contains("grok-owner-fact-932"));
