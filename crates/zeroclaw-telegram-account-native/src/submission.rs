@@ -275,6 +275,39 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(feature = "native-calls")]
+    #[tokio::test]
+    async fn live_input_notice_uses_exact_native_reply_and_terminal_custody() {
+        let mut actor = Actor::open().await;
+        let notice = actor.unsupported_live_input().await;
+        let mut waiter = Box::pin(actor.channel.send_live_input_notice(notice));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+            .await.unwrap().unwrap();
+        let claim = actor.channel.claim_outbound_for(actor.epoch, offer).await.unwrap();
+        let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+        let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+        assert_eq!(wire["chat_id"], 42);
+        assert_eq!(wire["reply_to"]["@type"], "inputMessageReplyToMessage");
+        assert_eq!(wire["reply_to"]["message_id"], 19);
+        assert!(wire["input_message_content"]["text"]["text"].as_str().unwrap().contains("not sent"));
+        assert!(submission.take_request().is_none());
+        submission.authorize_handoff(&actor.channel, actor.epoch).await.unwrap();
+        assert!(submission.authorize_handoff(&actor.channel, actor.epoch).await.is_err());
+        submission.bind_local_meta(local(1)).unwrap();
+        submission.observe_terminal_meta(success(124));
+        assert_eq!(submission.outcome(), Some(SubmissionOutcome::Delivered));
+        assert_eq!(
+            submission.complete_native(&actor.channel, actor.epoch).await.unwrap(),
+            SubmissionOutcome::Delivered
+        );
+        waiter.await.unwrap();
+        actor.channel.close().await.unwrap();
+    }
+
     #[derive(Clone, Copy)]
     enum Case {
         LocalFirst,

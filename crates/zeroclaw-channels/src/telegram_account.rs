@@ -2527,6 +2527,74 @@ mod tests {
 
     #[cfg(feature = "channel-speech-to-speech")]
     #[tokio::test]
+    async fn live_input_notice_claims_exact_receipt_without_dispatcher_and_hands_off_once() {
+        let dir = private_test_dir();
+        let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let (lease, permit, _) = accepted_live_receive_permit(&channel, epoch).await;
+        let cutoff = unix_now().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while unix_now().unwrap() <= cutoff {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        let worker = channel.clone();
+        let (unsupported, duplicate, claimed_receipt, claimed_update) = std::thread::spawn(move || {
+            let date = unix_now().unwrap();
+            let capture = |id| {
+                let window = permit.begin_receive(epoch).unwrap();
+                worker.capture_selective_receive(window, id, date).unwrap()
+            };
+            let unsupported = capture(19);
+            let duplicate = capture(19);
+            let claimed = capture(20);
+            let update = TextUpdate {
+                chat_id: 42, sender_id: 42, message_id: 20, sent_at_secs: date,
+                ordinary_private_human: true, safe_unforwarded_non_ephemeral: true,
+                body: "user text must not become a notice".into(),
+            };
+            (unsupported, duplicate, claimed, update)
+        }).join().unwrap();
+        let claimed = channel.claim_live_user_text(lease.authority(), claimed_receipt, claimed_update)
+            .await.unwrap();
+        // A call ending does not authorize a second model turn. Current Chat
+        // still permits the exact local input outcome to be reported.
+        channel.stop_native_call(lease.authority()).await.unwrap();
+        let notices = [
+            (LiveInputNotice::unsupported(unsupported), 19),
+            (LiveInputNotice::claimed(claimed.notice, LiveNoticeKind::Unknown), 20),
+        ];
+        for (notice, original_id) in notices {
+            let mut waiter = Box::pin(channel.send_live_input_notice(notice));
+            assert!(matches!(
+                std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+                Poll::Pending
+            ));
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv()).await.unwrap().unwrap();
+            let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+            assert_eq!(claim.chat_id(), 42);
+            assert_eq!(claim.notice_reply_to(), Some(original_id));
+            assert!(!claim.text().contains("user text must not become a notice"));
+            channel.validate_native_claim(epoch, &claim).await.unwrap();
+            assert!(channel.validate_native_claim(epoch, &claim).await.is_err());
+            assert_eq!(
+                channel.complete_native_claim(epoch, claim, SubmissionOutcome::Delivered)
+                    .await.unwrap(),
+                SubmissionOutcome::Delivered
+            );
+            waiter.await.unwrap();
+        }
+        assert!(channel.send_live_input_notice(LiveInputNotice::unsupported(duplicate)).await.is_err());
+        assert!(outbound.try_recv().is_err());
+        let (tx, mut rx) = async_mpsc::channel(1);
+        let worker = channel.clone();
+        let listener = ::zeroclaw_spawn::spawn!(async move { worker.listen(tx).await });
+        assert!(rx.try_recv().is_err());
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
     async fn live_receive_permit_captures_without_waiting_for_actor_and_revokes_exact_call() {
         let dir = private_test_dir();
         let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
