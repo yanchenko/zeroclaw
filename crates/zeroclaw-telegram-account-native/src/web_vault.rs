@@ -213,6 +213,11 @@ pub(super) struct Vault {
 pub(super) struct PendingCredentials {
     pub alias: String,
     pub agent: String,
+    /// Resume is bound to the same local principal; an old unbound pending
+    /// record cannot be treated as authority for saved credentials.
+    pub operator: String,
+    #[serde(default)]
+    pub voice_provider: Option<SpeechToSpeechProviderRef>,
     pub api_id: i32,
     pub generation: u64,
     pub library_digest: [u8; 32],
@@ -267,7 +272,7 @@ impl Vault {
         let record: PendingCredentials = serde_json::from_slice(&bytes)
             .map_err(|_| anyhow::Error::msg("Telegram pending credentials malformed"))?;
         ensure!(
-            record.alias == self.alias,
+            record.alias == self.alias && !record.operator.is_empty(),
             "Telegram pending credentials scope mismatch"
         );
         Ok(record)
@@ -275,7 +280,7 @@ impl Vault {
     #[cfg(feature = "web-onboarding")]
     pub fn write_pending(&self, record: &PendingCredentials) -> Result<()> {
         ensure!(
-            record.alias == self.alias,
+            record.alias == self.alias && !record.operator.is_empty(),
             "Telegram pending credentials scope mismatch"
         );
         let bytes = Zeroizing::new(

@@ -131,6 +131,14 @@ impl LoginPrompt {
             .map_err(|_| anyhow::Error::msg("native login prompt no longer active"))
     }
 }
+#[cfg(all(test, feature = "web-onboarding"))]
+pub(super) fn test_login_prompt(
+    kind: LoginPromptKind,
+) -> (LoginPrompt, Receiver<Zeroizing<String>>) {
+    let (answer, receiver) = mpsc::sync_channel(1);
+    (LoginPrompt { kind, answer }, receiver)
+}
+
 struct PendingInput {
     kind: LoginPromptKind,
     receiver: Receiver<Zeroizing<String>>,

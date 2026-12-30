@@ -100,6 +100,34 @@ impl Drop for DiscoveredEnrollment {
     }
 }
 
+/// Controller-only fixture for the already-verified metadata receipt. Its
+/// worker never constructs Native or invokes an activation closure.
+#[cfg(test)]
+pub(super) fn synthetic_discovered_enrollment(
+    enrollment: AccountEnrollment,
+) -> DiscoveredEnrollment {
+    let cancel = CancellationToken::new();
+    let worker_cancel = cancel.clone();
+    let (command, commands) = sync_mpsc::sync_channel::<Activation>(1);
+    let (done, result) = oneshot::channel();
+    let thread = std::thread::spawn(move || {
+        while !worker_cancel.is_cancelled() {
+            match commands.recv_timeout(Duration::from_millis(20)) {
+                Ok(_) | Err(sync_mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(sync_mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        let _ = done.send(Err(anyhow::Error::msg("synthetic enrollment fixture stopped")));
+    });
+    DiscoveredEnrollment {
+        enrollment,
+        command: Some(command),
+        cancel,
+        result: Some(result),
+        thread: Some(thread),
+    }
+}
+
 fn metadata<R: Request, P: DeserializeOwned>(
     native: &mut Native,
     client: ClientId,
