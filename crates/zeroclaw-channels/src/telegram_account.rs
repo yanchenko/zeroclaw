@@ -12,11 +12,9 @@ use anyhow::{Result, ensure};
 use portable_atomic::AtomicU64;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-#[cfg(feature = "channel-speech-to-speech")]
-use std::sync::atomic::AtomicBool;
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
     mpsc::{self, RecvTimeoutError, SyncSender},
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -819,6 +817,14 @@ enum CloseState {
 type Work = Box<dyn FnOnce(&mut State) + Send>;
 /// All state/SQLite operations execute on one bounded dedicated worker; no DB
 /// operation runs on the async executor or holds a lock across await.
+#[derive(Clone, Copy)]
+enum ActorTimeoutPolicy {
+    FailClosed,
+    BeforeNativeHandoff,
+    #[cfg(feature = "channel-speech-to-speech")]
+    DurableNotice,
+}
+
 struct Worker {
     tx: SyncSender<Work>,
     stop: CancellationToken,
@@ -901,7 +907,8 @@ impl Worker {
         &self,
         f: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.call_with_timeout_policy(f, true).await
+        self.call_with_timeout_policy(f, ActorTimeoutPolicy::FailClosed)
+            .await
     }
 
     // Outbound preparation cannot perform physical I/O. If this actor
@@ -911,21 +918,46 @@ impl Worker {
         &self,
         f: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.call_with_timeout_policy(f, false).await
+        self.call_with_timeout_policy(f, ActorTimeoutPolicy::BeforeNativeHandoff)
+            .await
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    async fn call_durable_notice<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.call_with_timeout_policy(f, ActorTimeoutPolicy::DurableNotice)
+            .await
     }
 
     async fn call_with_timeout_policy<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
-        seal_on_timeout: bool,
+        policy: ActorTimeoutPolicy,
     ) -> Result<T> {
         ensure!(!self.stop.is_cancelled(), "account worker closed");
         let (reply_tx, reply_rx) = oneshot::channel();
         let deadline = Instant::now() + COMMAND_TIMEOUT;
         let stop = self.stop.clone();
+        // Only the durable notice needs to distinguish never-started from
+        // possibly committed SQLite work. The actor and timeout race this
+        // single start gate; the loser cannot run or cancel started work.
+        let start_gate: Option<Arc<AtomicBool>> = match policy {
+            #[cfg(feature = "channel-speech-to-speech")]
+            ActorTimeoutPolicy::DurableNotice => Some(Arc::new(AtomicBool::new(false))),
+            _ => None,
+        };
+        let actor_start_gate = start_gate.clone();
         self.tx
             .try_send(Box::new(move |state| {
                 if stop.is_cancelled() || Instant::now() >= deadline || reply_tx.is_closed() {
+                    return;
+                }
+                if actor_start_gate
+                    .as_ref()
+                    .is_some_and(|gate| gate.swap(true, Ordering::AcqRel))
+                {
                     return;
                 }
                 let _ = reply_tx.send(f(state));
@@ -933,7 +965,11 @@ impl Worker {
             .map_err(|_| anyhow::Error::msg("account worker unavailable"))?;
         match tokio::time::timeout(COMMAND_TIMEOUT, reply_rx).await {
             Ok(Ok(result)) => result,
-            _ if !seal_on_timeout => {
+            _ if matches!(policy, ActorTimeoutPolicy::BeforeNativeHandoff)
+                || start_gate
+                    .as_ref()
+                    .is_some_and(|gate| !gate.swap(true, Ordering::AcqRel)) =>
+            {
                 Err(anyhow::Error::msg("account native preparation unavailable"))
             }
             _ => {
@@ -1861,7 +1897,7 @@ impl TelegramAccountChannel {
                 .map_err(|_| anyhow::Error::msg("account notice queue unavailable"))?
                 .map_err(|_| anyhow::Error::msg("account notice queue closed"))?;
         self.worker
-            .call(move |s| {
+            .call_durable_notice(move |s| {
                 s.expire(Instant::now());
                 let now = s.selective_now()?;
                 let ticket = match notice.source {
@@ -2402,47 +2438,54 @@ impl Channel for TelegramAccountChannel {
         let outbound = self.outgoing_tx.clone();
         let cancel = message.cancellation_token.clone();
         let cancel_before = cancel.clone();
-        self.worker
-            .call(move |s| {
-                s.expire(Instant::now());
-                ensure!(
-                    !cancel_before
-                        .as_ref()
-                        .is_some_and(CancellationToken::is_cancelled),
-                    "account send cancelled"
-                );
-                let allowed = s
-                    .active
-                    .get(&id)
-                    .is_some_and(|a| a.bound && !a.sent && s.gate.check_chat(a.captured).is_ok());
-                ensure!(allowed, "account send authority denied");
-                let active = s
-                    .active
-                    .get_mut(&id)
-                    .ok_or_else(|| anyhow::Error::msg("account receipt absent"))?;
-                active.sent = true;
-                let captured = active.captured;
-                let deadline = active.deadline.min(
-                    Instant::now()
-                        .checked_add(COMMAND_TIMEOUT)
-                        .ok_or_else(|| anyhow::Error::msg("account outbound deadline overflow"))?,
-                );
-                // Commit under the same serialized authority check. Native worker
-                // must additionally gate its actual claim before an external write.
-                outbound
-                    .try_send(OutboundText {
-                        handoff: offer_handoff,
-                        purpose: OutboundPurpose::AgentFinal(id),
-                        captured,
-                        text,
-                        cancel: cancel_before,
-                        deadline,
-                        completion,
-                    })
-                    .map_err(|_| anyhow::Error::msg("account outbound queue full"))?;
-                Ok(())
-            })
-            .await?;
+        let enqueued =
+            self.worker
+                .call_before_native_handoff(move |s| {
+                    s.expire(Instant::now());
+                    ensure!(
+                        !cancel_before
+                            .as_ref()
+                            .is_some_and(CancellationToken::is_cancelled),
+                        "account send cancelled"
+                    );
+                    let allowed = s.active.get(&id).is_some_and(|a| {
+                        a.bound && !a.sent && s.gate.check_chat(a.captured).is_ok()
+                    });
+                    ensure!(allowed, "account send authority denied");
+                    let active = s
+                        .active
+                        .get_mut(&id)
+                        .ok_or_else(|| anyhow::Error::msg("account receipt absent"))?;
+                    active.sent = true;
+                    let captured = active.captured;
+                    let deadline = active.deadline.min(
+                        Instant::now().checked_add(COMMAND_TIMEOUT).ok_or_else(|| {
+                            anyhow::Error::msg("account outbound deadline overflow")
+                        })?,
+                    );
+                    // Commit under the same serialized authority check. Native worker
+                    // must additionally gate its actual claim before an external write.
+                    outbound
+                        .try_send(OutboundText {
+                            handoff: offer_handoff,
+                            purpose: OutboundPurpose::AgentFinal(id),
+                            captured,
+                            text,
+                            cancel: cancel_before,
+                            deadline,
+                            completion,
+                        })
+                        .map_err(|_| anyhow::Error::msg("account outbound queue full"))?;
+                    Ok(())
+                })
+                .await;
+        if let Err(error) = enqueued {
+            if !handoff.retire_unoffered(true) {
+                self.worker.stop.cancel();
+                anyhow::bail!("account send outcome unknown");
+            }
+            return Err(error);
+        }
         self.wait_outbound(receipt, cancel, handoff).await
     }
 }
