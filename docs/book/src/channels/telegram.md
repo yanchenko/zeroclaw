@@ -178,6 +178,31 @@ message so the marker grammar behaves the same on every channel. A message
 whose text is longer than the Bot API's 1024-character caption limit also
 keeps the text in its own message.
 
+### Incoming stickers
+
+Regular static, animated (TGS), and video (WebM) stickers become a short
+text description of the format and associated emoji, if supplied. This
+does not describe the artwork itself. ZeroClaw does not download the
+sticker, its thumbnail, or its premium animation, or treat it as a GIF.
+The existing sender, chat, topic, and group mention rules apply. Mask and
+custom-emoji sticker types are not processed as regular stickers.
+
+### Experimental ordinary-account photo and text document ingress
+
+The optional programmatic native account host supports static JPEG photos
+when a trusted caller explicitly enables it. It does not enable a new Bot
+API feature or an ordinary-account daemon/configuration factory. Photo bytes
+are acquired only for the bound current owner receipt and an eligible vision
+pipeline, not for an album, sticker, or arbitrary file path.
+A separate trusted programmatic opt-in admits bounded UTF-8 text/Markdown
+documents only when the selected model supports native tool calls and the
+current scoped agent can use its native persistent workspace reader without
+approval. Uploads use generated relative content-addressed paths and remain
+in the workspace by design, subject to the normal agent file-reading policy.
+Other document formats, groups, media and ordinary-account web activation
+are not implied. See the native account host README for its trust and
+lifecycle contract.
+
 ### Voice-note transcripts
 
 When `[transcription]` is enabled, ZeroClaw transcribes eligible Telegram voice notes and audio file messages and passes the text to the agent as `[Voice] ...`. In an active turn, the sender does not see that text by default, so a misheard word only shows up in the agent's answer.

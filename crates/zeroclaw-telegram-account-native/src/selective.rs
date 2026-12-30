@@ -1,4 +1,4 @@
-//! Metadata-before-body projection for ordinary private text.
+//! Metadata-before-body projection for ordinary private text and sticker semantics.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, de::IgnoredAny};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,9 +7,11 @@ use tdlib_native::{
     native::{ClientId, ProjectedUpdate},
 };
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES, SelectiveReceiveWindow,
-    SelectiveTextReceipt, TelegramAccountChannel, TextUpdate,
+    AccountEnrollment, DeferredMediaDescriptor, DeferredMediaKind, MAX_ACCOUNT_EVENT_AGE_SECS,
+    MAX_ACCOUNT_TEXT_BYTES, SelectiveMediaReceipt, SelectiveReceiveWindow, SelectiveTextReceipt,
+    TelegramAccountChannel, TextUpdate,
 };
+use zeroclaw_channels::telegram_sticker::{StickerFormat, is_bounded_emoji};
 /// Required scalar facts have no serde defaults. Unknown/forbidden object
 /// fields are skipped instead of materialized. Do not use internally tagged
 /// enums for this projection: their buffering can retain ignored content.
@@ -77,9 +79,58 @@ struct ContentMeta {
     caption: Option<FormattedMeta>,
     voice_note: Option<IgnoredAny>,
     audio: Option<IgnoredAny>,
-    photo: Option<IgnoredAny>,
+    photo: Option<PhotoHeaderMeta>,
+    document: Option<IgnoredAny>,
+    video: Option<IgnoredAny>,
+    has_spoiler: Option<bool>,
+    is_secret: Option<bool>,
+    sticker: Option<StickerMeta>,
+    is_premium: Option<bool>,
     link_preview: Option<IgnoredAny>,
     link_preview_options: Option<IgnoredAny>,
+}
+#[derive(Deserialize)]
+struct PhotoHeaderMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    has_stickers: bool,
+    #[serde(rename = "sizes")]
+    _sizes_presence: IgnoredAny,
+}
+#[derive(Deserialize)]
+struct StickerMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    width: i32,
+    height: i32,
+    format: KindMeta,
+    full_type: KindMeta,
+    #[serde(rename = "emoji")]
+    _emoji_presence: IgnoredAny,
+    #[serde(rename = "sticker")]
+    _file_presence: IgnoredAny,
+}
+#[derive(Deserialize)]
+struct KindMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+}
+impl StickerMeta {
+    fn format(&self) -> Result<StickerFormat> {
+        ensure!(
+            self.kind == "sticker"
+                && self.full_type.kind == "stickerFullTypeRegular"
+                && self.width > 0
+                && self.height > 0,
+            "account sticker metadata denied"
+        );
+        match self.format.kind.as_str() {
+            "stickerFormatWebp" => Ok(StickerFormat::Static),
+            "stickerFormatTgs" => Ok(StickerFormat::Animated),
+            "stickerFormatWebm" => Ok(StickerFormat::Video),
+            _ => anyhow::bail!("account sticker format denied"),
+        }
+    }
 }
 #[derive(Deserialize)]
 struct AnimatedEmojiMeta {
@@ -102,6 +153,8 @@ struct FormattedMeta {
 enum TextKind {
     Plain,
     RegularEmoji,
+    Sticker(StickerFormat),
+    Media(DeferredMediaKind),
 }
 #[derive(Clone, Copy)]
 struct MessageHeader {
@@ -215,50 +268,136 @@ impl Envelope {
             m.reply_markup.is_none(),
             "account message predicate reply_markup"
         );
-        let kind = match m.content.kind.as_str() {
-            "messageText" => {
-                let text = m.content.text.as_ref().ok_or_else(|| {
-                    anyhow::Error::msg("account message predicate formatted_kind")
-                })?;
-                ensure!(
-                    text.kind == "formattedText",
-                    "account message predicate formatted_kind"
-                );
-                ensure!(
-                    text.entities.is_empty(),
-                    "account message predicate entities"
-                );
-                ensure!(
-                    m.content.animated_emoji.is_none()
-                        && m.content.emoji.is_none()
-                        && m.content.caption.is_none()
-                        && m.content.voice_note.is_none()
-                        && m.content.photo.is_none()
-                        && m.content.audio.is_none(),
-                    "account message predicate content_kind"
-                );
-                TextKind::Plain
-            }
-            "messageAnimatedEmoji" => {
-                let animation =
-                    m.content.animated_emoji.as_ref().ok_or_else(|| {
+        let kind =
+            match m.content.kind.as_str() {
+                "messageText" => {
+                    let text = m.content.text.as_ref().ok_or_else(|| {
+                        anyhow::Error::msg("account message predicate formatted_kind")
+                    })?;
+                    ensure!(
+                        text.kind == "formattedText",
+                        "account message predicate formatted_kind"
+                    );
+                    ensure!(
+                        text.entities.is_empty(),
+                        "account message predicate entities"
+                    );
+                    ensure!(
+                        m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.document.is_none()
+                            && m.content.video.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account message predicate content_kind"
+                    );
+                    TextKind::Plain
+                }
+                "messageAnimatedEmoji" => {
+                    let animation = m.content.animated_emoji.as_ref().ok_or_else(|| {
                         anyhow::Error::msg("account message predicate regular_emoji")
                     })?;
-                ensure!(
-                    animation.kind == "animatedEmoji"
-                        && animation.is_regular_emoji
-                        && m.content.emoji.is_some()
-                        && m.content.text.is_none()
-                        && m.content.caption.is_none()
-                        && m.content.voice_note.is_none()
-                        && m.content.photo.is_none()
-                        && m.content.audio.is_none(),
-                    "account message predicate regular_emoji"
-                );
-                TextKind::RegularEmoji
-            }
-            _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
-        };
+                    ensure!(
+                        animation.kind == "animatedEmoji"
+                            && animation.is_regular_emoji
+                            && m.content.emoji.is_some()
+                            && m.content.text.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.document.is_none()
+                            && m.content.video.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account message predicate regular_emoji"
+                    );
+                    TextKind::RegularEmoji
+                }
+                "messagePhoto" => {
+                    let caption = m
+                        .content
+                        .caption
+                        .as_ref()
+                        .ok_or_else(|| anyhow::Error::msg("account photo caption missing"))?;
+                    ensure!(
+                        caption.kind == "formattedText"
+                            && caption.entities.is_empty()
+                            && m.content
+                                .photo
+                                .as_ref()
+                                .is_some_and(|photo| photo.kind == "photo" && !photo.has_stickers)
+                            && m.content.document.is_none()
+                            && m.content.has_spoiler == Some(false)
+                            && m.content.is_secret == Some(false)
+                            && m.content.video.is_none()
+                            && m.content.text.is_none()
+                            && m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account photo metadata denied"
+                    );
+                    TextKind::Media(DeferredMediaKind::Photo)
+                }
+                "messageDocument" => {
+                    let caption =
+                        m.content.caption.as_ref().ok_or_else(|| {
+                            anyhow::Error::msg("account document caption missing")
+                        })?;
+                    ensure!(
+                        caption.kind == "formattedText"
+                            && caption.entities.is_empty()
+                            && m.content.document.is_some()
+                            && m.content.photo.is_none()
+                            && m.content.video.is_none()
+                            && m.content.text.is_none()
+                            && m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none(),
+                        "account document metadata denied"
+                    );
+                    TextKind::Media(DeferredMediaKind::Document)
+                }
+                "messageSticker" => {
+                    ensure!(
+                        m.content.is_premium.is_some()
+                            && m.content.text.is_none()
+                            && m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.document.is_none()
+                            && m.content.video.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none()
+                            && m.content.audio.is_none(),
+                        "account message predicate content_kind"
+                    );
+                    let sticker =
+                        m.content.sticker.as_ref().ok_or_else(|| {
+                            anyhow::Error::msg("account sticker metadata missing")
+                        })?;
+                    TextKind::Sticker(sticker.format()?)
+                }
+                _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
+            };
         ensure!(
             m.content.link_preview.is_none(),
             "account message predicate link_preview"
@@ -289,6 +428,17 @@ impl MessageHeader {
     }
     fn into_text(self, enrolled: AccountEnrollment, body: String) -> Result<TextUpdate> {
         ensure!(
+            !matches!(self.kind, TextKind::Media(_)),
+            "media is not text"
+        );
+        let body = if let TextKind::Sticker(format) = self.kind {
+            format
+                .describe(Some(&body))
+                .ok_or_else(|| anyhow::Error::msg("account sticker emoji denied"))?
+        } else {
+            body
+        };
+        ensure!(
             body.len() <= MAX_ACCOUNT_TEXT_BYTES && !body.trim().is_empty(),
             "account plain text denied"
         );
@@ -296,14 +446,7 @@ impl MessageHeader {
             // The pinned TDLib schema identifies a regular emoji (not custom)
             // and supplies its corresponding Unicode string. Keep only that
             // small text representation; no sticker, sound, or file fetch.
-            ensure!(
-                body.len() <= 64
-                    && !body.is_ascii()
-                    && !body.chars().any(|ch| ch.is_control()
-                        || ch.is_whitespace()
-                        || (ch.is_ascii() && !ch.is_ascii_digit() && ch != '#' && ch != '*')),
-                "account regular emoji text denied"
-            );
+            ensure!(is_bounded_emoji(&body), "account regular emoji text denied");
         }
         Ok(TextUpdate {
             chat_id: enrolled.owner_chat_id,
@@ -346,22 +489,215 @@ struct EmojiContent {
     emoji: String,
 }
 
+#[derive(Deserialize)]
+struct StickerEnvelope {
+    message: StickerMessage,
+}
+#[derive(Deserialize)]
+struct StickerMessage {
+    content: StickerContent,
+}
+#[derive(Deserialize)]
+struct StickerContent {
+    sticker: StickerBody,
+}
+#[derive(Deserialize)]
+struct StickerBody {
+    emoji: String,
+}
+
+#[derive(Deserialize)]
+struct PhotoEnvelope {
+    message: PhotoMessage,
+}
+#[derive(Deserialize)]
+struct PhotoMessage {
+    content: PhotoContent,
+}
+#[derive(Deserialize)]
+struct PhotoContent {
+    #[serde(rename = "@type")]
+    kind: String,
+    photo: PhotoMeta,
+    video: Option<IgnoredAny>,
+    caption: CaptionBody,
+    has_spoiler: bool,
+    is_secret: bool,
+}
+#[derive(Deserialize)]
+struct CaptionBody {
+    #[serde(rename = "@type")]
+    kind: String,
+    text: String,
+    entities: Vec<IgnoredAny>,
+}
+#[derive(Deserialize)]
+struct PhotoMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    has_stickers: bool,
+    sizes: Vec<Option<PhotoSize>>,
+}
+#[derive(Deserialize)]
+struct PhotoSize {
+    #[serde(rename = "@type")]
+    kind: String,
+    photo: MediaFile,
+    width: i32,
+    height: i32,
+}
+#[derive(Deserialize)]
+struct MediaFile {
+    #[serde(rename = "@type")]
+    kind: String,
+    id: i32,
+    size: Int53,
+    expected_size: Int53,
+}
+impl PhotoContent {
+    fn descriptor(self) -> Result<(DeferredMediaDescriptor, String)> {
+        ensure!(
+            self.kind == "messagePhoto"
+                && self.photo.kind == "photo"
+                && !self.has_spoiler
+                && !self.is_secret
+                && self.video.is_none()
+                && !self.photo.has_stickers
+                && !self.photo.sizes.is_empty()
+                && self.photo.sizes.len() <= 16
+                && self.caption.kind == "formattedText"
+                && self.caption.entities.is_empty()
+                && self.caption.text.len() <= MAX_ACCOUNT_TEXT_BYTES,
+            "account photo descriptor denied"
+        );
+        let descriptor = self
+            .photo
+            .sizes
+            .into_iter()
+            .flatten()
+            .filter(|s| s.kind == "photoSize" && s.photo.kind == "file")
+            .filter_map(|s| {
+                DeferredMediaDescriptor::photo(
+                    s.photo.id,
+                    s.photo.size.get(),
+                    s.photo.expected_size.get(),
+                    s.width,
+                    s.height,
+                )
+                .ok()
+                .map(|d| {
+                    (
+                        (
+                            i64::from(s.width) * i64::from(s.height),
+                            s.width,
+                            s.height,
+                            -i64::from(s.photo.id),
+                        ),
+                        d,
+                    )
+                })
+            })
+            .max_by_key(|(key, _)| *key)
+            .map(|(_, d)| d)
+            .ok_or_else(|| anyhow::Error::msg("account photo no bounded variant"))?;
+        Ok((descriptor, self.caption.text))
+    }
+}
+
+#[derive(Deserialize)]
+struct DocumentEnvelope {
+    message: DocumentMessage,
+}
+#[derive(Deserialize)]
+struct DocumentMessage {
+    content: DocumentContent,
+}
+#[derive(Deserialize)]
+struct DocumentContent {
+    #[serde(rename = "@type")]
+    kind: String,
+    document: DocumentMeta,
+    caption: CaptionBody,
+}
+#[derive(Deserialize)]
+struct DocumentMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    mime_type: String,
+    document: MediaFile,
+}
+impl DocumentContent {
+    fn descriptor(self) -> Result<(DeferredMediaDescriptor, String)> {
+        ensure!(
+            self.kind == "messageDocument"
+                && self.document.kind == "document"
+                && self.document.document.kind == "file"
+                && self.caption.kind == "formattedText"
+                && self.caption.entities.is_empty()
+                && self.caption.text.len() <= MAX_ACCOUNT_TEXT_BYTES,
+            "account document descriptor denied"
+        );
+        let file = self.document.document;
+        Ok((
+            DeferredMediaDescriptor::document(
+                file.id,
+                file.size.get(),
+                file.expected_size.get(),
+                &self.document.mime_type,
+            )?,
+            self.caption.text,
+        ))
+    }
+}
+
+pub(super) enum ProjectedInbound {
+    Text(SelectiveTextReceipt, TextUpdate),
+    Media(SelectiveMediaReceipt, DeferredMediaDescriptor, String),
+}
+
 trait ProjectionSource {
     fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader>;
     fn body(&self, kind: TextKind) -> Result<String>;
+    fn media(&self, kind: DeferredMediaKind) -> Result<(DeferredMediaDescriptor, String)>;
 }
-fn capture_actor_header<S: ProjectionSource>(
+fn capture_actor_message<S: ProjectionSource>(
     source: &S,
     channel: &TelegramAccountChannel,
     window: SelectiveReceiveWindow,
     now_secs: u64,
-) -> Result<(MessageHeader, AccountEnrollment, SelectiveTextReceipt)> {
+) -> Result<ProjectedInbound> {
     let enrolled = window.enrollment();
     let header = source.header(enrolled, now_secs)?;
+    if let TextKind::Media(kind) = header.kind {
+        let receipt = channel.capture_selective_media(
+            window,
+            header.message_id,
+            header.sent_at_secs,
+            kind,
+        )?;
+        receipt.check_projection_deadline()?;
+        let (descriptor, caption) = source.media(kind)?;
+        return Ok(ProjectedInbound::Media(receipt, descriptor, caption));
+    }
+    let (receipt, text) = capture_text_from_header(source, channel, window, header, enrolled)?;
+    Ok(ProjectedInbound::Text(receipt, text))
+}
+fn capture_text_from_header<S: ProjectionSource>(
+    source: &S,
+    channel: &TelegramAccountChannel,
+    window: SelectiveReceiveWindow,
+    header: MessageHeader,
+    enrolled: AccountEnrollment,
+) -> Result<(SelectiveTextReceipt, TextUpdate)> {
+    ensure!(
+        !matches!(header.kind, TextKind::Media(_)),
+        "media is not text"
+    );
     let receipt =
         channel.capture_selective_receive(window, header.message_id, header.sent_at_secs)?;
     receipt.check_projection_deadline()?;
-    Ok((header, enrolled, receipt))
+    let body = source.body(header.kind)?;
+    Ok((receipt, header.into_text(enrolled, body)?))
 }
 
 #[cfg(feature = "native-calls")]
@@ -371,19 +707,27 @@ fn capture_actor_metadata<S: ProjectionSource>(
     window: SelectiveReceiveWindow,
     now_secs: u64,
 ) -> Result<SelectiveTextReceipt> {
-    let (_, _, receipt) = capture_actor_header(source, channel, window, now_secs)?;
+    let header = source.header(window.enrollment(), now_secs)?;
+    ensure!(
+        !matches!(header.kind, TextKind::Media(_)),
+        "media is not text"
+    );
+    let receipt =
+        channel.capture_selective_receive(window, header.message_id, header.sent_at_secs)?;
+    receipt.check_projection_deadline()?;
     Ok(receipt)
 }
 
+#[cfg(any(feature = "native-calls", all(test, unix)))]
 fn capture_actor_text<S: ProjectionSource>(
     source: &S,
     channel: &TelegramAccountChannel,
     window: SelectiveReceiveWindow,
     now_secs: u64,
 ) -> Result<(SelectiveTextReceipt, TextUpdate)> {
-    let (header, enrolled, receipt) = capture_actor_header(source, channel, window, now_secs)?;
-    let text = header.into_text(enrolled, source.body(header.kind)?)?;
-    Ok((receipt, text))
+    let enrolled = window.enrollment();
+    let header = source.header(enrolled, now_secs)?;
+    capture_text_from_header(source, channel, window, header, enrolled)
 }
 impl ProjectionSource for ProjectedUpdate<'_> {
     fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
@@ -399,8 +743,28 @@ impl ProjectionSource for ProjectedUpdate<'_> {
             TextKind::RegularEmoji => self
                 .project::<EmojiEnvelope>()
                 .map(|body| body.message.content.emoji),
+            TextKind::Sticker(_) => self
+                .project::<StickerEnvelope>()
+                .map(|body| body.message.content.sticker.emoji),
+            TextKind::Media(_) => anyhow::bail!("media is not text"),
         }
         .map_err(|_| anyhow::Error::msg("account native body malformed"))
+    }
+    fn media(&self, kind: DeferredMediaKind) -> Result<(DeferredMediaDescriptor, String)> {
+        match kind {
+            DeferredMediaKind::Photo => self
+                .project::<PhotoEnvelope>()
+                .map_err(|_| anyhow::Error::msg("account photo body malformed"))?
+                .message
+                .content
+                .descriptor(),
+            DeferredMediaKind::Document => self
+                .project::<DocumentEnvelope>()
+                .map_err(|_| anyhow::Error::msg("account document body malformed"))?
+                .message
+                .content
+                .descriptor(),
+        }
     }
 }
 /// Call only within the same borrowed native receive callback, on the
@@ -408,6 +772,22 @@ impl ProjectionSource for ProjectedUpdate<'_> {
 /// authorization updates before requesting another window; this routine
 /// is not itself a receive loop. The exact ClientId must be independently
 /// correlated by that owner with the verified account enrollment.
+pub(super) fn capture_projected_message(
+    channel: &TelegramAccountChannel,
+    window: SelectiveReceiveWindow,
+    expected_client: ClientId,
+    actual_client: ClientId,
+    update: &ProjectedUpdate<'_>,
+) -> Result<ProjectedInbound> {
+    ensure!(
+        actual_client == expected_client && update.kind() == "updateNewMessage",
+        "account native receive client/update denied"
+    );
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    capture_actor_message(update, channel, window, now_secs)
+}
+
+#[cfg(feature = "native-calls")]
 pub(super) fn capture_projected_text(
     channel: &TelegramAccountChannel,
     window: SelectiveReceiveWindow,
@@ -478,8 +858,26 @@ impl ProjectionSource for RawFixture<'_> {
                 .map(|body| body.message.content.text.text),
             TextKind::RegularEmoji => serde_json::from_str::<EmojiEnvelope>(self.wire)
                 .map(|body| body.message.content.emoji),
+            TextKind::Sticker(_) => serde_json::from_str::<StickerEnvelope>(self.wire)
+                .map(|body| body.message.content.sticker.emoji),
+            TextKind::Media(_) => anyhow::bail!("media is not text"),
         }
         .map_err(|_| anyhow::Error::msg("fixture body malformed"))
+    }
+    fn media(&self, kind: DeferredMediaKind) -> Result<(DeferredMediaDescriptor, String)> {
+        self.body_calls.set(self.body_calls.get() + 1);
+        match kind {
+            DeferredMediaKind::Photo => serde_json::from_str::<PhotoEnvelope>(self.wire)
+                .map_err(|_| anyhow::Error::msg("fixture photo malformed"))?
+                .message
+                .content
+                .descriptor(),
+            DeferredMediaKind::Document => serde_json::from_str::<DocumentEnvelope>(self.wire)
+                .map_err(|_| anyhow::Error::msg("fixture document malformed"))?
+                .message
+                .content
+                .descriptor(),
+        }
     }
 }
 #[cfg(all(test, unix))]
@@ -502,6 +900,202 @@ mod tests {
     use super::*;
     use crate::test_support::{Actor, ENROLLMENT, now};
     use std::cell::Cell;
+
+    #[tokio::test]
+    async fn photo_projection_captures_only_enrolled_owner_and_bounded_static_variant() {
+        let actor = Actor::open_with_photos(true).await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let (receipt,descriptor,caption)=std::thread::spawn(move || {
+            let size=|id,bytes,width,height| serde_json::json!({"@type":"photoSize","width":width,"height":height,"photo":{"@type":"file","id":id,"size":bytes,"expected_size":bytes,"local":{"path":"/ignored"}}});
+            let mut raw=raw_fixture(now());
+            raw["message"]["content"]=serde_json::json!({
+                "@type":"messagePhoto","photo":{"@type":"photo","has_stickers":false,"sizes":[size(7,128,320,240),size(8,256,640,480),size(9,3_000_000,1280,960)]},
+                "video":null,"caption":{"@type":"formattedText","text":"what is this?","entities":[]},"has_spoiler":false,"is_secret":false
+            });
+            let mut wrong=raw.clone();
+            wrong["message"]["chat_id"]=43.into();
+            let wire=wrong.to_string();
+            let source=RawFixture { wire:&wire,body_calls:Cell::new(0) };
+            let window=channel.begin_selective_receive_for(epoch).unwrap();
+            assert!(capture_actor_message(&source,&channel,window,now()).is_err());
+            assert_eq!(source.body_calls.get(),0);
+            for flag in ["has_spoiler","is_secret"] {
+                let mut denied=raw.clone();
+                denied["message"]["content"][flag]=true.into();
+                let wire=denied.to_string();
+                let source=RawFixture {wire:&wire,body_calls:Cell::new(0)};
+                let window=channel.begin_selective_receive_for(epoch).unwrap();
+                assert!(capture_actor_message(&source,&channel,window,now()).is_err());
+            }
+            let wire=raw.to_string();
+            let source=RawFixture {wire:&wire,body_calls:Cell::new(0)};
+            let window=channel.begin_selective_receive_for(epoch).unwrap();
+            match capture_actor_message(&source,&channel,window,now()).unwrap() {
+                ProjectedInbound::Media(receipt,descriptor,caption)=>(receipt,descriptor,caption),
+                _=>panic!("expected photo"),
+            }
+        }).join().unwrap();
+        assert_eq!(descriptor.file_id(), 8);
+        assert_eq!(caption, "what is this?");
+        actor.channel.revoke_native_chat_consent().await.unwrap();
+        assert!(
+            actor
+                .channel
+                .submit_selective_media(receipt, descriptor, caption)
+                .await
+                .is_err()
+        );
+        actor.channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn document_projection_checks_owner_before_body_and_never_uses_filename() {
+        use zeroclaw_api::channel::Channel;
+        use zeroclaw_channels::telegram_account::AccountChannelOptions;
+        let actor = Actor::open_with_options(AccountChannelOptions {
+            documents: true,
+            ..Default::default()
+        })
+        .await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let (receipt, descriptor, caption) = std::thread::spawn(move || {
+            let mut raw = raw_fixture(now());
+            raw["message"]["content"] = serde_json::json!({
+                "@type": "messageDocument",
+                "document": {"@type":"document","mime_type":"text/plain","file_name":"../../untrusted.txt","document":{"@type":"file","id":9,"size":128,"expected_size":128,"local":{"path":"/untrusted"}}},
+                "caption":{"@type":"formattedText","text":"read this","entities":[]}
+            });
+            let mut wrong = raw.clone();
+            wrong["message"]["chat_id"] = 43.into();
+            let wire = wrong.to_string();
+            let source = RawFixture { wire: &wire, body_calls: Cell::new(0) };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            assert!(capture_actor_message(&source, &channel, window, now()).is_err());
+            assert_eq!(source.body_calls.get(), 0);
+            let mut wrong = raw.clone();
+            wrong["message"]["content"]["document"]["mime_type"] = "application/pdf".into();
+            let wire = wrong.to_string();
+            let source = RawFixture { wire: &wire, body_calls: Cell::new(0) };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            assert!(capture_actor_message(&source, &channel, window, now()).is_err());
+            assert_eq!(source.body_calls.get(), 1);
+            let wire = raw.to_string();
+            let source = RawFixture { wire: &wire, body_calls: Cell::new(0) };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            match capture_actor_message(&source, &channel, window, now()).unwrap() {
+                ProjectedInbound::Media(receipt, descriptor, caption) => (receipt, descriptor, caption),
+                _ => panic!("expected document"),
+            }
+        }).join().unwrap();
+        assert_eq!(descriptor.kind(), DeferredMediaKind::Document);
+        assert_eq!(descriptor.file_id(), 9);
+        assert_eq!(caption, "read this");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listener_channel = actor.channel.clone();
+        let listener = ::zeroclaw_spawn::spawn!(async move { listener_channel.listen(tx).await });
+        actor
+            .channel
+            .submit_selective_media(receipt, descriptor, caption)
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.content, "read this");
+        assert!(msg.attachments.is_empty());
+        assert!(actor.channel.admit_inbound(&msg).await.unwrap());
+        actor.channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_stickers_dispatch_metadata_without_projecting_file_or_bypassing_grant() {
+        use zeroclaw_api::channel::Channel;
+        let actor = Actor::open().await;
+        let channel = actor.channel.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listener = ::zeroclaw_spawn::spawn!(async move { channel.listen(tx).await });
+        for (id, format, emoji, expected) in [
+            (
+                7,
+                "stickerFormatWebp",
+                "😀",
+                "[Static sticker; associated emoji: 😀]",
+            ),
+            (
+                8,
+                "stickerFormatTgs",
+                "❤️",
+                "[Animated sticker (TGS); associated emoji: ❤️]",
+            ),
+            (9, "stickerFormatWebm", "", "[Video sticker (WebM)]"),
+        ] {
+            let channel = actor.channel.clone();
+            let epoch = actor.epoch;
+            let (receipt, update) = std::thread::spawn(move || {
+                let mut raw = raw_fixture(now());
+                raw["message"]["id"] = id.into();
+                raw["message"]["content"] = serde_json::json!({
+                    "@type": "messageSticker", "is_premium": false,
+                    "sticker": {
+                        "@type": "sticker", "id": "100", "set_id": "200",
+                        "width": 512, "height": 512, "emoji": emoji,
+                        "format": {"@type": format},
+                        "full_type": {"@type": "stickerFullTypeRegular"},
+                        "sticker": {"@type": "file", "id": 11, "local": {"path": "/ignored"}}
+                    }
+                });
+                // Wrong peer and custom emoji never reach the body projection.
+                for (path, replacement) in [
+                    ("/message/chat_id", serde_json::json!(43)),
+                    (
+                        "/message/content/sticker/full_type",
+                        serde_json::json!({"@type": "stickerFullTypeCustomEmoji"}),
+                    ),
+                ] {
+                    let mut invalid = raw.clone();
+                    *invalid.pointer_mut(path).unwrap() = replacement;
+                    let wire = invalid.to_string();
+                    let source = RawFixture {
+                        wire: &wire,
+                        body_calls: Cell::new(0),
+                    };
+                    let window = channel.begin_selective_receive_for(epoch).unwrap();
+                    assert!(capture_actor_text(&source, &channel, window, now()).is_err());
+                    assert_eq!(source.body_calls.get(), 0);
+                }
+                let wire = raw.to_string();
+                let source = RawFixture {
+                    wire: &wire,
+                    body_calls: Cell::new(0),
+                };
+                let window = channel.begin_selective_receive_for(epoch).unwrap();
+                let captured = capture_actor_text(&source, &channel, window, now()).unwrap();
+                assert_eq!(source.body_calls.get(), 1);
+                captured
+            })
+            .join()
+            .unwrap();
+            actor
+                .channel
+                .submit_selective_text(receipt, update)
+                .await
+                .unwrap();
+            let message = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(message.content, expected);
+            assert_eq!(message.reply_target, "42");
+            assert!(message.attachments.is_empty());
+            assert!(actor.channel.admit_inbound(&message).await.unwrap());
+        }
+        actor.channel.close().await.unwrap();
+        listener.abort();
+    }
 
     #[tokio::test]
     async fn actual_actor_capture_precedes_body_and_revoked_window_never_decodes() {

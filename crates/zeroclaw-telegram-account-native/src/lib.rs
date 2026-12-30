@@ -60,8 +60,8 @@ mod test_support {
     use zeroclaw_channels::{
         orchestrator::NativeAccountRegistration,
         telegram_account::{
-            AccountEnrollment, NativeIdentityEpoch, OutboundText, TelegramAccountChannel,
-            VerifiedIdentity,
+            AccountChannelOptions, AccountEnrollment, NativeIdentityEpoch, OutboundText,
+            TelegramAccountChannel, VerifiedIdentity,
         },
     };
 
@@ -89,12 +89,23 @@ mod test_support {
     }
     impl Actor {
         pub async fn open() -> Self {
+            Self::open_with_photos(false).await
+        }
+        pub async fn open_with_photos(photos: bool) -> Self {
+            Self::open_with_options(AccountChannelOptions {
+                photos,
+                ..Default::default()
+            })
+            .await
+        }
+        pub async fn open_with_options(options: AccountChannelOptions) -> Self {
             let dir = tempfile::tempdir().unwrap();
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-            let (channel, outbound) = TelegramAccountChannel::open(
+            let (channel, outbound) = TelegramAccountChannel::open_with_media_ingress(
                 "private".into(),
                 ENROLLMENT,
                 dir.path().join("receipts.sqlite"),
+                options,
             )
             .await
             .unwrap();

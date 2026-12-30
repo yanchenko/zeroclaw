@@ -30,10 +30,43 @@ discovery, or retry.
 The local caller must separately present the exact enrollment for consent and
 use a fresh move-only Chat consent ticket. Native receipt capture precedes
 body projection; grant, timestamp, metadata, deadline, durable admission and
-canonical runtime binding are reapplied by the actor. Only plain ordinary
-private text and the Unicode representation of regular emoji are supported.
-No file, sticker, sound, attachment, group, voice, media, draft, QR, credential
-persistence, or arbitrary RPC is provided.
+canonical runtime binding are reapplied by the actor. The host accepts plain
+ordinary private text, the Unicode representation of regular emoji, and
+metadata-only regular stickers (static, TGS animation, or WebM video).
+The sticker's format and associated emoji reach the agent; artwork, file
+identifiers, sticker-set names, and premium animation bytes do not. It does
+not download or visually interpret stickers. A trusted local caller may
+separately opt in to static photo ingress using
+`NativeAccountHost::open_with_photo_ingress`. The default host remains
+text/sticker-only. Photo media is unavailable unless the exact receipt is
+admitted and runtime-bound, Chat consent is current, the current media
+pipeline describes images and its selected provider/model supports vision.
+The owner selects a bounded ordinary JPEG variant (at most 2 MiB and
+2048 pixels per side); spoiler, secret, animated, sticker-bearing,
+forwarded, album, and unsupported variants are rejected. The sole
+native owner verifies correlated DownloadFile and ReadFilePart replies,
+without accepting a remote or native filesystem path. Revocation stops
+unclaimed work and prevents projecting or delivering late results; no
+retry or automatic fallback is added. ZeroClaw does not retain the
+photo's inline bytes in conversation history or memory recall/consolidation. TDLib manages its
+own local cache independently.
+
+A separate `AccountChannelOptions::documents` opt-in passed to
+`NativeAccountHost::open_with_media_ingress` admits bounded ordinary UTF-8
+plain-text/Markdown documents (up to 2 MiB). PDF, archives, arbitrary files,
+remote names and filesystem paths are not admitted. A document is downloaded
+only after the actual selected model's native tool protocol and the current
+scoped, native persistent file reader are available without prompting. Its
+generated content-addressed relative `uploads/<hash>.txt` reference is
+injected into the current-turn preamble only after workspace path and write-policy authorization.
+The document intentionally remains a persistent workspace upload after
+admission; receipt revocation or permanent message deletion cancels the
+current turn, not an already authorized shared upload. A normal subsequent
+file-reading tool call and result may be retained according to the agent's normal tool
+and history policy. TDLib may independently retain its cache on disk.
+
+No outbound sticker, file, sound, attachment, group, voice, other media,
+draft, QR, credential persistence, or arbitrary RPC is provided.
 
 One final reply can claim one exact actor receipt. Outbound text is a literal
 typed SendMessage with link previews disabled. The native owner starts

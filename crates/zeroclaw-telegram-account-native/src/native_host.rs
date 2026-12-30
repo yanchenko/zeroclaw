@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_channels::{
     orchestrator::{NativeAccountRegistration, start_channels_with_native_account},
     telegram_account::{
-        AccountEnrollment, NativeConsentTicket, NativeIncomingCallOffer, NativeOutgoingCallOffer,
-        OutboundText, SubmissionOutcome, TelegramAccountChannel,
+        AccountChannelOptions, AccountEnrollment, NativeConsentTicket, NativeIncomingCallOffer,
+        NativeOutgoingCallOffer, OutboundText, SubmissionOutcome, TelegramAccountChannel,
     },
 };
 use zeroclaw_config::schema::Config;
@@ -181,7 +181,6 @@ impl NativeAccountHost {
         .await
     }
 
-    /// Trusted programmatic opt-in; no implicit automatic acknowledgement.
     pub async fn open_with_explicit_reactions(
         alias: String,
         agent: String,
@@ -189,13 +188,53 @@ impl NativeAccountHost {
         receipt_db: PathBuf,
         explicit_reactions: bool,
     ) -> Result<Self> {
-        Self::open_in_generation_with_reactions(
+        Self::open_with_media_ingress(
+            alias,
+            agent,
+            enrollment,
+            receipt_db,
+            AccountChannelOptions {
+                explicit_reactions,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn open_with_photo_ingress(
+        alias: String,
+        agent: String,
+        enrollment: AccountEnrollment,
+        receipt_db: PathBuf,
+        photos: bool,
+    ) -> Result<Self> {
+        Self::open_with_media_ingress(
+            alias,
+            agent,
+            enrollment,
+            receipt_db,
+            AccountChannelOptions {
+                photos,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn open_with_media_ingress(
+        alias: String,
+        agent: String,
+        enrollment: AccountEnrollment,
+        receipt_db: PathBuf,
+        options: AccountChannelOptions,
+    ) -> Result<Self> {
+        Self::open_in_generation_with_options(
             alias,
             agent,
             enrollment,
             receipt_db,
             CancellationToken::new(),
-            explicit_reactions,
+            options,
         )
         .await
     }
@@ -210,29 +249,30 @@ impl NativeAccountHost {
         receipt_db: PathBuf,
         generation: CancellationToken,
     ) -> Result<Self> {
-        Self::open_in_generation_with_reactions(
-            alias, agent, enrollment, receipt_db, generation, false,
+        Self::open_in_generation_with_options(
+            alias,
+            agent,
+            enrollment,
+            receipt_db,
+            generation,
+            AccountChannelOptions::default(),
         )
         .await
     }
 
-    async fn open_in_generation_with_reactions(
+    async fn open_in_generation_with_options(
         alias: String,
         agent: String,
         enrollment: AccountEnrollment,
         receipt_db: PathBuf,
         generation: CancellationToken,
-        explicit_reactions: bool,
+        options: AccountChannelOptions,
     ) -> Result<Self> {
         let cancel = generation.child_token();
         ensure!(!cancel.is_cancelled(), "native account generation stopped");
-        let (channel, outbound) = TelegramAccountChannel::open_with_explicit_reactions(
-            alias,
-            enrollment,
-            receipt_db,
-            explicit_reactions,
-        )
-        .await?;
+        let (channel, outbound) =
+            TelegramAccountChannel::open_with_media_ingress(alias, enrollment, receipt_db, options)
+                .await?;
         let channel = Arc::new(channel);
         let registration = NativeAccountRegistration::new(channel.clone(), agent).await?;
         ensure!(!cancel.is_cancelled(), "native account generation stopped");
