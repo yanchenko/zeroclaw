@@ -1241,11 +1241,29 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
         .mount(&server)
         .await;
 
-    for (enabled, binding) in [
-        (false, "local_whisper.selected"),
-        (true, "local_whisper.missing"),
-        (true, "local_whisper.selected"),
+    let started = Arc::new(tokio::sync::Notify::new());
+    let request_started = started.clone();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/delayed"))
+        .respond_with(move |_: &wiremock::Request| {
+            request_started.notify_one();
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"text": "/new"}))
+                .set_delay(Duration::from_secs(10))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    for (enabled, owner_enabled, collision, binding) in [
+        (false, true, false, "local_whisper.selected"),
+        (true, true, false, "local_whisper.missing"),
+        (true, false, false, "local_whisper.selected"),
+        (true, true, true, "local_whisper.selected"),
+        (true, true, false, "local_whisper.selected"),
+        (true, true, false, "local_whisper.delayed"),
     ] {
+        let delayed = binding == "local_whisper.delayed";
         let dir = crate::telegram_account::private_test_dir();
         let f = Arc::new(
             AccountFixture::open_with_options(
@@ -1270,7 +1288,7 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
         config.media_pipeline.enabled = enabled;
         config.media_pipeline.transcribe_audio = true;
         config.transcription.enabled = true;
-        for alias in ["selected", "unused"] {
+        for alias in ["selected", "unused", "delayed"] {
             config.providers.transcription.local_whisper.insert(
                 alias.into(),
                 zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig {
@@ -1282,14 +1300,26 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
         config.agents.insert(
             "test-agent".into(),
             zeroclaw_config::schema::AliasedAgentConfig {
+                enabled: owner_enabled,
                 transcription_provider: binding.into(),
                 ..Default::default()
             },
         );
+        if collision {
+            config.agents.insert(
+                "other-agent".into(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    enabled: true,
+                    channels: vec![format!("{KIND}.{ALIAS}").into()],
+                    ..Default::default()
+                },
+            );
+        }
         let inner = Arc::get_mut(&mut ctx).unwrap();
         inner.media_pipeline = config.media_pipeline.clone();
-        inner.live_config = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
-        inner.prompt_config = Arc::new(config);
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        inner.live_config = live.handle();
+        inner.prompt_config = Arc::new(config.clone());
         let ogg = include_bytes!("../../testdata/voice_note.ogg").to_vec();
         let mut mp3 = b"ID3\x04\0\0\0\0\0\0".to_vec();
         mp3.extend_from_slice(include_bytes!("../../../../../tests/fixtures/hello.mp3"));
@@ -1324,7 +1354,7 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
         ] {
             let msg = f.media_candidate(id, "", descriptor).await.unwrap();
             provider.calls.lock().unwrap().clear();
-            if !enabled || binding != "local_whisper.selected" {
+            if !enabled || !owner_enabled || collision || binding == "local_whisper.missing" {
                 dispatch(ctx.clone(), vec![msg]).await;
                 assert!(offers.try_recv().is_err());
                 assert!(provider.calls.lock().unwrap().is_empty());
@@ -1342,8 +1372,26 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
                 f.complete_native_media(f.epoch, claim, data.clone())
                     .await
                     .unwrap();
+                if delayed {
+                    tokio::time::timeout(Duration::from_secs(3), started.notified())
+                        .await
+                        .unwrap();
+                    let mut updated = config.clone();
+                    updated.media_pipeline.transcribe_audio = false;
+                    live.publish(live.next_revision().unwrap(), updated)
+                        .unwrap();
+                }
             };
-            tokio::join!(dispatch(ctx.clone(), vec![msg]), native);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(dispatch(ctx.clone(), vec![msg]), native);
+            })
+            .await
+            .unwrap();
+            if delayed {
+                assert!(provider.calls.lock().unwrap().is_empty());
+                assert_eq!(f.sent_count(), 0);
+                break;
+            }
             assert!(
                 provider
                     .calls
@@ -1370,7 +1418,7 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
         }
         assert_eq!(
             f.sent_count(),
-            if enabled && binding == "local_whisper.selected" {
+            if enabled && owner_enabled && !collision && binding == "local_whisper.selected" {
                 2
             } else {
                 0
