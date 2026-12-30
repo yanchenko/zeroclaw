@@ -2237,6 +2237,7 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
             None => true,
         })
         .filter(|info| !field_visibility::is_excluded(&info.name, &excluded))
+        .map(|info| field_visibility::describe_voice_field(&config, info))
         .map(|info| {
             let populated = info.display_value != zeroclaw_config::traits::UNSET_DISPLAY;
             let is_sensitive = info.is_secret || info.derived_from_secret;

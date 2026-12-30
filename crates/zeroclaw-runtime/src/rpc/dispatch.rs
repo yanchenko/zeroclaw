@@ -13291,6 +13291,7 @@ impl RpcDispatcher {
                 None => true,
             })
             .filter(|info| !field_visibility::is_excluded(&info.name, &excluded))
+            .map(|info| field_visibility::describe_voice_field(&config, info))
             .map(|info| {
                 let env = config.prop_is_env_overridden(&info.name);
                 ConfigFieldEntry::from_prop_field(info, env)

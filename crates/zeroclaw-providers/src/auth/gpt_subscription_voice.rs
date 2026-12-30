@@ -200,18 +200,9 @@ fn session(offer: &str, instructions: &str, voice: Option<&str>) -> Result<Value
     });
     if let Some(voice) = voice {
         ensure!(
-            matches!(
-                voice,
-                "sol"
-                    | "arbor"
-                    | "breeze"
-                    | "cove"
-                    | "ember"
-                    | "juniper"
-                    | "maple"
-                    | "spruce"
-                    | "vale"
-            ),
+            zeroclaw_config::schema::SpeechToSpeechConfig::valid_gpt_subscription_voice(Some(
+                voice
+            )),
             "Unsupported GPT subscription voice"
         );
         session["audio"] = json!({"output":{"voice":voice}});
@@ -306,6 +297,20 @@ mod tests {
     fn gpt_subscription_transport_builder_error_class_is_static() {
         let error = client().unwrap().get("not a URL").build().unwrap_err();
         assert_eq!(request_error_class(&error), "builder");
+    }
+
+    #[test]
+    fn gpt_subscription_wire_uses_the_configured_voice_catalog() {
+        use zeroclaw_config::schema::SpeechToSpeechConfig;
+        for voice in SpeechToSpeechConfig::GPT_SUBSCRIPTION_VOICES {
+            let body = session("v=0\r\n", "fixture", Some(voice)).unwrap();
+            assert_eq!(body["session"]["audio"]["output"]["voice"], *voice);
+        }
+        let default = session("v=0\r\n", "fixture", None).unwrap();
+        assert!(default["session"].get("audio").is_none());
+        for voice in ["", "marin", "unknown"] {
+            assert!(session("v=0\r\n", "fixture", Some(voice)).is_err());
+        }
     }
 
     #[tokio::test]
