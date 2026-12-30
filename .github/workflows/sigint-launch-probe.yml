@@ -1,0 +1,152 @@
+name: Zerocode SIGINT launcher probe
+on:
+  push:
+    branches: [ci/sigint-launch-probe]
+permissions:
+  contents: read
+concurrency:
+  group: zerocode-sigint-launch-probe
+  cancel-in-progress: false
+jobs:
+  compare-launchers:
+    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/ci/sigint-launch-probe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          submodules: false
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: 1.100.1
+      - name: Prepare standard hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends lld clang cmake pkg-config libudev-dev
+          df -h .
+      - name: Compile once and compare exact test under both launchers
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = '21873db6e76ec43ad8bb5e5b5f177b20592e1461'
+          test "$(git rev-parse HEAD:apps/zerocode/src/main.rs)" = '1c6b9ae01b14481e25adbfa604f8c5b470fdd76f'
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/sigint-launch-probe.yml'
+          bash --version
+          env --version
+          setsid --version
+          env --default-signal=INT,QUIT true
+          probe() {
+            local mode=$1 pid rc=0
+            if [[ "$mode" == original ]]; then setsid sleep 60 & pid=$!
+            else env --default-signal=INT,QUIT setsid sleep 60 & pid=$!; fi
+            for i in $(seq 1 50); do
+              if [[ "$(cat "/proc/$pid/comm" 2>/dev/null || true)" == sleep ]]; then break; fi
+              sleep 0.1
+            done
+            if [[ "$(cat "/proc/$pid/comm" 2>/dev/null || true)" != sleep ]]; then
+              kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; echo 'probe failed to start'; return 1
+            fi
+            printf '%s background process signal disposition:\n' "$mode"
+            grep -E '^Sig(Blk|Ign|Cgt):' "/proc/$pid/status"
+            kill -INT "$pid"
+            sleep 0.2
+            if [[ "$mode" == original ]]; then
+              kill -0 "$pid" || { echo 'Original disposition did not reproduce'; return 1; }
+              kill -TERM "$pid"
+              wait "$pid" || rc=$?
+              echo "original ignored SIGINT; cleanup rc=$rc"
+              test "$rc" -eq 143
+            else
+              for i in $(seq 1 50); do
+                if ! kill -0 "$pid" 2>/dev/null; then break; fi
+                sleep 0.1
+              done
+              if kill -0 "$pid" 2>/dev/null; then
+                kill -TERM "$pid"; wait "$pid" || true
+                echo 'Corrected disposition still ignored SIGINT'; return 1
+              fi
+              wait "$pid" || rc=$?
+              echo "corrected received SIGINT; rc=$rc"
+              test "$rc" -eq 130
+            fi
+          }
+          probe original
+          probe corrected
+          run_guarded() {
+            local mode=$1 log=$2 pid rc=0
+            shift 2
+            if [[ "$mode" == original ]]; then
+              setsid "$@" >"$log" 2>&1 & pid=$!
+            else
+              env --default-signal=INT,QUIT setsid "$@" >"$log" 2>&1 & pid=$!
+            fi
+            while kill -0 "$pid" 2>/dev/null; do
+              if (( $(df -Pk . | awk 'NR==2 {print $4}') < 2097152 )); then
+                echo 'Disk guard: less than 2 GiB available' >&2
+                kill -TERM -- "-$pid" || true; wait "$pid" || true
+                return 125
+              fi
+              sleep 2
+            done
+            wait "$pid" || rc=$?
+            return "$rc"
+          }
+          build_log=$(mktemp)
+          if ! run_guarded corrected "$build_log" cargo test --locked -p zerocode --bin zerocode --no-run --message-format=json; then
+            tail -n 50 "$build_log"; exit 1
+          fi
+          binary=$(python3 - "$build_log" <<'PY'
+          import json, sys
+          found=set()
+          for line in open(sys.argv[1]):
+              try: record=json.loads(line)
+              except json.JSONDecodeError: continue
+              if record.get("reason")=="compiler-artifact" and record.get("target",{}).get("name")=="zerocode" and record.get("profile",{}).get("test") is True and record.get("executable"):
+                  found.add(record["executable"])
+          assert len(found)==1, found
+          print(found.pop())
+          PY
+          )
+          test -x "$binary"
+          hash=$(sha256sum "$binary")
+          echo "Compiled single test binary: $hash"
+          filter=connection_tests::insecure_tls_prompt_preserves_default_sigint
+          old_log=$(mktemp)
+          old_rc=0
+          run_guarded original "$old_log" cargo test --locked -p zerocode --bin zerocode "$filter" -- --exact --nocapture || old_rc=$?
+          cat "$old_log"
+          echo "Original launcher cargo exit=$old_rc"
+          test "$old_rc" -eq 101
+          grep -Fq 'SIGINT was swallowed while the insecure-TLS prompt was blocked' "$old_log"
+          grep -Fq '0 passed; 1 failed' "$old_log"
+          test "$(sha256sum "$binary")" = "$hash"
+          fixed_log=$(mktemp)
+          fixed_rc=0
+          run_guarded corrected "$fixed_log" cargo test --locked -p zerocode --bin zerocode "$filter" -- --exact --nocapture || fixed_rc=$?
+          cat "$fixed_log"
+          echo "Corrected launcher cargo exit=$fixed_rc"
+          test "$fixed_rc" -eq 0
+          grep -Fq '1 passed; 0 failed' "$fixed_log"
+          test "$(sha256sum "$binary")" = "$hash"
+          for related in connection_tests::spawned_daemon_parent_termination_signals_clean_up_child connection_tests::sigint_restores_terminal_state; do
+            related_log=$(mktemp)
+            if ! run_guarded corrected "$related_log" cargo test --locked -p zerocode --bin zerocode "$related" -- --exact --nocapture; then
+              cat "$related_log"; exit 1
+            fi
+            cat "$related_log"
+            grep -Fq '1 passed; 0 failed' "$related_log"
+            test "$(sha256sum "$binary")" = "$hash"
+          done
+          echo "PROVED: identical test binary failed only with inherited SIGINT ignore, passed with default signals restored."
