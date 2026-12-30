@@ -281,6 +281,10 @@ impl StagedFinalAttachment {
             && (self.policy_current)()
             && self.origin.ready().await
             && (self.policy_current)()
+            && channel.final_reply_attachment_valid(&self.attachment)
+            && channel
+                .final_reply_attachment_max_bytes()
+                .is_none_or(|max| self.attachment.data.len() as u64 <= max)
         {
             Some(self.attachment)
         } else {
@@ -742,7 +746,11 @@ impl SendViaTool {
         Ok(group.name)
     }
 
-    async fn stage_final_attachment(&self, target: &str, path: &str) -> Result<String, String> {
+    async fn stage_final_attachment(
+        &self,
+        target: &str,
+        path: &str,
+    ) -> Result<(String, Option<usize>), String> {
         let handle = TURN_ROUTING
             .try_with(Clone::clone)
             .ok()
@@ -781,7 +789,13 @@ impl SendViaTool {
         }
         let max_bytes = limits
             .max_attachment_bytes
-            .min(limits.max_total_attachment_bytes);
+            .min(limits.max_total_attachment_bytes)
+            .min(
+                origin
+                    .channel
+                    .final_reply_attachment_max_bytes()
+                    .unwrap_or(u64::MAX),
+            );
         let security = Arc::clone(&self.security);
         let path = path.to_owned();
         let attachment = tokio::task::spawn_blocking(move || {
@@ -791,8 +805,14 @@ impl SendViaTool {
         .map_err(|_| {
             crate::i18n::get_required_tool_string("tool-send-via-final-attachment-error-load")
         })??;
+        if !origin.channel.final_reply_attachment_valid(&attachment) {
+            return Err(crate::i18n::get_required_tool_string(
+                "tool-send-via-final-attachment-error-adapter",
+            ));
+        }
         let length = attachment.data.len() as u64;
         let filename = attachment.file_name.clone();
+        let caption_limit = origin.channel.final_reply_attachment_caption_limit();
         let tool = self.clone();
         let target = target.to_owned();
         let policy_origin = origin.clone();
@@ -823,7 +843,7 @@ impl SendViaTool {
             attachment,
             policy_current,
         });
-        Ok(filename)
+        Ok((filename, caption_limit))
     }
 
     /// Check that `channel` may carry attachments to this peer group, then load
@@ -1249,11 +1269,23 @@ impl Tool for SendViaTool {
                     )),
                 };
                 return Ok(match staged {
-                    Ok(filename) => ToolResult {
-                        success: true,
-                        output: ToolOutput::json(json!({"status":"staged","attachment":filename})),
-                        error: None,
-                    },
+                    Ok((filename, caption_limit)) => {
+                        let mut result = json!({"status":"staged","attachment":filename});
+                        if let Some(limit) = caption_limit {
+                            result["caption_required"] = json!(true);
+                            result["caption_max_utf16"] = json!(limit);
+                            result["instruction"] =
+                                json!(crate::i18n::get_required_tool_string_with_args(
+                                    "tool-send-via-final-attachment-caption",
+                                    &[("limit", &limit.to_string())]
+                                ));
+                        }
+                        ToolResult {
+                            success: true,
+                            output: ToolOutput::json(result),
+                            error: None,
+                        }
+                    }
                     Err(reason) => ToolResult {
                         success: false,
                         output: ToolOutput::json(json!({"status":"rejected","reason":reason})),
@@ -1502,7 +1534,8 @@ mod tests {
             self.strict_final_document.then_some(1024)
         }
         fn final_reply_attachment_valid(&self, attachment: &MediaAttachment) -> bool {
-            !self.strict_final_document || (!attachment.data.is_empty() && attachment.file_name == "valid.txt")
+            !self.strict_final_document
+                || (!attachment.data.is_empty() && attachment.file_name == "valid.txt")
         }
         async fn final_reply_attachment_readiness(
             &self,
@@ -3155,13 +3188,26 @@ mod tests {
             ..StubChannel::new("email")
         });
         ch.final_ready.store(true, Ordering::SeqCst);
-        let (tool, routing) = attachment_tool(fx.security(), ch.clone(), mail_group(true), SendViaToolConfig::default());
+        let (tool, routing) = attachment_tool(
+            fx.security(),
+            ch.clone(),
+            mail_group(true),
+            SendViaToolConfig::default(),
+        );
         for path in ["large.txt", "valid.txt", "bad!.txt", "valid.txt"] {
-            let successful = path == "valid.txt" && std::fs::metadata(fx.workspace.join(path)).unwrap().len() > 0;
+            let successful = path == "valid.txt"
+                && std::fs::metadata(fx.workspace.join(path)).unwrap().len() > 0;
             *routing.lock().unwrap() = TurnRoutingState::with_final_origin(FinalReplyOrigin::new(
-                "email.default".into(), ch.clone(), "ana@example.com".into(), "bound".into(), || true,
+                "email.default".into(),
+                ch.clone(),
+                "ana@example.com".into(),
+                "bound".into(),
+                || true,
             ));
-            let result = tool.execute(json!({"target":"mail","attachments":[path]})).await.unwrap();
+            let result = tool
+                .execute(json!({"target":"mail","attachments":[path]}))
+                .await
+                .unwrap();
             assert_eq!(result.success, successful);
             let staged = routing.lock().unwrap().take_final_attachment();
             assert_eq!(staged.is_some(), successful);
@@ -3171,7 +3217,9 @@ mod tests {
                 assert_eq!(output["caption_required"], true);
             }
             assert!(ch.sent.read().is_empty());
-            if path == "valid.txt" { fx.write("valid.txt", b"accepted"); }
+            if path == "valid.txt" {
+                fx.write("valid.txt", b"accepted");
+            }
         }
     }
 
