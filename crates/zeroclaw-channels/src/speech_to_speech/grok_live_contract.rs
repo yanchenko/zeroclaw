@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 #[cfg(test)]
 const MODEL: &str = "grok-voice-3.0";
+pub(super) const VOICE: &str = "eve";
 const MIC_BYTES: usize = 640; // 20 ms, 16 kHz, signed PCM16 mono.
 const MAX_AUDIO_BYTES: usize = 96_000;
 const MAX_WIRE: usize = 256 * 1024;
@@ -139,7 +140,7 @@ impl GrokContract {
         let tools=super::broker_functions().into_iter().map(|decl|json!({
             "type":"function","name":decl.name,"description":decl.description,"parameters":decl.parameters
         })).collect::<Vec<_>>();
-        let session = json!({"instructions":instructions,"voice":"eve","turn_detection":{"type":"server_vad"},
+        let session = json!({"instructions":instructions,"voice":VOICE,"turn_detection":{"type":"server_vad"},
             "resumption":{"enabled":false},"audio":{"input":{"format":{"type":"audio/pcm","rate":16000},"transport":"json"},
             "output":{"format":{"type":"audio/pcm","rate":24000},"transport":"json"}},"tools":tools});
         self.requested = Some(session.clone());

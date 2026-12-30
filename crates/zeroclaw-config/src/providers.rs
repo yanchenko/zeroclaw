@@ -1003,6 +1003,30 @@ define_speech_to_speech_providers! {
     }),
 }
 
+impl GptLiveSpeechProviderConfig {
+    /// Known subscription session shape for an explicitly authorized exchange.
+    /// Configuration shape and a named profile do not establish entitlement.
+    pub const SUBSCRIPTION_MODEL: &'static str = "gpt-live-1.1-codex";
+    pub const SUBSCRIPTION_VOICES: &'static [&'static str] = &[
+        "sol", "arbor", "breeze", "cove", "ember", "juniper", "maple", "spruce", "vale",
+    ];
+
+    pub fn subscription_profile(&self) -> Option<&str> {
+        let id = self.auth_profile.as_deref()?;
+        let name = id.strip_prefix("openai-codex:")?;
+        (self.model.as_deref() == Some(Self::SUBSCRIPTION_MODEL)
+            && self
+                .voice
+                .as_deref()
+                .is_none_or(|voice| Self::SUBSCRIPTION_VOICES.contains(&voice))
+            && !name.is_empty()
+            && name.len() <= 128
+            && !name.contains(':')
+            && !name.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .then_some(id)
+    }
+}
+
 /// Top-level wrapper for every configured provider category.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]

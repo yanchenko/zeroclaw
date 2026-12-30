@@ -79,18 +79,40 @@ fn grant_payload(bytes: &[u8], now: u64) -> Result<HeaderValue> {
     bearer(token)
 }
 
+fn qualified_profile(profile: &str) -> bool {
+    profile.strip_prefix("xai:").is_some_and(|name| {
+        !name.is_empty()
+            && name.len() <= 128
+            && !name.contains(':')
+            && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
+}
+
+/// Fixed wire model and voice supported by this connector. A selected
+/// subscription identifier is only preliminary eligibility, not entitlement.
+pub fn supports_subscription_profile(
+    model: Option<&str>,
+    voice: Option<&str>,
+    profile: &str,
+) -> bool {
+    qualified_profile(profile)
+        && model.is_none_or(|model| WS.split_once("?model=").is_some_and(|(_, m)| m == model))
+        && voice.is_none_or(|voice| voice == super::grok_live_contract::VOICE)
+}
+
+/// No proxy support in this fixed direct TLS connector.
+pub fn direct_subscription_available() -> bool {
+    !zeroclaw_config::schema::websocket_requires_proxy("channel.speech_to_speech", WS)
+        && !zeroclaw_config::schema::websocket_requires_proxy("model_provider.xai", WS)
+}
+
 async fn mint_subscription(
     auth: &AuthService,
     profile: &str,
     deadline: Instant,
 ) -> Result<HeaderValue> {
     // Exact provider-qualified profile only, never use an API key or active/default fallback.
-    if !profile.strip_prefix("xai:").is_some_and(|name| {
-        !name.is_empty()
-            && name.len() <= 128
-            && !name.contains(':')
-            && !name.chars().any(|c| c.is_whitespace() || c.is_control())
-    }) {
+    if !qualified_profile(profile) {
         return Err(GrokFault::MissingSubscriptionProfile);
     }
     let token = auth
@@ -201,9 +223,7 @@ impl GrokSession<TlsStream<TcpStream>> {
         if generation == 0 || stop.is_cancelled() || Instant::now() >= deadline {
             return Err(GrokFault::Closed);
         }
-        if zeroclaw_config::schema::websocket_requires_proxy("channel.speech_to_speech", WS)
-            || zeroclaw_config::schema::websocket_requires_proxy("model_provider.xai", WS)
-        {
+        if !direct_subscription_available() {
             return Err(GrokFault::ProxyRequired);
         }
         tokio::select! {

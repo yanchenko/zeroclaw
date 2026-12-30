@@ -159,6 +159,178 @@ impl NativeAccountHost {
         self.registration.register_voice_route(mode)
     }
 
+    /// Register exactly one explicitly selected provider profile for the
+    /// existing actor. This performs no native load or provider connection.
+    #[cfg(feature = "native-calls")]
+    pub async fn register_named_voice_provider(
+        &mut self,
+        config: &Config,
+        selected: &zeroclaw_config::providers::SpeechToSpeechProviderRef,
+        allow_provider: bool,
+        confirm_grok_subscription_entitlement: bool,
+    ) -> Result<VoiceEngineFactory> {
+        use zeroclaw_channels::speech_to_speech::{DEFAULT_BROKER_PERSONA, media::PlaybackMode};
+        use zeroclaw_config::providers::SpeechToSpeechProviderEntry;
+        use zeroclaw_config::schema::{ModelKind, SpeechToSpeechConfig};
+        use zeroclaw_gemini_live::session::ClientConfig;
+
+        ensure!(
+            allow_provider && !self.cancel.is_cancelled(),
+            "explicit live voice provider authorization required"
+        );
+        ensure!(
+            !(config.proxy.enabled && config.proxy.has_any_proxy_url()),
+            "native voice does not support configured proxy"
+        );
+        self.registration.validate_config(config)?;
+        match config.providers.speech_to_speech.find(selected) {
+            Some(SpeechToSpeechProviderEntry::GeminiLive(profile)) => {
+                ensure!(
+                    !confirm_grok_subscription_entitlement
+                        && profile
+                            .api_key
+                            .as_deref()
+                            .is_some_and(|key| !key.trim().is_empty())
+                        && profile
+                            .model
+                            .as_deref()
+                            .is_none_or(|m| !m.trim().is_empty())
+                        && profile
+                            .voice
+                            .as_deref()
+                            .is_none_or(|v| !v.trim().is_empty())
+                        && !zeroclaw_config::schema::websocket_requires_proxy(
+                            "channel.speech_to_speech",
+                            "wss://generativelanguage.googleapis.com/",
+                        ),
+                    "explicit Gemini native audio profile required"
+                );
+                let profile = SpeechToSpeechConfig {
+                    model_kind: ModelKind::NativeAudio,
+                    model: profile.model.clone().unwrap_or_default(),
+                    voice: profile.voice.clone(),
+                    api_key: profile.api_key.clone(),
+                    ..Default::default()
+                };
+                let route = self.register_voice_route(PlaybackMode::Legacy)?;
+                Ok(super::tgcalls_engine::registered_gemini_voice(
+                    route,
+                    Handle::current(),
+                    move || {
+                        let setup = zeroclaw_channels::speech_to_speech::build_broker_setup(
+                            &profile,
+                            DEFAULT_BROKER_PERSONA,
+                        );
+                        Ok(ClientConfig {
+                            model: setup.model,
+                            api_key: profile
+                                .api_key
+                                .clone()
+                                .ok_or_else(|| anyhow::Error::msg("Gemini key absent"))?,
+                            proxy: None,
+                            setup,
+                            max_reconnect_attempts: Some(0),
+                        })
+                    },
+                ))
+            }
+            #[cfg(feature = "grok-subscription-ws")]
+            Some(SpeechToSpeechProviderEntry::GrokLive(profile)) => {
+                use zeroclaw_channels::speech_to_speech::grok_subscription_ws::{
+                    direct_subscription_available, supports_subscription_profile,
+                };
+                use zeroclaw_providers::auth::AuthService;
+                ensure!(
+                    confirm_grok_subscription_entitlement && direct_subscription_available(),
+                    "Grok subscription entitlement or direct transport unavailable"
+                );
+                let name = profile
+                    .auth_profile
+                    .as_deref()
+                    .filter(|name| {
+                        supports_subscription_profile(
+                            profile.model.as_deref(),
+                            profile.voice.as_deref(),
+                            name,
+                        )
+                    })
+                    .ok_or_else(|| {
+                        anyhow::Error::msg("eligible named Grok subscription profile required")
+                    })?
+                    .to_owned();
+                let auth = AuthService::from_config(config);
+                ensure!(
+                    auth.list_profile_ids().await?.iter().any(|id| id == &name),
+                    "named Grok authentication profile unavailable"
+                );
+                let route = self.register_voice_route(PlaybackMode::Tracked)?;
+                Ok(super::tgcalls_engine::registered_grok_voice(
+                    route,
+                    Handle::current(),
+                    auth,
+                    name,
+                    DEFAULT_BROKER_PERSONA.into(),
+                ))
+            }
+            _ => anyhow::bail!("named provider unsupported by this native host"),
+        }
+    }
+
+    /// The trusted local caller provides a fresh authorized SDP exchange
+    /// maker, bound to the exact resolved named subscription profile. No
+    /// configuration alone can grant GPT voice access or use project billing.
+    #[cfg(feature = "gpt-subscription-rtc")]
+    pub async fn register_named_gpt_subscription<M, E, F>(
+        &mut self,
+        config: &Config,
+        selected: &zeroclaw_config::providers::SpeechToSpeechProviderRef,
+        allow_provider: bool,
+        mut make_exchange: M,
+    ) -> Result<VoiceEngineFactory>
+    where
+        M: FnMut(&str, &str, Option<&str>, &str) -> Result<E> + Send + 'static,
+        E: FnOnce(String) -> F + Send + 'static,
+        F: std::future::Future<Output = Result<String>> + Send + 'static,
+    {
+        use zeroclaw_channels::speech_to_speech::{DEFAULT_BROKER_PERSONA, media::PlaybackMode};
+        use zeroclaw_config::providers::SpeechToSpeechProviderEntry;
+        use zeroclaw_providers::auth::AuthService;
+        ensure!(
+            allow_provider && !self.cancel.is_cancelled(),
+            "explicit GPT subscription voice authorization required"
+        );
+        ensure!(
+            !(config.proxy.enabled && config.proxy.has_any_proxy_url()),
+            "native voice does not support configured proxy"
+        );
+        self.registration.validate_config(config)?;
+        let Some(SpeechToSpeechProviderEntry::GptLive(profile)) =
+            config.providers.speech_to_speech.find(selected)
+        else {
+            anyhow::bail!("explicit GPT subscription profile required");
+        };
+        let name = profile
+            .subscription_profile()
+            .ok_or_else(|| anyhow::Error::msg("eligible named GPT subscription profile required"))?
+            .to_owned();
+        let model = profile
+            .model
+            .clone()
+            .ok_or_else(|| anyhow::Error::msg("GPT subscription model absent"))?;
+        let voice = profile.voice.clone();
+        let auth = AuthService::from_config(config);
+        ensure!(
+            auth.list_profile_ids().await?.iter().any(|id| id == &name),
+            "named GPT authentication profile unavailable"
+        );
+        let route = self.register_voice_route(PlaybackMode::Legacy)?;
+        Ok(super::tgcalls_engine::registered_gpt_voice(
+            route,
+            Handle::current(),
+            move || make_exchange(&name, &model, voice.as_deref(), DEFAULT_BROKER_PERSONA),
+        ))
+    }
+
     pub fn control(&self) -> NativeHostControl {
         NativeHostControl {
             channel: Arc::downgrade(&self.channel),

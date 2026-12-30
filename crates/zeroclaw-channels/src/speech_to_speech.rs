@@ -177,7 +177,7 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// generic and standalone: this is the voice-facing broker's persona, not
 /// the agent's own instructions, so it must never fall back to (or even
 /// mention) `AGENTS.md`.
-const DEFAULT_BROKER_PERSONA: &str = "You are a helpful voice call broker. Speak naturally \
+pub const DEFAULT_BROKER_PERSONA: &str = "You are a helpful voice call broker. Speak naturally \
     and concisely, as if on a phone call. When the caller asks for something you cannot \
     answer yourself, relay it to the agent via consult_agent and relay its reply back in \
     your own words. When the call is over, end it with end_session.";
