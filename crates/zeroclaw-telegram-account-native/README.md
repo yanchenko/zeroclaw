@@ -36,8 +36,13 @@ Beyond the explicit final media extensions below, no file, sticker, sound,
 attachment, group, voice, media, draft, QR, credential persistence, or
 arbitrary RPC is provided.
 
-One final reply can claim one exact actor receipt. Outbound text is a literal
-typed SendMessage with link previews disabled. The native owner starts
+One final reply can claim one exact actor receipt. Outbound text uses the
+shared Telegram Markdown/HTML renderer and the pinned local TDLib parser,
+with link previews disabled. Only validated, bounded UTF-16 formatting
+entities and HTTP(S) links are accepted; unsupported or invalid formatting
+keeps the original literal text in the same typed SendMessage. This creates
+no other network request or retry. Document captions and voice notes remain
+unchanged. The native owner starts
 handoff only after a genuinely idle receive and an exact current actor
 claim. Both local pending receipt and terminal server metadata are required
 for a successful reply; ambiguous or conflicting results are Unknown, never
