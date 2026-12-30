@@ -16,6 +16,8 @@ pub mod login_probe;
 pub mod login_relink;
 #[cfg(feature = "channel-telegram")]
 pub(crate) mod model_picker_delivery;
+#[cfg(feature = "channel-matrix")]
+pub(crate) mod ogg_opus;
 pub mod orchestrator;
 pub mod paced_channel;
 /// Sentence and paragraph boundaries for streaming voice replies.
