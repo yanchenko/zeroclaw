@@ -259,6 +259,19 @@ jobs:
               if voice_profile(('speech-to-speech', 'speech_to_speech', 'owned_gemini', 'owned_gpt', 'owned_grok', 'gpt-subscription', 'gpt_subscription', 'grok_subscription', 'voice', 'speech-session')): profiles.add('voice')
               if profile(('telegram-account', 'telegram_account', 'telegram_owner_gate')): profiles.add('account')
               if profile(('typing',)): profiles.add('typing')
+              # This branch owns the generic receipt-bound dispatcher test;
+              # account-only module filters otherwise omit it. Require a
+              # relevant source change, not just the branch's document name.
+              if ref.startswith('upstream-prep/telegram-native-final-document') and any(f in {
+                  'crates/zeroclaw-api/src/channel.rs',
+                  'crates/zeroclaw-channels/src/orchestrator/mod.rs',
+                  'crates/zeroclaw-channels/src/telegram_account.rs',
+                  'crates/zeroclaw-tools/src/send_via.rs',
+                  native_src + 'identity.rs',
+                  native_src + 'native_owner.rs',
+                  native_src + 'submission.rs',
+              } for f in files):
+                  profiles.add('final-document')
               if any(f in ('crates/zeroclaw-channels/src/telegram.rs', 'crates/zeroclaw-channels/src/telegram_sticker.rs') for f in files):
                   profiles.add('telegram-bot')
               if 'telegram-bot' in profiles and ('crates/zeroclaw-channels/src/telegram_sticker.rs' in files or 'telegram-sticker' in ref):
@@ -297,7 +310,7 @@ jobs:
           if 'sop' in profiles:
               pkgs.update(('zeroclaw-config', 'zeroclaw-gateway'))
               special.update(('zeroclaw-config', 'zeroclaw-gateway', 'zeroclaw-runtime', 'zeroclaw-sop'))
-          if profiles & {'voice', 'account', 'typing', 'telegram-bot'}:
+          if profiles & {'voice', 'account', 'typing', 'telegram-bot', 'final-document'}:
               pkgs.add('zeroclaw-channels')
               special.add('zeroclaw-channels')
           if 'postgres' in profiles:
@@ -316,6 +329,8 @@ jobs:
               # The normal direct accepted-lease test must execute; the
               # separately ignored provider refusal is run with the ABI fixture.
               tests.add(('zeroclaw-telegram-account-native', 'lib', 'voice_call::'))
+          if 'final-document' in profiles:
+              tests.add(('zeroclaw-channels', 'lib', 'actual_dispatcher_consumes_staged_attachment_only_in_exact_final_reply'))
           covered = {t[0] for t in tests}
           for pkg in pkgs - covered - special:
               if pkg == 'zeroclaw' and profiles:
