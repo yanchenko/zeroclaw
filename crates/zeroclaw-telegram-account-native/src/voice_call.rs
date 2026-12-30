@@ -686,3 +686,206 @@ impl VoiceTransport {
         self.sealed = true;
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+    };
+    use tokio_util::sync::CancellationToken;
+    use zeroclaw_channels::{
+        orchestrator::NativeAccountRegistration, telegram_account::VerifiedIdentity,
+    };
+
+    struct FixtureEngine(CancellationToken);
+    impl VoiceEngine for FixtureEngine {
+        fn receive_signaling(&mut self, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn pop_signaling(&mut self) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn tick(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn is_closed(&self) -> bool {
+            self.0.is_cancelled()
+        }
+        fn stop(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn negotiated_ready(lease: &NativeCallLease) -> VoiceReady {
+        // Typed metadata projected at the actual Ready boundary. The fixture
+        // uses documentation-only IP/key data; no native library is loaded.
+        let body = serde_json::json!({
+            "call": {
+                "@type": "call",
+                "id": lease.call_id(),
+                "unique_id": lease.unique_id().to_string(),
+                "user_id": 42,
+                "is_outgoing": false,
+                "is_video": false,
+                "state": {
+                    "@type": "callStateReady",
+                    "encryption_key": STANDARD.encode([7u8; 256]),
+                    "allow_p2p": false,
+                    "protocol": {
+                        "@type": "callProtocol",
+                        "udp_p2p": true,
+                        "udp_reflector": true,
+                        "min_layer": 65,
+                        "max_layer": 92,
+                        "library_versions": [call_wire::VOICE_VERSION]
+                    },
+                    "servers": [{
+                        "@type": "callServer",
+                        "id": "99",
+                        "ip_address": "192.0.2.1",
+                        "ipv6_address": "",
+                        "port": 443,
+                        "type": {
+                            "@type": "callServerTypeTelegramReflector",
+                            "peer_tag": STANDARD.encode([1u8; 16]),
+                            "is_tcp": true
+                        }
+                    }]
+                }
+            }
+        });
+        serde_json::from_value::<ReadyEnvelope>(body)
+            .unwrap()
+            .into_ready(lease.call_id(), lease.unique_id())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_voice_factory_rechecks_dispatcher_readiness_before_opening_accepted_lease() {
+        // Real actor and SQLite receipt owner, but no TDLib ClientId, network
+        // or audio device. Voice-only admission doesn't need a text-date wait.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (channel, _outbound) = TelegramAccountChannel::open(
+            "fixture".into(),
+            crate::test_support::ENROLLMENT,
+            dir.path().join("receipts.sqlite"),
+        )
+        .await
+        .unwrap();
+        let channel = Arc::new(channel);
+        let _registration = NativeAccountRegistration::new(channel.clone(), "agent".into())
+            .await
+            .unwrap();
+        channel
+            .bind_owner_route("agent".into(), "history".into())
+            .await
+            .unwrap();
+        let ticket = channel.begin_authorization().await.unwrap();
+        let identity = channel
+            .verify_native_identity(
+                ticket,
+                VerifiedIdentity {
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    ordinary_private: true,
+                },
+            )
+            .await
+            .unwrap();
+        let chat = channel.prepare_native_chat_consent().await.unwrap();
+        channel.grant_native_chat_consent(chat).await.unwrap();
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        let observed = channel
+            .begin_native_call_observation(identity)
+            .await
+            .unwrap();
+        assert!(
+            channel
+                .record_native_incoming_call(observed, 42, 7, -9)
+                .await
+                .unwrap()
+        );
+        let offer = channel
+            .prepare_native_incoming_call()
+            .await
+            .unwrap()
+            .unwrap();
+        channel.accept_native_incoming_call(offer).await.unwrap();
+        let lease = channel
+            .take_native_incoming_call(identity)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let readiness = ready.clone();
+        let opened = calls.clone();
+        let mut transport = VoiceTransport::new(VoiceEngineFactory::new(
+            move || readiness.load(Ordering::Acquire),
+            move |negotiated, admitted| {
+                assert_eq!(admitted.call_id(), 7);
+                assert_eq!(admitted.unique_id(), -9);
+                assert!(admitted.generation() > 0);
+                assert!(!admitted.cancellation().is_cancelled());
+                assert_eq!(negotiated.key(), &[7; 256]);
+                assert_eq!(negotiated.servers.len(), 1);
+                assert_eq!(negotiated.servers[0].host, "192.0.2.1");
+                assert!(!negotiated.enable_p2p);
+                opened.fetch_add(1, Ordering::AcqRel);
+                Ok(Box::new(FixtureEngine(admitted.cancellation())))
+            },
+        ));
+        assert!(!transport.wants_offer());
+        assert!(!transport.occupied());
+        assert!(
+            transport
+                .factory
+                .open(negotiated_ready(&lease), &lease)
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+
+        ready.store(true, Ordering::Release);
+        assert!(transport.wants_offer());
+        channel
+            .check_native_call(identity, lease.authority())
+            .await
+            .unwrap();
+        let engine = transport
+            .factory
+            .open(negotiated_ready(&lease), &lease)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert!(!engine.is_closed());
+
+        // Dispatcher readiness is a separate, mutable observation; check it
+        // again at the actual factory entry, not only at offer time.
+        ready.store(false, Ordering::Release);
+        assert!(
+            transport
+                .factory
+                .open(negotiated_ready(&lease), &lease)
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        channel.revoke_native_voice_consent().await.unwrap();
+        assert!(lease.cancellation().is_cancelled());
+        assert!(engine.is_closed());
+        assert!(
+            channel
+                .check_native_call(identity, lease.authority())
+                .await
+                .is_err()
+        );
+    }
+}
