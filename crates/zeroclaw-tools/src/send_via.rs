@@ -1,6 +1,8 @@
 //! Per-turn output routing tool (`send_via`).
 
-use crate::helpers::outbound_attachment::{read_final_workspace_attachment, read_workspace_attachment};
+use crate::helpers::outbound_attachment::{
+    read_final_workspace_attachment, read_workspace_attachment,
+};
 use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashMap;
