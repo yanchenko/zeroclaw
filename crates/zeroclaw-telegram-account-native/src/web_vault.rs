@@ -527,8 +527,10 @@ impl Vault {
 
     /// Compare with the controller's independently verified current provider
     /// identity, configuration and account binding. No access is established
-    /// by a matching marker alone.
-    pub fn remembered_voice_matching(
+    /// by a matching marker alone. Fixture-only until a production provider
+    /// activation path exists.
+    #[cfg(test)]
+    fn remembered_voice_matching(
         &self,
         record: &VaultRecord,
         provider: &SpeechToSpeechProviderRef,
@@ -544,12 +546,12 @@ impl Vault {
         })
     }
 
-    #[cfg(feature = "web-onboarding")]
-    pub fn remember_voice(&self, record: &mut VaultRecord, grant: VoiceGrant) -> Result<()> {
+    #[cfg(test)]
+    fn remember_voice(&self, record: &mut VaultRecord, grant: VoiceGrant) -> Result<()> {
         self.remember_voice_with_publish(record, grant, atomic_private_write)
     }
 
-    #[cfg(feature = "web-onboarding")]
+    #[cfg(test)]
     fn remember_voice_with_publish(
         &self,
         record: &mut VaultRecord,

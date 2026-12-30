@@ -487,16 +487,15 @@ impl BootstrapState {
         match event {
             Event::Authorization(phase) if self.permitted(phase) => {
                 if self.pending {
-                    if let Some(previous) = self.deferred.replace(phase) {
-                        if !(self.qr
+                    if let Some(previous) = self.deferred.replace(phase)
+                        && !(self.qr
                             && previous == AuthPhase::Qr
                             && matches!(
                                 phase,
                                 AuthPhase::Qr | AuthPhase::Ready | AuthPhase::Password
                             ))
-                        {
-                            return Step::Reject;
-                        }
+                    {
+                        return Step::Reject;
                     }
                     Step::Wait
                 } else {
@@ -690,10 +689,10 @@ pub(super) unsafe fn authenticate_local_with_prompts(
                 "native authorization changed while awaiting local input"
             );
             #[cfg(feature = "web-onboarding")]
-            if matches!(event, Event::Authorization(phase) if phase != AuthPhase::Qr) {
-                if let Some(display) = &parameters.qr {
-                    display.clear();
-                }
+            if matches!(event, Event::Authorization(phase) if phase != AuthPhase::Qr)
+                && let Some(display) = &parameters.qr
+            {
+                display.clear();
             }
             match state.advance(event) {
                 Step::Wait => {}

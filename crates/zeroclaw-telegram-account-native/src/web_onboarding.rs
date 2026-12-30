@@ -184,13 +184,13 @@ fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
     // A default-off slot may already contain a local path and named provider.
     // It is not an existing enrollment until an actual identity was saved.
     let existing = profile.filter(|p| p.account_generation != 0);
-    if let Some(profile) = profile {
-        if let Some(selected) = &profile.voice_provider {
-            ensure!(
-                config.providers.speech_to_speech.find(selected).is_some(),
-                "Telegram selected voice provider unavailable"
-            );
-        }
+    if let Some(profile) = profile
+        && let Some(selected) = &profile.voice_provider
+    {
+        ensure!(
+            config.providers.speech_to_speech.find(selected).is_some(),
+            "Telegram selected voice provider unavailable"
+        );
     }
     // Native code paths are not accepted from an HTTP request. Reuse an
     // explicitly configured local profile or the installed trusted location.
@@ -750,7 +750,7 @@ impl WebAccountController {
         });
         // The live publication observer owns stale-scope cancellation even
         // if the browser disconnects or scans a QR without a prompt callback.
-        tokio::spawn(self.clone().watch_draft(
+        ::zeroclaw_spawn::spawn!(self.clone().watch_draft(
             live.clone(),
             task_id.clone(),
             task_cancel.clone(),
@@ -758,7 +758,7 @@ impl WebAccountController {
         ));
         // This task is intentionally retained if the HTTP request disconnects;
         // the local setup ID, cancellation and native input deadlines own it.
-        tokio::spawn(async move {
+        ::zeroclaw_spawn::spawn!(async move {
             // SAFETY: exact digest was explicitly confirmed, checked again at
             // load, and this controller admits one native process owner.
             let candidate = unsafe {
@@ -1218,14 +1218,14 @@ impl WebAccountController {
             state.phase = "restart_required";
             return;
         }
-        if state.phase == "starting" {
-            if let Some(draft) = state.draft.take() {
-                if let Some(record) = draft.record.as_ref() {
-                    let _ = revoke_remembered(&draft.plan.config_dir, &record.scope);
-                    let _ = revoke_remembered_voice(&draft.plan.config_dir, &record.scope);
-                }
-                draft.cancel.cancel();
+        if state.phase == "starting"
+            && let Some(draft) = state.draft.take()
+        {
+            if let Some(record) = draft.record.as_ref() {
+                let _ = revoke_remembered(&draft.plan.config_dir, &record.scope);
+                let _ = revoke_remembered_voice(&draft.plan.config_dir, &record.scope);
             }
+            draft.cancel.cancel();
         }
         if state.draft.is_none() {
             state.phase = if state.native_claimed {
@@ -1343,12 +1343,11 @@ fn poll_prompt(
     pending: &mut Option<(String, LoginPrompt)>,
     prompts: Option<&mut mpsc::Receiver<LoginPrompt>>,
 ) {
-    if pending.is_none() {
-        if let Some(prompt) = prompts.and_then(|rx| rx.try_recv().ok()) {
-            if let Ok(id) = nonce() {
-                *pending = Some((id, prompt));
-            }
-        }
+    if pending.is_none()
+        && let Some(prompt) = prompts.and_then(|rx| rx.try_recv().ok())
+        && let Ok(id) = nonce()
+    {
+        *pending = Some((id, prompt));
     }
 }
 
@@ -1704,7 +1703,7 @@ mod tests {
             state.phase = "connecting";
             state.draft = Some(draft);
         }
-        let watcher = tokio::spawn(controller.clone().watch_draft(
+        let watcher = ::zeroclaw_spawn::spawn!(controller.clone().watch_draft(
             live.handle(),
             "setup-fixture".into(),
             cancel.clone(),
@@ -1753,7 +1752,7 @@ mod tests {
                 };
                 state.draft = Some(draft);
             }
-            let watcher = tokio::spawn(controller.clone().watch_draft(
+            let watcher = ::zeroclaw_spawn::spawn!(controller.clone().watch_draft(
                 live.handle(),
                 "setup-fixture".into(),
                 cancel.clone(),
