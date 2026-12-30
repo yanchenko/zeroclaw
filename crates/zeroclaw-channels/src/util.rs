@@ -499,7 +499,11 @@ pub(crate) fn parse_attachment_markers_of_kinds(
 /// Both APIs reject a longer caption rather than truncating it, so a message
 /// above the limit keeps its text in a separate message instead of losing the
 /// media message to a rejection.
-#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web"))]
+#[cfg(any(
+    feature = "channel-telegram",
+    feature = "whatsapp-web",
+    feature = "channel-telegram-account"
+))]
 pub(crate) const MAX_MEDIA_CAPTION_CHARS: usize = 1024;
 
 /// The caption `text` can be sent as on a media message, or `None` when it
@@ -513,8 +517,12 @@ pub(crate) const MAX_MEDIA_CAPTION_CHARS: usize = 1024;
 /// caption just under the limit be rejected after upload. Markdown formatting
 /// is stripped by Telegram's entity parsing, so the raw text is an upper bound
 /// on the caption Telegram actually counts.
-#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web"))]
-pub(crate) fn media_caption(text: &str) -> Option<&str> {
+#[cfg(any(
+    feature = "channel-telegram",
+    feature = "whatsapp-web",
+    feature = "channel-telegram-account"
+))]
+pub fn media_caption(text: &str) -> Option<&str> {
     let caption = text.trim();
     (!caption.is_empty() && caption.encode_utf16().count() <= MAX_MEDIA_CAPTION_CHARS)
         .then_some(caption)

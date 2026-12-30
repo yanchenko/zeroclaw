@@ -1,6 +1,8 @@
 //! Per-turn output routing tool (`send_via`).
 
-use crate::helpers::outbound_attachment::{read_final_workspace_attachment, read_workspace_attachment};
+use crate::helpers::outbound_attachment::{
+    read_final_workspace_attachment, read_workspace_attachment,
+};
 use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashMap;
@@ -3096,16 +3098,33 @@ mod tests {
         };
         let ch = Arc::new(StubChannel::with_attachments("email"));
         ch.final_ready.store(true, Ordering::SeqCst);
-        let (tool, routing) = attachment_tool(security, ch.clone(), mail_group(true), SendViaToolConfig::default());
+        let (tool, routing) = attachment_tool(
+            security,
+            ch.clone(),
+            mail_group(true),
+            SendViaToolConfig::default(),
+        );
         // Existing explicit body+attachment remains able to use the authorized
         // readable root. Only the new final receipt scope is more restrictive.
-        assert!(tool.execute(send_with(json!([outside.to_str().unwrap()]))).await.unwrap().success);
+        assert!(
+            tool.execute(send_with(json!([outside.to_str().unwrap()])))
+                .await
+                .unwrap()
+                .success
+        );
         assert_eq!(ch.sent.read().len(), 1);
         for (path, expected) in [(outside.to_str().unwrap(), false), ("inside.txt", true)] {
             *routing.lock().unwrap() = TurnRoutingState::with_final_origin(FinalReplyOrigin::new(
-                "email.default".into(), ch.clone(), "ana@example.com".into(), "bound".into(), || true,
+                "email.default".into(),
+                ch.clone(),
+                "ana@example.com".into(),
+                "bound".into(),
+                || true,
             ));
-            let result = tool.execute(json!({"target":"mail","attachments":[path]})).await.unwrap();
+            let result = tool
+                .execute(json!({"target":"mail","attachments":[path]}))
+                .await
+                .unwrap();
             assert_eq!(result.success, expected);
             let staged = routing.lock().unwrap().take_final_attachment();
             assert_eq!(staged.is_some(), expected);
