@@ -230,6 +230,9 @@ impl PreparedSend {
     ) -> Result<()> {
         channel.validate_native_claim(epoch, &self.claim).await
     }
+    pub(super) fn begin_native_handoff(&self) -> Result<()> {
+        self.claim.begin_native_handoff()
+    }
     pub(super) async fn complete_native(
         self,
         channel: &TelegramAccountChannel,

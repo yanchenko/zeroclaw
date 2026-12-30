@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{
     Arc,
-    atomic::Ordering,
+    atomic::{AtomicU8, Ordering},
     mpsc::{self, RecvTimeoutError, SyncSender},
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -304,9 +304,63 @@ enum OutboundPurpose {
     LiveNotice(u64),
 }
 
+// One marker spans actor authorization and the irreversible native handoff
+// boundary. A timeout can retire either unoffered phase without sealing the
+// transport. Once claimed, the external outcome cannot be assumed.
+#[derive(Default)]
+struct OutboundHandoff(AtomicU8);
+impl OutboundHandoff {
+    const PENDING: u8 = 0;
+    const AUTHORIZED: u8 = 1;
+    const CLAIMED: u8 = 2;
+    const EXPIRED: u8 = 3;
+
+    fn authorize(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::PENDING,
+                Self::AUTHORIZED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn claim(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::AUTHORIZED,
+                Self::CLAIMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn retire_unoffered(&self) -> bool {
+        loop {
+            let state = self.0.load(Ordering::Acquire);
+            match state {
+                Self::CLAIMED => return false,
+                Self::EXPIRED => return true,
+                _ => {
+                    if self
+                        .0
+                        .compare_exchange(state, Self::EXPIRED, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A one-shot command produced only after an exact current receipt. The
 /// transport owns final correlation; consuming this object ends the command.
 pub struct OutboundText {
+    handoff: Arc<OutboundHandoff>,
     purpose: OutboundPurpose,
     captured: Authority,
     text: String,
@@ -320,8 +374,9 @@ pub struct ClaimedOutboundText {
     chat_id: u64,
     text: String,
     purpose: OutboundPurpose,
-    #[cfg(feature = "channel-speech-to-speech")]
-    notice_handed_off: Option<Arc<AtomicBool>>,
+    handoff: Arc<OutboundHandoff>,
+    grant_stop: CancellationToken,
+    actor_stop: CancellationToken,
     captured: Authority,
     cancel: Option<CancellationToken>,
     deadline: Instant,
@@ -349,11 +404,27 @@ impl ClaimedOutboundText {
     }
     pub fn cancelled_or_expired(&self) -> bool {
         self.completion.is_closed()
+            || self.grant_stop.is_cancelled()
+            || self.actor_stop.is_cancelled()
             || Instant::now() >= self.deadline
             || self
                 .cancel
                 .as_ref()
                 .is_some_and(CancellationToken::is_cancelled)
+    }
+    /// Sole native owner calls this immediately before submitting the already
+    /// authorized request. This is not a claim of remote delivery.
+    pub fn begin_native_handoff(&self) -> Result<()> {
+        ensure!(
+            !self.cancelled_or_expired(),
+            "account native handoff expired"
+        );
+        ensure!(self.handoff.claim(), "account native handoff denied");
+        ensure!(
+            !self.cancelled_or_expired(),
+            "account native handoff expired"
+        );
+        Ok(())
     }
 }
 /// A fixed local input outcome, never an agent-authored or caller-supplied
@@ -483,6 +554,17 @@ impl SelectiveClock {
     }
 }
 
+struct SelectiveGrant {
+    authority: Authority,
+    grant_secs: u64,
+    stop: CancellationToken,
+}
+impl Drop for SelectiveGrant {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
 struct State {
     gate: OwnerGate<SqliteStore>,
     // Dropped after the gate/connection, keeping receipt ownership until close.
@@ -491,7 +573,7 @@ struct State {
     alias: String,
     identity_ticket: Option<u128>,
     // Wall time is an actor-owned fact of the exact consent revision.
-    selective_grant: Option<(Authority, u64)>,
+    selective_grant: Option<SelectiveGrant>,
     selective_clock: Arc<SelectiveClock>,
     pending: HashMap<String, Pending>,
     active: HashMap<String, Active>,
@@ -505,6 +587,11 @@ struct State {
     seen_native_calls: HashSet<(i32, i64)>,
 }
 impl State {
+    fn grant_identity(&self) -> Option<(Authority, u64)> {
+        self.selective_grant
+            .as_ref()
+            .map(|grant| (grant.authority, grant.grant_secs))
+    }
     fn selective_now(&mut self) -> Result<u64> {
         match self.selective_clock.now() {
             Ok(now) => Ok(now),
@@ -533,7 +620,7 @@ impl State {
         ensure!(
             Instant::now() < window.deadline
                 && window.enrollment == self.enrollment
-                && self.selective_grant == Some((window.authority, window.grant_secs))
+                && self.grant_identity() == Some((window.authority, window.grant_secs))
                 && self.gate.check_chat(window.authority).is_ok()
                 && window
                     .live_call
@@ -578,12 +665,15 @@ impl State {
                 .gate
                 .capture()
                 .map_err(|_| anyhow::Error::msg("account authority denied"))?;
-            if !self
-                .selective_grant
-                .is_some_and(|(previous, _)| previous == authority)
-            {
-                self.selective_grant = Some((authority, now));
-            }
+            let grant_secs = self
+                .grant_identity()
+                .filter(|(previous, _)| *previous == authority)
+                .map_or(now, |(_, previous)| previous);
+            self.selective_grant = Some(SelectiveGrant {
+                authority,
+                grant_secs,
+                stop: CancellationToken::new(),
+            });
         } else {
             self.selective_grant = None;
         }
@@ -608,6 +698,9 @@ impl State {
         self.active.retain(|_, a| now < a.deadline);
     }
     fn clear_captures(&mut self) {
+        if let Some(grant) = &self.selective_grant {
+            grant.stop.cancel();
+        }
         self.pending.clear();
         self.active.clear();
         self.pending_native_call = None;
@@ -1477,7 +1570,7 @@ impl TelegramAccountChannel {
             );
             // Voice consent alone must still permit the call. It does not
             // authorize reading or sending typed user content.
-            let Some((captured, grant_secs)) = s.selective_grant else {
+            let Some((captured, grant_secs)) = s.grant_identity() else {
                 return Ok(None);
             };
             ensure!(
@@ -1521,7 +1614,7 @@ impl TelegramAccountChannel {
                 "account native identity epoch changed"
             );
             let (authority, grant_secs) = s
-                .selective_grant
+                .grant_identity()
                 .ok_or_else(|| anyhow::Error::msg("account selective grant absent"))?;
             s.gate
                 .check_chat(authority)
@@ -1718,6 +1811,8 @@ impl TelegramAccountChannel {
     #[cfg(feature = "channel-speech-to-speech")]
     pub async fn send_live_input_notice(&self, notice: LiveInputNotice) -> Result<()> {
         let (completion, receipt) = oneshot::channel();
+        let handoff = Arc::new(OutboundHandoff::default());
+        let offer_handoff = handoff.clone();
         // Reserve capacity before consuming the durable receipt. Waiting
         // happens only in the async local outcome task, not the native owner.
         let outbound =
@@ -1742,7 +1837,8 @@ impl TelegramAccountChannel {
                                     Arc::ptr_eq(&proof.clock, &s.selective_clock)
                                 })
                                 && window.enrollment == s.enrollment
-                                && s.selective_grant == Some((window.authority, window.grant_secs))
+                                && s.grant_identity()
+                                    == Some((window.authority, window.grant_secs))
                                 && s.gate.check_chat(window.authority).is_ok()
                                 && s.route.is_some()
                                 && Instant::now() < deadline
@@ -1779,6 +1875,7 @@ impl TelegramAccountChannel {
                     "account live notice authority denied"
                 );
                 let _ = outbound.send(OutboundText {
+                    handoff: offer_handoff,
                     purpose: OutboundPurpose::LiveNotice(ticket.message_id),
                     captured: ticket.captured,
                     text: notice.kind.text().into(),
@@ -1789,7 +1886,7 @@ impl TelegramAccountChannel {
                 Ok(())
             })
             .await?;
-        self.wait_outbound(receipt, None).await
+        self.wait_outbound(receipt, None, handoff).await
     }
 
     async fn enqueue_prepared(&self, msg: ChannelMessage) -> Result<()> {
@@ -1812,6 +1909,7 @@ impl TelegramAccountChannel {
         identity: NativeIdentityEpoch,
         offer: OutboundText,
     ) -> Result<ClaimedOutboundText> {
+        let actor_stop = self.worker.stop.clone();
         self.worker
             .call(move |s| {
                 s.expire(Instant::now());
@@ -1822,7 +1920,11 @@ impl TelegramAccountChannel {
                     #[cfg(feature = "channel-speech-to-speech")]
                     OutboundPurpose::LiveNotice(_) => s.route.is_some(),
                 };
+                let grant = s.selective_grant.as_ref().filter(|grant| {
+                    grant.authority == offer.captured && !grant.stop.is_cancelled()
+                });
                 let allowed = purpose_allowed
+                    && grant.is_some()
                     && !offer.completion.is_closed()
                     && Instant::now() < offer.deadline
                     && s.gate.same_identity_epoch(identity.0)
@@ -1835,6 +1937,10 @@ impl TelegramAccountChannel {
                     let _ = offer.completion.send(SubmissionOutcome::Rejected);
                     return Err(anyhow::Error::msg("account outbound claim denied"));
                 }
+                let grant_stop = grant
+                    .ok_or_else(|| anyhow::Error::msg("account outbound grant absent"))?
+                    .stop
+                    .clone();
                 let deadline = match &offer.purpose {
                     OutboundPurpose::AgentFinal(id) => {
                         let active = s
@@ -1850,9 +1956,9 @@ impl TelegramAccountChannel {
                 Ok(ClaimedOutboundText {
                     chat_id: s.enrollment.owner_chat_id,
                     text: offer.text,
-                    #[cfg(feature = "channel-speech-to-speech")]
-                    notice_handed_off: matches!(&offer.purpose, OutboundPurpose::LiveNotice(_))
-                        .then(|| Arc::new(AtomicBool::new(false))),
+                    handoff: offer.handoff,
+                    grant_stop,
+                    actor_stop,
                     purpose: offer.purpose,
                     captured: offer.captured,
                     cancel: offer.cancel,
@@ -1875,14 +1981,15 @@ impl TelegramAccountChannel {
         let captured = claim.captured;
         let deadline = claim.deadline;
         let cancel = claim.cancel.clone();
-        #[cfg(feature = "channel-speech-to-speech")]
-        let notice_handed_off = claim.notice_handed_off.clone();
+        let handoff = claim.handoff.clone();
+        let grant_stop = claim.grant_stop.clone();
         self.worker
             .call(move |s| {
                 s.expire(Instant::now());
                 ensure!(
                     Instant::now() < deadline
                         && !cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+                        && !grant_stop.is_cancelled()
                         && s.gate.same_identity_epoch(identity.0)
                         && s.gate.check_chat(captured).is_ok(),
                     "account native handoff authority denied"
@@ -1901,21 +2008,16 @@ impl TelegramAccountChannel {
                                 && !active.handed_off,
                             "account native handoff already used or denied"
                         );
+                        ensure!(
+                            handoff.authorize(),
+                            "account native handoff already used or retired"
+                        );
                         active.handed_off = true;
                     }
                     #[cfg(feature = "channel-speech-to-speech")]
                     OutboundPurpose::LiveNotice(_) => {
                         ensure!(
-                            s.route.is_some()
-                                && notice_handed_off.as_ref().is_some_and(|flag| {
-                                    flag.compare_exchange(
-                                        false,
-                                        true,
-                                        Ordering::AcqRel,
-                                        Ordering::Acquire,
-                                    )
-                                    .is_ok()
-                                }),
+                            s.route.is_some() && handoff.authorize(),
                             "account notice handoff already used or denied"
                         );
                     }
@@ -1929,14 +2031,19 @@ impl TelegramAccountChannel {
         );
         Ok(())
     }
-    /// Complete the exact native submission under the same actor authority
-    /// check. Unknown (including post-handoff revocation) is never retryable.
+    /// Retire a known unoffered command or complete an externally offered
+    /// submission under the same actor authority. Unknown (including
+    /// post-handoff revocation) is never retryable.
     pub async fn complete_native_claim(
         &self,
         identity: NativeIdentityEpoch,
         claim: ClaimedOutboundText,
         outcome: SubmissionOutcome,
     ) -> Result<SubmissionOutcome> {
+        if claim.handoff.retire_unoffered() {
+            let _ = claim.completion.send(SubmissionOutcome::Rejected);
+            return Ok(SubmissionOutcome::Rejected);
+        }
         self.worker
             .call(move |s| {
                 s.expire(Instant::now());
@@ -1952,13 +2059,7 @@ impl TelegramAccountChannel {
                                 && a.handed_off
                         }),
                         #[cfg(feature = "channel-speech-to-speech")]
-                        OutboundPurpose::LiveNotice(_) => {
-                            s.route.is_some()
-                                && claim
-                                    .notice_handed_off
-                                    .as_ref()
-                                    .is_some_and(|flag| flag.load(Ordering::Acquire))
-                        }
+                        OutboundPurpose::LiveNotice(_) => s.route.is_some(),
                     };
                 let verdict = if allowed {
                     outcome
@@ -2007,6 +2108,7 @@ impl TelegramAccountChannel {
         &self,
         receipt: oneshot::Receiver<SubmissionOutcome>,
         cancel: Option<CancellationToken>,
+        handoff: Arc<OutboundHandoff>,
     ) -> Result<()> {
         let result = tokio::select! {biased;
             _=self.worker.stop.cancelled()=>None,
@@ -2016,6 +2118,7 @@ impl TelegramAccountChannel {
         match result {
             Some(SubmissionOutcome::Delivered) => Ok(()),
             Some(SubmissionOutcome::Rejected) => Err(anyhow::Error::msg("account send rejected")),
+            _ if handoff.retire_unoffered() => Err(anyhow::Error::msg("account send not offered")),
             _ => {
                 self.worker.stop.cancel();
                 Err(anyhow::Error::msg("account send outcome unknown"))
@@ -2252,6 +2355,8 @@ impl Channel for TelegramAccountChannel {
         let id = self.outbound_receipt(message)?;
         let text = message.content.clone();
         let (completion, receipt) = oneshot::channel();
+        let handoff = Arc::new(OutboundHandoff::default());
+        let offer_handoff = handoff.clone();
         let outbound = self.outgoing_tx.clone();
         let cancel = message.cancellation_token.clone();
         let cancel_before = cancel.clone();
@@ -2284,6 +2389,7 @@ impl Channel for TelegramAccountChannel {
                 // must additionally gate its actual claim before an external write.
                 outbound
                     .try_send(OutboundText {
+                        handoff: offer_handoff,
                         purpose: OutboundPurpose::AgentFinal(id),
                         captured,
                         text,
@@ -2295,7 +2401,7 @@ impl Channel for TelegramAccountChannel {
                 Ok(())
             })
             .await?;
-        self.wait_outbound(receipt, cancel).await
+        self.wait_outbound(receipt, cancel, handoff).await
     }
 }
 
@@ -2545,7 +2651,7 @@ mod tests {
 
     #[tokio::test]
     async fn account_native_claim_rechecks_exact_epoch_and_revoke_before_handoff() {
-        for handoff_first in [false, true] {
+        for (authorized, offered) in [(false, false), (true, false), (true, true)] {
             let dir = private_test_dir();
             let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
             let (msg, listener) = bound_text(&channel, epoch).await;
@@ -2560,10 +2666,12 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
-            if handoff_first {
+            if authorized {
                 channel.validate_native_claim(epoch, &claim).await.unwrap();
-                claim.begin_native_handoff().unwrap();
                 assert!(channel.validate_native_claim(epoch, &claim).await.is_err());
+            }
+            if offered {
+                claim.begin_native_handoff().unwrap();
             }
             channel.revoke_native_chat_consent().await.unwrap();
             grant(&channel).await;
@@ -2574,13 +2682,14 @@ mod tests {
                     .complete_native_claim(epoch, claim, SubmissionOutcome::Delivered)
                     .await
                     .unwrap(),
-                if handoff_first {
+                if offered {
                     SubmissionOutcome::Unknown
                 } else {
                     SubmissionOutcome::Rejected
                 }
             );
             assert!(waiter.await.is_err());
+            assert_eq!(channel.native_transport_is_sealed(), offered);
             channel.close().await.unwrap();
             listener.await.unwrap().unwrap();
         }

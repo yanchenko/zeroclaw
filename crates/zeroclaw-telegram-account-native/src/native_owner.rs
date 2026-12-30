@@ -445,6 +445,9 @@ impl NativeOwner {
         {
             return Ok(Some(PollOutcome::SendFinished(self.finish_send(true)?)));
         }
+        if send.submission.begin_native_handoff().is_err() {
+            return Ok(Some(PollOutcome::SendFinished(self.finish_send(true)?)));
+        }
         match self.native.send(self.client, &request) {
             Ok(pending) => {
                 send.pending = Some(pending);
