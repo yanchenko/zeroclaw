@@ -11914,6 +11914,10 @@ impl Channel for TelegramChannel {
             data.get("ok").and_then(|v| v.as_bool()) == Some(true)
                 && data.pointer("/result/chat/id").and_then(|v| v.as_i64()) == Some(chat_id)
                 && data
+                    .pointer("/result/message_id")
+                    .and_then(|v| v.as_i64())
+                    .is_some_and(|id| id > 0)
+                && data
                     .pointer("/result/poll/id")
                     .and_then(|v| v.as_str())
                     .is_some_and(|id| !id.is_empty()),
