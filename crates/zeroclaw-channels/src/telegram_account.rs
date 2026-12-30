@@ -314,6 +314,7 @@ impl OutboundHandoff {
     const AUTHORIZED: u8 = 1;
     const CLAIMED: u8 = 2;
     const EXPIRED: u8 = 3;
+    const UNKNOWN: u8 = 4;
 
     fn authorize(&self) -> bool {
         self.0
@@ -337,21 +338,34 @@ impl OutboundHandoff {
             .is_ok()
     }
 
-    fn retire_unoffered(&self) -> bool {
+    // Only the native owner can discover that the final local check failed
+    // after claiming but before invoking FFI. A waiting caller may already
+    // have atomically settled that claim as unknown; never retract that.
+    fn abort_before_ffi(&self) {
+        let _ = self.0.compare_exchange(
+            Self::CLAIMED,
+            Self::EXPIRED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn retire_unoffered(&self, unknown_if_claimed: bool) -> bool {
         loop {
             let state = self.0.load(Ordering::Acquire);
-            match state {
-                Self::CLAIMED => return false,
+            let next = match state {
+                Self::UNKNOWN => return false,
                 Self::EXPIRED => return true,
-                _ => {
-                    if self
-                        .0
-                        .compare_exchange(state, Self::EXPIRED, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        return true;
-                    }
-                }
+                Self::CLAIMED if !unknown_if_claimed => return false,
+                Self::CLAIMED => Self::UNKNOWN,
+                _ => Self::EXPIRED,
+            };
+            if self
+                .0
+                .compare_exchange(state, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return next == Self::EXPIRED;
             }
         }
     }
@@ -415,15 +429,20 @@ impl ClaimedOutboundText {
     /// Sole native owner calls this immediately before submitting the already
     /// authorized request. This is not a claim of remote delivery.
     pub fn begin_native_handoff(&self) -> Result<()> {
+        self.begin_native_handoff_with(|| {})
+    }
+
+    fn begin_native_handoff_with(&self, after_claim: impl FnOnce()) -> Result<()> {
         ensure!(
             !self.cancelled_or_expired(),
             "account native handoff expired"
         );
         ensure!(self.handoff.claim(), "account native handoff denied");
-        ensure!(
-            !self.cancelled_or_expired(),
-            "account native handoff expired"
-        );
+        after_claim();
+        if self.cancelled_or_expired() {
+            self.handoff.abort_before_ffi();
+            anyhow::bail!("account native handoff expired");
+        }
         Ok(())
     }
 }
@@ -2061,7 +2080,7 @@ impl TelegramAccountChannel {
         claim: ClaimedOutboundText,
         outcome: SubmissionOutcome,
     ) -> Result<SubmissionOutcome> {
-        if claim.handoff.retire_unoffered() {
+        if claim.handoff.retire_unoffered(false) {
             let _ = claim.completion.send(SubmissionOutcome::Rejected);
             return Ok(SubmissionOutcome::Rejected);
         }
@@ -2139,7 +2158,9 @@ impl TelegramAccountChannel {
         match result {
             Some(SubmissionOutcome::Delivered) => Ok(()),
             Some(SubmissionOutcome::Rejected) => Err(anyhow::Error::msg("account send rejected")),
-            _ if handoff.retire_unoffered() => Err(anyhow::Error::msg("account send not offered")),
+            _ if handoff.retire_unoffered(true) => {
+                Err(anyhow::Error::msg("account send not offered"))
+            }
             _ => {
                 self.worker.stop.cancel();
                 Err(anyhow::Error::msg("account send outcome unknown"))
