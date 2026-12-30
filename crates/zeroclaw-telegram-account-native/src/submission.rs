@@ -526,13 +526,28 @@ mod tests {
                 assert!(actor.channel.send_final(&response).await.is_err());
                 assert!(actor.outbound.try_recv().is_err());
             } else {
-                assert_eq!(actor.channel.final_reply_attachment_max_bytes(), Some(2 * 1024 * 1024));
-                assert_eq!(actor.channel.final_reply_attachment_caption_limit(), Some(1024));
+                assert_eq!(
+                    actor.channel.final_reply_attachment_max_bytes(),
+                    Some(2 * 1024 * 1024)
+                );
+                assert_eq!(
+                    actor.channel.final_reply_attachment_caption_limit(),
+                    Some(1024)
+                );
                 assert!(actor.channel.final_reply_attachment_valid(&document));
                 for invalid in [
-                    MediaAttachment { data: Vec::new(), ..document.clone() },
-                    MediaAttachment { data: vec![0; 2 * 1024 * 1024 + 1], ..document.clone() },
-                    MediaAttachment { file_name: "bad!.pdf".into(), ..document.clone() },
+                    MediaAttachment {
+                        data: Vec::new(),
+                        ..document.clone()
+                    },
+                    MediaAttachment {
+                        data: vec![0; 2 * 1024 * 1024 + 1],
+                        ..document.clone()
+                    },
+                    MediaAttachment {
+                        file_name: "bad!.pdf".into(),
+                        ..document.clone()
+                    },
                 ] {
                     assert!(!actor.channel.final_reply_attachment_valid(&invalid));
                     let invalid_response = response.clone().with_attachments(vec![invalid]);
@@ -540,8 +555,18 @@ mod tests {
                     assert!(actor.outbound.try_recv().is_err());
                 }
                 let too_long = ChannelSend::reply_to(&msg, "😀".repeat(513))
-                    .with_attachments(vec![document.clone()]).with_inline_attachments(false).suppress_voice();
-                assert!(actor.channel.send_final(&too_long).await.unwrap_err().to_string().contains("caption"));
+                    .with_attachments(vec![document.clone()])
+                    .with_inline_attachments(false)
+                    .suppress_voice();
+                assert!(
+                    actor
+                        .channel
+                        .send_final(&too_long)
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("caption")
+                );
                 assert!(actor.outbound.try_recv().is_err());
                 let mut waiter = Box::pin(actor.channel.send_final(&response));
                 assert!(matches!(
@@ -650,7 +675,11 @@ mod tests {
             .update_native_document_permission(actor.epoch, Some(false))
             .await
             .unwrap();
-        actor.channel.update_native_document_permission(actor.epoch, Some(true)).await.unwrap();
+        actor
+            .channel
+            .update_native_document_permission(actor.epoch, Some(true))
+            .await
+            .unwrap();
         assert!(
             submission
                 .authorize_handoff(&actor.channel, actor.epoch)
@@ -678,20 +707,52 @@ mod tests {
         let (msg, listener) = actor.bound_text().await;
         let response = ChannelSend::reply_to(&msg, "report")
             .with_attachments(vec![MediaAttachment {
-                file_name: "report.pdf".into(), data: b"fixture".to_vec(), mime_type: None, marker: None,
-            }]).with_inline_attachments(false).suppress_voice();
+                file_name: "report.pdf".into(),
+                data: b"fixture".to_vec(),
+                mime_type: None,
+                marker: None,
+            }])
+            .with_inline_attachments(false)
+            .suppress_voice();
         let mut waiter = Box::pin(actor.channel.send_final(&response));
-        assert!(matches!(std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await, Poll::Pending));
-        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv()).await.unwrap().unwrap();
-        let claim = actor.channel.claim_outbound_for(actor.epoch, offer).await.unwrap();
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = actor
+            .channel
+            .claim_outbound_for(actor.epoch, offer)
+            .await
+            .unwrap();
         let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
         submission.take_request().unwrap();
-        submission.authorize_handoff(&actor.channel, actor.epoch).await.unwrap();
-        actor.channel.update_native_document_permission(actor.epoch, None).await.unwrap();
-        actor.channel.update_native_document_permission(actor.epoch, Some(true)).await.unwrap();
+        submission
+            .authorize_handoff(&actor.channel, actor.epoch)
+            .await
+            .unwrap();
+        actor
+            .channel
+            .update_native_document_permission(actor.epoch, None)
+            .await
+            .unwrap();
+        actor
+            .channel
+            .update_native_document_permission(actor.epoch, Some(true))
+            .await
+            .unwrap();
         submission.bind_local_meta(local(1)).unwrap();
         submission.observe_terminal_meta(success(456));
-        assert_eq!(submission.complete_native(&actor.channel, actor.epoch).await.unwrap(), SubmissionOutcome::Unknown);
+        assert_eq!(
+            submission
+                .complete_native(&actor.channel, actor.epoch)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Unknown
+        );
         assert!(waiter.await.is_err());
         assert!(actor.channel.native_transport_is_sealed());
         actor.channel.close().await.unwrap();

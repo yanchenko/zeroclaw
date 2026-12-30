@@ -361,6 +361,9 @@ impl NativeOwner {
             .send
             .take()
             .ok_or_else(|| anyhow::Error::msg("native send absent"))?;
+        // Park before any native or actor operation can unwind. Only the
+        // owner's verified terminal or closure can release an in-flight file.
+        self.unresolved_upload = send.submission.take_upload_dir();
         if let Some(pending) = send.pending.take() {
             self.native.retire(pending);
         }
@@ -372,17 +375,16 @@ impl NativeOwner {
         if unknown {
             send.submission.unknown();
         }
-        let upload = send.submission.take_upload_dir();
         let verdict = self
             .runtime
             .block_on(send.submission.complete_native(&self.channel, send.epoch));
-        if !matches!(
+        if matches!(
             &verdict,
             Ok(SubmissionOutcome::Delivered | SubmissionOutcome::Rejected)
         ) {
-            // A typed terminal rejection or success lets the snapshot go.
-            // Anything else may still be read by TDLib until verified close.
-            self.unresolved_upload = upload;
+            self.unresolved_upload.take();
+        } else {
+            // Unknown or unwind may still be reading until verified close.
             self.channel.seal_native_transport();
         }
         verdict
@@ -610,6 +612,16 @@ impl NativeOwner {
                         self.channel
                             .update_native_document_permission(epoch, permission),
                     )?;
+                    if permission != Some(true)
+                        && self
+                            .send
+                            .as_ref()
+                            .is_some_and(|send| send.submission.is_document())
+                    {
+                        // This exact handoff may already mutate native state.
+                        // Do not wait for re-enable or a later success receipt.
+                        return Ok(PollOutcome::SendFinished(self.finish_send(true)?));
+                    }
                 }
             }
             Decision::Text(receipt, text) => {

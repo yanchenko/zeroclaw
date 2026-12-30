@@ -162,6 +162,7 @@ pub struct OutboundText {
     captured: Authority,
     text: String,
     document: Option<MediaAttachment>,
+    document_permission_revision: Option<u64>,
     cancel: Option<CancellationToken>,
     deadline: Instant,
     completion: oneshot::Sender<SubmissionOutcome>,
@@ -173,6 +174,7 @@ pub struct ClaimedOutboundText {
     text: String,
     document: Option<MediaAttachment>,
     is_document: bool,
+    document_permission_revision: Option<u64>,
     id: String,
     captured: Authority,
     cancel: Option<CancellationToken>,
@@ -228,6 +230,7 @@ struct State {
     alias: String,
     identity_ticket: Option<u128>,
     document_permission: Option<bool>,
+    document_permission_revision: u64,
     // Wall time is an actor-owned fact of the exact consent revision.
     selective_grant: Option<(Authority, u64)>,
     selective_wall_high_water: u64,
@@ -240,6 +243,23 @@ struct State {
     native_consent_revision: u64,
 }
 impl State {
+    fn set_document_permission(&mut self, permission: Option<bool>) -> Result<()> {
+        if self.document_permission != permission {
+            self.document_permission_revision = self
+                .document_permission_revision
+                .checked_add(1)
+                .ok_or_else(|| {
+                    anyhow::Error::msg("account document permission revision exhausted")
+                })?;
+            self.document_permission = permission;
+        }
+        Ok(())
+    }
+    fn check_document_permission(&self, revision: Option<u64>) -> bool {
+        revision.is_none_or(|revision| {
+            self.document_permission == Some(true) && self.document_permission_revision == revision
+        })
+    }
     fn selective_now(&mut self) -> Result<u64> {
         match unix_now() {
             Ok(now) if now != 0 && now >= self.selective_wall_high_water => {
@@ -447,6 +467,7 @@ impl Worker {
                         alias,
                         identity_ticket: None,
                         document_permission: None,
+                        document_permission_revision: 0,
                         selective_grant: None,
                         selective_wall_high_water: 0,
                         pending: HashMap::new(),
@@ -691,7 +712,7 @@ impl TelegramAccountChannel {
                 s.selective_grant = None;
                 let ticket = uuid::Uuid::new_v4().as_u128();
                 s.identity_ticket = Some(ticket);
-                s.document_permission = None;
+                s.set_document_permission(None)?;
                 Ok(IdentityTicket(ticket))
             })
             .await;
@@ -731,7 +752,7 @@ impl TelegramAccountChannel {
                         identity.ordinary_private,
                     )
                     .map_err(|_| anyhow::Error::msg("account identity denied"))?;
-                s.document_permission = document_permission;
+                s.set_document_permission(document_permission)?;
                 s.gate
                     .capture()
                     .map(NativeIdentityEpoch)
@@ -751,7 +772,7 @@ impl TelegramAccountChannel {
                     s.gate.same_identity_epoch(identity.0),
                     "stale document permission"
                 );
-                s.document_permission = permission;
+                s.set_document_permission(permission)?;
                 Ok(())
             })
             .await
@@ -762,7 +783,7 @@ impl TelegramAccountChannel {
             .worker
             .call(|s| {
                 s.identity_ticket = None;
-                s.document_permission = None;
+                s.set_document_permission(None)?;
                 s.selective_grant = None;
                 s.clear_captures();
                 s.gate
@@ -1011,7 +1032,7 @@ impl TelegramAccountChannel {
                 let allowed = !offer.completion.is_closed()
                     && Instant::now() < offer.deadline
                     && s.gate.same_identity_epoch(identity.0)
-                    && (offer.document.is_none() || s.document_permission == Some(true))
+                    && s.check_document_permission(offer.document_permission_revision)
                     && !offer
                         .cancel
                         .as_ref()
@@ -1036,6 +1057,7 @@ impl TelegramAccountChannel {
                     chat_id: s.enrollment.owner_chat_id,
                     text: offer.text,
                     is_document: offer.document.is_some(),
+                    document_permission_revision: offer.document_permission_revision,
                     document: offer.document,
                     id: offer.id,
                     captured: offer.captured,
@@ -1059,7 +1081,7 @@ impl TelegramAccountChannel {
         let captured = claim.captured;
         let deadline = claim.deadline;
         let cancel = claim.cancel.clone();
-        let is_document = claim.is_document;
+        let document_permission_revision = claim.document_permission_revision;
         self.worker
             .call(move |s| {
                 s.expire(Instant::now());
@@ -1068,7 +1090,7 @@ impl TelegramAccountChannel {
                         && !cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
                         && s.gate.same_identity_epoch(identity.0)
                         && s.gate.check_chat(captured).is_ok()
-                        && (!is_document || s.document_permission == Some(true)),
+                        && s.check_document_permission(document_permission_revision),
                     "account native handoff authority denied"
                 );
                 let active = s
@@ -1136,9 +1158,7 @@ impl TelegramAccountChannel {
                 let allowed = !claim.cancelled_or_expired()
                     && s.gate.same_identity_epoch(identity.0)
                     && s.gate.check_chat(claim.captured).is_ok()
-                    && (!claim.is_document
-                        || s.document_permission == Some(true)
-                        || outcome == SubmissionOutcome::Rejected)
+                    && s.check_document_permission(claim.document_permission_revision)
                     && s.active.get(&claim.id).is_some_and(|a| {
                         a.captured == claim.captured
                             && a.bound
@@ -1160,11 +1180,16 @@ impl TelegramAccountChannel {
             .await
     }
     fn outbound_receipt(&self, message: &SendMessage) -> Result<String> {
+        if !message.attachments.is_empty() {
+            ensure!(
+                crate::util::media_caption(&message.content).is_some(),
+                "account document caption must be nonempty and at most 1024 UTF-16 units"
+            );
+        }
         let document_allowed = message.attachments.is_empty()
             || (self.outbound_documents
                 && !message.inline_attachments
                 && message.suppress_voice
-                && crate::util::media_caption(&message.content).is_some()
                 && matches!(message.attachments.as_slice(), [document] if valid_outbound_document(document)));
         ensure!(
             message.recipient == self.owner_chat_id.to_string()
@@ -1439,6 +1464,17 @@ impl Channel for TelegramAccountChannel {
     async fn send(&self, _: &SendMessage) -> Result<()> {
         anyhow::bail!("account generic send unsupported")
     }
+    fn final_reply_attachment_max_bytes(&self) -> Option<u64> {
+        self.outbound_documents
+            .then_some(MAX_OUTBOUND_DOCUMENT_BYTES)
+    }
+    fn final_reply_attachment_caption_limit(&self) -> Option<usize> {
+        self.outbound_documents
+            .then_some(crate::util::MAX_MEDIA_CAPTION_CHARS)
+    }
+    fn final_reply_attachment_valid(&self, attachment: &MediaAttachment) -> bool {
+        self.outbound_documents && valid_outbound_document(attachment)
+    }
     async fn final_reply_attachment_readiness(
         &self,
         recipient: &str,
@@ -1502,6 +1538,8 @@ impl Channel for TelegramAccountChannel {
                     allowed && (document.is_none() || s.document_permission == Some(true)),
                     "account send authority denied"
                 );
+                let document_permission_revision =
+                    document.as_ref().map(|_| s.document_permission_revision);
                 let active = s
                     .active
                     .get_mut(&id)
@@ -1521,6 +1559,7 @@ impl Channel for TelegramAccountChannel {
                         captured,
                         text,
                         document,
+                        document_permission_revision,
                         cancel: cancel_before,
                         deadline,
                         completion,

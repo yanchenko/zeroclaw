@@ -1387,6 +1387,22 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         ConversationCapabilityReadiness::Unsupported
     }
 
+    /// Optional adapter-specific byte ceiling for a final attachment. The
+    /// staging reader must combine it with the existing tool policy ceiling.
+    fn final_reply_attachment_max_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// A nonempty final caption, measured in UTF-16 units, when the adapter
+    /// requires one. Existing immediate attachment sends are unaffected.
+    fn final_reply_attachment_caption_limit(&self) -> Option<usize> {
+        None
+    }
+    /// Validate the actual immutable bytes/name before staging succeeds and
+    /// again before final delivery. Adapters may impose stricter restrictions.
+    fn final_reply_attachment_valid(&self, _attachment: &MediaAttachment) -> bool {
+        true
+    }
+
     /// Whether this channel identifies external peers by user rather than by a
     /// place to post, so reaching one needs a peer route: the channel or thread
     /// an operator configured in `peer_groups.<name>.routes`. Default `false`:
