@@ -81,8 +81,12 @@ echo is created. TDLib can independently retain the native cache. A rejected
 or stale transfer is not dispatched; a static diagnostic records unavailable
 audio without logging the content.
 
-No outbound sticker, file, sound, attachment, group, voice, other media,
-draft, QR, credential persistence, or arbitrary RPC is provided.
+
+canonical runtime binding are reapplied by the actor. Only plain ordinary
+private text and the Unicode representation of regular emoji are supported.
+Beyond the explicit final media extensions below, no file, sticker, sound,
+attachment, group, voice, media, draft, QR, credential persistence, or
+arbitrary RPC is provided.
 
 One final reply can claim one exact actor receipt. Outbound text is a literal
 typed SendMessage with link previews disabled. The native owner starts
@@ -97,3 +101,56 @@ actor capture and bound final receipts, and the actual shared dispatcher
 registration. They do not load TDLib or log in. Actual library compatibility
 and live existing-session operation require a separately authorized local
 smoke test. No live feature claim is made by these fixtures.
+
+
+## Experimental outbound document
+
+A trusted host may explicitly opt in by calling
+`NativeAccountHost::open_with_outbound_documents`. Ordinary text is unchanged
+and no daemon/configuration factory enables this by default. Fresh exact
+owner-chat verification must report native document permission, and later
+permission updates can refuse a document without revoking ordinary Chat.
+The runtime's existing `send_via` tool may stage one policy-authorized file from
+the canonical current workspace for this exact bound final reply; it does
+not send directly, accept raw paths through the native API, or retry.
+The native owner uses the staged bytes in a private 0700 directory/0600
+file on Unix, a single typed TDLib document request and exact terminal
+receipt. Document attempts allow up to 15 seconds within the existing
+receipt lifetime; no duplicate text fallback on failure. A confirmed
+terminal success/refusal removes its local snapshot. An ambiguous handoff
+seals the owner; verified native shutdown removes the snapshot. If closure
+cannot be verified, a private snapshot is retained rather than removed
+while TDLib may still be reading it; an operator may clean
+`zeroclaw-telegram-upload-*` directories after the process is definitely
+closed. TDLib's own file cache is independent. Synthetic native fixtures
+prove request construction/receipt behavior, not a live Telegram upload.
+
+
+## Experimental outbound voice note
+
+The explicit trusted-host `NativeAccountHost::open_with_outbound_media`
+constructor accepts an optional configuration from which it selects only the
+exact owning agent's configured, enabled TTS provider. This is not a new live
+voice provider or a daemon/configuration factory. Ordinary text and document
+delivery are unchanged. The existing bound reply must explicitly request
+voice-only modality, not an attachment, error notice, generic send, or another
+recipient. No alternate provider or text fallback is attempted.
+
+Native permission requires both the exact private chat's
+`can_send_voice_notes` and the enrolled owner's fresh
+`has_restricted_voice_and_video_note_messages = false` metadata. Unknown is
+denied; an optional correlated full-info query after text identity verification
+never blocks text readiness. Later scoped metadata supersedes the query.
+Reserve the one exact bound reply before synthesis, and cancel on expired
+receipt, turn/host cancellation or lost voice permission. A request already
+handed to the configured TTS provider may incur its own charges.
+
+The existing TTS synthesis/Opus conversion is reused. Only bounded, nonempty
+single-stream mono Ogg/Opus output up to 2 MiB and 300 seconds of measured
+container playback is accepted (metadata validation, not full decoding; the
+provider may buffer more bytes before the acceptance check). A typed TDLib
+voice note has no caption, generated waveform, self-destruct, or second text
+message. It uses the same immutable private snapshot, one-shot receipt and
+verified-close cleanup as documents. Post-handoff permission loss seals the
+owner with Unknown, never replaying a later grant. Local wiremock/typed native
+fixtures do not contact a real TTS provider or TDLib.

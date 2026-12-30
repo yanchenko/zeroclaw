@@ -16446,6 +16446,7 @@ dependencies = [
  "tgcalls-native",
  "tokio",
  "tokio-util",
+ "wiremock",
  "zeroclaw-api",
  "zeroclaw-channels",
  "zeroclaw-config",

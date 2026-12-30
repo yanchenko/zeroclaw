@@ -201,6 +201,46 @@ impl NativeAccountHost {
         .await
     }
 
+    pub async fn open_with_outbound_documents(
+        alias: String,
+        agent: String,
+        enrollment: AccountEnrollment,
+        receipt_db: PathBuf,
+        outbound_documents: bool,
+    ) -> Result<Self> {
+        Self::open_with_outbound_media(
+            alias,
+            agent,
+            enrollment,
+            receipt_db,
+            outbound_documents,
+            None,
+        )
+        .await
+    }
+    pub async fn open_with_outbound_media(
+        alias: String,
+        agent: String,
+        enrollment: AccountEnrollment,
+        receipt_db: PathBuf,
+        outbound_documents: bool,
+        voice_config: Option<&Config>,
+    ) -> Result<Self> {
+        Self::open_in_generation_with_options(
+            alias,
+            agent,
+            enrollment,
+            receipt_db,
+            CancellationToken::new(),
+            AccountChannelOptions {
+                outbound_documents,
+                outbound_voice_notes: voice_config.is_some(),
+                ..Default::default()
+            },
+            voice_config,
+        )
+        .await
+    }
     pub async fn open_with_photo_ingress(
         alias: String,
         agent: String,
@@ -235,6 +275,7 @@ impl NativeAccountHost {
             receipt_db,
             CancellationToken::new(),
             options,
+            None,
         )
         .await
     }
@@ -256,23 +297,33 @@ impl NativeAccountHost {
             receipt_db,
             generation,
             AccountChannelOptions::default(),
+            None,
         )
         .await
     }
 
-    async fn open_in_generation_with_options(
+    pub(super) async fn open_in_generation_with_options(
         alias: String,
         agent: String,
         enrollment: AccountEnrollment,
         receipt_db: PathBuf,
         generation: CancellationToken,
         options: AccountChannelOptions,
+        voice_config: Option<&Config>,
     ) -> Result<Self> {
         let cancel = generation.child_token();
         ensure!(!cancel.is_cancelled(), "native account generation stopped");
-        let (channel, outbound) =
-            TelegramAccountChannel::open_with_media_ingress(alias, enrollment, receipt_db, options)
-                .await?;
+        let voice_tts = voice_config.and_then(|config| {
+            zeroclaw_channels::telegram_account::configured_voice_tts(
+                config,
+                &agent,
+                options.outbound_voice_notes,
+            )
+        });
+        let (channel, outbound) = TelegramAccountChannel::open_with_options(
+            alias, enrollment, receipt_db, options, voice_tts,
+        )
+        .await?;
         let channel = Arc::new(channel);
         let registration = NativeAccountRegistration::new(channel.clone(), agent).await?;
         ensure!(!cancel.is_cancelled(), "native account generation stopped");

@@ -588,7 +588,11 @@ pub(crate) fn parse_attachment_markers_of_kinds(
 /// Both APIs reject a longer caption rather than truncating it, so a message
 /// above the limit keeps its text in a separate message instead of losing the
 /// media message to a rejection.
-#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web"))]
+#[cfg(any(
+    feature = "channel-telegram",
+    feature = "whatsapp-web",
+    feature = "channel-telegram-account"
+))]
 pub(crate) const MAX_MEDIA_CAPTION_CHARS: usize = 1024;
 
 /// The caption `text` can be sent as on a media message, or `None` when it
@@ -602,8 +606,12 @@ pub(crate) const MAX_MEDIA_CAPTION_CHARS: usize = 1024;
 /// caption just under the limit be rejected after upload. Markdown formatting
 /// is stripped by Telegram's entity parsing, so the raw text is an upper bound
 /// on the caption Telegram actually counts.
-#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web"))]
-pub(crate) fn media_caption(text: &str) -> Option<&str> {
+#[cfg(any(
+    feature = "channel-telegram",
+    feature = "whatsapp-web",
+    feature = "channel-telegram-account"
+))]
+pub fn media_caption(text: &str) -> Option<&str> {
     let caption = text.trim();
     (!caption.is_empty() && caption.encode_utf16().count() <= MAX_MEDIA_CAPTION_CHARS)
         .then_some(caption)
@@ -611,13 +619,23 @@ pub(crate) fn media_caption(text: &str) -> Option<&str> {
 
 /// Minimum reply size, in bytes, that earns a voice note. Byte-measured, so a
 /// non-ASCII reply clears the floor with fewer characters than an ASCII one.
-#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web", test))]
+#[cfg(any(
+    feature = "channel-telegram",
+    feature = "channel-telegram-account",
+    feature = "whatsapp-web",
+    test
+))]
 const MIN_VOICE_REPLY_BYTES: usize = 40;
 
 /// Bytes allowed between the brackets of a leading expressive audio tag. Real
 /// tags are short (`[whispers]`, `[strong French accent]`); the bound keeps a
 /// long bracketed block from passing as one.
-#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web", test))]
+#[cfg(any(
+    feature = "channel-telegram",
+    feature = "channel-telegram-account",
+    feature = "whatsapp-web",
+    test
+))]
 const MAX_AUDIO_TAG_INNER_BYTES: usize = 32;
 
 /// Classify a reply that opens with `[`. Returns the skip reason when the
@@ -626,7 +644,12 @@ const MAX_AUDIO_TAG_INNER_BYTES: usize = 32;
 ///
 /// Audio tags are stage directions that TTS engines interpret rather than
 /// speak, so a reply opening with one is prose and belongs in a voice note.
-#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web", test))]
+#[cfg(any(
+    feature = "channel-telegram",
+    feature = "channel-telegram-account",
+    feature = "whatsapp-web",
+    test
+))]
 fn leading_bracket_skip_reason(content: &str) -> Option<&'static str> {
     let after_open = content.strip_prefix('[')?;
 
@@ -662,7 +685,12 @@ fn leading_bracket_skip_reason(content: &str) -> Option<&'static str> {
 /// Why a reply was not queued as a TTS voice note, or `None` when it is worth
 /// speaking. Voice chats mirror the agent's prose, not its plumbing: URLs,
 /// JSON, code blocks, raw tool output and one-line status make poor audio.
-#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web", test))]
+#[cfg(any(
+    feature = "channel-telegram",
+    feature = "channel-telegram-account",
+    feature = "whatsapp-web",
+    test
+))]
 pub(crate) fn voice_reply_skip_reason(content: &str) -> Option<&'static str> {
     if content.len() <= MIN_VOICE_REPLY_BYTES {
         return Some("too_short");

@@ -53,6 +53,21 @@ struct PermissionMeta {
     #[serde(rename = "@type")]
     kind: String,
     can_send_basic_messages: bool,
+    can_send_documents: Option<bool>,
+    can_send_voice_notes: Option<bool>,
+}
+#[derive(Deserialize)]
+pub(super) struct VoicePrivacyMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    has_restricted_voice_and_video_note_messages: Option<bool>,
+}
+impl VoicePrivacyMeta {
+    pub(super) fn restriction(&self) -> Option<bool> {
+        (self.kind == "userFullInfo")
+            .then_some(self.has_restricted_voice_and_video_note_messages)
+            .flatten()
+    }
 }
 impl UserMeta {
     #[cfg(feature = "web-onboarding")]
@@ -109,6 +124,12 @@ impl ChatMeta {
         Ok(enrolled)
     }
 
+    pub(super) fn document_permission(&self) -> Option<bool> {
+        self.permissions.can_send_documents
+    }
+    pub(super) fn voice_note_permission(&self) -> Option<bool> {
+        self.permissions.can_send_voice_notes
+    }
     pub(super) fn check(&self, enrolled: AccountEnrollment) -> Result<()> {
         ensure!(
             self.kind == "chat"
@@ -198,6 +219,8 @@ pub(super) mod updates {
         AuthLost,
         Revoke,
         Unchanged,
+        ChatMediaPermissions(Option<bool>, Option<bool>),
+        VoicePrivacy(Option<bool>),
         Other,
     }
     #[derive(Deserialize)]
@@ -211,6 +234,14 @@ pub(super) mod updates {
     #[derive(Deserialize)]
     struct UserId {
         user: Id,
+    }
+    #[derive(Deserialize)]
+    struct UserScope {
+        user_id: Int53,
+    }
+    #[derive(Deserialize)]
+    struct FullInfoUpdate {
+        user_full_info: VoicePrivacyMeta,
     }
     #[derive(Deserialize)]
     struct ChatId {
@@ -301,18 +332,32 @@ pub(super) mod updates {
                 },
             );
         }
+        if kind == "updateUserFullInfo" {
+            let peer = update.project::<UserScope>()?.user_id.get();
+            if i64::try_from(enrolled.owner_id).ok() != Some(peer) {
+                return Ok(IdentityEvent::Other);
+            }
+            // Optional malformed privacy metadata cannot grant voice.
+            let restriction = update
+                .project::<FullInfoUpdate>()
+                .ok()
+                .and_then(|meta| meta.user_full_info.restriction());
+            return Ok(IdentityEvent::VoicePrivacy(restriction));
+        }
         if kind == "updateNewChat" {
             let peer = update.project::<ChatId>()?.chat.id.get();
             if i64::try_from(enrolled.owner_chat_id).ok() != Some(peer) {
                 return Ok(IdentityEvent::Other);
             }
-            return Ok(
-                if update.project::<ChatUpdate>()?.chat.check(enrolled).is_ok() {
-                    IdentityEvent::Unchanged
-                } else {
-                    IdentityEvent::Revoke
-                },
-            );
+            let chat = update.project::<ChatUpdate>()?.chat;
+            return Ok(if chat.check(enrolled).is_ok() {
+                IdentityEvent::ChatMediaPermissions(
+                    chat.document_permission(),
+                    chat.voice_note_permission(),
+                )
+            } else {
+                IdentityEvent::Revoke
+            });
         }
         if !matches!(
             kind,
@@ -333,7 +378,16 @@ pub(super) mod updates {
         let allowed = match kind {
             "updateChatPermissions" => {
                 let p = update.project::<PermissionsUpdate>()?.permissions;
-                p.kind == "chatPermissions" && p.can_send_basic_messages
+                return Ok(
+                    if p.kind == "chatPermissions" && p.can_send_basic_messages {
+                        IdentityEvent::ChatMediaPermissions(
+                            p.can_send_documents,
+                            p.can_send_voice_notes,
+                        )
+                    } else {
+                        IdentityEvent::Revoke
+                    },
+                );
             }
             "updateChatHasProtectedContent" => {
                 !update.project::<ProtectedUpdate>()?.has_protected_content
@@ -400,12 +454,47 @@ mod update_tests {
             (
                 "updateChatPermissions",
                 r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true}}"#,
-                Unchanged,
+                ChatMediaPermissions(None, None),
+            ),
+            (
+                "updateChatPermissions",
+                r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true,"can_send_documents":false}}"#,
+                ChatMediaPermissions(Some(false), None),
+            ),
+            (
+                "updateChatPermissions",
+                r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true,"can_send_documents":true}}"#,
+                ChatMediaPermissions(Some(true), None),
             ),
             (
                 "updateChatPermissions",
                 r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":false}}"#,
                 Revoke,
+            ),
+            (
+                "updateChatPermissions",
+                r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true,"can_send_documents":true,"can_send_voice_notes":false}}"#,
+                ChatMediaPermissions(Some(true), Some(false)),
+            ),
+            (
+                "updateUserFullInfo",
+                r#"{"user_id":42,"user_full_info":{"@type":"userFullInfo","has_restricted_voice_and_video_note_messages":false,"bio":{"ignored":1e9999}}}"#,
+                VoicePrivacy(Some(false)),
+            ),
+            (
+                "updateUserFullInfo",
+                r#"{"user_id":42,"user_full_info":{"@type":"userFullInfo","has_restricted_voice_and_video_note_messages":true}}"#,
+                VoicePrivacy(Some(true)),
+            ),
+            (
+                "updateUserFullInfo",
+                r#"{"user_id":42,"user_full_info":{"@type":"userFullInfo"}}"#,
+                VoicePrivacy(None),
+            ),
+            (
+                "updateUserFullInfo",
+                r#"{"user_id":999,"private":1e9999}"#,
+                Other,
             ),
             (
                 "updateChatHasProtectedContent",

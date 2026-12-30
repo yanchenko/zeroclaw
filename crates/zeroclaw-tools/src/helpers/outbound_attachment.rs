@@ -25,6 +25,25 @@ pub(crate) fn read_workspace_attachment(
     path: &str,
     max_bytes: u64,
 ) -> Result<MediaAttachment, String> {
+    load_attachment(security, path, max_bytes, false)
+}
+
+/// A final reply has only the current workspace's output authority, not
+/// every external root that a separate explicit send tool may read.
+pub(crate) fn read_final_workspace_attachment(
+    security: &SecurityPolicy,
+    path: &str,
+    max_bytes: u64,
+) -> Result<MediaAttachment, String> {
+    load_attachment(security, path, max_bytes, true)
+}
+
+fn load_attachment(
+    security: &SecurityPolicy,
+    path: &str,
+    max_bytes: u64,
+    workspace_only: bool,
+) -> Result<MediaAttachment, String> {
     if path.trim().is_empty() {
         return Err(tool_text("tool-outbound-attachment-error-empty-path"));
     }
@@ -53,6 +72,15 @@ pub(crate) fn read_workspace_attachment(
     let candidate = security.resolve_tool_path(path);
     let resolved = std::fs::canonicalize(&candidate)
         .map_err(|e| tool_text_path_err("tool-outbound-attachment-error-resolve", path, &e))?;
+    if workspace_only
+        && !std::fs::canonicalize(&security.workspace_dir)
+            .is_ok_and(|workspace| resolved.starts_with(workspace))
+    {
+        return Err(tool_text_path(
+            "tool-outbound-attachment-error-outside-readable",
+            path,
+        ));
+    }
     if !security.is_resolved_path_readable(&resolved) {
         return Err(tool_text_path(
             "tool-outbound-attachment-error-outside-readable",
