@@ -385,7 +385,11 @@ mod tests {
         let fresh = confirmed_profile(&scope, None);
         assert!(!fresh.draft_streaming_enabled().unwrap());
         assert!(
-            !fresh.voice_notes && !fresh.audio_files && !fresh.photos && !fresh.outbound_documents
+            !fresh.voice_notes
+                && !fresh.audio_files
+                && !fresh.photos
+                && !fresh.outbound_documents
+                && !fresh.outbound_voice_notes
         );
         let previous = TelegramAccountConfig {
             stream_mode: StreamMode::Partial,
@@ -393,6 +397,7 @@ mod tests {
             audio_files: true,
             photos: true,
             outbound_documents: true,
+            outbound_voice_notes: true,
             owner_id: 999,
             ..Default::default()
         };
@@ -403,6 +408,7 @@ mod tests {
                 && imported.audio_files
                 && imported.photos
                 && imported.outbound_documents
+                && imported.outbound_voice_notes
         );
         assert_eq!(imported.owner_id, scope.owner_id);
         assert_eq!(imported.account_generation, scope.account_generation);

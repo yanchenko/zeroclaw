@@ -2,7 +2,7 @@
 use super::{
     PreparedSend, capture_projected_text, format_owner_content, id,
     identity::{
-        ChatMeta, UserMeta,
+        ChatMeta, UserMeta, VoicePrivacyMeta,
         updates::{IdentityEvent, authorization_kind, classify},
     },
     owner_text_content,
@@ -23,11 +23,12 @@ use tdlib_native::{
     api::{
         functions::{
             CancelDownloadFile, Close, DeleteMessages, DownloadFile, EditMessageText, GetChat,
-            GetMe, GetMessageProperties, GetUser, ReadFilePart, SearchPublicChat, SendChatAction,
+            GetMe, GetMessageProperties, GetUser, GetUserFullInfo, ReadFilePart, SearchPublicChat,
+            SendChatAction,
         },
         types::{
             Chat, ChatAction, Data, File, InputMessageContent, Message, MessageProperties,
-            Ok as TdOk, User,
+            Ok as TdOk, User, UserFullInfo,
         },
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply},
@@ -35,9 +36,9 @@ use tdlib_native::{
 use tokio::{runtime::Handle, sync::mpsc};
 use zeroclaw_channels::telegram_account::{
     AccountEnrollment, AccountOutboundAction, ClaimedDeferredMedia, ClaimedOutboundText,
-    DeferredMediaDescriptor, DeferredMediaOffer, IdentityTicket, NativeIdentityEpoch, OutboundText,
-    SelectiveMediaReceipt, SelectiveReceiveWindow, SelectiveTextReceipt, SubmissionOutcome,
-    TelegramAccountChannel, TextUpdate, VerifiedIdentity,
+    DeferredMediaDescriptor, DeferredMediaOffer, IdentityTicket, NativeIdentityEpoch,
+    OutboundMediaKind, OutboundText, SelectiveMediaReceipt, SelectiveReceiveWindow,
+    SelectiveTextReceipt, SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -139,6 +140,7 @@ struct Verification {
     owner_ok: bool,
     chat_ok: bool,
     document_permission: Option<bool>,
+    voice_note_permission: Option<bool>,
 }
 impl Verification {
     fn retire(self, native: &mut Native) {
@@ -227,6 +229,7 @@ impl Verification {
                 |meta| meta.check(enrollment),
             )?;
             self.document_permission = chat.document_permission();
+            self.voice_note_permission = chat.voice_note_permission();
             self.chat_ok = true;
             return Ok(());
         }
@@ -565,7 +568,8 @@ enum Decision {
     AuthLost,
     Closed,
     Revoke,
-    DocumentPermission(Option<bool>),
+    ChatMediaPermissions(Option<bool>, Option<bool>),
+    VoicePrivacy(Option<bool>),
     VerificationFailed(IdentityFailure),
     ProbeChat,
     WarmedChat,
@@ -617,6 +621,8 @@ pub struct NativeOwner {
     enrollment: AccountEnrollment,
     runtime: Handle,
     verification: Option<Verification>,
+    // An optional exact private owner full-info query, never blocks text.
+    voice_privacy_query: Option<(Pending<UserFullInfo>, Instant)>,
     verified: Option<NativeIdentityEpoch>,
     ready_latched: bool,
     verification_attempts: u8,
@@ -675,6 +681,7 @@ impl NativeOwner {
             enrollment,
             runtime,
             verification: None,
+            voice_privacy_query: None,
             verified: None,
             ready_latched: false,
             verification_attempts: 0,
@@ -720,6 +727,9 @@ impl NativeOwner {
     }
     fn revoke(&mut self) -> Result<()> {
         self.verified = None;
+        if let Some((pending, _)) = self.voice_privacy_query.take() {
+            self.native.retire(pending);
+        }
         if let Some(note) = self.deferred_media.take() {
             note.retire(&mut self.native, self.client);
         }
@@ -767,6 +777,7 @@ impl NativeOwner {
             owner_ok: false,
             chat_ok: false,
             document_permission: None,
+            voice_note_permission: None,
         });
         let result = (|| -> Result<()> {
             let v = self
@@ -1295,6 +1306,14 @@ impl NativeOwner {
             let failure = v.timeout_failure();
             return self.verification_failed(failure);
         }
+        if self
+            .voice_privacy_query
+            .as_ref()
+            .is_some_and(|(_, deadline)| Instant::now() >= *deadline)
+            && let Some((pending, _)) = self.voice_privacy_query.take()
+        {
+            self.native.retire(pending);
+        }
         // No post-poll capture of an old update. Even without consent, keep
         // polling identity/lifecycle metadata so revocation cannot be missed.
         let voice_occupied = self.voice.as_ref().is_some_and(VoiceTransport::occupied);
@@ -1331,6 +1350,7 @@ impl NativeOwner {
             .map_or(RECEIVE_TIMEOUT_MS, VoiceTransport::poll_interval_ms);
         let voice = &mut self.voice;
         let verification = &mut self.verification;
+        let voice_privacy_query = &mut self.voice_privacy_query;
         let active_send = &mut self.send;
         let active_note = &mut self.deferred_media;
         let retired = &self.retired_temp;
@@ -1375,8 +1395,11 @@ impl NativeOwner {
                             IdentityEvent::Closed => Ok(Decision::Closed),
                             IdentityEvent::Revoke => Ok(Decision::Revoke),
                             IdentityEvent::Unchanged => Ok(Decision::Noop),
-                            IdentityEvent::DocumentPermission(permission) => {
-                                Ok(Decision::DocumentPermission(permission))
+                            IdentityEvent::ChatMediaPermissions(document, voice_note) => {
+                                Ok(Decision::ChatMediaPermissions(document, voice_note))
+                            }
+                            IdentityEvent::VoicePrivacy(restricted) => {
+                                Ok(Decision::VoicePrivacy(restricted))
                             }
                             IdentityEvent::Other
                                 if verified
@@ -1462,6 +1485,13 @@ impl NativeOwner {
                                 }
                                 _ => {}
                             }
+                        }
+                        if voice_privacy_query.as_ref().is_some_and(|(pending, _)| reply.matches(pending))
+                            && let Some((pending, deadline)) = voice_privacy_query.take() {
+                            let restricted = if Instant::now() < deadline && reply.kind() == "userFullInfo" {
+                                reply.project::<_, VoicePrivacyMeta>(&pending).ok().and_then(|meta| meta.restricted())
+                            } else { None };
+                            return Ok(Decision::VoicePrivacy(restricted));
                         }
                         if let Some(send) = active_send.as_mut() {
                             // Verification batch and active send never overlap.
@@ -1556,22 +1586,62 @@ impl NativeOwner {
                 self.revoke()?;
                 Ok(PollOutcome::IdentityRevoked)
             }
-            Decision::DocumentPermission(permission) => {
+            Decision::ChatMediaPermissions(document, voice_note) => {
                 if let Some(batch) = self.verification.as_mut() {
-                    batch.document_permission = permission;
+                    batch.document_permission = document;
+                    batch.voice_note_permission = voice_note;
                 }
                 if let Some(epoch) = self.verified {
-                    if let Err(error) = self.runtime.block_on(
+                    let voice_allowed = match self.runtime.block_on(
                         self.channel
-                            .update_native_document_permission(epoch, permission),
+                            .update_native_chat_media_permissions(epoch, document, voice_note),
                     ) {
-                        self.revoke()?;
-                        return Err(error);
-                    }
-                    if permission != Some(true) && self.send.as_ref().is_some_and(|send| {
-                        matches!(send, NativeOutbound::Create(send) if send.submission.has_upload())
+                        Ok(allowed) => allowed,
+                        Err(error) => {
+                            self.revoke()?;
+                            return Err(error);
+                        }
+                    };
+                    if self.send.as_ref().is_some_and(|send| {
+                        matches!(send, NativeOutbound::Create(send)
+                        if match send.submission.media_kind() {
+                            Some(OutboundMediaKind::Document) => document != Some(true),
+                            Some(OutboundMediaKind::VoiceNote) => !voice_allowed,
+                            None => false,
+                        })
                     }) {
-                        return Ok(PollOutcome::NativeSendFinished(self.finish_send(SubmissionOutcome::Unknown)?));
+                        return Ok(PollOutcome::NativeSendFinished(
+                            self.finish_send(SubmissionOutcome::Unknown)?,
+                        ));
+                    }
+                }
+                Ok(PollOutcome::Progress)
+            }
+            Decision::VoicePrivacy(restricted) => {
+                // A scoped update wins over an older local full-info query.
+                if let Some((pending, _)) = self.voice_privacy_query.take() {
+                    self.native.retire(pending);
+                }
+                if let Some(epoch) = self.verified {
+                    let voice_allowed = match self.runtime.block_on(
+                        self.channel
+                            .update_native_voice_note_restriction(epoch, restricted),
+                    ) {
+                        Ok(allowed) => allowed,
+                        Err(error) => {
+                            self.revoke()?;
+                            return Err(error);
+                        }
+                    };
+                    if !voice_allowed
+                        && self.send.as_ref().is_some_and(|send| {
+                            matches!(send, NativeOutbound::Create(send)
+                        if send.submission.media_kind() == Some(OutboundMediaKind::VoiceNote))
+                        })
+                    {
+                        return Ok(PollOutcome::NativeSendFinished(
+                            self.finish_send(SubmissionOutcome::Unknown)?,
+                        ));
                     }
                 }
                 Ok(PollOutcome::Progress)
@@ -1620,10 +1690,26 @@ impl NativeOwner {
                         owner_chat_id: enrollment.owner_chat_id,
                         ordinary_private: true,
                         document_permission: batch.document_permission,
+                        voice_note_permission: batch.voice_note_permission,
                     },
                 ));
                 match result {
-                    Ok(epoch) => self.verified = Some(epoch),
+                    Ok(epoch) => {
+                        self.verified = Some(epoch);
+                        // Optional privacy evidence for a separately enabled voice
+                        // reply. The basic text identity is already verified.
+                        if self.channel.outbound_voice_notes_enabled()
+                            && let Some(deadline) = Instant::now().checked_add(IDENTITY_TIMEOUT)
+                            && let Ok(pending) = self.native.send(
+                                self.client,
+                                &GetUserFullInfo {
+                                    user_id: id(self.enrollment.owner_id)?,
+                                },
+                            )
+                        {
+                            self.voice_privacy_query = Some((pending, deadline));
+                        }
+                    }
                     Err(error) => {
                         self.revoke()?;
                         return Err(error);
@@ -1702,6 +1788,9 @@ impl NativeOwner {
         }
         if let Some(batch) = self.verification.take() {
             batch.retire(&mut self.native);
+        }
+        if let Some((pending, _)) = self.voice_privacy_query.take() {
+            self.native.retire(pending);
         }
         if let Some(voice) = self.voice.as_mut() {
             voice.shutdown(&mut self.native, &self.channel, &self.runtime);

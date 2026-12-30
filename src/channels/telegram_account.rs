@@ -37,6 +37,7 @@ struct Activation {
     audio_files: bool,
     photos: bool,
     outbound_documents: bool,
+    outbound_voice_notes: bool,
     voice_channel: Option<String>,
 }
 impl Activation {
@@ -176,6 +177,7 @@ impl Activation {
             audio_files: profile.audio_files,
             photos: profile.photos,
             outbound_documents: profile.outbound_documents,
+            outbound_voice_notes: profile.outbound_voice_notes,
             voice_channel: profile.voice_channel.clone(),
         })
     }
@@ -513,6 +515,11 @@ pub(super) async fn run(
         }
     };
     let voice_alias = activation.voice_alias().map(str::to_owned);
+    let voice_tts = zeroclaw_channels::telegram_account::configured_voice_tts(
+        config,
+        &activation.agent,
+        activation.outbound_voice_notes && !activation.draft_streaming,
+    );
     let host = NativeAccountHost::open_with_options(
         activation.alias,
         activation.agent,
@@ -524,6 +531,7 @@ pub(super) async fn run(
             audio_files: activation.audio_files,
             photos: activation.photos,
             outbound_documents: activation.outbound_documents,
+            voice_tts,
         },
     )
     .await?;
@@ -631,6 +639,7 @@ mod tests {
                 audio_files: false,
                 photos: false,
                 outbound_documents: false,
+                outbound_voice_notes: false,
                 account_generation: 1,
                 self_id: 11,
                 owner_id: 42,

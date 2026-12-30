@@ -20363,6 +20363,12 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Behavior)]
     pub outbound_documents: bool,
+    /// Allow a voice-only final reply through the owning agent's configured
+    /// TTS provider. Requires stream mode Off and recipient voice permission.
+    /// Disabled by default; never enables live calls or another TTS provider.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub outbound_voice_notes: bool,
     /// Stable enrollment namespace for durable ingress receipts. Keep unchanged
     /// across restarts; an intentional new enrollment requires separate state.
     #[serde(default)]
@@ -47245,6 +47251,7 @@ access_token = "tok"
                 audio_files: false,
                 photos: false,
                 outbound_documents: false,
+                outbound_voice_notes: false,
                 account_generation: 1,
                 self_id: 11,
                 owner_id: 42,

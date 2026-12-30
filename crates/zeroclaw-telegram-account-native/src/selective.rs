@@ -1189,6 +1189,7 @@ mod tests {
                     owner_chat_id: OWNER.owner_chat_id,
                     ordinary_private: true,
                     document_permission: None,
+                    voice_note_permission: None,
                 },
             )
             .await

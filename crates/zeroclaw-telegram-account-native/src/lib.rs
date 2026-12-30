@@ -65,14 +65,15 @@ use tdlib_native::{
         functions::SendMessage,
         types::{
             AuthorizationState, Chat, FormattedText, InputDocument, InputFile, InputMessageContent,
-            LinkPreviewOptions, Message, MessageSendOptions, TextEntity, TextEntityType, Update,
-            User,
+            InputVoiceNote, LinkPreviewOptions, Message, MessageSendOptions, TextEntity,
+            TextEntityType, Update, User,
         },
     },
 };
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, AccountOutboundAction, ClaimedOutboundText, MAX_ACCOUNT_TEXT_BYTES,
-    SubmissionOutcome, TextUpdate, VerifiedIdentity, valid_outbound_document,
+    AccountEnrollment, AccountOutboundAction, AccountOutboundMedia, ClaimedOutboundText,
+    MAX_ACCOUNT_TEXT_BYTES, OutboundMediaKind, SubmissionOutcome, TextUpdate, VerifiedIdentity,
+    outbound_voice_duration, valid_outbound_document,
 };
 
 fn id(value: u64) -> Result<Int53> {
@@ -247,18 +248,8 @@ fn owner_text_content(text: String) -> InputMessageContent {
         clear_draft: false,
     }
 }
-fn owner_document_content(
-    document: zeroclaw_api::media::MediaAttachment,
-    caption: String,
-) -> Result<(InputMessageContent, tempfile::TempDir)> {
+fn owner_upload_snapshot(file_name: &str, data: &[u8]) -> Result<(InputFile, tempfile::TempDir)> {
     use std::io::Write;
-    ensure!(
-        valid_outbound_document(&document),
-        "account document denied"
-    );
-    let caption = zeroclaw_channels::util::media_caption(&caption)
-        .ok_or_else(|| anyhow::Error::msg("account document caption denied"))?
-        .to_owned();
     let mut directory = tempfile::Builder::new();
     directory.prefix("zeroclaw-telegram-upload-");
     #[cfg(unix)]
@@ -269,7 +260,7 @@ fn owner_document_content(
     let directory = directory
         .tempdir()
         .map_err(|_| anyhow::Error::msg("account upload directory unavailable"))?;
-    let path = directory.path().join(&document.file_name);
+    let path = directory.path().join(file_name);
     let native_path = path
         .to_str()
         .ok_or_else(|| anyhow::Error::msg("account upload path unsupported"))?
@@ -284,13 +275,28 @@ fn owner_document_content(
     let mut file = options
         .open(&path)
         .map_err(|_| anyhow::Error::msg("account upload snapshot unavailable"))?;
-    file.write_all(&document.data)
+    file.write_all(data)
         .map_err(|_| anyhow::Error::msg("account upload snapshot failed"))?;
     drop(file);
+    Ok((InputFile::InputFileLocal { path: native_path }, directory))
+}
+
+fn owner_document_content(
+    document: zeroclaw_api::media::MediaAttachment,
+    caption: String,
+) -> Result<(InputMessageContent, tempfile::TempDir)> {
+    ensure!(
+        valid_outbound_document(&document),
+        "account document denied"
+    );
+    let caption = zeroclaw_channels::util::media_caption(&caption)
+        .ok_or_else(|| anyhow::Error::msg("account document caption denied"))?
+        .to_owned();
+    let (file, directory) = owner_upload_snapshot(&document.file_name, &document.data)?;
     Ok((
         InputMessageContent::InputMessageDocument {
             document: Some(Box::new(InputDocument::InputDocument {
-                document: Some(Box::new(InputFile::InputFileLocal { path: native_path })),
+                document: Some(Box::new(file)),
                 thumbnail: None,
                 disable_content_type_detection: true,
             })),
@@ -298,6 +304,29 @@ fn owner_document_content(
                 text: caption,
                 entities: vec![],
             })),
+        },
+        directory,
+    ))
+}
+
+fn owner_voice_note_content(
+    data: Vec<u8>,
+    duration_secs: i32,
+) -> Result<(InputMessageContent, tempfile::TempDir)> {
+    ensure!(
+        outbound_voice_duration(&data) == Some(duration_secs),
+        "account voice data denied"
+    );
+    let (file, directory) = owner_upload_snapshot("voice.ogg", &data)?;
+    Ok((
+        InputMessageContent::InputMessageVoiceNote {
+            voice_note: Some(Box::new(InputVoiceNote::InputVoiceNote {
+                voice_note: Some(Box::new(file)),
+                duration: duration_secs,
+                waveform: tdlib_native::Bytes(vec![]),
+            })),
+            caption: None,
+            self_destruct_type: None,
         },
         directory,
     ))
@@ -349,12 +378,18 @@ impl PreparedSend {
             "account claimed send denied"
         );
         let text = std::mem::take(&mut claim.text);
-        let (content, upload_dir) = if let Some(document) = claim.take_document() {
+        let (content, upload_dir) = if let Some(media) = claim.take_media() {
             ensure!(
                 claim.action == AccountOutboundAction::Create,
-                "account document draft denied"
+                "account media draft denied"
             );
-            let (content, directory) = owner_document_content(document, text)?;
+            let (content, directory) = match media {
+                AccountOutboundMedia::Document(document) => owner_document_content(document, text)?,
+                AccountOutboundMedia::VoiceNote {
+                    data,
+                    duration_secs,
+                } => owner_voice_note_content(data, duration_secs)?,
+            };
             (content, Some(directory))
         } else {
             (owner_text_content(text), None)
@@ -412,8 +447,8 @@ impl PreparedSend {
         self._upload_dir.take()
     }
     #[cfg(feature = "native-projection")]
-    fn has_upload(&self) -> bool {
-        self._upload_dir.is_some()
+    fn media_kind(&self) -> Option<OutboundMediaKind> {
+        self.claim.media_kind()
     }
     pub fn take_request(&mut self) -> Option<SendMessage> {
         if self.outcome.is_some() {
