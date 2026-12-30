@@ -3778,11 +3778,23 @@ mod tests {
 
     #[tokio::test]
     async fn photo_materialization_requires_exact_bound_receipt_and_revocation_retires_it() {
-        for revoke in [false, true] {
+        for (revoke, call) in [(false, false), (true, false), (false, true)] {
             use zeroclaw_api::channel::DeferredMediaStatus;
             let dir = private_test_dir();
             let (channel, _, epoch) =
                 enrolled_with_photo_ingress(dir.path().join("receipts.sqlite"), true).await;
+            if call {
+                let voice = channel.prepare_native_voice_consent().await.unwrap();
+                channel.grant_native_voice_consent(voice).await.unwrap();
+                let cutoff = unix_now().unwrap();
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while unix_now().unwrap() <= cutoff {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
             let (tx, mut inbound) = async_mpsc::channel(1);
             let worker = channel.clone();
             let listener = ::zeroclaw_spawn::spawn!(async move { worker.listen(tx).await });
@@ -3841,6 +3853,32 @@ mod tests {
                 .authorize_media_download(epoch, &claim)
                 .await
                 .unwrap();
+            if call {
+                let observed = channel.begin_native_call_observation(epoch).await.unwrap();
+                assert!(
+                    channel
+                        .record_native_incoming_call(observed, 42, 19, -31)
+                        .await
+                        .unwrap()
+                );
+                let offer = channel
+                    .prepare_native_incoming_call()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                channel.accept_native_incoming_call(offer).await.unwrap();
+                let lease = channel
+                    .take_native_incoming_call(epoch)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    !claim.cancelled_or_expired(),
+                    "pre-call receipt remains owned by its ordinary turn"
+                );
+                channel.stop_native_call(lease.authority()).await.unwrap();
+                assert!(!claim.cancelled_or_expired());
+            }
             if revoke {
                 channel.revoke_native_chat_consent().await.unwrap();
                 assert!(channel.authorize_media_read(epoch, &claim).await.is_err());

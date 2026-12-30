@@ -624,6 +624,7 @@ pub(super) struct NativeOwner {
     live_outcome_saturated: bool,
     media_offers: mpsc::Receiver<DeferredMediaOffer>,
     media: Option<NativeMedia>,
+    media_completion: Option<OwnerTask<Result<()>>>,
 }
 impl NativeOwner {
     pub(super) fn from_authenticated(
@@ -689,6 +690,7 @@ impl NativeOwner {
             live_outcome_saturated: false,
             media_offers,
             media: None,
+            media_completion: None,
         };
         if let Err(error) = owner.begin_verification() {
             owner.shutdown();
@@ -860,6 +862,7 @@ impl NativeOwner {
         }
         self.retire_send_on_shutdown();
         self.finish_reaction(false);
+        self.media_completion = None;
         if let Some(media) = self.media.take() {
             media.retire(&mut self.native, self.client);
         }
@@ -1068,17 +1071,13 @@ impl NativeOwner {
                 true,
             )?;
         }
-        if self.voice.as_ref().is_some_and(VoiceTransport::occupied)
-            && let Some(media) = self.media.take()
-        {
-            media.retire(&mut self.native, self.client);
-        }
         if let Some(outcome) = self.progress_send_on_idle()? {
             return Ok(Some(outcome));
         }
         // Only live notices use the shared asynchronous send path during
-        // an active call. Do not block paced media on ordinary reaction or
-        // typing actor requests; resume them after the call closes.
+        // an active call. Defer new ordinary media reads, reactions and
+        // typing until the call closes. An already-authorized pre-call
+        // download/read keeps its original exact receipt and deadline.
         if self.voice.as_ref().is_some_and(VoiceTransport::occupied) {
             return Ok(Some(PollOutcome::Progress));
         }
@@ -1109,7 +1108,7 @@ impl NativeOwner {
     // Start requests only after a genuinely idle native poll; revocations
     // already queued by TDLib take precedence over external I/O.
     fn progress_media(&mut self) -> Result<Option<PollOutcome>> {
-        if self.send.is_some() || self.closed {
+        if self.media_completion.is_some() || self.send.is_some() || self.closed {
             return Ok(None);
         }
         let Some(epoch) = self.verified else {
@@ -1217,6 +1216,13 @@ impl NativeOwner {
             .is_some_and(|batch| Instant::now() >= batch.deadline)
         {
             anyhow::bail!("account identity verification expired");
+        }
+        if let Some(task) = self.media_completion.as_mut()
+            && !matches!(task.try_take(), Ok(None))
+        {
+            // The owning ordinary dispatcher receives the result through
+            // its exact claim's completion; failure is not retried.
+            self.media_completion = None;
         }
         if self
             .media
@@ -1516,11 +1522,12 @@ impl NativeOwner {
             Decision::MediaData(bytes) => {
                 if let Some(media) = self.media.take() {
                     if let Some(data) = bytes {
-                        let _ = self.runtime.block_on(self.channel.complete_native_media(
-                            media.epoch,
-                            media.claim,
-                            data,
-                        ));
+                        let channel = self.channel.clone();
+                        self.media_completion = Some(OwnerTask::spawn(&self.runtime, async move {
+                            channel
+                                .complete_native_media(media.epoch, media.claim, data)
+                                .await
+                        }));
                     } else {
                         media.retire(&mut self.native, self.client);
                     }
