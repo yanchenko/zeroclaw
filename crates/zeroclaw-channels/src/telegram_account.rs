@@ -173,6 +173,8 @@ struct Pending {
 }
 struct Active {
     captured: Authority,
+    native_message_id: u64,
+    reaction_started: bool,
     original: ChannelMessage,
     deadline: Instant,
     admitted: Option<AdmittedText>,
@@ -181,6 +183,29 @@ struct Active {
     claimed: bool,
     handed_off: bool,
 }
+/// Move-only requested reaction, with no model-supplied native identifier.
+pub struct NativeReactionOffer {
+    id: String,
+    captured: Authority,
+    chat_id: u64,
+    message_id: u64,
+    emoji: String,
+    deadline: Instant,
+    handed_off: bool,
+    completion: oneshot::Sender<bool>,
+}
+impl NativeReactionOffer {
+    pub fn target(&self) -> (u64, u64) {
+        (self.chat_id, self.message_id)
+    }
+    pub fn emoji(&self) -> &str {
+        &self.emoji
+    }
+    pub fn cancelled_or_expired(&self) -> bool {
+        self.completion.is_closed() || Instant::now() >= self.deadline
+    }
+}
+
 struct TypingIntent {
     receipt: Option<String>,
     captured: Authority,
@@ -557,6 +582,9 @@ pub struct TelegramAccountChannel {
     outgoing_tx: async_mpsc::Sender<OutboundText>,
     listener_cancel: std::sync::Mutex<Option<CancellationToken>>,
     typing_pending: AtomicBool,
+    explicit_reactions: bool,
+    reaction_tx: async_mpsc::Sender<NativeReactionOffer>,
+    reaction_rx: Mutex<Option<async_mpsc::Receiver<NativeReactionOffer>>>,
 }
 impl TelegramAccountChannel {
     pub async fn open(
@@ -564,11 +592,24 @@ impl TelegramAccountChannel {
         enrollment: AccountEnrollment,
         db: PathBuf,
     ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
+        Self::open_with_explicit_reactions(alias, enrollment, db, false).await
+    }
+
+    /// Explicit local opt-in for a dedicated ordinary account. TDLib has no
+    /// atomic compare-and-set reaction operation across other logged-in clients.
+    /// Never enable on an account whose reactions are being manually changed.
+    pub async fn open_with_explicit_reactions(
+        alias: String,
+        enrollment: AccountEnrollment,
+        db: PathBuf,
+        explicit_reactions: bool,
+    ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
         zeroclaw_config::helpers::validate_alias_key(&alias)
             .map_err(|_| anyhow::Error::msg("invalid account alias"))?;
         let worker = Worker::start(enrollment, alias.clone(), db).await?;
         let (incoming_tx, incoming_rx) = async_mpsc::channel(CAPACITY);
         let (outgoing_tx, outgoing_rx) = async_mpsc::channel(CAPACITY);
+        let (reaction_tx, reaction_rx) = async_mpsc::channel(1);
         Ok((
             Self {
                 alias,
@@ -579,9 +620,90 @@ impl TelegramAccountChannel {
                 outgoing_tx,
                 listener_cancel: std::sync::Mutex::new(None),
                 typing_pending: AtomicBool::new(false),
+                explicit_reactions,
+                reaction_tx,
+                reaction_rx: Mutex::new(Some(reaction_rx)),
             },
             outgoing_rx,
         ))
+    }
+
+    /// Taken only by the sole native owner together with the outbound lane.
+    pub async fn take_native_reaction_receiver(
+        &self,
+    ) -> Result<async_mpsc::Receiver<NativeReactionOffer>> {
+        self.reaction_rx
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| anyhow::Error::msg("account reaction receiver already taken"))
+    }
+
+    async fn reaction_current(
+        &self,
+        epoch: NativeIdentityEpoch,
+        offer: &NativeReactionOffer,
+    ) -> Result<()> {
+        ensure!(!offer.cancelled_or_expired(), "account reaction expired");
+        let receipt = offer.id.clone();
+        let captured = offer.captured;
+        let deadline = offer.deadline;
+        let (chat, native_message_id) = offer.target();
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                ensure!(
+                    Instant::now() < deadline
+                        && s.enrollment.owner_chat_id == chat
+                        && s.gate.same_identity_epoch(epoch.0)
+                        && s.gate.check_chat(captured).is_ok()
+                        && s.active.get(&receipt).is_some_and(|a| {
+                            a.bound
+                                && !a.sent
+                                && a.captured == captured
+                                && a.native_message_id == native_message_id
+                                && a.reaction_started
+                        }),
+                    "account reaction authority denied"
+                );
+                Ok(())
+            })
+            .await?;
+        ensure!(!offer.cancelled_or_expired(), "account reaction expired");
+        Ok(())
+    }
+
+    /// The read-only selection check may proceed only under current authority.
+    pub async fn validate_native_reaction(
+        &self,
+        epoch: NativeIdentityEpoch,
+        offer: &NativeReactionOffer,
+    ) -> Result<()> {
+        self.reaction_current(epoch, offer).await
+    }
+
+    /// A single actual add handoff, after the native owner checked selection.
+    pub async fn authorize_native_reaction(
+        &self,
+        epoch: NativeIdentityEpoch,
+        offer: &mut NativeReactionOffer,
+    ) -> Result<()> {
+        ensure!(!offer.handed_off, "account reaction already handed off");
+        self.reaction_current(epoch, offer).await?;
+        offer.handed_off = true;
+        Ok(())
+    }
+
+    /// Only exact terminal Ok on an authorized native handoff can succeed.
+    pub async fn complete_native_reaction(
+        &self,
+        epoch: NativeIdentityEpoch,
+        offer: NativeReactionOffer,
+        delivered: bool,
+    ) {
+        let accepted =
+            delivered && offer.handed_off && self.reaction_current(epoch, &offer).await.is_ok();
+        let _ = offer.completion.send(accepted);
     }
 
     async fn queue_typing(&self, recipient: &str, typing: bool) -> Result<()> {
@@ -1316,6 +1438,8 @@ impl Channel for TelegramAccountChannel {
                     msg.id,
                     Active {
                         captured: p.captured,
+                        native_message_id: p.meta.message_id,
+                        reaction_started: false,
                         original,
                         deadline: p.deadline,
                         admitted: Some(admitted),
@@ -1408,6 +1532,81 @@ impl Channel for TelegramAccountChannel {
             })
             .await
     }
+    async fn add_reaction(&self, _: &str, _: &str, _: &str) -> Result<()> {
+        anyhow::bail!("account automatic acknowledgement unsupported")
+    }
+    async fn remove_reaction(&self, _: &str, _: &str, _: &str) -> Result<()> {
+        anyhow::bail!("account reaction removal unsupported")
+    }
+    async fn add_explicit_reaction(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<()> {
+        ensure!(
+            self.explicit_reactions,
+            "account explicit reactions disabled"
+        );
+        ensure!(
+            recipient == self.owner_chat_id.to_string(),
+            "account reaction recipient denied"
+        );
+        // The typed native request is always ReactionTypeEmoji, never paid or
+        // custom. TDLib validates the actual supported emoji for the message.
+        ensure!(
+            !emoji.is_empty()
+                && emoji.len() <= 64
+                && !emoji.is_ascii()
+                && !emoji.chars().any(char::is_control),
+            "account reaction emoji denied"
+        );
+        let id = message_id.to_owned();
+        let emoji = emoji.to_owned();
+        let (completion, receipt) = oneshot::channel();
+        let outbound = self.reaction_tx.clone();
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let chat_id = s.enrollment.owner_chat_id;
+                let active = s
+                    .active
+                    .get_mut(&id)
+                    .ok_or_else(|| anyhow::Error::msg("account reaction receipt absent"))?;
+                ensure!(
+                    active.bound
+                        && !active.sent
+                        && !active.reaction_started
+                        && s.gate.check_chat(active.captured).is_ok(),
+                    "account reaction receipt denied"
+                );
+                let offer = NativeReactionOffer {
+                    id,
+                    captured: active.captured,
+                    chat_id,
+                    message_id: active.native_message_id,
+                    emoji,
+                    deadline: active.deadline.min(Instant::now() + COMMAND_TIMEOUT),
+                    handed_off: false,
+                    completion,
+                };
+                outbound
+                    .try_send(offer)
+                    .map_err(|_| anyhow::Error::msg("account reaction queue unavailable"))?;
+                active.reaction_started = true;
+                Ok(())
+            })
+            .await?;
+        // Unknown is not a successful reaction. The same receipt cannot be
+        // replayed even if the waiter times out while the write is in flight.
+        let delivered = tokio::select! {biased;
+            _ = self.worker.stop.cancelled() => false,
+            result = tokio::time::timeout(COMMAND_TIMEOUT, receipt) => matches!(result, Ok(Ok(true))),
+        };
+        ensure!(delivered, "account reaction not confirmed");
+        Ok(())
+    }
+
     async fn start_typing(&self, recipient: &str) -> Result<()> {
         self.queue_typing(recipient, true).await
     }

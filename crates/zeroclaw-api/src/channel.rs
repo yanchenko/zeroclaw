@@ -1652,6 +1652,18 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         Ok(())
     }
 
+    /// Explicitly requested reaction, distinct from an automatic acknowledgement.
+    /// Adapters with shared user identities may permit a requested add while
+    /// declining automatic acknowledgement or cleanup.
+    async fn add_explicit_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> anyhow::Result<()> {
+        self.add_reaction(channel_id, message_id, emoji).await
+    }
+
     /// Remove a reaction (emoji) from a message previously added by this bot.
     async fn remove_reaction(
         &self,

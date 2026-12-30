@@ -2817,6 +2817,12 @@ fn build_channel_turn_context_preamble(
         delivery_hint = delivery_hint,
     );
 
+    if msg.channel == TELEGRAM_ACCOUNT_KIND {
+        preamble.push_str(&format!(
+            "Use `{delivery_channel}` as the exact `channel` argument when calling the reaction tool for this message. Account reactions are explicit add-only when enabled.\n\n"
+        ));
+    }
+
     if let Some(channel) = target_channel
         && let Some(mention) = channel.self_addressed_mention()
     {
@@ -10747,6 +10753,11 @@ fn resolve_channel_ack_reactions(
     ctx: &ChannelRuntimeContext,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> bool {
+    // An ordinary account shares the user's own reaction identity. Explicit
+    // add-only requests must not inherit automatic acknowledgement cleanup.
+    if msg.channel == TELEGRAM_ACCOUNT_KIND {
+        return false;
+    }
     let Some(ref alias) = msg.channel_alias else {
         return ctx.ack_reactions;
     };

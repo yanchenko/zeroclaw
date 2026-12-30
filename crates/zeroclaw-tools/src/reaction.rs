@@ -173,7 +173,9 @@ impl Tool for ReactionTool {
         };
 
         let result = if action == "add" {
-            channel.add_reaction(channel_id, message_id, emoji).await
+            channel
+                .add_explicit_reaction(channel_id, message_id, emoji)
+                .await
         } else {
             channel.remove_reaction(channel_id, message_id, emoji).await
         };

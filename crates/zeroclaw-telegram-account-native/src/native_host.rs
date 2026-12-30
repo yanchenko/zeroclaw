@@ -91,8 +91,24 @@ impl NativeAccountHost {
         enrollment: AccountEnrollment,
         receipt_db: PathBuf,
     ) -> Result<Self> {
-        let (channel, outbound) =
-            TelegramAccountChannel::open(alias, enrollment, receipt_db).await?;
+        Self::open_with_explicit_reactions(alias, agent, enrollment, receipt_db, false).await
+    }
+
+    /// Trusted programmatic opt-in; no implicit automatic acknowledgement.
+    pub async fn open_with_explicit_reactions(
+        alias: String,
+        agent: String,
+        enrollment: AccountEnrollment,
+        receipt_db: PathBuf,
+        explicit_reactions: bool,
+    ) -> Result<Self> {
+        let (channel, outbound) = TelegramAccountChannel::open_with_explicit_reactions(
+            alias,
+            enrollment,
+            receipt_db,
+            explicit_reactions,
+        )
+        .await?;
         let channel = Arc::new(channel);
         let registration = NativeAccountRegistration::new(channel.clone(), agent).await?;
         Ok(Self {
