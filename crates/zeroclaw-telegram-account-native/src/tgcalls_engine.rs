@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use std::time::{Duration, Instant};
 use tgcalls_native::{Call, Config, PcmFrame, RtcServer, State};
 use tokio_util::sync::CancellationToken;
-use zeroclaw_channels::telegram_account::NativeIncomingCallLease;
+use zeroclaw_channels::telegram_account::NativeCallLease;
 
 const FRAME: Duration = Duration::from_millis(10);
 const CAPTURE_FRESHNESS: Duration = Duration::from_millis(20);
@@ -116,11 +116,12 @@ pub trait VoiceMediaPort {
 /// Trusted connector constructs the exact owned broker media port only once
 /// Ready and accepted lease checks have completed. It never receives keys
 /// or server passwords. The native engine remains on this dedicated thread.
-pub fn tgcalls_voice_factory<F>(mut media: F) -> VoiceEngineFactory
+pub fn tgcalls_voice_factory<R, F>(ready: R, mut media: F) -> VoiceEngineFactory
 where
-    F: FnMut(&NativeIncomingCallLease) -> Result<Box<dyn VoiceMediaPort>> + Send + 'static,
+    R: Fn() -> bool + Send + 'static,
+    F: FnMut(&NativeCallLease) -> Result<Box<dyn VoiceMediaPort>> + Send + 'static,
 {
-    Box::new(move |ready, lease| -> Result<Box<dyn VoiceEngine>> {
+    VoiceEngineFactory::new(ready, move |ready, lease| -> Result<Box<dyn VoiceEngine>> {
         ensure!(
             !lease.cancellation().is_cancelled(),
             "native voice lease revoked"
@@ -174,7 +175,7 @@ struct TgCallsEngine {
     stopped: bool,
 }
 impl TgCallsEngine {
-    fn create_call(ready: VoiceReady, lease: &NativeIncomingCallLease) -> Result<Call> {
+    fn create_call(ready: VoiceReady, lease: &NativeCallLease) -> Result<Call> {
         ensure!(
             !lease.cancellation().is_cancelled(),
             "native voice lease revoked"
@@ -195,7 +196,7 @@ impl TgCallsEngine {
         let config = Config {
             version: VOICE_VERSION,
             key: ready.key(),
-            outgoing: false,
+            outgoing: lease.outgoing(),
             enable_p2p: ready.enable_p2p,
             max_api_layer: ready.max_layer,
             servers: &servers,
