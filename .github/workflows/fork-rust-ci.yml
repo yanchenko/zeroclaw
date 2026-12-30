@@ -225,14 +225,61 @@ jobs:
           def voice_profile(aliases):
               return (any(a in f for a in aliases for f in voice_file_hints)
                       or (bool(voice_paths) and any(a in ref for a in aliases)))
+          # A web enrollment change needs the explicit opt-in full registration
+          # path (root -> gateway -> controller), not merely native-projection.
+          web_modules = {
+              'enrollment.rs', 'web_onboarding.rs', 'web_vault.rs',
+          }
+          native_src = 'crates/zeroclaw-telegram-account-native/src/'
+          web_files = [
+              f for f in files if
+              (f.startswith(native_src) and f[len(native_src):] in web_modules)
+              or f == 'crates/zeroclaw-gateway/src/api_telegram_onboarding.rs'
+              or (f.startswith('web/src/') and re.search(r'telegram.?account|telegram.?onboard', f.lower()))
+          ]
+          web_ref = any(a in ref for a in ('telegram-web', 'telegram-account-web', 'telegram-onboarding', 'web-activation'))
+          web_integration_paths = {
+              'Cargo.toml', 'Cargo.lock', 'src/main.rs',
+              'crates/zeroclaw-gateway/Cargo.toml',
+              'crates/zeroclaw-gateway/src/lib.rs',
+              'crates/zeroclaw-config/src/schema.rs',
+              'crates/zeroclaw-runtime/src/daemon/mod.rs',
+              'crates/zeroclaw-runtime/src/daemon/registry.rs',
+              native_src + 'native_host.rs', native_src + 'lib.rs',
+              native_src + 'authenticated_bootstrap.rs',
+              'crates/zeroclaw-telegram-account-native/Cargo.toml',
+          }
+          web_activation = bool(web_files) or (web_ref and any(f in web_integration_paths for f in files))
           if pkgs:
+              if web_activation:
+                  profiles.add('account-web')
+                  profiles.add('account')
               if profile(('sop', 'SOP')): profiles.add('sop')
               if profile(('sop-durable-queue',)): profiles.add('sop-durable-queue')
               if voice_profile(('speech-to-speech', 'speech_to_speech', 'owned_gemini', 'owned_gpt', 'owned_grok', 'gpt-subscription', 'gpt_subscription', 'grok_subscription', 'voice', 'speech-session')): profiles.add('voice')
               if profile(('telegram-account', 'telegram_account', 'telegram_owner_gate')): profiles.add('account')
               if profile(('typing',)): profiles.add('typing')
               if profile(('postgres',)): profiles.add('postgres')
+          # Preserve native-calls checks for existing native PRs. A web-only
+          # PR may carry the same manifest but does not require the ABI shim
+          # or the unrelated ignored provider refusal test.
+          if 'zeroclaw-telegram-account-native' in pkgs and (
+              'account-web' not in profiles or any(
+                  f.startswith(native_src) and f[len(native_src):] in {
+                      'call_wire.rs', 'voice_call.rs', 'tgcalls_engine.rs',
+                  } for f in files
+              )
+          ):
+              profiles.add('native-calls')
           special = set()
+          if 'account-web' in profiles:
+              pkgs.update(('zeroclaw', 'zeroclaw-config', 'zeroclaw-gateway',
+                           'zeroclaw-runtime', 'zeroclaw-telegram-account-native'))
+              # Avoid broad daemon/schema module suites for an otherwise
+              # focused web change; execute their actual enrollment tests.
+              if not profiles & {'voice', 'sop', 'typing', 'postgres'}:
+                  tests.discard(('zeroclaw-runtime', 'lib', 'daemon::'))
+                  tests.discard(('zeroclaw-config', 'lib', 'schema::'))
           if 'sop' in profiles:
               pkgs.update(('zeroclaw-config', 'zeroclaw-gateway'))
               special.update(('zeroclaw-config', 'zeroclaw-gateway', 'zeroclaw-runtime', 'zeroclaw-sop'))
@@ -243,6 +290,14 @@ jobs:
               pkgs.add('zeroclaw-memory')
               special.add('zeroclaw-memory')
           tests = {t for t in tests if t[0] not in special or t[1] != 'lib'}
+          if 'account-web' in profiles:
+              tests.update({
+                  ('zeroclaw-config', 'lib', 'ordinary_telegram_web_enrollment_is_typed_default_off_and_private'),
+                  ('zeroclaw-runtime', 'lib', 'verified_managed_channel_candidate_runs_native_only_generation'),
+                  ('zeroclaw-gateway', 'lib', 'api_telegram_onboarding::'),
+                  *[('zeroclaw-telegram-account-native', 'lib', t + '::') for t in
+                    ('authenticated_bootstrap', 'enrollment', 'web_vault', 'web_onboarding', 'native_host')],
+              })
           covered = {t[0] for t in tests}
           for pkg in pkgs - covered - special:
               if pkg == 'zeroclaw' and profiles:
@@ -331,7 +386,7 @@ jobs:
           fi
           # The opt-in native-calls crate links a deterministic ABI test fixture,
           # not a Telegram implementation or a deployable native library.
-          if jq -e '.packages | index("zeroclaw-telegram-account-native") != null' <<<"$PLAN" >/dev/null; then
+          if jq -e '.profiles | index("native-calls") != null' <<<"$PLAN" >/dev/null; then
             native_manifest=crates/zeroclaw-telegram-account-native/Cargo.toml
             native_calls=$(python3 - "$native_manifest" <<'PY'
           import sys, tomllib
@@ -413,6 +468,7 @@ jobs:
             elif [[ "$pkg" == zeroclaw-memory ]] && has_profile postgres; then add_feature memory-postgres
             elif [[ "$pkg" == zeroclaw-telegram-account-native ]]; then
               add_feature native-projection
+              if has_profile account-web; then enabled+=(web-onboarding); fi
               if [[ -n "${TGCALLS_NATIVE_LIB_DIR:-}" ]]; then
                 [[ -s "$TGCALLS_NATIVE_LIB_DIR/libtgcalls_native_shim.so" ]] || { echo 'Verified ABI fixture missing' >&2; return 1; }
                 add_feature native-calls
@@ -420,14 +476,17 @@ jobs:
                 add_feature grok-subscription-ws
                 add_feature gpt-subscription-rtc
                 [[ " ${enabled[*]} " == *" native-calls "* ]] || { echo 'Verified manifest feature not recognized by Cargo selector' >&2; return 1; }
-              elif grep -qE '^native-calls[[:space:]]*=' "$manifest"; then
+              elif has_profile native-calls && grep -qE '^native-calls[[:space:]]*=' "$manifest"; then
                 echo 'Native-calls declared but verified ABI fixture missing' >&2; return 1
               fi
             elif [[ "$pkg" == zeroclaw ]]; then
               if has_profile account; then add_feature channel-telegram-account; add_feature channel-telegram-account-native; fi
+              if has_profile account-web; then enabled+=(channel-telegram-account-web); fi
               if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
               if has_profile postgres; then add_feature memory-postgres; fi
-            elif [[ "$pkg" == zeroclaw-gateway ]] && has_profile sop; then F+=(--no-default-features)
+            elif [[ "$pkg" == zeroclaw-gateway ]]; then
+              if has_profile account-web; then enabled+=(channel-telegram-account-web); fi
+              if has_profile sop; then F+=(--no-default-features); fi
             fi
             if ((${#enabled[@]})); then local IFS=,; F+=(--features "${enabled[*]}"); fi
           }
