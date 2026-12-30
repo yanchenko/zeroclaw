@@ -3049,7 +3049,9 @@ impl TelegramAccountChannel {
             .call(move |s| s.advance_media(&key, epoch, MediaStage::Download, MediaStage::Read))
             .await
     }
-    pub fn native_media_read_current(
+    /// Recheck exact read authority before decoding the correlated raw native
+    /// reply. This runs off the native receive lane, never blocks PCM cadence.
+    pub async fn native_media_read_current(
         &self,
         epoch: NativeIdentityEpoch,
         claim: &ClaimedDeferredMedia,
@@ -3058,10 +3060,11 @@ impl TelegramAccountChannel {
             return Ok(false);
         }
         let key = claim.key.clone();
-        let deadline = key.deadline.min(Instant::now() + COMMAND_TIMEOUT);
-        self.worker.call_native(deadline, move |s| {
-            Ok(s.media_current(&key, epoch, MediaStage::Read))
-        })
+        let current = self
+            .worker
+            .call(move |s| Ok(s.media_current(&key, epoch, MediaStage::Read)))
+            .await?;
+        Ok(current && !claim.cancelled_or_expired())
     }
     pub async fn complete_native_media(
         &self,
@@ -3885,6 +3888,31 @@ mod tests {
                 assert!(work.await.is_err());
             } else {
                 channel.authorize_media_read(epoch, &claim).await.unwrap();
+                if call {
+                    // Real parked actor: the pre-projection authority future
+                    // yields instead of blocking the polling/native owner.
+                    let (entered_tx, entered_rx) = oneshot::channel();
+                    let (release_tx, release_rx) = mpsc::sync_channel(1);
+                    assert!(
+                        channel
+                            .worker
+                            .tx
+                            .try_send(Box::new(move |_| {
+                                let _ = entered_tx.send(());
+                                let _ = release_rx.recv();
+                            }))
+                            .is_ok()
+                    );
+                    entered_rx.await.unwrap();
+                    let check = channel.native_media_read_current(epoch, &claim);
+                    tokio::pin!(check);
+                    assert!(matches!(
+                        std::future::poll_fn(|cx| Poll::Ready(check.as_mut().poll(cx))).await,
+                        Poll::Pending
+                    ));
+                    release_tx.send(()).unwrap();
+                    assert!(check.await.unwrap());
+                }
                 channel
                     .complete_native_media(epoch, claim, data.clone())
                     .await

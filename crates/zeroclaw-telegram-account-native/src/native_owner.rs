@@ -12,6 +12,7 @@ use super::{
     voice_call::{CallEvent, VoiceEngineFactory, VoiceTransport},
 };
 use anyhow::{Result, ensure};
+use serde_json::value::RawValue;
 use std::{
     collections::BTreeSet,
     future::Future,
@@ -572,7 +573,7 @@ enum Decision {
     Media(SelectiveMediaReceipt, DeferredMediaDescriptor, String),
     DeletedMedia(u64, Vec<u64>),
     MediaDownloaded(Option<usize>),
-    MediaData(Option<Vec<u8>>),
+    MediaData(Option<(Box<RawValue>, usize)>),
 }
 
 /// One outbound handoff can begin only after an actual idle receive, not
@@ -1419,19 +1420,25 @@ impl NativeOwner {
                                 return Ok(Decision::MediaDownloaded(size));
                             }
                             MediaPhase::Read(pending, size) if reply.matches(pending) => {
-                                let bytes = if channel
-                                    .native_media_read_current(media.epoch, &media.claim)
-                                    .unwrap_or(false)
+                                // Copy only the exact correlated raw JSON
+                                // reply. TDLib bounds the wire buffer; allow
+                                // encoded/escaped base64 plus envelope margin
+                                // without decoding attachment bytes here.
+                                let raw = if !media.claim.cancelled_or_expired()
+                                    && reply.kind() == "data"
                                 {
-                                    reply.project::<_, Data>(pending).ok().and_then(
-                                        |Data::Data { data }| {
-                                            (data.0.len() == *size).then_some(data.0)
-                                        },
-                                    )
+                                    reply
+                                        .project::<_, Box<RawValue>>(pending)
+                                        .ok()
+                                        .filter(|raw| {
+                                            raw.get().len()
+                                                <= size.saturating_mul(8).saturating_add(4096)
+                                        })
+                                        .map(|raw| (raw, *size))
                                 } else {
                                     None
                                 };
-                                return Ok(Decision::MediaData(bytes));
+                                return Ok(Decision::MediaData(raw));
                             }
                             _ => {}
                         }
@@ -1519,13 +1526,24 @@ impl NativeOwner {
                     }
                 }
             }
-            Decision::MediaData(bytes) => {
+            Decision::MediaData(raw) => {
                 if let Some(media) = self.media.take() {
-                    if let Some(data) = bytes {
+                    if let Some((raw, size)) = raw {
                         let channel = self.channel.clone();
                         self.media_completion = Some(OwnerTask::spawn(&self.runtime, async move {
+                            ensure!(
+                                channel
+                                    .native_media_read_current(media.epoch, &media.claim)
+                                    .await?,
+                                "account media read authority denied"
+                            );
+                            let Data::Data { data } = serde_json::from_str::<Data>(raw.get())
+                                .map_err(|_| {
+                                    anyhow::Error::msg("account native media malformed")
+                                })?;
+                            ensure!(data.0.len() == size, "account native media size denied");
                             channel
-                                .complete_native_media(media.epoch, media.claim, data)
+                                .complete_native_media(media.epoch, media.claim, data.0)
                                 .await
                         }));
                     } else {
