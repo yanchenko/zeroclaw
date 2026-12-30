@@ -901,6 +901,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parent_or_child_stop_seals_native_before_join_without_replacing_generation() {
+        for parent_stop in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let generation = CancellationToken::new();
+            let host = NativeAccountHost::open_in_generation(
+                "private".into(),
+                "agent".into(),
+                AccountEnrollment {
+                    account_generation: 1,
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                },
+                dir.path().join("receipt.sqlite"),
+                generation.clone(),
+            )
+            .await
+            .unwrap();
+            let channel = host.channel.clone();
+            let child = host.cancel.clone();
+            let stop_native = child.clone();
+            let registration = host.registration;
+            let (done_tx, done_rx) = oneshot::channel();
+            let (release, wait) = std::sync::mpsc::sync_channel::<()>(1);
+            let (started, started_rx) = oneshot::channel();
+            let (finished, finished_rx) = oneshot::channel();
+            // Synthetic thread holds an unverified native result until released.
+            // It never constructs a native client or claims Close proof.
+            let thread = std::thread::spawn(move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+                let _ = done_tx.send(Err(anyhow::Error::msg("fixture native close unverified")));
+                let _ = finished.send(());
+            });
+            let supervisor_generation = generation.clone();
+            let supervisor = async move {
+                supervisor_generation.cancelled().await;
+                drop(registration);
+                Ok(())
+            };
+            let channel_for_join = channel.clone();
+            let task = ::zeroclaw_spawn::spawn!(async move {
+                join_native_supervisor(channel_for_join, child, thread, done_rx, supervisor).await
+            });
+            started_rx.await.unwrap();
+            if parent_stop {
+                generation.cancel();
+            } else {
+                stop_native.cancel();
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !channel.native_transport_is_sealed() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                !task.is_finished(),
+                "must wait for the still-live native owner"
+            );
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), finished_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            if !parent_stop {
+                assert!(!generation.is_cancelled());
+                assert!(
+                    !task.is_finished(),
+                    "shared generation must remain supervised"
+                );
+                generation.cancel();
+            }
+            let error = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.to_string(), "fixture native close unverified");
+        }
+    }
+
+    #[tokio::test]
     async fn explicit_host_open_has_no_verified_identity_or_consent() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();

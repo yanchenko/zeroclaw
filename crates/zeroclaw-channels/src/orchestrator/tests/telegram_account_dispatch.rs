@@ -888,3 +888,141 @@ async fn registered_native_voice_route_admits_one_exact_actor_lease_and_dispatch
     drop(pending);
     listener.await.unwrap().unwrap();
 }
+
+#[cfg(feature = "channel-speech-to-speech")]
+#[tokio::test]
+async fn native_child_stop_keeps_ordinary_supervised_listener_delivering() {
+    use crate::speech_to_speech::media::PlaybackMode;
+
+    struct ContinuingChannel {
+        ready: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl zeroclaw_api::attribution::Attributable for ContinuingChannel {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Channel(
+                zeroclaw_api::attribution::ChannelKind::Webhook,
+            )
+        }
+        fn alias(&self) -> &str {
+            "continuing"
+        }
+    }
+    #[async_trait::async_trait]
+    impl Channel for ContinuingChannel {
+        fn name(&self) -> &str {
+            "webhook"
+        }
+        async fn send(&self, _: &SendMessage) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn listen(
+            &self,
+            tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            self.ready.notify_one();
+            self.release.notified().await;
+            tx.send(ChannelMessage::new(
+                "after-native-stop",
+                "ordinary",
+                "ordinary",
+                "still listening",
+                "webhook",
+                wall(),
+            ))
+            .await?;
+            tx.closed().await;
+            Ok(())
+        }
+    }
+
+    let dir = crate::telegram_account::private_test_dir();
+    let (channel, _outbound) = TelegramAccountChannel::open(
+        ALIAS.into(),
+        AccountEnrollment {
+            account_generation: 1,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+        },
+        dir.path().join("receipts.sqlite"),
+    )
+    .await
+    .unwrap();
+    let channel = Arc::new(channel);
+    let mut registration = NativeAccountRegistration::new(channel.clone(), "test-agent".into())
+        .await
+        .unwrap();
+    let voice_route = registration
+        .register_voice_route(PlaybackMode::Legacy)
+        .unwrap();
+    let mut configured = Vec::new();
+    registration.append(&mut configured).unwrap();
+    let ordinary = Arc::new(ContinuingChannel {
+        ready: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    configured.push(ConfiguredChannel {
+        display_name: "Ordinary fixture",
+        alias: Some("continuing".into()),
+        channel: ordinary.clone(),
+    });
+
+    let generation = CancellationToken::new();
+    let native = generation.child_token();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let mut listeners: Vec<_> = configured
+        .iter()
+        .map(|cc| {
+            let cancel =
+                supervised_listener_cancel(cc.channel.as_ref(), &generation, Some(&native));
+            prepare_supervised_channel(&cc.channel, &cancel);
+            spawn_supervised_listener(
+                cc.channel.clone(),
+                cc.alias.clone(),
+                tx.clone(),
+                1,
+                1,
+                cancel,
+            )
+        })
+        .collect();
+    drop(tx);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        ordinary.ready.notified().await;
+        while !voice_route.is_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let ordinary_listener = listeners.pop().unwrap();
+    native.cancel();
+    channel.seal_native_transport();
+    for listener in listeners {
+        tokio::time::timeout(std::time::Duration::from_secs(2), listener)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    channel.close().await.unwrap();
+    assert!(!voice_route.is_ready());
+    assert!(!generation.is_cancelled());
+    assert!(!ordinary_listener.is_finished());
+
+    ordinary.release.notify_one();
+    let message = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(message.id, "after-native-stop");
+    assert_eq!(message.channel, "webhook");
+    assert!(!ordinary_listener.is_finished());
+    generation.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(2), ordinary_listener)
+        .await
+        .unwrap()
+        .unwrap();
+}
