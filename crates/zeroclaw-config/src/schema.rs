@@ -20391,6 +20391,36 @@ fn parse_trusted_group_scope(entry: &str) -> Result<TrustedGroupScope, TrustedGr
 /// The only supported local ordinary-account onboarding vault backend.
 pub const TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT: &str = "encrypted_file";
 
+/// Explicit optional private-account behavior. These settings neither grant
+/// Chat/Voice consent nor override current Telegram media permissions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+#[prefix = "channels.telegram_account.capabilities"]
+pub struct TelegramAccountCapabilities {
+    /// Allow explicitly selected reactions, not automatic acknowledgement.
+    #[tab(Behavior)]
+    pub reactions: bool,
+    /// Allow bounded incoming photos from the enrolled owner.
+    #[tab(Behavior)]
+    pub photos: bool,
+    /// Allow bounded incoming text documents from the enrolled owner.
+    #[tab(Behavior)]
+    pub documents: bool,
+    /// Allow incoming voice notes with the owning agent's selected transcription provider.
+    #[tab(Behavior)]
+    pub voice_notes: bool,
+    /// Allow incoming audio files with the owning agent's selected transcription provider.
+    #[tab(Behavior)]
+    pub audio_files: bool,
+    /// Allow an explicitly staged final document reply.
+    #[tab(Behavior)]
+    pub outbound_documents: bool,
+    /// Allow an explicitly requested voice note using the owning agent's selected TTS.
+    #[tab(Behavior)]
+    pub outbound_voice_notes: bool,
+}
+
 /// Non-secret identity and paths for an explicitly enrolled ordinary account.
 /// No consent, API hash, database encryption key or provider credential lives here.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
@@ -20430,6 +20460,10 @@ pub struct TelegramAccountConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[tab(Behavior)]
     pub voice_provider: Option<crate::providers::SpeechToSpeechProviderRef>,
+    /// Explicit selections bound to the protected enrollment.
+    #[serde(default)]
+    #[nested]
+    pub capabilities: TelegramAccountCapabilities,
     /// Non-secret local vault backend name. Absence denies web activation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[tab(Connection)]
@@ -47136,17 +47170,20 @@ access_token = "tok"
         assert!(TelegramAccountConfig::default().voice_provider.is_none());
         let legacy: TelegramAccountConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.capabilities, TelegramAccountCapabilities::default());
-        let partial: TelegramAccountConfig = toml::from_str(
-            "[capabilities]\nphotos = true\noutbound_voice_notes = true\n",
-        ).unwrap();
-        assert_eq!(partial.capabilities, TelegramAccountCapabilities {
-            photos: true,
-            outbound_voice_notes: true,
-            ..Default::default()
-        });
+        let partial: TelegramAccountConfig =
+            toml::from_str("[capabilities]\nphotos = true\noutbound_voice_notes = true\n").unwrap();
+        assert_eq!(
+            partial.capabilities,
+            TelegramAccountCapabilities {
+                photos: true,
+                outbound_voice_notes: true,
+                ..Default::default()
+            }
+        );
         assert_eq!(
             toml::from_str::<TelegramAccountConfig>(&toml::to_string(&partial).unwrap())
-                .unwrap().capabilities,
+                .unwrap()
+                .capabilities,
             partial.capabilities
         );
         assert!(toml::from_str::<TelegramAccountConfig>("[capabilities]\nvoice = true\n").is_err());
@@ -47165,6 +47202,7 @@ access_token = "tok"
                 voice_provider: Some(crate::providers::SpeechToSpeechProviderRef::new(
                     "gpt_live.personal",
                 )),
+                capabilities: Default::default(),
                 web_vault: Some("encrypted_file".into()),
             },
         );
