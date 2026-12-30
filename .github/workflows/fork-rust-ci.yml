@@ -366,6 +366,9 @@ jobs:
               # This RED regression must execute before unrelated broader checks.
               if has_profile sop-durable-queue; then
                 fast_test zeroclaw-gateway --lib tests::sop_webhook_durably_accepts_at_capacity_and_replays_receipt -- --exact
+                if grep -Fq 'async fn sop_maintenance_tick_drives_durable_webhook_and_audits_terminal_run(' src/main.rs; then
+                  fast_test zeroclaw --bin zeroclaw tests::sop_maintenance_tick_drives_durable_webhook_and_audits_terminal_run -- --exact
+                fi
               fi
               mapfile -t pkgs < <(printf '%s\n' "${pkgs[@]}" | sort -u)
               for pkg in "${pkgs[@]}"; do
