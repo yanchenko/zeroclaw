@@ -1631,9 +1631,9 @@ async fn route_inbound_slot(
             }
             return;
         };
-        // Durable admission alone does not authorize work queued before
-        // revocation. Recheck directly before the modifying hook. Work already
-        // admitted to a hook cannot be retracted; runtime binding rechecks.
+        // Durable admission does not authorize queued work after revocation.
+        // Recheck exact account and owned speech routes before the modifying
+        // hook; work already handed to a hook cannot be recalled.
         if is_telegram_account_namespace(&turn.msg.channel) {
             let Some(receipt) = &turn.ingress_receipt else {
                 return;
@@ -1649,6 +1649,25 @@ async fn route_inbound_slot(
                 return;
             }
         }
+        if !speech_ingress_matches(&ctx, &turn.msg, turn.ingress_receipt.as_ref()) {
+            if let Some(receipt) = &turn.ingress_receipt {
+                receipt.control_returned("speech_route_changed").await;
+            }
+            return;
+        }
+        if let Some(receipt) = &turn.ingress_receipt
+            && receipt.strict_speech()
+            && !matches!(
+                receipt
+                    .channel
+                    .inbound_authority_current(&receipt.message)
+                    .await,
+                Ok(true)
+            )
+        {
+            receipt.control_returned("authority_revoked").await;
+            return;
+        }
         run_inbound_message_hook(&ctx, turn.msg).await
     };
     let Some(hooked) = hooked else {
@@ -1657,6 +1676,12 @@ async fn route_inbound_slot(
         }
         return;
     };
+    if !speech_ingress_matches(&ctx, &hooked, turn.ingress_receipt.as_ref()) {
+        if let Some(receipt) = &turn.ingress_receipt {
+            receipt.control_returned("speech_route_changed").await;
+        }
+        return;
+    }
     turn.msg = hooked;
 
     let routed_key = routed_conversation_key(&ctx, &turn.msg);
@@ -9764,6 +9789,10 @@ struct IngressReceipt {
     message: zeroclaw_api::channel::ChannelMessage,
 }
 impl IngressReceipt {
+    fn strict_speech(&self) -> bool {
+        is_speech_broker_channel(&self.message.channel)
+            && self.channel.requires_individual_ingress()
+    }
     async fn control_returned(&self, control: &str) {
         if let Err(error) = self
             .channel
@@ -9791,6 +9820,63 @@ impl IngressReceipt {
         Self { channel, message }
     }
 }
+/// Strict speech calls cannot acquire or change authority through a modifying hook.
+/// The admitted receipt is the source of the exact route identity; ordinary
+/// channels, including the existing Gemini broker, keep their hook routing semantics.
+fn speech_ingress_matches(
+    ctx: &ChannelRuntimeContext,
+    message: &ChannelMessage,
+    receipt: Option<&IngressReceipt>,
+) -> bool {
+    let source_strict = receipt.is_some_and(IngressReceipt::strict_speech);
+    let voice_target = is_speech_broker_channel(&message.channel);
+    let target = voice_target
+        .then(|| find_channel_for_message(&ctx.channels_by_name, message))
+        .flatten();
+    let target_strict = target.is_some_and(|channel| channel.requires_individual_ingress());
+    // Hooks run after initial dispatch routing. They cannot invent a bare,
+    // malformed or unregistered speech envelope even from legacy channels.
+    if voice_target && target.is_none() {
+        return false;
+    }
+    if !source_strict && !target_strict {
+        return true;
+    }
+    let Some(receipt) = receipt else {
+        return false;
+    };
+    let original = &receipt.message;
+    if !source_strict
+        || !target_strict
+        || original.id != message.id
+        || original.sender != message.sender
+        || original.channel != message.channel
+        || original.channel_alias != message.channel_alias
+        || original.reply_target != message.reply_target
+        || original.timestamp != message.timestamp
+        || !target.is_some_and(|channel| Arc::ptr_eq(channel, &receipt.channel))
+    {
+        return false;
+    }
+    // Per-delegation adapters authorize a plain, sender-scoped broker task,
+    // not an early dispatcher control or a hook-manufactured platform event.
+    message.explicitly_addressed
+        && !message.passive_context
+        && message.conversation_scope == zeroclaw_api::channel::ChannelConversationScope::Sender
+        && message.platform_sender_id.is_none()
+        && message.thread_ts.is_none()
+        && message.interruption_scope_id.is_none()
+        && message.attachments.is_empty()
+        && message.subject.is_none()
+        && message.internal_sop_event.is_none()
+        && message.references.is_empty()
+        && message.merged_message_ids.is_empty()
+        && !message.voice_origin
+        && !message.content.trim().is_empty()
+        && !is_stop_command(&message.content)
+        && parse_runtime_command(&message.channel, &message.content).is_none()
+}
+
 #[cfg(test)]
 async fn process_channel_message_with_delivery_id(
     ctx: Arc<ChannelRuntimeContext>,
@@ -9847,6 +9933,12 @@ async fn process_channel_message_with_ingress(
             admitted.control_returned("private_route_changed").await;
             return;
         }
+    }
+    if !speech_ingress_matches(&ctx, &msg, receipt.as_ref()) {
+        if let Some(receipt) = &receipt {
+            receipt.control_returned("speech_route_changed").await;
+        }
+        return;
     }
     if let Some(receipt) = &receipt {
         let history_key = runtime_conversation_history_key(ctx.as_ref(), &msg);
@@ -14823,35 +14915,34 @@ async fn run_message_dispatch_loop_until_cancelled(
             .or_else(|| router.by_agent.values().next().cloned());
         let private = is_telegram_account_namespace(&msg.channel);
         let mut ingress_receipt = None;
-        let ingress_ctx = if private {
-            if !telegram_account_plain_message(&msg) {
+        let resolved_owner = router.resolve(&msg);
+        if private || is_speech_broker_channel(&msg.channel) {
+            if private && !telegram_account_plain_message(&msg) {
                 continue;
             }
-            // A strict account cannot borrow an unowned route or a fallback
-            // context. The owner map and exact composite registry are the
-            // existing authoritative routing surfaces.
-            let Some(ctx) = router.resolve(&msg) else {
+            // Strict accounts and owned speech brokers cannot borrow unowned
+            // routes or fallback contexts. Preserve exact owner/Arc checks.
+            let Some(ctx) = resolved_owner.as_ref() else {
                 continue;
             };
-            let key = channel_key_for_message(&msg);
-            if router.owner_by_channel_key.get(&key).map(String::as_str)
-                != Some(ctx.agent_alias.as_str())
-            {
-                continue;
-            }
             let Some(channel) = find_channel_for_message(&ctx.channels_by_name, &msg) else {
                 continue;
             };
-            if gate_ctx.as_ref().is_some_and(|global| {
-                !find_channel_for_message(&global.channels_by_name, &msg)
-                    .is_some_and(|candidate| Arc::ptr_eq(candidate, channel))
-            }) {
+            if (private || channel.requires_individual_ingress())
+                && (router
+                    .owner_by_channel_key
+                    .get(&channel_key_for_message(&msg))
+                    .map(String::as_str)
+                    != Some(ctx.agent_alias.as_str())
+                    || gate_ctx.as_ref().is_some_and(|global| {
+                        !find_channel_for_message(&global.channels_by_name, &msg)
+                            .is_some_and(|candidate| Arc::ptr_eq(candidate, channel))
+                    }))
+            {
                 continue;
             }
-            Some(ctx)
-        } else {
-            router.resolve(&msg).or_else(|| gate_ctx.clone())
-        };
+        }
+        let ingress_ctx = resolved_owner.or_else(|| gate_ctx.clone());
         if let Some(ctx) = ingress_ctx
             && let Some(channel) = find_channel_for_message(&ctx.channels_by_name, &msg).cloned()
         {
@@ -14866,6 +14957,9 @@ async fn run_message_dispatch_loop_until_cancelled(
                 }
             }
         }
+        let strict_voice = ingress_receipt
+            .as_ref()
+            .is_some_and(IngressReceipt::strict_speech);
         // Gate answers (button-click markers / `approve <ref>` text replies)
         // resolve a PARKED run and must never start one, so they are consumed
         // BEFORE agent ownership lookup. A configured approval route may be
@@ -14875,6 +14969,7 @@ async fn run_message_dispatch_loop_until_cancelled(
         // Guarded here, not in the worker: these paths answer and cancel before
         // the worker runs. The worker still records the passive turn.
         if !private
+            && !strict_voice
             && !msg.passive_context
             && let Some(gate_ctx) = gate_ctx
         {
@@ -14929,7 +15024,11 @@ async fn run_message_dispatch_loop_until_cancelled(
         // Gate answers were already considered against the global approval
         // channel registry above. The remaining path only dispatches events and
         // ordinary messages to an agent-owned runtime.
-        if !private && !msg.passive_context && dispatch_channel_sop_event(&router, &msg).await {
+        if !private
+            && !strict_voice
+            && !msg.passive_context
+            && dispatch_channel_sop_event(&router, &msg).await
+        {
             if let Some(receipt) = &ingress_receipt {
                 receipt.control_returned("event").await;
             }
@@ -14942,7 +15041,11 @@ async fn run_message_dispatch_loop_until_cancelled(
         // each cancelled turn removes its own entry when it releases.
         // A passive observation carries no turn of its own and must not cancel
         // the sender's live turns or answer in the room.
-        if !private && msg.channel != "cli" && !msg.passive_context && is_stop_command(&msg.content)
+        if !private
+            && !strict_voice
+            && msg.channel != "cli"
+            && !msg.passive_context
+            && is_stop_command(&msg.content)
         {
             let scope_key = runtime_interruption_scope_key(ctx.as_ref(), &msg);
             let states = {
@@ -17072,6 +17175,14 @@ fn publish_cron_channel_registry(
     (registry, lease)
 }
 
+// Voice broker envelopes always carry an exact configured alias. Neither
+// a room qualifier nor a composite registry key is an inbound channel name.
+fn is_speech_broker_channel(channel: &str) -> bool {
+    channel == "speech_to_speech"
+        || channel.starts_with("speech_to_speech:")
+        || channel.starts_with("speech_to_speech.")
+}
+
 fn find_channel_for_message<'a>(
     channels: &'a HashMap<String, Arc<dyn Channel>>,
     msg: &zeroclaw_api::channel::ChannelMessage,
@@ -17087,6 +17198,16 @@ fn find_channel_for_message<'a>(
                 && channel.alias() == alias
                 && channel.requires_individual_ingress()
         });
+    }
+    if is_speech_broker_channel(&msg.channel) {
+        if msg.channel != "speech_to_speech" {
+            return None;
+        }
+        let alias = msg.channel_alias.as_deref().filter(|s| !s.is_empty())?;
+        let key = format!("speech_to_speech.{alias}");
+        return channels
+            .get(&key)
+            .filter(|ch| ch.name() == "speech_to_speech" && ch.alias() == alias);
     }
     if let Some(alias) = msg.channel_alias.as_deref().filter(|s| !s.is_empty()) {
         let composite = format!("{}.{alias}", msg.channel);
@@ -19436,6 +19557,28 @@ fn collect_configured_channels_with_authority(
             continue;
         }
         if !s2s.enabled {
+            continue;
+        }
+        // An explicit alternative provider must never instantiate Gemini.
+        // The actual owned native connector is registered separately only
+        // after its provider-specific authorization and media admission.
+        use zeroclaw_config::schema::SpeechBackend;
+        let unavailable = match s2s.backend {
+            SpeechBackend::GeminiLive => None,
+            SpeechBackend::GptLive => Some(format!("{:?}", s2s.gpt_live_capability())),
+            SpeechBackend::GrokLive => Some(format!("{:?}", s2s.grok_live_capability())),
+        };
+        if let Some(capability) = unavailable {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "alias": alias,
+                        "backend": format!("{:?}", s2s.backend),
+                        "capability": capability,
+                    })),
+                "Selected voice transport is not active; no Gemini fallback"
+            );
             continue;
         }
         channels.push(ConfiguredChannel {
@@ -24605,6 +24748,8 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(feature = "channel-speech-to-speech")]
+    mod gpt_live_integration;
     #[test]
     fn turn_delta_boundary_preserves_inbound_equal_to_generated_prompt() {
         let history = vec![
@@ -27751,6 +27896,124 @@ temperature = 0.3
 
         assert!(target.is_none());
         assert!(!prompt.contains("addressable handle on this channel"));
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[test]
+    fn gpt_live_route_requires_exact_registered_speech_alias() {
+        let gemini: Arc<dyn Channel> = Arc::new(
+            crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
+        );
+        let channels = HashMap::from([
+            ("speech_to_speech".into(), gemini.clone()),
+            ("speech_to_speech.gemini".into(), gemini.clone()),
+            // A malformed alias map must not authenticate another route.
+            ("speech_to_speech.wrong".into(), gemini.clone()),
+        ]);
+        let exact = channel_message("speech_to_speech", Some("gemini"));
+        assert!(Arc::ptr_eq(
+            find_channel_for_message(&channels, &exact).unwrap(),
+            &gemini
+        ));
+        for message in [
+            channel_message("speech_to_speech", Some("gpt-disabled")),
+            channel_message("speech_to_speech", Some("wrong")),
+            channel_message("speech_to_speech", None),
+            channel_message("speech_to_speech", Some("")),
+            channel_message("speech_to_speech:qualifier", Some("gpt-disabled")),
+        ] {
+            assert!(
+                find_channel_for_message(&channels, &message).is_none(),
+                "missing/malformed voice alias resolved to another channel"
+            );
+        }
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn gpt_live_missing_speech_alias_never_reaches_legacy_single_agent() {
+        let gemini: Arc<dyn Channel> = Arc::new(
+            crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
+        );
+        let provider = Arc::new(ContentRecordingProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            gemini.clone(),
+            provider.clone(),
+            Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        Arc::get_mut(&mut ctx).unwrap().channels_by_name = Arc::new(HashMap::from([
+            ("speech_to_speech".into(), gemini.clone()),
+            ("speech_to_speech.gemini".into(), gemini),
+        ]));
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let mut message = channel_message("speech_to_speech", Some("gpt-disabled"));
+        message.explicitly_addressed = true;
+        message.content = "unexpected synthetic voice ingress".into();
+        tx.send(message).await.unwrap();
+        drop(tx);
+        run_message_dispatch_loop(rx, AgentRouter::single(ctx), 1).await;
+        assert!(
+            provider.seen.lock().unwrap().is_empty(),
+            "unregistered voice alias reached the model"
+        );
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[test]
+    fn gpt_live_dot_qualified_channel_is_not_an_envelope() {
+        let gemini: Arc<dyn Channel> = Arc::new(
+            crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
+        );
+        let channels = HashMap::from([
+            ("speech_to_speech.gemini".into(), gemini.clone()),
+            ("speech_to_speech".into(), gemini),
+        ]);
+        for alias in [None, Some(""), Some("gemini")] {
+            let message = channel_message("speech_to_speech.gemini", alias);
+            assert!(
+                find_channel_for_message(&channels, &message).is_none(),
+                "composite registry key accepted as inbound channel name"
+            );
+        }
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn gpt_live_dot_qualified_channel_never_reaches_legacy_single_agent() {
+        let gemini: Arc<dyn Channel> = Arc::new(
+            crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
+        );
+        let provider = Arc::new(ContentRecordingProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            gemini.clone(),
+            provider.clone(),
+            Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        Arc::get_mut(&mut ctx).unwrap().channels_by_name = Arc::new(HashMap::from([
+            ("speech_to_speech".into(), gemini.clone()),
+            ("speech_to_speech.gemini".into(), gemini),
+        ]));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut message = channel_message("speech_to_speech.gemini", None);
+        message.explicitly_addressed = true;
+        message.content = "unexpected synthetic composite voice ingress".into();
+        tx.send(message).await.unwrap();
+        drop(tx);
+        run_message_dispatch_loop(rx, AgentRouter::single(ctx), 1).await;
+        assert!(
+            provider.seen.lock().unwrap().is_empty(),
+            "composite voice channel reached the model"
+        );
     }
 
     #[test]
@@ -62479,6 +62742,58 @@ This is an example JSON object for profile settings."#;
             map.contains_key("speech_to_speech.desk"),
             "enabled Speech-to-Speech alias must be collected into the channel map"
         );
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[test]
+    fn gpt_live_configured_alias_never_falls_back_to_gemini() {
+        use zeroclaw_config::schema::{GptLiveAuth, SpeechBackend, SpeechToSpeechConfig};
+        let mut config = Config::default();
+        config.channels.speech_to_speech.insert(
+            "gemini".into(),
+            SpeechToSpeechConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        for (alias, auth) in [
+            ("gpt_disabled", GptLiveAuth::Disabled),
+            ("gpt_subscription", GptLiveAuth::ChatGptPlan),
+            ("gpt_project", GptLiveAuth::ProjectApi),
+        ] {
+            config.channels.speech_to_speech.insert(
+                alias.into(),
+                SpeechToSpeechConfig {
+                    enabled: true,
+                    backend: SpeechBackend::GptLive,
+                    gpt_live_auth: auth,
+                    gpt_live_allow_paid_project_api: true,
+                    api_key: Some("synthetic-fixture".into()),
+                    model: "gpt-live-1.2".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        config.channels.speech_to_speech.insert(
+            "grok_subscription".into(),
+            SpeechToSpeechConfig {
+                enabled: true,
+                backend: SpeechBackend::GrokLive,
+                grok_live_subscription_profile: Some("xai:voice".into()),
+                model: "grok-voice-3.0".into(),
+                ..Default::default()
+            },
+        );
+        let map = build_channel_map(&config);
+        assert!(map.contains_key("speech_to_speech.gemini"));
+        for alias in [
+            "gpt_disabled",
+            "gpt_subscription",
+            "gpt_project",
+            "grok_subscription",
+        ] {
+            assert!(!map.contains_key(&format!("speech_to_speech.{alias}")));
+        }
     }
 
     #[cfg(feature = "channel-voice-call")]

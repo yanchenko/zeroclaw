@@ -135,6 +135,8 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = [
   "connect",
   "rustls-tls-webpki-roots",
 ], optional = true }
+httparse = { version = "=1.10.1", optional = true }
+tokio-websockets = { version = "=0.13.4", default-features = false, features = ["client", "ring", "rand"], optional = true }
 tokio-util = { version = "0.7", default-features = false }
 toml = "1.0"
 urlencoding = "2.1"
@@ -185,6 +187,8 @@ jsonwebtoken = { version = "10", optional = true, default-features = false, feat
 ] }
 thiserror = { version = "2.0", optional = true }
 zeroclaw-gemini-live = { workspace = true, optional = true }
+webrtc = { version = "=0.17.5", optional = true }
+opus = { version = "=0.4.0", optional = true }
 
 [features]
 default = ["default-channels"]
@@ -324,6 +328,9 @@ channel-webhook = ["dep:axum"]
 channel-whatsapp-cloud = []
 channel-voice-call = ["dep:axum"]
 channel-speech-to-speech = ["dep:zeroclaw-gemini-live"]
+# Experimental externally authorized peer transport; never enabled implicitly.
+gpt-subscription-rtc = ["channel-speech-to-speech", "dep:webrtc", "dep:opus"]
+grok-subscription-ws = ["channel-speech-to-speech", "dep:httparse", "dep:tokio-websockets", "tls-client", "dep:rustls"]
 channel-acp-server = ["dep:zeroclaw-tools"]
 channel-matrix = ["dep:matrix-sdk", "dep:mime_guess", "dep:zeroclaw-tools"]
 voice-wake = ["dep:cpal"]
@@ -332,6 +339,14 @@ voice-wake = ["dep:cpal"]
 libc = "0.2"
 
 [dev-dependencies]
+httparse = "=1.10.1"
+tokio-websockets = { version = "=0.13.4", default-features = false, features = ["client", "server", "ring", "rand"] }
+# Synthetic TLS transport and isolated TRACE leakage evidence only.
+rustls = { version = "=0.23.46", default-features = false, features = ["logging", "ring", "std"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["logging", "ring"] }
+log = { version = "=0.4.35", features = ["std"] }
+tracing = { version = "=0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["fmt", "std"] }
 # Enables the runtime crate's test-only `ScopedToolRegistry::from_raw_for_test`
 # so channel test fixtures can mint the now-sealed `ChannelRuntimeContext`
 # tools registry. dev-dependency only: never enabled in the shipped channels lib.

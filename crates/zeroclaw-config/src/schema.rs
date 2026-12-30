@@ -20719,6 +20719,48 @@ pub enum SpeechBackend {
     /// Google Gemini Live API.
     #[default]
     GeminiLive,
+    /// OpenAI GPT Live, distinct from Gemini and never a fallback.
+    GptLive,
+    /// xAI Grok Voice using only a selected managed subscription profile.
+    GrokLive,
+}
+
+/// Explicit authorization mode. ChatGPT voice subscription is not a
+/// documented public GPT Live API authorization path.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GptLiveAuth {
+    #[default]
+    Disabled,
+    ProjectApi,
+    ChatGptPlan,
+}
+
+/// Configuration eligibility only, not proof of access or a live transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GptLiveCapability {
+    NotSelected,
+    Disabled,
+    UnsupportedSubscription,
+    BillingNotAuthorized,
+    MissingProjectKey,
+    UnsupportedProfile,
+    EligibleProjectApi,
+}
+
+/// Configuration eligibility only; not proof of subscription entitlement,
+/// billing, native playback consumption or a registered provider route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrokLiveCapability {
+    NotSelected,
+    Disabled,
+    MissingSubscriptionProfile,
+    ConflictingPaidCredentials,
+    UnsupportedProfile,
+    EligibleSubscriptionProfile,
 }
 
 /// Speech-to-speech broker channel configuration (`[channels.speech_to_speech]`).
@@ -20743,6 +20785,20 @@ pub struct SpeechToSpeechConfig {
     #[tab(Connection)]
     #[serde(default)]
     pub backend: SpeechBackend,
+    /// GPT Live authorization route. Default disabled; ignored by Gemini.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub gpt_live_auth: GptLiveAuth,
+    /// Explicit permission for separately metered GPT Live project API.
+    /// Never inferred from a ChatGPT or Codex subscription or an API key.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub gpt_live_allow_paid_project_api: bool,
+    /// Exact existing managed xAI OAuth profile (xai:<name>) for Grok Voice.
+    /// No default/active profile lookup, key fallback or implied entitlement.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub grok_live_subscription_profile: Option<String>,
     /// API key for the speech-to-speech backend. `#[serde(default)]` so a
     /// config that omits or later has it pruned (e.g. a freshly created
     /// alias with an empty key, stripped by `prune_empty_leaves` before
@@ -20798,6 +20854,113 @@ pub struct SpeechToSpeechConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub excluded_tools: Vec<String>,
+}
+
+impl SpeechToSpeechConfig {
+    /// Configuration shape for an externally authorized GPT subscription SDP
+    /// exchange. This is not entitlement and never enables a config-only route.
+    pub fn external_gpt_subscription_profile(&self) -> bool {
+        self.enabled
+            && self.backend == SpeechBackend::GptLive
+            && self.gpt_live_auth == GptLiveAuth::ChatGptPlan
+            && !self.gpt_live_allow_paid_project_api
+            && self.api_key.is_none()
+            && self.grok_live_subscription_profile.is_none()
+            && self.model_kind == ModelKind::NativeAudio
+            && self.model == "gpt-live-1.1-codex"
+            && self.language.is_none()
+            && self.temperature.is_none()
+    }
+
+    /// A provider selection gate. No authentication, network, spending,
+    /// token exchange or implicit fallback occurs here.
+    pub fn gpt_live_capability(&self) -> GptLiveCapability {
+        use GptLiveCapability as C;
+        if self.backend != SpeechBackend::GptLive {
+            return C::NotSelected;
+        }
+        if !self.enabled {
+            return C::Disabled;
+        }
+        match self.gpt_live_auth {
+            GptLiveAuth::Disabled => return C::Disabled,
+            GptLiveAuth::ChatGptPlan => return C::UnsupportedSubscription,
+            GptLiveAuth::ProjectApi => {}
+        }
+        if !self.gpt_live_allow_paid_project_api {
+            return C::BillingNotAuthorized;
+        }
+        if self
+            .api_key
+            .as_ref()
+            .is_none_or(|key| key.trim().is_empty())
+        {
+            return C::MissingProjectKey;
+        }
+        // This initial contract is pinned to the documented G1 PCM profile.
+        // Do not silently reinterpret Gemini-only options.
+        if self.model != "gpt-live-1.2"
+            || self.model_kind != ModelKind::NativeAudio
+            || self.voice.as_deref().is_some_and(|voice| voice != "marin")
+            || self.language.is_some()
+            || self.temperature.is_some()
+        {
+            return C::UnsupportedProfile;
+        }
+        C::EligibleProjectApi
+    }
+
+    /// Only an explicit subscription profile may be selected for Grok Voice.
+    /// Actual voice entitlement and no-extra-charge eligibility must be
+    /// established independently before the native transport activates.
+    pub fn grok_live_capability(&self) -> GrokLiveCapability {
+        use GrokLiveCapability as C;
+        if self.backend != SpeechBackend::GrokLive {
+            return C::NotSelected;
+        }
+        if !self.enabled {
+            return C::Disabled;
+        }
+        if self.api_key.is_some()
+            || self.gpt_live_allow_paid_project_api
+            || self.gpt_live_auth != GptLiveAuth::Disabled
+        {
+            return C::ConflictingPaidCredentials;
+        }
+        let Some(name) = self
+            .grok_live_subscription_profile
+            .as_deref()
+            .and_then(|p| p.strip_prefix("xai:"))
+        else {
+            return C::MissingSubscriptionProfile;
+        };
+        if name.is_empty()
+            || name.len() > 128
+            || name.contains(':')
+            || name.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return C::MissingSubscriptionProfile;
+        }
+        // Must match the actual pinned native WebSocket profile, without
+        // silently interpreting Gemini/GPT-only settings.
+        if self.model != "grok-voice-3.0"
+            || self.model_kind != ModelKind::NativeAudio
+            || self.voice.as_deref().is_some_and(|voice| voice != "eve")
+            || self.language.is_some()
+            || self.temperature.is_some()
+        {
+            return C::UnsupportedProfile;
+        }
+        C::EligibleSubscriptionProfile
+    }
+
+    pub fn eligible_grok_live_profile(&self) -> Option<&str> {
+        if self.grok_live_capability() == GrokLiveCapability::EligibleSubscriptionProfile {
+            self.grok_live_subscription_profile.as_deref()
+        } else {
+            None
+        }
+    }
 }
 
 impl ChannelConfig for SpeechToSpeechConfig {
@@ -28461,6 +28624,28 @@ impl Config {
     ) {
         for (alias, cfg) in &self.channels.speech_to_speech {
             if !cfg.enabled {
+                continue;
+            }
+            if cfg.backend == SpeechBackend::GptLive {
+                warnings.push(crate::validation_warnings::ValidationWarning::new(
+                    "speech_to_speech_gpt_live_unavailable",
+                    format!(
+                        "channels.speech_to_speech.{alias}: GPT Live capability {:?}. This build has no registered GPT Live transport. A separate, explicitly authorized project API may incur duration and backend charges; ChatGPT subscription voice is not a supported public API authorization route. No Gemini fallback is performed.",
+                        cfg.gpt_live_capability()
+                    ),
+                    format!("channels.speech_to_speech.{alias}.backend"),
+                ));
+                continue;
+            }
+            if cfg.backend == SpeechBackend::GrokLive {
+                warnings.push(crate::validation_warnings::ValidationWarning::new(
+                    "speech_to_speech_grok_live_unavailable",
+                    format!(
+                        "channels.speech_to_speech.{alias}: Grok Voice capability {:?}. The standalone route is unavailable; managed subscription voice entitlement and actual native playback consumption must be established before activation. No API-key or Gemini fallback is performed.",
+                        cfg.grok_live_capability()
+                    ),
+                    format!("channels.speech_to_speech.{alias}.backend"),
+                ));
                 continue;
             }
             warnings.push(crate::validation_warnings::ValidationWarning::new(
@@ -63455,6 +63640,100 @@ model = "gpt-4o"
         assert_eq!(s.activation, Activation::HotkeyToggle);
         assert_eq!(s.broker_persona_path.as_deref(), Some("personas/broker.md"));
         assert_eq!(s.backend, SpeechBackend::GeminiLive); // default
+    }
+
+    #[test]
+    async fn gpt_live_config_explicit_capability_has_no_fallback() {
+        use GptLiveCapability as C;
+        let mut s = SpeechToSpeechConfig::default();
+        assert_eq!(s.gpt_live_capability(), C::NotSelected);
+        s.backend = SpeechBackend::GptLive;
+        assert_eq!(s.gpt_live_capability(), C::Disabled);
+        s.enabled = true;
+        assert_eq!(s.gpt_live_capability(), C::Disabled);
+        s.gpt_live_auth = GptLiveAuth::ChatGptPlan;
+        s.gpt_live_allow_paid_project_api = true;
+        s.api_key = Some("synthetic-fixture".into());
+        assert_eq!(s.gpt_live_capability(), C::UnsupportedSubscription);
+        s.gpt_live_auth = GptLiveAuth::ProjectApi;
+        s.gpt_live_allow_paid_project_api = false;
+        assert_eq!(s.gpt_live_capability(), C::BillingNotAuthorized);
+        s.gpt_live_allow_paid_project_api = true;
+        s.api_key = None;
+        assert_eq!(s.gpt_live_capability(), C::MissingProjectKey);
+        s.api_key = Some("synthetic-fixture".into());
+        assert_eq!(s.gpt_live_capability(), C::UnsupportedProfile);
+        s.model = "gpt-live-1.2".into();
+        assert_eq!(s.gpt_live_capability(), C::EligibleProjectApi);
+        s.temperature = Some(0.5);
+        assert_eq!(s.gpt_live_capability(), C::UnsupportedProfile);
+        let parsed: SpeechToSpeechConfig = toml::from_str(
+            r#"enabled = true
+backend = "gpt_live"
+gpt_live_auth = "chat_gpt_plan"
+gpt_live_allow_paid_project_api = true
+model = "gpt-live-1.2"
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.gpt_live_capability(), C::UnsupportedSubscription);
+        let mut external = parsed.clone();
+        external.model_kind = ModelKind::NativeAudio;
+        external.model = "gpt-live-1.1-codex".into();
+        external.gpt_live_allow_paid_project_api = false;
+        assert!(external.external_gpt_subscription_profile());
+        assert_eq!(external.gpt_live_capability(), C::UnsupportedSubscription);
+        external.gpt_live_allow_paid_project_api = true;
+        assert!(!external.external_gpt_subscription_profile());
+        external.gpt_live_allow_paid_project_api = false;
+        external.language = Some("en".into());
+        assert!(!external.external_gpt_subscription_profile());
+    }
+
+    #[::core::prelude::v1::test]
+    fn grok_live_config_requires_named_subscription_only_profile() {
+        use GrokLiveCapability as C;
+        let mut s = SpeechToSpeechConfig::default();
+        assert_eq!(s.grok_live_capability(), C::NotSelected);
+        s.backend = SpeechBackend::GrokLive;
+        assert_eq!(s.grok_live_capability(), C::Disabled);
+        s.enabled = true;
+        s.model = "grok-voice-3.0".into();
+        assert_eq!(s.grok_live_capability(), C::MissingSubscriptionProfile);
+        for profile in [
+            "default",
+            "openai-codex:default",
+            "xai:",
+            "xai: bad",
+            "xai:one:two",
+        ] {
+            s.grok_live_subscription_profile = Some(profile.into());
+            assert_eq!(s.grok_live_capability(), C::MissingSubscriptionProfile);
+            assert!(s.eligible_grok_live_profile().is_none());
+        }
+        s.grok_live_subscription_profile = Some("xai:voice".into());
+        assert_eq!(s.grok_live_capability(), C::EligibleSubscriptionProfile);
+        assert_eq!(s.eligible_grok_live_profile(), Some("xai:voice"));
+        s.api_key = Some("synthetic-key".into());
+        assert_eq!(s.grok_live_capability(), C::ConflictingPaidCredentials);
+        assert!(s.eligible_grok_live_profile().is_none());
+        s.api_key = None;
+        s.gpt_live_allow_paid_project_api = true;
+        assert_eq!(s.grok_live_capability(), C::ConflictingPaidCredentials);
+        s.gpt_live_allow_paid_project_api = false;
+        s.voice = Some("marin".into());
+        assert_eq!(s.grok_live_capability(), C::UnsupportedProfile);
+        let parsed: SpeechToSpeechConfig = toml::from_str(
+            r#"
+enabled = true
+backend = "grok_live"
+grok_live_subscription_profile = "xai:voice"
+model = "grok-voice-3.0"
+voice = "eve"
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.eligible_grok_live_profile(), Some("xai:voice"));
     }
 
     #[test]

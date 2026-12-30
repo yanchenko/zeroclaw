@@ -2,6 +2,7 @@ pub mod anthropic_token;
 pub mod dpop;
 pub mod email_oauth2;
 pub mod gemini_oauth;
+pub mod gpt_subscription_voice;
 pub mod oauth_common;
 pub mod openai_oauth;
 pub mod profiles;
@@ -121,6 +122,31 @@ impl AuthService {
         self.store
             .read_oauth_access_only(&model_provider, profile_override, policy)
             .await
+    }
+
+    /// Read only the explicitly selected local xAI OAuth access credential for
+    /// a voice-session mint. No refresh, migration, external secret command,
+    /// default profile, generic token or API key is consulted.
+    pub async fn get_xai_voice_oauth_access_only(
+        &self,
+        profile: &str,
+    ) -> Result<Option<Box<TokenSet>>> {
+        if !profile.starts_with("xai:") || profile.len() <= 4 {
+            return Ok(None);
+        }
+        Ok(
+            match self
+                .get_oauth_profile_access_only(
+                    XAI_PROVIDER,
+                    Some(profile),
+                    AccessSecretPolicy::LocalOnly,
+                )
+                .await?
+            {
+                Some(OAuthAccessSnapshot::Access { tokens, .. }) => Some(tokens),
+                _ => None,
+            },
+        )
     }
 
     /// Read-only listing of persisted profile IDs (no decrypt, no migration).
