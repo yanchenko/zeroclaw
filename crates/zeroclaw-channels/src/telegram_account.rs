@@ -342,10 +342,9 @@ impl State {
             .approved_native_call
             .as_ref()
             .is_some_and(|lease| now >= lease.deadline)
+            && let Some(lease) = self.approved_native_call.take()
         {
-            if let Some(lease) = self.approved_native_call.take() {
-                self.gate.stop_call(lease.lease.token());
-            }
+            self.gate.stop_call(lease.lease.token());
         }
         self.pending.retain(|_, p| now < p.deadline);
         self.active.retain(|_, a| now < a.deadline);
@@ -954,10 +953,9 @@ impl TelegramAccountChannel {
                 }
                 if s.approved_native_call.as_ref().is_some_and(|lease| {
                     lease.call_id() == call_id && lease.unique_id() == unique_id
-                }) {
-                    if let Some(lease) = s.approved_native_call.take() {
-                        s.gate.stop_call(lease.lease.token());
-                    }
+                }) && let Some(lease) = s.approved_native_call.take()
+                {
+                    s.gate.stop_call(lease.lease.token());
                 }
                 Ok(true)
             })
