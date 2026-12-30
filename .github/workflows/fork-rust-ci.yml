@@ -264,15 +264,25 @@ jobs:
               if 'telegram-bot' in profiles and ('crates/zeroclaw-channels/src/telegram_sticker.rs' in files or 'telegram-sticker' in ref):
                   profiles.add('telegram-stickers')
               if profile(('postgres',)): profiles.add('postgres')
+          native_call_delta = any(
+              f.startswith(native_src) and f[len(native_src):] in {
+                  'call_wire.rs', 'voice_call.rs', 'tgcalls_engine.rs',
+              } for f in files
+          )
+          # The actual composed daemon must compile web enrollment and native
+          # voice providers together. Its base may already contain voice_call
+          # and tgcalls_engine; do not infer this from a config/UI change alone.
+          web_voice_integration = {'account-web', 'voice'} <= profiles and (
+              native_call_delta
+              or (native_src + 'native_host.rs' in files and 'src/main.rs' in files)
+              or ref.startswith('upstream-prep/telegram-web-integrated-')
+          )
+          if web_voice_integration:
+              profiles.update(('account-web-voice', 'native-calls'))
           # Preserve native-calls checks for existing native PRs. A web-only
-          # PR may carry the same manifest but does not require the ABI shim
-          # or the unrelated ignored provider refusal test.
-          if 'zeroclaw-telegram-account-native' in pkgs and (
-              'account-web' not in profiles or any(
-                  f.startswith(native_src) and f[len(native_src):] in {
-                      'call_wire.rs', 'voice_call.rs', 'tgcalls_engine.rs',
-                  } for f in files
-              )
+          # PR may carry the same manifest but does not require the ABI shim.
+          elif 'zeroclaw-telegram-account-native' in pkgs and (
+              'account-web' not in profiles or native_call_delta
           ):
               profiles.add('native-calls')
           special = set()
@@ -302,6 +312,10 @@ jobs:
                   *[('zeroclaw-telegram-account-native', 'lib', t + '::') for t in
                     ('authenticated_bootstrap', 'enrollment', 'web_vault', 'web_onboarding', 'native_host')],
               })
+          if 'account-web-voice' in profiles:
+              # The normal direct accepted-lease test must execute; the
+              # separately ignored provider refusal is run with the ABI fixture.
+              tests.add(('zeroclaw-telegram-account-native', 'lib', 'voice_call::'))
           covered = {t[0] for t in tests}
           for pkg in pkgs - covered - special:
               if pkg == 'zeroclaw' and profiles:
@@ -488,6 +502,20 @@ jobs:
               if has_profile account; then add_feature channel-telegram-account; add_feature channel-telegram-account-native; fi
               if has_profile account-web; then enabled+=(channel-telegram-account-web); fi
               if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
+              if has_profile account-web-voice; then
+                # Use dependency-qualified features in the actual root binary,
+                # not just separate native-package checks. The pinned fixture
+                # is prepared by the existing native-calls profile.
+                [[ -n "${TGCALLS_NATIVE_LIB_DIR:-}" && -s "$TGCALLS_NATIVE_LIB_DIR/libtgcalls_native_shim.so" ]] || { echo 'Verified ABI fixture missing for integrated daemon' >&2; return 1; }
+                local native_manifest="crates/zeroclaw-telegram-account-native/Cargo.toml"
+                local native_feature
+                for native_feature in native-calls grok-subscription-ws gpt-subscription-rtc; do
+                  if grep -qE "^$native_feature[[:space:]]*=" "$native_manifest"; then
+                    enabled+=("zeroclaw-telegram-account-native/$native_feature")
+                  fi
+                done
+                [[ " ${enabled[*]} " == *" zeroclaw-telegram-account-native/native-calls "* ]] || { echo 'Integrated native-calls feature absent' >&2; return 1; }
+              fi
               if has_profile postgres; then add_feature memory-postgres; fi
             elif [[ "$pkg" == zeroclaw-gateway ]]; then
               if has_profile account-web; then enabled+=(channel-telegram-account-web); fi
