@@ -23,29 +23,33 @@ use zeroclaw_api::{
     media::MediaAttachment,
 };
 
+pub use zeroclaw_api::channel::DeferredMediaKind;
+
 const KIND: &str = "telegram_account";
 const CAPACITY: usize = 8;
-/// One bounded OGG voice note; comfortably inside TDLib's JSON wire cap.
-pub const MAX_ACCOUNT_VOICE_BYTES: u64 = 2 * 1024 * 1024;
-const VOICE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
+/// One bounded media file; comfortably inside TDLib's JSON wire cap.
+pub const MAX_ACCOUNT_MEDIA_BYTES: u64 = 2 * 1024 * 1024;
+const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
 const VOICE_PLACEHOLDER: &str = "[Voice note]";
 
 #[derive(Clone, Copy, Default)]
 pub struct AccountChannelOptions {
     pub draft_streaming: bool,
     pub voice_notes: bool,
+    pub photos: bool,
 }
 
 /// The narrow native descriptor contains no local path, remote URL, waveform,
 /// transcript or arbitrary RPC method. Construct only from an authorized
-/// ordinary messageVoiceNote projection.
+/// ordinary media projection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VoiceNoteDescriptor {
+pub struct DeferredMediaDescriptor {
     file_id: i32,
     limit: u64,
+    kind: DeferredMediaKind,
 }
-impl VoiceNoteDescriptor {
-    pub fn new(
+impl DeferredMediaDescriptor {
+    pub fn voice_note(
         file_id: i32,
         size: i64,
         expected_size: i64,
@@ -60,14 +64,73 @@ impl VoiceNoteDescriptor {
                 && mime == "audio/ogg",
             "account voice metadata denied"
         );
+        Self::bounded(file_id, size, expected_size, DeferredMediaKind::VoiceNote)
+    }
+    pub fn photo(
+        file_id: i32,
+        size: i64,
+        expected_size: i64,
+        width: i32,
+        height: i32,
+    ) -> Result<Self> {
+        ensure!(
+            file_id > 0
+                && size >= 0
+                && expected_size >= 0
+                && (1..=2048).contains(&width)
+                && (1..=2048).contains(&height),
+            "account photo metadata denied"
+        );
+        Self::bounded(file_id, size, expected_size, DeferredMediaKind::Photo)
+    }
+    fn bounded(
+        file_id: i32,
+        size: i64,
+        expected_size: i64,
+        kind: DeferredMediaKind,
+    ) -> Result<Self> {
         let limit = u64::try_from(if size > 0 { size } else { expected_size })?;
         ensure!(
-            (1..=MAX_ACCOUNT_VOICE_BYTES).contains(&limit)
-                && size as u64 <= MAX_ACCOUNT_VOICE_BYTES
-                && expected_size as u64 <= MAX_ACCOUNT_VOICE_BYTES,
-            "account voice size denied"
+            (1..=MAX_ACCOUNT_MEDIA_BYTES).contains(&limit)
+                && size as u64 <= MAX_ACCOUNT_MEDIA_BYTES
+                && expected_size as u64 <= MAX_ACCOUNT_MEDIA_BYTES,
+            "account media size denied"
         );
-        Ok(Self { file_id, limit })
+        Ok(Self {
+            file_id,
+            limit,
+            kind,
+        })
+    }
+    pub fn kind(self) -> DeferredMediaKind {
+        self.kind
+    }
+    fn attachment(self, data: Vec<u8>) -> Result<MediaAttachment> {
+        ensure!(
+            !data.is_empty() && data.len() as u64 <= self.limit,
+            "account media size denied"
+        );
+        let (name, mime) = match self.kind {
+            DeferredMediaKind::VoiceNote => {
+                ensure!(valid_voice_ogg(&data), "account voice data denied");
+                ("voice.ogg", "audio/ogg")
+            }
+            DeferredMediaKind::Photo => {
+                ensure!(
+                    zeroclaw_api::media::image_mime_from_magic(&data) == Some("image/jpeg")
+                        && crate::util::jpeg_dimensions(&data)
+                            .is_some_and(|(width, height)| width <= 2048 && height <= 2048),
+                    "account photo data denied"
+                );
+                ("photo.jpg", "image/jpeg")
+            }
+        };
+        Ok(MediaAttachment {
+            file_name: name.into(),
+            data,
+            mime_type: Some(mime.into()),
+            marker: None,
+        })
     }
     pub fn file_id(self) -> i32 {
         self.file_id
@@ -78,7 +141,7 @@ impl VoiceNoteDescriptor {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum VoiceNoteStage {
+enum DeferredMediaStage {
     Ready,
     Queued,
     Claimed,
@@ -86,42 +149,42 @@ enum VoiceNoteStage {
     Read,
     Done,
 }
-struct ActiveVoiceNote {
-    descriptor: VoiceNoteDescriptor,
-    stage: VoiceNoteStage,
+struct ActiveDeferredMedia {
+    descriptor: DeferredMediaDescriptor,
+    stage: DeferredMediaStage,
     lifetime: CancellationToken,
 }
-impl Drop for ActiveVoiceNote {
+impl Drop for ActiveDeferredMedia {
     fn drop(&mut self) {
         self.lifetime.cancel();
     }
 }
 #[derive(Clone)]
-struct VoiceClaimKey {
+struct MediaClaimKey {
     id: String,
     captured: Authority,
-    descriptor: VoiceNoteDescriptor,
+    descriptor: DeferredMediaDescriptor,
     deadline: Instant,
     cancel: CancellationToken,
     lifetime: CancellationToken,
 }
-impl VoiceClaimKey {
+impl MediaClaimKey {
     fn expired(&self) -> bool {
         self.cancel.is_cancelled()
             || self.lifetime.is_cancelled()
             || Instant::now() >= self.deadline
     }
 }
-pub struct VoiceNoteOffer {
-    key: VoiceClaimKey,
+pub struct DeferredMediaOffer {
+    key: MediaClaimKey,
     completion: oneshot::Sender<MediaAttachment>,
 }
-pub struct ClaimedVoiceNote {
-    key: VoiceClaimKey,
+pub struct ClaimedDeferredMedia {
+    key: MediaClaimKey,
     completion: oneshot::Sender<MediaAttachment>,
 }
-impl ClaimedVoiceNote {
-    pub fn descriptor(&self) -> VoiceNoteDescriptor {
+impl ClaimedDeferredMedia {
+    pub fn descriptor(&self) -> DeferredMediaDescriptor {
         self.key.descriptor
     }
     pub fn cancelled_or_expired(&self) -> bool {
@@ -245,8 +308,8 @@ pub struct SelectiveTextReceipt {
     sent_at_secs: u64,
 }
 /// Separate move-only capability; a text receipt cannot authorize a media read.
-pub struct SelectiveVoiceReceipt(SelectiveTextReceipt);
-impl SelectiveVoiceReceipt {
+pub struct SelectiveMediaReceipt(SelectiveTextReceipt, DeferredMediaKind);
+impl SelectiveMediaReceipt {
     pub fn check_projection_deadline(&self) -> Result<()> {
         self.0.check_projection_deadline()
     }
@@ -352,7 +415,7 @@ struct Pending {
     meta: MessageMeta,
     original: ChannelMessage,
     deadline: Instant,
-    voice: Option<VoiceNoteDescriptor>,
+    media: Option<DeferredMediaDescriptor>,
 }
 struct Active {
     captured: Authority,
@@ -364,7 +427,7 @@ struct Active {
     claimed: bool,
     handed_off: bool,
     draft: Option<ActiveDraft>,
-    voice: Option<ActiveVoiceNote>,
+    media: Option<ActiveDeferredMedia>,
 }
 struct ActiveDraft {
     server_id: Option<i64>,
@@ -514,11 +577,11 @@ impl State {
         }
         Ok(())
     }
-    fn voice_claim_current(
+    fn media_claim_current(
         &self,
-        key: &VoiceClaimKey,
+        key: &MediaClaimKey,
         epoch: NativeIdentityEpoch,
-        stage: VoiceNoteStage,
+        stage: DeferredMediaStage,
     ) -> bool {
         !key.expired()
             && self.gate.same_identity_epoch(epoch.0)
@@ -527,26 +590,26 @@ impl State {
                 active.bound
                     && !active.sent
                     && active.captured == key.captured
-                    && active.voice.as_ref().is_some_and(|voice| {
+                    && active.media.as_ref().is_some_and(|voice| {
                         voice.descriptor == key.descriptor && voice.stage == stage
                     })
             })
     }
-    fn advance_voice_claim(
+    fn advance_media_claim(
         &mut self,
-        key: &VoiceClaimKey,
+        key: &MediaClaimKey,
         epoch: NativeIdentityEpoch,
-        from: VoiceNoteStage,
-        to: VoiceNoteStage,
+        from: DeferredMediaStage,
+        to: DeferredMediaStage,
     ) -> Result<()> {
         ensure!(
-            self.voice_claim_current(key, epoch, from),
+            self.media_claim_current(key, epoch, from),
             "account voice receipt denied"
         );
         let voice = self
             .active
             .get_mut(&key.id)
-            .and_then(|a| a.voice.as_mut())
+            .and_then(|a| a.media.as_mut())
             .ok_or_else(|| anyhow::Error::msg("account voice receipt absent"))?;
         voice.stage = to;
         Ok(())
@@ -849,8 +912,9 @@ pub struct TelegramAccountChannel {
     typing_pending: AtomicBool,
     draft_streaming: bool,
     voice_notes: bool,
-    voice_tx: async_mpsc::Sender<VoiceNoteOffer>,
-    voice_rx: Mutex<Option<async_mpsc::Receiver<VoiceNoteOffer>>>,
+    photos: bool,
+    media_tx: async_mpsc::Sender<DeferredMediaOffer>,
+    media_rx: Mutex<Option<async_mpsc::Receiver<DeferredMediaOffer>>>,
     listener_cancel: std::sync::Mutex<Option<CancellationToken>>,
 }
 impl TelegramAccountChannel {
@@ -895,7 +959,7 @@ impl TelegramAccountChannel {
         let worker = Worker::start(enrollment, alias.clone(), db).await?;
         let (incoming_tx, incoming_rx) = async_mpsc::channel(CAPACITY);
         let (outgoing_tx, outgoing_rx) = async_mpsc::channel(CAPACITY);
-        let (voice_tx, voice_rx) = async_mpsc::channel(1);
+        let (media_tx, media_rx) = async_mpsc::channel(1);
         Ok((
             Self {
                 alias,
@@ -907,8 +971,9 @@ impl TelegramAccountChannel {
                 typing_pending: AtomicBool::new(false),
                 draft_streaming: options.draft_streaming,
                 voice_notes: options.voice_notes,
-                voice_tx,
-                voice_rx: Mutex::new(Some(voice_rx)),
+                photos: options.photos,
+                media_tx,
+                media_rx: Mutex::new(Some(media_rx)),
                 listener_cancel: std::sync::Mutex::new(None),
             },
             outgoing_rx,
@@ -1519,24 +1584,49 @@ impl TelegramAccountChannel {
             })
         })
     }
-    pub fn capture_selective_voice(
+    pub fn capture_selective_media(
         &self,
         window: SelectiveReceiveWindow,
         message_id: u64,
         sent_at_secs: u64,
-    ) -> Result<SelectiveVoiceReceipt> {
-        ensure!(self.voice_notes, "account voice notes disabled");
+        kind: DeferredMediaKind,
+    ) -> Result<SelectiveMediaReceipt> {
+        ensure!(self.media_enabled(kind), "account media disabled");
         self.capture_selective_receive(window, message_id, sent_at_secs)
-            .map(SelectiveVoiceReceipt)
+            .map(|r| SelectiveMediaReceipt(r, kind))
+    }
+    fn media_enabled(&self, kind: DeferredMediaKind) -> bool {
+        match kind {
+            DeferredMediaKind::VoiceNote => self.voice_notes,
+            DeferredMediaKind::Photo => self.photos,
+        }
     }
     /// Queue safe metadata only. The dispatcher still owns durable admission,
     /// route verification and runtime binding; no DownloadFile is issued here.
-    pub async fn submit_selective_voice(
+    pub async fn submit_selective_media(
         &self,
-        receipt: SelectiveVoiceReceipt,
-        descriptor: VoiceNoteDescriptor,
+        receipt: SelectiveMediaReceipt,
+        descriptor: DeferredMediaDescriptor,
+        caption: String,
     ) -> Result<()> {
-        ensure!(self.voice_notes, "account voice notes disabled");
+        ensure!(
+            self.media_enabled(descriptor.kind()) && receipt.1 == descriptor.kind(),
+            "account media disabled or mismatched"
+        );
+        ensure!(
+            caption.len() <= MAX_ACCOUNT_TEXT_BYTES
+                && (descriptor.kind() != DeferredMediaKind::VoiceNote || caption.is_empty()),
+            "account media caption denied"
+        );
+        let body = if caption.trim().is_empty() {
+            match descriptor.kind() {
+                DeferredMediaKind::VoiceNote => VOICE_PLACEHOLDER,
+                DeferredMediaKind::Photo => "[Photo]",
+            }
+            .to_owned()
+        } else {
+            caption
+        };
         let receipt = receipt.0;
         let update = TextUpdate {
             chat_id: receipt.window.enrollment.owner_chat_id,
@@ -1545,7 +1635,7 @@ impl TelegramAccountChannel {
             sent_at_secs: receipt.sent_at_secs,
             ordinary_private_human: true,
             safe_unforwarded_non_ephemeral: true,
-            body: VOICE_PLACEHOLDER.to_owned(),
+            body,
         };
         let captured = ReceiveAuthority(receipt.window.authority);
         let received = receipt.window.received;
@@ -1600,7 +1690,7 @@ impl TelegramAccountChannel {
         received: Instant,
         now_secs: u64,
         receipt: Option<SelectiveTextReceipt>,
-        voice: Option<VoiceNoteDescriptor>,
+        media: Option<DeferredMediaDescriptor>,
     ) -> Result<ChannelMessage> {
         ensure!(
             !update.body.trim().is_empty() && update.body.len() <= MAX_TEXT,
@@ -1656,7 +1746,7 @@ impl TelegramAccountChannel {
                         meta,
                         original: msg.clone(),
                         deadline,
-                        voice,
+                        media,
                     },
                 );
                 Ok(msg)
@@ -2172,66 +2262,78 @@ impl TelegramAccountChannel {
             .await
     }
 
-    pub async fn take_native_voice_receiver(&self) -> Result<async_mpsc::Receiver<VoiceNoteOffer>> {
-        self.voice_rx
+    pub async fn take_native_media_receiver(
+        &self,
+    ) -> Result<async_mpsc::Receiver<DeferredMediaOffer>> {
+        self.media_rx
             .lock()
             .await
             .take()
-            .ok_or_else(|| anyhow::Error::msg("account voice receiver already claimed"))
+            .ok_or_else(|| anyhow::Error::msg("account media receiver already claimed"))
     }
-    pub async fn claim_native_voice_note(
+    pub async fn claim_native_media(
         &self,
         epoch: NativeIdentityEpoch,
-        offer: VoiceNoteOffer,
-    ) -> Result<ClaimedVoiceNote> {
-        ensure!(!offer.completion.is_closed(), "account voice no recipient");
+        offer: DeferredMediaOffer,
+    ) -> Result<ClaimedDeferredMedia> {
+        ensure!(!offer.completion.is_closed(), "account media no recipient");
         let key = offer.key.clone();
         self.worker
             .call(move |s| {
-                s.advance_voice_claim(&key, epoch, VoiceNoteStage::Queued, VoiceNoteStage::Claimed)
+                s.advance_media_claim(
+                    &key,
+                    epoch,
+                    DeferredMediaStage::Queued,
+                    DeferredMediaStage::Claimed,
+                )
             })
             .await?;
-        Ok(ClaimedVoiceNote {
+        Ok(ClaimedDeferredMedia {
             key: offer.key,
             completion: offer.completion,
         })
     }
-    pub async fn authorize_voice_download(
+    pub async fn authorize_media_download(
         &self,
         epoch: NativeIdentityEpoch,
-        claim: &ClaimedVoiceNote,
+        claim: &ClaimedDeferredMedia,
     ) -> Result<()> {
-        ensure!(!claim.cancelled_or_expired(), "account voice cancelled");
+        ensure!(!claim.cancelled_or_expired(), "account media cancelled");
         let key = claim.key.clone();
         self.worker
             .call(move |s| {
-                s.advance_voice_claim(
+                s.advance_media_claim(
                     &key,
                     epoch,
-                    VoiceNoteStage::Claimed,
-                    VoiceNoteStage::Download,
+                    DeferredMediaStage::Claimed,
+                    DeferredMediaStage::Download,
                 )
             })
             .await
     }
-    pub async fn authorize_voice_read(
+    pub async fn authorize_media_read(
         &self,
         epoch: NativeIdentityEpoch,
-        claim: &ClaimedVoiceNote,
+        claim: &ClaimedDeferredMedia,
     ) -> Result<()> {
-        ensure!(!claim.cancelled_or_expired(), "account voice cancelled");
+        ensure!(!claim.cancelled_or_expired(), "account media cancelled");
         let key = claim.key.clone();
         self.worker
             .call(move |s| {
-                s.advance_voice_claim(&key, epoch, VoiceNoteStage::Download, VoiceNoteStage::Read)
+                s.advance_media_claim(
+                    &key,
+                    epoch,
+                    DeferredMediaStage::Download,
+                    DeferredMediaStage::Read,
+                )
             })
             .await
     }
     /// Check authority before projecting the correlated reply body.
-    pub fn native_voice_read_current(
+    pub fn native_media_read_current(
         &self,
         epoch: NativeIdentityEpoch,
-        claim: &ClaimedVoiceNote,
+        claim: &ClaimedDeferredMedia,
     ) -> Result<bool> {
         if claim.cancelled_or_expired() {
             return Ok(false);
@@ -2239,34 +2341,29 @@ impl TelegramAccountChannel {
         let key = claim.key.clone();
         let deadline = key.deadline.min(Instant::now() + COMMAND_TIMEOUT);
         self.worker.call_native(deadline, move |s| {
-            Ok(s.voice_claim_current(&key, epoch, VoiceNoteStage::Read))
+            Ok(s.media_claim_current(&key, epoch, DeferredMediaStage::Read))
         })
     }
-    pub async fn complete_native_voice_note(
+    pub async fn complete_native_media(
         &self,
         epoch: NativeIdentityEpoch,
-        claim: ClaimedVoiceNote,
+        claim: ClaimedDeferredMedia,
         data: Vec<u8>,
     ) -> Result<()> {
-        ensure!(!claim.cancelled_or_expired(), "account voice cancelled");
-        ensure!(
-            !data.is_empty()
-                && data.len() as u64 <= claim.key.descriptor.limit
-                && valid_voice_ogg(&data),
-            "account voice data denied"
-        );
+        ensure!(!claim.cancelled_or_expired(), "account media cancelled");
+        let attachment = claim.key.descriptor.attachment(data)?;
         let key = claim.key.clone();
         self.worker
             .call(move |s| {
-                s.advance_voice_claim(&key, epoch, VoiceNoteStage::Read, VoiceNoteStage::Done)
+                s.advance_media_claim(
+                    &key,
+                    epoch,
+                    DeferredMediaStage::Read,
+                    DeferredMediaStage::Done,
+                )
             })
             .await?;
-        let _ = claim.completion.send(MediaAttachment {
-            file_name: "voice.ogg".to_owned(),
-            data,
-            mime_type: Some("audio/ogg".to_owned()),
-            marker: None,
-        });
+        let _ = claim.completion.send(attachment);
         Ok(())
     }
 
@@ -2348,45 +2445,50 @@ impl Channel for TelegramAccountChannel {
             .await
             .unwrap_or(NativePollReadiness::Unknown)
     }
-    async fn inbound_voice_note_readiness(&self, msg: &ChannelMessage) -> NativePollReadiness {
-        if !self.voice_notes {
-            return NativePollReadiness::Unsupported;
+    async fn inbound_media_readiness(
+        &self,
+        msg: &ChannelMessage,
+    ) -> (NativePollReadiness, Option<DeferredMediaKind>) {
+        if !self.voice_notes && !self.photos {
+            return (NativePollReadiness::Unsupported, None);
         }
         let msg = msg.clone();
         self.worker
             .call(move |s| {
                 s.expire(Instant::now());
                 let Some(active) = s.active.get(&msg.id) else {
-                    return Ok(NativePollReadiness::Unknown);
+                    return Ok((NativePollReadiness::Unknown, None));
                 };
                 if !active.bound
                     || !projection_matches(&active.original, &msg)
                     || s.gate.check_chat(active.captured).is_err()
                 {
-                    return Ok(NativePollReadiness::Blocked);
+                    return Ok((NativePollReadiness::Blocked, None));
                 }
-                Ok(match &active.voice {
-                    None => NativePollReadiness::Unsupported,
+                Ok(match &active.media {
+                    None => (NativePollReadiness::Unsupported, None),
                     Some(v)
-                        if matches!(v.stage, VoiceNoteStage::Ready | VoiceNoteStage::Done)
-                            && !active.sent =>
+                        if matches!(
+                            v.stage,
+                            DeferredMediaStage::Ready | DeferredMediaStage::Done
+                        ) && !active.sent =>
                     {
-                        NativePollReadiness::Available
+                        (NativePollReadiness::Available, Some(v.descriptor.kind()))
                     }
-                    Some(_) => NativePollReadiness::Blocked,
+                    Some(_) => (NativePollReadiness::Blocked, None),
                 })
             })
             .await
-            .unwrap_or(NativePollReadiness::Unknown)
+            .unwrap_or((NativePollReadiness::Unknown, None))
     }
-    async fn materialize_inbound_voice_note(
+    async fn materialize_inbound_media(
         &self,
         msg: &ChannelMessage,
         cancel: CancellationToken,
     ) -> Result<(MediaAttachment, CancellationToken)> {
         ensure!(
-            self.voice_notes && !cancel.is_cancelled(),
-            "account voice disabled or cancelled"
+            (self.voice_notes || self.photos) && !cancel.is_cancelled(),
+            "account media disabled or cancelled"
         );
         let msg = msg.clone();
         let cancel_key = cancel.clone();
@@ -2398,28 +2500,28 @@ impl Channel for TelegramAccountChannel {
                 let active = s
                     .active
                     .get_mut(&msg.id)
-                    .ok_or_else(|| anyhow::Error::msg("account voice no receipt"))?;
+                    .ok_or_else(|| anyhow::Error::msg("account media no receipt"))?;
                 ensure!(
                     active.bound
                         && !active.sent
                         && projection_matches(&active.original, &msg)
                         && s.gate.check_chat(active.captured).is_ok(),
-                    "account voice receipt denied"
+                    "account media receipt denied"
                 );
                 let voice = active
-                    .voice
+                    .media
                     .as_mut()
-                    .ok_or_else(|| anyhow::Error::msg("account voice no descriptor"))?;
+                    .ok_or_else(|| anyhow::Error::msg("account media no descriptor"))?;
                 ensure!(
-                    voice.stage == VoiceNoteStage::Ready,
-                    "account voice already consumed"
+                    voice.stage == DeferredMediaStage::Ready,
+                    "account media already consumed"
                 );
-                voice.stage = VoiceNoteStage::Queued;
-                Ok(VoiceClaimKey {
+                voice.stage = DeferredMediaStage::Queued;
+                Ok(MediaClaimKey {
                     id: msg.id,
                     captured: active.captured,
                     descriptor: voice.descriptor,
-                    deadline: active.deadline.min(now + VOICE_DOWNLOAD_TIMEOUT),
+                    deadline: active.deadline.min(now + MEDIA_DOWNLOAD_TIMEOUT),
                     cancel: cancel_key,
                     lifetime: voice.lifetime.clone(),
                 })
@@ -2428,15 +2530,15 @@ impl Channel for TelegramAccountChannel {
         let deadline = key.deadline;
         let lifetime = key.lifetime.clone();
         let (completion, rx) = oneshot::channel();
-        self.voice_tx
-            .try_send(VoiceNoteOffer { key, completion })
-            .map_err(|_| anyhow::Error::msg("account voice queue unavailable"))?;
+        self.media_tx
+            .try_send(DeferredMediaOffer { key, completion })
+            .map_err(|_| anyhow::Error::msg("account media queue unavailable"))?;
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(anyhow::Error::msg("account voice cancelled")),
-            _ = lifetime.cancelled() => Err(anyhow::Error::msg("account voice revoked")),
+            _ = cancel.cancelled() => Err(anyhow::Error::msg("account media cancelled")),
+            _ = lifetime.cancelled() => Err(anyhow::Error::msg("account media revoked")),
             result = tokio::time::timeout_at(deadline.into(), rx) => {
-                result.ok().and_then(|r| r.ok()).map(|data| (data, lifetime.clone())).ok_or_else(|| anyhow::Error::msg("account voice unavailable"))
+                result.ok().and_then(|r| r.ok()).map(|data| (data, lifetime.clone())).ok_or_else(|| anyhow::Error::msg("account media unavailable"))
             }
         }
     }
@@ -2535,9 +2637,9 @@ impl Channel for TelegramAccountChannel {
                         claimed: false,
                         handed_off: false,
                         draft: None,
-                        voice: p.voice.map(|descriptor| ActiveVoiceNote {
+                        media: p.media.map(|descriptor| ActiveDeferredMedia {
                             descriptor,
-                            stage: VoiceNoteStage::Ready,
+                            stage: DeferredMediaStage::Ready,
                             lifetime: CancellationToken::new(),
                         }),
                     },
@@ -2836,6 +2938,36 @@ impl TelegramAccountChannel {
         )
         .await
     }
+    pub(crate) async fn test_media_candidate(
+        &self,
+        key: u64,
+        body: &str,
+        descriptor: DeferredMediaDescriptor,
+    ) -> Result<ChannelMessage> {
+        ensure!(
+            self.media_enabled(descriptor.kind()),
+            "account media disabled"
+        );
+        let authority = self.capture_receive_authority().await?;
+        let now = unix_now()?;
+        self.prepare_with_receipt(
+            authority,
+            TextUpdate {
+                chat_id: self.owner_chat_id,
+                sender_id: 42,
+                message_id: key,
+                sent_at_secs: now,
+                ordinary_private_human: true,
+                safe_unforwarded_non_ephemeral: true,
+                body: body.into(),
+            },
+            Instant::now(),
+            now,
+            None,
+            Some(descriptor),
+        )
+        .await
+    }
     pub(crate) async fn test_counts(&self) -> Result<(usize, usize, usize)> {
         self.worker
             .call(|s| Ok((s.pending.len(), s.active.len(), s.returned)))
@@ -2924,6 +3056,23 @@ mod tests {
     }
     #[tokio::test]
     async fn voice_note_requires_bound_receipt_and_revoke_stops_exact_claim() {
+        deferred_media_lifecycle(
+            DeferredMediaKind::VoiceNote,
+            sample_opus_header(),
+            "audio/ogg",
+        )
+        .await;
+    }
+    #[tokio::test]
+    async fn photo_requires_bound_receipt_and_revoke_stops_exact_claim() {
+        deferred_media_lifecycle(
+            DeferredMediaKind::Photo,
+            sample_jpeg_header(640, 480),
+            "image/jpeg",
+        )
+        .await;
+    }
+    async fn deferred_media_lifecycle(kind: DeferredMediaKind, data: Vec<u8>, mime: &str) {
         use zeroclaw_api::channel::ConversationCapabilityReadiness as R;
         let dir = private_test_dir();
         let (channel, _) = TelegramAccountChannel::open_with_options(
@@ -2936,7 +3085,8 @@ mod tests {
             },
             dir.path().join("voice.sqlite"),
             AccountChannelOptions {
-                voice_notes: true,
+                voice_notes: kind == DeferredMediaKind::VoiceNote,
+                photos: kind == DeferredMediaKind::Photo,
                 ..Default::default()
             },
         )
@@ -2960,10 +3110,29 @@ mod tests {
             .bind_owner_route("agent".into(), "history".into())
             .await
             .unwrap();
-        let mut rx = channel.take_native_voice_receiver().await.unwrap();
+        let mut rx = channel.take_native_media_receiver().await.unwrap();
         let captured = channel.capture_receive_authority().await.unwrap();
         let now = unix_now().unwrap();
-        let d = VoiceNoteDescriptor::new(7, 128, 128, 2, "audio/ogg").unwrap();
+        let descriptor = |id| {
+            match kind {
+                DeferredMediaKind::VoiceNote => DeferredMediaDescriptor::voice_note(
+                    id,
+                    data.len() as i64,
+                    data.len() as i64,
+                    2,
+                    "audio/ogg",
+                ),
+                DeferredMediaKind::Photo => DeferredMediaDescriptor::photo(
+                    id,
+                    data.len() as i64,
+                    data.len() as i64,
+                    640,
+                    480,
+                ),
+            }
+            .unwrap()
+        };
+        let d = descriptor(7);
         let msg = channel
             .prepare_with_receipt(
                 captured,
@@ -2985,16 +3154,19 @@ mod tests {
             .unwrap();
         assert!(
             channel
-                .materialize_inbound_voice_note(&msg, CancellationToken::new())
+                .materialize_inbound_media(&msg, CancellationToken::new())
                 .await
                 .is_err()
         );
         assert!(rx.try_recv().is_err());
         assert!(channel.admit_inbound(&msg).await.unwrap());
-        assert_eq!(channel.inbound_voice_note_readiness(&msg).await, R::Blocked);
+        assert_eq!(
+            channel.inbound_media_readiness(&msg).await,
+            (R::Blocked, None)
+        );
         assert!(
             channel
-                .materialize_inbound_voice_note(&msg, CancellationToken::new())
+                .materialize_inbound_media(&msg, CancellationToken::new())
                 .await
                 .is_err()
         );
@@ -3004,30 +3176,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            channel.inbound_voice_note_readiness(&msg).await,
-            R::Available
+            channel.inbound_media_readiness(&msg).await,
+            (R::Available, Some(kind))
         );
-        let receive = channel.materialize_inbound_voice_note(&msg, CancellationToken::new());
+        let receive = channel.materialize_inbound_media(&msg, CancellationToken::new());
         let native = async {
             let offer = tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
-            let claim = channel.claim_native_voice_note(epoch, offer).await.unwrap();
+            let claim = channel.claim_native_media(epoch, offer).await.unwrap();
             assert_eq!(claim.descriptor(), d);
             channel
-                .authorize_voice_download(epoch, &claim)
+                .authorize_media_download(epoch, &claim)
                 .await
                 .unwrap();
             assert!(
                 channel
-                    .materialize_inbound_voice_note(&msg, CancellationToken::new())
+                    .materialize_inbound_media(&msg, CancellationToken::new())
                     .await
                     .is_err()
             );
             channel.set_consent(false, false).await.unwrap();
             assert!(claim.cancelled_or_expired());
-            assert!(channel.authorize_voice_read(epoch, &claim).await.is_err());
+            assert!(channel.authorize_media_read(epoch, &claim).await.is_err());
         };
         let (result, _) = tokio::join!(receive, native);
         assert!(result.is_err());
@@ -3037,9 +3209,7 @@ mod tests {
         channel.set_consent(true, false).await.unwrap();
         let captured = channel.capture_receive_authority().await.unwrap();
         let now = unix_now().unwrap();
-        let data = sample_opus_header();
-        let d2 = VoiceNoteDescriptor::new(8, data.len() as i64, data.len() as i64, 2, "audio/ogg")
-            .unwrap();
+        let d2 = descriptor(8);
         let msg2 = channel
             .prepare_with_receipt(
                 captured,
@@ -3064,10 +3234,10 @@ mod tests {
             .inbound_runtime_bound(&msg2, "agent", "history")
             .await
             .unwrap();
-        let incoming = channel.materialize_inbound_voice_note(&msg2, CancellationToken::new());
+        let incoming = channel.materialize_inbound_media(&msg2, CancellationToken::new());
         let native = async {
             let claim = channel
-                .claim_native_voice_note(
+                .claim_native_media(
                     epoch,
                     tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
                         .await
@@ -3078,29 +3248,51 @@ mod tests {
                 .unwrap();
             assert_eq!(claim.descriptor(), d2);
             channel
-                .authorize_voice_download(epoch, &claim)
+                .authorize_media_download(epoch, &claim)
                 .await
                 .unwrap();
-            channel.authorize_voice_read(epoch, &claim).await.unwrap();
+            channel.authorize_media_read(epoch, &claim).await.unwrap();
             channel
-                .complete_native_voice_note(epoch, claim, data.clone())
+                .complete_native_media(epoch, claim, data.clone())
                 .await
                 .unwrap();
         };
         let (result, _) = tokio::join!(incoming, native);
         let (attachment, lifetime) = result.unwrap();
         assert_eq!(attachment.data, data);
-        assert_eq!(attachment.mime_type.as_deref(), Some("audio/ogg"));
+        assert_eq!(attachment.mime_type.as_deref(), Some(mime));
         assert!(!lifetime.is_cancelled());
         assert!(
             channel
-                .materialize_inbound_voice_note(&msg2, CancellationToken::new())
+                .materialize_inbound_media(&msg2, CancellationToken::new())
                 .await
                 .is_err()
         );
         channel.set_consent(false, false).await.unwrap();
         assert!(lifetime.is_cancelled());
         channel.close().await.unwrap();
+    }
+
+    fn sample_jpeg_header(width: u16, height: u16) -> Vec<u8> {
+        crate::util::jpeg_test_header(0xc0, width, height, false)
+    }
+    #[test]
+    fn photo_rejects_wrong_format_and_oversized_actual_header() {
+        let d = DeferredMediaDescriptor::photo(1, 128, 128, 640, 480).unwrap();
+        assert!(d.attachment(sample_jpeg_header(640, 480)).is_ok());
+        assert!(d.attachment(sample_jpeg_header(4096, 480)).is_err());
+        assert!(d.attachment(sample_opus_header()).is_err());
+        let mut malformed = sample_jpeg_header(640, 480);
+        let sof = malformed
+            .windows(2)
+            .position(|b| b == [0xff, 0xc0])
+            .unwrap();
+        malformed[sof + 2..sof + 4].copy_from_slice(&2u16.to_be_bytes());
+        assert!(d.attachment(malformed).is_err());
+        let mut truncated = sample_jpeg_header(640, 480);
+        truncated.truncate(20);
+        assert!(d.attachment(truncated).is_err());
+        assert!(DeferredMediaDescriptor::photo(1, 128, 128, 4096, 480).is_err());
     }
 
     fn sample_opus_header() -> Vec<u8> {
@@ -3116,11 +3308,17 @@ mod tests {
     #[test]
     fn voice_note_bounds_and_container() {
         assert!(
-            VoiceNoteDescriptor::new(1, MAX_ACCOUNT_VOICE_BYTES as i64 + 1, 1, 1, "audio/ogg")
-                .is_err()
+            DeferredMediaDescriptor::voice_note(
+                1,
+                MAX_ACCOUNT_MEDIA_BYTES as i64 + 1,
+                1,
+                1,
+                "audio/ogg"
+            )
+            .is_err()
         );
-        assert!(VoiceNoteDescriptor::new(1, 0, 0, 1, "audio/ogg").is_err());
-        assert!(VoiceNoteDescriptor::new(1, 12, 12, 1, "audio/mpeg").is_err());
+        assert!(DeferredMediaDescriptor::voice_note(1, 0, 0, 1, "audio/ogg").is_err());
+        assert!(DeferredMediaDescriptor::voice_note(1, 12, 12, 1, "audio/mpeg").is_err());
         assert!(!valid_voice_ogg(b"not audio"));
         assert!(valid_voice_ogg(&sample_opus_header()));
     }

@@ -20342,6 +20342,11 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Behavior)]
     pub voice_notes: bool,
+    /// Accept bounded static JPEG photos from the verified owner, only with
+    /// a vision-capable model and the shared image pipeline. Default off.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub photos: bool,
     /// Stable enrollment namespace for durable ingress receipts. Keep unchanged
     /// across restarts; an intentional new enrollment requires separate state.
     #[serde(default)]
@@ -47007,6 +47012,7 @@ access_token = "tok"
                 enabled: true,
                 stream_mode: StreamMode::Off,
                 voice_notes: false,
+                photos: false,
                 account_generation: 1,
                 self_id: 11,
                 owner_id: 42,

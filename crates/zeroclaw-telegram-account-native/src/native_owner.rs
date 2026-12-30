@@ -7,7 +7,7 @@ use super::{
     },
     owner_text_content,
     selective::{
-        capture_projected_voice, exact_owner_message, inbound_debug_reason, is_voice_note,
+        capture_projected_media, deferred_media_kind, exact_owner_message, inbound_debug_reason,
     },
     send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
     voice_call::{CallEvent, VoiceEngineFactory, VoiceTransport},
@@ -34,10 +34,10 @@ use tdlib_native::{
 };
 use tokio::{runtime::Handle, sync::mpsc};
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, AccountOutboundAction, ClaimedOutboundText, ClaimedVoiceNote,
-    IdentityTicket, NativeIdentityEpoch, OutboundText, SelectiveReceiveWindow,
-    SelectiveTextReceipt, SelectiveVoiceReceipt, SubmissionOutcome, TelegramAccountChannel,
-    TextUpdate, VerifiedIdentity, VoiceNoteDescriptor, VoiceNoteOffer,
+    AccountEnrollment, AccountOutboundAction, ClaimedDeferredMedia, ClaimedOutboundText,
+    DeferredMediaDescriptor, DeferredMediaOffer, IdentityTicket, NativeIdentityEpoch, OutboundText,
+    SelectiveMediaReceipt, SelectiveReceiveWindow, SelectiveTextReceipt, SubmissionOutcome,
+    TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -489,7 +489,7 @@ struct DownloadedFile {
     local: DownloadedLocal,
 }
 impl DownloadedFile {
-    fn exact_size(&self, d: VoiceNoteDescriptor) -> Option<usize> {
+    fn exact_size(&self, d: DeferredMediaDescriptor) -> Option<usize> {
         (self.id == d.file_id()
             && self.local.is_downloading_completed
             && self.size.get() > 0
@@ -500,7 +500,7 @@ impl DownloadedFile {
 #[cfg(test)]
 #[test]
 fn voice_note_download_requires_exact_completed_bounded_file() {
-    let d = VoiceNoteDescriptor::new(7, 128, 128, 1, "audio/ogg").unwrap();
+    let d = DeferredMediaDescriptor::voice_note(7, 128, 128, 1, "audio/ogg").unwrap();
     let mut f = DownloadedFile {
         id: 7,
         size: Int53::new(128).unwrap(),
@@ -522,20 +522,20 @@ fn voice_note_download_requires_exact_completed_bounded_file() {
 struct DownloadedLocal {
     is_downloading_completed: bool,
 }
-enum VoiceNotePhase {
+enum DeferredMediaPhase {
     Download(Pending<File>),
     Ready(usize),
     Read(Pending<Data>, usize),
 }
-struct NativeVoiceNote {
-    claim: ClaimedVoiceNote,
+struct NativeDeferredMedia {
+    claim: ClaimedDeferredMedia,
     epoch: NativeIdentityEpoch,
-    phase: VoiceNotePhase,
+    phase: DeferredMediaPhase,
 }
-impl NativeVoiceNote {
+impl NativeDeferredMedia {
     fn retire(self, native: &mut Native, client: ClientId) {
         match self.phase {
-            VoiceNotePhase::Download(pending) => {
+            DeferredMediaPhase::Download(pending) => {
                 native.retire(pending);
                 if let Ok(p) = native.send(
                     client,
@@ -547,8 +547,8 @@ impl NativeVoiceNote {
                     native.retire(p);
                 }
             }
-            VoiceNotePhase::Read(pending, _) => native.retire(pending),
-            VoiceNotePhase::Ready(_) => {}
+            DeferredMediaPhase::Read(pending, _) => native.retire(pending),
+            DeferredMediaPhase::Ready(_) => {}
         }
     }
 }
@@ -565,8 +565,8 @@ enum Decision {
     Verified,
     TextDenied,
     Text(SelectiveTextReceipt, TextUpdate),
-    VoiceNote(SelectiveVoiceReceipt, VoiceNoteDescriptor),
-    VoiceNoteData(Option<Vec<u8>>),
+    Media(SelectiveMediaReceipt, DeferredMediaDescriptor, String),
+    DeferredMediaData(Option<Vec<u8>>),
     Voice(CallEvent),
 }
 
@@ -622,8 +622,8 @@ pub struct NativeOwner {
     retired_temp: BTreeSet<i64>,
     send_sealed: bool,
     voice: Option<VoiceTransport>,
-    voice_notes: mpsc::Receiver<VoiceNoteOffer>,
-    voice_note: Option<NativeVoiceNote>,
+    media_offers: mpsc::Receiver<DeferredMediaOffer>,
+    deferred_media: Option<NativeDeferredMedia>,
 }
 impl NativeOwner {
     pub fn new(
@@ -650,7 +650,7 @@ impl NativeOwner {
             let _ = close_exact_native(&mut native, client, enrollment);
             return Err(error);
         }
-        let voice_notes = match runtime.block_on(channel.take_native_voice_receiver()) {
+        let media_offers = match runtime.block_on(channel.take_native_media_receiver()) {
             Ok(rx) => rx,
             Err(error) => {
                 channel.seal_native_transport();
@@ -677,8 +677,8 @@ impl NativeOwner {
             retired_temp: BTreeSet::new(),
             send_sealed: false,
             voice: None,
-            voice_notes,
-            voice_note: None,
+            media_offers,
+            deferred_media: None,
         })
     }
 
@@ -709,7 +709,7 @@ impl NativeOwner {
     }
     fn revoke(&mut self) -> Result<()> {
         self.verified = None;
-        if let Some(note) = self.voice_note.take() {
+        if let Some(note) = self.deferred_media.take() {
             note.retire(&mut self.native, self.client);
         }
         if let Some(verification) = self.verification.take() {
@@ -909,28 +909,28 @@ impl NativeOwner {
         if let Some(outcome) = self.start_next_send()? {
             return Ok(Some(outcome));
         }
-        if let Some(outcome) = self.progress_voice_note()? {
+        if let Some(outcome) = self.progress_deferred_media()? {
             return Ok(Some(outcome));
         }
         self.send_pending_typing()
     }
 
-    fn progress_voice_note(&mut self) -> Result<Option<PollOutcome>> {
+    fn progress_deferred_media(&mut self) -> Result<Option<PollOutcome>> {
         if self.send.is_some() || self.closed || self.send_sealed {
             return Ok(None);
         }
         let Some(epoch) = self.verified else {
             return Ok(None);
         };
-        if let Some(mut note) = self.voice_note.take() {
+        if let Some(mut note) = self.deferred_media.take() {
             if note.claim.cancelled_or_expired() {
                 note.retire(&mut self.native, self.client);
                 return Ok(Some(PollOutcome::Progress));
             }
-            if let VoiceNotePhase::Ready(size) = note.phase {
+            if let DeferredMediaPhase::Ready(size) = note.phase {
                 if self
                     .runtime
-                    .block_on(self.channel.authorize_voice_read(epoch, &note.claim))
+                    .block_on(self.channel.authorize_media_read(epoch, &note.claim))
                     .is_err()
                 {
                     return Ok(Some(PollOutcome::Progress));
@@ -945,26 +945,26 @@ impl NativeOwner {
                         .ok_or_else(|| anyhow::Error::msg("account voice size denied"))?,
                 };
                 if let Ok(pending) = self.native.send(self.client, &request) {
-                    note.phase = VoiceNotePhase::Read(pending, size);
-                    self.voice_note = Some(note);
+                    note.phase = DeferredMediaPhase::Read(pending, size);
+                    self.deferred_media = Some(note);
                 }
                 return Ok(Some(PollOutcome::Progress));
             }
-            self.voice_note = Some(note);
+            self.deferred_media = Some(note);
             return Ok(None);
         }
-        let Ok(offer) = self.voice_notes.try_recv() else {
+        let Ok(offer) = self.media_offers.try_recv() else {
             return Ok(None);
         };
         let Ok(claim) = self
             .runtime
-            .block_on(self.channel.claim_native_voice_note(epoch, offer))
+            .block_on(self.channel.claim_native_media(epoch, offer))
         else {
             return Ok(Some(PollOutcome::Progress));
         };
         if self
             .runtime
-            .block_on(self.channel.authorize_voice_download(epoch, &claim))
+            .block_on(self.channel.authorize_media_download(epoch, &claim))
             .is_err()
         {
             return Ok(Some(PollOutcome::Progress));
@@ -982,10 +982,10 @@ impl NativeOwner {
             synchronous: true,
         };
         if let Ok(pending) = self.native.send(self.client, &request) {
-            self.voice_note = Some(NativeVoiceNote {
+            self.deferred_media = Some(NativeDeferredMedia {
                 claim,
                 epoch,
-                phase: VoiceNotePhase::Download(pending),
+                phase: DeferredMediaPhase::Download(pending),
             });
         }
         Ok(Some(PollOutcome::Progress))
@@ -1228,10 +1228,10 @@ impl NativeOwner {
             return Ok(PollOutcome::Closed);
         }
         if self
-            .voice_note
+            .deferred_media
             .as_ref()
             .is_some_and(|n| n.claim.cancelled_or_expired())
-            && let Some(note) = self.voice_note.take()
+            && let Some(note) = self.deferred_media.take()
         {
             note.retire(&mut self.native, self.client);
         }
@@ -1290,7 +1290,7 @@ impl NativeOwner {
         let voice = &mut self.voice;
         let verification = &mut self.verification;
         let active_send = &mut self.send;
-        let active_note = &mut self.voice_note;
+        let active_note = &mut self.deferred_media;
         let retired = &self.retired_temp;
         let decision = self.native.receive_projected(
             timeout,
@@ -1338,9 +1338,9 @@ impl NativeOwner {
                                 let Some(window): Option<SelectiveReceiveWindow> = window else {
                                     return Ok(Decision::TextDenied);
                                 };
-                                if is_voice_note(&update) {
-                                    return Ok(match capture_projected_voice(channel, window, client, actual, &update) {
-                                        Ok((receipt, descriptor)) => Decision::VoiceNote(receipt, descriptor),
+                                if let Some(kind) = deferred_media_kind(&update) {
+                                    return Ok(match capture_projected_media(channel, window, client, actual, &update, kind) {
+                                        Ok((receipt, descriptor, caption)) => Decision::Media(receipt, descriptor, caption),
                                         Err(_) => Decision::TextDenied,
                                     });
                                 }
@@ -1382,23 +1382,23 @@ impl NativeOwner {
                         }
                         if let Some(note) = active_note.as_mut() {
                             match &note.phase {
-                                VoiceNotePhase::Download(pending) if reply.matches(pending) => {
+                                DeferredMediaPhase::Download(pending) if reply.matches(pending) => {
                                     let d = note.claim.descriptor();
                                     let size = (reply.kind() == "file")
                                         .then(|| reply.project::<_, DownloadedFile>(pending).ok())
                                         .flatten().and_then(|file| file.exact_size(d));
                                     if let Some(size) = size {
-                                        note.phase = VoiceNotePhase::Ready(size);
+                                        note.phase = DeferredMediaPhase::Ready(size);
                                         return Ok(Decision::Noop);
                                     }
-                                    return Ok(Decision::VoiceNoteData(None));
+                                    return Ok(Decision::DeferredMediaData(None));
                                 }
-                                VoiceNotePhase::Read(pending, size) if reply.matches(pending) => {
-                                    let bytes = if channel.native_voice_read_current(note.epoch, &note.claim).unwrap_or(false) {
+                                DeferredMediaPhase::Read(pending, size) if reply.matches(pending) => {
+                                    let bytes = if channel.native_media_read_current(note.epoch, &note.claim).unwrap_or(false) {
                                         reply.project::<_, Data>(pending).ok().and_then(|Data::Data { data }|
                                             (data.0.len() == *size).then_some(data.0))
                                     } else { None };
-                                    return Ok(Decision::VoiceNoteData(bytes));
+                                    return Ok(Decision::DeferredMediaData(bytes));
                                 }
                                 _ => {}
                             }
@@ -1548,22 +1548,22 @@ impl NativeOwner {
                 // Explicit local set_consent is still required for text.
                 Ok(PollOutcome::IdentityVerified)
             }
-            Decision::VoiceNote(receipt, descriptor) => Ok(
-                match self
-                    .runtime
-                    .block_on(self.channel.submit_selective_voice(receipt, descriptor))
-                {
+            Decision::Media(receipt, descriptor, caption) => Ok(
+                match self.runtime.block_on(
+                    self.channel
+                        .submit_selective_media(receipt, descriptor, caption),
+                ) {
                     Ok(()) => PollOutcome::TextSubmitted,
                     Err(_) => PollOutcome::TextDenied,
                 },
             ),
-            Decision::VoiceNoteData(data) => {
-                if let Some(note) = self.voice_note.take()
+            Decision::DeferredMediaData(data) => {
+                if let Some(note) = self.deferred_media.take()
                     && let Some(data) = data
                 {
                     let _ = self.runtime.block_on(
                         self.channel
-                            .complete_native_voice_note(note.epoch, note.claim, data),
+                            .complete_native_media(note.epoch, note.claim, data),
                     );
                 }
                 Ok(PollOutcome::Progress)
@@ -1598,7 +1598,7 @@ impl NativeOwner {
             self.channel.seal_native_transport();
             return ShutdownStatus::Unknown;
         }
-        if let Some(note) = self.voice_note.take() {
+        if let Some(note) = self.deferred_media.take() {
             note.retire(&mut self.native, self.client);
         }
         if let Some(batch) = self.verification.take() {
