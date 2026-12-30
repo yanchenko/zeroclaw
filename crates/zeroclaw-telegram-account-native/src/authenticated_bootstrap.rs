@@ -373,3 +373,271 @@ mod tests {
         assert!(params(lib, db).is_err());
     }
 }
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_session_inputs_require_private_existing_absolute_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let library = temp.path().join("not-loaded-library");
+        std::fs::write(&library, b"fixture only").unwrap();
+        let database = temp.path().join("database");
+        std::fs::create_dir(&database).unwrap();
+        let parameters = |library: PathBuf, database: PathBuf| {
+            ExistingSessionParameters::new(
+                library,
+                database,
+                1,
+                Zeroizing::new("0123456789abcdef0123456789abcdef".to_owned()),
+                Zeroizing::new(vec![1; 32]),
+            )
+        };
+        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(parameters(library.clone(), database.clone()).is_err());
+        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(parameters(PathBuf::from("relative"), database.clone()).is_err());
+        assert!(parameters(library.clone(), database.clone()).is_ok());
+        let link = temp.path().join("database-link");
+        std::os::unix::fs::symlink(&database, &link).unwrap();
+        assert!(parameters(library, link).is_err());
+    }
+
+    fn parameter_request_started(login: bool) -> BootstrapState {
+        let mut state = BootstrapState::new(login);
+        assert_eq!(state.advance(Event::StartupProbeAnswered), Step::Wait);
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Parameters)),
+            Step::SendParameters
+        );
+        state
+    }
+
+    #[test]
+    fn bootstrap_wakeup_requires_exact_probe_and_initial_update_in_either_order() {
+        for order in [
+            [
+                Event::StartupProbeAnswered,
+                Event::Authorization(AuthPhase::Parameters),
+            ],
+            [
+                Event::Authorization(AuthPhase::Parameters),
+                Event::StartupProbeAnswered,
+            ],
+        ] {
+            let mut state = BootstrapState::new(true);
+            assert_eq!(state.advance(Event::Other), Step::Wait);
+            assert_eq!(state.advance(order[0]), Step::Wait);
+            assert_eq!(state.advance(Event::Other), Step::Wait);
+            assert_eq!(state.advance(order[1]), Step::SendParameters);
+            assert_eq!(state.advance(order[0]), Step::Reject);
+        }
+        let mut state = BootstrapState::new(false);
+        assert_eq!(state.advance(Event::StartupProbeAnswered), Step::Wait);
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Ready)),
+            Step::Reject
+        );
+        let mut state = BootstrapState::new(false);
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Parameters)),
+            Step::Wait
+        );
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Parameters)),
+            Step::Reject
+        );
+    }
+
+    #[test]
+    fn existing_session_requires_parameters_ack_and_ready_in_either_order() {
+        for order in [
+            [Event::Acknowledged, Event::Authorization(AuthPhase::Ready)],
+            [Event::Authorization(AuthPhase::Ready), Event::Acknowledged],
+        ] {
+            let mut state = parameter_request_started(false);
+            assert_eq!(state.advance(Event::Other), Step::Wait);
+            assert_eq!(state.advance(order[0]), Step::Wait);
+            assert_eq!(state.advance(order[1]), Step::Authenticated);
+        }
+    }
+
+    #[test]
+    fn existing_session_never_retries_or_treats_required_login_as_ready() {
+        for phase in [
+            AuthPhase::Phone,
+            AuthPhase::Unsupported,
+            AuthPhase::Parameters,
+        ] {
+            let mut state = parameter_request_started(false);
+            assert_eq!(state.advance(Event::Authorization(phase)), Step::Reject);
+        }
+        assert_eq!(
+            BootstrapState::new(false).advance(Event::Authorization(AuthPhase::Ready)),
+            Step::Reject
+        );
+        assert_eq!(
+            BootstrapState::new(false).advance(Event::Acknowledged),
+            Step::Reject
+        );
+    }
+
+    #[test]
+    fn deliberate_login_never_prompts_early_or_replays_and_waits_for_exact_ack() {
+        let mut state = parameter_request_started(true);
+        assert_eq!(
+            state.advance(auth_event("authorizationStateWaitPhoneNumber")),
+            Step::Wait
+        );
+        assert_eq!(
+            state.advance(Event::Acknowledged),
+            Step::Prompt(LoginPromptKind::PhoneNumber)
+        );
+        assert_eq!(state.advance(Event::Acknowledged), Step::Wait);
+        assert_eq!(
+            state.advance(auth_event("authorizationStateWaitCode")),
+            Step::Prompt(LoginPromptKind::Code)
+        );
+        assert_eq!(
+            state.advance(auth_event("authorizationStateWaitPassword")),
+            Step::Wait
+        );
+        assert_eq!(
+            state.advance(Event::Acknowledged),
+            Step::Prompt(LoginPromptKind::Password)
+        );
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Ready)),
+            Step::Wait
+        );
+        assert_eq!(state.advance(Event::Acknowledged), Step::Authenticated);
+
+        let mut state = parameter_request_started(true);
+        assert_eq!(
+            state.advance(auth_event("authorizationStateWaitEmailAddress")),
+            Step::Reject
+        );
+        let mut state = parameter_request_started(true);
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Phone)),
+            Step::Wait
+        );
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Phone)),
+            Step::Reject
+        );
+    }
+
+    #[test]
+    fn qr_login_exact_ack_rotates_and_requests_password_only_when_required() {
+        for qr_first in [true, false] {
+            let mut state = parameter_request_started(true);
+            state.qr = true;
+            assert_eq!(
+                state.advance(Event::Authorization(AuthPhase::Phone)),
+                Step::Wait
+            );
+            assert_eq!(state.advance(Event::Acknowledged), Step::RequestQr);
+            if qr_first {
+                assert_eq!(
+                    state.advance(Event::Authorization(AuthPhase::Qr)),
+                    Step::Wait
+                );
+                assert_eq!(
+                    state.advance(Event::Authorization(AuthPhase::Qr)),
+                    Step::Wait
+                );
+                assert_eq!(state.advance(Event::Acknowledged), Step::ShowQr);
+            } else {
+                assert_eq!(state.advance(Event::Acknowledged), Step::Wait);
+                assert_eq!(
+                    state.advance(Event::Authorization(AuthPhase::Qr)),
+                    Step::ShowQr
+                );
+            }
+            assert_eq!(
+                state.advance(Event::Authorization(AuthPhase::Qr)),
+                Step::ShowQr
+            );
+            assert_eq!(
+                state.advance(Event::Authorization(AuthPhase::Password)),
+                Step::Prompt(LoginPromptKind::Password)
+            );
+            assert_eq!(
+                state.advance(Event::Authorization(AuthPhase::Ready)),
+                Step::Wait
+            );
+            assert_eq!(state.advance(Event::Acknowledged), Step::Authenticated);
+        }
+        let mut state = parameter_request_started(true);
+        state.qr = true;
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Phone)),
+            Step::Wait
+        );
+        assert_eq!(state.advance(Event::Acknowledged), Step::RequestQr);
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Qr)),
+            Step::Wait
+        );
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Ready)),
+            Step::Wait
+        );
+        assert_eq!(state.advance(Event::Acknowledged), Step::Authenticated);
+        let mut state = parameter_request_started(true);
+        assert_eq!(
+            state.advance(Event::Authorization(AuthPhase::Qr)),
+            Step::Reject
+        );
+    }
+
+    #[cfg(feature = "web-onboarding")]
+    #[test]
+    fn qr_display_latest_only_and_clears_without_exposing_raw_link() {
+        let (display, reader) = QrDisplay::subscription();
+        assert!(reader.borrow().is_none());
+        assert!(display.show("https://example.invalid/qr").is_err());
+        assert!(display.show("tg://login?token===").is_err());
+        display.show("tg://login?token=ZmFrZS1maXJzdA").unwrap();
+        let first = reader.borrow().clone().unwrap();
+        assert!(
+            first.iter().all(
+                |row| row.len() == first.len() && row.bytes().all(|b| matches!(b, b'0' | b'1'))
+            )
+        );
+        assert!(!serde_json::to_string(&first).unwrap().contains("tg://"));
+        display.show("tg://login?token=ZmFrZS1zZWNvbmQ").unwrap();
+        assert_ne!(reader.borrow().as_ref(), Some(&first));
+        drop(display);
+        assert!(reader.borrow().is_none());
+    }
+
+    #[test]
+    fn local_login_input_is_one_shot_and_cancelled_answers_cannot_escape() {
+        let (prompts, mut ui) = tokio::sync::mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let waiting =
+            PendingInput::request(&prompts, LoginPromptKind::Code, &cancel, deadline).unwrap();
+        let request = ui.try_recv().unwrap();
+        assert_eq!(request.kind(), LoginPromptKind::Code);
+        assert!(waiting.on_idle(&cancel, deadline).unwrap().is_none());
+        cancel.cancel();
+        assert!(waiting.on_idle(&cancel, deadline).is_err());
+        drop(waiting);
+        assert!(request.respond(Zeroizing::new("12345".into())).is_err());
+
+        let cancel = CancellationToken::new();
+        let waiting =
+            PendingInput::request(&prompts, LoginPromptKind::Code, &cancel, deadline).unwrap();
+        ui.try_recv()
+            .unwrap()
+            .respond(Zeroizing::new("12345".into()))
+            .unwrap();
+        assert!(waiting.on_idle(&cancel, deadline).unwrap().is_some());
+    }
+}
