@@ -24439,6 +24439,8 @@ fixture output",
     mod max_iteration_history;
     #[cfg(feature = "channel-speech-to-speech")]
     mod owned_gemini_integration;
+    #[cfg(feature = "gpt-subscription-rtc")]
+    mod owned_gpt_integration;
     mod turn_delegate_cancellation;
 
     #[test]
