@@ -5,15 +5,51 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
+use postgres::config::{SslMode, SslNegotiation};
 use postgres::{Client, NoTls, Row};
+use rustls::{ClientConfig, RootCertStore};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
+use tokio_postgres_rustls::MakeRustlsConnect;
 use uuid::Uuid;
 use zeroclaw_api::session_keys::sanitize_session_key;
 
 /// Maximum allowed connect timeout (seconds) to avoid unreasonable waits.
 const POSTGRES_CONNECT_TIMEOUT_CAP_SECS: u64 = 300;
+
+/// Use bundled public roots (also available in distroless builds) and the
+/// operator's platform roots for private database CAs.
+fn postgres_root_store() -> RootCertStore {
+    let mut roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.into(),
+    };
+    let native = rustls_native_certs::load_native_certs();
+    roots.add_parsable_certificates(native.certs);
+    roots
+}
+
+/// Let the PostgreSQL driver own sslmode negotiation. In prefer mode a
+/// server that declines TLS can be contacted unencrypted. A TLS handshake or
+/// verification failure does not fall back to plaintext on that connection
+/// attempt; the driver may try other configured hosts or resolved addresses.
+fn connect_postgres(
+    config: &postgres::Config,
+    roots: impl FnOnce() -> RootCertStore,
+) -> Result<Client> {
+    if config.get_ssl_mode() == SslMode::Disable {
+        return Ok(config.connect(NoTls)?);
+    }
+    let mut tls =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots())
+            .with_no_client_auth();
+    if config.get_ssl_negotiation() == SslNegotiation::Direct {
+        tls.alpn_protocols = vec![b"postgresql".to_vec()];
+    }
+    Ok(config.connect(MakeRustlsConnect::new(tls))?)
+}
 
 struct DropOnThread<T: Send + 'static>(Option<T>);
 
@@ -127,8 +163,7 @@ impl PostgresMemory {
                     config.connect_timeout(Duration::from_secs(bounded));
                 }
 
-                let mut client = config
-                    .connect(NoTls)
+                let mut client = connect_postgres(&config, postgres_root_store)
                     .context("failed to connect to PostgreSQL memory backend")?;
 
                 Self::init_schema(&mut client, &schema_ident, &qualified_table)?;
@@ -945,6 +980,157 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
+    #[test]
+    fn postgres_memory_negotiates_tls_when_required() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0; 8];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]); // SSLRequest
+            stream.write_all(b"S").unwrap();
+            let mut record_type = [0];
+            stream.read_exact(&mut record_type).unwrap();
+            assert_eq!(record_type, [22]); // TLS handshake record
+        });
+
+        let url = format!("postgresql://fixture@{address}/fixture?sslmode=require");
+        let result = PostgresMemory::new("test", &url, "fixture", "memories", Some(5), None, None);
+        // The fixture deliberately closes the connection after ClientHello.
+        assert!(result.is_err());
+        server.join().unwrap();
+    }
+
+    // The loopback fixture implements only the PostgreSQL startup exchange.
+    // It proves actual TLS negotiation and trust enforcement, not database
+    // authentication, schema creation, or storage operations.
+    fn complete_postgres_startup(mut stream: impl std::io::Read + std::io::Write) -> bool {
+        let mut header = [0; 8];
+        if stream.read_exact(&mut header).is_err() {
+            return false;
+        }
+        assert_eq!(&header[4..], &[0, 3, 0, 0]); // protocol 3.0
+        let size = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        assert!((8..1024).contains(&size));
+        stream.read_exact(&mut vec![0; size - 8]).unwrap();
+        // AuthenticationOk, ReadyForQuery.
+        stream
+            .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+            .unwrap();
+        stream.flush().unwrap();
+        true
+    }
+
+    #[test]
+    fn postgres_tls_verifies_ca_and_hostname_without_plaintext_retry() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let (ca_pem, ca_key) = zeroclaw_tls::testing::gen_ca();
+        let (cert_pem, key_pem) =
+            zeroclaw_tls::testing::gen_server_cert(&ca_pem, &ca_key, &["localhost".into()]);
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(ca_pem.as_bytes()).unwrap())
+            .unwrap();
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_slice(cert_pem.as_bytes()).unwrap()],
+                PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap(),
+            )
+            .unwrap(),
+        );
+
+        for (mode, host, trust, accepted) in [
+            ("require", "localhost", true, true),
+            ("require", "other.invalid", true, false),
+            ("require", "localhost", false, false),
+            ("prefer", "localhost", false, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let config = Arc::clone(&server_config);
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = [0; 8];
+                stream.read_exact(&mut request).unwrap();
+                assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
+                stream.write_all(b"S").unwrap();
+                let tls = rustls::ServerConnection::new(config).unwrap();
+                complete_postgres_startup(rustls::StreamOwned::new(tls, stream))
+            });
+
+            let config: postgres::Config = format!(
+                "host={host} hostaddr=127.0.0.1 port={port} user=fixture dbname=fixture sslmode={mode} connect_timeout=5"
+            )
+            .parse()
+            .unwrap();
+            let result = connect_postgres(&config, || {
+                if trust {
+                    roots.clone()
+                } else {
+                    RootCertStore::empty()
+                }
+            });
+            assert_eq!(result.is_ok(), accepted, "{mode}, {host}, trust={trust}");
+            drop(result);
+            assert_eq!(server.join().unwrap(), accepted);
+        }
+    }
+
+    #[test]
+    fn postgres_plaintext_requires_a_mode_that_allows_it() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        for (mode, accepted) in [("disable", true), ("prefer", true), ("require", false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                if mode != "disable" {
+                    let mut request = [0; 8];
+                    stream.read_exact(&mut request).unwrap();
+                    assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
+                    stream.write_all(b"N").unwrap();
+                }
+                complete_postgres_startup(stream)
+            });
+
+            let config: postgres::Config =
+                format!("host=127.0.0.1 port={port} user=fixture sslmode={mode} connect_timeout=5")
+                    .parse()
+                    .unwrap();
+            let result = connect_postgres(&config, || {
+                assert_ne!(mode, "disable", "plaintext must not load TLS roots");
+                RootCertStore::empty()
+            });
+            assert_eq!(result.is_ok(), accepted, "{mode}");
+            drop(result);
+            assert_eq!(server.join().unwrap(), accepted);
+        }
+    }
+
     fn postgres_test_url() -> String {
         std::env::var("ZEROCLAW_TEST_POSTGRES_URL")
             .expect("set ZEROCLAW_TEST_POSTGRES_URL to run ignored PostgreSQL tests")
@@ -1089,7 +1275,8 @@ mod tests {
     impl TestSchema {
         fn create(database_url: &str, purpose: &str) -> Self {
             let name = format!("zc_mem_{purpose}_{}", std::process::id());
-            let mut admin = Client::connect(database_url, NoTls).unwrap();
+            let mut admin =
+                connect_postgres(&database_url.parse().unwrap(), postgres_root_store).unwrap();
             admin
                 .batch_execute(&format!(
                     "DROP SCHEMA IF EXISTS {0} CASCADE; CREATE SCHEMA {0}",
