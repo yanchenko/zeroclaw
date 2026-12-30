@@ -686,3 +686,50 @@ impl VoiceTransport {
         self.sealed = true;
     }
 }
+
+#[cfg(test)]
+mod outgoing_tests {
+    use super::*;
+    fn outgoing_header(local: i32, unique: i64, state: &str) -> CallHeader {
+        let value = serde_json::json!({
+            "call": {
+                "@type": "call",
+                "id": local,
+                "unique_id": unique.to_string(),
+                "user_id": 42,
+                "is_outgoing": true,
+                "is_video": false,
+                "state": { "@type": state }
+            }
+        });
+        serde_json::from_value::<CallHeaderEnvelope>(value)
+            .unwrap()
+            .call
+    }
+
+    #[test]
+    fn outgoing_early_metadata_binds_only_exact_local_receipt_and_never_replays_ready() {
+        let mut early = EarlyOutgoingMetadata::default();
+        early
+            .observe(outgoing_header(7, 0, "callStatePending"))
+            .unwrap();
+        early
+            .observe(outgoing_header(7, -9, "callStateExchangingKeys"))
+            .unwrap();
+        assert!(early.take_for(8).unwrap().is_none());
+
+        early
+            .observe(outgoing_header(7, 0, "callStatePending"))
+            .unwrap();
+        early
+            .observe(outgoing_header(7, -9, "callStateExchangingKeys"))
+            .unwrap();
+        let exact = early.take_for(7).unwrap().unwrap();
+        assert_eq!((exact.id, exact.unique_id.0), (7, -9));
+
+        early
+            .observe(outgoing_header(8, -10, "callStateReady"))
+            .unwrap();
+        assert!(early.take_for(8).is_err());
+    }
+}

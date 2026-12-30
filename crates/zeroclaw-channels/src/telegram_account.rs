@@ -2248,4 +2248,134 @@ mod tests {
         assert!(channel.begin_native_call_observation(epoch).await.is_err());
         channel.close().await.unwrap();
     }
+    #[tokio::test]
+    async fn account_outgoing_call_reserves_before_create_and_binds_only_once() {
+        use std::sync::Arc;
+        let dir = private_test_dir();
+        let (channel, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let channel = Arc::new(channel);
+        let ticket = channel.begin_authorization().await.unwrap();
+        let identity = channel
+            .verify_native_identity(
+                ticket,
+                VerifiedIdentity {
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    ordinary_private: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(channel.prepare_native_outgoing_call().await.is_err());
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        // A prepared local ticket excludes incoming offers; neither has native I/O yet.
+        let declined = channel.prepare_native_outgoing_call().await.unwrap();
+        let observed = channel.begin_native_call_observation(identity).await.unwrap();
+        assert!(channel.record_native_incoming_call(observed, 42, 91, -19).await.is_err());
+        channel
+            .decline_native_outgoing_call(declined)
+            .await
+            .unwrap();
+        assert!(
+            channel
+                .take_native_outgoing_call(identity)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let approved = channel.prepare_native_outgoing_call().await.unwrap();
+        channel
+            .approve_native_outgoing_call(approved)
+            .await
+            .unwrap();
+        let create = channel
+            .take_native_outgoing_call(identity)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(create.peer_id(), 42);
+        assert!(
+            channel
+                .take_native_outgoing_call(identity)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let old = create.authority();
+        let cancel = create.cancellation();
+        assert!(channel.check_native_call(identity, old).await.is_ok());
+        assert!(channel.prepare_native_outgoing_call().await.is_err());
+
+        let bound = {
+            let channel = channel.clone();
+            std::thread::spawn(move || {
+                assert!(
+                    channel
+                        .bind_native_outgoing_call_now(
+                            identity,
+                            &create,
+                            42,
+                            7,
+                            0,
+                            create.deadline()
+                        )
+                        .is_err()
+                );
+                assert!(
+                    channel
+                        .bind_native_outgoing_call_now(
+                            identity,
+                            &create,
+                            43,
+                            7,
+                            -9,
+                            create.deadline()
+                        )
+                        .is_err()
+                );
+                let bound = channel
+                    .bind_native_outgoing_call_now(identity, &create, 42, 7, -9, create.deadline())
+                    .unwrap();
+                assert!(
+                    channel
+                        .bind_native_outgoing_call_now(
+                            identity,
+                            &create,
+                            42,
+                            8,
+                            -10,
+                            create.deadline()
+                        )
+                        .is_err()
+                );
+                bound
+            })
+            .join()
+            .unwrap()
+        };
+        assert!(bound.outgoing());
+        assert!(bound.generation() > 0);
+        assert_eq!((bound.call_id(), bound.unique_id()), (7, -9));
+        assert!(channel.check_native_call(identity, old).await.is_err());
+        assert!(
+            channel
+                .check_native_call(identity, bound.authority())
+                .await
+                .is_ok()
+        );
+        assert!(!cancel.is_cancelled());
+        channel.revoke_native_voice_consent().await.unwrap();
+        assert!(cancel.is_cancelled() && bound.cancellation().is_cancelled());
+        assert!(
+            channel
+                .check_native_call(identity, bound.authority())
+                .await
+                .is_err()
+        );
+        channel.close().await.unwrap();
+    }
+
+
 }
