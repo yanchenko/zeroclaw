@@ -4047,6 +4047,109 @@ mod tests {
         drop(ownership);
     }
 
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn verified_managed_channel_candidate_runs_native_only_generation() {
+        let _broadcast_guard = hold_broadcast_hooks().await;
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.channels.telegram_account.insert(
+            "private".into(),
+            zeroclaw_config::schema::TelegramAccountConfig {
+                enabled: true,
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+                api_id: 1,
+                native_library: "/trusted/libtdjson.so".into(),
+                state_directory: tmp.path().join("account").display().to_string(),
+                web_vault: Some("encrypted_file".into()),
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "owner".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                channels: vec![zeroclaw_config::providers::ChannelRef::new(
+                    "telegram_account.private",
+                )],
+                ..Default::default()
+            },
+        );
+        assert!(
+            config
+                .telegram_account_web_profile("private", "owner")
+                .is_ok()
+        );
+        assert!(!has_supervised_channels(&config));
+        let authority = crate::LiveConfigAuthority::new_owned(config).unwrap();
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (reload_tx, reload_rx) = tokio::sync::oneshot::channel();
+        let reload_rx = std::sync::Arc::new(parking_lot::Mutex::new(Some(reload_rx)));
+        let mut registry = DaemonRegistry::new();
+        // The trusted root composition has checked a protected activation
+        // candidate; the injected starter stands in for the native transport.
+        registry.register_channels_with_managed_candidate(
+            Box::new(move |authority, cancel| {
+                let started_tx = started_tx.clone();
+                Box::pin(async move {
+                    let config = authority.snapshot_config();
+                    assert!(
+                        config
+                            .telegram_account_web_profile("private", "owner")
+                            .is_ok()
+                    );
+                    started_tx.send(()).unwrap();
+                    cancel.cancelled().await;
+                    Ok(())
+                })
+            }),
+            true,
+        );
+        registry.register_gateway(Box::new(
+            move |_host,
+                  _port,
+                  _config,
+                  _authority,
+                  _events,
+                  controls,
+                  _tui,
+                  _pairing,
+                  _gateway_sessions,
+                  _ready| {
+                let reload_rx = reload_rx.lock().take().unwrap();
+                Box::pin(async move {
+                    reload_rx.await.unwrap();
+                    controls.unwrap().reload_tx.send(true).unwrap();
+                    std::future::pending::<Result<()>>().await
+                })
+            },
+        ));
+        let daemon = zeroclaw_spawn::spawn!(run_with_authority(
+            authority,
+            "127.0.0.1".to_string(),
+            0,
+            registry,
+            false,
+            false,
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        reload_tx.send(()).unwrap();
+        let (exit, ownership) = tokio::time::timeout(Duration::from_secs(5), daemon)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit, DaemonExit::Reload);
+        drop(ownership);
+    }
+
     fn test_config(tmp: &TempDir) -> Config {
         let config = Config {
             data_dir: tmp.path().join("data"),
