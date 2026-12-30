@@ -27,5 +27,6 @@ tempfile = { version = "3.26", optional = true }
 zeroclaw-api = { workspace = true, optional = true }
 
 [dev-dependencies]
+wiremock = "0.6"
 serde_json = "1.0"
 zeroclaw-spawn.workspace = true
