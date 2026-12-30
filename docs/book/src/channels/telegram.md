@@ -178,6 +178,15 @@ message so the marker grammar behaves the same on every channel. A message
 whose text is longer than the Bot API's 1024-character caption limit also
 keeps the text in its own message.
 
+### Incoming stickers
+
+Regular static, animated (TGS), and video (WebM) stickers become a short
+text description of the format and associated emoji, if supplied. This
+does not describe the artwork itself. ZeroClaw does not download the
+sticker, its thumbnail, or its premium animation, or treat it as a GIF.
+The existing sender, chat, topic, and group mention rules apply. Mask and
+custom-emoji sticker types are not processed as regular stickers.
+
 ### Voice-note transcripts
 
 When `[transcription]` is enabled, ZeroClaw transcribes eligible Telegram voice notes and audio file messages and passes the text to the agent as `[Voice] ...`. In an active turn, the sender does not see that text by default, so a misheard word only shows up in the agent's answer.
