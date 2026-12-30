@@ -16434,8 +16434,10 @@ version = "0.9.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "qrcode",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tdlib-native",
  "tempfile",
  "tgcalls-native",

@@ -5,6 +5,8 @@
 
 mod authenticated_bootstrap;
 mod call_wire;
+#[cfg(feature = "web-onboarding")]
+mod enrollment;
 mod identity;
 mod native_host;
 mod native_owner;
@@ -15,8 +17,12 @@ mod submission;
 mod tgcalls_engine;
 mod voice_call;
 
-pub use authenticated_bootstrap::ExistingSessionParameters;
+#[cfg(feature = "web-onboarding")]
+pub use authenticated_bootstrap::QrMatrix;
+pub use authenticated_bootstrap::{ExistingSessionParameters, LoginPrompt, LoginPromptKind};
 pub use call_wire::{VoiceReady, VoiceServer};
+#[cfg(feature = "web-onboarding")]
+pub use enrollment::{DiscoveredEnrollment, discover_local_enrollment};
 pub use native_host::{NativeAccountHost, NativeHostControl};
 pub use native_owner::ShutdownStatus;
 #[cfg(feature = "native-calls")]
