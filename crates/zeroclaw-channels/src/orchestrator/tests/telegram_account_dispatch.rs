@@ -912,6 +912,8 @@ struct DocumentModelProvider {
     native_tools: bool,
     reference: String,
     calls: StdMutex<Vec<Vec<(String, String)>>>,
+    block_after_read: bool,
+    read_started: tokio::sync::Notify,
 }
 #[cfg(feature = "channel-telegram-account")]
 #[async_trait::async_trait]
@@ -948,6 +950,18 @@ impl ModelProvider for DocumentModelProvider {
         {
             return verdict;
         }
+        if request
+            .messages
+            .iter()
+            .any(|m| m.content.contains("ordinary after document"))
+        {
+            return Ok(zeroclaw_providers::ChatResponse {
+                text: Some("ordinary answer".into()),
+                tool_calls: vec![],
+                usage: None,
+                reasoning_content: None,
+            });
+        }
         let snapshot = request
             .messages
             .iter()
@@ -982,6 +996,16 @@ impl ModelProvider for DocumentModelProvider {
                 reasoning_content: None,
             })
         } else {
+            if self.block_after_read {
+                assert!(
+                    request
+                        .messages
+                        .iter()
+                        .any(|m| m.content.contains("private document fixture bytes"))
+                );
+                self.read_started.notify_one();
+                return std::future::pending().await;
+            }
             Ok(zeroclaw_providers::ChatResponse {
                 text: Some("read successfully".into()),
                 tool_calls: vec![],
@@ -1008,12 +1032,14 @@ impl ::zeroclaw_api::attribution::Attributable for DocumentModelProvider {
 #[cfg(feature = "channel-telegram-account")]
 #[tokio::test]
 async fn telegram_account_document_requires_selected_native_reader_and_exact_path() {
-    for (native_tools, reader, deny_path, revoke) in [
-        (true, true, false, false),
-        (false, true, false, false),
-        (true, false, false, false),
-        (true, true, true, false),
-        (true, true, false, true),
+    for (native_tools, reader, deny_path, revoke, retire_after_read) in [
+        (true, true, false, false, None),
+        (false, true, false, false, None),
+        (true, false, false, false, None),
+        (true, true, true, false, None),
+        (true, true, false, true, None),
+        (true, true, false, false, Some(false)), // revoke Chat after successful read
+        (true, true, false, false, Some(true)),  // delete exact document after successful read
     ] {
         let dir = crate::telegram_account::private_test_dir();
         let workspace = dir.path().join("workspace");
@@ -1035,6 +1061,8 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
             native_tools,
             reference: reference.clone(),
             calls: StdMutex::new(Vec::new()),
+            block_after_read: retire_after_read.is_some(),
+            read_started: tokio::sync::Notify::new(),
         });
         let mut ctx = context_with_provider(
             f.clone(),
@@ -1043,7 +1071,9 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
             provider.clone(),
         )
         .await;
+        let bot = Arc::new(TelegramRecordingChannel::default());
         let inner = Arc::get_mut(&mut ctx).unwrap();
+        Arc::make_mut(&mut inner.channels_by_name).insert("telegram".into(), bot.clone());
         let security = Arc::new(SecurityPolicy {
             workspace_dir: workspace.clone(),
             autonomy: AutonomyLevel::Full,
@@ -1091,6 +1121,29 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
             .media_candidate(7, "read this file", descriptor)
             .await
             .unwrap();
+        let mut ordinary = msg.clone();
+        ordinary.id = "ordinary-document".into();
+        ordinary.content = "ordinary after document".into();
+        ordinary.channel = "telegram".into();
+        ordinary.channel_alias = None;
+        ordinary.sender = "bot-owner".into();
+        ordinary.reply_target = "bot-owner".into();
+        let agent = ctx.agent_alias.to_string();
+        let router = AgentRouter::multi(
+            HashMap::from([(agent.clone(), ctx)]),
+            HashMap::from([
+                (format!("{KIND}.{ALIAS}"), agent.clone()),
+                ("telegram".into(), agent),
+            ]),
+            None,
+            None,
+            None,
+        );
+        let generation = CancellationToken::new();
+        let (tx, inbound) = tokio::sync::mpsc::channel(2);
+        tx.send(msg).await.unwrap();
+        let dispatch =
+            run_message_dispatch_loop_until_cancelled(inbound, router, 2, generation.clone());
         let mut rx = f.take_native_media_receiver().await.unwrap();
         if native_tools && reader {
             let native = async {
@@ -1108,12 +1161,40 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
                     f.complete_native_media(f.epoch, claim, data.clone())
                         .await
                         .unwrap();
+                    if let Some(delete) = retire_after_read {
+                        provider.read_started.notified().await;
+                        if delete {
+                            f.retire_deleted_native_media(f.epoch, 42, vec![7])
+                                .await
+                                .unwrap();
+                        } else {
+                            f.revoke().await;
+                        }
+                        tx.send(ordinary).await.unwrap();
+                    }
                 }
+                drop(tx);
             };
-            tokio::join!(dispatch(ctx.clone(), vec![msg]), native);
+            tokio::time::timeout(Duration::from_secs(6), async {
+                tokio::join!(dispatch, native);
+            })
+            .await
+            .unwrap();
         } else {
-            dispatch(ctx.clone(), vec![msg]).await;
+            drop(tx);
+            dispatch.await;
             assert!(rx.try_recv().is_err());
+        }
+        if retire_after_read.is_some() {
+            assert!(!generation.is_cancelled());
+            assert_eq!(f.sent_count(), 0);
+            assert!(
+                bot.sent_messages
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|s| s.contains("ordinary answer"))
+            );
         }
         let allowed = native_tools && reader && !deny_path && !revoke;
         assert_eq!(workspace.join(&reference).exists(), allowed);
@@ -1289,6 +1370,7 @@ async fn telegram_account_delete_retires_only_matching_pending_photo() {
     let dir = crate::telegram_account::private_test_dir();
     let f =
         Arc::new(AccountFixture::open_with_photos(&dir.path().join("receipts.sqlite"), true).await);
+    let _ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
     let descriptor = DeferredMediaDescriptor::photo(7, 128, 128, 1, 1).unwrap();
     let deleted = f.photo_candidate(7, "deleted", descriptor).await.unwrap();
     let other = f
