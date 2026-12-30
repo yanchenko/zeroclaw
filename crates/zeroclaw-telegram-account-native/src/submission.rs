@@ -216,6 +216,32 @@ impl PreparedSend {
             outcome: None,
         })
     }
+    /// Format only the one pending final text request. Document captions and
+    /// voice notes remain exactly as already authorized; no parser call.
+    pub(super) fn apply_telegram_formatting(
+        &mut self,
+        parse: impl FnOnce(String) -> Option<FormattedText>,
+    ) {
+        let Some(InputMessageContent::InputMessageText { text, .. }) = self
+            .request
+            .as_mut()
+            .and_then(|request| request.input_message_content.as_deref_mut())
+        else {
+            return;
+        };
+        let Some(FormattedText::FormattedText {
+            text: original,
+            entities,
+        }) = text.as_deref()
+        else {
+            return;
+        };
+        if entities.is_empty()
+            && let Some(formatted) = super::telegram_formatting::format_owner_text(original, parse)
+        {
+            *text = Some(Box::new(formatted));
+        }
+    }
     pub(super) fn media_kind(&self) -> Option<OutboundMediaKind> {
         self.claim.media_kind()
     }

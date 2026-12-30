@@ -10,6 +10,7 @@ mod native_owner;
 mod selective;
 mod send_meta;
 mod submission;
+mod telegram_formatting;
 
 pub use authenticated_bootstrap::ExistingSessionParameters;
 pub use native_host::{NativeAccountHost, NativeHostControl};
