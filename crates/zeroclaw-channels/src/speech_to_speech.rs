@@ -1187,6 +1187,13 @@ impl SpeechToSpeechChannel {
         C: FnOnce(CancellationToken) -> F,
         F: Future<Output = Result<OwnedVoiceSession>>,
     {
+        // Declare before the attachment/provider so they seal this exact
+        // generation before the final aggregate can enter the log writer.
+        let mut flow = media::VoiceFlowMeter::new("owned_broker", [
+            "capture_20ms_frames", "capture_signal_frames", "capture_expired_before_send",
+            "capture_written", "capture_dropped_before_write", "output_chunks",
+            "output_signal_chunks", "consult_offers",
+        ]);
         let (tx, attachment) = self.reserve_owned_media(&media)?;
         let stop = media.stop.clone();
         let mut provider = tokio::select! {
@@ -1282,6 +1289,7 @@ impl SpeechToSpeechChannel {
                             stage("provider_ready");
                         }
                         Some(OwnedVoiceEvent::Consult { id, prompt }) if ready => {
+                            flow.inc(7);
                             anyhow::ensure!(!id.is_empty() && id.len() <= 512 && !prompt.trim().is_empty() && prompt.len() <= 16_384, "invalid media delegation");
                             anyhow::ensure!(seen.len() < MAX_DELEGATIONS && seen.insert(id.clone()), "duplicate or excessive media delegation");
                             let msg = self.consult_message(&attachment.id, &prompt);
@@ -1304,6 +1312,7 @@ impl SpeechToSpeechChannel {
                         }
                         Some(OwnedVoiceEvent::Audio(samples)) if ready => {
                             if !interrupted {
+                                flow.pcm(5, 6, &samples);
                                 media.output(&samples).map_err(|error| {
                                     stage("playback_queue_rejected");
                                     error
@@ -1329,7 +1338,11 @@ impl SpeechToSpeechChannel {
                 _ = tokio::time::sleep_until(idle) => { stage("idle_timeout"); anyhow::bail!("media provider idle timeout"); }
                 frame = media.capture.recv(), if ready => {
                     let Some((expires, samples)) = frame else { stage("capture_closed"); return Ok(()); };
-                    if std::time::Instant::now() >= expires { continue; }
+                    flow.pcm(0, 1, &samples);
+                    if std::time::Instant::now() >= expires {
+                        flow.inc(2);
+                        continue;
+                    }
                     tokio::select! {
                         biased;
                         _ = stop.cancelled() => { stage("capture_media_revoked"); return Ok(()); }
@@ -1340,7 +1353,8 @@ impl SpeechToSpeechChannel {
                         // before it can report a proved unoffered frame.
                         result = provider.control.send_capture(samples, expires) => {
                             match result {
-                                Ok(CaptureWriteOutcome::Written | CaptureWriteOutcome::DroppedBeforeWrite) => (),
+                                Ok(CaptureWriteOutcome::Written) => flow.inc(3),
+                                Ok(CaptureWriteOutcome::DroppedBeforeWrite) => flow.inc(4),
                                 Err(error) => {
                                     stage("capture_write_failed");
                                     return Err(error);

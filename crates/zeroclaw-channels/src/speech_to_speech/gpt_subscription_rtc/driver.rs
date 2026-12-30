@@ -6,6 +6,7 @@
 
 use super::{CaptureAdmission, PeerEvent, SubscriptionPeer};
 use crate::speech_to_speech::{
+    media::{VoiceFlowMeter, pcm_signal_present},
     owned_provider::{CaptureWriteOutcome, OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession},
     voice_wire_json::parse_unique,
 };
@@ -97,21 +98,34 @@ enum UserTurn {
 }
 
 #[derive(Default)]
-struct Protocol {
+struct Protocol<'a> {
     session: Option<String>,
     seen_items: HashSet<String>,
     pending_user: String,
     user_turn: UserTurn,
     active: Option<String>,
+    flow: Option<&'a mut VoiceFlowMeter<12>>,
 }
 
-impl Protocol {
+impl Protocol<'_> {
     fn data(&mut self, raw: &str) -> Result<Option<OwnedVoiceEvent>> {
         let value = parse_unique(raw.as_bytes()).map_err(|_| {
             note("protocol", "invalid_json", "unknown");
             anyhow::Error::msg("invalid voice event")
         })?;
         let kind = event_kind(&value);
+        if let Some(flow) = self.flow.as_mut() {
+            match kind {
+                "input_transcript" => flow.inc(5),
+                "output_transcript" => flow.inc(6),
+                "turn_done" if value["turn"]["role"] == "user" => flow.inc(7),
+                "turn_done" if value["turn"]["role"] == "assistant" => flow.inc(8),
+                "delegation_created" => flow.inc(9),
+                "output_audio_delta" => flow.inc(10),
+                "unknown" | "missing" => flow.inc(11),
+                _ => {}
+            }
+        }
         let result = self.data_event(&value);
         match &result {
             Err(error) => note("protocol_rejected", error_class(error), kind),
@@ -444,8 +458,19 @@ pub(super) fn start(peer: SubscriptionPeer, generation: CancellationToken) -> Ow
     tokio::spawn({
         let generation = generation.clone();
         async move {
+            // Keep telemetry outside the real-time driver. Its aggregate
+            // is dropped only after the peer and generation have stopped.
+            let mut flow = VoiceFlowMeter::new("gpt_rtc_driver", [
+                "rtp_out_20ms_written", "rtp_out_signal_frames", "capture_dropped_before_write",
+                "rtp_in_decoded_chunks", "rtp_in_signal_chunks", "observed_input_transcript_events",
+                "observed_output_transcript_events", "observed_user_turn_done_events",
+                "observed_assistant_turn_done_events", "observed_delegation_events",
+                "observed_output_audio_delta_events", "observed_unknown_control_events",
+            ]);
             let _seal = generation.clone().drop_guard();
-            let result = drive(peer, input, events, generation).await;
+            let result = drive(peer, input, events, generation.clone(), &mut flow).await;
+            generation.cancel();
+            drop(flow);
             match &result {
                 Ok(()) => note("driver_exit", "cancelled_or_consumer_closed", "none"),
                 Err(error) => note("driver_exit", error_class(error), "none"),
@@ -467,8 +492,12 @@ async fn drive(
     mut input: mpsc::Receiver<Command>,
     events: mpsc::Sender<OwnedVoiceEvent>,
     stop: CancellationToken,
+    flow: &mut VoiceFlowMeter<12>,
 ) -> Result<()> {
-    let mut protocol = Protocol::default();
+    let mut protocol = Protocol {
+        flow: Some(flow),
+        ..Default::default()
+    };
     let ready_until = tokio::time::Instant::now() + READY_TIMEOUT;
     loop {
         tokio::select! {
@@ -479,9 +508,12 @@ async fn drive(
                 if stop.is_cancelled() { return Ok(()); }
                 let event = match event {
                     Some(PeerEvent::Data(raw)) => protocol.data(&raw)?,
-                    Some(PeerEvent::Audio { samples, .. }) if protocol.session.is_some() =>
-                        Some(OwnedVoiceEvent::Audio(samples)),
-                    Some(PeerEvent::Audio { .. }) => None,
+                    Some(PeerEvent::Audio { samples, .. }) => {
+                        if let Some(flow) = protocol.flow.as_mut() {
+                            flow.pcm(3, 4, &samples);
+                        }
+                        protocol.session.is_some().then_some(OwnedVoiceEvent::Audio(samples))
+                    }
                     None => anyhow::bail!("voice peer closed"),
                 };
                 if let Some(event) = event {
@@ -497,10 +529,15 @@ async fn drive(
                     Payload::Audio { admission, .. } => Some(admission.clone()),
                     Payload::Reply { .. } => None,
                 };
+                let capture_signal = match &command.payload {
+                    Payload::Audio { frame, .. } => Some(pcm_signal_present(frame)),
+                    Payload::Reply { .. } => None,
+                };
                 if let Some(admission) = &admission
                     && (Instant::now() >= command.deadline || admission.is_dropped())
                     && admission.drop_before_write()
                 {
+                    if let Some(flow) = protocol.flow.as_mut() { flow.inc(2); }
                     let _ = command.written.send(Ok(CaptureWriteOutcome::DroppedBeforeWrite));
                     continue;
                 }
@@ -538,6 +575,16 @@ async fn drive(
                 };
                 if let Err(error) = &result {
                     note("command_write", error_class(error), kind);
+                }
+                if let (Some(signal), Some(flow)) = (capture_signal, protocol.flow.as_mut()) {
+                    match &result {
+                        Ok(CaptureWriteOutcome::Written) => {
+                            flow.inc(0);
+                            if signal { flow.inc(1); }
+                        }
+                        Ok(CaptureWriteOutcome::DroppedBeforeWrite) => flow.inc(2),
+                        Err(_) => {}
+                    }
                 }
                 let success = result.is_ok();
                 let _ = command.written.send(result);

@@ -13,7 +13,7 @@ use zeroclaw_channels::{
     speech_to_speech::{
         SpeechToSpeechChannel, build_broker_setup,
         media::{
-            admitted_call_media,
+            VoiceFlowMeter, admitted_call_media,
             pcm48k::{CaptureDisposition, NativePlayback48k, Pcm48kBridge, PlaybackConsumption},
         },
         resolve_persona,
@@ -169,6 +169,7 @@ where
             capture_sequence: None,
             tx_progress: TxProgress::default(),
             pending_consumption: None,
+            flow: native_flow_meter(),
             stopped: false,
         }))
     })
@@ -178,10 +179,30 @@ where
 struct RegisteredBrokerPort {
     bridge: Pcm48kBridge,
     tracked: bool,
+    flow: VoiceFlowMeter<6>,
+}
+impl RegisteredBrokerPort {
+    fn new(bridge: Pcm48kBridge, tracked: bool) -> Self {
+        Self {
+            bridge, tracked,
+            flow: VoiceFlowMeter::new("native_capture_bridge", [
+                "input_10ms_frames", "input_signal_frames", "buffered_halves",
+                "submitted_20ms_pairs", "dropped", "closed",
+            ]),
+        }
+    }
 }
 impl VoiceMediaPort for RegisteredBrokerPort {
     fn capture_remote(&mut self, tick: u64, frame: PcmFrame, deadline: Instant) -> Result<()> {
-        match self.bridge.capture_remote(tick, frame, deadline) {
+        self.flow.pcm(0, 1, &frame);
+        let disposition = self.bridge.capture_remote(tick, frame, deadline);
+        self.flow.inc(match disposition {
+            CaptureDisposition::Buffered => 2,
+            CaptureDisposition::Submitted => 3,
+            CaptureDisposition::Dropped => 4,
+            CaptureDisposition::Closed => 5,
+        });
+        match disposition {
             CaptureDisposition::Closed => anyhow::bail!("owned speech media closed"),
             // A stale/full capture is dropped, never retried or restamped.
             CaptureDisposition::Buffered
@@ -286,10 +307,7 @@ pub(super) fn registered_gemini_voice(
                         .await;
                 });
             }
-            Ok(Box::new(RegisteredBrokerPort {
-                bridge: Pcm48kBridge::new(endpoint),
-                tracked: false,
-            }))
+            Ok(Box::new(RegisteredBrokerPort::new(Pcm48kBridge::new(endpoint), false)))
         },
     )
 }
@@ -365,10 +383,7 @@ pub(super) fn registered_grok_voice(
                         .await;
                 });
             }
-            Ok(Box::new(RegisteredBrokerPort {
-                bridge: Pcm48kBridge::new_tracked(endpoint),
-                tracked: true,
-            }))
+            Ok(Box::new(RegisteredBrokerPort::new(Pcm48kBridge::new_tracked(endpoint), true)))
         },
     )
 }
@@ -429,10 +444,7 @@ where
                         .await;
                 });
             }
-            Ok(Box::new(RegisteredBrokerPort {
-                bridge: Pcm48kBridge::new_tracked(endpoint),
-                tracked: true,
-            }))
+            Ok(Box::new(RegisteredBrokerPort::new(Pcm48kBridge::new_tracked(endpoint), true)))
         },
     )
     .with_offer_readiness(move || available.load(Ordering::Acquire))
@@ -464,6 +476,14 @@ impl TxProgress {
     }
 }
 
+fn native_flow_meter() -> VoiceFlowMeter<8> {
+    VoiceFlowMeter::new("telegram_native", [
+        "capture_10ms_frames", "capture_signal_frames", "capture_expired",
+        "capture_sequence_gaps", "tracked_playback_10ms_enqueued",
+        "tracked_playback_signal_frames", "tracked_native_accepted", "tracked_native_consumed_observed",
+    ])
+}
+
 struct TgCallsEngine {
     call: Call,
     port: Box<dyn VoiceMediaPort>,
@@ -476,6 +496,7 @@ struct TgCallsEngine {
     capture_sequence: Option<u64>,
     tx_progress: TxProgress,
     pending_consumption: Option<(NonZeroU64, PlaybackConsumption)>,
+    flow: VoiceFlowMeter<8>,
     stopped: bool,
 }
 impl TgCallsEngine {
@@ -526,6 +547,7 @@ impl TgCallsEngine {
         self.check()?;
         let consumed = native_operation("tx_consumed_sequence", self.call.tx_consumed_sequence())?;
         media_operation("tx_progress_observe", self.tx_progress.observe(consumed))?;
+        self.flow.set(7, consumed);
         if self
             .pending_consumption
             .as_ref()
@@ -578,6 +600,8 @@ impl TgCallsEngine {
         }
         let native_sequence = native_operation("push_pcm_tracked", pushed)?;
         let sequence = media_operation("tx_progress_accept", self.tx_progress.accept(native_sequence))?;
+        self.flow.pcm(4, 5, &frame.samples);
+        self.flow.set(6, self.tx_progress.accepted);
         if let Some(receipt) = frame.mark_enqueued(sequence) {
             ensure!(
                 self.pending_consumption.is_none(),
@@ -638,6 +662,7 @@ impl VoiceEngine for TgCallsEngine {
         self.check()?;
         let pop_started = Instant::now();
         if let Some(capture) = native_operation("pop_pcm_fresh", self.call.pop_pcm_fresh(CAPTURE_FRESHNESS))? {
+            self.flow.pcm(0, 1, &capture.frame);
             ensure!(
                 capture.sequence != 0
                     && self
@@ -650,6 +675,7 @@ impl VoiceEngine for TgCallsEngine {
                 .is_some_and(|previous| previous.checked_add(1) != Some(capture.sequence));
             self.capture_sequence = Some(capture.sequence);
             if discontinuity {
+                self.flow.inc(3);
                 // Native overflow/stale discard gaps cannot be paired as
                 // consecutive source frames by the local resampler.
                 self.port.reset_capture();
@@ -659,6 +685,7 @@ impl VoiceEngine for TgCallsEngine {
             if Instant::now() < deadline {
                 media_operation("capture_remote", self.port.capture_remote(self.tick, capture.frame, deadline))?;
             } else {
+                self.flow.inc(2);
                 // Include elapsed FFI and handoff time, never re-stamp at pop.
                 self.port.reset_capture();
             }
@@ -785,13 +812,12 @@ mod tests {
             let key = [17u8;256];
             let call = TgCallsEngine::create_call(VoiceReady::local_fixture(key), &lease)?;
             let mut engine = TgCallsEngine {
-                call, port: Box::new(RegisteredBrokerPort {
-                    bridge: Pcm48kBridge::new_tracked(endpoint), tracked: true,
-                }),
+                call, port: Box::new(RegisteredBrokerPort::new(Pcm48kBridge::new_tracked(endpoint), true)),
                 cancel: lease.cancellation(), next: Instant::now(),
                 initial_deadline: Instant::now() + NATIVE_INITIAL_CONNECT_TIMEOUT,
                 media_started: false, tick: 0, epoch: None, capture_sequence: None,
-                tx_progress: TxProgress::default(), pending_consumption: None, stopped: false,
+                tx_progress: TxProgress::default(), pending_consumption: None,
+                flow: native_flow_meter(), stopped: false,
             };
             // The actual reference engine emits Reconnecting before the
             // first ICE negotiation; prove this before relaying remote SDP.
