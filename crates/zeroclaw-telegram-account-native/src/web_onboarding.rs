@@ -198,8 +198,9 @@ fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
             } else {
                 "libtdjson.so"
             }),
-    }
-    .canonicalize()?;
+    };
+    ensure!(library.is_absolute(), "Telegram native library path must be absolute");
+    let library = library.canonicalize()?;
     let digest = digest_library(&library)?;
     let requested_state = match profile.filter(|p| !p.state_directory.is_empty()) {
         Some(profile) => PathBuf::from(&profile.state_directory),
@@ -740,8 +741,9 @@ impl WebAccountController {
                 d.operator == operator && d.setup_id == setup_id && !d.cancel.is_cancelled()
             })
             .ok_or_else(|| anyhow::Error::msg("Telegram setup no longer active"))?;
-        let current = plan(config, &draft.plan.preview.alias, &draft.plan.preview.agent)?;
-        if !draft.plan.same_binding(&current) {
+        if !plan(config, &draft.plan.preview.alias, &draft.plan.preview.agent)
+            .is_ok_and(|current| draft.plan.same_binding(&current))
+        {
             draft.cancel.cancel();
             anyhow::bail!("Telegram setup configuration changed during login");
         }
@@ -790,15 +792,13 @@ impl WebAccountController {
             .record
             .as_mut()
             .ok_or_else(|| anyhow::Error::msg("Telegram setup record absent"))?;
-        let current = plan(config, &record.scope.alias, &record.scope.agent)?;
-        ensure!(
-            draft.plan.same_binding(&current),
-            "Telegram setup configuration changed during login"
-        );
-        ensure!(
-            operator_still_allowed(config, operator),
-            "Telegram setup operator unavailable"
-        );
+        if !plan(config, &record.scope.alias, &record.scope.agent)
+            .is_ok_and(|current| draft.plan.same_binding(&current))
+            || !operator_still_allowed(config, operator)
+        {
+            draft.cancel.cancel();
+            anyhow::bail!("Telegram setup scope or operator changed during login");
+        }
         ensure!(
             digest_library(&record.scope.native_library)? == record.scope.native_digest,
             "Telegram native trust changed"
@@ -1241,6 +1241,27 @@ mod tests {
         cfg.data_dir = root.clone();
         cfg.gateway.require_pairing = true;
         cfg.gateway.paired_tokens = vec!["synthetic paired token".into()];
+        cfg.gateway.paired_token_users.insert(
+            zeroclaw_config::pairing::PairingGuard::token_hash("synthetic other paired token"),
+            "other-operator".into(),
+        );
+        cfg.users.insert(
+            "other-operator".into(),
+            zeroclaw_config::schema::UserConfig {
+                principal_id: None,
+                uid: Some(1001),
+                password_hash: None,
+                permission_profiles: vec!["fixture-admin".into()],
+            },
+        );
+        cfg.permission_profiles.insert(
+            "fixture-admin".into(),
+            zeroclaw_config::schema::PermissionProfileConfig {
+                admin: true,
+                ..Default::default()
+            },
+        );
+        assert!(operator_still_allowed(&cfg, "other-operator"));
         cfg.agents.insert(
             "agent".into(),
             AliasedAgentConfig::default(),
@@ -1370,7 +1391,7 @@ mod tests {
         let mut pending = PendingCredentials {
             alias: "private".into(),
             agent: "agent".into(),
-            operator: "different-operator".into(),
+            operator: "other-operator".into(),
             voice_provider: None,
             api_id: 1,
             generation: 1,
