@@ -2978,6 +2978,32 @@ impl Channel for TelegramAccountChannel {
     fn requires_individual_ingress(&self) -> bool {
         true
     }
+    // The generic send/ask/choice APIs cannot carry this account's bound
+    // receipt. This does not describe the separate send_final contract.
+    fn supports_outbound_send(&self) -> bool {
+        false
+    }
+    fn supports_free_form_ask(&self) -> bool {
+        false
+    }
+    async fn request_choice(
+        &self,
+        _question: &str,
+        _choices: &[String],
+        _timeout: Duration,
+    ) -> Result<Option<String>> {
+        anyhow::bail!("account interactive choices unsupported")
+    }
+    async fn request_multi_choice(
+        &self,
+        _question: &str,
+        _choices: &[String],
+        _min_items: usize,
+        _max_items: usize,
+        _timeout: Duration,
+    ) -> Result<Option<Vec<String>>> {
+        anyhow::bail!("account interactive choices unsupported")
+    }
     /// The only supported ordinary-account route is a verified human private
     /// chat, for which TDLib does not permit native polls. Do not report an
     /// absent identity as evidence and never fall back to another chat.
@@ -4356,6 +4382,81 @@ mod tests {
             channel.native_poll_readiness("42").await,
             NativePollReadiness::Unknown
         );
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ordinary_account_interactive_tools_fail_without_consuming_bound_final_reply() {
+        use zeroclaw_api::tool::Tool;
+        use zeroclaw_config::policy::SecurityPolicy;
+        use zeroclaw_tools::{ask_user::AskUserTool, poll::PollTool};
+
+        let dir = private_test_dir();
+        let (channel, mut outbound) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let channel = Arc::new(channel);
+        let msg = bound_draft_candidate(&channel, 1).await;
+        let name = "telegram_account.private";
+        let route: Arc<dyn Channel> = channel.clone();
+        let channels = Arc::new(parking_lot::RwLock::new(HashMap::from([(
+            name.to_owned(),
+            route,
+        )])));
+        let security = Arc::new(SecurityPolicy::default());
+        let ask = AskUserTool::new(security.clone(), channels.clone());
+        let poll = PollTool::new(security, channels);
+        assert!(!channel.supports_outbound_send());
+        assert!(!channel.supports_free_form_ask());
+        let free = ask
+            .execute(serde_json::json!({"channel":name,"question":"Question?","timeout_secs":1}))
+            .await
+            .unwrap();
+        assert!(!free.success);
+        let choices = ask
+            .execute(serde_json::json!({"channel":name,"question":"Question?","choices":["A","B"],"timeout_secs":1}))
+            .await
+            .unwrap();
+        assert!(!choices.success);
+        assert!(
+            choices
+                .error
+                .unwrap()
+                .contains("account interactive choices unsupported")
+        );
+        for multi in [false, true] {
+            let result = poll
+                .execute(serde_json::json!({"channel":name,"recipient":"42","question":"Question?","options":["A","B"],"multi_select":multi}))
+                .await
+                .unwrap();
+            assert!(!result.success);
+            assert!(
+                result
+                    .error
+                    .unwrap()
+                    .contains("account interactive choices unsupported")
+            );
+        }
+        assert_eq!(
+            channel.native_poll_readiness("42").await,
+            NativePollReadiness::Blocked
+        );
+        assert!(outbound.try_recv().is_err());
+        // Unsupported tools have not fabricated an intermediate prompt or
+        // consumed the current exact reply. The normal final still delivers.
+        let reply = SendMessage::reply_to(&msg, "one final reply");
+        let (result, ()) = tokio::join!(channel.send_final(&reply), async {
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = channel.claim_outbound(offer).await.unwrap();
+            assert_eq!(claim.chat_id, 42);
+            assert_eq!(claim.text, "one final reply");
+            claim.complete(SubmissionOutcome::Delivered);
+        });
+        result.unwrap();
+        assert!(channel.send_final(&reply).await.is_err());
+        assert!(outbound.try_recv().is_err());
+        channel.inbound_returned(&msg).await.unwrap();
         channel.close().await.unwrap();
     }
 

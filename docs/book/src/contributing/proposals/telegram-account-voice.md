@@ -221,6 +221,25 @@ terminal wait remains unchanged; slow media upload can be unconfirmed, and
 the receipt is never replayed. Offline configured-provider/typed account
 fixtures are not live Telegram upload or provider account verification.
 
+### Current interactive scope
+
+The ordinary-account channel accepts only the verified owner's private
+conversation and delivers its exact bound final reply. It does not support
+immediate generic sends, mid-turn `ask_user` prompts or native choice
+requests; unsupported prompts are errors, not user dismissals. This does not
+remove the current final-reply document or voice-note path. Native polls are
+blocked for ordinary human-private chats (TDLib permits private polls only
+with bots or in Saved Messages), even with Premium.
+
+Native TDLib offers regular reactions and pinning, but these are not exposed:
+account-level changes cannot yet distinguish a manually chosen reaction or
+pin from a turn-owned mutation. Premium checklists require their own shared
+capability and scoped creation/update contract. Inline bot keyboards and
+HTML widgets are not ordinary-account capabilities. Groups and topics need
+a separate explicit enrollment/trust contract rather than widening the
+verified private-owner route. None of these follow-ons is advertised as
+available by this profile.
+
 ### Calls and media
 
 - Reserve one immutable call generation before invoking any transport or provider. Distinguish the downstream Telegram call from the provider connection epoch; every callback, tool result, output offer, ACK, stop and teardown must match the correct generation. Reconnection does not authorize replay. Stale callbacks cannot mutate or terminate a replacement call.
