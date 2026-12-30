@@ -2562,19 +2562,62 @@ mod tests {
             let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
             if handoff_first {
                 channel.validate_native_claim(epoch, &claim).await.unwrap();
+                claim.begin_native_handoff().unwrap();
                 assert!(channel.validate_native_claim(epoch, &claim).await.is_err());
             }
             channel.revoke_native_chat_consent().await.unwrap();
             grant(&channel).await;
             assert!(channel.validate_native_claim(epoch, &claim).await.is_err());
+            assert!(claim.begin_native_handoff().is_err());
             assert_eq!(
                 channel
                     .complete_native_claim(epoch, claim, SubmissionOutcome::Delivered)
                     .await
                     .unwrap(),
-                SubmissionOutcome::Unknown
+                if handoff_first {
+                    SubmissionOutcome::Unknown
+                } else {
+                    SubmissionOutcome::Rejected
+                }
             );
             assert!(waiter.await.is_err());
+            channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn account_outbound_timeout_distinguishes_unoffered_from_unknown() {
+        for offered in [false, true] {
+            let dir = private_test_dir();
+            let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+            let (msg, listener) = bound_text(&channel, epoch).await;
+            let response = SendMessage::reply_to(&msg, "response");
+            let mut waiter = Box::pin(channel.send_final(&response));
+            assert!(matches!(
+                std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+                Poll::Pending
+            ));
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+            channel.validate_native_claim(epoch, &claim).await.unwrap();
+            if offered {
+                claim.begin_native_handoff().unwrap();
+            }
+            let err = waiter.await.unwrap_err();
+            assert_eq!(channel.native_transport_is_sealed(), offered);
+            assert_eq!(
+                err.to_string(),
+                if offered {
+                    "account send outcome unknown"
+                } else {
+                    "account send not offered"
+                }
+            );
+            assert!(claim.begin_native_handoff().is_err());
             channel.close().await.unwrap();
             listener.await.unwrap().unwrap();
         }
@@ -2841,6 +2884,7 @@ mod tests {
             assert_eq!(claim.notice_reply_to(), Some(original_id));
             assert!(!claim.text().contains("user text must not become a notice"));
             channel.validate_native_claim(epoch, &claim).await.unwrap();
+            claim.begin_native_handoff().unwrap();
             assert!(channel.validate_native_claim(epoch, &claim).await.is_err());
             assert_eq!(
                 channel

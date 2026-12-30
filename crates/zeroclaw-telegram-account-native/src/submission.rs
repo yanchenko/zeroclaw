@@ -330,6 +330,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        submission.begin_native_handoff().unwrap();
         submission.bind_local_meta(local(1)).unwrap();
         submission.observe_terminal_meta(success(124));
         assert_eq!(submission.outcome(), Some(SubmissionOutcome::Delivered));
@@ -395,6 +396,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        submission.begin_native_handoff().unwrap();
         let expected = match case {
             Case::LocalFirst => {
                 submission.bind_local_meta(local(1)).unwrap();
