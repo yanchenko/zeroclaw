@@ -1435,6 +1435,7 @@ mod tests {
         attachments: bool,
         peer_routes: bool,
         final_ready: std::sync::atomic::AtomicBool,
+        strict_final_document: bool,
     }
 
     impl StubChannel {
@@ -1445,6 +1446,7 @@ mod tests {
                 attachments: false,
                 peer_routes: false,
                 final_ready: std::sync::atomic::AtomicBool::new(false),
+                strict_final_document: false,
             }
         }
 
@@ -1492,6 +1494,15 @@ mod tests {
         }
         fn supports_outbound_attachments(&self) -> bool {
             self.attachments
+        }
+        fn final_reply_attachment_max_bytes(&self) -> Option<u64> {
+            self.strict_final_document.then_some(2 * 1024 * 1024)
+        }
+        fn final_reply_attachment_caption_limit(&self) -> Option<usize> {
+            self.strict_final_document.then_some(1024)
+        }
+        fn final_reply_attachment_valid(&self, attachment: &MediaAttachment) -> bool {
+            !self.strict_final_document || (!attachment.data.is_empty() && attachment.file_name == "valid.txt")
         }
         async fn final_reply_attachment_readiness(
             &self,
@@ -3132,6 +3143,56 @@ mod tests {
             let staged = routing.lock().unwrap().take_final_attachment();
             assert_eq!(staged.is_some(), expected);
             assert_eq!(ch.sent.read().len(), 1, "staging must never send directly");
+        }
+    }
+
+    #[tokio::test]
+    async fn final_attachment_staging_honors_adapter_limit_and_payload_validation() {
+        use std::sync::atomic::Ordering;
+        let fx = AttachmentFixture::new();
+        fx.write("valid.txt", b"");
+        fx.write("bad!.txt", b"file");
+        fx.write("large.txt", &vec![0; 2 * 1024 * 1024 + 1]);
+        let ch = Arc::new(StubChannel {
+            strict_final_document: true,
+            ..StubChannel::new("email")
+        });
+        ch.final_ready.store(true, Ordering::SeqCst);
+        let (mut tool, _) = attachment_tool(
+            fx.security(),
+            ch.clone(),
+            mail_group(true),
+            SendViaToolConfig::default(),
+        );
+        for path in ["large.txt", "valid.txt", "bad!.txt", "valid.txt"] {
+            let successful = path == "valid.txt"
+                && std::fs::metadata(fx.workspace.join(path)).unwrap().len() > 0;
+            let routing = Arc::new(Mutex::new(TurnRouting::with_final_origin(
+                FinalReplyOrigin::new(
+                    "email.default".into(),
+                    ch.clone(),
+                    "ana@example.com".into(),
+                    "bound".into(),
+                    || true,
+                ),
+            )));
+            tool.routing = routing.clone();
+            let result = tool
+                .execute(json!({"target":"mail","attachments":[path]}))
+                .await
+                .unwrap();
+            assert_eq!(result.success, successful);
+            let staged = routing.lock().unwrap().take_final_attachment();
+            assert_eq!(staged.is_some(), successful);
+            if successful {
+                let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+                assert_eq!(output["caption_max_utf16"], 1024);
+                assert_eq!(output["caption_required"], true);
+            }
+            assert!(ch.sent.read().is_empty());
+            if path == "valid.txt" {
+                fx.write("valid.txt", b"accepted");
+            }
         }
     }
 
