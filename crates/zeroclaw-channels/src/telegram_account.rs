@@ -161,11 +161,29 @@ impl NativeLiveReceivePermit {
         &self,
         identity: NativeIdentityEpoch,
     ) -> Result<SelectiveReceiveWindow> {
+        self.begin_receive_with_clock(identity, unix_now)
+    }
+
+    fn begin_receive_with_clock(
+        &self,
+        identity: NativeIdentityEpoch,
+        sample: impl Fn() -> Result<u64>,
+    ) -> Result<SelectiveReceiveWindow> {
         ensure!(
             tokio::runtime::Handle::try_current().is_err()
                 && self.authority.same_identity_epoch(identity.0)
                 && self.projection.is_current(),
             "account live receive permit denied"
+        );
+        // Match the ordinary receive boundary: even a quiet call advances
+        // the one wall high-water before every poll.
+        self.projection
+            .clock
+            .sample(sample)
+            .inspect_err(|_| self.projection.fail_closed())?;
+        ensure!(
+            self.projection.is_current(),
+            "account live receive permit revoked"
         );
         let received = Instant::now();
         let deadline = received
@@ -197,6 +215,14 @@ impl LiveProjection {
         !self.actor_stop.is_cancelled()
             && !self.call_stop.is_cancelled()
             && !self.media_stop.is_cancelled()
+    }
+
+    fn fail_closed(&self) {
+        // A busy actor cannot delay revocation of a provider/media owner
+        // which already holds an input receipt.
+        self.call_stop.cancel();
+        self.media_stop.cancel();
+        self.actor_stop.cancel();
     }
 }
 
@@ -326,9 +352,13 @@ struct Active {
 struct SelectiveClock(AtomicU64);
 impl SelectiveClock {
     fn now(&self) -> Result<u64> {
+        self.sample(unix_now)
+    }
+
+    fn sample(&self, sample: impl Fn() -> Result<u64>) -> Result<u64> {
         loop {
             let previous = self.0.load(Ordering::Acquire);
-            let now = unix_now()?;
+            let now = sample()?;
             ensure!(
                 now != 0 && now >= previous,
                 "account receive clock regressed"
@@ -1418,10 +1448,7 @@ impl TelegramAccountChannel {
                     && Instant::now() < window.deadline,
                 "account live projection denied"
             );
-            let now = proof
-                .clock
-                .now()
-                .inspect_err(|_| self.worker.stop.cancel())?;
+            let now = proof.clock.now().inspect_err(|_| proof.fail_closed())?;
             ensure!(
                 valid_id(message_id)
                     && sent_at_secs > window.grant_secs
@@ -2460,10 +2487,10 @@ mod tests {
     }
 
     #[cfg(feature = "channel-speech-to-speech")]
-    #[tokio::test]
-    async fn live_receive_permit_captures_without_waiting_for_actor_and_revokes_exact_call() {
-        let dir = private_test_dir();
-        let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+    async fn accepted_live_receive_permit(
+        channel: &Arc<TelegramAccountChannel>,
+        epoch: NativeIdentityEpoch,
+    ) -> (NativeCallLease, NativeLiveReceivePermit, CancellationToken) {
         let voice = channel.prepare_native_voice_consent().await.unwrap();
         channel.grant_native_voice_consent(voice).await.unwrap();
         let observation = channel.begin_native_call_observation(epoch).await.unwrap();
@@ -2484,17 +2511,27 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let cancellation = lease.cancellation();
+        let media_stop = lease.cancellation().child_token();
         let worker = channel.clone();
-        let permit = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             worker.claim_native_voice_media_now(&lease).unwrap();
-            worker
-                .prepare_live_receive_permit(&lease, lease.cancellation())
+            let permit = worker
+                .prepare_live_receive_permit(&lease, media_stop.clone())
                 .unwrap()
-                .unwrap()
+                .unwrap();
+            (lease, permit, media_stop)
         })
         .join()
-        .unwrap();
+        .unwrap()
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn live_receive_permit_captures_without_waiting_for_actor_and_revokes_exact_call() {
+        let dir = private_test_dir();
+        let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let (lease, permit, _) = accepted_live_receive_permit(&channel, epoch).await;
+        let cancellation = lease.cancellation();
         let cutoff = unix_now().unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             while unix_now().unwrap() <= cutoff {
@@ -2587,6 +2624,68 @@ mod tests {
         assert!(!lease.cancellation().is_cancelled());
         channel.check_native_call(epoch, token).await.unwrap();
         channel.close().await.unwrap();
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn quiet_live_receive_clock_rollback_revokes_call_before_busy_actor_can_close() {
+        for at_capture in [false, true] {
+            let dir = private_test_dir();
+            let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+            let (lease, permit, media_stop) = accepted_live_receive_permit(&channel, epoch).await;
+            let call_stop = lease.cancellation();
+            let actor_stop = channel.worker.stop.clone();
+            let base = unix_now().unwrap();
+
+            // Park the actual actor; a clock fault on the native thread must
+            // immediately close the media/provider owner, not wait for gate Drop.
+            let (started_tx, started_rx) = oneshot::channel();
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
+            assert!(
+                channel
+                    .worker
+                    .tx
+                    .try_send(Box::new(move |_| {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(3));
+                    }))
+                    .is_ok()
+            );
+            started_rx.await.unwrap();
+            let (done_tx, done_rx) = oneshot::channel();
+            let worker = channel.clone();
+            let capture_thread = std::thread::spawn(move || {
+                // A quiet ten-minute call observes time on each pre-poll window
+                // even without an incoming text; then simulate a five-minute rollback.
+                let first = permit
+                    .begin_receive_with_clock(epoch, || Ok(base + 600))
+                    .unwrap();
+                let rejected = if at_capture {
+                    // Capture samples the actual wall time, now behind the
+                    // simulated quiet-call high-water. The same fail-close
+                    // must run before any receipt can reach the body projector.
+                    worker.capture_selective_receive(first, 20, base).is_err()
+                } else {
+                    permit
+                        .begin_receive_with_clock(epoch, || Ok(base + 300))
+                        .is_err()
+                };
+                let _ = done_tx.send((
+                    rejected,
+                    call_stop.is_cancelled(),
+                    media_stop.is_cancelled(),
+                    actor_stop.is_cancelled(),
+                ));
+            });
+            let result = tokio::time::timeout(Duration::from_secs(1), done_rx).await;
+            let _ = release_tx.try_send(());
+            capture_thread.join().unwrap();
+            assert_eq!(
+                result.expect("rollback waited for actor").unwrap(),
+                (true, true, true, true)
+            );
+            channel.close().await.unwrap();
+        }
     }
 
     #[tokio::test]
