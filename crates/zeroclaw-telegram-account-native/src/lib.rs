@@ -65,12 +65,16 @@ mod test_support {
     }
     impl Actor {
         pub async fn open() -> Self {
+            Self::open_with_documents(false, None).await
+        }
+        pub async fn open_with_documents(enabled: bool, permission: Option<bool>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-            let (channel, outbound) = TelegramAccountChannel::open(
+            let (channel, outbound) = TelegramAccountChannel::open_with_outbound_documents(
                 "private".into(),
                 ENROLLMENT,
                 dir.path().join("receipts.sqlite"),
+                enabled,
             )
             .await
             .unwrap();
@@ -87,7 +91,7 @@ mod test_support {
                 .unwrap();
             let ticket = channel.begin_authorization().await.unwrap();
             let epoch = channel
-                .verify_native_identity(
+                .verify_native_identity_with_document_permission(
                     ticket,
                     VerifiedIdentity {
                         self_id: 11,
@@ -95,6 +99,7 @@ mod test_support {
                         owner_chat_id: 42,
                         ordinary_private: true,
                     },
+                    permission,
                 )
                 .await
                 .unwrap();
