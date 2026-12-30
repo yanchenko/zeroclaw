@@ -787,6 +787,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn document_projection_checks_owner_before_body_and_never_uses_filename() {
+        use zeroclaw_api::channel::Channel;
+        use zeroclaw_channels::telegram_account::AccountChannelOptions;
+        let actor = Actor::open_with_options(AccountChannelOptions {
+            documents: true,
+            ..Default::default()
+        })
+        .await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let (receipt, descriptor, caption) = std::thread::spawn(move || {
+            let mut raw = raw_fixture(now());
+            raw["message"]["content"] = serde_json::json!({
+                "@type": "messageDocument",
+                "document": {"@type":"document","mime_type":"text/plain","file_name":"../../untrusted.txt","document":{"@type":"file","id":9,"size":128,"expected_size":128,"local":{"path":"/untrusted"}}},
+                "caption":{"@type":"formattedText","text":"read this","entities":[]}
+            });
+            let mut wrong = raw.clone();
+            wrong["message"]["chat_id"] = 43.into();
+            let wire = wrong.to_string();
+            let source = RawFixture { wire: &wire, body_calls: Cell::new(0) };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            assert!(capture_actor_message(&source, &channel, window, now()).is_err());
+            assert_eq!(source.body_calls.get(), 0);
+            let mut wrong = raw.clone();
+            wrong["message"]["content"]["document"]["mime_type"] = "application/pdf".into();
+            let wire = wrong.to_string();
+            let source = RawFixture { wire: &wire, body_calls: Cell::new(0) };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            assert!(capture_actor_message(&source, &channel, window, now()).is_err());
+            assert_eq!(source.body_calls.get(), 1);
+            let wire = raw.to_string();
+            let source = RawFixture { wire: &wire, body_calls: Cell::new(0) };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            match capture_actor_message(&source, &channel, window, now()).unwrap() {
+                ProjectedInbound::Media(receipt, descriptor, caption) => (receipt, descriptor, caption),
+                _ => panic!("expected document"),
+            }
+        }).join().unwrap();
+        assert_eq!(descriptor.kind(), DeferredMediaKind::Document);
+        assert_eq!(descriptor.file_id(), 9);
+        assert_eq!(caption, "read this");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listener_channel = actor.channel.clone();
+        let listener = ::zeroclaw_spawn::spawn!(async move { listener_channel.listen(tx).await });
+        actor
+            .channel
+            .submit_selective_media(receipt, descriptor, caption)
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.content, "read this");
+        assert!(msg.attachments.is_empty());
+        assert!(actor.channel.admit_inbound(&msg).await.unwrap());
+        actor.channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn owner_stickers_dispatch_metadata_without_projecting_file_or_bypassing_grant() {
         use zeroclaw_api::channel::Channel;
         let actor = Actor::open().await;

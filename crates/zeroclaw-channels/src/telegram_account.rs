@@ -1930,6 +1930,20 @@ mod tests {
         release_tx
     }
 
+    #[test]
+    fn document_descriptor_accepts_only_bounded_plain_text_bytes() {
+        let doc = DeferredMediaDescriptor::document(7, 128, 128, "text/markdown").unwrap();
+        assert_eq!(doc.kind(), DeferredMediaKind::Document);
+        let attachment = doc.attachment(b"# heading\nvalid\ttext".to_vec()).unwrap();
+        assert_eq!(attachment.file_name, "attachment.txt");
+        assert_eq!(attachment.mime_type.as_deref(), Some("text/plain"));
+        for data in [vec![], vec![0xff], vec![0], vec![0x1b], vec![b'x'; 129]] {
+            assert!(doc.attachment(data).is_err());
+        }
+        assert!(DeferredMediaDescriptor::document(7, 128, 128, "application/pdf").is_err());
+        assert!(DeferredMediaDescriptor::document(7, 128, 3_000_000, "text/plain").is_err());
+    }
+
     #[tokio::test]
     async fn photo_materialization_requires_exact_bound_receipt_and_revocation_retires_it() {
         for revoke in [false, true] {
