@@ -1190,3 +1190,120 @@ async fn active_native_sticker_and_checklist_reach_one_registered_gemini_session
     ordinary_listener.abort();
     broker_listener.abort();
 }
+
+#[cfg(all(test, unix, feature = "native-calls"))]
+#[tokio::test]
+async fn live_attachments_are_local_metadata_refusals_never_body_or_ordinary_dispatch() {
+    use crate::test_support::{Actor, ENROLLMENT, now};
+    use std::{future::Future, task::Poll, time::Duration};
+    use zeroclaw_channels::{
+        speech_to_speech::media::PlaybackMode, telegram_account::SubmissionOutcome,
+    };
+
+    let mut actor = Actor::open().await;
+    let (route, lease, listener, _rx) = actor.accepted_voice_route(PlaybackMode::Legacy).await;
+    let authority = lease.authority();
+    let epoch = actor.epoch;
+    let channel = actor.channel.clone();
+    let notices = std::thread::spawn(move || {
+        let (_endpoint, _media, ingress) = route.admit_gemini_media_now(&lease).unwrap();
+        let date = now();
+        let caption = serde_json::json!({"@type":"formattedText","text":"private caption","entities":[]});
+        let mut notices = Vec::new();
+        for (id, content) in [
+            (30, serde_json::json!({
+                "@type":"messagePhoto","photo":{"@type":"photo","has_stickers":false,"sizes":[{"@type":"photoSize","photo":{"@type":"file","id":7,"local":{"path":"/private"}}}]},
+                "video":null,"caption":caption.clone(),"has_spoiler":false,"is_secret":false
+            })),
+            (31, serde_json::json!({
+                "@type":"messageDocument","document":{"@type":"document","file_name":"private.txt","document":{"@type":"file","id":9}},
+                "caption":caption.clone()
+            })),
+            (32, serde_json::json!({
+                "@type":"messageAudio","audio":{"@type":"audio","title":"private audio","audio":{"@type":"file","id":10}},
+                "caption":caption.clone()
+            })),
+            (33, serde_json::json!({
+                "@type":"messageVoiceNote","voice_note":{"@type":"voiceNote","voice":{"@type":"file","id":11}},
+                "caption":caption.clone()
+            })),
+        ] {
+            let mut raw = raw_fixture(date);
+            raw["message"]["id"] = id.into();
+            raw["message"]["content"] = content;
+            let wire = raw.to_string();
+            let source = RawFixture { wire: &wire, body_calls: std::cell::Cell::new(0) };
+            // Existing ordinary parsing remains strict; no new attachment
+            // body/download capability is implied by live metadata refusal.
+            assert!(source.header(ENROLLMENT, date, false).is_err());
+            let window = ingress.begin_receive(epoch).unwrap();
+            let LiveProjectedInput::Notice(notice) = capture_actor_live_input(
+                &source, &channel, window, date, true,
+            ).unwrap() else { panic!("attachment unexpectedly became live text") };
+            assert_eq!(source.body_calls.get(), 0);
+            notices.push((id, notice));
+
+            raw["message"]["sender_id"]["user_id"] = 43.into();
+            let wire = raw.to_string();
+            let source = RawFixture { wire: &wire, body_calls: std::cell::Cell::new(0) };
+            let window = ingress.begin_receive(epoch).unwrap();
+            assert!(capture_actor_live_input(&source, &channel, window, date, true).is_err());
+            assert_eq!(source.body_calls.get(), 0);
+        }
+        // Protected/secret media must not even create a local refusal.
+        let mut secret = raw_fixture(date);
+        secret["message"]["id"] = 34.into();
+        secret["message"]["content"] = serde_json::json!({
+            "@type":"messagePhoto","photo":{"@type":"photo","has_stickers":false,"sizes":[]},
+            "video":null,"caption":caption,"has_spoiler":false,"is_secret":true
+        });
+        let wire = secret.to_string();
+        let source = RawFixture { wire: &wire, body_calls: std::cell::Cell::new(0) };
+        let window = ingress.begin_receive(epoch).unwrap();
+        assert!(capture_actor_live_input(&source, &channel, window, date, true).is_err());
+        assert_eq!(source.body_calls.get(), 0);
+        notices
+    }).join().unwrap();
+    actor.channel.stop_native_call(authority).await.unwrap();
+
+    for (id, notice) in notices {
+        let mut waiter = Box::pin(actor.channel.send_live_input_notice(notice));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut submission = crate::native_owner::prepare_send(
+            actor.channel.clone(),
+            ENROLLMENT,
+            actor.epoch,
+            offer,
+            id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+        assert_eq!(wire["chat_id"], 42);
+        assert_eq!(wire["reply_to"]["message_id"], id);
+        let text = wire["input_message_content"]["text"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("attachment was not sent"));
+        assert!(!text.contains("private"));
+        assert_eq!(
+            submission
+                .complete_native(&actor.channel, actor.epoch)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Rejected
+        );
+        assert!(waiter.await.is_err());
+        assert!(!actor.channel.native_transport_is_sealed());
+    }
+    actor.channel.close().await.unwrap();
+    listener.abort();
+}
