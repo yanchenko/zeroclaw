@@ -3,19 +3,26 @@ on:
   workflow_run:
     workflows: [Validate PR title]
     types: [completed]
+  pull_request_target:
+    types: [ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
       pr:
         description: Open pull request number in this fork
         required: true
         type: string
+      full:
+        description: Request full validation explicitly (even for a Draft PR)
+        required: false
+        default: false
+        type: boolean
 permissions: {}
 concurrency:
-  group: fork-rust-${{ github.event.workflow_run.head_sha || inputs.pr }}
+  group: fork-rust-${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha || inputs.pr }}
   cancel-in-progress: false
 jobs:
   resolve:
-    if: github.repository == 'yanchenko/zeroclaw' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository))
+    if: github.repository == 'yanchenko/zeroclaw' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository) || (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -23,7 +30,14 @@ jobs:
       contents: read
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
+      base: ${{ steps.resolve.outputs.base }}
+      merge: ${{ steps.resolve.outputs.merge }}
+      pr: ${{ steps.resolve.outputs.pr }}
+      draft: ${{ steps.resolve.outputs.draft }}
+      tier: ${{ steps.resolve.outputs.tier }}
+      plan: ${{ steps.resolve.outputs.plan }}
       lanes: ${{ steps.resolve.outputs.lanes }}
+      coverage: ${{ steps.resolve.outputs.coverage }}
     steps:
       - id: resolve
         env:
@@ -32,45 +46,148 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import json, os, re, subprocess
+          import json, os, re, subprocess, time
           repo = os.environ['REPO']
           event = json.load(open(os.environ['GITHUB_EVENT_PATH']))
           def api(path):
               return json.loads(subprocess.check_output(['gh', 'api', path]))
           def pages(path):
               return json.loads(subprocess.check_output(['gh', 'api', '--paginate', '--slurp', path]))
+          def hexsha(value):
+              return isinstance(value, str) and re.fullmatch('[0-9a-f]{40}', value)
+          def own(p):
+              return p['state'] == 'open' and p['base']['repo']['full_name'] == repo and (p['head'].get('repo') or {}).get('full_name') == repo
+          expected = expected_base = None
+          force_full = False
           run = event.get('workflow_run')
-          expected = None
           if run:
               assert run['event'] == 'pull_request' and run['head_repository']['full_name'] == repo
               expected = run['head_sha']
-              assert re.fullmatch('[0-9a-f]{40}', expected)
+              assert hexsha(expected)
               numbers = {p['number'] for p in run.get('pull_requests', [])}
               if not numbers:
                   numbers = {p['number'] for page in pages(f'repos/{repo}/commits/{expected}/pulls?per_page=100') for p in page}
+          elif os.environ['GITHUB_EVENT_NAME'] == 'pull_request_target':
+              assert event['action'] in ('ready_for_review', 'converted_to_draft')
+              p = event['pull_request']
+              assert own(p)
+              expected = p['head']['sha']
+              expected_base = p['base']['sha']
+              assert hexsha(expected) and hexsha(expected_base)
+              numbers = {p['number']}
           else:
               raw = event['inputs']['pr']
               assert re.fullmatch('[1-9][0-9]{0,8}', raw)
               numbers = {int(raw)}
+              flag = event['inputs'].get('full', 'false')
+              assert flag in (True, False, 'true', 'false')
+              force_full = flag in (True, 'true')
           matches = []
           for n in sorted(numbers):
               p = api(f'repos/{repo}/pulls/{n}')
-              if p['state'] == 'open' and p['base']['repo']['full_name'] == repo and (p['head'].get('repo') or {}).get('full_name') == repo and (expected is None or p['head']['sha'] == expected):
+              if own(p) and (expected is None or p['head']['sha'] == expected) and (expected_base is None or p['base']['sha'] == expected_base):
                   matches.append(p)
-          assert matches, 'No current open own-fork PR at trigger SHA'
-          shas = {p['head']['sha'] for p in matches}
-          assert len(shas) == 1, 'Ambiguous PR head'
-          sha = shas.pop()
-          assert re.fullmatch('[0-9a-f]{40}', sha)
-          files = [f['filename'] for p in matches for page in pages(f'repos/{repo}/pulls/{p["number"]}/files?per_page=100') for f in page]
-          lanes = {'unit', 'format'}
-          if any('speech_to_speech' in path or 'owned_gpt_integration' in path or 'owned_gemini_integration' in path or 'owned_grok_integration' in path or 'grok_subscription' in path for path in files):
-              lanes.add('voice')
-          if any('/sop/' in path or path.startswith('crates/zeroclaw-sop/') or 'sop_webhook' in path for path in files):
-              lanes.add('sop')
+          assert len(matches) == 1, 'No unique current own-fork PR at trigger SHA; dispatch explicitly by PR number'
+          p = matches[0]
+          pr, sha, base, draft = p['number'], p['head']['sha'], p['base']['sha'], p['draft']
+          assert hexsha(sha) and hexsha(base) and type(draft) is bool
+          tier = 'full' if force_full or not draft else 'fast'
+          def current():
+              q = api(f'repos/{repo}/pulls/{pr}')
+              assert own(q) and q['head']['sha'] == sha and q['base']['sha'] == base and q['draft'] == draft, 'PR changed while resolving'
+              return q
+          merge = ''
+          if tier == 'full':
+              # GitHub computes the test merge asynchronously; never substitute head.
+              for i in range(6):
+                  q = current()
+                  m = q.get('merge_commit_sha')
+                  if q.get('mergeable') is True and hexsha(m):
+                      try:
+                          c = api(f'repos/{repo}/git/commits/{m}')
+                          if c['sha'] == m and [x['sha'] for x in c['parents']] == [base, sha]:
+                              merge = m
+                              break
+                      except subprocess.CalledProcessError:
+                          pass
+                  if i < 5:
+                      time.sleep(3)
+              assert merge, 'No current GitHub test merge with exact base/head parents'
+          rows = [f for page in pages(f'repos/{repo}/pulls/{pr}/files?per_page=100') for f in page] if tier == 'fast' else []
+          q = current()
+          if tier == 'full':
+              assert q.get('merge_commit_sha') == merge and q.get('mergeable') is True
+          else:
+              assert len(rows) == q['changed_files'], 'Incomplete PR file list'
+          files = sorted({name for row in rows for name in (row['filename'], row.get('previous_filename')) if name})
+          ref = p['head']['ref'].lower()
+          known = set('api buildinfo commands config desktop-proto dist eval gateway gemini-live goal hardware i18n infra kernel log macros memory observability plugins providers relay-proto rpc-client rpc-proto runtime security service sop sop-graph spawn telegram-account-native tls tool-call-parser tools tunnel channels a2a'.split())
+          pkgs, tests, profiles = set(), set(), set()
+          # Only fixed package IDs and bounded Rust module names reach cargo.
+          for f in files:
+              if f.startswith('docs/') or f.endswith(('.md','.png','.svg','.jpg','.jpeg','.webp')):
+                  continue
+              m = re.match(r'^crates/zeroclaw-([a-z0-9-]+)/(.*)$', f)
+              if m and m[1] in known:
+                  pkg = 'zeroclaw-' + m[1]
+                  pkgs.add(pkg)
+                  module = re.match(r'^src/([a-zA-Z_][a-zA-Z0-9_]*)(?:/|\.rs$)', m[2])
+                  if module and module[1] not in ('lib', 'main'):
+                      tests.add((pkg, 'lib', module[1] + '::'))
+                  test = re.match(r'^tests/([a-zA-Z_][a-zA-Z0-9_]*)\.rs$', m[2])
+                  if test:
+                      tests.add((pkg, 'crate-test', test[1]))
+                  continue
+              m = re.match(r'^tests/(component|integration|system|architecture)/([a-zA-Z_][a-zA-Z0-9_]*)\.rs$', f)
+              if m:
+                  pkgs.add('zeroclaw')
+                  tests.add(('zeroclaw', m[1], m[2] + '::'))
+                  continue
+              if f.startswith('crates/') and (f.endswith('.rs') or f.endswith('/Cargo.toml')):
+                  raise RuntimeError(f'Unmapped Rust crate path: {f}; add a reviewed package mapping')
+              app = next((pkg for prefix, pkg in [('apps/zerocode/', 'zerocode'), ('apps/zerorelay/', 'zerorelay'), ('apps/tauri/', 'zeroclaw-desktop')] if f.startswith(prefix)), None)
+              if app:
+                  pkgs.add(app)
+                  continue
+              pkgs.add('zeroclaw')
+              m = re.match(r'^src/([a-zA-Z_][a-zA-Z0-9_]*)(?:/|\.rs$)', f)
+              if m and m[1] not in ('lib', 'main'):
+                  tests.add(('zeroclaw', 'lib', m[1] + '::'))
+          def profile(aliases):
+              return any(a in ref or any(a in f for f in files) for a in aliases)
+          if pkgs:
+              if profile(('sop', 'SOP')): profiles.add('sop')
+              if profile(('sop-durable-queue',)): profiles.add('sop-durable-queue')
+              if profile(('speech-to-speech', 'speech_to_speech', 'owned_gemini', 'owned_gpt', 'owned_grok', 'gpt-subscription', 'gpt_subscription', 'grok_subscription', 'voice', 'speech-session')): profiles.add('voice')
+              if profile(('telegram-account', 'telegram_account', 'telegram_owner_gate')): profiles.add('account')
+              if profile(('typing',)): profiles.add('typing')
+              if profile(('postgres',)): profiles.add('postgres')
+          special = set()
+          if 'sop' in profiles:
+              pkgs.update(('zeroclaw-config', 'zeroclaw-gateway'))
+              special.update(('zeroclaw-config', 'zeroclaw-gateway', 'zeroclaw-runtime', 'zeroclaw-sop'))
+          if profiles & {'voice', 'account', 'typing'}:
+              pkgs.add('zeroclaw-channels')
+              special.add('zeroclaw-channels')
+          if 'postgres' in profiles:
+              pkgs.add('zeroclaw-memory')
+              special.add('zeroclaw-memory')
+          tests = {t for t in tests if t[0] not in special or t[1] != 'lib'}
+          covered = {t[0] for t in tests}
+          for pkg in pkgs - covered - special:
+              if pkg == 'zeroclaw' and profiles:
+                  continue  # root wiring check; special tests cover changed owning package
+              tests.add((pkg, 'package', ''))
+          plan = {'packages': sorted(pkgs), 'tests': sorted(tests), 'profiles': sorted(profiles)}
+          lanes = ['format'] + (['fast'] if tier == 'fast' and (pkgs or profiles) else [])
+          coverage = 'checks + targeted tests' if len(lanes) > 1 else 'format only'
+          if tier == 'full':
+              coverage = 'full required checks'
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-              print(f'sha={sha}', file=out)
-              print('lanes='+json.dumps(sorted(lanes),separators=(',',':')), file=out)
+              for k, v in [('sha',sha), ('base',base), ('merge',merge), ('pr',pr), ('draft',str(draft).lower()), ('tier',tier), ('plan',json.dumps(plan,separators=(',',':'))), ('lanes',json.dumps(lanes,separators=(',',':'))), ('coverage',coverage)]:
+                  print(f'{k}={v}', file=out)
+          print(f'PR #{pr}: {tier} at head {sha}, base {base}, merge {merge or "not applicable"}; {coverage}')
+          print(json.dumps(plan, indent=2))
           PY
   mark-pending:
     needs: resolve
@@ -78,24 +195,36 @@ jobs:
     timeout-minutes: 5
     permissions:
       statuses: write
+      pull-requests: read
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ needs.resolve.outputs.sha }}
+          BASE: ${{ needs.resolve.outputs.base }}
+          PR: ${{ needs.resolve.outputs.pr }}
+          DRAFT: ${{ needs.resolve.outputs.draft }}
+          TIER: ${{ needs.resolve.outputs.tier }}
+          COVERAGE: ${{ needs.resolve.outputs.coverage }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
         run: |
-          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
-          gh api --method POST "repos/$REPO/statuses/$SHA" -f state=pending -f context='fork/rust-ci' -f description='Rust validation queued' -f target_url="$RUN_URL"
+          set -euo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ && "$BASE" =~ ^[0-9a-f]{40}$ && "$TIER" =~ ^(fast|full)$ ]]
+          [[ "$PR" =~ ^[1-9][0-9]*$ && "$DRAFT" =~ ^(true|false)$ ]]
+          p=$(gh api "repos/$REPO/pulls/$PR")
+          jq -e --arg repo "$REPO" --arg sha "$SHA" --arg base "$BASE" --argjson draft "$DRAFT" '.state == "open" and .base.repo.full_name == $repo and .head.repo.full_name == $repo and .head.sha == $sha and .base.sha == $base and .draft == $draft' <<<"$p" >/dev/null
+          gh api --method POST "repos/$REPO/statuses/$SHA" -f state=pending -f context="fork/rust-ci-$TIER" -f description="$TIER queued (${BASE:0:8}): $COVERAGE" -f target_url="$RUN_URL"
   test:
     needs: [resolve, mark-pending]
+    if: needs.resolve.outputs.tier == 'fast'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
       contents: read
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 2
       matrix:
         lane: ${{ fromJSON(needs.resolve.outputs.lanes) }}
     env:
@@ -117,20 +246,26 @@ jobs:
           toolchain: 1.100.1
           components: rustfmt, clippy
       - name: Prepare standard hosted runner
-        if: matrix.lane != 'format'
+        if: matrix.lane == 'fast'
+        env:
+          PLAN: ${{ needs.resolve.outputs.plan }}
         shell: bash
         run: |
           set -euo pipefail
           # Only unused preinstalled SDKs on this disposable hosted Linux image.
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends lld clang expect libudev-dev cmake pkg-config
+          sudo apt-get install -y --no-install-recommends lld clang expect libudev-dev cmake pkg-config libopus-dev
+          if jq -e '.packages | index("zeroclaw-desktop") != null' <<<"$PLAN" >/dev/null; then
+            sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
+          fi
           df -h .
           mkdir -p web/dist && touch web/dist/.gitkeep
-      - name: Validate exact PR head
+      - name: Validate exact Draft PR head
         env:
           LANE: ${{ matrix.lane }}
           EXPECTED: ${{ needs.resolve.outputs.sha }}
+          PLAN: ${{ needs.resolve.outputs.plan }}
         shell: bash
         run: |
           set -euo pipefail
@@ -150,58 +285,138 @@ jobs:
           checked_tests() {
             local log
             log=$(mktemp)
-            run_cargo test "$@" 2>&1 | tee "$log"
-            grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log"
+            run_cargo test "$@" 2>&1 | tee "$log" || { rm -f "$log"; return 1; }
+            if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log"; then
+              echo 'No matching test passed; select a real owned test target.' >&2
+              rm -f "$log"; return 1
+            fi
+            rm -f "$log"
           }
+          has_profile() { jq -e --arg p "$1" '.profiles | index($p) != null' <<<"$PLAN" >/dev/null; }
+          set_flags() {
+            local pkg=$1 manifest="crates/$1/Cargo.toml"
+            case "$pkg" in zeroclaw) manifest=Cargo.toml;; zerocode|zerorelay) manifest="apps/$pkg/Cargo.toml";; zeroclaw-desktop) manifest=apps/tauri/Cargo.toml;; esac
+            F=(); enabled=()
+            add_feature() {
+              if grep -qE "^$1[[:space:]]*=" "$manifest"; then enabled+=("$1"); fi
+            }
+            if [[ "$pkg" == zeroclaw-channels ]]; then
+              if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
+              if has_profile account; then add_feature channel-telegram-account; fi
+            elif [[ "$pkg" == zeroclaw-memory ]] && has_profile postgres; then add_feature memory-postgres
+            elif [[ "$pkg" == zeroclaw-telegram-account-native ]]; then add_feature native-projection
+            elif [[ "$pkg" == zeroclaw ]]; then
+              if has_profile account; then add_feature channel-telegram-account; add_feature channel-telegram-account-native; fi
+              if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
+              if has_profile postgres; then add_feature memory-postgres; fi
+            elif [[ "$pkg" == zeroclaw-gateway ]] && has_profile sop; then F+=(--no-default-features)
+            fi
+            if ((${#enabled[@]})); then local IFS=,; F+=(--features "${enabled[*]}"); fi
+          }
+          fast_test() { local pkg=$1; shift; set_flags "$pkg"; checked_tests --locked -p "$pkg" "${F[@]}" "$@"; }
           case "$LANE" in
             format) cargo fmt --all -- --check ;;
-            unit)
-              checked_tests --locked --workspace --exclude zeroclaw-desktop --lib --bins --no-fail-fast
-              ;;
-            voice)
-              features=channel-speech-to-speech
-              manifest=crates/zeroclaw-channels/Cargo.toml
-              for f in gpt-subscription-rtc grok-subscription-ws; do
-                if grep -q "^$f[[:space:]]*=" "$manifest"; then features="$features,$f"; fi
+            fast)
+              mapfile -t pkgs < <(jq -r '.packages[]' <<<"$PLAN")
+              if has_profile sop; then
+                if [[ -f crates/zeroclaw-sop/Cargo.toml ]]; then sop_pkg=zeroclaw-sop; else sop_pkg=zeroclaw-runtime; fi
+                pkgs+=("$sop_pkg")
+              fi
+              # This RED regression must execute before unrelated broader checks.
+              if has_profile sop-durable-queue; then
+                fast_test zeroclaw-gateway --lib tests::sop_webhook_durably_accepts_at_capacity_and_replays_receipt -- --exact
+              fi
+              mapfile -t pkgs < <(printf '%s\n' "${pkgs[@]}" | sort -u)
+              for pkg in "${pkgs[@]}"; do
+                [[ "$pkg" =~ ^(zeroclaw(-[a-z0-9-]+)?|zerocode|zerorelay)$ ]] || exit 2
+                set_flags "$pkg"
+                run_cargo check --locked -p "$pkg" "${F[@]}" --lib --bins
+                run_cargo clippy --locked -p "$pkg" "${F[@]}" --lib --bins -- -D warnings
               done
-              checked_tests --locked -p zeroclaw-channels --no-default-features --features "$features" --lib speech_to_speech::
-              checked_tests --locked -p zeroclaw-channels --no-default-features --features "$features" --lib owned_gemini_integration::
-              if [[ "$features" == *gpt-subscription-rtc* ]]; then
-                checked_tests --locked -p zeroclaw-channels --no-default-features --features "$features" --lib owned_gpt_integration::
+              while IFS=$'\t' read -r pkg mode target; do
+                [[ -n "$pkg" ]] || continue
+                case "$mode" in
+                  lib) fast_test "$pkg" --lib "$target";;
+                  package) fast_test "$pkg" --lib --bins;;
+                  crate-test) fast_test "$pkg" --test "$target";;
+                  component|integration|system|architecture) fast_test "$pkg" --test "$mode" "$target";;
+                  *) exit 2;;
+                esac
+              done < <(jq -r '.tests[] | @tsv' <<<"$PLAN")
+              if has_profile typing; then fast_test zeroclaw-channels --lib typing; fi
+              if has_profile account; then
+                fast_test zeroclaw-channels --lib telegram_owner_gate::
+                if [[ -f crates/zeroclaw-channels/src/telegram_account.rs ]]; then fast_test zeroclaw-channels --lib telegram_account; fi
               fi
-              run_cargo clippy --locked -p zeroclaw-channels --no-default-features --features "$features" --all-targets -- -D warnings
-              ;;
-            sop)
-              if test -f crates/zeroclaw-sop/Cargo.toml; then
-                checked_tests --locked -p zeroclaw-sop --lib
-              else
-                checked_tests --locked -p zeroclaw-runtime --lib sop::
+              if has_profile voice; then
+                fast_test zeroclaw-channels --lib speech_to_speech::
+                for t in owned_gemini_integration owned_gpt_integration owned_grok_integration; do
+                  if [[ -f "crates/zeroclaw-channels/src/orchestrator/tests/$t.rs" ]]; then fast_test zeroclaw-channels --lib "$t::"; fi
+                done
               fi
-              checked_tests --locked -p zeroclaw-gateway --no-default-features --lib sop_
+              if has_profile postgres; then fast_test zeroclaw-memory --lib postgres::; fi
+              if has_profile sop; then
+                if [[ "$sop_pkg" == zeroclaw-sop ]]; then fast_test "$sop_pkg" --lib; else fast_test "$sop_pkg" --lib sop::; fi
+                fast_test zeroclaw-gateway --lib sop_
+                fast_test zeroclaw-config --lib sop_
+              fi
               ;;
             *) exit 2 ;;
           esac
+  full:
+    needs: [resolve, mark-pending]
+    if: needs.resolve.outputs.tier == 'full'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/fork-full-ci.yml
+    with:
+      head_sha: ${{ needs.resolve.outputs.sha }}
+      base_sha: ${{ needs.resolve.outputs.base }}
+      merge_sha: ${{ needs.resolve.outputs.merge }}
   status:
-    needs: [resolve, mark-pending, test]
+    needs: [resolve, mark-pending, test, full]
     if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.sha != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       statuses: write
+      pull-requests: read
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ needs.resolve.outputs.sha }}
-          RESULT: ${{ needs.test.result }}
+          BASE: ${{ needs.resolve.outputs.base }}
+          MERGE: ${{ needs.resolve.outputs.merge }}
+          PR: ${{ needs.resolve.outputs.pr }}
+          DRAFT: ${{ needs.resolve.outputs.draft }}
+          TIER: ${{ needs.resolve.outputs.tier }}
+          COVERAGE: ${{ needs.resolve.outputs.coverage }}
+          FAST_RESULT: ${{ needs.test.result }}
+          FULL_RESULT: ${{ needs.full.result }}
+          PENDING_RESULT: ${{ needs.mark-pending.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
-          case "$RESULT" in
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ && "$BASE" =~ ^[0-9a-f]{40}$ && "$PR" =~ ^[1-9][0-9]*$ && "$TIER" =~ ^(fast|full)$ && "$DRAFT" =~ ^(true|false)$ ]]
+          # Never publish a stale result after a head/base/readiness change.
+          p=$(gh api "repos/$REPO/pulls/$PR")
+          if ! jq -e --arg repo "$REPO" --arg sha "$SHA" --arg base "$BASE" --argjson draft "$DRAFT" '.state == "open" and .base.repo.full_name == $repo and .head.repo.full_name == $repo and .head.sha == $sha and .base.sha == $base and .draft == $draft' <<<"$p" >/dev/null; then
+            echo 'PR changed; suppressing stale status.'; exit 0
+          fi
+          result="$FAST_RESULT"
+          if [[ "$TIER" == full ]]; then
+            [[ "$MERGE" =~ ^[0-9a-f]{40}$ ]]
+            if ! jq -e --arg merge "$MERGE" '.mergeable == true and .merge_commit_sha == $merge' <<<"$p" >/dev/null; then
+              echo 'Test merge changed; suppressing stale status.'; exit 0
+            fi
+            result="$FULL_RESULT"
+          fi
+          if [[ "$PENDING_RESULT" != success ]]; then result=error; fi
+          case "$result" in
             success) state=success;; failure) state=failure;; *) state=error;;
           esac
           gh api --method POST "repos/$REPO/statuses/$SHA" \
-            -f state="$state" -f context='fork/rust-ci' \
-            -f description="Rust validation: $RESULT" -f target_url="$RUN_URL"
+            -f state="$state" -f context="fork/rust-ci-$TIER" \
+            -f description="$TIER $result (${BASE:0:8}): $COVERAGE" -f target_url="$RUN_URL"
