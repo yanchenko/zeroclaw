@@ -86,6 +86,7 @@ enum MediaStage {
     Done,
 }
 struct ActiveMedia {
+    message_id: u64,
     descriptor: PhotoDescriptor,
     stage: MediaStage,
     lifetime: CancellationToken,
@@ -930,6 +931,33 @@ impl TelegramAccountChannel {
         }
         result
     }
+    /// A permanent deletion in the verified owner chat retires only the
+    /// matching photo captures, including an already-materialized receipt.
+    pub async fn retire_deleted_native_photos(
+        &self,
+        epoch: NativeIdentityEpoch,
+        chat_id: u64,
+        message_ids: Vec<u64>,
+    ) -> Result<()> {
+        self.worker
+            .call(move |s| {
+                if !s.gate.same_identity_epoch(epoch.0) || chat_id != s.enrollment.owner_chat_id {
+                    return Ok(());
+                }
+                s.pending.retain(|_, pending| {
+                    pending.photo.is_none() || !message_ids.contains(&pending.meta.message_id)
+                });
+                s.active.retain(|_, active| {
+                    !active
+                        .media
+                        .as_ref()
+                        .is_some_and(|media| message_ids.contains(&media.message_id))
+                });
+                Ok(())
+            })
+            .await
+    }
+
     pub async fn native_identity_available(&self) -> Result<()> {
         self.worker
             .call(|s| {
@@ -1501,6 +1529,7 @@ impl Channel for TelegramAccountChannel {
                     msg.id,
                     Active {
                         media: p.photo.map(|descriptor| ActiveMedia {
+                            message_id: p.meta.message_id,
                             descriptor,
                             stage: MediaStage::Ready,
                             lifetime: CancellationToken::new(),

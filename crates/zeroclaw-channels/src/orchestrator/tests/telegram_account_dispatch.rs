@@ -625,6 +625,131 @@ async fn telegram_account_native_registration_rejects_conflicting_owner_and_dupl
     f.close().await.unwrap();
 }
 
+#[derive(Default)]
+struct PhotoMemory {
+    stores: StdMutex<Vec<String>>,
+    recalls: StdMutex<Vec<String>>,
+}
+#[async_trait::async_trait]
+impl Memory for PhotoMemory {
+    fn name(&self) -> &str {
+        "photo-memory"
+    }
+
+    async fn store(
+        &self,
+        _key: &str,
+        content: &str,
+        _category: zeroclaw_memory::MemoryCategory,
+        _session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.stores.lock().unwrap().push(content.to_owned());
+        Ok(())
+    }
+
+    async fn recall(
+        &self,
+        query: &str,
+        _limit: usize,
+        _session_id: Option<&str>,
+        _since: Option<&str>,
+        _until: Option<&str>,
+    ) -> anyhow::Result<Vec<zeroclaw_memory::MemoryEntry>> {
+        self.recalls.lock().unwrap().push(query.to_owned());
+        Ok(Vec::new())
+    }
+
+    async fn get(&self, _key: &str) -> anyhow::Result<Option<zeroclaw_memory::MemoryEntry>> {
+        Ok(None)
+    }
+
+    async fn list(
+        &self,
+        _category: Option<&zeroclaw_memory::MemoryCategory>,
+        _session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<zeroclaw_memory::MemoryEntry>> {
+        Ok(Vec::new())
+    }
+
+    async fn forget(&self, _key: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn forget_for_agent(&self, _key: &str, _agent_id: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn count(&self) -> anyhow::Result<usize> {
+        Ok(0)
+    }
+
+    async fn health_check(&self) -> bool {
+        true
+    }
+
+    async fn store_with_agent(
+        &self,
+        _key: &str,
+        content: &str,
+        _category: zeroclaw_memory::MemoryCategory,
+        _session_id: Option<&str>,
+        _namespace: Option<&str>,
+        _importance: Option<f64>,
+        _agent_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.stores.lock().unwrap().push(content.to_owned());
+        Ok(())
+    }
+
+    async fn recall_for_agents(
+        &self,
+        _allowed_agent_ids: &[&str],
+        query: &str,
+        _limit: usize,
+        _session_id: Option<&str>,
+        _since: Option<&str>,
+        _until: Option<&str>,
+    ) -> anyhow::Result<Vec<zeroclaw_memory::MemoryEntry>> {
+        self.recalls.lock().unwrap().push(query.to_owned());
+        Ok(Vec::new())
+    }
+}
+impl ::zeroclaw_api::attribution::Attributable for PhotoMemory {
+    fn role(&self) -> ::zeroclaw_api::attribution::Role {
+        ::zeroclaw_api::attribution::Role::Memory(::zeroclaw_api::attribution::MemoryKind::InMemory)
+    }
+    fn alias(&self) -> &str {
+        "PhotoMemory"
+    }
+}
+
+#[derive(Default)]
+struct PhotoConsolidation {
+    contents: StdMutex<Vec<String>>,
+    finished: tokio::sync::Notify,
+}
+#[async_trait::async_trait]
+impl MemoryStrategy for PhotoConsolidation {
+    async fn consolidate_turn(
+        &self,
+        user_message: &str,
+        assistant_response: &str,
+        _provider: &dyn ModelProvider,
+        _model: &str,
+        _temperature: Option<f64>,
+    ) -> anyhow::Result<()> {
+        self.contents
+            .lock()
+            .unwrap()
+            .extend([user_message.to_owned(), assistant_response.to_owned()]);
+        self.finished.notify_one();
+        Ok(())
+    }
+    async fn run_governance(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn telegram_account_photo_current_turn_only_and_caption_cannot_load_other_media() {
     let dir = crate::telegram_account::private_test_dir();
@@ -649,6 +774,12 @@ async fn telegram_account_photo_current_turn_only_and_caption_cannot_load_other_
         ..Default::default()
     };
     inner.session_store = Some(store.clone());
+    let memory = Arc::new(PhotoMemory::default());
+    let strategy = Arc::new(PhotoConsolidation::default());
+    inner.memory = memory.clone();
+    inner.memory_strategy = strategy.clone();
+    inner.auto_save_memory = true;
+
     let mut jpeg = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1, 1, image::Rgb([255, 0, 0])))
         .write_to(&mut jpeg, image::ImageFormat::Jpeg)
@@ -691,6 +822,14 @@ async fn telegram_account_photo_current_turn_only_and_caption_cannot_load_other_
                 .flatten()
                 .all(|(_, text)| !text.contains("/unrelated/private.jpg"))
         );
+    }
+    tokio::time::timeout(Duration::from_secs(3), strategy.finished.notified())
+        .await
+        .unwrap();
+    for recorded in [&memory.stores, &memory.recalls, &strategy.contents] {
+        let contents = recorded.lock().unwrap();
+        assert!(contents.iter().any(|text| text.contains("what is this?")));
+        assert!(contents.iter().all(|text| !text.contains("[IMAGE:data:")));
     }
     let durable = store.load(&key);
     assert!(
@@ -743,6 +882,172 @@ async fn telegram_account_photo_without_vision_does_not_download() {
     dispatch(ctx, vec![msg]).await;
     assert!(offers.try_recv().is_err());
     assert!(provider.calls.lock().unwrap().is_empty());
+    f.close().await.unwrap();
+}
+
+#[derive(Default)]
+struct BlockingPhotoProvider {
+    started: tokio::sync::Notify,
+}
+#[async_trait::async_trait]
+impl ModelProvider for BlockingPhotoProvider {
+    async fn chat_with_system(
+        &self,
+        _system: Option<&str>,
+        _msg: &str,
+        _model: &str,
+        _temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        Ok("ordinary answer".into())
+    }
+    async fn chat_with_history(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        if let Some(verdict) =
+            answer_reply_intent_precheck(self, messages, model, temperature).await
+        {
+            return verdict;
+        }
+        if messages.iter().any(|m| m.content.contains("[IMAGE:data:")) {
+            self.started.notify_one();
+            std::future::pending().await
+        } else {
+            Ok("ordinary answer".into())
+        }
+    }
+    fn supports_vision(&self) -> bool {
+        true
+    }
+}
+impl ::zeroclaw_api::attribution::Attributable for BlockingPhotoProvider {
+    fn role(&self) -> ::zeroclaw_api::attribution::Role {
+        ::zeroclaw_api::attribution::Role::Provider(
+            ::zeroclaw_api::attribution::ProviderKind::Model(
+                ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+            ),
+        )
+    }
+    fn alias(&self) -> &str {
+        "blocking-photo"
+    }
+}
+
+#[tokio::test]
+async fn telegram_account_photo_revoke_or_delete_does_not_cancel_dispatch_generation() {
+    for delete in [false, true] {
+        let dir = crate::telegram_account::private_test_dir();
+        let f = Arc::new(
+            AccountFixture::open_with_photos(&dir.path().join("receipts.sqlite"), true).await,
+        );
+        let provider = Arc::new(BlockingPhotoProvider::default());
+        let mut ctx = context_with_provider(
+            f.clone(),
+            Arc::new(RecordingObserver::default()),
+            None,
+            provider.clone(),
+        )
+        .await;
+        let bot = Arc::new(TelegramRecordingChannel::default());
+        let inner = Arc::get_mut(&mut ctx).unwrap();
+        inner.media_pipeline = zeroclaw_config::schema::MediaPipelineConfig {
+            enabled: true,
+            describe_images: true,
+            ..Default::default()
+        };
+        Arc::make_mut(&mut inner.channels_by_name).insert("telegram".into(), bot.clone());
+        let agent = ctx.agent_alias.to_string();
+        let router = AgentRouter::multi(
+            HashMap::from([(agent.clone(), ctx)]),
+            HashMap::from([
+                (format!("{KIND}.{ALIAS}"), agent.clone()),
+                ("telegram".into(), agent),
+            ]),
+            None,
+            None,
+            None,
+        );
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1, 1, image::Rgb([255, 0, 0])))
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let data = jpeg.into_inner();
+        let descriptor =
+            PhotoDescriptor::new(7, data.len() as i64, data.len() as i64, 1, 1).unwrap();
+        let photo = f
+            .photo_candidate(7, "what is this?", descriptor)
+            .await
+            .unwrap();
+        let mut ordinary = photo.clone();
+        ordinary.id = "ordinary".into();
+        ordinary.content = "hello".into();
+        ordinary.channel = "telegram".into();
+        ordinary.channel_alias = None;
+        ordinary.sender = "bot-owner".into();
+        ordinary.reply_target = "bot-owner".into();
+        let mut offers = f.take_native_media_receiver().await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let generation = CancellationToken::new();
+        let dispatch = run_message_dispatch_loop_until_cancelled(rx, router, 2, generation.clone());
+        let native = async {
+            tx.send(photo).await.unwrap();
+            let offer = offers.recv().await.unwrap();
+            let claim = f.claim_native_media(f.epoch, offer).await.unwrap();
+            f.authorize_media_download(f.epoch, &claim).await.unwrap();
+            f.authorize_media_read(f.epoch, &claim).await.unwrap();
+            f.complete_native_media(f.epoch, claim, data).await.unwrap();
+            provider.started.notified().await;
+            if delete {
+                f.retire_deleted_native_photos(f.epoch, 42, vec![7])
+                    .await
+                    .unwrap();
+            } else {
+                f.revoke().await;
+            }
+            tx.send(ordinary).await.unwrap();
+            drop(tx);
+        };
+        tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(dispatch, native);
+        })
+        .await
+        .unwrap();
+        assert!(!generation.is_cancelled());
+        assert!(
+            bot.sent_messages
+                .lock()
+                .await
+                .iter()
+                .any(|s| s.contains("ordinary answer"))
+        );
+        assert_eq!(f.sent_count(), 0);
+        f.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn telegram_account_delete_retires_only_matching_pending_photo() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f =
+        Arc::new(AccountFixture::open_with_photos(&dir.path().join("receipts.sqlite"), true).await);
+    let descriptor = PhotoDescriptor::new(7, 128, 128, 1, 1).unwrap();
+    let deleted = f.photo_candidate(7, "deleted", descriptor).await.unwrap();
+    let other = f
+        .photo_candidate(8, "still present", descriptor)
+        .await
+        .unwrap();
+    let text = f.candidate(9, "text still present").await.unwrap();
+    f.retire_deleted_native_photos(f.epoch, 41, vec![7])
+        .await
+        .unwrap();
+    f.retire_deleted_native_photos(f.epoch, 42, vec![7, 9])
+        .await
+        .unwrap();
+    assert!(!f.admit_inbound(&deleted).await.unwrap());
+    assert!(f.admit_inbound(&other).await.unwrap());
+    assert!(f.admit_inbound(&text).await.unwrap());
     f.close().await.unwrap();
 }
 

@@ -262,6 +262,7 @@ enum Decision {
     TextDenied,
     Text(SelectiveTextReceipt, TextUpdate),
     Photo(SelectivePhotoReceipt, PhotoDescriptor, String),
+    DeletedPhotos(u64, Vec<u64>),
     MediaDownloaded(Option<usize>),
     MediaData(Option<Vec<u8>>),
 }
@@ -698,6 +699,20 @@ impl NativeOwner {
                             if let Some(send) = active_send.as_mut() {
                                 send.update(&update, retired)?;
                             }
+                            if update.kind() == "updateDeleteMessages" {
+                                let meta = update.project::<DeleteMeta>()?;
+                                if meta.is_permanent
+                                    && !meta.from_cache
+                                    && let Ok(chat_id) = u64::try_from(meta.chat_id.get())
+                                {
+                                    let ids = meta
+                                        .message_ids
+                                        .into_iter()
+                                        .filter_map(|id| u64::try_from(id.get()).ok())
+                                        .collect();
+                                    return Ok(Decision::DeletedPhotos(chat_id, ids));
+                                }
+                            }
                             Ok(Decision::Noop)
                         }
                     }
@@ -774,6 +789,14 @@ impl NativeOwner {
                     self.channel
                         .submit_selective_photo(receipt, descriptor, caption),
                 );
+            }
+            Decision::DeletedPhotos(chat_id, ids) => {
+                if let Some(epoch) = self.verified {
+                    self.runtime.block_on(
+                        self.channel
+                            .retire_deleted_native_photos(epoch, chat_id, ids),
+                    )?;
+                }
             }
             Decision::MediaDownloaded(size) => {
                 if let Some(mut media) = self.media.take() {

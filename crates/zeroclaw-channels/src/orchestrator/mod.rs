@@ -9882,7 +9882,7 @@ async fn process_channel_message_with_ingress(
             return;
         }
     }
-    let mut media_lifetime = None;
+    let mut deferred_photo = None;
     if let Some(receipt) = &receipt
         && is_telegram_account_namespace(&msg.channel)
     {
@@ -9893,31 +9893,15 @@ async fn process_channel_message_with_ingress(
                 // The existing hook saw caption text only. Do not route bytes
                 // around an installed content filter or a non-vision provider.
                 if ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
+                    || ctx.sop_engine.is_some()
+                    || ctx.sop_audit.is_some()
                     || !ctx.media_pipeline.enabled
                     || !ctx.media_pipeline.describe_images
-                    || !ctx.model_provider.supports_vision()
                 {
                     receipt.control_returned("deferred_media_unavailable").await;
                     return;
                 }
-                let Ok((attachment, lifetime)) = receipt
-                    .channel
-                    .materialize_inbound_media(&receipt.message, cancellation_token.clone())
-                    .await
-                else {
-                    receipt.control_returned("deferred_media_unavailable").await;
-                    return;
-                };
-                if cancellation_token.is_cancelled()
-                    || lifetime.is_cancelled()
-                    || receipt.channel.inbound_media_status(&receipt.message).await
-                        != DeferredMediaStatus::PhotoReady
-                {
-                    receipt.control_returned("deferred_media_denied").await;
-                    return;
-                }
-                msg.attachments.push(attachment);
-                media_lifetime = Some(lifetime);
+                deferred_photo = Some(receipt.clone());
             }
             DeferredMediaStatus::Blocked => {
                 receipt.control_returned("deferred_media_denied").await;
@@ -9925,22 +9909,41 @@ async fn process_channel_message_with_ingress(
             }
         }
     }
-    let cancelled = cancellation_token.clone();
+    // The dispatcher generation can be shared by unrelated turns. Only this
+    // receipt's child may be cancelled when its media authority expires.
+    let cancelled = if deferred_photo.is_some() {
+        cancellation_token.child_token()
+    } else {
+        cancellation_token
+    };
+    let (lifetime_tx, mut lifetime_rx) = tokio::sync::oneshot::channel();
+    let has_photo = deferred_photo.is_some();
     let inner = process_channel_message_with_delivery_id_inner(
         ctx,
         msg,
-        cancellation_token,
+        cancelled.clone(),
         delivery_message_id,
         inbound_content,
         turn_lease,
+        deferred_photo.map(|receipt| (receipt, lifetime_tx)),
     );
-    if let Some(lifetime) = media_lifetime {
-        tokio::pin!(inner);
+    tokio::pin!(inner);
+    if has_photo {
         tokio::select! {
             biased;
-            _ = lifetime.cancelled() => {
-                cancelled.cancel();
-                inner.await;
+            lifetime = &mut lifetime_rx => {
+                if let Ok(lifetime) = lifetime {
+                    tokio::select! {
+                        biased;
+                        _ = lifetime.cancelled() => {
+                            cancelled.cancel();
+                            inner.await;
+                        }
+                        _ = &mut inner => {}
+                    }
+                } else {
+                    inner.await;
+                }
             }
             _ = &mut inner => {}
         }
@@ -9970,6 +9973,10 @@ async fn process_channel_message_with_delivery_id_inner(
     delivery_message_id: String,
     inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
+    deferred_photo: Option<(
+        IngressReceipt,
+        tokio::sync::oneshot::Sender<CancellationToken>,
+    )>,
 ) {
     if cancellation_token.is_cancelled() {
         return;
@@ -9998,6 +10005,7 @@ async fn process_channel_message_with_delivery_id_inner(
                 delivery_message_id,
                 inbound_content,
                 turn_lease,
+                deferred_photo,
             )
             .await;
         }
@@ -11176,6 +11184,10 @@ async fn process_channel_message_body(
     delivery_message_id: String,
     inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
+    deferred_photo: Option<(
+        IngressReceipt,
+        tokio::sync::oneshot::Sender<CancellationToken>,
+    )>,
 ) {
     ::zeroclaw_log::record!(
         INFO,
@@ -11579,6 +11591,36 @@ async fn process_channel_message_body(
             return;
         }
     };
+    if let Some((receipt, lifetime_tx)) = deferred_photo {
+        use zeroclaw_api::channel::DeferredMediaStatus;
+        if !active_model_provider
+            .capabilities_for_model(&route.model)
+            .vision
+            || cancellation_token.is_cancelled()
+            || receipt.channel.inbound_media_status(&receipt.message).await
+                != DeferredMediaStatus::PhotoReady
+        {
+            return;
+        }
+        let Ok((attachment, lifetime)) = receipt
+            .channel
+            .materialize_inbound_media(&receipt.message, cancellation_token.clone())
+            .await
+        else {
+            return;
+        };
+        if cancellation_token.is_cancelled()
+            || lifetime.is_cancelled()
+            || receipt.channel.inbound_media_status(&receipt.message).await
+                != DeferredMediaStatus::PhotoReady
+            || lifetime_tx.send(lifetime).is_err()
+        {
+            return;
+        }
+        msg.attachments.push(attachment);
+        let pipeline = media_pipeline::MediaPipeline::new(&ctx.media_pipeline, None, true);
+        msg.content = Box::pin(pipeline.process(&msg.content, &msg.attachments)).await;
+    }
     let history_user_content = msg.content.clone();
     // Autosave must not persist heavy/private inline `data:` image bytes into
     // durable memory. Strip them here (path/markers are preserved) before the
@@ -12668,7 +12710,7 @@ async fn process_channel_message_body(
                 image_cache: None,
                 memory: Some(zeroclaw_runtime::agent::memory_inject::TurnMemory {
                     handle: ctx.memory.as_ref(),
-                    query: msg.content.clone(),
+                    query: if private_photo { autosave_content.clone() } else { msg.content.clone() },
                     sessions: memory_sessions.clone(),
                     suppress: !runtime_defaults
                         .config
@@ -13325,13 +13367,24 @@ async fn process_channel_message_body(
             // agent's resolved temperature through unchanged — `None`
             // means the provider sends no `temperature` field (necessary
             // for models that reject it, e.g. claude-opus-4-7).
-            if ctx.auto_save_memory && zeroclaw_memory::meets_autosave_min_length(&msg.content) {
+            let consolidation_content = if private_photo {
+                &autosave_content
+            } else {
+                &msg.content
+            };
+            if ctx.auto_save_memory
+                && zeroclaw_memory::meets_autosave_min_length(consolidation_content)
+            {
                 let memory_strategy = Arc::clone(&ctx.memory_strategy);
                 let model_provider = Arc::clone(&ctx.model_provider);
                 let model = ctx.model.to_string();
                 let temperature = ctx.temperature;
-                let user_msg = msg.content.clone();
-                let assistant_resp = history_response.clone();
+                let user_msg = consolidation_content.clone();
+                let assistant_resp = if private_photo {
+                    strip_inline_data_image_markers(&history_response)
+                } else {
+                    history_response.clone()
+                };
                 let autosave_lease = turn_lease.clone();
                 zeroclaw_spawn::spawn!(async move {
                     let _lease = autosave_lease;
