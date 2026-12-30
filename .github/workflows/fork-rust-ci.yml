@@ -1,7 +1,8 @@
 name: Fork Rust validation
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft]
+  workflow_run:
+    workflows: [Validate PR title]
+    types: [completed]
   workflow_dispatch:
     inputs:
       pr:
@@ -15,11 +16,11 @@ on:
         type: boolean
 permissions: {}
 concurrency:
-  group: fork-rust-pr-${{ github.event.pull_request.number || inputs.pr }}
+  group: fork-rust-${{ github.event.workflow_run.head_branch || inputs.pr }}
   cancel-in-progress: false
 jobs:
   resolve:
-    if: github.repository == 'yanchenko/zeroclaw' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))
+    if: github.repository == 'yanchenko/zeroclaw' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -44,6 +45,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, re, subprocess, time
+          from urllib.parse import urlencode
           repo = os.environ['REPO']
           event = json.load(open(os.environ['GITHUB_EVENT_PATH']))
           def api(path):
@@ -54,17 +56,70 @@ jobs:
               return isinstance(value, str) and re.fullmatch('[0-9a-f]{40}', value)
           def own(p):
               return p['state'] == 'open' and p['base']['repo']['full_name'] == repo and (p['head'].get('repo') or {}).get('full_name') == repo
-          expected = expected_base = expected_draft = None
           force_full = False
           event_name = os.environ['GITHUB_EVENT_NAME']
-          if event_name == 'pull_request_target':
-              assert event['action'] in ('opened', 'reopened', 'synchronize', 'edited', 'ready_for_review', 'converted_to_draft')
-              source = event['pull_request']
-              assert own(source), 'External or closed PR event'
-              pr = source['number']
-              assert type(pr) is int and pr > 0
-              expected, expected_base, expected_draft = source['head']['sha'], source['base']['sha'], source['draft']
-              assert hexsha(expected) and hexsha(expected_base) and type(expected_draft) is bool
+          if event_name == 'workflow_run':
+              run = event['workflow_run']
+              assert run['event'] == 'pull_request' and run['head_repository']['full_name'] == repo
+              expected = run['head_sha']
+              branch = run['head_branch']
+              assert hexsha(expected) and isinstance(branch, str) and 0 < len(branch) <= 1024
+              repo_id = run['head_repository'].get('id')
+              snapshots = {p['number']:p for p in run.get('pull_requests', []) if type(p.get('number')) is int and p['number'] > 0}
+              owner = repo.split('/',1)[0]
+              query = urlencode({'state':'open', 'head':f'{owner}:{branch}', 'per_page':100})
+              # A verified event PR snapshot may identify a test merge rather
+              # than the PR head. It must bind the same branch, repo IDs and
+              # exact head/base as the current API record.
+              def snapshot_matches(p):
+                  s = snapshots.get(p['number'], {})
+                  h, b = s.get('head', {}), s.get('base', {})
+                  return (repo_id is not None and (h.get('repo') or {}).get('id') == repo_id
+                          and (b.get('repo') or {}).get('id') == repo_id
+                          and h.get('ref') == branch and h.get('sha') == p['head']['sha']
+                          and b.get('sha') == p['base']['sha'])
+              merge_parents = None
+              merge_checked = False
+              def matches_snapshot_merge(p):
+                  # The event commit is inspected at most once for all candidates.
+                  if not snapshot_matches(p):
+                      return False
+                  return merge_parents == [p['base']['sha'], p['head']['sha']]
+              for attempt in range(3):
+                  listed = [p for page in pages(f'repos/{repo}/pulls?{query}') for p in page]
+                  nums = {p['number'] for p in listed if type(p.get('number')) is int and p['number'] > 0} | set(snapshots)
+                  candidates = []
+                  for n in sorted(nums):
+                      try:
+                          p = api(f'repos/{repo}/pulls/{n}')
+                      except subprocess.CalledProcessError:
+                          # An associated PR may have disappeared. The exact
+                          # branch API lookup remains the canonical fallback.
+                          continue
+                      if own(p) and p['number'] == n and p['head']['ref'] == branch:
+                          candidates.append(p)
+                  # Diagnostic includes only public PR numbers and commit IDs.
+                  print(f'Title workflow head {expected}, branch {branch!r}, candidate heads {[(p["number"],p["head"]["sha"]) for p in candidates]}')
+                  if not merge_checked and any(p['head']['sha'] != expected and snapshot_matches(p) for p in candidates):
+                      merge_checked = True
+                      try:
+                          c = api(f'repos/{repo}/git/commits/{expected}')
+                          if c['sha'] == expected:
+                              merge_parents = [x['sha'] for x in c['parents']]
+                      except subprocess.CalledProcessError:
+                          pass
+                  matches = [p for p in candidates if p['head']['sha'] == expected or matches_snapshot_merge(p)]
+                  if len(matches) > 1:
+                      associated = [p for p in matches if snapshot_matches(p)]
+                      assert len(associated) == 1, 'Multiple current own-fork PRs on exact title head; dispatch explicitly by PR number'
+                      matches = associated
+                  if len(matches) == 1:
+                      p = matches[0]
+                      break
+                  if attempt < 2:
+                      time.sleep(2)
+              else:
+                  raise RuntimeError('No current own-fork PR matching title branch and exact head or verified test merge; dispatch explicitly by PR number')
           else:
               assert event_name == 'workflow_dispatch'
               raw = event['inputs']['pr']
@@ -73,17 +128,8 @@ jobs:
               flag = event['inputs'].get('full', 'false')
               assert flag in (True, False, 'true', 'false')
               force_full = flag in (True, 'true')
-          # Read the named PR directly. Never scan commit-to-PR associations:
-          # unrelated stacked PRs can share commits. Retry only briefly for API lag.
-          for attempt in range(3):
               p = api(f'repos/{repo}/pulls/{pr}')
               assert own(p) and p['number'] == pr, 'Not an open same-repository PR'
-              if expected is None or (p['head']['sha'] == expected and p['base']['sha'] == expected_base and p['draft'] == expected_draft):
-                  break
-              if attempt < 2:
-                  time.sleep(2)
-          else:
-              raise RuntimeError(f'PR #{pr} no longer matches event head/base/draft: expected {expected}/{expected_base}/{expected_draft}, current {p["head"]["sha"]}/{p["base"]["sha"]}/{p["draft"]}')
           pr, sha, base, draft = p['number'], p['head']['sha'], p['base']['sha'], p['draft']
           assert hexsha(sha) and hexsha(base) and type(draft) is bool
           tier = 'full' if force_full or not draft else 'fast'
