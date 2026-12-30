@@ -13225,14 +13225,16 @@ mod tests {
             .and(body_json(serde_json::json!({"chat_id":-100123,"question":"Choose","options":[{"text":"A"},{"text":"B"}],"allows_multiple_answers":false,"is_anonymous":true})))
             .respond_with(move |_: &wiremock::Request| {
                 let result = match variant.load(Ordering::SeqCst) {
-                    0 => serde_json::json!({"chat":{"id":-100123},"poll":{"id":"fixture-poll"}}),
-                    1 => serde_json::json!({"chat":{"id":-100123},"poll":{"id":""}}),
-                    2 => serde_json::json!({"chat":{"id":-100123},"poll":{}}),
-                    _ => serde_json::json!({"chat":{"id":-100124},"poll":{"id":"fixture-poll"}}),
+                    0 => serde_json::json!({"message_id":101,"chat":{"id":-100123},"poll":{"id":"fixture-poll"}}),
+                    1 => serde_json::json!({"message_id":101,"chat":{"id":-100123},"poll":{"id":""}}),
+                    2 => serde_json::json!({"message_id":101,"chat":{"id":-100123},"poll":{}}),
+                    3 => serde_json::json!({"message_id":101,"chat":{"id":-100124},"poll":{"id":"fixture-poll"}}),
+                    4 => serde_json::json!({"chat":{"id":-100123},"poll":{"id":"fixture-poll"}}),
+                    _ => serde_json::json!({"message_id":0,"chat":{"id":-100123},"poll":{"id":"fixture-poll"}}),
                 };
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":result}))
             })
-            .expect(4).mount(&server).await;
+            .expect(6).mount(&server).await;
         let channel = multi_message_test_channel("default", 0)
             .with_api_base(server.uri())
             .with_trusted_group_resolver(Arc::new(|| vec!["-100123".into()]));
@@ -13245,7 +13247,7 @@ mod tests {
         assert!(channel.send_poll(&poll).await.is_err());
         allowed.store(true, Ordering::SeqCst);
         channel.send_poll(&poll).await.unwrap();
-        for variant in 1..=3 {
+        for variant in 1..=5 {
             receipt_variant.store(variant, Ordering::SeqCst);
             assert!(
                 channel.send_poll(&poll).await.is_err(),
@@ -13284,7 +13286,7 @@ mod tests {
                     "is_anonymous": true,
                 })))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "ok":true,"result":{"chat":{"id":-100123},"poll":{"id":"boundary-poll"}}
+                    "ok":true,"result":{"message_id":102,"chat":{"id":-100123},"poll":{"id":"boundary-poll"}}
                 })))
                 .expect(1)
                 .mount(&server)
