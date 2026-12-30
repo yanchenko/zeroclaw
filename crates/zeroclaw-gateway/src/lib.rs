@@ -20,6 +20,8 @@ pub mod api_skills;
 pub mod api_sop;
 pub mod api_sop_author;
 mod api_sop_webhook;
+#[cfg(feature = "channel-telegram-account-web")]
+mod api_telegram_onboarding;
 pub mod api_upload;
 #[cfg(feature = "webauthn")]
 pub mod api_webauthn;
@@ -890,6 +892,8 @@ pub struct GatewaySupervision {
     /// Where the relay bridge hands over the browser connections of a
     /// relay-served dashboard (`[relay.dashboard]`). `None` serves none.
     dashboard_ingress: Option<zeroclaw_runtime::relay_dashboard::DashboardIngress>,
+    #[cfg(feature = "channel-telegram-account-web")]
+    telegram_onboarding: Option<zeroclaw_telegram_account_native::WebAccountController>,
 }
 
 impl GatewaySupervision {
@@ -908,6 +912,8 @@ impl GatewaySupervision {
             authority,
             sop_driver_handles,
             dashboard_ingress: None,
+            #[cfg(feature = "channel-telegram-account-web")]
+            telegram_onboarding: None,
             session_coordination: None,
         }
     }
@@ -926,6 +932,17 @@ impl GatewaySupervision {
         coordination: Option<GatewaySessionCoordination>,
     ) -> Self {
         self.session_coordination = coordination;
+        self
+    }
+
+    /// Carry the process-owned protected enrollment controller into this generation.
+    #[cfg(feature = "channel-telegram-account-web")]
+    #[must_use]
+    pub fn with_telegram_onboarding(
+        mut self,
+        controller: zeroclaw_telegram_account_native::WebAccountController,
+    ) -> Self {
+        self.telegram_onboarding = Some(controller);
         self
     }
 
@@ -1550,6 +1567,8 @@ pub async fn run_gateway_with_plugin_webhooks(
         authority,
         sop_driver_handles,
         dashboard_ingress,
+        #[cfg(feature = "channel-telegram-account-web")]
+        telegram_onboarding,
     } = supervision;
     let session_coordination =
         session_coordination.unwrap_or_else(GatewaySessionCoordination::for_gateway);
@@ -2882,8 +2901,20 @@ pub async fn run_gateway_with_plugin_webhooks(
         )))
     });
 
+    #[cfg(feature = "channel-telegram-account-web")]
+    let telegram_routes = telegram_onboarding
+        .map(|controller| {
+            api_telegram_onboarding::router(
+                controller,
+                principal_gate::ConfigRouteAuth::new(&inbound_auth, &state.config),
+            )
+        })
+        .unwrap_or_default();
+    #[cfg(not(feature = "channel-telegram-account-web"))]
+    let telegram_routes = Router::new();
     // Build router with middleware
     let inner = Router::new()
+        .merge(telegram_routes)
         .merge(config_admin_router(principal_gate::ConfigRouteAuth::new(
             &inbound_auth,
             &state.config,
