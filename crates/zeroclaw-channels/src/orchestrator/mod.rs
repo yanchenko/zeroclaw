@@ -14775,7 +14775,15 @@ async fn run_message_dispatch_loop_until_cancelled(
             .cloned()
             .or_else(|| router.by_agent.values().next().cloned());
         let mut ingress_receipt = None;
-        let ingress_ctx = router.resolve(&msg).or_else(|| gate_ctx.clone());
+        let resolved_owner = router.resolve(&msg);
+        if is_speech_broker_channel(&msg.channel)
+            && !resolved_owner
+                .as_ref()
+                .is_some_and(|ctx| find_channel_for_message(&ctx.channels_by_name, &msg).is_some())
+        {
+            continue;
+        }
+        let ingress_ctx = resolved_owner.or_else(|| gate_ctx.clone());
         if let Some(ctx) = ingress_ctx
             && let Some(channel) = find_channel_for_message(&ctx.channels_by_name, &msg).cloned()
         {
@@ -16876,10 +16884,28 @@ fn publish_cron_channel_registry(
     (registry, lease)
 }
 
+// Voice broker envelopes always carry an exact configured alias. Neither
+// a room qualifier nor a composite registry key is an inbound channel name.
+fn is_speech_broker_channel(channel: &str) -> bool {
+    channel == "speech_to_speech"
+        || channel.starts_with("speech_to_speech:")
+        || channel.starts_with("speech_to_speech.")
+}
+
 fn find_channel_for_message<'a>(
     channels: &'a HashMap<String, Arc<dyn Channel>>,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> Option<&'a Arc<dyn Channel>> {
+    if is_speech_broker_channel(&msg.channel) {
+        if msg.channel != "speech_to_speech" {
+            return None;
+        }
+        let alias = msg.channel_alias.as_deref().filter(|s| !s.is_empty())?;
+        let key = format!("speech_to_speech.{alias}");
+        return channels
+            .get(&key)
+            .filter(|ch| ch.name() == "speech_to_speech" && ch.alias() == alias);
+    }
     if let Some(alias) = msg.channel_alias.as_deref().filter(|s| !s.is_empty()) {
         let composite = format!("{}.{alias}", msg.channel);
         if let Some(ch) = channels.get(&composite) {
@@ -27736,6 +27762,124 @@ temperature = 0.3
 
         assert!(target.is_none());
         assert!(!prompt.contains("addressable handle on this channel"));
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[test]
+    fn speech_route_requires_exact_registered_speech_alias() {
+        let gemini: Arc<dyn Channel> = Arc::new(
+            crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
+        );
+        let channels = HashMap::from([
+            ("speech_to_speech".into(), gemini.clone()),
+            ("speech_to_speech.gemini".into(), gemini.clone()),
+            // A malformed alias map must not authenticate another route.
+            ("speech_to_speech.wrong".into(), gemini.clone()),
+        ]);
+        let exact = channel_message("speech_to_speech", Some("gemini"));
+        assert!(Arc::ptr_eq(
+            find_channel_for_message(&channels, &exact).unwrap(),
+            &gemini
+        ));
+        for message in [
+            channel_message("speech_to_speech", Some("gpt-disabled")),
+            channel_message("speech_to_speech", Some("wrong")),
+            channel_message("speech_to_speech", None),
+            channel_message("speech_to_speech", Some("")),
+            channel_message("speech_to_speech:qualifier", Some("gpt-disabled")),
+        ] {
+            assert!(
+                find_channel_for_message(&channels, &message).is_none(),
+                "missing/malformed voice alias resolved to another channel"
+            );
+        }
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn speech_route_missing_speech_alias_never_reaches_legacy_single_agent() {
+        let gemini: Arc<dyn Channel> = Arc::new(
+            crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
+        );
+        let provider = Arc::new(ContentRecordingProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            gemini.clone(),
+            provider.clone(),
+            Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        Arc::get_mut(&mut ctx).unwrap().channels_by_name = Arc::new(HashMap::from([
+            ("speech_to_speech".into(), gemini.clone()),
+            ("speech_to_speech.gemini".into(), gemini),
+        ]));
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let mut message = channel_message("speech_to_speech", Some("gpt-disabled"));
+        message.explicitly_addressed = true;
+        message.content = "consult for an unregistered voice alias".into();
+        tx.send(message).await.unwrap();
+        drop(tx);
+        run_message_dispatch_loop(rx, AgentRouter::single(ctx), 1).await;
+        assert!(
+            provider.seen.lock().unwrap().is_empty(),
+            "unregistered voice alias reached the model"
+        );
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[test]
+    fn speech_route_dot_qualified_channel_is_not_an_envelope() {
+        let gemini: Arc<dyn Channel> = Arc::new(
+            crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
+        );
+        let channels = HashMap::from([
+            ("speech_to_speech.gemini".into(), gemini.clone()),
+            ("speech_to_speech".into(), gemini),
+        ]);
+        for alias in [None, Some(""), Some("gemini")] {
+            let message = channel_message("speech_to_speech.gemini", alias);
+            assert!(
+                find_channel_for_message(&channels, &message).is_none(),
+                "composite registry key accepted as inbound channel name"
+            );
+        }
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn speech_route_dot_qualified_channel_never_reaches_legacy_single_agent() {
+        let gemini: Arc<dyn Channel> = Arc::new(
+            crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
+        );
+        let provider = Arc::new(ContentRecordingProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            gemini.clone(),
+            provider.clone(),
+            Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        Arc::get_mut(&mut ctx).unwrap().channels_by_name = Arc::new(HashMap::from([
+            ("speech_to_speech".into(), gemini.clone()),
+            ("speech_to_speech.gemini".into(), gemini),
+        ]));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut message = channel_message("speech_to_speech.gemini", None);
+        message.explicitly_addressed = true;
+        message.content = "consult with a composite channel name".into();
+        tx.send(message).await.unwrap();
+        drop(tx);
+        run_message_dispatch_loop(rx, AgentRouter::single(ctx), 1).await;
+        assert!(
+            provider.seen.lock().unwrap().is_empty(),
+            "composite voice channel reached the model"
+        );
     }
 
     #[test]
