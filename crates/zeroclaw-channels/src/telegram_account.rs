@@ -1675,4 +1675,202 @@ mod tests {
         );
         assert!(!db.exists());
     }
+
+    #[tokio::test]
+    async fn account_incoming_call_requires_voice_and_exact_fresh_owner_offer() {
+        let dir = private_test_dir();
+        let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        assert!(channel.begin_native_call_observation(epoch).await.is_err());
+        let chat_ticket = channel.prepare_native_chat_consent().await.unwrap();
+        assert!(
+            channel
+                .grant_native_voice_consent(chat_ticket)
+                .await
+                .is_err()
+        );
+        let stale = channel.prepare_native_voice_consent().await.unwrap();
+        channel.revoke_native_voice_consent().await.unwrap();
+        assert!(channel.grant_native_voice_consent(stale).await.is_err());
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+
+        for (peer, local, unique) in [(43, 7, -9), (42, 0, -9), (42, 7, 0)] {
+            let obs = channel.begin_native_call_observation(epoch).await.unwrap();
+            assert!(
+                channel
+                    .record_native_incoming_call(obs, peer, local, unique)
+                    .await
+                    .is_err()
+            );
+        }
+        let obs = channel.begin_native_call_observation(epoch).await.unwrap();
+        channel.revoke_native_voice_consent().await.unwrap();
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        assert!(
+            channel
+                .record_native_incoming_call(obs, 42, 7, -9)
+                .await
+                .is_err()
+        );
+        let obs = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(
+            channel
+                .record_native_incoming_call(obs, 42, 7, -9)
+                .await
+                .unwrap()
+        );
+        let obs = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(
+            !channel
+                .record_native_incoming_call(obs, 42, 7, -9)
+                .await
+                .unwrap()
+        );
+        let offer = channel
+            .prepare_native_incoming_call()
+            .await
+            .unwrap()
+            .unwrap();
+        let duplicate = channel
+            .prepare_native_incoming_call()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            channel
+                .take_native_incoming_call(epoch)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        channel.accept_native_incoming_call(offer).await.unwrap();
+        assert!(
+            channel
+                .accept_native_incoming_call(duplicate)
+                .await
+                .is_err()
+        );
+        let lease = channel
+            .take_native_incoming_call(epoch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.call_id(), 7);
+        assert_eq!(lease.unique_id(), -9);
+        assert!(
+            channel
+                .take_native_incoming_call(epoch)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        channel
+            .check_native_call(epoch, lease.authority())
+            .await
+            .unwrap();
+        let worker = channel.clone();
+        let authority = lease.authority();
+        std::thread::spawn(move || worker.check_native_call_now(epoch, authority))
+            .join()
+            .unwrap()
+            .unwrap();
+        channel.revoke_native_voice_consent().await.unwrap();
+        assert!(lease.cancellation().is_cancelled());
+        assert!(
+            channel
+                .check_native_call(epoch, lease.authority())
+                .await
+                .is_err()
+        );
+        assert!(channel.begin_native_call_observation(epoch).await.is_err());
+        let worker = channel.clone();
+        assert!(
+            std::thread::spawn(move || worker.begin_selective_receive_for(epoch).map(|_| ()))
+                .join()
+                .unwrap()
+                .is_ok()
+        );
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_voice_consent_independent_and_stale_call_cannot_stop_replacement() {
+        let dir = private_test_dir();
+        let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        let obs = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(
+            channel
+                .record_native_incoming_call(obs, 42, 7, -9)
+                .await
+                .unwrap()
+        );
+        let offer = channel
+            .prepare_native_incoming_call()
+            .await
+            .unwrap()
+            .unwrap();
+        channel.accept_native_incoming_call(offer).await.unwrap();
+        let first = channel
+            .take_native_incoming_call(epoch)
+            .await
+            .unwrap()
+            .unwrap();
+        let obs = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(
+            channel
+                .record_native_incoming_call(obs, 42, 8, -10)
+                .await
+                .is_err()
+        );
+        channel.revoke_native_chat_consent().await.unwrap();
+        assert!(first.cancellation().is_cancelled());
+        let worker = channel.clone();
+        assert!(
+            std::thread::spawn(move || worker.begin_selective_receive_for(epoch).map(|_| ()))
+                .join()
+                .unwrap()
+                .is_err()
+        );
+
+        let obs = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(
+            !channel
+                .record_native_incoming_call(obs, 42, 7, -9)
+                .await
+                .unwrap()
+        );
+        let obs = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(
+            channel
+                .record_native_incoming_call(obs, 42, 9, -11)
+                .await
+                .unwrap()
+        );
+        let offer = channel
+            .prepare_native_incoming_call()
+            .await
+            .unwrap()
+            .unwrap();
+        channel.accept_native_incoming_call(offer).await.unwrap();
+        let second = channel
+            .take_native_incoming_call(epoch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(second.generation() > first.generation());
+        channel.stop_native_call(first.authority()).await.unwrap();
+        assert!(!second.cancellation().is_cancelled());
+        channel
+            .check_native_call(epoch, second.authority())
+            .await
+            .unwrap();
+        channel.revoke_native_voice_consent().await.unwrap();
+        assert!(second.cancellation().is_cancelled());
+        grant(&channel).await;
+        assert!(channel.begin_native_call_observation(epoch).await.is_err());
+        channel.close().await.unwrap();
+    }
 }
