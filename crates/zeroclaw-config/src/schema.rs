@@ -47134,6 +47134,22 @@ access_token = "tok"
         let mut config = Config::default();
         assert!(!TelegramAccountConfig::default().enabled);
         assert!(TelegramAccountConfig::default().voice_provider.is_none());
+        let legacy: TelegramAccountConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.capabilities, TelegramAccountCapabilities::default());
+        let partial: TelegramAccountConfig = toml::from_str(
+            "[capabilities]\nphotos = true\noutbound_voice_notes = true\n",
+        ).unwrap();
+        assert_eq!(partial.capabilities, TelegramAccountCapabilities {
+            photos: true,
+            outbound_voice_notes: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            toml::from_str::<TelegramAccountConfig>(&toml::to_string(&partial).unwrap())
+                .unwrap().capabilities,
+            partial.capabilities
+        );
+        assert!(toml::from_str::<TelegramAccountConfig>("[capabilities]\nvoice = true\n").is_err());
         assert!(!config.channels.is_channel_configured("telegram_account"));
         config.channels.telegram_account.insert(
             "private".into(),

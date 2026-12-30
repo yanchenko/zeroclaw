@@ -398,7 +398,13 @@ mod tests {
             state_directory: "/private/account".into(),
             voice_provider: None,
         };
+        let mut scope = scope;
+        scope.capabilities.photos = true;
         let profile = confirmed_profile(&scope);
+        assert_eq!(profile.capabilities, scope.capabilities);
+        let legacy: Confirmation = serde_json::from_str(r#"{"setup_id":"fixture","allow_chat":false}"#).unwrap();
+        assert_eq!(legacy.capabilities, Default::default());
+        assert!(serde_json::from_str::<Confirmation>(r#"{"setup_id":"fixture","allow_chat":false,"capabilities":{"voice":true}}"#).is_err());
         assert!(profile.enabled);
         assert_eq!(profile.owner_id, scope.owner_id);
         assert_eq!(profile.account_generation, scope.account_generation);

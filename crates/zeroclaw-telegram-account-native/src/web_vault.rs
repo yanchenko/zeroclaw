@@ -664,6 +664,13 @@ mod tests {
             },
         );
         assert!(scope.validate_config(&cfg).is_ok());
+        let mut legacy = serde_json::to_value(&scope).unwrap();
+        legacy.as_object_mut().unwrap().remove("capabilities");
+        let old_scope: EnrollmentScope = serde_json::from_value(legacy).unwrap();
+        assert_eq!(old_scope.capabilities, Default::default());
+        cfg.channels.telegram_account.get_mut("private").unwrap().capabilities.photos = true;
+        assert!(scope.validate_config(&cfg).is_err());
+        cfg.channels.telegram_account.get_mut("private").unwrap().capabilities.photos = false;
         cfg.channels
             .telegram_account
             .get_mut("private")

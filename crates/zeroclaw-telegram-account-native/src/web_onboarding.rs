@@ -1847,7 +1847,13 @@ mod tests {
     async fn confirm_has_no_replay_and_claim_uses_exact_persisted_scope() {
         let (_dir, cfg) = fixture();
         let (mut draft, _tx) = draft(&cfg);
-        let scope = draft.record.as_ref().unwrap().scope.clone();
+        let mut scope = draft.record.as_ref().unwrap().scope.clone();
+        let selected = zeroclaw_config::schema::TelegramAccountCapabilities {
+            photos: true,
+            outbound_voice_notes: true,
+            ..Default::default()
+        };
+        scope.capabilities = selected;
         draft.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
             scope.enrollment(),
         ));
@@ -1860,19 +1866,19 @@ mod tests {
         }
         assert!(
             controller
-                .confirm(&cfg, "other-operator", "setup-fixture", true)
+                .confirm(&cfg, "other-operator", "setup-fixture", true, selected)
                 .await
                 .is_err()
         );
         assert!(
             controller
-                .confirm(&cfg, "shared-operator", "wrong", true)
+                .confirm(&cfg, "shared-operator", "wrong", true, selected)
                 .await
                 .is_err()
         );
         assert_eq!(
             controller
-                .confirm(&cfg, "shared-operator", "setup-fixture", true)
+                .confirm(&cfg, "shared-operator", "setup-fixture", true, selected)
                 .await
                 .unwrap(),
             scope
@@ -1883,10 +1889,13 @@ mod tests {
             &scope.alias,
         )
         .unwrap();
-        assert!(vault.remembered(&vault.read().unwrap()));
+        let persisted = vault.read().unwrap();
+        assert_eq!(persisted.scope.capabilities, selected);
+        assert!(persisted.voice_grant.is_none());
+        assert!(vault.remembered(&persisted));
         assert!(
             controller
-                .confirm(&cfg, "shared-operator", "setup-fixture", true)
+                .confirm(&cfg, "shared-operator", "setup-fixture", true, selected)
                 .await
                 .is_err()
         );
@@ -1906,7 +1915,7 @@ mod tests {
         assert!(!vault.remembered(&vault.read().unwrap()));
         assert_eq!(
             controller
-                .confirm(&cfg, "shared-operator", "setup-fixture", true)
+                .confirm(&cfg, "shared-operator", "setup-fixture", true, selected)
                 .await
                 .unwrap(),
             scope
@@ -1926,6 +1935,10 @@ mod tests {
                 .is_err()
         );
         assert!(!controller.has_claim_candidate(&wrong).await);
+        let mut changed = committed.clone();
+        changed.channels.telegram_account.get_mut("private").unwrap().capabilities.documents = true;
+        assert!(!controller.has_claim_candidate(&changed).await);
+        assert!(controller.claim(&changed, CancellationToken::new()).await.is_err());
         assert!(controller.has_claim_candidate(&committed).await);
         let managed = controller
             .claim(&committed, CancellationToken::new())
