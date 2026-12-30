@@ -1500,6 +1500,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn photo_materialization_requires_exact_bound_receipt_and_revocation_retires_it() {
+        use zeroclaw_api::channel::DeferredMediaStatus;
+        let dir = private_test_dir();
+        let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let (tx, mut inbound) = async_mpsc::channel(1);
+        let worker = channel.clone();
+        let listener = ::zeroclaw_spawn::spawn!(async move { worker.listen(tx).await });
+        let mut offers = channel.take_native_media_receiver().await.unwrap();
+        let now = unix_now().unwrap();
+        let worker = channel.clone();
+        let receipt = std::thread::spawn(move || {
+            let window = worker.begin_selective_receive_for(epoch)?;
+            worker.capture_selective_photo(window, 7, now)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        let descriptor = PhotoDescriptor::new(17, 128, 128, 16, 16).unwrap();
+        channel
+            .submit_selective_photo(receipt, descriptor, "caption".into())
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(COMMAND_TIMEOUT, inbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(msg.attachments.is_empty());
+        assert_eq!(
+            channel.inbound_media_status(&msg).await,
+            DeferredMediaStatus::Blocked
+        );
+        assert!(channel.admit_inbound(&msg).await.unwrap());
+        assert!(
+            channel
+                .materialize_inbound_media(&msg, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        channel
+            .inbound_runtime_bound(&msg, "agent", "history")
+            .await
+            .unwrap();
+        assert_eq!(
+            channel.inbound_media_status(&msg).await,
+            DeferredMediaStatus::PhotoReady
+        );
+        let cancel = CancellationToken::new();
+        let work = channel.materialize_inbound_media(&msg, cancel.clone());
+        tokio::pin!(work);
+        let offer = tokio::select! {
+            offer = offers.recv() => offer.unwrap(),
+            _ = &mut work => panic!("materialization completed before native claim"),
+        };
+        let claim = channel.claim_native_media(epoch, offer).await.unwrap();
+        assert_eq!(claim.descriptor(), descriptor);
+        channel
+            .authorize_media_download(epoch, &claim)
+            .await
+            .unwrap();
+        channel.revoke_native_chat_consent().await.unwrap();
+        assert!(channel.authorize_media_read(epoch, &claim).await.is_err());
+        assert!(work.await.is_err());
+        assert!(offers.try_recv().is_err());
+        channel.close().await.unwrap();
+        listener.abort();
+    }
+
+    #[test]
+    fn photo_descriptor_rejects_unbounded_or_inconsistent_metadata() {
+        for (id, size, expected, width, height) in [
+            (0, 1, 1, 1, 1),
+            (1, 0, 0, 1, 1),
+            (1, 1, 1, 2049, 1),
+            (1, 1, -1, 1, 1),
+            (1, i64::MAX, 1, 1, 1),
+            (1, 1, 1, 0, 1),
+        ] {
+            assert!(PhotoDescriptor::new(id, size, expected, width, height).is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn account_open_rejects_noncanonical_alias_before_storage() {
         let dir = private_test_dir();
         let db = dir.path().join("receipts.sqlite");
