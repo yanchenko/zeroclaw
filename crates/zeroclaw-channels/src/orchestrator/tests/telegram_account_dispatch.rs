@@ -663,7 +663,9 @@ async fn registered_native_voice_route_admits_one_exact_actor_lease_and_dispatch
         }
     }
 
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut f = AccountFixture::open(&dir.path().join("owner.sqlite")).await;
     let voice = f
         .registration
