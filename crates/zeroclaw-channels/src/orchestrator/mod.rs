@@ -8997,6 +8997,20 @@ fn spawn_supervised_listener(
     )
 }
 
+/// Only the exact registered native account listeners share the native
+/// lifecycle. Failure or closure must not cancel the daemon generation.
+fn supervised_listener_cancel(
+    channel: &dyn Channel,
+    generation: &CancellationToken,
+    native: Option<&CancellationToken>,
+) -> CancellationToken {
+    if is_private_account_namespace(channel.name()) {
+        native.unwrap_or(generation).clone()
+    } else {
+        generation.clone()
+    }
+}
+
 fn prepare_supervised_channel(ch: &Arc<dyn Channel>, cancel: &CancellationToken) {
     ch.set_cancel_token(cancel.clone());
 }
@@ -20466,12 +20480,13 @@ pub async fn start_channels_with_native_account(
     start_channels_with_authority_and_native_account(
         authority,
         None,
-        cancel,
+        cancel.clone(),
         None,
         None,
         None,
         None,
         registration,
+        cancel,
     )
     .await
 }
@@ -20488,6 +20503,7 @@ pub async fn start_channels_with_authority_and_native_account(
     plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
     registration: NativeAccountRegistration,
+    native_cancel: CancellationToken,
 ) -> Result<()> {
     Box::pin(start_channels_with_registration(
         authority,
@@ -20497,7 +20513,7 @@ pub async fn start_channels_with_authority_and_native_account(
         sop_audit,
         plugin_webhooks,
         sop_driver_sink,
-        Some(registration),
+        Some((registration, native_cancel)),
     ))
     .await
 }
@@ -20510,7 +20526,7 @@ async fn start_channels_with_registration(
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
     plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
-    native_account: Option<NativeAccountRegistration>,
+    native_account: Option<(NativeAccountRegistration, CancellationToken)>,
 ) -> Result<()> {
     #[cfg(not(any(test, feature = "channel-telegram-account")))]
     let _ = native_account;
@@ -20550,7 +20566,7 @@ async fn start_channels_with_registration(
     }
 
     #[cfg(any(test, feature = "channel-telegram-account"))]
-    if let Some(registration) = native_account.as_ref() {
+    if let Some((registration, _)) = native_account.as_ref() {
         registration.validate(&config, &enabled_agents)?;
     }
     let observer: Arc<dyn Observer> =
@@ -21092,7 +21108,7 @@ async fn start_channels_with_registration(
                 });
             }
             #[cfg(any(test, feature = "channel-telegram-account"))]
-            if let Some(registration) = native_account.as_ref() {
+            if let Some((registration, _)) = native_account.as_ref() {
                 registration.append(&mut configured_channels)?;
             }
             let channels_by_name = Arc::new(configured_channel_map(&configured_channels));
@@ -21295,7 +21311,7 @@ async fn start_channels_with_registration(
     #[cfg(any(test, feature = "channel-telegram-account"))]
     let owner_by_channel_key = {
         let mut owners = owner_by_channel_key;
-        if let Some(registration) = native_account.as_ref() {
+        if let Some((registration, _)) = native_account.as_ref() {
             registration.bind(&agent_ctxs, &mut owners).await?;
         }
         owners
@@ -21434,8 +21450,11 @@ async fn start_channels_with_registration(
             )
         })
         .collect();
+    let native_cancel = native_account.as_ref().map(|(_, cancel)| cancel);
     for cc in &prepared_channels {
-        prepare_supervised_channel(&cc.channel, &cancel);
+        let listener_cancel =
+            supervised_listener_cancel(cc.channel.as_ref(), &cancel, native_cancel);
+        prepare_supervised_channel(&cc.channel, &listener_cancel);
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<zeroclaw_api::channel::ChannelMessage>(100);
     let listener_handles: Vec<_> = prepared_channels
@@ -21453,7 +21472,7 @@ async fn start_channels_with_registration(
                     .reliability
                     .channel_max_backoff_secs
                     .max(DEFAULT_CHANNEL_MAX_BACKOFF_SECS),
-                cancel.clone(),
+                supervised_listener_cancel(cc.channel.as_ref(), &cancel, native_cancel),
             )
         })
         .collect();
