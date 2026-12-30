@@ -663,13 +663,13 @@ impl NativeOwner {
                 anyhow::bail!("native account identity or authorization lost");
             }
             Decision::ChatMediaPermissions(document, voice) => {
-                if let Some(batch) = self.verification.as_mut() {
-                    if batch.chat_requested {
-                        // No ordering between the pending snapshot and update.
-                        batch.permission_changed_while_reading = true;
-                        batch.document_permission = None;
-                        batch.voice_permission = None;
-                    }
+                if let Some(batch) = self.verification.as_mut()
+                    && batch.chat_requested
+                {
+                    // No ordering between the pending snapshot and update.
+                    batch.permission_changed_while_reading = true;
+                    batch.document_permission = None;
+                    batch.voice_permission = None;
                 }
                 if let Some(epoch) = self.verified {
                     self.runtime.block_on(
