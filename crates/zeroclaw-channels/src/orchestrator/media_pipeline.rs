@@ -127,25 +127,35 @@ impl<'a> MediaPipeline<'a> {
     }
 
     /// Transcribe an audio attachment using the existing transcription infra.
-    async fn process_audio(&self, attachment: &MediaAttachment) -> String {
-        let Some(manager) = self.transcription_manager else {
-            return "[Audio: attached]".to_string();
-        };
-
-        match manager
+    /// The shared audio transformation, without a textual failure sentinel.
+    /// Voice-only ingress may require real speech before running the agent.
+    pub(super) async fn transcribe_audio_text(
+        &self,
+        attachment: &MediaAttachment,
+    ) -> anyhow::Result<String> {
+        let manager = self
+            .transcription_manager
+            .ok_or_else(|| anyhow::Error::msg("transcription unavailable"))?;
+        manager
             .transcribe(&attachment.data, &attachment.file_name)
             .await
-        {
-            Ok(text) => {
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    "[Audio transcription: (empty)]".to_string()
-                } else {
-                    format!("[Audio transcription: {trimmed}]")
-                }
-            }
-            Err(err) => {
-                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"file": attachment.file_name, "error": format!("{}", err)})), "Media pipeline: audio transcription failed");
+            .map(|text| text.trim().to_owned())
+            .map_err(|_| anyhow::Error::msg("transcription failed"))
+    }
+    async fn process_audio(&self, attachment: &MediaAttachment) -> String {
+        if self.transcription_manager.is_none() {
+            return "[Audio: attached]".to_string();
+        }
+        match self.transcribe_audio_text(attachment).await {
+            Ok(text) if text.is_empty() => "[Audio transcription: (empty)]".to_string(),
+            Ok(text) => format!("[Audio transcription: {text}]"),
+            Err(_) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                    "Media pipeline: audio transcription failed"
+                );
                 "[Audio: transcription failed]".to_string()
             }
         }

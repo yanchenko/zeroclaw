@@ -1194,6 +1194,22 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         Ok(())
     }
 
+    /// Readiness for deferred voice material for one bound ingress receipt.
+    async fn inbound_voice_note_readiness(
+        &self,
+        _message: &ChannelMessage,
+    ) -> ConversationCapabilityReadiness {
+        ConversationCapabilityReadiness::Unsupported
+    }
+    /// Materialize only an admitted, bound, still-current receipt.
+    async fn materialize_inbound_voice_note(
+        &self,
+        _message: &ChannelMessage,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<(crate::media::MediaAttachment, CancellationToken)> {
+        anyhow::bail!("deferred voice note unsupported")
+    }
+
     /// Send a message through this channel
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()>;
 

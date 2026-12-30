@@ -20,10 +20,115 @@ use zeroclaw_api::{
         Channel, ChannelConversationScope, ChannelMessage, FinalizeUndelivered,
         NativePollReadiness, PollRequest, SendMessage,
     },
+    media::MediaAttachment,
 };
 
 const KIND: &str = "telegram_account";
 const CAPACITY: usize = 8;
+/// One bounded OGG voice note; comfortably inside TDLib's JSON wire cap.
+pub const MAX_ACCOUNT_VOICE_BYTES: u64 = 2 * 1024 * 1024;
+const VOICE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
+const VOICE_PLACEHOLDER: &str = "[Voice note]";
+
+#[derive(Clone, Copy, Default)]
+pub struct AccountChannelOptions {
+    pub draft_streaming: bool,
+    pub voice_notes: bool,
+}
+
+/// The narrow native descriptor contains no local path, remote URL, waveform,
+/// transcript or arbitrary RPC method. Construct only from an authorized
+/// ordinary messageVoiceNote projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceNoteDescriptor {
+    file_id: i32,
+    limit: u64,
+}
+impl VoiceNoteDescriptor {
+    pub fn new(
+        file_id: i32,
+        size: i64,
+        expected_size: i64,
+        duration: i32,
+        mime: &str,
+    ) -> Result<Self> {
+        ensure!(
+            file_id > 0
+                && size >= 0
+                && expected_size >= 0
+                && (1..=300).contains(&duration)
+                && mime == "audio/ogg",
+            "account voice metadata denied"
+        );
+        let limit = u64::try_from(if size > 0 { size } else { expected_size })?;
+        ensure!(
+            (1..=MAX_ACCOUNT_VOICE_BYTES).contains(&limit)
+                && size as u64 <= MAX_ACCOUNT_VOICE_BYTES
+                && expected_size as u64 <= MAX_ACCOUNT_VOICE_BYTES,
+            "account voice size denied"
+        );
+        Ok(Self { file_id, limit })
+    }
+    pub fn file_id(self) -> i32 {
+        self.file_id
+    }
+    pub fn download_limit(self) -> u64 {
+        self.limit
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VoiceNoteStage {
+    Ready,
+    Queued,
+    Claimed,
+    Download,
+    Read,
+    Done,
+}
+struct ActiveVoiceNote {
+    descriptor: VoiceNoteDescriptor,
+    stage: VoiceNoteStage,
+    lifetime: CancellationToken,
+}
+impl Drop for ActiveVoiceNote {
+    fn drop(&mut self) {
+        self.lifetime.cancel();
+    }
+}
+#[derive(Clone)]
+struct VoiceClaimKey {
+    id: String,
+    captured: Authority,
+    descriptor: VoiceNoteDescriptor,
+    deadline: Instant,
+    cancel: CancellationToken,
+    lifetime: CancellationToken,
+}
+impl VoiceClaimKey {
+    fn expired(&self) -> bool {
+        self.cancel.is_cancelled()
+            || self.lifetime.is_cancelled()
+            || Instant::now() >= self.deadline
+    }
+}
+pub struct VoiceNoteOffer {
+    key: VoiceClaimKey,
+    completion: oneshot::Sender<MediaAttachment>,
+}
+pub struct ClaimedVoiceNote {
+    key: VoiceClaimKey,
+    completion: oneshot::Sender<MediaAttachment>,
+}
+impl ClaimedVoiceNote {
+    pub fn descriptor(&self) -> VoiceNoteDescriptor {
+        self.key.descriptor
+    }
+    pub fn cancelled_or_expired(&self) -> bool {
+        self.key.expired() || self.completion.is_closed()
+    }
+}
+
 /// Bound shared by the account worker and trusted transport projection.
 pub const MAX_ACCOUNT_TEXT_BYTES: usize = crate::telegram_owner_gate::MAX_TEXT_BYTES;
 /// Maximum freshness window for newly received account messages.
@@ -139,6 +244,13 @@ pub struct SelectiveTextReceipt {
     message_id: u64,
     sent_at_secs: u64,
 }
+/// Separate move-only capability; a text receipt cannot authorize a media read.
+pub struct SelectiveVoiceReceipt(SelectiveTextReceipt);
+impl SelectiveVoiceReceipt {
+    pub fn check_projection_deadline(&self) -> Result<()> {
+        self.0.check_projection_deadline()
+    }
+}
 impl SelectiveTextReceipt {
     /// Local monotonic bound only. The actor rechecks authority at submit.
     pub fn check_projection_deadline(&self) -> Result<()> {
@@ -240,6 +352,7 @@ struct Pending {
     meta: MessageMeta,
     original: ChannelMessage,
     deadline: Instant,
+    voice: Option<VoiceNoteDescriptor>,
 }
 struct Active {
     captured: Authority,
@@ -251,6 +364,7 @@ struct Active {
     claimed: bool,
     handed_off: bool,
     draft: Option<ActiveDraft>,
+    voice: Option<ActiveVoiceNote>,
 }
 struct ActiveDraft {
     server_id: Option<i64>,
@@ -398,6 +512,43 @@ impl State {
         } else {
             self.selective_grant = None;
         }
+        Ok(())
+    }
+    fn voice_claim_current(
+        &self,
+        key: &VoiceClaimKey,
+        epoch: NativeIdentityEpoch,
+        stage: VoiceNoteStage,
+    ) -> bool {
+        !key.expired()
+            && self.gate.same_identity_epoch(epoch.0)
+            && self.gate.check_chat(key.captured).is_ok()
+            && self.active.get(&key.id).is_some_and(|active| {
+                active.bound
+                    && !active.sent
+                    && active.captured == key.captured
+                    && active.voice.as_ref().is_some_and(|voice| {
+                        voice.descriptor == key.descriptor && voice.stage == stage
+                    })
+            })
+    }
+    fn advance_voice_claim(
+        &mut self,
+        key: &VoiceClaimKey,
+        epoch: NativeIdentityEpoch,
+        from: VoiceNoteStage,
+        to: VoiceNoteStage,
+    ) -> Result<()> {
+        ensure!(
+            self.voice_claim_current(key, epoch, from),
+            "account voice receipt denied"
+        );
+        let voice = self
+            .active
+            .get_mut(&key.id)
+            .and_then(|a| a.voice.as_mut())
+            .ok_or_else(|| anyhow::Error::msg("account voice receipt absent"))?;
+        voice.stage = to;
         Ok(())
     }
     fn expire(&mut self, now: Instant) {
@@ -697,6 +848,9 @@ pub struct TelegramAccountChannel {
     // Hint only, never authority: avoid an actor round trip on every idle poll.
     typing_pending: AtomicBool,
     draft_streaming: bool,
+    voice_notes: bool,
+    voice_tx: async_mpsc::Sender<VoiceNoteOffer>,
+    voice_rx: Mutex<Option<async_mpsc::Receiver<VoiceNoteOffer>>>,
     listener_cancel: std::sync::Mutex<Option<CancellationToken>>,
 }
 impl TelegramAccountChannel {
@@ -713,6 +867,23 @@ impl TelegramAccountChannel {
         db: PathBuf,
         draft_streaming: bool,
     ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
+        Self::open_with_options(
+            alias,
+            enrollment,
+            db,
+            AccountChannelOptions {
+                draft_streaming,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+    pub async fn open_with_options(
+        alias: String,
+        enrollment: AccountEnrollment,
+        db: PathBuf,
+        options: AccountChannelOptions,
+    ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
         ensure!(
             !alias.is_empty()
                 && alias.len() <= 64
@@ -724,6 +895,7 @@ impl TelegramAccountChannel {
         let worker = Worker::start(enrollment, alias.clone(), db).await?;
         let (incoming_tx, incoming_rx) = async_mpsc::channel(CAPACITY);
         let (outgoing_tx, outgoing_rx) = async_mpsc::channel(CAPACITY);
+        let (voice_tx, voice_rx) = async_mpsc::channel(1);
         Ok((
             Self {
                 alias,
@@ -733,7 +905,10 @@ impl TelegramAccountChannel {
                 incoming_rx: Mutex::new(Some(incoming_rx)),
                 outgoing_tx,
                 typing_pending: AtomicBool::new(false),
-                draft_streaming,
+                draft_streaming: options.draft_streaming,
+                voice_notes: options.voice_notes,
+                voice_tx,
+                voice_rx: Mutex::new(Some(voice_rx)),
                 listener_cancel: std::sync::Mutex::new(None),
             },
             outgoing_rx,
@@ -1344,6 +1519,48 @@ impl TelegramAccountChannel {
             })
         })
     }
+    pub fn capture_selective_voice(
+        &self,
+        window: SelectiveReceiveWindow,
+        message_id: u64,
+        sent_at_secs: u64,
+    ) -> Result<SelectiveVoiceReceipt> {
+        ensure!(self.voice_notes, "account voice notes disabled");
+        self.capture_selective_receive(window, message_id, sent_at_secs)
+            .map(SelectiveVoiceReceipt)
+    }
+    /// Queue safe metadata only. The dispatcher still owns durable admission,
+    /// route verification and runtime binding; no DownloadFile is issued here.
+    pub async fn submit_selective_voice(
+        &self,
+        receipt: SelectiveVoiceReceipt,
+        descriptor: VoiceNoteDescriptor,
+    ) -> Result<()> {
+        ensure!(self.voice_notes, "account voice notes disabled");
+        let receipt = receipt.0;
+        let update = TextUpdate {
+            chat_id: receipt.window.enrollment.owner_chat_id,
+            sender_id: receipt.window.enrollment.owner_id,
+            message_id: receipt.message_id,
+            sent_at_secs: receipt.sent_at_secs,
+            ordinary_private_human: true,
+            safe_unforwarded_non_ephemeral: true,
+            body: VOICE_PLACEHOLDER.to_owned(),
+        };
+        let captured = ReceiveAuthority(receipt.window.authority);
+        let received = receipt.window.received;
+        let msg = self
+            .prepare_with_receipt(
+                captured,
+                update,
+                received,
+                unix_now()?,
+                Some(receipt),
+                Some(descriptor),
+            )
+            .await?;
+        self.enqueue_prepared(msg).await
+    }
     /// Consume once and recheck before existing durable admission.
     pub async fn submit_selective_text(
         &self,
@@ -1362,7 +1579,7 @@ impl TelegramAccountChannel {
         // Move the receipt into the same actor transaction as prepare;
         // no await between grant validation and pending admission.
         let msg = self
-            .prepare_with_receipt(captured, update, received, unix_now()?, Some(receipt))
+            .prepare_with_receipt(captured, update, received, unix_now()?, Some(receipt), None)
             .await?;
         self.enqueue_prepared(msg).await
     }
@@ -1373,7 +1590,7 @@ impl TelegramAccountChannel {
         received: Instant,
         now_secs: u64,
     ) -> Result<ChannelMessage> {
-        self.prepare_with_receipt(captured, update, received, now_secs, None)
+        self.prepare_with_receipt(captured, update, received, now_secs, None, None)
             .await
     }
     async fn prepare_with_receipt(
@@ -1383,6 +1600,7 @@ impl TelegramAccountChannel {
         received: Instant,
         now_secs: u64,
         receipt: Option<SelectiveTextReceipt>,
+        voice: Option<VoiceNoteDescriptor>,
     ) -> Result<ChannelMessage> {
         ensure!(
             !update.body.trim().is_empty() && update.body.len() <= MAX_TEXT,
@@ -1438,6 +1656,7 @@ impl TelegramAccountChannel {
                         meta,
                         original: msg.clone(),
                         deadline,
+                        voice,
                     },
                 );
                 Ok(msg)
@@ -1953,9 +2172,120 @@ impl TelegramAccountChannel {
             .await
     }
 
+    pub async fn take_native_voice_receiver(&self) -> Result<async_mpsc::Receiver<VoiceNoteOffer>> {
+        self.voice_rx
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| anyhow::Error::msg("account voice receiver already claimed"))
+    }
+    pub async fn claim_native_voice_note(
+        &self,
+        epoch: NativeIdentityEpoch,
+        offer: VoiceNoteOffer,
+    ) -> Result<ClaimedVoiceNote> {
+        ensure!(!offer.completion.is_closed(), "account voice no recipient");
+        let key = offer.key.clone();
+        self.worker
+            .call(move |s| {
+                s.advance_voice_claim(&key, epoch, VoiceNoteStage::Queued, VoiceNoteStage::Claimed)
+            })
+            .await?;
+        Ok(ClaimedVoiceNote {
+            key: offer.key,
+            completion: offer.completion,
+        })
+    }
+    pub async fn authorize_voice_download(
+        &self,
+        epoch: NativeIdentityEpoch,
+        claim: &ClaimedVoiceNote,
+    ) -> Result<()> {
+        ensure!(!claim.cancelled_or_expired(), "account voice cancelled");
+        let key = claim.key.clone();
+        self.worker
+            .call(move |s| {
+                s.advance_voice_claim(
+                    &key,
+                    epoch,
+                    VoiceNoteStage::Claimed,
+                    VoiceNoteStage::Download,
+                )
+            })
+            .await
+    }
+    pub async fn authorize_voice_read(
+        &self,
+        epoch: NativeIdentityEpoch,
+        claim: &ClaimedVoiceNote,
+    ) -> Result<()> {
+        ensure!(!claim.cancelled_or_expired(), "account voice cancelled");
+        let key = claim.key.clone();
+        self.worker
+            .call(move |s| {
+                s.advance_voice_claim(&key, epoch, VoiceNoteStage::Download, VoiceNoteStage::Read)
+            })
+            .await
+    }
+    /// Check authority before projecting the correlated reply body.
+    pub fn native_voice_read_current(
+        &self,
+        epoch: NativeIdentityEpoch,
+        claim: &ClaimedVoiceNote,
+    ) -> Result<bool> {
+        if claim.cancelled_or_expired() {
+            return Ok(false);
+        }
+        let key = claim.key.clone();
+        let deadline = key.deadline.min(Instant::now() + COMMAND_TIMEOUT);
+        self.worker.call_native(deadline, move |s| {
+            Ok(s.voice_claim_current(&key, epoch, VoiceNoteStage::Read))
+        })
+    }
+    pub async fn complete_native_voice_note(
+        &self,
+        epoch: NativeIdentityEpoch,
+        claim: ClaimedVoiceNote,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        ensure!(!claim.cancelled_or_expired(), "account voice cancelled");
+        ensure!(
+            !data.is_empty()
+                && data.len() as u64 <= claim.key.descriptor.limit
+                && valid_voice_ogg(&data),
+            "account voice data denied"
+        );
+        let key = claim.key.clone();
+        self.worker
+            .call(move |s| {
+                s.advance_voice_claim(&key, epoch, VoiceNoteStage::Read, VoiceNoteStage::Done)
+            })
+            .await?;
+        let _ = claim.completion.send(MediaAttachment {
+            file_name: "voice.ogg".to_owned(),
+            data,
+            mime_type: Some("audio/ogg".to_owned()),
+            marker: None,
+        });
+        Ok(())
+    }
+
     pub async fn close(&self) -> Result<()> {
         self.worker.close().await
     }
+}
+// The first Ogg page must carry the Opus identification header.
+fn valid_voice_ogg(data: &[u8]) -> bool {
+    if data.len() < 28 || &data[..4] != b"OggS" || data[4] != 0 || data[5] & 2 == 0 {
+        return false;
+    }
+    let segments = usize::from(data[26]);
+    let body = 27 + segments;
+    segments > 0
+        && data.get(27).is_some_and(|size| *size >= 19)
+        && data
+            .get(body..body + 19)
+            .is_some_and(|header| &header[..8] == b"OpusHead")
 }
 fn unix_now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
@@ -2017,6 +2347,98 @@ impl Channel for TelegramAccountChannel {
             })
             .await
             .unwrap_or(NativePollReadiness::Unknown)
+    }
+    async fn inbound_voice_note_readiness(&self, msg: &ChannelMessage) -> NativePollReadiness {
+        if !self.voice_notes {
+            return NativePollReadiness::Unsupported;
+        }
+        let msg = msg.clone();
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let Some(active) = s.active.get(&msg.id) else {
+                    return Ok(NativePollReadiness::Unknown);
+                };
+                if !active.bound
+                    || !projection_matches(&active.original, &msg)
+                    || s.gate.check_chat(active.captured).is_err()
+                {
+                    return Ok(NativePollReadiness::Blocked);
+                }
+                Ok(match &active.voice {
+                    None => NativePollReadiness::Unsupported,
+                    Some(v)
+                        if matches!(v.stage, VoiceNoteStage::Ready | VoiceNoteStage::Done)
+                            && !active.sent =>
+                    {
+                        NativePollReadiness::Available
+                    }
+                    Some(_) => NativePollReadiness::Blocked,
+                })
+            })
+            .await
+            .unwrap_or(NativePollReadiness::Unknown)
+    }
+    async fn materialize_inbound_voice_note(
+        &self,
+        msg: &ChannelMessage,
+        cancel: CancellationToken,
+    ) -> Result<(MediaAttachment, CancellationToken)> {
+        ensure!(
+            self.voice_notes && !cancel.is_cancelled(),
+            "account voice disabled or cancelled"
+        );
+        let msg = msg.clone();
+        let cancel_key = cancel.clone();
+        let key = self
+            .worker
+            .call(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                let active = s
+                    .active
+                    .get_mut(&msg.id)
+                    .ok_or_else(|| anyhow::Error::msg("account voice no receipt"))?;
+                ensure!(
+                    active.bound
+                        && !active.sent
+                        && projection_matches(&active.original, &msg)
+                        && s.gate.check_chat(active.captured).is_ok(),
+                    "account voice receipt denied"
+                );
+                let voice = active
+                    .voice
+                    .as_mut()
+                    .ok_or_else(|| anyhow::Error::msg("account voice no descriptor"))?;
+                ensure!(
+                    voice.stage == VoiceNoteStage::Ready,
+                    "account voice already consumed"
+                );
+                voice.stage = VoiceNoteStage::Queued;
+                Ok(VoiceClaimKey {
+                    id: msg.id,
+                    captured: active.captured,
+                    descriptor: voice.descriptor,
+                    deadline: active.deadline.min(now + VOICE_DOWNLOAD_TIMEOUT),
+                    cancel: cancel_key,
+                    lifetime: voice.lifetime.clone(),
+                })
+            })
+            .await?;
+        let deadline = key.deadline;
+        let lifetime = key.lifetime.clone();
+        let (completion, rx) = oneshot::channel();
+        self.voice_tx
+            .try_send(VoiceNoteOffer { key, completion })
+            .map_err(|_| anyhow::Error::msg("account voice queue unavailable"))?;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(anyhow::Error::msg("account voice cancelled")),
+            _ = lifetime.cancelled() => Err(anyhow::Error::msg("account voice revoked")),
+            result = tokio::time::timeout_at(deadline.into(), rx) => {
+                result.ok().and_then(|r| r.ok()).map(|data| (data, lifetime.clone())).ok_or_else(|| anyhow::Error::msg("account voice unavailable"))
+            }
+        }
     }
     async fn send_poll(&self, _poll: &PollRequest) -> Result<()> {
         // Ordinary human-private scope cannot become a native poll route by
@@ -2113,6 +2535,11 @@ impl Channel for TelegramAccountChannel {
                         claimed: false,
                         handed_off: false,
                         draft: None,
+                        voice: p.voice.map(|descriptor| ActiveVoiceNote {
+                            descriptor,
+                            stage: VoiceNoteStage::Ready,
+                            lifetime: CancellationToken::new(),
+                        }),
                     },
                 );
                 Ok(true)
@@ -2495,6 +2922,209 @@ mod tests {
             .unwrap();
         (channel, rx)
     }
+    #[tokio::test]
+    async fn voice_note_requires_bound_receipt_and_revoke_stops_exact_claim() {
+        use zeroclaw_api::channel::ConversationCapabilityReadiness as R;
+        let dir = private_test_dir();
+        let (channel, _) = TelegramAccountChannel::open_with_options(
+            "private".into(),
+            AccountEnrollment {
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+            },
+            dir.path().join("voice.sqlite"),
+            AccountChannelOptions {
+                voice_notes: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let ticket = channel.begin_authorization().await.unwrap();
+        let epoch = channel
+            .verify_native_identity(
+                ticket,
+                VerifiedIdentity {
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    ordinary_private: true,
+                },
+            )
+            .await
+            .unwrap();
+        channel.set_consent(true, false).await.unwrap();
+        channel
+            .bind_owner_route("agent".into(), "history".into())
+            .await
+            .unwrap();
+        let mut rx = channel.take_native_voice_receiver().await.unwrap();
+        let captured = channel.capture_receive_authority().await.unwrap();
+        let now = unix_now().unwrap();
+        let d = VoiceNoteDescriptor::new(7, 128, 128, 2, "audio/ogg").unwrap();
+        let msg = channel
+            .prepare_with_receipt(
+                captured,
+                TextUpdate {
+                    chat_id: 42,
+                    sender_id: 42,
+                    message_id: 5,
+                    sent_at_secs: now,
+                    ordinary_private_human: true,
+                    safe_unforwarded_non_ephemeral: true,
+                    body: VOICE_PLACEHOLDER.into(),
+                },
+                Instant::now(),
+                now,
+                None,
+                Some(d),
+            )
+            .await
+            .unwrap();
+        assert!(
+            channel
+                .materialize_inbound_voice_note(&msg, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(channel.admit_inbound(&msg).await.unwrap());
+        assert_eq!(channel.inbound_voice_note_readiness(&msg).await, R::Blocked);
+        assert!(
+            channel
+                .materialize_inbound_voice_note(&msg, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        channel
+            .inbound_runtime_bound(&msg, "agent", "history")
+            .await
+            .unwrap();
+        assert_eq!(
+            channel.inbound_voice_note_readiness(&msg).await,
+            R::Available
+        );
+        let receive = channel.materialize_inbound_voice_note(&msg, CancellationToken::new());
+        let native = async {
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = channel.claim_native_voice_note(epoch, offer).await.unwrap();
+            assert_eq!(claim.descriptor(), d);
+            channel
+                .authorize_voice_download(epoch, &claim)
+                .await
+                .unwrap();
+            assert!(
+                channel
+                    .materialize_inbound_voice_note(&msg, CancellationToken::new())
+                    .await
+                    .is_err()
+            );
+            channel.set_consent(false, false).await.unwrap();
+            assert!(claim.cancelled_or_expired());
+            assert!(channel.authorize_voice_read(epoch, &claim).await.is_err());
+        };
+        let (result, _) = tokio::join!(receive, native);
+        assert!(result.is_err());
+        assert!(rx.try_recv().is_err());
+        // A distinct authorized receipt can complete once; the material
+        // carries the same revocable lifetime as its actor admission.
+        channel.set_consent(true, false).await.unwrap();
+        let captured = channel.capture_receive_authority().await.unwrap();
+        let now = unix_now().unwrap();
+        let data = sample_opus_header();
+        let d2 = VoiceNoteDescriptor::new(8, data.len() as i64, data.len() as i64, 2, "audio/ogg")
+            .unwrap();
+        let msg2 = channel
+            .prepare_with_receipt(
+                captured,
+                TextUpdate {
+                    chat_id: 42,
+                    sender_id: 42,
+                    message_id: 6,
+                    sent_at_secs: now,
+                    ordinary_private_human: true,
+                    safe_unforwarded_non_ephemeral: true,
+                    body: VOICE_PLACEHOLDER.into(),
+                },
+                Instant::now(),
+                now,
+                None,
+                Some(d2),
+            )
+            .await
+            .unwrap();
+        assert!(channel.admit_inbound(&msg2).await.unwrap());
+        channel
+            .inbound_runtime_bound(&msg2, "agent", "history")
+            .await
+            .unwrap();
+        let incoming = channel.materialize_inbound_voice_note(&msg2, CancellationToken::new());
+        let native = async {
+            let claim = channel
+                .claim_native_voice_note(
+                    epoch,
+                    tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(claim.descriptor(), d2);
+            channel
+                .authorize_voice_download(epoch, &claim)
+                .await
+                .unwrap();
+            channel.authorize_voice_read(epoch, &claim).await.unwrap();
+            channel
+                .complete_native_voice_note(epoch, claim, data.clone())
+                .await
+                .unwrap();
+        };
+        let (result, _) = tokio::join!(incoming, native);
+        let (attachment, lifetime) = result.unwrap();
+        assert_eq!(attachment.data, data);
+        assert_eq!(attachment.mime_type.as_deref(), Some("audio/ogg"));
+        assert!(!lifetime.is_cancelled());
+        assert!(
+            channel
+                .materialize_inbound_voice_note(&msg2, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        channel.set_consent(false, false).await.unwrap();
+        assert!(lifetime.is_cancelled());
+        channel.close().await.unwrap();
+    }
+
+    fn sample_opus_header() -> Vec<u8> {
+        let mut page = vec![0u8; 47];
+        page[..4].copy_from_slice(b"OggS");
+        page[5] = 2;
+        page[26] = 1;
+        page[27] = 19;
+        page[28..36].copy_from_slice(b"OpusHead");
+        page
+    }
+
+    #[test]
+    fn voice_note_bounds_and_container() {
+        assert!(
+            VoiceNoteDescriptor::new(1, MAX_ACCOUNT_VOICE_BYTES as i64 + 1, 1, 1, "audio/ogg")
+                .is_err()
+        );
+        assert!(VoiceNoteDescriptor::new(1, 0, 0, 1, "audio/ogg").is_err());
+        assert!(VoiceNoteDescriptor::new(1, 12, 12, 1, "audio/mpeg").is_err());
+        assert!(!valid_voice_ogg(b"not audio"));
+        assert!(valid_voice_ogg(&sample_opus_header()));
+    }
+
     async fn bound_draft_candidate(channel: &TelegramAccountChannel, key: u64) -> ChannelMessage {
         let msg = channel
             .test_candidate(key, "hello", Instant::now())

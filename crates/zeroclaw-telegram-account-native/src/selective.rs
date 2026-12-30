@@ -72,6 +72,8 @@ struct ContentMeta {
     text: Option<FormattedMeta>,
     animated_emoji: Option<AnimatedEmojiMeta>,
     emoji: Option<IgnoredAny>,
+    caption: Option<FormattedMeta>,
+    voice_note: Option<IgnoredAny>,
     link_preview: Option<IgnoredAny>,
     link_preview_options: Option<IgnoredAny>,
 }
@@ -96,6 +98,7 @@ struct FormattedMeta {
 enum TextKind {
     Plain,
     RegularEmoji,
+    DeferredMedia,
 }
 #[derive(Clone, Copy)]
 struct MessageHeader {
@@ -105,6 +108,14 @@ struct MessageHeader {
 }
 impl Envelope {
     fn validate(self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
+        self.validate_kind(enrolled, now_secs, false)
+    }
+    fn validate_kind(
+        self,
+        enrolled: AccountEnrollment,
+        now_secs: u64,
+        voice: bool,
+    ) -> Result<MessageHeader> {
         let m = self.message;
         ensure!(
             self.kind == "updateNewMessage"
@@ -209,40 +220,64 @@ impl Envelope {
             m.reply_markup.is_none(),
             "account message predicate reply_markup"
         );
-        let kind = match m.content.kind.as_str() {
-            "messageText" => {
-                let text = m.content.text.as_ref().ok_or_else(|| {
-                    anyhow::Error::msg("account message predicate formatted_kind")
+        let kind = if voice {
+            ensure!(
+                m.content.kind == "messageVoiceNote"
+                    && m.content.text.is_none()
+                    && m.content.voice_note.is_some()
+                    && m.content.animated_emoji.is_none()
+                    && m.content.emoji.is_none(),
+                "account message predicate content_kind"
+            );
+            let caption =
+                m.content.caption.as_ref().ok_or_else(|| {
+                    anyhow::Error::msg("account message predicate formatted_missing")
                 })?;
-                ensure!(
-                    text.kind == "formattedText",
-                    "account message predicate formatted_kind"
-                );
-                ensure!(
-                    text.entities.is_empty(),
-                    "account message predicate entities"
-                );
-                ensure!(
-                    m.content.animated_emoji.is_none() && m.content.emoji.is_none(),
-                    "account message predicate content_kind"
-                );
-                TextKind::Plain
-            }
-            "messageAnimatedEmoji" => {
-                let animation =
-                    m.content.animated_emoji.as_ref().ok_or_else(|| {
+            ensure!(
+                caption.kind == "formattedText" && caption.entities.is_empty(),
+                "account message predicate formatted_kind"
+            );
+            TextKind::DeferredMedia
+        } else {
+            match m.content.kind.as_str() {
+                "messageText" => {
+                    let text = m.content.text.as_ref().ok_or_else(|| {
+                        anyhow::Error::msg("account message predicate formatted_kind")
+                    })?;
+                    ensure!(
+                        text.kind == "formattedText",
+                        "account message predicate formatted_kind"
+                    );
+                    ensure!(
+                        text.entities.is_empty(),
+                        "account message predicate entities"
+                    );
+                    ensure!(
+                        m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none(),
+                        "account message predicate content_kind"
+                    );
+                    TextKind::Plain
+                }
+                "messageAnimatedEmoji" => {
+                    let animation = m.content.animated_emoji.as_ref().ok_or_else(|| {
                         anyhow::Error::msg("account message predicate regular_emoji")
                     })?;
-                ensure!(
-                    animation.kind == "animatedEmoji"
-                        && animation.is_regular_emoji
-                        && m.content.emoji.is_some()
-                        && m.content.text.is_none(),
-                    "account message predicate regular_emoji"
-                );
-                TextKind::RegularEmoji
+                    ensure!(
+                        animation.kind == "animatedEmoji"
+                            && animation.is_regular_emoji
+                            && m.content.emoji.is_some()
+                            && m.content.text.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none(),
+                        "account message predicate regular_emoji"
+                    );
+                    TextKind::RegularEmoji
+                }
+                _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
             }
-            _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
         };
         ensure!(
             m.content.link_preview.is_none(),
@@ -273,6 +308,10 @@ impl MessageHeader {
         Ok(())
     }
     fn into_text(self, enrolled: AccountEnrollment, body: String) -> Result<TextUpdate> {
+        ensure!(
+            self.kind != TextKind::DeferredMedia,
+            "account deferred media cannot become text"
+        );
         ensure!(
             !body.trim().is_empty() && body.len() <= MAX_ACCOUNT_TEXT_BYTES,
             "account plain text denied"
@@ -349,6 +388,11 @@ impl ProjectionSource for SyntheticProjection<'_> {
                 .map(|body| body.message.content.text.text),
             TextKind::RegularEmoji => {
                 serde_json::from_str::<EmojiEnvelope>(self.0).map(|body| body.message.content.emoji)
+            }
+            TextKind::DeferredMedia => {
+                return Err(anyhow::Error::msg(
+                    "account deferred media text projection denied",
+                ));
             }
         }
         .map_err(|_| anyhow::Error::msg("account text malformed"))
@@ -464,9 +508,116 @@ mod native_composition {
                 TextKind::RegularEmoji => self
                     .project::<EmojiEnvelope>()
                     .map(|body| body.message.content.emoji),
+                TextKind::DeferredMedia => {
+                    return Err(anyhow::Error::msg(
+                        "account deferred media text projection denied",
+                    ));
+                }
             }
             .map_err(|_| anyhow::Error::msg("account native body malformed"))
         }
+    }
+
+    #[derive(Deserialize)]
+    struct KindEnvelope {
+        message: KindMessage,
+    }
+    #[derive(Deserialize)]
+    struct KindMessage {
+        content: KindContent,
+    }
+    #[derive(Deserialize)]
+    struct KindContent {
+        #[serde(rename = "@type")]
+        kind: String,
+    }
+    pub(crate) fn is_voice_note(update: &ProjectedUpdate<'_>) -> bool {
+        update
+            .project::<KindEnvelope>()
+            .is_ok_and(|v| v.message.content.kind == "messageVoiceNote")
+    }
+    #[derive(Deserialize)]
+    struct VoiceEnvelope {
+        message: VoiceMessage,
+    }
+    #[derive(Deserialize)]
+    struct VoiceMessage {
+        content: VoiceContent,
+    }
+    #[derive(Deserialize)]
+    struct VoiceContent {
+        #[serde(rename = "@type")]
+        kind: String,
+        voice_note: VoiceMeta,
+        caption: VoiceCaption,
+    }
+    #[derive(Deserialize)]
+    struct VoiceCaption {
+        #[serde(rename = "@type")]
+        kind: String,
+        text: String,
+        entities: Vec<IgnoredAny>,
+    }
+    #[derive(Deserialize)]
+    struct VoiceMeta {
+        #[serde(rename = "@type")]
+        kind: String,
+        duration: i32,
+        mime_type: String,
+        voice: VoiceFile,
+    }
+    #[derive(Deserialize)]
+    struct VoiceFile {
+        #[serde(rename = "@type")]
+        kind: String,
+        id: i32,
+        size: tdlib_native::Int53,
+        expected_size: tdlib_native::Int53,
+    }
+    pub(crate) fn capture_projected_voice(
+        channel: &TelegramAccountChannel,
+        window: SelectiveReceiveWindow,
+        expected_client: ClientId,
+        actual_client: ClientId,
+        update: &ProjectedUpdate<'_>,
+    ) -> Result<(
+        zeroclaw_channels::telegram_account::SelectiveVoiceReceipt,
+        zeroclaw_channels::telegram_account::VoiceNoteDescriptor,
+    )> {
+        use zeroclaw_channels::telegram_account::VoiceNoteDescriptor;
+        ensure!(
+            actual_client == expected_client && update.kind() == "updateNewMessage",
+            "account voice receive denied"
+        );
+        let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let h = update
+            .project::<Envelope>()
+            .map_err(|_| anyhow::Error::msg("account voice metadata malformed"))?
+            .validate_kind(window.enrollment(), now_secs, true)?;
+        let receipt = channel.capture_selective_voice(window, h.message_id, h.sent_at_secs)?;
+        receipt.check_projection_deadline()?;
+        let v = update
+            .project::<VoiceEnvelope>()
+            .map_err(|_| anyhow::Error::msg("account voice descriptor malformed"))?
+            .message
+            .content;
+        ensure!(
+            v.kind == "messageVoiceNote"
+                && v.voice_note.kind == "voiceNote"
+                && v.voice_note.voice.kind == "file"
+                && v.caption.kind == "formattedText"
+                && v.caption.text.is_empty()
+                && v.caption.entities.is_empty(),
+            "account voice descriptor denied"
+        );
+        let d = VoiceNoteDescriptor::new(
+            v.voice_note.voice.id,
+            v.voice_note.voice.size.get(),
+            v.voice_note.voice.expected_size.get(),
+            v.voice_note.duration,
+            &v.voice_note.mime_type,
+        )?;
+        Ok((receipt, d))
     }
 
     /// Call only within the same borrowed native receive callback, on the
@@ -529,6 +680,8 @@ mod native_composition {
 pub use native_composition::capture_projected_text;
 #[cfg(feature = "native-projection")]
 pub(crate) use native_composition::exact_owner_message;
+#[cfg(feature = "native-projection")]
+pub(crate) use native_composition::{capture_projected_voice, is_voice_note};
 
 // Local debug only: map exact known error literals to static labels. Unknown
 // errors never print their source text or any account data.
@@ -671,6 +824,34 @@ mod tests {
             }
         })
     }
+    #[test]
+    fn voice_note_metadata_keeps_private_peer_and_safety_checks() {
+        let mut raw = raw_message();
+        raw["message"]["content"] = serde_json::json!({
+            "@type": "messageVoiceNote", "caption": {"@type":"formattedText","text":"","entities":[]},
+            "voice_note": {"@type":"voiceNote","duration":1,"mime_type":"audio/ogg","voice":{"@type":"file","id":7,"size":128,"expected_size":128}}
+        });
+        assert!(
+            serde_json::from_value::<Envelope>(raw.clone())
+                .unwrap()
+                .validate_kind(OWNER, 101, true)
+                .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<Envelope>(raw.clone())
+                .unwrap()
+                .validate(OWNER, 101)
+                .is_err()
+        );
+        raw["message"]["forward_info"] = serde_json::json!({"@type":"messageForwardInfo"});
+        assert!(
+            serde_json::from_value::<Envelope>(raw)
+                .unwrap()
+                .validate_kind(OWNER, 101, true)
+                .is_err()
+        );
+    }
+
     struct RecordedRaw<'a> {
         inner: SyntheticProjection<'a>,
         bodies: Cell<usize>,
