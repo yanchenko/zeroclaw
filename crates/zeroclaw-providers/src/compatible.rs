@@ -2150,6 +2150,8 @@ struct UsageInfo {
     prompt_tokens: Option<u64>,
     #[serde(default)]
     completion_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_reported_cost")]
+    cost: Option<f64>,
     /// Provider-reported total. Some models (e.g. Gemini via an OpenAI-
     /// compatible gateway) put hidden reasoning tokens only in this field.
     #[serde(default, deserialize_with = "deserialize_optional_token_count")]
@@ -2252,6 +2254,20 @@ impl UsageInfo {
             provider_cost_usd: None,
         }
     }
+}
+
+// Treat invalid optional spend metadata like an absent cost. RawValue avoids
+// failing otherwise usable token usage on a wrong shape or out-of-range number.
+pub(crate) fn deserialize_optional_reported_cost<'de, D>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Box<serde_json::value::RawValue>>::deserialize(deserializer)?;
+    Ok(raw
+        .and_then(|raw| serde_json::from_str::<f64>(raw.get()).ok())
+        .filter(|cost| cost.is_finite() && *cost >= 0.0))
 }
 
 fn deserialize_optional_token_count<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
@@ -3177,13 +3193,22 @@ pub(crate) fn sse_bytes_to_events(
     count_tokens: bool,
     idle_timeout: super::StreamIdleBound,
 ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
-    sse_bytes_to_events_for_contract(response, count_tokens, false, idle_timeout)
+    sse_bytes_to_events_for_contract(response, count_tokens, false, false, idle_timeout)
+}
+
+pub(crate) fn openrouter_sse_bytes_to_events(
+    response: reqwest::Response,
+    count_tokens: bool,
+    idle_timeout: super::StreamIdleBound,
+) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+    sse_bytes_to_events_for_contract(response, count_tokens, false, true, idle_timeout)
 }
 
 fn sse_bytes_to_events_for_contract(
     response: reqwest::Response,
     count_tokens: bool,
     targets_mistral_tool_call_contract: bool,
+    report_openrouter_cost: bool,
     idle_timeout: super::StreamIdleBound,
 ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
@@ -3286,7 +3311,11 @@ fn sse_bytes_to_events_for_contract(
                         }
 
                         if let Some(usage) = chunk.usage.clone() {
-                            let token_usage = usage.into_provider_usage();
+                            let cost = usage.cost;
+                            let mut token_usage = usage.into_provider_usage();
+                            if report_openrouter_cost {
+                                token_usage.provider_cost_usd = cost;
+                            }
                             if tx.send(Ok(StreamEvent::Usage(token_usage))).await.is_err() {
                                 return;
                             }
@@ -5465,6 +5494,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 response,
                 count_tokens,
                 targets_mistral_tool_call_contract,
+                false,
                 idle_timeout,
             );
             while let Some(event) = event_stream.next().await {
@@ -10876,7 +10906,7 @@ mod tests {
     }
 
     async fn collect_stream_events(body: &'static str) -> Vec<StreamResult<StreamEvent>> {
-        let mut stream = sse_bytes_to_events(
+        let mut stream = openrouter_sse_bytes_to_events(
             sse_response(body),
             false,
             crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT),
@@ -11006,6 +11036,26 @@ mod tests {
                 .any(|e| matches!(e, Ok(StreamEvent::TextDelta(c)) if c.delta == "hi"))
         );
         assert!(events.iter().any(|e| matches!(e, Ok(StreamEvent::Usage(u)) if u.input_tokens == Some(7) && u.output_tokens == Some(2))));
+        assert!(matches!(events.last(), Some(Ok(StreamEvent::Final))));
+    }
+
+    #[tokio::test]
+    async fn generic_compatible_stream_does_not_interpret_cost_as_openrouter_spend() {
+        let body = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"cost\":0.01}}\n\ndata: [DONE]\n\n";
+        let events: Vec<_> = sse_bytes_to_events_for_contract(
+            sse_response(body),
+            false,
+            false,
+            false,
+            super::super::StreamIdleBound::Fixed(super::super::STREAM_IDLE_TIMEOUT),
+        )
+        .collect()
+        .await;
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Ok(StreamEvent::Usage(usage)) if usage.input_tokens == Some(7)
+                && usage.output_tokens == Some(2) && usage.provider_cost_usd.is_none()
+        )));
         assert!(matches!(events.last(), Some(Ok(StreamEvent::Final))));
     }
 
@@ -19588,15 +19638,16 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let events: Vec<String> = sse_bytes_to_events_for_contract(resp2, false, false, bound)
-            .filter_map(|item| async move {
-                match item.ok()? {
-                    StreamEvent::TextDelta(c) if !c.delta.is_empty() => Some(c.delta),
-                    _ => None,
-                }
-            })
-            .collect()
-            .await;
+        let events: Vec<String> =
+            sse_bytes_to_events_for_contract(resp2, false, false, false, bound)
+                .filter_map(|item| async move {
+                    match item.ok()? {
+                        StreamEvent::TextDelta(c) if !c.delta.is_empty() => Some(c.delta),
+                        _ => None,
+                    }
+                })
+                .collect()
+                .await;
         assert_eq!(events, vec!["after-bad".to_string(), "中".to_string()]);
 
         // 3. Verify single-read, 1-byte, and 7-byte chunking across mixed invalid UTF-8 + valid

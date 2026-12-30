@@ -107,6 +107,7 @@ tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "test-util"
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["logging", "tls12", "ring"] }
 scopeguard = "1.2"
 wiremock = "0.6"
+zeroclaw-providers = { workspace = true, features = ["test-helpers"] }
 zeroclaw-tools = { workspace = true, features = ["test-helpers"] }
 zeroclaw-config = { workspace = true, features = ["test-helpers"] }
 zeroclaw-security = { workspace = true, features = ["test-util"] }

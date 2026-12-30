@@ -1,4 +1,4 @@
-use crate::compatible::sse_bytes_to_events;
+use crate::compatible::{deserialize_optional_reported_cost, openrouter_sse_bytes_to_events};
 use crate::multimodal;
 use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
@@ -32,7 +32,7 @@ pub struct OpenRouterModelProvider {
     min_p: Option<f64>,
     extra_body: Option<serde_json::Value>,
     tool_result_image_policy: ToolResultImagePolicy,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-helpers"))]
     test_base_url: Option<String>,
 }
 
@@ -193,6 +193,8 @@ struct UsageInfo {
     prompt_tokens: Option<u64>,
     #[serde(default)]
     completion_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_reported_cost")]
+    cost: Option<f64>,
     /// Per-category prompt-token breakdown. Only present when the upstream
     /// provider returns cached-token accounting. Absent for providers that
     /// do not support prompt caching.
@@ -225,6 +227,7 @@ impl UsageInfo {
         TokenUsage {
             input_tokens: self.prompt_tokens,
             output_tokens: self.completion_tokens,
+            provider_cost_usd: self.cost,
             cached_input_tokens,
             cache_creation_input_tokens,
             reasoning_tokens: self
@@ -267,7 +270,7 @@ pub struct OpenRouterBuilder {
     min_p: Option<f64>,
     extra_body: Option<serde_json::Value>,
     tool_result_image_policy: ToolResultImagePolicy,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-helpers"))]
     test_base_url: Option<String>,
 }
 
@@ -332,7 +335,19 @@ impl OpenRouterBuilder {
         self
     }
 
+    #[cfg(feature = "test-helpers")]
+    pub fn test_loopback_port(mut self, port: u16) -> Self {
+        self.test_base_url = Some(format!("http://127.0.0.1:{port}"));
+        self
+    }
+
     pub fn build(self) -> OpenRouterModelProvider {
+        #[cfg(test)]
+        let test_base_url = self
+            .test_base_url
+            .or_else(|| tests::FACTORY_URL.try_with(Clone::clone).ok());
+        #[cfg(all(not(test), feature = "test-helpers"))]
+        let test_base_url = self.test_base_url;
         OpenRouterModelProvider {
             alias: self.alias,
             credential: self.credential,
@@ -345,10 +360,8 @@ impl OpenRouterBuilder {
             min_p: self.min_p,
             extra_body: self.extra_body,
             tool_result_image_policy: self.tool_result_image_policy,
-            #[cfg(test)]
-            test_base_url: self
-                .test_base_url
-                .or_else(|| tests::FACTORY_URL.try_with(Clone::clone).ok()),
+            #[cfg(any(test, feature = "test-helpers"))]
+            test_base_url,
         }
     }
 }
@@ -367,7 +380,7 @@ impl OpenRouterModelProvider {
             min_p: None,
             extra_body: None,
             tool_result_image_policy: ToolResultImagePolicy::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-helpers"))]
             test_base_url: None,
         }
     }
@@ -841,7 +854,7 @@ impl OpenRouterModelProvider {
     }
 
     fn chat_completions_url(&self) -> String {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-helpers"))]
         if let Some(base_url) = self.test_base_url.as_deref() {
             return format!("{base_url}/chat/completions");
         }
@@ -1280,7 +1293,7 @@ impl ModelProvider for OpenRouterModelProvider {
                 return;
             }
 
-            let mut event_stream = sse_bytes_to_events(response, count_tokens, idle_timeout);
+            let mut event_stream = openrouter_sse_bytes_to_events(response, count_tokens, idle_timeout);
             while let Some(event) = event_stream.next().await {
                 if tx.send(event).await.is_err() {
                     break;
