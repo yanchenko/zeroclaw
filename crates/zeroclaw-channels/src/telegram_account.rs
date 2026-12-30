@@ -3,11 +3,11 @@
 //! No account login, raw RPC, native dependency, or configuration factory here.
 
 use crate::telegram_owner_gate::{
-    AdmittedText, Authority, Denied, Enrollment, MAX_EVENT_AGE_SECS, MAX_TEXT_BYTES, MessageMeta,
-    OwnerGate, SqliteStore,
+    AdmittedText, Authority, CallLease, CallToken, Denied, Enrollment, MAX_EVENT_AGE_SECS,
+    MAX_TEXT_BYTES, MessageMeta, OwnerGate, SqliteStore,
 };
 use anyhow::{Result, ensure};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -61,7 +61,59 @@ pub struct NativeIdentityEpoch(Authority);
 pub struct NativeConsentTicket {
     authority: Authority,
     decision_revision: u64,
+    voice: bool,
 }
+/// One observed native receive attempt, minted before polling under the
+/// exact current local Voice grant. Never restamp a buffered invitation.
+pub struct NativeCallObservation {
+    authority: Authority,
+    deadline: Instant,
+}
+/// One locally presented incoming-call offer. No key or signaling body.
+pub struct NativeIncomingCallOffer(CallOffer);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CallOffer {
+    authority: Authority,
+    call_id: i32,
+    unique_id: i64,
+    deadline: Instant,
+}
+impl NativeIncomingCallOffer {
+    pub fn call_id(&self) -> i32 {
+        self.0.call_id
+    }
+}
+/// Opaque generation for the exact actor-owned call. Physical ClientId is
+/// checked by the sole native owner which minted the verified identity.
+#[derive(Clone, Copy)]
+pub struct NativeCallAuthority(CallToken);
+/// One-use accepted reservation, consumed by the native owner.
+pub struct NativeCallLease {
+    lease: CallLease,
+    deadline: Instant,
+}
+impl NativeCallLease {
+    pub fn authority(&self) -> NativeCallAuthority {
+        NativeCallAuthority(self.lease.token())
+    }
+    /// Provider correlation derives only from the exact actor-owned call generation.
+    pub fn generation(&self) -> u64 {
+        self.lease.generation()
+    }
+    pub fn cancellation(&self) -> CancellationToken {
+        self.lease.cancellation()
+    }
+    pub fn call_id(&self) -> i32 {
+        self.lease.call_id()
+    }
+    pub fn unique_id(&self) -> i64 {
+        self.lease.unique_id()
+    }
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+}
+
 /// One native receive attempt, minted by the account actor before polling.
 pub struct SelectiveReceiveWindow {
     authority: Authority,
@@ -197,6 +249,9 @@ struct State {
     // Explicit local denial invalidates presented tickets even if Chat is
     // already disabled and the generic gate's consent revision is unchanged.
     native_consent_revision: u64,
+    pending_native_call: Option<CallOffer>,
+    approved_native_call: Option<NativeCallLease>,
+    seen_native_calls: HashSet<(i32, i64)>,
 }
 impl State {
     fn selective_now(&mut self) -> Result<u64> {
@@ -254,11 +309,11 @@ impl State {
             .map_err(|_| anyhow::Error::msg("account selective metadata denied"))?;
         Ok(())
     }
-    fn apply_consent(&mut self, chat: bool) -> Result<()> {
+    fn apply_consent(&mut self, chat: bool, voice: bool) -> Result<()> {
         self.clear_captures();
         let now = self.selective_now()?;
         self.gate
-            .set_consent(chat)
+            .set_consent(chat, voice)
             .map_err(|_| anyhow::Error::msg("account consent denied"))?;
         if chat {
             let authority = self
@@ -277,12 +332,31 @@ impl State {
         Ok(())
     }
     fn expire(&mut self, now: Instant) {
+        if self
+            .pending_native_call
+            .is_some_and(|offer| now >= offer.deadline)
+        {
+            self.pending_native_call = None;
+        }
+        if self
+            .approved_native_call
+            .as_ref()
+            .is_some_and(|lease| now >= lease.deadline)
+        {
+            if let Some(lease) = self.approved_native_call.take() {
+                self.gate.stop_call(lease.lease.token());
+            }
+        }
         self.pending.retain(|_, p| now < p.deadline);
         self.active.retain(|_, a| now < a.deadline);
     }
     fn clear_captures(&mut self) {
         self.pending.clear();
         self.active.clear();
+        self.pending_native_call = None;
+        if let Some(lease) = self.approved_native_call.take() {
+            self.gate.stop_call(lease.lease.token());
+        }
     }
 }
 /// Single-process receipt ownership, not the TDLib database lease.
@@ -412,6 +486,9 @@ impl Worker {
                         route: None,
                         native_registered: false,
                         native_consent_revision: 0,
+                        pending_native_call: None,
+                        approved_native_call: None,
+                        seen_native_calls: HashSet::new(),
                     })
                 })();
                 let mut state = match init {
@@ -708,20 +785,297 @@ impl TelegramAccountChannel {
             .await
     }
 
-    pub async fn prepare_native_chat_consent(&self) -> Result<NativeConsentTicket> {
+    pub async fn begin_native_call_observation(
+        &self,
+        identity: NativeIdentityEpoch,
+    ) -> Result<NativeCallObservation> {
+        self.worker
+            .call(move |s| {
+                ensure!(
+                    s.gate.same_identity_epoch(identity.0),
+                    "account incoming call epoch stale"
+                );
+                let authority = s
+                    .gate
+                    .capture()
+                    .map_err(|_| anyhow::Error::msg("account call authority denied"))?;
+                s.gate
+                    .check_voice(authority)
+                    .map_err(|_| anyhow::Error::msg("account Voice grant absent"))?;
+                let deadline = Instant::now().checked_add(COMMAND_TIMEOUT).ok_or_else(|| {
+                    anyhow::Error::msg("account call observation deadline overflow")
+                })?;
+                Ok(NativeCallObservation {
+                    authority,
+                    deadline,
+                })
+            })
+            .await
+    }
+    /// Native metadata-only callback observed an incoming one-to-one voice
+    /// call from the exact verified owner. No acceptance or native work.
+    pub async fn record_native_incoming_call(
+        &self,
+        observed: NativeCallObservation,
+        peer: u64,
+        call_id: i32,
+        unique_id: i64,
+    ) -> Result<bool> {
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                ensure!(
+                    Instant::now() < observed.deadline
+                        && peer == s.enrollment.owner_id
+                        && call_id > 0
+                        && unique_id != 0,
+                    "account incoming call denied"
+                );
+                let authority = observed.authority;
+                s.gate
+                    .check_voice(authority)
+                    .map_err(|_| anyhow::Error::msg("account Voice grant absent"))?;
+                if s.seen_native_calls
+                    .iter()
+                    .any(|(local, unique)| *local == call_id || *unique == unique_id)
+                {
+                    return Ok(false);
+                }
+                ensure!(
+                    s.seen_native_calls.len() < 1024,
+                    "account incoming call seen capacity"
+                );
+                s.seen_native_calls.insert((call_id, unique_id));
+                ensure!(
+                    s.pending_native_call.is_none()
+                        && s.approved_native_call.is_none()
+                        && !s.gate.has_active_call(),
+                    "account incoming call capacity"
+                );
+                let deadline = Instant::now()
+                    .checked_add(TTL)
+                    .ok_or_else(|| anyhow::Error::msg("account call deadline overflow"))?;
+                s.pending_native_call = Some(CallOffer {
+                    authority,
+                    call_id,
+                    unique_id,
+                    deadline,
+                });
+                Ok(true)
+            })
+            .await
+    }
+    /// Present the one pending exact offer to trusted local acceptance UI.
+    pub async fn prepare_native_incoming_call(&self) -> Result<Option<NativeIncomingCallOffer>> {
         self.worker
             .call(|s| {
+                s.expire(Instant::now());
+                match s.pending_native_call {
+                    Some(offer) if s.gate.check_voice(offer.authority).is_ok() => {
+                        Ok(Some(NativeIncomingCallOffer(offer)))
+                    }
+                    _ => Ok(None),
+                }
+            })
+            .await
+    }
+    /// Explicit local acceptance, not a remotely supplied flag. No native
+    /// acceptance is issued until the sole owner takes this exact lease.
+    pub async fn accept_native_incoming_call(&self, offer: NativeIncomingCallOffer) -> Result<()> {
+        let mut guard = StopOnDrop::new(self.worker.stop.clone());
+        let result = self
+            .worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                ensure!(
+                    s.pending_native_call == Some(offer.0),
+                    "account incoming call offer stale"
+                );
+                let lease = s
+                    .gate
+                    .reserve_incoming_call(
+                        offer.0.authority,
+                        s.enrollment.owner_id,
+                        offer.0.call_id,
+                        offer.0.unique_id,
+                    )
+                    .map_err(|_| anyhow::Error::msg("account incoming call acceptance denied"))?;
+                s.pending_native_call = None;
+                s.approved_native_call = Some(NativeCallLease {
+                    lease,
+                    deadline: offer.0.deadline,
+                });
+                Ok(())
+            })
+            .await;
+        guard.disarm();
+        result
+    }
+    pub async fn decline_native_incoming_call(&self, offer: NativeIncomingCallOffer) -> Result<()> {
+        let mut guard = StopOnDrop::new(self.worker.stop.clone());
+        let result = self
+            .worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                if s.pending_native_call != Some(offer.0) {
+                    return Ok(false);
+                }
+                s.pending_native_call = None;
+                Ok(true)
+            })
+            .await;
+        if result.is_ok() {
+            guard.disarm();
+        }
+        ensure!(result?, "account incoming call offer stale");
+        Ok(())
+    }
+    /// Native state transition ended this exact offer before handoff.
+    pub async fn withdraw_native_incoming_call(
+        &self,
+        identity: NativeIdentityEpoch,
+        call_id: i32,
+        unique_id: i64,
+    ) -> Result<()> {
+        let mut guard = StopOnDrop::new(self.worker.stop.clone());
+        let result = self
+            .worker
+            .call(move |s| {
+                if !s.gate.same_identity_epoch(identity.0) {
+                    return Ok(false);
+                }
+                if call_id > 0 && unique_id != 0 && s.seen_native_calls.len() < 1024 {
+                    s.seen_native_calls.insert((call_id, unique_id));
+                }
+                if s.pending_native_call
+                    .is_some_and(|offer| offer.call_id == call_id && offer.unique_id == unique_id)
+                {
+                    s.pending_native_call = None;
+                }
+                if s.approved_native_call.as_ref().is_some_and(|lease| {
+                    lease.call_id() == call_id && lease.unique_id() == unique_id
+                }) {
+                    if let Some(lease) = s.approved_native_call.take() {
+                        s.gate.stop_call(lease.lease.token());
+                    }
+                }
+                Ok(true)
+            })
+            .await;
+        if result.is_ok() {
+            guard.disarm();
+        }
+        ensure!(result?, "account incoming call epoch stale");
+        Ok(())
+    }
+    /// One-use transfer to the sole owner, already correlated to its exact
+    /// typed ClientId by that owner; old epochs never receive a lease.
+    pub async fn take_native_incoming_call(
+        &self,
+        identity: NativeIdentityEpoch,
+    ) -> Result<Option<NativeCallLease>> {
+        let mut guard = StopOnDrop::new(self.worker.stop.clone());
+        let result = self
+            .worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                ensure!(
+                    s.gate.same_identity_epoch(identity.0),
+                    "account incoming call epoch stale"
+                );
+                if s.approved_native_call
+                    .as_ref()
+                    .is_some_and(|lease| s.gate.call_is_current(lease.lease.token()))
+                {
+                    Ok(s.approved_native_call.take())
+                } else {
+                    Ok(None)
+                }
+            })
+            .await;
+        guard.disarm();
+        result
+    }
+    pub async fn check_native_call(
+        &self,
+        identity: NativeIdentityEpoch,
+        authority: NativeCallAuthority,
+    ) -> Result<()> {
+        self.worker
+            .call(move |s| {
+                ensure!(
+                    s.gate.same_identity_epoch(identity.0) && s.gate.call_is_current(authority.0),
+                    "account native call authority denied"
+                );
+                Ok(())
+            })
+            .await
+    }
+    /// Bounded synchronous capture inside the native HRTB callback, before
+    /// projecting Ready key/servers or signaling payload. Dedicated thread only.
+    pub fn check_native_call_now(
+        &self,
+        identity: NativeIdentityEpoch,
+        authority: NativeCallAuthority,
+    ) -> Result<()> {
+        let deadline = Instant::now()
+            .checked_add(COMMAND_TIMEOUT)
+            .ok_or_else(|| anyhow::Error::msg("account call authority deadline overflow"))?;
+        self.worker.call_native(deadline, move |s| {
+            ensure!(
+                s.gate.same_identity_epoch(identity.0) && s.gate.call_is_current(authority.0),
+                "account native call authority denied"
+            );
+            Ok(())
+        })
+    }
+    pub async fn stop_native_call(&self, authority: NativeCallAuthority) -> Result<()> {
+        let mut guard = StopOnDrop::new(self.worker.stop.clone());
+        let result = self
+            .worker
+            .call(move |s| {
+                s.gate.stop_call(authority.0);
+                Ok(())
+            })
+            .await;
+        if result.is_ok() {
+            guard.disarm();
+        }
+        result
+    }
+
+    /// Snapshot the exact verified authority for a trusted local consent
+    /// decision; the resulting ticket cannot be rebound to another epoch.
+    pub async fn prepare_native_chat_consent(&self) -> Result<NativeConsentTicket> {
+        self.prepare_native_consent(false).await
+    }
+    pub async fn prepare_native_voice_consent(&self) -> Result<NativeConsentTicket> {
+        self.prepare_native_consent(true).await
+    }
+    async fn prepare_native_consent(&self, voice: bool) -> Result<NativeConsentTicket> {
+        self.worker
+            .call(move |s| {
                 s.gate
                     .capture()
                     .map(|authority| NativeConsentTicket {
                         authority,
                         decision_revision: s.native_consent_revision,
+                        voice,
                     })
                     .map_err(|_| anyhow::Error::msg("account identity unverified"))
             })
             .await
     }
+    /// Atomically compare the ticket and grant Chat only. A canceled
+    /// authority-changing command must fail closed, a definite stale ticket
+    /// must not revoke an unrelated current identity.
     pub async fn grant_native_chat_consent(&self, ticket: NativeConsentTicket) -> Result<()> {
+        self.grant_native_consent(ticket, false).await
+    }
+    pub async fn grant_native_voice_consent(&self, ticket: NativeConsentTicket) -> Result<()> {
+        self.grant_native_consent(ticket, true).await
+    }
+    async fn grant_native_consent(&self, ticket: NativeConsentTicket, voice: bool) -> Result<()> {
         let mut guard = StopOnDrop::new(self.worker.stop.clone());
         let result = self
             .worker
@@ -730,7 +1084,8 @@ impl TelegramAccountChannel {
                     s.gate
                         .capture()
                         .is_ok_and(|current| current == ticket.authority)
-                        && s.native_consent_revision == ticket.decision_revision,
+                        && s.native_consent_revision == ticket.decision_revision
+                        && ticket.voice == voice,
                     "account native consent ticket stale"
                 );
                 let Some(next) = s.native_consent_revision.checked_add(1) else {
@@ -744,22 +1099,41 @@ impl TelegramAccountChannel {
                     ));
                 };
                 s.native_consent_revision = next;
-                s.apply_consent(true)
+                let (chat, current_voice) = s.gate.consent_flags();
+                if voice {
+                    s.apply_consent(chat, true)
+                } else {
+                    s.apply_consent(true, current_voice)
+                }
             })
             .await;
         guard.disarm();
         result
     }
+
+    /// Explicit local denial/revocation also retires pending consent
+    /// presentations while Chat is already disabled.
     pub async fn revoke_native_chat_consent(&self) -> Result<()> {
+        self.revoke_native_consent(false).await
+    }
+    pub async fn revoke_native_voice_consent(&self) -> Result<()> {
+        self.revoke_native_consent(true).await
+    }
+    async fn revoke_native_consent(&self, voice: bool) -> Result<()> {
         let mut guard = StopOnDrop::new(self.worker.stop.clone());
         let result = self
             .worker
-            .call(|s| {
+            .call(move |s| {
                 s.native_consent_revision =
                     s.native_consent_revision.checked_add(1).ok_or_else(|| {
                         anyhow::Error::msg("account native consent revision exhausted")
                     })?;
-                s.apply_consent(false)
+                let (chat, current_voice) = s.gate.consent_flags();
+                if voice {
+                    s.apply_consent(chat, false)
+                } else {
+                    s.apply_consent(false, current_voice)
+                }
             })
             .await;
         if result.is_ok() {
@@ -767,6 +1141,9 @@ impl TelegramAccountChannel {
         }
         result
     }
+
+    /// Trusted local control can distinguish an unverified actor before
+    /// presenting a consent request. Advisory only.
     pub async fn native_identity_available(&self) -> Result<()> {
         self.worker
             .call(|s| {
