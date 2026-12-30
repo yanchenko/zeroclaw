@@ -10011,6 +10011,19 @@ async fn transcribe_deferred_account_audio(
     {
         return None;
     }
+    if validate_native_account_owner(
+        &config,
+        &enabled_agent_aliases(&config),
+        &composite_channel_key(
+            &receipt.message.channel,
+            receipt.message.channel_alias.as_deref(),
+        ),
+        ctx.agent_alias.as_str(),
+    )
+    .is_err()
+    {
+        return None;
+    }
     let manager = zeroclaw_providers::transcription::TranscriptionManager::from_config_for_agent(
         &config,
         Some(ctx.agent_alias.as_str()),
@@ -10030,11 +10043,15 @@ async fn transcribe_deferred_account_audio(
     {
         return None;
     }
-    let (attachment, lifetime) = receipt
-        .channel
-        .materialize_inbound_media(&receipt.message, cancel.clone())
-        .await
-        .ok()?;
+    let (attachment, lifetime) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        _ = ctx.live_config.changed_since(revision) => {
+            cancel.cancel();
+            return None;
+        }
+        result = receipt.channel.materialize_inbound_media(&receipt.message, cancel.clone()) => result.ok()?,
+    };
     if receipt.channel.inbound_media_status(&receipt.message).await
         != DeferredMediaStatus::Ready(kind)
         || cancel.is_cancelled()
@@ -10048,6 +10065,10 @@ async fn transcribe_deferred_account_audio(
         biased;
         _ = cancel.cancelled() => return None,
         _ = lifetime.cancelled() => return None,
+        _ = ctx.live_config.changed_since(revision) => {
+            cancel.cancel();
+            return None;
+        }
         result = manager.transcribe(&attachment.data, &attachment.file_name) => result.ok()?,
     };
     drop(attachment);
@@ -11377,6 +11398,13 @@ async fn process_channel_message_body(
     // conversation lane that serializes this turn has to be selected from the
     // same final identity this path reads and writes.
     let mut msg = msg;
+    let private_audio = deferred_media.as_ref().is_some_and(|(_, kind, _)| {
+        matches!(
+            kind,
+            zeroclaw_api::channel::DeferredMediaKind::VoiceNote
+                | zeroclaw_api::channel::DeferredMediaKind::AudioFile
+        )
+    });
     // A voice note is spoken user input. A recording uploaded as an audio
     // file is quoted context, never an implicit channel-control command.
     #[cfg(any(test, feature = "channel-telegram-account"))]
@@ -11621,7 +11649,16 @@ async fn process_channel_message_body(
             max_links: le_config.max_links,
             timeout_secs: le_config.timeout_secs,
         };
-        let enriched = link_enricher::enrich_message(&msg.content, &enricher_cfg).await;
+        let enrichment = link_enricher::enrich_message(&msg.content, &enricher_cfg);
+        let enriched = if private_audio {
+            tokio::select! {
+                biased;
+                _ = cancellation_token.cancelled() => return,
+                result = enrichment => result,
+            }
+        } else {
+            enrichment.await
+        };
         if enriched != msg.content {
             ::zeroclaw_log::record!(
                 INFO,
@@ -11642,14 +11679,25 @@ async fn process_channel_message_body(
             "Failed to apply runtime config update"
         );
     }
-    if handle_runtime_command_for_delivery(
+    if private_audio && cancellation_token.is_cancelled() {
+        return;
+    }
+    let command = handle_runtime_command_for_delivery(
         ctx.as_ref(),
         &msg,
         target_channel.as_ref(),
         &delivery_message_id,
-    )
-    .await
-    {
+    );
+    let handled = if private_audio {
+        tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => return,
+            result = command => result,
+        }
+    } else {
+        command.await
+    };
+    if handled {
         // Confirm picker-selection delivery only now that the command was
         // actually handled: the Telegram callback waits on this
         // acknowledgement before reporting the selection as queued, so a
@@ -17254,6 +17302,35 @@ pub struct NativeAccountRegistration {
 struct NativeAccountRegistration;
 
 #[cfg(any(test, feature = "channel-telegram-account"))]
+fn validate_native_account_owner(
+    config: &Config,
+    enabled: &[String],
+    key: &str,
+    selected: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        enabled.iter().any(|agent| agent == selected),
+        "native account owner agent not enabled"
+    );
+    // Validate declarations before the generic last-writer-wins map can
+    // collapse conflicting ownership. The explicit host supplies the agent.
+    for owner in enabled {
+        if let Some(agent) = config.agents.get(owner) {
+            for route in &agent.channels {
+                let route: &str = route.as_ref();
+                if is_telegram_account_namespace(route) {
+                    anyhow::ensure!(
+                        route == key && owner == selected,
+                        "native account configured owner collision"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "channel-telegram-account"))]
 impl NativeAccountRegistration {
     pub async fn new(
         channel: Arc<crate::telegram_account::TelegramAccountChannel>,
@@ -17293,27 +17370,7 @@ impl NativeAccountRegistration {
     }
 
     fn validate(&self, config: &Config, enabled: &[String]) -> Result<()> {
-        anyhow::ensure!(
-            enabled.iter().any(|agent| agent == &self.agent),
-            "native account owner agent not enabled"
-        );
-        let key = self.key();
-        // Validate declarations before the generic last-writer-wins map can
-        // collapse conflicting ownership. The explicit host supplies the agent.
-        for owner in enabled {
-            if let Some(agent) = config.agents.get(owner) {
-                for route in &agent.channels {
-                    let route: &str = route.as_ref();
-                    if is_telegram_account_namespace(route) {
-                        anyhow::ensure!(
-                            route == key && owner == &self.agent,
-                            "native account configured owner collision"
-                        );
-                    }
-                }
-            }
-        }
-        Ok(())
+        validate_native_account_owner(config, enabled, &self.key(), &self.agent)
     }
 
     fn append(&self, channels: &mut Vec<ConfiguredChannel>) -> Result<()> {
