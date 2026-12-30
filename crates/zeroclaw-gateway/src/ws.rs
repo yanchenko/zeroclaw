@@ -730,6 +730,9 @@ pub(crate) async fn close_with<S, R>(
             if matches!(frame, Message::Close(_)) {
                 break;
             }
+            // Buffered ignored frames can stay ready indefinitely. Let the
+            // timeout and the sibling session cleanup make progress too.
+            tokio::task::coop::consume_budget().await;
         }
     })
     .await;
