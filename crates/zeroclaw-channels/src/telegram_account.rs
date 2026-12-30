@@ -35,12 +35,16 @@ const MEDIA_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct AccountChannelOptions {
     pub photos: bool,
     pub documents: bool,
+    pub voice_notes: bool,
+    pub audio_files: bool,
 }
 impl AccountChannelOptions {
     fn allows(self, kind: DeferredMediaKind) -> bool {
         match kind {
             DeferredMediaKind::Photo => self.photos,
             DeferredMediaKind::Document => self.documents,
+            DeferredMediaKind::VoiceNote => self.voice_notes,
+            DeferredMediaKind::AudioFile => self.audio_files,
         }
     }
 }
@@ -66,6 +70,32 @@ impl DeferredMediaDescriptor {
             "account document type denied"
         );
         Self::bounded(DeferredMediaKind::Document, file_id, size, expected)
+    }
+    pub fn voice_note(
+        file_id: i32,
+        size: i64,
+        expected: i64,
+        duration: i32,
+        mime: &str,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=300).contains(&duration) && mime == "audio/ogg",
+            "account voice note metadata denied"
+        );
+        Self::bounded(DeferredMediaKind::VoiceNote, file_id, size, expected)
+    }
+    pub fn audio_file(
+        file_id: i32,
+        size: i64,
+        expected: i64,
+        duration: i32,
+        mime: &str,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=300).contains(&duration) && mime == "audio/mpeg",
+            "account audio file metadata denied"
+        );
+        Self::bounded(DeferredMediaKind::AudioFile, file_id, size, expected)
     }
     fn bounded(kind: DeferredMediaKind, file_id: i32, size: i64, expected: i64) -> Result<Self> {
         let max = MAX_DEFERRED_MEDIA_BYTES;
@@ -116,6 +146,20 @@ impl DeferredMediaDescriptor {
                     "account document data denied"
                 );
                 ("attachment.txt", "text/plain")
+            }
+            DeferredMediaKind::VoiceNote => {
+                ensure!(
+                    infer::get(&data).is_some_and(|kind| kind.mime_type() == "audio/opus"),
+                    "account voice note data denied"
+                );
+                ("voice.ogg", "audio/ogg")
+            }
+            DeferredMediaKind::AudioFile => {
+                ensure!(
+                    infer::get(&data).is_some_and(|kind| kind.mime_type() == "audio/mpeg"),
+                    "account audio file data denied"
+                );
+                ("audio.mp3", "audio/mpeg")
             }
         };
         Ok(MediaAttachment {
@@ -1119,6 +1163,8 @@ impl TelegramAccountChannel {
                 match descriptor.kind() {
                     DeferredMediaKind::Photo => "[Photo]".into(),
                     DeferredMediaKind::Document => "[Document]".into(),
+                    DeferredMediaKind::VoiceNote => "[Voice note]".into(),
+                    DeferredMediaKind::AudioFile => "[Audio file]".into(),
                 }
             } else {
                 caption
@@ -1636,7 +1682,11 @@ impl Channel for TelegramAccountChannel {
             .await
     }
     async fn inbound_media_status(&self, msg: &ChannelMessage) -> DeferredMediaStatus {
-        if !self.options.photos && !self.options.documents {
+        if !self.options.photos
+            && !self.options.documents
+            && !self.options.voice_notes
+            && !self.options.audio_files
+        {
             return DeferredMediaStatus::None;
         }
         let msg = msg.clone();
@@ -1672,7 +1722,11 @@ impl Channel for TelegramAccountChannel {
         cancel: CancellationToken,
     ) -> Result<(MediaAttachment, CancellationToken)> {
         ensure!(
-            (self.options.photos || self.options.documents) && !cancel.is_cancelled(),
+            (self.options.photos
+                || self.options.documents
+                || self.options.voice_notes
+                || self.options.audio_files)
+                && !cancel.is_cancelled(),
             "account media disabled or cancelled"
         );
         let msg = msg.clone();

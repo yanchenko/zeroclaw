@@ -9992,6 +9992,85 @@ fn document_file_read_authorized(
         && !cancel.is_cancelled()
 }
 
+/// The exact owning agent's live-selected transcription provider must exist
+/// before asking the account worker to download any audio. No compatibility
+/// provider fallback applies to this receipt-owned transfer.
+#[cfg(any(test, feature = "channel-telegram-account"))]
+async fn transcribe_deferred_account_audio(
+    ctx: &ChannelRuntimeContext,
+    receipt: &IngressReceipt,
+    kind: zeroclaw_api::channel::DeferredMediaKind,
+    lifetime_tx: tokio::sync::oneshot::Sender<CancellationToken>,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    use zeroclaw_api::channel::DeferredMediaStatus;
+    let (config, revision) = ctx.live_config.snapshot_with_revision();
+    if !config.media_pipeline.enabled
+        || !config.media_pipeline.transcribe_audio
+        || !config.transcription.enabled
+    {
+        return None;
+    }
+    let manager = zeroclaw_providers::transcription::TranscriptionManager::from_config_for_agent(
+        &config,
+        Some(ctx.agent_alias.as_str()),
+    )
+    .ok()?;
+    if manager.bound_provider().is_empty()
+        || !manager
+            .available_providers()
+            .contains(&manager.bound_provider())
+    {
+        return None;
+    }
+    if receipt.channel.inbound_media_status(&receipt.message).await
+        != DeferredMediaStatus::Ready(kind)
+        || cancel.is_cancelled()
+        || ctx.live_config.revision() != revision
+    {
+        return None;
+    }
+    let (attachment, lifetime) = receipt
+        .channel
+        .materialize_inbound_media(&receipt.message, cancel.clone())
+        .await
+        .ok()?;
+    if receipt.channel.inbound_media_status(&receipt.message).await
+        != DeferredMediaStatus::Ready(kind)
+        || cancel.is_cancelled()
+        || lifetime.is_cancelled()
+        || ctx.live_config.revision() != revision
+        || lifetime_tx.send(lifetime.clone()).is_err()
+    {
+        return None;
+    }
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        _ = lifetime.cancelled() => return None,
+        result = manager.transcribe(&attachment.data, &attachment.file_name) => result.ok()?,
+    };
+    drop(attachment);
+    if receipt.channel.inbound_media_status(&receipt.message).await
+        != DeferredMediaStatus::Ready(kind)
+        || cancel.is_cancelled()
+        || lifetime.is_cancelled()
+        || ctx.live_config.revision() != revision
+        || result.len() > crate::telegram_account::MAX_ACCOUNT_TEXT_BYTES
+    {
+        return None;
+    }
+    let text = zeroclaw_providers::multimodal::strip_media_markers(result.trim());
+    if text.trim().is_empty()
+        || !zeroclaw_providers::multimodal::parse_image_markers(&text)
+            .1
+            .is_empty()
+    {
+        return None;
+    }
+    Some(text)
+}
+
 /// Store a validated document only under the already existing content-addressed
 /// upload substrate. The path is generated, never sender-controlled. A completed
 /// authorized workspace upload is persistent; receipt revocation stops the turn,
@@ -11298,6 +11377,44 @@ async fn process_channel_message_body(
     // conversation lane that serializes this turn has to be selected from the
     // same final identity this path reads and writes.
     let mut msg = msg;
+    // A voice note is spoken user input. A recording uploaded as an audio
+    // file is quoted context, never an implicit channel-control command.
+    #[cfg(any(test, feature = "channel-telegram-account"))]
+    let (inbound_content, deferred_media) = {
+        use zeroclaw_api::channel::DeferredMediaKind;
+        let mut deferred_media = deferred_media;
+        let mut inbound_content = inbound_content;
+        if let Some((receipt, kind, lifetime_tx)) = deferred_media.take_if(|(_, kind, _)| {
+            matches!(
+                kind,
+                DeferredMediaKind::VoiceNote | DeferredMediaKind::AudioFile
+            )
+        }) {
+            let Some(transcript) = transcribe_deferred_account_audio(
+                ctx.as_ref(),
+                &receipt,
+                kind,
+                lifetime_tx,
+                &cancellation_token,
+            )
+            .await
+            else {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject),
+                    "account deferred audio unavailable"
+                );
+                return;
+            };
+            if kind == DeferredMediaKind::VoiceNote {
+                msg.content = transcript;
+                inbound_content = msg.content.clone();
+            } else {
+                msg.content = format!("[Audio file transcription]\n{transcript}");
+            }
+        }
+        (inbound_content, deferred_media)
+    };
 
     let target_channel = find_channel_for_message(&ctx.channels_by_name, &msg).cloned();
 
@@ -11685,6 +11802,7 @@ async fn process_channel_message_body(
         let capabilities = active_model_provider.capabilities_for_model(&route.model);
         let eligible = match kind {
             DeferredMediaKind::Photo => capabilities.vision,
+            DeferredMediaKind::VoiceNote | DeferredMediaKind::AudioFile => false,
             DeferredMediaKind::Document => document_file_read_authorized(
                 ctx.as_ref(),
                 &msg,
@@ -11739,6 +11857,7 @@ async fn process_channel_message_body(
                 };
                 document_reference = Some(reference);
             }
+            DeferredMediaKind::VoiceNote | DeferredMediaKind::AudioFile => return,
         }
     }
     let history_user_content = msg.content.clone();
