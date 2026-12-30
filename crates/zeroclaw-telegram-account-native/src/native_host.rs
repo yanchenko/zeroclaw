@@ -279,6 +279,11 @@ impl NativeAccountHost {
     /// The trusted local caller provides a fresh authorized SDP exchange
     /// maker, bound to the exact resolved named subscription profile. No
     /// configuration alone can grant GPT voice access or use project billing.
+    /// The maker performs no I/O; each fresh callback must enforce the
+    /// actual authorized endpoint, current applicable environment/transport
+    /// proxy policy and subscription-only entitlement, with no paid fallback.
+    /// The host rejects any enabled configured proxy at the local media
+    /// boundary, including after local offer negotiation.
     #[cfg(feature = "gpt-subscription-rtc")]
     pub async fn register_named_gpt_subscription<M, E, F>(
         &mut self,

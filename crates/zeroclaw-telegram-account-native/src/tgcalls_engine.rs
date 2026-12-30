@@ -562,9 +562,17 @@ pub(super) fn registered_grok_voice(
     )
 }
 
+#[cfg(feature = "gpt-subscription-rtc")]
+fn native_gpt_direct_available() -> bool {
+    let proxy = zeroclaw_config::schema::runtime_proxy_config();
+    !(proxy.enabled && proxy.has_any_proxy_url())
+}
+
 /// Exactly one host-authorized SDP exchange maker for each distinct
 /// incoming native lease. Only the existing enrolled and named profile
 /// selects this factory; the driver itself receives no credential.
+/// The trusted maker constructs a callback locally without I/O. The callback
+/// owns endpoint-specific proxy policy, entitlement, and no paid fallback.
 #[cfg(feature = "gpt-subscription-rtc")]
 pub(super) fn registered_gpt_voice<M, E, F>(
     route: NativeVoiceRoute,
@@ -579,8 +587,12 @@ where
     use zeroclaw_channels::speech_to_speech::gpt_subscription_rtc::driver::run_registered;
     let readiness = route.clone();
     tgcalls_voice_factory(
-        move || readiness.is_ready(),
+        move || readiness.is_ready() && native_gpt_direct_available(),
         move |lease| {
+            ensure!(
+                native_gpt_direct_available(),
+                "native GPT voice does not support configured proxy"
+            );
             let (endpoint, media) = route.admit_media_now(lease)?;
             let exchange = make_exchange()?;
             ensure!(
@@ -591,7 +603,16 @@ where
             {
                 let _enter = runtime.enter();
                 let _task = ::zeroclaw_spawn::spawn!(async move {
-                    let _ = run_registered(&broker, media, exchange).await;
+                    let _ = run_registered(&broker, media, move |offer| async move {
+                        // The offer may have taken time to negotiate; consult
+                        // current policy at the last local exchange boundary.
+                        ensure!(
+                            native_gpt_direct_available(),
+                            "native GPT voice does not support configured proxy"
+                        );
+                        exchange(offer).await
+                    })
+                    .await;
                 });
             }
             Ok(Pcm48kBridge::new(endpoint))

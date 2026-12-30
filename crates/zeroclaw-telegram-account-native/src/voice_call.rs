@@ -798,6 +798,30 @@ mod named_factory_tests {
                         anyhow::bail!("synthetic subscription exchange refused")
                     })
                 });
+            // This test is explicitly run alone under the pinned ABI fixture.
+            // Change the live policy after factory construction, then restore
+            // it even if the readiness assertion fails.
+            use zeroclaw_config::schema::{
+                ProxyConfig, runtime_proxy_config, set_runtime_proxy_config,
+            };
+            struct RestoreProxy(ProxyConfig);
+            impl Drop for RestoreProxy {
+                fn drop(&mut self) {
+                    set_runtime_proxy_config(self.0.clone());
+                }
+            }
+            let previous = RestoreProxy(runtime_proxy_config());
+            set_runtime_proxy_config(ProxyConfig {
+                enabled: true,
+                https_proxy: Some("http://127.0.0.1:9".into()),
+                ..Default::default()
+            });
+            assert!(
+                !factory.is_ready(),
+                "a new configured proxy must block direct voice"
+            );
+            drop(previous);
+            assert!(factory.is_ready());
             let mut engine = factory.open(ready, &lease).unwrap();
             let deadline = Instant::now() + Duration::from_secs(30);
             while !engine.is_closed() && Instant::now() < deadline {
