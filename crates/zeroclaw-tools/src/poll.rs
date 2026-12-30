@@ -2,8 +2,10 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::Arc;
-use zeroclaw_api::channel::{Channel, PollRequest, PollVoteReply, SendMessage};
+use std::sync::{Arc, OnceLock};
+use zeroclaw_api::channel::{
+    Channel, NativePollReadiness, PollRequest, PollVoteReply, SendMessage,
+};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::policy::ToolOperation;
@@ -139,8 +141,10 @@ impl Tool for PollTool {
     }
 
     fn description(&self) -> &str {
-        "Create a poll in a messaging channel. Channels that support native polls get a native poll card; the rest get a numbered text message with emoji reactions for voting. \
-On ACP channels that advertise elicitation.form, the tool blocks until the user picks and returns a JSON-encoded result string with keys `question`, `answer` (or `answers` for multi-select), and `channel`; otherwise it returns a human-readable confirmation string."
+        static DESCRIPTION: OnceLock<String> = OnceLock::new();
+        DESCRIPTION
+            .get_or_init(|| crate::i18n::get_required_tool_string("tool-poll-description"))
+            .as_str()
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -353,7 +357,20 @@ On ACP channels that advertise elicitation.form, the tool blocks until the user 
             }
         }
 
-        if channel.supports_native_polls() {
+        let readiness = channel.native_poll_readiness(&recipient_id).await;
+        if matches!(
+            readiness,
+            NativePollReadiness::Blocked | NativePollReadiness::Unknown
+        ) {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_tool_string(
+                    "tool-poll-readiness-unavailable",
+                )),
+            });
+        }
+        if readiness == NativePollReadiness::Available {
             let selectable_count = if multi_select {
                 u32::try_from(options.len()).unwrap_or(1)
             } else {
@@ -488,6 +505,17 @@ mod tests {
         let stub: Arc<dyn Channel> = Arc::new(StubChannel::new("slack"));
         let channels = make_channel_map(vec![stub]);
         PollTool::new(security, channels)
+    }
+
+    #[test]
+    fn poll_description_explains_four_readiness_states_and_no_unsafe_fallback() {
+        let description = default_tool().description().to_owned();
+        assert!(description.contains("Available"));
+        assert!(description.contains("Unsupported"));
+        assert!(description.contains("Unknown"));
+        assert!(description.contains("Blocked"));
+        assert!(description.contains("no send or fallback"));
+        assert!(description.contains("elicitation.form"));
     }
 
     // ── Option validation tests ──
@@ -677,6 +705,7 @@ mod tests {
         name: String,
         polls: Arc<RwLock<Vec<PollRequest>>>,
         sent: Arc<RwLock<Vec<String>>>,
+        readiness: RwLock<NativePollReadiness>,
         fail: bool,
     }
 
@@ -686,6 +715,7 @@ mod tests {
                 name: name.to_string(),
                 polls: Arc::new(RwLock::new(Vec::new())),
                 sent: Arc::new(RwLock::new(Vec::new())),
+                readiness: RwLock::new(NativePollReadiness::Available),
                 fail,
             }
         }
@@ -712,6 +742,10 @@ mod tests {
             true
         }
 
+        async fn native_poll_readiness(&self, _recipient: &str) -> NativePollReadiness {
+            *self.readiness.read()
+        }
+
         async fn send_poll(&self, poll: &PollRequest) -> anyhow::Result<()> {
             if self.fail {
                 anyhow::bail!("poll rejected by the platform");
@@ -731,6 +765,26 @@ mod tests {
         ) -> anyhow::Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn blocked_or_unknown_native_poll_readiness_never_sends_or_falls_back() {
+        let channel = Arc::new(NativePollChannel::new("poll-fixture", false));
+        let tool = PollTool::new(
+            Arc::new(SecurityPolicy::default()),
+            make_channel_map(vec![channel.clone()]),
+        );
+        let args = || json!({"question":"Choose", "options":["A","B"], "channel":"poll-fixture","recipient":"peer"});
+        for readiness in [NativePollReadiness::Blocked, NativePollReadiness::Unknown] {
+            *channel.readiness.write() = readiness;
+            assert!(!tool.execute(args()).await.unwrap().success);
+            assert!(channel.polls.read().is_empty());
+            assert!(channel.sent.read().is_empty());
+        }
+        *channel.readiness.write() = NativePollReadiness::Available;
+        assert!(tool.execute(args()).await.unwrap().success);
+        assert_eq!(channel.polls.read().len(), 1);
+        assert!(channel.sent.read().is_empty());
     }
 
     #[tokio::test]
