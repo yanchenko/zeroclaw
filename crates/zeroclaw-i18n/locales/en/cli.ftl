@@ -1588,6 +1588,22 @@ cli-telegram-account-confirm = Grant Chat for self ID {$self}, owner ID {$owner}
 cli-telegram-account-granted = Chat consent granted for this verified session.
 cli-telegram-account-revoked = Chat consent revoked.
 cli-telegram-account-shutdown-unknown = Native account close was not verified.
+cli-telegram-account-voice-profile-invalid = Select an enabled canonical speech_to_speech alias owned by the same agent.
+cli-telegram-account-voice-authorization = Voice requires a configured voice profile and explicit --allow-voice-provider authorization together.
+cli-telegram-account-voice-feature = Rebuild with channel-telegram-account-calls and the verified local ABI3 shim to use voice.
+cli-telegram-account-grok-entitlement = A named eligible Grok subscription requires independently verified Grok Voice inclusion without separate API billing and explicit --confirm-grok-subscription-entitlement; never use this flag for other providers.
+cli-telegram-account-grok-confirm = Have you independently verified that the selected subscription includes Grok Voice with no separate API billing? The experimental local session cap is 15 minutes. Press Y only if verified; any other key denies.
+cli-telegram-account-gpt-profile = Experimental GPT voice requires an exact --gpt-subscription-profile openai-codex:NAME and subscription-only configuration. No API key or fallback.
+cli-telegram-account-gpt-confirm = Try one experimental voice call on your selected locally signed-in ChatGPT subscription (not imported CLI credentials). No paid API fallback or retries. Press Y to authorize this attempt; any other key denies.
+cli-telegram-account-trust-path = The selected native library is {$path}. Press Y only if you trust this code and its dependencies.
+cli-telegram-account-voice-menu = Voice controls: V grant, X revoke, A review and accept incoming call, D decline, O approve outgoing call.
+cli-telegram-account-voice-confirm = Grant Voice for the verified owner and configured provider? Press Y to approve; any other key denies.
+cli-telegram-account-voice-granted = Voice consent granted for this verified session; each call still requires local acceptance.
+cli-telegram-account-voice-revoked = Voice consent revoked.
+cli-telegram-account-accept-call = Accept exact incoming call {$call} from enrolled owner {$owner}? Press Y to accept; any other key declines.
+cli-telegram-account-no-call = No currently eligible incoming call.
+cli-telegram-account-outgoing-call = Call the exact enrolled owner {$owner}? Press Y to approve this one outgoing call; any other key denies.
+cli-telegram-account-outgoing-not-ready = No current eligible outgoing call reservation; verify Voice consent and that another call is not active.
 
 
 cli-models-set-ok = Default model set to "{ $model }" on { $provider }.

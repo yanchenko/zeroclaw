@@ -303,6 +303,8 @@ libc = "0.2"
 # Every archive carries adapters for both runtime tool settings; no second archive.
 release_distributions = ["dist"]
 non_row_features = [
+    "channel-telegram-account-calls",
+    "channel-telegram-account-gpt-subscription",
     "default",
     "default-channels",
     "channels-full",
@@ -479,6 +481,9 @@ acp-bridge = ["dep:tokio-tungstenite"]
 channel-email = ["zeroclaw-channels/channel-email", "zeroclaw-gateway?/channel-email"]
 channel-telegram = ["zeroclaw-channels/channel-telegram"]
 channel-telegram-account = ["agent-runtime", "zeroclaw-channels/channel-telegram-account", "dep:zeroclaw-telegram-account-native", "zeroclaw-telegram-account-native/remember-credentials"]
+# Explicit native calls and experimental one-shot subscription route; no default distribution.
+channel-telegram-account-calls = ["channel-telegram-account", "channel-speech-to-speech", "zeroclaw-telegram-account-native/native-calls"]
+channel-telegram-account-gpt-subscription = ["channel-telegram-account-calls", "gpt-subscription-rtc", "zeroclaw-telegram-account-native/gpt-subscription-rtc"]
 channel-telegram-account-web = ["channel-telegram-account", "gateway", "zeroclaw-telegram-account-native/web-onboarding", "zeroclaw-gateway/channel-telegram-account-web"]
 channel-lark = ["zeroclaw-channels/channel-lark"]
 channel-nostr = ["zeroclaw-channels/channel-nostr"]

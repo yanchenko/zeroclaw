@@ -30,15 +30,21 @@ pub async fn handle_command(command: crate::ChannelCommands, config: &Config) ->
             alias,
             login,
             trust_native_library,
+            allow_voice_provider,
+            confirm_grok_subscription_entitlement,
+            gpt_subscription_profile,
             remember_credentials,
         } => {
-            telegram_account::run(
+            Box::pin(telegram_account::run(
                 config,
                 &alias,
                 login,
                 trust_native_library,
+                allow_voice_provider,
+                confirm_grok_subscription_entitlement,
+                gpt_subscription_profile,
                 remember_credentials,
-            )
+            ))
             .await
         }
         crate::ChannelCommands::Start => {
