@@ -47,11 +47,7 @@ impl Activation {
 
     fn from_config(config: &Config, alias: &str) -> Result<Self> {
         ensure!(
-            !alias.is_empty()
-                && alias.len() <= 64
-                && alias
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            zeroclaw_config::helpers::validate_alias_key(alias).is_ok(),
             text("cli-telegram-account-profile-invalid")
         );
         let profile = config
@@ -615,6 +611,57 @@ pub(super) async fn run(
 mod tests {
     use super::*;
     use zeroclaw_config::schema::{AliasedAgentConfig, StreamMode, TelegramAccountConfig};
+
+    #[test]
+    fn foreground_rejects_account_aliases_outside_config_grammar() {
+        let limit = "a".repeat(63);
+        let too_long = "a".repeat(64);
+        for (alias, accepted) in [
+            ("local", true),
+            ("local_2", true),
+            (limit.as_str(), true),
+            ("Bad-Alias", false),
+            ("foo__bar", false),
+            ("_bad", false),
+            ("bad_", false),
+            (too_long.as_str(), false),
+        ] {
+            // Otherwise-valid exact owner and profile: failure is the alias,
+            // not missing credentials, owner or a native library load.
+            let mut config = Config::default();
+            config.channels.telegram_account.insert(
+                alias.into(),
+                TelegramAccountConfig {
+                    enabled: true,
+                    account_generation: 1,
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    api_id: 1,
+                    native_library: "/trusted/unloaded-libtdjson.so".into(),
+                    state_directory: "/private/account".into(),
+                    ..Default::default()
+                },
+            );
+            config.agents.insert(
+                "owner".into(),
+                AliasedAgentConfig {
+                    channels: vec![format!("telegram_account.{alias}").into()],
+                    ..Default::default()
+                },
+            );
+            let result = Activation::from_config(&config, alias);
+            if accepted {
+                assert_eq!(result.unwrap().alias, alias);
+            } else {
+                let error = result.err().expect("invalid alias must deny");
+                assert_eq!(
+                    error.to_string(),
+                    text("cli-telegram-account-profile-invalid")
+                );
+            }
+        }
+    }
 
     #[test]
     fn foreground_profile_requires_one_exact_enabled_owner_and_no_other_channel() {

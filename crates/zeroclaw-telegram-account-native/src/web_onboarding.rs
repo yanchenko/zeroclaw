@@ -34,7 +34,7 @@ fn nonce() -> Result<String> {
 fn hex_digest(digest: &[u8; 32]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
-fn valid_alias(alias: &str) -> bool {
+fn valid_voice_alias(alias: &str) -> bool {
     !alias.is_empty()
         && alias.len() <= 64
         && alias
@@ -49,7 +49,8 @@ fn config_dir(config: &Config) -> Result<&Path> {
 }
 fn exact_owner(config: &Config, alias: &str, agent: &str, may_add: bool) -> Result<()> {
     ensure!(
-        valid_alias(alias) && config.agents.get(agent).is_some_and(|agent| agent.enabled),
+        zeroclaw_config::helpers::validate_alias_key(alias).is_ok()
+            && config.agents.get(agent).is_some_and(|agent| agent.enabled),
         "Telegram setup alias or enabled agent invalid"
     );
     let key = format!("telegram_account.{alias}");
@@ -189,7 +190,7 @@ fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
             ensure!(
                 voice
                     .strip_prefix("speech_to_speech.")
-                    .is_some_and(valid_alias),
+                    .is_some_and(valid_voice_alias),
                 "Telegram existing voice association invalid"
             );
         }
@@ -1166,6 +1167,60 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use zeroclaw_config::schema::AliasedAgentConfig;
+
+    #[test]
+    fn setup_preview_rejects_invalid_account_alias_before_native_bootstrap() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let library = root.join("unloaded-native-fixture");
+        std::fs::write(&library, b"native fixture; not loaded").unwrap();
+        let limit = "a".repeat(63);
+        let too_long = "a".repeat(64);
+        let controller = WebAccountController::default();
+        for (alias, accepted) in [
+            ("local", true),
+            ("local_2", true),
+            (limit.as_str(), true),
+            ("Bad-Alias", false),
+            ("foo__bar", false),
+            ("_bad", false),
+            ("bad_", false),
+            (too_long.as_str(), false),
+        ] {
+            let mut config = Config {
+                config_path: root.join("config.toml"),
+                ..Default::default()
+            };
+            config.agents.insert(
+                "agent".into(),
+                AliasedAgentConfig {
+                    channels: vec![format!("telegram_account.{alias}").into()],
+                    ..Default::default()
+                },
+            );
+            config.channels.telegram_account.insert(
+                alias.into(),
+                TelegramAccountConfig {
+                    enabled: true,
+                    native_library: library.to_string_lossy().into_owned(),
+                    state_directory: root.to_string_lossy().into_owned(),
+                    // Existing speech association deliberately keeps its own compatibility grammar.
+                    voice_channel: Some("speech_to_speech.Legacy-Voice".into()),
+                    ..Default::default()
+                },
+            );
+            let result = controller.preview(&config, alias, "agent");
+            if accepted {
+                assert_eq!(result.unwrap().alias, alias);
+            } else {
+                assert_eq!(
+                    result.err().expect("invalid alias must deny").to_string(),
+                    "Telegram setup alias or enabled agent invalid"
+                );
+            }
+        }
+    }
 
     #[test]
     fn remembered_scope_rejects_replaced_library_and_owner_or_operator() {

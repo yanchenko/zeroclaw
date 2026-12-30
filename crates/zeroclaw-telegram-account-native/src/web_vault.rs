@@ -201,11 +201,7 @@ impl Drop for PendingCredentials {
 impl Vault {
     pub fn open(config_dir: &Path, state: &Path, alias: &str) -> Result<Self> {
         ensure!(
-            !alias.is_empty()
-                && alias.len() <= 64
-                && alias
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            zeroclaw_config::helpers::validate_alias_key(alias).is_ok(),
             "Telegram alias invalid"
         );
         let root = private_dir(state, false)?;
@@ -429,6 +425,26 @@ impl Vault {
 #[cfg(all(test, unix, feature = "web-onboarding"))]
 mod tests {
     use super::*;
+    #[test]
+    fn vault_open_uses_canonical_account_alias_grammar() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let limit = "a".repeat(63);
+        let too_long = "a".repeat(64);
+        for alias in ["local", "local_2", limit.as_str()] {
+            assert!(Vault::open(&root, &root, alias).is_ok());
+        }
+        // An invalid alias must deny before even probing a nonexistent state directory.
+        for alias in ["Bad-Alias", "foo__bar", "_bad", "bad_", too_long.as_str()] {
+            let error = Vault::open(&root, &root.join("nonexistent"), alias)
+                .err()
+                .expect("invalid alias must deny");
+            assert_eq!(error.to_string(), "Telegram alias invalid");
+        }
+    }
+
     #[test]
     fn explicit_file_vault_keeps_database_key_and_grant_out_of_plaintext() {
         use std::os::unix::fs::PermissionsExt;
