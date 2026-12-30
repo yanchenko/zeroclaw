@@ -882,6 +882,24 @@ impl Worker {
         &self,
         f: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.call_with_timeout_policy(f, true).await
+    }
+
+    // Outbound preparation cannot perform physical I/O. If this actor
+    // command's reply is lost, its move-only offer/authorization is retired
+    // rather than retried; there is no ambiguous external side effect.
+    async fn call_before_native_handoff<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.call_with_timeout_policy(f, false).await
+    }
+
+    async fn call_with_timeout_policy<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
+        seal_on_timeout: bool,
+    ) -> Result<T> {
         ensure!(!self.stop.is_cancelled(), "account worker closed");
         let (reply_tx, reply_rx) = oneshot::channel();
         let deadline = Instant::now() + COMMAND_TIMEOUT;
@@ -896,6 +914,9 @@ impl Worker {
             .map_err(|_| anyhow::Error::msg("account worker unavailable"))?;
         match tokio::time::timeout(COMMAND_TIMEOUT, reply_rx).await {
             Ok(Ok(result)) => result,
+            _ if !seal_on_timeout => {
+                Err(anyhow::Error::msg("account native preparation unavailable"))
+            }
             _ => {
                 self.stop.cancel();
                 Err(anyhow::Error::msg("account worker outcome unknown"))
@@ -1911,7 +1932,7 @@ impl TelegramAccountChannel {
     ) -> Result<ClaimedOutboundText> {
         let actor_stop = self.worker.stop.clone();
         self.worker
-            .call(move |s| {
+            .call_before_native_handoff(move |s| {
                 s.expire(Instant::now());
                 let purpose_allowed = match &offer.purpose {
                     OutboundPurpose::AgentFinal(id) => s.active.get(id).is_some_and(|a| {
@@ -1984,7 +2005,7 @@ impl TelegramAccountChannel {
         let handoff = claim.handoff.clone();
         let grant_stop = claim.grant_stop.clone();
         self.worker
-            .call(move |s| {
+            .call_before_native_handoff(move |s| {
                 s.expire(Instant::now());
                 ensure!(
                     Instant::now() < deadline
@@ -2760,14 +2781,16 @@ mod tests {
             // preparation reply times out before the sole native handoff.
             let (entered_tx, entered_rx) = oneshot::channel();
             let (release_tx, release_rx) = mpsc::sync_channel(1);
-            channel
-                .worker
-                .tx
-                .try_send(Box::new(move |_| {
-                    let _ = entered_tx.send(());
-                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
-                }))
-                .unwrap();
+            assert!(
+                channel
+                    .worker
+                    .tx
+                    .try_send(Box::new(move |_| {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    }))
+                    .is_ok()
+            );
             tokio::time::timeout(COMMAND_TIMEOUT, entered_rx)
                 .await
                 .unwrap()
