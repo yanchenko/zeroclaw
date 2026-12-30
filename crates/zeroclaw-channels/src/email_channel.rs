@@ -2037,7 +2037,7 @@ mod tests {
                 let state = state.lock().unwrap();
                 assert_eq!(
                     state.unseen,
-                    uids.iter().copied().collect(),
+                    uids.iter().copied().collect::<HashSet<_>>(),
                     "a reconnect UNSEEN drain can recover every message"
                 );
                 assert!(state.queued_at_store.is_empty());
