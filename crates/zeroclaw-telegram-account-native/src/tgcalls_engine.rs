@@ -1,5 +1,9 @@
 //! Explicit local tgcalls adapter. No native shim download or default link.
-use super::{VoiceEngine, VoiceEngineFactory, VoiceReady, call_wire::VOICE_VERSION};
+use super::{
+    VoiceEngine, VoiceEngineFactory, VoiceReady,
+    call_wire::VOICE_VERSION,
+    voice_call::{NativeInputRoute, PreparedInput, PreparedMedia},
+};
 use anyhow::{Result, ensure};
 use std::{
     num::NonZeroU64,
@@ -121,48 +125,70 @@ where
     R: Fn() -> bool + Send + 'static,
     F: FnMut(&NativeCallLease) -> Result<Pcm48kBridge> + Send + 'static,
 {
-    VoiceEngineFactory::new(ready, move |ready, lease| -> Result<Box<dyn VoiceEngine>> {
-        ensure!(
-            !lease.cancellation().is_cancelled(),
-            "native voice lease revoked"
-        );
-        let mut call = TgCallsEngine::create_call(ready, lease)?;
-        // Native construction can take time; do not start the media/provider
-        // if this exact lease was revoked while constructing it.
-        if lease.cancellation().is_cancelled() {
-            let _ = native_operation("stop_after_revocation", call.stop(Duration::from_secs(2)));
-            anyhow::bail!("native voice lease revoked");
-        }
-        let initial_deadline = Instant::now() + NATIVE_INITIAL_CONNECT_TIMEOUT;
-        let port = match media(lease) {
-            Ok(port) => port,
-            Err(error) => {
-                let _ =
-                    native_operation("stop_after_media_error", call.stop(Duration::from_secs(2)));
-                return Err(error);
-            }
-        };
-        if lease.cancellation().is_cancelled() || port.is_closed() {
-            port.close();
-            let _ = native_operation("stop_after_revocation", call.stop(Duration::from_secs(2)));
-            anyhow::bail!("native voice lease/port closed");
-        }
-        let now = Instant::now();
-        Ok(Box::new(TgCallsEngine {
-            call,
-            port,
-            cancel: lease.cancellation(),
-            next: now,
-            initial_deadline,
-            media_started: false,
-            tick: 0,
-            epoch: None,
-            capture_sequence: None,
-            tx_progress: TxProgress::default(),
-            pending_consumption: None,
-            stopped: false,
-        }))
+    VoiceEngineFactory::new(ready, move |ready, lease| {
+        open_tgcalls(ready, lease, |lease| media(lease))
     })
+}
+
+fn registered_tgcalls_voice_factory<R, P, F>(
+    ready: R,
+    prepare: P,
+    mut media: F,
+) -> VoiceEngineFactory
+where
+    R: Fn() -> bool + Send + 'static,
+    P: FnMut(&NativeCallLease) -> Result<PreparedInput> + Send + 'static,
+    F: FnMut(&NativeCallLease, PreparedMedia) -> Result<Pcm48kBridge> + Send + 'static,
+{
+    VoiceEngineFactory::registered(ready, prepare, move |ready, lease, prepared| {
+        open_tgcalls(ready, lease, |lease| media(lease, prepared))
+    })
+}
+
+fn open_tgcalls(
+    ready: VoiceReady,
+    lease: &NativeCallLease,
+    media: impl FnOnce(&NativeCallLease) -> Result<Pcm48kBridge>,
+) -> Result<Box<dyn VoiceEngine>> {
+    ensure!(
+        !lease.cancellation().is_cancelled(),
+        "native voice lease revoked"
+    );
+    let mut call = TgCallsEngine::create_call(ready, lease)?;
+    // Native construction can take time; do not start the media/provider
+    // if this exact lease was revoked while constructing it.
+    if lease.cancellation().is_cancelled() {
+        let _ = native_operation("stop_after_revocation", call.stop(Duration::from_secs(2)));
+        anyhow::bail!("native voice lease revoked");
+    }
+    let initial_deadline = Instant::now() + NATIVE_INITIAL_CONNECT_TIMEOUT;
+    let port = match media(lease) {
+        Ok(port) => port,
+        Err(error) => {
+            let _ = native_operation("stop_after_media_error", call.stop(Duration::from_secs(2)));
+            return Err(error);
+        }
+    };
+    if lease.cancellation().is_cancelled() || port.is_closed() {
+        port.close();
+        let _ = native_operation("stop_after_revocation", call.stop(Duration::from_secs(2)));
+        anyhow::bail!("native voice lease/port closed");
+    }
+    let now = Instant::now();
+    Ok(Box::new(TgCallsEngine {
+        call,
+        port,
+        cancel: lease.cancellation(),
+        next: now,
+        initial_deadline,
+        media_started: false,
+        tick: 0,
+        epoch: None,
+        capture_sequence: None,
+        tx_progress: TxProgress::default(),
+        pending_consumption: None,
+        stopped: false,
+    }))
 }
 
 // Same physical native call, never shared with another generation.
@@ -480,7 +506,8 @@ where
 {
     use zeroclaw_gemini_live::session::Session;
     let readiness = route.clone();
-    tgcalls_voice_factory(
+    let preparation = route.clone();
+    registered_tgcalls_voice_factory(
         move || {
             readiness.is_ready()
                 && !zeroclaw_config::schema::websocket_requires_proxy(
@@ -489,6 +516,15 @@ where
                 )
         },
         move |lease| {
+            let (endpoint, media, ingress) = preparation.admit_gemini_media_now(lease)?;
+            Ok(PreparedInput::registered(
+                endpoint,
+                media,
+                NativeInputRoute::Gemini(ingress),
+            ))
+        },
+        move |lease, PreparedMedia { endpoint, media }| {
+            route.recheck_prepared_media_now(lease, &media)?;
             ensure!(
                 !zeroclaw_config::schema::websocket_requires_proxy(
                     "channel.speech_to_speech",
@@ -496,9 +532,15 @@ where
                 ),
                 "native Gemini voice does not support the required proxy"
             );
-            let (endpoint, media) = route.admit_media_now(lease)?;
             let config = make_config()?;
             let broker = route.broker().clone();
+            ensure!(
+                Instant::now() < lease.deadline()
+                    && route.is_ready()
+                    && !lease.cancellation().is_cancelled()
+                    && !endpoint.is_closed(),
+                "native voice lease/port closed"
+            );
             {
                 let _enter = runtime.enter();
                 let _task = ::zeroclaw_spawn::spawn!(async move {
@@ -526,9 +568,19 @@ pub(super) fn registered_grok_voice(
         direct_subscription_available, run_registered_subscription,
     };
     let readiness = route.clone();
-    tgcalls_voice_factory(
+    let preparation = route.clone();
+    registered_tgcalls_voice_factory(
         move || readiness.is_ready() && direct_subscription_available(),
         move |lease| {
+            let (endpoint, media, permit) = preparation.admit_unsupported_media_now(lease)?;
+            Ok(PreparedInput::registered(
+                endpoint,
+                media,
+                NativeInputRoute::Unsupported(permit),
+            ))
+        },
+        move |lease, PreparedMedia { endpoint, media }| {
+            route.recheck_prepared_media_now(lease, &media)?;
             ensure!(
                 direct_subscription_available(),
                 "native Grok voice does not support the required proxy"
@@ -537,11 +589,17 @@ pub(super) fn registered_grok_voice(
             let deadline = Instant::now()
                 .checked_add(Duration::from_secs(15 * 60))
                 .ok_or_else(|| anyhow::Error::msg("native Grok session deadline overflow"))?;
-            let (endpoint, media) = route.admit_media_now(lease)?;
             let broker = route.broker().clone();
             let auth = auth.clone();
             let profile = profile.clone();
             let instructions = instructions.clone();
+            ensure!(
+                Instant::now() < lease.deadline()
+                    && route.is_ready()
+                    && !lease.cancellation().is_cancelled()
+                    && !endpoint.is_closed(),
+                "native voice lease/port closed"
+            );
             {
                 let _enter = runtime.enter();
                 let _task = ::zeroclaw_spawn::spawn!(async move {
@@ -586,18 +644,30 @@ where
 {
     use zeroclaw_channels::speech_to_speech::gpt_subscription_rtc::driver::run_registered;
     let readiness = route.clone();
-    tgcalls_voice_factory(
+    let preparation = route.clone();
+    registered_tgcalls_voice_factory(
         move || readiness.is_ready() && native_gpt_direct_available(),
         move |lease| {
+            let (endpoint, media, permit) = preparation.admit_unsupported_media_now(lease)?;
+            Ok(PreparedInput::registered(
+                endpoint,
+                media,
+                NativeInputRoute::Unsupported(permit),
+            ))
+        },
+        move |lease, PreparedMedia { endpoint, media }| {
+            route.recheck_prepared_media_now(lease, &media)?;
             ensure!(
                 native_gpt_direct_available(),
                 "native GPT voice does not support configured proxy"
             );
-            let (endpoint, media) = route.admit_media_now(lease)?;
             let exchange = make_exchange()?;
             ensure!(
-                !lease.cancellation().is_cancelled(),
-                "native voice lease revoked"
+                Instant::now() < lease.deadline()
+                    && route.is_ready()
+                    && !lease.cancellation().is_cancelled()
+                    && !endpoint.is_closed(),
+                "native voice lease/port closed"
             );
             let broker = route.broker().clone();
             {

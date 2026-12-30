@@ -22,6 +22,12 @@ pub(crate) struct Authority {
     revision: u64,
 }
 
+impl Authority {
+    pub(crate) fn same_identity_epoch(self, other: Self) -> bool {
+        self.worker == other.worker && self.auth_epoch == other.auth_epoch
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ReceiptKey {
     account_generation: u64,
@@ -100,6 +106,9 @@ impl CallLease {
     pub(crate) fn outgoing(&self) -> bool {
         self.token.outgoing
     }
+    pub(crate) fn is_current_for(&self, identity: Authority) -> bool {
+        self.token.authority.same_identity_epoch(identity) && !self.closed.is_cancelled()
+    }
     pub(crate) fn cancellation(&self) -> CancellationToken {
         self.closed.clone()
     }
@@ -121,7 +130,7 @@ pub(crate) struct OwnerGate<S: ReceiptStore> {
     next_generation: u64,
 }
 
-fn valid_id(id: u64) -> bool {
+pub(crate) fn valid_id(id: u64) -> bool {
     (1..=INT53_MAX).contains(&id)
 }
 
@@ -256,9 +265,8 @@ impl<S: ReceiptStore> OwnerGate<S> {
     }
 
     pub(crate) fn same_identity_epoch(&self, captured: Authority) -> bool {
-        self.capture().is_ok_and(|current| {
-            current.worker == captured.worker && current.auth_epoch == captured.auth_epoch
-        })
+        self.capture()
+            .is_ok_and(|current| current.same_identity_epoch(captured))
     }
     pub(crate) fn capture(&self) -> Result<Authority, Denied> {
         if self.terminal {
@@ -346,11 +354,29 @@ impl<S: ReceiptStore> OwnerGate<S> {
         if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
             return Err(Denied::InvalidMessage);
         }
+        self.claim_receipt_key(key)?;
+        Ok(AdmittedText {
+            authority: captured,
+            text,
+        })
+    }
+
+    /// Metadata-only refusal uses the same durable key as ordinary and live
+    /// text. No synthetic admitted body or dispatcher turn is created.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub(crate) fn claim_notice_meta(
+        &mut self,
+        captured: Authority,
+        meta: &MessageMeta,
+        now_secs: u64,
+    ) -> Result<(), Denied> {
+        let key = self.check_text_meta(captured, meta, now_secs)?;
+        self.claim_receipt_key(key)
+    }
+
+    fn claim_receipt_key(&mut self, key: ReceiptKey) -> Result<(), Denied> {
         match self.store.insert_if_absent(key) {
-            Ok(true) => Ok(AdmittedText {
-                authority: captured,
-                text,
-            }),
+            Ok(true) => Ok(()),
             Ok(false) => Err(Denied::DuplicateOrPreviouslyAdmitted),
             Err(_) => {
                 self.terminal_close();

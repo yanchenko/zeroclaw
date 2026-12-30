@@ -350,20 +350,38 @@ trait ProjectionSource {
     fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader>;
     fn body(&self, kind: TextKind) -> Result<String>;
 }
-fn capture_actor_text<S: ProjectionSource>(
+fn capture_actor_header<S: ProjectionSource>(
     source: &S,
-    channel: &zeroclaw_channels::telegram_account::TelegramAccountChannel,
-    window: zeroclaw_channels::telegram_account::SelectiveReceiveWindow,
+    channel: &TelegramAccountChannel,
+    window: SelectiveReceiveWindow,
     now_secs: u64,
-) -> Result<(
-    zeroclaw_channels::telegram_account::SelectiveTextReceipt,
-    TextUpdate,
-)> {
+) -> Result<(MessageHeader, AccountEnrollment, SelectiveTextReceipt)> {
     let enrolled = window.enrollment();
     let header = source.header(enrolled, now_secs)?;
     let receipt =
         channel.capture_selective_receive(window, header.message_id, header.sent_at_secs)?;
     receipt.check_projection_deadline()?;
+    Ok((header, enrolled, receipt))
+}
+
+#[cfg(feature = "native-calls")]
+fn capture_actor_metadata<S: ProjectionSource>(
+    source: &S,
+    channel: &TelegramAccountChannel,
+    window: SelectiveReceiveWindow,
+    now_secs: u64,
+) -> Result<SelectiveTextReceipt> {
+    let (_, _, receipt) = capture_actor_header(source, channel, window, now_secs)?;
+    Ok(receipt)
+}
+
+fn capture_actor_text<S: ProjectionSource>(
+    source: &S,
+    channel: &TelegramAccountChannel,
+    window: SelectiveReceiveWindow,
+    now_secs: u64,
+) -> Result<(SelectiveTextReceipt, TextUpdate)> {
+    let (header, enrolled, receipt) = capture_actor_header(source, channel, window, now_secs)?;
     let text = header.into_text(enrolled, source.body(header.kind)?)?;
     Ok((receipt, text))
 }
@@ -403,6 +421,24 @@ pub(super) fn capture_projected_text(
     );
     let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     capture_actor_text(update, channel, window, now_secs)
+}
+
+/// Exact private owner metadata only, for a provider without a verified
+/// typed-input capability. Never calls the body projection.
+#[cfg(feature = "native-calls")]
+pub(super) fn capture_projected_metadata(
+    channel: &TelegramAccountChannel,
+    window: SelectiveReceiveWindow,
+    expected_client: ClientId,
+    actual_client: ClientId,
+    update: &ProjectedUpdate<'_>,
+) -> Result<SelectiveTextReceipt> {
+    ensure!(
+        actual_client == expected_client && update.kind() == "updateNewMessage",
+        "account native receive client/update denied"
+    );
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    capture_actor_metadata(update, channel, window, now_secs)
 }
 
 #[cfg(all(test, unix))]
@@ -575,4 +611,44 @@ mod tests {
         }).join().unwrap();
         actor.channel.close().await.unwrap();
     }
+}
+
+#[cfg(all(test, unix, feature = "native-calls"))]
+#[tokio::test]
+async fn live_unsupported_input_captures_exact_metadata_without_projecting_body() {
+    use crate::test_support::{Actor, now};
+    use zeroclaw_channels::speech_to_speech::media::PlaybackMode;
+    let mut actor = Actor::open().await;
+    let (route, lease, listener, _rx) = actor.accepted_voice_route(PlaybackMode::Legacy).await;
+    let authority = lease.authority();
+    let epoch = actor.epoch;
+    let channel = actor.channel.clone();
+    std::thread::spawn(move || {
+        let (_endpoint, _media, permit) = route.admit_unsupported_media_now(&lease).unwrap();
+        let permit = permit.unwrap();
+        let date = now();
+        let wire = raw_fixture(date).to_string();
+        let fixture = RawFixture {
+            wire: &wire,
+            body_calls: std::cell::Cell::new(0),
+        };
+        let window = permit.begin_receive(epoch).unwrap();
+        capture_actor_metadata(&fixture, &channel, window, date).unwrap();
+        assert_eq!(fixture.body_calls.get(), 0);
+        let mut wrong = raw_fixture(date);
+        wrong["message"]["sender_id"]["user_id"] = serde_json::json!(43);
+        let wire = wrong.to_string();
+        let fixture = RawFixture {
+            wire: &wire,
+            body_calls: std::cell::Cell::new(0),
+        };
+        let window = permit.begin_receive(epoch).unwrap();
+        assert!(capture_actor_metadata(&fixture, &channel, window, date).is_err());
+        assert_eq!(fixture.body_calls.get(), 0);
+    })
+    .join()
+    .unwrap();
+    actor.channel.stop_native_call(authority).await.unwrap();
+    actor.channel.close().await.unwrap();
+    listener.abort();
 }

@@ -9,7 +9,10 @@ use tdlib_native::{
     Int53, Int64,
     api::{
         functions::SendMessage,
-        types::{FormattedText, InputMessageContent, LinkPreviewOptions, MessageSendOptions},
+        types::{
+            FormattedText, InputMessageContent, InputMessageReplyTo, LinkPreviewOptions,
+            MessageSendOptions,
+        },
     },
 };
 use zeroclaw_channels::telegram_account::{
@@ -57,10 +60,21 @@ impl PreparedSend {
             "account claimed send denied"
         );
         let zero = Int53::new(0).ok_or_else(|| anyhow::Error::msg("invalid zero TDLib ID"))?;
+        let reply_to = claim
+            .notice_reply_to()
+            .map(|message_id| -> Result<_> {
+                Ok(Box::new(InputMessageReplyTo::InputMessageReplyToMessage {
+                    message_id: id(message_id)?,
+                    quote: None,
+                    checklist_task_id: 0,
+                    poll_option_id: String::new(),
+                }))
+            })
+            .transpose()?;
         let request = SendMessage {
             chat_id: id(owner.owner_chat_id)?,
             topic_id: None,
-            reply_to: None,
+            reply_to,
             options: Some(Box::new(MessageSendOptions::MessageSendOptions {
                 suggested_post_info: None,
                 disable_notification: false,
@@ -216,6 +230,9 @@ impl PreparedSend {
     ) -> Result<()> {
         channel.validate_native_claim(epoch, &self.claim).await
     }
+    pub(super) fn begin_native_handoff(&self) -> Result<()> {
+        self.claim.begin_native_handoff()
+    }
     pub(super) async fn complete_native(
         self,
         channel: &TelegramAccountChannel,
@@ -275,6 +292,62 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(feature = "native-calls")]
+    #[tokio::test]
+    async fn live_input_notice_uses_exact_native_reply_and_terminal_custody() {
+        let mut actor = Actor::open().await;
+        let notice = actor.unsupported_live_input().await;
+        let mut waiter = Box::pin(actor.channel.send_live_input_notice(notice));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut submission = crate::native_owner::prepare_send(
+            actor.channel.clone(),
+            ENROLLMENT,
+            actor.epoch,
+            offer,
+            1,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+        assert_eq!(wire["chat_id"], 42);
+        assert_eq!(wire["reply_to"]["@type"], "inputMessageReplyToMessage");
+        assert_eq!(wire["reply_to"]["message_id"], 19);
+        assert!(
+            wire["input_message_content"]["text"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("not sent")
+        );
+        assert!(submission.take_request().is_none());
+        assert!(
+            submission
+                .authorize_handoff(&actor.channel, actor.epoch)
+                .await
+                .is_err()
+        );
+        submission.begin_native_handoff().unwrap();
+        submission.bind_local_meta(local(1)).unwrap();
+        submission.observe_terminal_meta(success(124));
+        assert_eq!(submission.outcome(), Some(SubmissionOutcome::Delivered));
+        assert_eq!(
+            submission
+                .complete_native(&actor.channel, actor.epoch)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Delivered
+        );
+        waiter.await.unwrap();
+        actor.channel.close().await.unwrap();
+    }
+
     #[derive(Clone, Copy)]
     enum Case {
         LocalFirst,
@@ -326,6 +399,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        submission.begin_native_handoff().unwrap();
         let expected = match case {
             Case::LocalFirst => {
                 submission.bind_local_meta(local(1)).unwrap();

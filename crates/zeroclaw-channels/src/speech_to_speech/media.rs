@@ -120,6 +120,10 @@ pub struct AdmittedCallMedia {
     playback: Arc<PlaybackState>,
     pub(super) stop: CancellationToken,
     pub(super) native_route: Option<Arc<()>>,
+    #[cfg(any(test, feature = "channel-telegram-account"))]
+    pub(super) native_generation: Option<u64>,
+    #[cfg(any(test, feature = "channel-telegram-account"))]
+    pub(super) live_text: Option<super::native_account_route::LiveTextInbox>,
 }
 
 /// Called only by an already admitted transport owner, with its current
@@ -148,9 +152,11 @@ pub(super) fn admitted_native_call_media(
     owner_revocation: &CancellationToken,
     mode: PlaybackMode,
     route: Arc<()>,
+    generation: u64,
 ) -> Result<(MediaEndpoint, AdmittedCallMedia)> {
     let (endpoint, mut media) = admitted_media(alias, owner_revocation, mode)?;
     media.native_route = Some(route);
+    media.native_generation = Some(generation);
     Ok((endpoint, media))
 }
 
@@ -183,6 +189,10 @@ fn admitted_media(
             playback,
             stop,
             native_route: None,
+            #[cfg(any(test, feature = "channel-telegram-account"))]
+            native_generation: None,
+            #[cfg(any(test, feature = "channel-telegram-account"))]
+            live_text: None,
         },
     ))
 }

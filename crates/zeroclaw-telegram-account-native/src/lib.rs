@@ -141,6 +141,96 @@ mod test_support {
             }
         }
 
+        #[cfg(feature = "native-calls")]
+        pub async fn accepted_voice_route(
+            &mut self,
+            mode: zeroclaw_channels::speech_to_speech::media::PlaybackMode,
+        ) -> (
+            zeroclaw_channels::speech_to_speech::native_account_route::NativeVoiceRoute,
+            zeroclaw_channels::telegram_account::NativeCallLease,
+            tokio::task::JoinHandle<anyhow::Result<()>>,
+            mpsc::Receiver<ChannelMessage>,
+        ) {
+            let route = self._registration.register_voice_route(mode).unwrap();
+            let voice = self.channel.prepare_native_voice_consent().await.unwrap();
+            self.channel
+                .grant_native_voice_consent(voice)
+                .await
+                .unwrap();
+            let observed = self
+                .channel
+                .begin_native_call_observation(self.epoch)
+                .await
+                .unwrap();
+            assert!(
+                self.channel
+                    .record_native_incoming_call(observed, 42, 7, -9)
+                    .await
+                    .unwrap()
+            );
+            let offer = self
+                .channel
+                .prepare_native_incoming_call()
+                .await
+                .unwrap()
+                .unwrap();
+            self.channel
+                .accept_native_incoming_call(offer)
+                .await
+                .unwrap();
+            let lease = self
+                .channel
+                .take_native_incoming_call(self.epoch)
+                .await
+                .unwrap()
+                .unwrap();
+            let cutoff = now();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while now() <= cutoff {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let (tx, rx) = mpsc::channel(1);
+            let broker = route.broker().clone();
+            let listener = ::zeroclaw_spawn::spawn!(async move { broker.listen(tx).await });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !route.is_ready() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            (route, lease, listener, rx)
+        }
+
+        #[cfg(feature = "native-calls")]
+        pub async fn unsupported_live_input(
+            &mut self,
+        ) -> zeroclaw_channels::telegram_account::LiveInputNotice {
+            use zeroclaw_channels::speech_to_speech::media::PlaybackMode;
+            use zeroclaw_channels::telegram_account::LiveInputNotice;
+            let (route, lease, listener, _rx) =
+                self.accepted_voice_route(PlaybackMode::Legacy).await;
+            let authority = lease.authority();
+            let channel = self.channel.clone();
+            let epoch = self.epoch;
+            let notice = std::thread::spawn(move || {
+                let (_endpoint, _media, ingress) = route.admit_gemini_media_now(&lease).unwrap();
+                let window = ingress.begin_receive(epoch).unwrap();
+                let receipt = channel
+                    .capture_selective_receive(window, 19, now())
+                    .unwrap();
+                LiveInputNotice::unsupported(receipt)
+            })
+            .join()
+            .unwrap();
+            self.channel.stop_native_call(authority).await.unwrap();
+            listener.abort();
+            notice
+        }
+
         pub async fn bound_text(
             &self,
         ) -> (ChannelMessage, tokio::task::JoinHandle<anyhow::Result<()>>) {

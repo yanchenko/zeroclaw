@@ -20,6 +20,14 @@ use zeroclaw_channels::telegram_account::{
     AccountEnrollment, NativeCallLease, NativeCallObservation, NativeIdentityEpoch,
     NativeOutgoingCreateLease, TelegramAccountChannel,
 };
+#[cfg(feature = "native-calls")]
+use zeroclaw_channels::{
+    speech_to_speech::{
+        media::{AdmittedCallMedia, MediaEndpoint},
+        native_account_route::NativeLiveTextIngress,
+    },
+    telegram_account::{NativeLiveReceivePermit, SelectiveReceiveWindow},
+};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -50,11 +58,88 @@ fn outgoing_create_request(owner_peer: u64) -> Result<CreateCall> {
 type OpenEngine =
     Box<dyn FnMut(VoiceReady, &NativeCallLease) -> Result<Box<dyn VoiceEngine>> + Send>;
 
+#[cfg(feature = "native-calls")]
+type PrepareInput = Box<dyn FnMut(&NativeCallLease) -> Result<PreparedInput> + Send>;
+#[cfg(feature = "native-calls")]
+type OpenPrepared = Box<
+    dyn FnMut(VoiceReady, &NativeCallLease, PreparedMedia) -> Result<Box<dyn VoiceEngine>> + Send,
+>;
+
+#[cfg(feature = "native-calls")]
+pub(super) struct PreparedMedia {
+    pub(super) endpoint: MediaEndpoint,
+    pub(super) media: AdmittedCallMedia,
+}
+
+#[cfg(feature = "native-calls")]
+pub(super) enum NativeInputRoute {
+    Gemini(NativeLiveTextIngress),
+    Unsupported(Option<NativeLiveReceivePermit>),
+}
+#[cfg(feature = "native-calls")]
+impl NativeInputRoute {
+    pub(super) fn begin_receive(
+        &self,
+        identity: NativeIdentityEpoch,
+    ) -> Result<SelectiveReceiveWindow> {
+        match self {
+            Self::Gemini(ingress) => ingress.begin_receive(identity),
+            Self::Unsupported(permit) => permit
+                .as_ref()
+                .ok_or_else(|| anyhow::Error::msg("account live Chat grant absent"))?
+                .begin_receive(identity),
+        }
+    }
+    pub(super) fn supports_text(&self) -> bool {
+        matches!(self, Self::Gemini(_))
+    }
+}
+
+// Only local pair allocation happens before native Ready. The provider and
+// real engine are still opened by the existing authorized Ready boundary.
+pub(super) struct PreparedInput {
+    #[cfg(feature = "native-calls")]
+    media: Option<PreparedMedia>,
+    #[cfg(feature = "native-calls")]
+    input: Option<NativeInputRoute>,
+}
+impl PreparedInput {
+    fn empty() -> Self {
+        Self {
+            #[cfg(feature = "native-calls")]
+            media: None,
+            #[cfg(feature = "native-calls")]
+            input: None,
+        }
+    }
+
+    #[cfg(feature = "native-calls")]
+    pub(super) fn registered(
+        endpoint: MediaEndpoint,
+        media: AdmittedCallMedia,
+        input: NativeInputRoute,
+    ) -> Self {
+        Self {
+            media: Some(PreparedMedia { endpoint, media }),
+            input: Some(input),
+        }
+    }
+}
+
+enum FactoryOpen {
+    Legacy(OpenEngine),
+    #[cfg(feature = "native-calls")]
+    Registered {
+        prepare: PrepareInput,
+        open: OpenPrepared,
+    },
+}
+
 /// Trusted configured media engine plus live exact-listener readiness. The
 /// latter is advisory and never substitutes for the actor's call authority.
 pub struct VoiceEngineFactory {
     ready: Box<dyn Fn() -> bool + Send>,
-    open: OpenEngine,
+    opening: FactoryOpen,
 }
 impl VoiceEngineFactory {
     pub fn new<R, F>(ready: R, open: F) -> Self
@@ -64,7 +149,25 @@ impl VoiceEngineFactory {
     {
         Self {
             ready: Box::new(ready),
-            open: Box::new(open),
+            opening: FactoryOpen::Legacy(Box::new(open)),
+        }
+    }
+
+    #[cfg(feature = "native-calls")]
+    pub(super) fn registered<R, P, F>(ready: R, prepare: P, open: F) -> Self
+    where
+        R: Fn() -> bool + Send + 'static,
+        P: FnMut(&NativeCallLease) -> Result<PreparedInput> + Send + 'static,
+        F: FnMut(VoiceReady, &NativeCallLease, PreparedMedia) -> Result<Box<dyn VoiceEngine>>
+            + Send
+            + 'static,
+    {
+        Self {
+            ready: Box::new(ready),
+            opening: FactoryOpen::Registered {
+                prepare: Box::new(prepare),
+                open: Box::new(open),
+            },
         }
     }
 
@@ -72,9 +175,44 @@ impl VoiceEngineFactory {
         (self.ready)()
     }
 
-    fn open(&mut self, ready: VoiceReady, lease: &NativeCallLease) -> Result<Box<dyn VoiceEngine>> {
+    #[cfg(feature = "native-calls")]
+    pub(super) fn has_registered_input(&self) -> bool {
+        matches!(&self.opening, FactoryOpen::Registered { .. })
+    }
+
+    fn prepare_for_call(&mut self, lease: &NativeCallLease) -> Result<PreparedInput> {
         ensure!(self.is_ready(), "native voice dispatcher unavailable");
-        (self.open)(ready, lease)
+        match &mut self.opening {
+            FactoryOpen::Legacy(_) => {
+                let _ = lease;
+                Ok(PreparedInput::empty())
+            }
+            #[cfg(feature = "native-calls")]
+            FactoryOpen::Registered { prepare, .. } => prepare(lease),
+        }
+    }
+
+    fn open(
+        &mut self,
+        ready: VoiceReady,
+        lease: &NativeCallLease,
+        prepared: &mut PreparedInput,
+    ) -> Result<Box<dyn VoiceEngine>> {
+        ensure!(self.is_ready(), "native voice dispatcher unavailable");
+        match &mut self.opening {
+            FactoryOpen::Legacy(open) => {
+                let _ = prepared;
+                open(ready, lease)
+            }
+            #[cfg(feature = "native-calls")]
+            FactoryOpen::Registered { open, .. } => {
+                let media = prepared
+                    .media
+                    .take()
+                    .ok_or_else(|| anyhow::Error::msg("native prepared media absent"))?;
+                open(ready, lease, media)
+            }
+        }
     }
 }
 pub trait VoiceEngine {
@@ -106,6 +244,7 @@ struct ActiveCall {
     ready: Option<VoiceReady>,
     ready_seen: bool,
     engine: Option<Box<dyn VoiceEngine>>,
+    prepared: Option<PreparedInput>,
     signaling: Option<Pending<TdOk>>,
     signaling_deadline: Option<Instant>,
     early: VecDeque<Vec<u8>>,
@@ -184,6 +323,13 @@ impl VoiceTransport {
     pub(super) fn occupied(&self) -> bool {
         self.active.is_some() || self.creating.is_some() || self.closing.is_some()
     }
+    pub(super) fn has_active(&self) -> bool {
+        self.active.is_some()
+    }
+    #[cfg(feature = "native-calls")]
+    pub(super) fn input_route(&self) -> Option<&NativeInputRoute> {
+        self.active.as_ref()?.prepared.as_ref()?.input.as_ref()
+    }
     pub(super) fn wants_offer(&self) -> bool {
         !self.sealed && !self.occupied() && self.factory.is_ready()
     }
@@ -221,6 +367,15 @@ impl VoiceTransport {
             .creating
             .take()
             .ok_or_else(|| anyhow::Error::msg("outgoing creation absent"))?;
+        // Allocate the local route only after the exact typed outgoing
+        // receipt and persistent call ID are bound. Preserve the bound
+        // lease on failure so the existing Invalid/stop path discards it.
+        let prepared = self.factory.prepare_for_call(&lease).ok().filter(|_| {
+            Instant::now() < creation.deadline
+                && self.factory.is_ready()
+                && lease.check_current(creation.identity).is_ok()
+        });
+        let prepared_ok = prepared.is_some();
         self.active = Some(ActiveCall {
             client: creation.client,
             identity: creation.identity,
@@ -230,11 +385,13 @@ impl VoiceTransport {
             ready: None,
             ready_seen: false,
             engine: None,
+            prepared,
             signaling: None,
             signaling_deadline: None,
             early: VecDeque::new(),
             deadline: creation.deadline,
         });
+        ensure!(prepared_ok, "native outgoing prepared media unavailable");
         Ok(())
     }
 
@@ -680,13 +837,23 @@ impl VoiceTransport {
                 let _ = runtime.block_on(channel.stop_native_call(lease.authority()));
                 return Ok(());
             }
-            let deadline = Instant::now()
-                .checked_add(HANDSHAKE_TIMEOUT)
-                .ok_or_else(|| anyhow::Error::msg("call deadline overflow"))?;
-            if !self.factory.is_ready() || lease.cancellation().is_cancelled() {
+            let prepared = match self.factory.prepare_for_call(&lease) {
+                Ok(prepared) => prepared,
+                Err(_) => {
+                    let _ = runtime.block_on(channel.stop_native_call(lease.authority()));
+                    return Ok(());
+                }
+            };
+            if Instant::now() >= lease.deadline()
+                || !self.factory.is_ready()
+                || lease.check_current(identity).is_err()
+            {
                 let _ = runtime.block_on(channel.stop_native_call(lease.authority()));
                 return Ok(());
             }
+            let deadline = Instant::now()
+                .checked_add(HANDSHAKE_TIMEOUT)
+                .ok_or_else(|| anyhow::Error::msg("call deadline overflow"))?;
             let pending = match native.send(
                 client,
                 &AcceptCall {
@@ -710,6 +877,7 @@ impl VoiceTransport {
                 ready: None,
                 ready_seen: false,
                 engine: None,
+                prepared: Some(prepared),
                 signaling: None,
                 signaling_deadline: None,
                 early: VecDeque::new(),
@@ -720,10 +888,10 @@ impl VoiceTransport {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
-        if runtime
-            .block_on(channel.check_native_call(active.identity, active.lease.authority()))
-            .is_err()
-        {
+        // This liveness test is on every active receive iteration. Do
+        // not block the paced media owner on the actor queue for a grant
+        // whose exact lease token already carries committed revocation.
+        if !identity.is_some_and(|identity| active.lease.check_current(identity).is_ok()) {
             report_stop("native_actor_authority");
             return self.stop(native, channel, runtime, false);
         }
@@ -731,7 +899,19 @@ impl VoiceTransport {
             && active.accepted
             && let Some(ready) = active.ready.take()
         {
-            match self.factory.open(ready, &active.lease) {
+            // Opening a real or custom factory remains a new privileged
+            // boundary, unlike the subsequent routine PCM cadence.
+            if runtime
+                .block_on(channel.check_native_call(active.identity, active.lease.authority()))
+                .is_err()
+            {
+                report_stop("native_actor_authority");
+                return self.stop(native, channel, runtime, false);
+            }
+            let Some(prepared) = active.prepared.as_mut() else {
+                return self.stop(native, channel, runtime, false);
+            };
+            match self.factory.open(ready, &active.lease, prepared) {
                 Ok(mut engine) => {
                     while let Some(bytes) = active.early.pop_front() {
                         if engine.receive_signaling(&bytes).is_err() {
@@ -1108,7 +1288,8 @@ mod named_factory_tests {
             );
             drop(previous);
             assert!(factory.is_ready());
-            let mut engine = factory.open(ready, &lease).unwrap();
+            let mut prepared = factory.prepare_for_call(&lease).unwrap();
+            let mut engine = factory.open(ready, &lease, &mut prepared).unwrap();
             let deadline = Instant::now() + Duration::from_secs(30);
             while !engine.is_closed() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1372,12 +1553,7 @@ mod tests {
         ));
         assert!(!transport.wants_offer());
         assert!(!transport.occupied());
-        assert!(
-            transport
-                .factory
-                .open(negotiated_ready(&lease), &lease)
-                .is_err()
-        );
+        assert!(transport.factory.prepare_for_call(&lease).is_err());
         assert_eq!(calls.load(Ordering::Acquire), 0);
 
         ready.store(true, Ordering::Release);
@@ -1386,9 +1562,10 @@ mod tests {
             .check_native_call(identity, lease.authority())
             .await
             .unwrap();
+        let mut prepared = transport.factory.prepare_for_call(&lease).unwrap();
         let engine = transport
             .factory
-            .open(negotiated_ready(&lease), &lease)
+            .open(negotiated_ready(&lease), &lease, &mut prepared)
             .unwrap();
         assert_eq!(calls.load(Ordering::Acquire), 1);
         assert!(!engine.is_closed());
@@ -1399,7 +1576,7 @@ mod tests {
         assert!(
             transport
                 .factory
-                .open(negotiated_ready(&lease), &lease)
+                .open(negotiated_ready(&lease), &lease, &mut prepared)
                 .is_err()
         );
         assert_eq!(calls.load(Ordering::Acquire), 1);
@@ -1412,5 +1589,174 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+}
+
+#[cfg(all(test, unix, feature = "native-calls"))]
+mod prepared_live_input_tests {
+    use super::*;
+    use crate::test_support::{Actor, now};
+    use zeroclaw_channels::{
+        speech_to_speech::{media::PlaybackMode, native_account_route::LiveTextOutcome},
+        telegram_account::TextUpdate,
+    };
+
+    #[tokio::test]
+    async fn registered_outgoing_prepares_only_after_exact_create_binding() {
+        let mut actor = Actor::open().await;
+        let (route, first, listener, _rx) = actor.accepted_voice_route(PlaybackMode::Legacy).await;
+        actor
+            .channel
+            .stop_native_call(first.authority())
+            .await
+            .unwrap();
+        let approval = actor.channel.prepare_native_outgoing_call().await.unwrap();
+        actor
+            .channel
+            .approve_native_outgoing_call(approval)
+            .await
+            .unwrap();
+        let create = actor
+            .channel
+            .take_native_outgoing_call(actor.epoch)
+            .await
+            .unwrap()
+            .unwrap();
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let runtime = Handle::current();
+        let bound = std::thread::spawn(move || {
+            // Receipt correlation grants persistent IDs only at actual binding.
+            assert!(
+                channel
+                    .bind_native_outgoing_call_now(epoch, &create, 42, 8, 0, create.deadline())
+                    .is_err()
+            );
+            let lease = channel
+                .bind_native_outgoing_call_now(epoch, &create, 42, 8, -10, create.deadline())
+                .unwrap();
+            assert!(lease.outgoing());
+            assert_eq!((lease.call_id(), lease.unique_id()), (8, -10));
+            assert!(lease.check_current(epoch).is_ok());
+            let registered_route = route.clone();
+            let mut factory = super::super::tgcalls_engine::registered_gemini_voice(
+                route,
+                runtime,
+                || -> Result<zeroclaw_gemini_live::session::ClientConfig> {
+                    panic!("outgoing provider ran before native Ready")
+                },
+            );
+            let prepared = factory.prepare_for_call(&lease).unwrap();
+            registered_route
+                .recheck_prepared_media_now(&lease, &prepared.media.as_ref().unwrap().media)
+                .unwrap();
+            assert!(factory.prepare_for_call(&lease).is_err());
+            assert!(matches!(
+                prepared.input.as_ref(),
+                Some(NativeInputRoute::Gemini(_))
+            ));
+            lease
+        })
+        .join()
+        .unwrap();
+        actor.channel.revoke_native_voice_consent().await.unwrap();
+        assert!(bound.check_current(actor.epoch).is_err());
+        actor.channel.close().await.unwrap();
+        listener.abort();
+    }
+
+    #[tokio::test]
+    async fn registered_gemini_prepares_early_input_once_without_starting_provider() {
+        let mut actor = Actor::open().await;
+        let (route, lease, listener, _rx) = actor.accepted_voice_route(PlaybackMode::Legacy).await;
+        let authority = lease.authority();
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let runtime = Handle::current();
+        let delivery = std::thread::spawn(move || {
+            let registered_route = route.clone();
+            let mut factory = super::super::tgcalls_engine::registered_gemini_voice(
+                route,
+                runtime,
+                || -> Result<zeroclaw_gemini_live::session::ClientConfig> {
+                    panic!("provider configuration maker ran before native Ready")
+                },
+            );
+            let prepared = factory.prepare_for_call(&lease).unwrap();
+            registered_route
+                .recheck_prepared_media_now(&lease, &prepared.media.as_ref().unwrap().media)
+                .unwrap();
+            let Some(NativeInputRoute::Gemini(ingress)) = prepared.input.as_ref() else {
+                panic!("registered Gemini input route absent");
+            };
+            assert!(
+                factory.prepare_for_call(&lease).is_err(),
+                "duplicate media claim"
+            );
+            let date = now();
+            let window = ingress.begin_receive(epoch).unwrap();
+            let receipt = channel.capture_selective_receive(window, 19, date).unwrap();
+            let delivery = ingress
+                .offer(
+                    receipt,
+                    TextUpdate {
+                        chat_id: 42,
+                        sender_id: 42,
+                        message_id: 19,
+                        sent_at_secs: date,
+                        ordinary_private_human: true,
+                        safe_unforwarded_non_ephemeral: true,
+                        body: "early user text".into(),
+                    },
+                )
+                .unwrap();
+            drop(prepared); // Failed/closed handshake: never opened provider.
+            delivery
+        })
+        .join()
+        .unwrap();
+        actor.channel.stop_native_call(authority).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), delivery)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.outcome(), LiveTextOutcome::Rejected);
+        assert!(result.into_notice().is_some());
+        actor.channel.close().await.unwrap();
+        listener.abort();
+    }
+
+    #[cfg(feature = "gpt-subscription-rtc")]
+    #[tokio::test]
+    async fn registered_gpt_prepares_only_metadata_without_creating_exchange() {
+        let mut actor = Actor::open().await;
+        let (route, lease, listener, _rx) = actor.accepted_voice_route(PlaybackMode::Legacy).await;
+        let authority = lease.authority();
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let runtime = Handle::current();
+        std::thread::spawn(move || {
+            let made = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = made.clone();
+            let mut factory =
+                super::super::tgcalls_engine::registered_gpt_voice(route, runtime, move || {
+                    seen.store(true, std::sync::atomic::Ordering::Release);
+                    Ok(|_: String| async { anyhow::bail!("synthetic exchange must not run") })
+                });
+            let prepared = factory.prepare_for_call(&lease).unwrap();
+            assert!(!made.load(std::sync::atomic::Ordering::Acquire));
+            let Some(NativeInputRoute::Unsupported(Some(permit))) = prepared.input.as_ref() else {
+                panic!("subscription capability must be metadata only");
+            };
+            let window = permit.begin_receive(epoch).unwrap();
+            channel
+                .capture_selective_receive(window, 19, now())
+                .unwrap();
+        })
+        .join()
+        .unwrap();
+        actor.channel.stop_native_call(authority).await.unwrap();
+        actor.channel.close().await.unwrap();
+        listener.abort();
     }
 }
