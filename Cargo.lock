@@ -15583,6 +15583,7 @@ dependencies = [
  "hmac 0.12.1",
  "httparse",
  "image",
+ "infer 0.19.0",
  "jid",
  "jsonwebtoken",
  "lapin",

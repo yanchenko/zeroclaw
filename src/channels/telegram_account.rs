@@ -34,6 +34,7 @@ struct Activation {
     api_id: i32,
     draft_streaming: bool,
     voice_notes: bool,
+    audio_files: bool,
     photos: bool,
     voice_channel: Option<String>,
 }
@@ -171,6 +172,7 @@ impl Activation {
             api_id: profile.api_id,
             draft_streaming: profile.draft_streaming_enabled()?,
             voice_notes: profile.voice_notes,
+            audio_files: profile.audio_files,
             photos: profile.photos,
             voice_channel: profile.voice_channel.clone(),
         })
@@ -517,6 +519,7 @@ pub(super) async fn run(
         zeroclaw_channels::telegram_account::AccountChannelOptions {
             draft_streaming: activation.draft_streaming,
             voice_notes: activation.voice_notes,
+            audio_files: activation.audio_files,
             photos: activation.photos,
         },
     )
@@ -620,6 +623,7 @@ mod tests {
                 enabled: true,
                 stream_mode: StreamMode::Off,
                 voice_notes: false,
+                audio_files: false,
                 photos: false,
                 account_generation: 1,
                 self_id: 11,

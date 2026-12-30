@@ -135,7 +135,16 @@ Use the same existing typed image pipeline for the current model request.
 Only the existing redacted image-history representation and caption are
 retained in canonical durable history and memory; the original image is not
 reloaded on a follow-up. No new file store, model route or general access to
-Telegram attachments. Documents and outbound media remain separate work.
+Telegram attachments. Explicit opt-in `audio_files = true` permits ordinary
+`messageAudio` MP3 messages (bounded size/duration, exact MIME and existing
+byte sniffing, no captions) only for transcription through the owning
+agent's configured media pipeline. The pinned existing MP3 sniffer recognizes
+ID3-tagged or FF FB-header MP3; some otherwise valid untagged MPEG variants
+are refused conservatively. Sniffing is not compressed-audio decoding;
+the transcriber remains responsible for decoding. A failed or empty
+transcription does not run the model. No music analysis, other audio-container
+acceptance, or filename-based routing is inferred. Documents and outbound media
+remain separate work.
 Offline fixture tests are not proof of interoperability with a live Telegram
 account or external model provider.
 

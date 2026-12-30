@@ -240,6 +240,14 @@ async fn confirm(
             state_directory: scope.state_directory.to_string_lossy().into_owned(),
             voice_channel: scope.voice_channel.clone(),
             web_vault: Some("encrypted_file".into()),
+            // Import changes enrollment ownership, not the existing explicit
+            // media/stream preferences. New profiles keep default-off values.
+            ..before
+                .channels
+                .telegram_account
+                .get(&scope.alias)
+                .cloned()
+                .unwrap_or_default()
         },
     );
     let Some(agent) = config.agents.get_mut(&scope.agent) else {

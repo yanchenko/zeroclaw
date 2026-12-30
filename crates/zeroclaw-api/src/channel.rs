@@ -650,6 +650,7 @@ pub use ConversationCapabilityReadiness as NativePollReadiness;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeferredMediaKind {
     VoiceNote,
+    AudioFile,
     Photo,
 }
 

@@ -942,6 +942,7 @@ impl WebAccountController {
             zeroclaw_channels::telegram_account::AccountChannelOptions {
                 draft_streaming: profile.draft_streaming_enabled()?,
                 voice_notes: profile.voice_notes,
+                audio_files: profile.audio_files,
                 photos: profile.photos,
             },
         )

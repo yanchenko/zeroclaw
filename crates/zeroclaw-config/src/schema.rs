@@ -20347,6 +20347,11 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Behavior)]
     pub voice_notes: bool,
+    /// Accept bounded MP3 audio-file messages without a caption, for
+    /// transcription using the selected agent's existing pipeline. Default off.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub audio_files: bool,
     /// Accept bounded static JPEG photos from the verified owner, only with
     /// a vision-capable model and the shared image pipeline. Default off.
     #[serde(default)]
@@ -47213,6 +47218,7 @@ access_token = "tok"
                 enabled: true,
                 stream_mode: StreamMode::Off,
                 voice_notes: false,
+                audio_files: false,
                 photos: false,
                 account_generation: 1,
                 self_id: 11,
