@@ -511,6 +511,14 @@ impl LiveInputNotice {
         }
     }
 
+    /// Exact captured input that could not be offered to its original call.
+    pub fn not_offered(receipt: SelectiveTextReceipt) -> Self {
+        Self {
+            source: LiveNoticeSource::Unclaimed(receipt),
+            kind: LiveNoticeKind::NotOffered,
+        }
+    }
+
     pub(crate) fn new(source: LiveNoticeSource, kind: LiveNoticeKind) -> Self {
         Self { source, kind }
     }
@@ -1480,6 +1488,31 @@ impl TelegramAccountChannel {
     /// call token before claiming the single local provider/media construction.
     #[cfg(feature = "channel-speech-to-speech")]
     pub(crate) fn claim_native_voice_media_now(&self, lease: &NativeCallLease) -> Result<()> {
+        self.check_native_voice_media_now(lease)?;
+        ensure!(
+            !lease.media_claimed.swap(true, Ordering::AcqRel),
+            "native voice lease already claimed"
+        );
+        ensure!(
+            !lease.cancellation().is_cancelled() && Instant::now() < lease.deadline(),
+            "native voice lease revoked"
+        );
+        Ok(())
+    }
+
+    /// Revalidate the already allocated pair at the final provider start
+    /// boundary. Never consumes a second media claim for this lease.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub(crate) fn recheck_native_voice_media_now(&self, lease: &NativeCallLease) -> Result<()> {
+        ensure!(
+            lease.media_claimed.load(Ordering::Acquire),
+            "native voice media not claimed"
+        );
+        self.check_native_voice_media_now(lease)
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    fn check_native_voice_media_now(&self, lease: &NativeCallLease) -> Result<()> {
         let now = Instant::now();
         ensure!(
             now < lease.deadline() && !lease.cancellation().is_cancelled(),
@@ -1498,10 +1531,6 @@ impl TelegramAccountChannel {
             );
             Ok(())
         })?;
-        ensure!(
-            !lease.media_claimed.swap(true, Ordering::AcqRel),
-            "native voice lease already claimed"
-        );
         ensure!(
             !lease.cancellation().is_cancelled() && Instant::now() < lease.deadline(),
             "native voice lease revoked"
