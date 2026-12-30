@@ -9905,14 +9905,17 @@ async fn process_channel_message_with_ingress(
                         .await;
                     return;
                 }
-                let transcriber = if kind == DeferredMediaKind::VoiceNote {
+                let transcriber = if matches!(
+                    kind,
+                    DeferredMediaKind::VoiceNote | DeferredMediaKind::AudioFile
+                ) {
                     channel_media_transcription_manager(&ctx)
                 } else {
                     None
                 };
                 let usable = ctx.media_pipeline.enabled
                     && match kind {
-                        DeferredMediaKind::VoiceNote => {
+                        DeferredMediaKind::VoiceNote | DeferredMediaKind::AudioFile => {
                             ctx.media_pipeline.transcribe_audio
                                 && transcriber.as_ref().is_some_and(|m| {
                                     m.available_providers().contains(&m.bound_provider())
@@ -9949,7 +9952,7 @@ async fn process_channel_message_with_ingress(
                     return;
                 }
                 match kind {
-                    DeferredMediaKind::VoiceNote => {
+                    DeferredMediaKind::VoiceNote | DeferredMediaKind::AudioFile => {
                         let pipeline = media_pipeline::MediaPipeline::new(
                             &ctx.media_pipeline,
                             transcriber.as_ref(),

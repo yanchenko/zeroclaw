@@ -312,6 +312,122 @@ async fn telegram_account_photo_current_request_only_and_caption_cannot_load_oth
 }
 
 #[tokio::test]
+async fn telegram_account_audio_file_uses_only_the_bound_transcription_provider() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    use zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/transcribe"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"text":"verified audio transcript"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut data = b"ID3\x04\0\0\0\0\0\0".to_vec();
+    data.extend_from_slice(include_bytes!("../../../../../tests/fixtures/hello.mp3"));
+    for enabled in [false, true] {
+        let dir = crate::telegram_account::private_test_dir();
+        let f = Arc::new(
+            AccountFixture::open_with_options(
+                &dir.path().join("receipts.sqlite"),
+                AccountChannelOptions {
+                    audio_files: true,
+                    ..Default::default()
+                },
+            )
+            .await,
+        );
+        let provider = Arc::new(HistoryCaptureModelProvider::default());
+        let mut ctx = context_with_provider(
+            f.clone(),
+            Arc::new(RecordingObserver::default()),
+            None,
+            provider.clone(),
+        )
+        .await;
+        let inner = Arc::get_mut(&mut ctx).unwrap();
+        inner.media_pipeline = zeroclaw_config::schema::MediaPipelineConfig {
+            enabled: true,
+            transcribe_audio: true,
+            ..Default::default()
+        };
+        if enabled {
+            let mut config = inner.prompt_config.as_ref().clone();
+            config.providers.transcription.local_whisper.insert(
+                "audio".into(),
+                LocalWhisperTranscriptionProviderConfig {
+                    uri: format!("{}/v1/transcribe", server.uri()),
+                    ..Default::default()
+                },
+            );
+            inner.prompt_config = Arc::new(config);
+            inner.agent_transcription_provider = "local_whisper.audio".into();
+        }
+        let d = DeferredMediaDescriptor::audio_file(
+            7,
+            data.len() as i64,
+            data.len() as i64,
+            2,
+            "audio/mpeg",
+        )
+        .unwrap();
+        let msg = f.test_media_candidate(7, "[Audio file]", d).await.unwrap();
+        let mut rx = f.take_native_media_receiver().await.unwrap();
+        if enabled {
+            let native = async {
+                let offer = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let claim = f.claim_native_media(f.epoch, offer).await.unwrap();
+                assert_eq!(claim.descriptor(), d);
+                f.authorize_media_download(f.epoch, &claim).await.unwrap();
+                f.authorize_media_read(f.epoch, &claim).await.unwrap();
+                f.complete_native_media(f.epoch, claim, data.clone())
+                    .await
+                    .unwrap();
+            };
+            let ((), ()) = tokio::join!(dispatch(ctx, vec![msg]), native);
+            let calls = provider.calls.lock().unwrap();
+            assert!(
+                calls
+                    .iter()
+                    .flatten()
+                    .any(|(_, t)| t.contains("verified audio transcript"))
+            );
+        } else {
+            dispatch(ctx, vec![msg]).await;
+            assert!(rx.try_recv().is_err());
+            assert!(provider.calls.lock().unwrap().is_empty());
+            assert_eq!(f.sent_count(), 0);
+        }
+        f.close().await.unwrap();
+    }
+    server.verify().await;
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    // The exact authorized bytes and fixed file name reach the real shared
+    // HTTP transcriber. The mock is not a claim about its speech accuracy.
+    assert!(
+        requests[0]
+            .body
+            .windows(data.len())
+            .any(|b| b == data.as_slice())
+    );
+    assert!(
+        requests[0]
+            .body
+            .windows(b"audio.mp3".len())
+            .any(|b| b == b"audio.mp3")
+    );
+}
+
+#[tokio::test]
 async fn telegram_account_photo_without_vision_does_not_download() {
     let dir = crate::telegram_account::private_test_dir();
     let f = Arc::new(

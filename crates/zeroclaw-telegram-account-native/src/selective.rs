@@ -75,6 +75,7 @@ struct ContentMeta {
     emoji: Option<IgnoredAny>,
     caption: Option<FormattedMeta>,
     voice_note: Option<IgnoredAny>,
+    audio: Option<IgnoredAny>,
     photo: Option<IgnoredAny>,
     link_preview: Option<IgnoredAny>,
     link_preview_options: Option<IgnoredAny>,
@@ -232,11 +233,18 @@ impl Envelope {
                             DeferredMediaKind::VoiceNote =>
                                 m.content.kind == "messageVoiceNote"
                                     && m.content.voice_note.is_some()
+                                    && m.content.photo.is_none()
+                                    && m.content.audio.is_none(),
+                            DeferredMediaKind::AudioFile =>
+                                m.content.kind == "messageAudio"
+                                    && m.content.audio.is_some()
+                                    && m.content.voice_note.is_none()
                                     && m.content.photo.is_none(),
                             DeferredMediaKind::Photo =>
                                 m.content.kind == "messagePhoto"
                                     && m.content.photo.is_some()
-                                    && m.content.voice_note.is_none(),
+                                    && m.content.voice_note.is_none()
+                                    && m.content.audio.is_none(),
                         },
                     "account message predicate content_kind"
                 );
@@ -267,7 +275,8 @@ impl Envelope {
                             && m.content.emoji.is_none()
                             && m.content.caption.is_none()
                             && m.content.voice_note.is_none()
-                            && m.content.photo.is_none(),
+                            && m.content.photo.is_none()
+                            && m.content.audio.is_none(),
                         "account message predicate content_kind"
                     );
                     TextKind::Plain
@@ -283,7 +292,8 @@ impl Envelope {
                             && m.content.text.is_none()
                             && m.content.caption.is_none()
                             && m.content.voice_note.is_none()
-                            && m.content.photo.is_none(),
+                            && m.content.photo.is_none()
+                            && m.content.audio.is_none(),
                         "account message predicate regular_emoji"
                     );
                     TextKind::RegularEmoji
@@ -553,6 +563,7 @@ mod native_composition {
             .as_str()
         {
             "messageVoiceNote" => Some(DeferredMediaKind::VoiceNote),
+            "messageAudio" => Some(DeferredMediaKind::AudioFile),
             "messagePhoto" => Some(DeferredMediaKind::Photo),
             _ => None,
         }
@@ -597,6 +608,49 @@ mod native_composition {
         duration: i32,
         mime_type: String,
         voice: MediaFile,
+    }
+    #[derive(Deserialize)]
+    struct AudioContent {
+        #[serde(rename = "@type")]
+        kind: String,
+        audio: AudioMeta,
+        caption: MediaCaption,
+    }
+    #[derive(Deserialize)]
+    struct AudioMeta {
+        #[serde(rename = "@type")]
+        kind: String,
+        duration: i32,
+        mime_type: String,
+        audio: MediaFile,
+    }
+    impl AudioContent {
+        fn descriptor(
+            self,
+        ) -> Result<(
+            zeroclaw_channels::telegram_account::DeferredMediaDescriptor,
+            String,
+        )> {
+            use zeroclaw_channels::telegram_account::DeferredMediaDescriptor;
+            let caption = self.caption.into_plain()?;
+            ensure!(
+                self.kind == "messageAudio"
+                    && self.audio.kind == "audio"
+                    && self.audio.audio.kind == "file"
+                    && caption.is_empty(),
+                "account audio descriptor denied"
+            );
+            Ok((
+                DeferredMediaDescriptor::audio_file(
+                    self.audio.audio.id,
+                    self.audio.audio.size.get(),
+                    self.audio.audio.expected_size.get(),
+                    self.audio.duration,
+                    &self.audio.mime_type,
+                )?,
+                caption,
+            ))
+        }
     }
     #[derive(Deserialize)]
     struct PhotoContent {
@@ -685,6 +739,37 @@ mod native_composition {
         }
     }
     #[cfg(test)]
+    #[test]
+    fn ordinary_audio_projection_only_recognizes_bounded_mpeg_without_caption() {
+        let mut audio = serde_json::json!({
+            "@type":"messageAudio","audio":{"@type":"audio","duration":14,"mime_type":"audio/mpeg",
+                "file_name":"ignored.mp3","audio":{"@type":"file","id":9,"size":4096,"expected_size":4096}},
+            "caption":{"@type":"formattedText","text":"","entities":[]}
+        });
+        let (d, caption) = serde_json::from_value::<AudioContent>(audio.clone())
+            .unwrap()
+            .descriptor()
+            .unwrap();
+        assert_eq!(d.kind(), DeferredMediaKind::AudioFile);
+        assert_eq!(d.file_id(), 9);
+        assert!(caption.is_empty());
+        audio["audio"]["mime_type"] = serde_json::json!("audio/mp4");
+        assert!(
+            serde_json::from_value::<AudioContent>(audio.clone())
+                .unwrap()
+                .descriptor()
+                .is_err()
+        );
+        audio["audio"]["mime_type"] = serde_json::json!("audio/mpeg");
+        audio["caption"]["text"] = serde_json::json!("unhandled caption");
+        assert!(
+            serde_json::from_value::<AudioContent>(audio)
+                .unwrap()
+                .descriptor()
+                .is_err()
+        );
+    }
+
     #[test]
     fn photo_projection_selects_largest_bounded_variant_and_rejects_private_media() {
         let size = |id, bytes, width, height| {
@@ -784,6 +869,12 @@ mod native_composition {
                     caption,
                 )
             }
+            DeferredMediaKind::AudioFile => update
+                .project::<MediaEnvelope<AudioContent>>()
+                .map_err(|_| anyhow::Error::msg("account audio descriptor malformed"))?
+                .message
+                .content
+                .descriptor()?,
             DeferredMediaKind::Photo => update
                 .project::<MediaEnvelope<PhotoContent>>()
                 .map_err(|_| anyhow::Error::msg("account photo descriptor malformed"))?
@@ -1026,6 +1117,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn audio_metadata_rejects_mixed_content_or_wrong_owner() {
+        let mut raw = raw_message();
+        raw["message"]["content"] = serde_json::json!({
+            "@type":"messageAudio","audio":{"@type":"audio"},
+            "caption":{"@type":"formattedText","text":"","entities":[]}
+        });
+        let allowed = |raw: serde_json::Value| {
+            serde_json::from_value::<Envelope>(raw)
+                .unwrap()
+                .validate_kind(OWNER, 101, Some(DeferredMediaKind::AudioFile))
+                .is_ok()
+        };
+        assert!(allowed(raw.clone()));
+        raw["message"]["content"]["photo"] = serde_json::json!({"@type":"photo"});
+        assert!(!allowed(raw.clone()));
+        raw["message"]["content"]
+            .as_object_mut()
+            .unwrap()
+            .remove("photo");
+        raw["message"]["sender_id"]["user_id"] = serde_json::json!(43);
+        assert!(!allowed(raw));
+    }
+
     struct RecordedRaw<'a> {
         inner: SyntheticProjection<'a>,
         bodies: Cell<usize>,
@@ -1157,7 +1272,9 @@ mod tests {
             .remove("emoji");
         let mut sticker = regular.clone();
         sticker["message"]["content"]["@type"] = "messageSticker".into();
-        for denied in [custom, missing_flag, missing_emoji, sticker] {
+        let mut mixed_audio = regular.clone();
+        mixed_audio["message"]["content"]["audio"] = serde_json::json!({"@type":"audio"});
+        for denied in [custom, missing_flag, missing_emoji, sticker, mixed_audio] {
             let wire = denied.to_string();
             let source = RecordedRaw {
                 inner: SyntheticProjection(&wire),

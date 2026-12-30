@@ -36,6 +36,7 @@ const VOICE_PLACEHOLDER: &str = "[Voice note]";
 pub struct AccountChannelOptions {
     pub draft_streaming: bool,
     pub voice_notes: bool,
+    pub audio_files: bool,
     pub photos: bool,
 }
 
@@ -65,6 +66,24 @@ impl DeferredMediaDescriptor {
             "account voice metadata denied"
         );
         Self::bounded(file_id, size, expected_size, DeferredMediaKind::VoiceNote)
+    }
+    /// Accept only ordinary MP3 audio messages, not an arbitrary document.
+    pub fn audio_file(
+        file_id: i32,
+        size: i64,
+        expected_size: i64,
+        duration: i32,
+        mime: &str,
+    ) -> Result<Self> {
+        ensure!(
+            file_id > 0
+                && size >= 0
+                && expected_size >= 0
+                && (1..=300).contains(&duration)
+                && mime == "audio/mpeg",
+            "account audio metadata denied"
+        );
+        Self::bounded(file_id, size, expected_size, DeferredMediaKind::AudioFile)
     }
     pub fn photo(
         file_id: i32,
@@ -114,6 +133,15 @@ impl DeferredMediaDescriptor {
             DeferredMediaKind::VoiceNote => {
                 ensure!(valid_voice_ogg(&data), "account voice data denied");
                 ("voice.ogg", "audio/ogg")
+            }
+            DeferredMediaKind::AudioFile => {
+                // Reuse the existing workspace content sniffer. Format
+                // recognition is not a decoder; transcription can still fail.
+                ensure!(
+                    infer::get(&data).is_some_and(|kind| kind.mime_type() == "audio/mpeg"),
+                    "account audio data denied"
+                );
+                ("audio.mp3", "audio/mpeg")
             }
             DeferredMediaKind::Photo => {
                 ensure!(
@@ -912,6 +940,7 @@ pub struct TelegramAccountChannel {
     typing_pending: AtomicBool,
     draft_streaming: bool,
     voice_notes: bool,
+    audio_files: bool,
     photos: bool,
     media_tx: async_mpsc::Sender<DeferredMediaOffer>,
     media_rx: Mutex<Option<async_mpsc::Receiver<DeferredMediaOffer>>>,
@@ -971,6 +1000,7 @@ impl TelegramAccountChannel {
                 typing_pending: AtomicBool::new(false),
                 draft_streaming: options.draft_streaming,
                 voice_notes: options.voice_notes,
+                audio_files: options.audio_files,
                 photos: options.photos,
                 media_tx,
                 media_rx: Mutex::new(Some(media_rx)),
@@ -1598,6 +1628,7 @@ impl TelegramAccountChannel {
     fn media_enabled(&self, kind: DeferredMediaKind) -> bool {
         match kind {
             DeferredMediaKind::VoiceNote => self.voice_notes,
+            DeferredMediaKind::AudioFile => self.audio_files,
             DeferredMediaKind::Photo => self.photos,
         }
     }
@@ -1615,12 +1646,16 @@ impl TelegramAccountChannel {
         );
         ensure!(
             caption.len() <= MAX_ACCOUNT_TEXT_BYTES
-                && (descriptor.kind() != DeferredMediaKind::VoiceNote || caption.is_empty()),
+                && (!matches!(
+                    descriptor.kind(),
+                    DeferredMediaKind::VoiceNote | DeferredMediaKind::AudioFile
+                ) || caption.is_empty()),
             "account media caption denied"
         );
         let body = if caption.trim().is_empty() {
             match descriptor.kind() {
                 DeferredMediaKind::VoiceNote => VOICE_PLACEHOLDER,
+                DeferredMediaKind::AudioFile => "[Audio file]",
                 DeferredMediaKind::Photo => "[Photo]",
             }
             .to_owned()
@@ -2449,7 +2484,7 @@ impl Channel for TelegramAccountChannel {
         &self,
         msg: &ChannelMessage,
     ) -> (NativePollReadiness, Option<DeferredMediaKind>) {
-        if !self.voice_notes && !self.photos {
+        if !self.voice_notes && !self.audio_files && !self.photos {
             return (NativePollReadiness::Unsupported, None);
         }
         let msg = msg.clone();
@@ -2487,7 +2522,7 @@ impl Channel for TelegramAccountChannel {
         cancel: CancellationToken,
     ) -> Result<(MediaAttachment, CancellationToken)> {
         ensure!(
-            (self.voice_notes || self.photos) && !cancel.is_cancelled(),
+            (self.voice_notes || self.audio_files || self.photos) && !cancel.is_cancelled(),
             "account media disabled or cancelled"
         );
         let msg = msg.clone();
@@ -3064,6 +3099,32 @@ mod tests {
         .await;
     }
     #[tokio::test]
+    async fn audio_file_requires_bound_receipt_and_revoke_stops_exact_claim() {
+        let mut data = b"ID3\x04\0\0\0\0\0\0".to_vec();
+        data.extend_from_slice(include_bytes!("../../../tests/fixtures/hello.mp3"));
+        deferred_media_lifecycle(DeferredMediaKind::AudioFile, data, "audio/mpeg").await;
+    }
+
+    #[test]
+    fn audio_file_rejects_wrong_metadata_and_conflicting_bytes() {
+        assert!(DeferredMediaDescriptor::audio_file(1, 128, 128, 1, "audio/ogg").is_err());
+        assert!(DeferredMediaDescriptor::audio_file(1, 128, 128, 301, "audio/mpeg").is_err());
+        assert!(
+            DeferredMediaDescriptor::audio_file(
+                1,
+                MAX_ACCOUNT_MEDIA_BYTES as i64 + 1,
+                1,
+                1,
+                "audio/mpeg"
+            )
+            .is_err()
+        );
+        let d = DeferredMediaDescriptor::audio_file(1, 128, 128, 1, "audio/mpeg").unwrap();
+        assert!(d.attachment(b"not audio".to_vec()).is_err());
+        assert!(d.attachment(sample_opus_header()).is_err());
+    }
+
+    #[tokio::test]
     async fn photo_requires_bound_receipt_and_revoke_stops_exact_claim() {
         deferred_media_lifecycle(
             DeferredMediaKind::Photo,
@@ -3086,6 +3147,7 @@ mod tests {
             dir.path().join("voice.sqlite"),
             AccountChannelOptions {
                 voice_notes: kind == DeferredMediaKind::VoiceNote,
+                audio_files: kind == DeferredMediaKind::AudioFile,
                 photos: kind == DeferredMediaKind::Photo,
                 ..Default::default()
             },
@@ -3121,6 +3183,13 @@ mod tests {
                     data.len() as i64,
                     2,
                     "audio/ogg",
+                ),
+                DeferredMediaKind::AudioFile => DeferredMediaDescriptor::audio_file(
+                    id,
+                    data.len() as i64,
+                    data.len() as i64,
+                    2,
+                    "audio/mpeg",
                 ),
                 DeferredMediaKind::Photo => DeferredMediaDescriptor::photo(
                     id,
