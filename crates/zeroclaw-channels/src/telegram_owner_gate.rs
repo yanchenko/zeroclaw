@@ -347,11 +347,29 @@ impl<S: ReceiptStore> OwnerGate<S> {
         if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
             return Err(Denied::InvalidMessage);
         }
+        self.claim_receipt_key(key)?;
+        Ok(AdmittedText {
+            authority: captured,
+            text,
+        })
+    }
+
+    /// Metadata-only refusal uses the same durable key as ordinary and live
+    /// text. No synthetic admitted body or dispatcher turn is created.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub(crate) fn claim_notice_meta(
+        &mut self,
+        captured: Authority,
+        meta: &MessageMeta,
+        now_secs: u64,
+    ) -> Result<(), Denied> {
+        let key = self.check_text_meta(captured, meta, now_secs)?;
+        self.claim_receipt_key(key)
+    }
+
+    fn claim_receipt_key(&mut self, key: ReceiptKey) -> Result<(), Denied> {
         match self.store.insert_if_absent(key) {
-            Ok(true) => Ok(AdmittedText {
-                authority: captured,
-                text,
-            }),
+            Ok(true) => Ok(()),
             Ok(false) => Err(Denied::DuplicateOrPreviouslyAdmitted),
             Err(_) => {
                 self.terminal_close();

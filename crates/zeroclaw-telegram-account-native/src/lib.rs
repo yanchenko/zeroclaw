@@ -131,35 +131,73 @@ mod test_support {
         ) -> zeroclaw_channels::telegram_account::LiveInputNotice {
             use zeroclaw_channels::speech_to_speech::media::PlaybackMode;
             use zeroclaw_channels::telegram_account::LiveInputNotice;
-            let route = self._registration.register_voice_route(PlaybackMode::Legacy).unwrap();
+            let route = self
+                ._registration
+                .register_voice_route(PlaybackMode::Legacy)
+                .unwrap();
             let voice = self.channel.prepare_native_voice_consent().await.unwrap();
-            self.channel.grant_native_voice_consent(voice).await.unwrap();
-            let observed = self.channel.begin_native_call_observation(self.epoch).await.unwrap();
-            assert!(self.channel.record_native_incoming_call(observed, 42, 7, -9).await.unwrap());
-            let offer = self.channel.prepare_native_incoming_call().await.unwrap().unwrap();
-            self.channel.accept_native_incoming_call(offer).await.unwrap();
-            let lease = self.channel.take_native_incoming_call(self.epoch).await.unwrap().unwrap();
+            self.channel
+                .grant_native_voice_consent(voice)
+                .await
+                .unwrap();
+            let observed = self
+                .channel
+                .begin_native_call_observation(self.epoch)
+                .await
+                .unwrap();
+            assert!(
+                self.channel
+                    .record_native_incoming_call(observed, 42, 7, -9)
+                    .await
+                    .unwrap()
+            );
+            let offer = self
+                .channel
+                .prepare_native_incoming_call()
+                .await
+                .unwrap()
+                .unwrap();
+            self.channel
+                .accept_native_incoming_call(offer)
+                .await
+                .unwrap();
+            let lease = self
+                .channel
+                .take_native_incoming_call(self.epoch)
+                .await
+                .unwrap()
+                .unwrap();
             let authority = lease.authority();
             let cutoff = now();
             tokio::time::timeout(Duration::from_secs(3), async {
                 while now() <= cutoff {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
             let (tx, _rx) = mpsc::channel(1);
             let broker = route.broker().clone();
             let listener = ::zeroclaw_spawn::spawn!(async move { broker.listen(tx).await });
             tokio::time::timeout(Duration::from_secs(2), async {
-                while !route.is_ready() { tokio::task::yield_now().await; }
-            }).await.unwrap();
+                while !route.is_ready() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
             let channel = self.channel.clone();
             let epoch = self.epoch;
             let notice = std::thread::spawn(move || {
                 let (_endpoint, _media, ingress) = route.admit_gemini_media_now(&lease).unwrap();
                 let window = ingress.begin_receive(epoch).unwrap();
-                let receipt = channel.capture_selective_receive(window, 19, now()).unwrap();
+                let receipt = channel
+                    .capture_selective_receive(window, 19, now())
+                    .unwrap();
                 LiveInputNotice::unsupported(receipt)
-            }).join().unwrap();
+            })
+            .join()
+            .unwrap();
             self.channel.stop_native_call(authority).await.unwrap();
             listener.abort();
             notice

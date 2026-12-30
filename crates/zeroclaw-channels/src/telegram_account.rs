@@ -238,6 +238,15 @@ impl SelectiveTextReceipt {
     pub(crate) fn matches_live_call(&self, call: NativeCallAuthority) -> bool {
         self.window.live_call == Some(call.0)
     }
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub(crate) fn matches_update(&self, update: &TextUpdate) -> bool {
+        update.message_id == self.message_id
+            && update.sent_at_secs == self.sent_at_secs
+            && update.chat_id == self.window.enrollment.owner_chat_id
+            && update.sender_id == self.window.enrollment.owner_id
+            && update.ordinary_private_human
+            && update.safe_unforwarded_non_ephemeral
+    }
 
     pub fn check_projection_deadline(&self) -> Result<()> {
         #[cfg(feature = "channel-speech-to-speech")]
@@ -288,10 +297,17 @@ pub enum SubmissionOutcome {
     Rejected,
     Unknown,
 }
-/// A one-shot command produced only after exact current bound receipt. The
+#[derive(Clone)]
+enum OutboundPurpose {
+    AgentFinal(String),
+    #[cfg(feature = "channel-speech-to-speech")]
+    LiveNotice(u64),
+}
+
+/// A one-shot command produced only after an exact current receipt. The
 /// transport owns final correlation; consuming this object ends the command.
 pub struct OutboundText {
-    id: String,
+    purpose: OutboundPurpose,
     captured: Authority,
     text: String,
     cancel: Option<CancellationToken>,
@@ -303,7 +319,9 @@ pub struct OutboundText {
 pub struct ClaimedOutboundText {
     chat_id: u64,
     text: String,
-    id: String,
+    purpose: OutboundPurpose,
+    #[cfg(feature = "channel-speech-to-speech")]
+    notice_handed_off: AtomicBool,
     captured: Authority,
     cancel: Option<CancellationToken>,
     deadline: Instant,
@@ -316,6 +334,16 @@ impl ClaimedOutboundText {
     pub fn text(&self) -> &str {
         &self.text
     }
+    /// A fixed local outcome replies to its exact original native message;
+    /// ordinary agent final replies retain their existing behavior.
+    pub fn notice_reply_to(&self) -> Option<u64> {
+        match &self.purpose {
+            OutboundPurpose::AgentFinal(_) => None,
+            #[cfg(feature = "channel-speech-to-speech")]
+            OutboundPurpose::LiveNotice(message_id) => Some(*message_id),
+        }
+    }
+
     pub fn deadline(&self) -> Instant {
         self.deadline
     }
@@ -328,6 +356,87 @@ impl ClaimedOutboundText {
                 .is_some_and(CancellationToken::is_cancelled)
     }
 }
+/// A fixed local input outcome, never an agent-authored or caller-supplied
+/// message. Its source is the exact move-only captured or durably claimed
+/// live input receipt.
+#[cfg(feature = "channel-speech-to-speech")]
+pub struct LiveInputNotice {
+    source: LiveNoticeSource,
+    kind: LiveNoticeKind,
+}
+
+#[cfg(feature = "channel-speech-to-speech")]
+pub(crate) enum LiveNoticeSource {
+    Unclaimed(SelectiveTextReceipt),
+    Claimed(LiveNoticeTicket),
+}
+
+#[cfg(feature = "channel-speech-to-speech")]
+pub(crate) struct LiveNoticeTicket {
+    captured: Authority,
+    message_id: u64,
+    deadline: Instant,
+}
+
+#[cfg(feature = "channel-speech-to-speech")]
+pub(crate) enum LiveNoticeKind {
+    Unsupported,
+    NotOffered,
+    Unknown,
+}
+#[cfg(feature = "channel-speech-to-speech")]
+impl LiveNoticeKind {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Unsupported => {
+                "Your message was not sent to the live model: this voice session does not support typed input."
+            }
+            Self::NotOffered => {
+                "Your message was not sent to the live model. Please resend it if needed."
+            }
+            Self::Unknown => {
+                "Delivery to the live model could not be confirmed. It will not be resent automatically."
+            }
+        }
+    }
+}
+#[cfg(feature = "channel-speech-to-speech")]
+impl LiveInputNotice {
+    /// The trusted native owner may report unavailable input only with a
+    /// genuine current-at-capture live receipt, never arbitrary text.
+    pub fn unsupported(receipt: SelectiveTextReceipt) -> Self {
+        Self {
+            source: LiveNoticeSource::Unclaimed(receipt),
+            kind: LiveNoticeKind::Unsupported,
+        }
+    }
+
+    pub(crate) fn new(source: LiveNoticeSource, kind: LiveNoticeKind) -> Self {
+        Self { source, kind }
+    }
+
+    #[cfg(test)]
+    fn claimed(ticket: LiveNoticeTicket, kind: LiveNoticeKind) -> Self {
+        Self::new(LiveNoticeSource::Claimed(ticket), kind)
+    }
+}
+
+#[cfg(feature = "channel-speech-to-speech")]
+pub(crate) struct ClaimedLiveUserText {
+    pub(crate) body: String,
+    pub(crate) deadline: Instant,
+    pub(crate) notice: LiveNoticeTicket,
+}
+
+/// A pre-claim media cancellation or deadline can preserve the exact
+/// receipt for a local notice. A duplicate or ambiguous durable claim cannot.
+#[cfg(feature = "channel-speech-to-speech")]
+pub(crate) enum LiveUserTextClaim {
+    Claimed(ClaimedLiveUserText),
+    Unoffered(SelectiveTextReceipt),
+    Denied,
+}
+
 struct Pending {
     captured: Authority,
     meta: MessageMeta,
@@ -1555,19 +1664,22 @@ impl TelegramAccountChannel {
         authority: NativeCallAuthority,
         receipt: SelectiveTextReceipt,
         update: TextUpdate,
-    ) -> Result<(String, Instant)> {
+    ) -> Result<LiveUserTextClaim> {
         ensure!(
-            receipt.matches_live_call(authority)
-                && update.message_id == receipt.message_id
-                && update.sent_at_secs == receipt.sent_at_secs
-                && update.chat_id == receipt.window.enrollment.owner_chat_id
-                && update.sender_id == receipt.window.enrollment.owner_id,
+            receipt.matches_live_call(authority) && receipt.matches_update(&update),
             "account live receipt mismatch"
         );
         self.worker
             .call(move |s| {
-                let now = s.check_selective_window(&receipt.window)?;
-                s.check_selective_meta(&receipt.window, receipt.message_id, receipt.sent_at_secs)?;
+                let now = match s.check_selective_window(&receipt.window) {
+                    Ok(now) => now,
+                    Err(_) => return Ok(LiveUserTextClaim::Unoffered(receipt)),
+                };
+                if s.check_selective_meta(&receipt.window, receipt.message_id, receipt.sent_at_secs)
+                    .is_err()
+                {
+                    return Ok(LiveUserTextClaim::Unoffered(receipt));
+                }
                 let admitted = match s.gate.admit_text(
                     receipt.window.authority,
                     &update.meta(),
@@ -1579,15 +1691,105 @@ impl TelegramAccountChannel {
                         s.clear_captures();
                         anyhow::bail!("account live admission unknown");
                     }
-                    Err(_) => anyhow::bail!("account live admission denied"),
+                    Err(_) => return Ok(LiveUserTextClaim::Denied),
                 };
                 let body = s
                     .gate
                     .bind_text(admitted)
                     .map_err(|_| anyhow::Error::msg("account live bind denied"))?;
-                Ok((body, receipt.window.deadline))
+                Ok(LiveUserTextClaim::Claimed(ClaimedLiveUserText {
+                    body,
+                    deadline: receipt.window.deadline,
+                    notice: LiveNoticeTicket {
+                        captured: receipt.window.authority,
+                        message_id: receipt.message_id,
+                        deadline: receipt.window.received.checked_add(TTL).ok_or_else(|| {
+                            anyhow::Error::msg("account live notice deadline overflow")
+                        })?,
+                    },
+                }))
             })
             .await
+    }
+
+    /// A local notice may report a failed old live call once, under the same
+    /// still-current Chat grant. It never claims a second model or agent
+    /// turn, and no body is required to report unavailable input.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub async fn send_live_input_notice(&self, notice: LiveInputNotice) -> Result<()> {
+        let (completion, receipt) = oneshot::channel();
+        // Reserve capacity before consuming the durable receipt. Waiting
+        // happens only in the async local outcome task, not the native owner.
+        let outbound =
+            tokio::time::timeout(COMMAND_TIMEOUT, self.outgoing_tx.clone().reserve_owned())
+                .await
+                .map_err(|_| anyhow::Error::msg("account notice queue unavailable"))?
+                .map_err(|_| anyhow::Error::msg("account notice queue closed"))?;
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let now = s.selective_now()?;
+                let ticket = match notice.source {
+                    LiveNoticeSource::Claimed(ticket) => ticket,
+                    LiveNoticeSource::Unclaimed(capture) => {
+                        let window = &capture.window;
+                        let deadline = window.received.checked_add(TTL).ok_or_else(|| {
+                            anyhow::Error::msg("account live notice deadline overflow")
+                        })?;
+                        ensure!(
+                            window.live_call.is_some()
+                                && window.live_projection.as_ref().is_some_and(|proof| {
+                                    Arc::ptr_eq(&proof.clock, &s.selective_clock)
+                                })
+                                && window.enrollment == s.enrollment
+                                && s.selective_grant == Some((window.authority, window.grant_secs))
+                                && s.gate.check_chat(window.authority).is_ok()
+                                && s.route.is_some()
+                                && Instant::now() < deadline
+                                && capture.sent_at_secs > window.grant_secs,
+                            "account live notice metadata denied"
+                        );
+                        let meta = MessageMeta {
+                            chat_id: s.enrollment.owner_chat_id,
+                            sender_id: s.enrollment.owner_id,
+                            message_id: capture.message_id,
+                            sent_at_secs: capture.sent_at_secs,
+                            ordinary_private_human: true,
+                            safe_unforwarded_non_ephemeral: true,
+                        };
+                        match s.gate.claim_notice_meta(window.authority, &meta, now) {
+                            Ok(()) => {}
+                            Err(Denied::StoreUnknown) => {
+                                s.clear_captures();
+                                anyhow::bail!("account live notice admission unknown");
+                            }
+                            Err(_) => anyhow::bail!("account live notice admission denied"),
+                        }
+                        LiveNoticeTicket {
+                            captured: window.authority,
+                            message_id: capture.message_id,
+                            deadline,
+                        }
+                    }
+                };
+                ensure!(
+                    Instant::now() < ticket.deadline
+                        && s.gate.check_chat(ticket.captured).is_ok()
+                        && s.route.is_some(),
+                    "account live notice authority denied"
+                );
+                let _ = outbound.send(OutboundText {
+                    purpose: OutboundPurpose::LiveNotice(ticket.message_id),
+                    captured: ticket.captured,
+                    text: notice.kind.text().into(),
+                    cancel: None,
+                    deadline: ticket.deadline.min(Instant::now() + COMMAND_TIMEOUT),
+                    completion,
+                });
+                Ok(())
+            })
+            .await?;
+        self.wait_outbound(receipt, None).await
     }
 
     async fn enqueue_prepared(&self, msg: ChannelMessage) -> Result<()> {
@@ -1613,36 +1815,47 @@ impl TelegramAccountChannel {
         self.worker
             .call(move |s| {
                 s.expire(Instant::now());
-                let allowed = !offer.completion.is_closed()
+                let purpose_allowed = match &offer.purpose {
+                    OutboundPurpose::AgentFinal(id) => s.active.get(id).is_some_and(|a| {
+                        a.bound && a.sent && !a.claimed && a.captured == offer.captured
+                    }),
+                    #[cfg(feature = "channel-speech-to-speech")]
+                    OutboundPurpose::LiveNotice(_) => s.route.is_some(),
+                };
+                let allowed = purpose_allowed
+                    && !offer.completion.is_closed()
                     && Instant::now() < offer.deadline
                     && s.gate.same_identity_epoch(identity.0)
+                    && s.gate.check_chat(offer.captured).is_ok()
                     && !offer
                         .cancel
                         .as_ref()
-                        .is_some_and(CancellationToken::is_cancelled)
-                    && s.active.get(&offer.id).is_some_and(|a| {
-                        a.bound
-                            && a.sent
-                            && !a.claimed
-                            && a.captured == offer.captured
-                            && s.gate.check_chat(a.captured).is_ok()
-                    });
+                        .is_some_and(CancellationToken::is_cancelled);
                 if !allowed {
                     let _ = offer.completion.send(SubmissionOutcome::Rejected);
                     return Err(anyhow::Error::msg("account outbound claim denied"));
                 }
-                let active = s
-                    .active
-                    .get_mut(&offer.id)
-                    .ok_or_else(|| anyhow::Error::msg("account receipt absent"))?;
-                active.claimed = true;
+                let deadline = match &offer.purpose {
+                    OutboundPurpose::AgentFinal(id) => {
+                        let active = s
+                            .active
+                            .get_mut(id)
+                            .ok_or_else(|| anyhow::Error::msg("account receipt absent"))?;
+                        active.claimed = true;
+                        offer.deadline.min(active.deadline)
+                    }
+                    #[cfg(feature = "channel-speech-to-speech")]
+                    OutboundPurpose::LiveNotice(_) => offer.deadline,
+                };
                 Ok(ClaimedOutboundText {
                     chat_id: s.enrollment.owner_chat_id,
                     text: offer.text,
-                    id: offer.id,
+                    purpose: offer.purpose,
+                    #[cfg(feature = "channel-speech-to-speech")]
+                    notice_handed_off: AtomicBool::new(false),
                     captured: offer.captured,
                     cancel: offer.cancel,
-                    deadline: offer.deadline.min(active.deadline),
+                    deadline,
                     completion: offer.completion,
                 })
             })
@@ -1657,7 +1870,7 @@ impl TelegramAccountChannel {
             !claim.cancelled_or_expired(),
             "account native claim expired"
         );
-        let id = claim.id.clone();
+        let purpose = claim.purpose.clone();
         let captured = claim.captured;
         let deadline = claim.deadline;
         let cancel = claim.cancel.clone();
@@ -1671,19 +1884,27 @@ impl TelegramAccountChannel {
                         && s.gate.check_chat(captured).is_ok(),
                     "account native handoff authority denied"
                 );
-                let active = s
-                    .active
-                    .get_mut(&id)
-                    .ok_or_else(|| anyhow::Error::msg("account native receipt absent"))?;
-                ensure!(
-                    active.captured == captured
-                        && active.bound
-                        && active.sent
-                        && active.claimed
-                        && !active.handed_off,
-                    "account native handoff already used or denied"
-                );
-                active.handed_off = true;
+                match purpose {
+                    OutboundPurpose::AgentFinal(id) => {
+                        let active = s
+                            .active
+                            .get_mut(&id)
+                            .ok_or_else(|| anyhow::Error::msg("account native receipt absent"))?;
+                        ensure!(
+                            active.captured == captured
+                                && active.bound
+                                && active.sent
+                                && active.claimed
+                                && !active.handed_off,
+                            "account native handoff already used or denied"
+                        );
+                        active.handed_off = true;
+                    }
+                    #[cfg(feature = "channel-speech-to-speech")]
+                    OutboundPurpose::LiveNotice(_) => {
+                        ensure!(s.route.is_some(), "account notice route absent");
+                    }
+                }
                 Ok(())
             })
             .await?;
@@ -1691,6 +1912,16 @@ impl TelegramAccountChannel {
             !claim.cancelled_or_expired(),
             "account native claim expired"
         );
+        #[cfg(feature = "channel-speech-to-speech")]
+        if matches!(&claim.purpose, OutboundPurpose::LiveNotice(_)) {
+            ensure!(
+                claim
+                    .notice_handed_off
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok(),
+                "account notice handoff already used"
+            );
+        }
         Ok(())
     }
     /// Complete the exact native submission under the same actor authority
@@ -1707,13 +1938,19 @@ impl TelegramAccountChannel {
                 let allowed = !claim.cancelled_or_expired()
                     && s.gate.same_identity_epoch(identity.0)
                     && s.gate.check_chat(claim.captured).is_ok()
-                    && s.active.get(&claim.id).is_some_and(|a| {
-                        a.captured == claim.captured
-                            && a.bound
-                            && a.sent
-                            && a.claimed
-                            && a.handed_off
-                    });
+                    && match &claim.purpose {
+                        OutboundPurpose::AgentFinal(id) => s.active.get(id).is_some_and(|a| {
+                            a.captured == claim.captured
+                                && a.bound
+                                && a.sent
+                                && a.claimed
+                                && a.handed_off
+                        }),
+                        #[cfg(feature = "channel-speech-to-speech")]
+                        OutboundPurpose::LiveNotice(_) => {
+                            s.route.is_some() && claim.notice_handed_off.load(Ordering::Acquire)
+                        }
+                    };
                 let verdict = if allowed {
                     outcome
                 } else {
@@ -2038,7 +2275,7 @@ impl Channel for TelegramAccountChannel {
                 // must additionally gate its actual claim before an external write.
                 outbound
                     .try_send(OutboundText {
-                        id,
+                        purpose: OutboundPurpose::AgentFinal(id),
                         captured,
                         text,
                         cancel: cancel_before,
@@ -2536,32 +2773,49 @@ mod tests {
             while unix_now().unwrap() <= cutoff {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let worker = channel.clone();
-        let (unsupported, duplicate, claimed_receipt, claimed_update) = std::thread::spawn(move || {
-            let date = unix_now().unwrap();
-            let capture = |id| {
-                let window = permit.begin_receive(epoch).unwrap();
-                worker.capture_selective_receive(window, id, date).unwrap()
-            };
-            let unsupported = capture(19);
-            let duplicate = capture(19);
-            let claimed = capture(20);
-            let update = TextUpdate {
-                chat_id: 42, sender_id: 42, message_id: 20, sent_at_secs: date,
-                ordinary_private_human: true, safe_unforwarded_non_ephemeral: true,
-                body: "user text must not become a notice".into(),
-            };
-            (unsupported, duplicate, claimed, update)
-        }).join().unwrap();
-        let claimed = channel.claim_live_user_text(lease.authority(), claimed_receipt, claimed_update)
-            .await.unwrap();
+        let (unsupported, duplicate, claimed_receipt, claimed_update) =
+            std::thread::spawn(move || {
+                let date = unix_now().unwrap();
+                let capture = |id| {
+                    let window = permit.begin_receive(epoch).unwrap();
+                    worker.capture_selective_receive(window, id, date).unwrap()
+                };
+                let unsupported = capture(19);
+                let duplicate = capture(19);
+                let claimed = capture(20);
+                let update = TextUpdate {
+                    chat_id: 42,
+                    sender_id: 42,
+                    message_id: 20,
+                    sent_at_secs: date,
+                    ordinary_private_human: true,
+                    safe_unforwarded_non_ephemeral: true,
+                    body: "user text must not become a notice".into(),
+                };
+                (unsupported, duplicate, claimed, update)
+            })
+            .join()
+            .unwrap();
+        let LiveUserTextClaim::Claimed(claimed) = channel
+            .claim_live_user_text(lease.authority(), claimed_receipt, claimed_update)
+            .await
+            .unwrap()
+        else {
+            panic!("expected claimed input")
+        };
         // A call ending does not authorize a second model turn. Current Chat
         // still permits the exact local input outcome to be reported.
         channel.stop_native_call(lease.authority()).await.unwrap();
         let notices = [
             (LiveInputNotice::unsupported(unsupported), 19),
-            (LiveInputNotice::claimed(claimed.notice, LiveNoticeKind::Unknown), 20),
+            (
+                LiveInputNotice::claimed(claimed.notice, LiveNoticeKind::Unknown),
+                20,
+            ),
         ];
         for (notice, original_id) in notices {
             let mut waiter = Box::pin(channel.send_live_input_notice(notice));
@@ -2569,7 +2823,10 @@ mod tests {
                 std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
                 Poll::Pending
             ));
-            let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv()).await.unwrap().unwrap();
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
             let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
             assert_eq!(claim.chat_id(), 42);
             assert_eq!(claim.notice_reply_to(), Some(original_id));
@@ -2577,13 +2834,20 @@ mod tests {
             channel.validate_native_claim(epoch, &claim).await.unwrap();
             assert!(channel.validate_native_claim(epoch, &claim).await.is_err());
             assert_eq!(
-                channel.complete_native_claim(epoch, claim, SubmissionOutcome::Delivered)
-                    .await.unwrap(),
+                channel
+                    .complete_native_claim(epoch, claim, SubmissionOutcome::Delivered)
+                    .await
+                    .unwrap(),
                 SubmissionOutcome::Delivered
             );
             waiter.await.unwrap();
         }
-        assert!(channel.send_live_input_notice(LiveInputNotice::unsupported(duplicate)).await.is_err());
+        assert!(
+            channel
+                .send_live_input_notice(LiveInputNotice::unsupported(duplicate))
+                .await
+                .is_err()
+        );
         assert!(outbound.try_recv().is_err());
         let (tx, mut rx) = async_mpsc::channel(1);
         let worker = channel.clone();
