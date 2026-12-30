@@ -2,16 +2,23 @@
 //! The trusted native transport supplies verified identity and typed updates.
 //! No account login, raw RPC, native dependency, or configuration factory here.
 
+#[cfg(feature = "channel-speech-to-speech")]
+use crate::telegram_owner_gate::valid_id;
 use crate::telegram_owner_gate::{
     AdmittedText, Authority, CallLease, CallToken, Denied, Enrollment, MAX_EVENT_AGE_SECS,
     MAX_TEXT_BYTES, MessageMeta, OwnerGate, SqliteStore,
 };
 use anyhow::{Result, ensure};
+use portable_atomic::AtomicU64;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 #[cfg(feature = "channel-speech-to-speech")]
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::atomic::AtomicBool;
+use std::sync::{
+    Arc,
+    atomic::Ordering,
+    mpsc::{self, RecvTimeoutError, SyncSender},
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, mpsc as async_mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -127,12 +134,72 @@ pub struct SelectiveReceiveWindow {
     deadline: Instant,
     // A live capture must never be reinterpreted as an ordinary chat turn.
     live_call: Option<CallToken>,
+    #[cfg(feature = "channel-speech-to-speech")]
+    live_projection: Option<LiveProjection>,
 }
 impl SelectiveReceiveWindow {
     pub fn enrollment(&self) -> AccountEnrollment {
         self.enrollment
     }
 }
+
+/// One exact call grant prepared by the actor before the provider starts.
+/// The native receive owner subsequently mints one move-only window before
+/// each poll without an actor round-trip. Call/grant revocation cancels all
+/// of these windows; the actor still exclusively claims the durable receipt.
+#[cfg(feature = "channel-speech-to-speech")]
+pub(crate) struct NativeLiveReceivePermit {
+    authority: Authority,
+    enrollment: AccountEnrollment,
+    grant_secs: u64,
+    call: CallToken,
+    projection: LiveProjection,
+}
+#[cfg(feature = "channel-speech-to-speech")]
+impl NativeLiveReceivePermit {
+    pub(crate) fn begin_receive(
+        &self,
+        identity: NativeIdentityEpoch,
+    ) -> Result<SelectiveReceiveWindow> {
+        ensure!(
+            tokio::runtime::Handle::try_current().is_err()
+                && self.authority.same_identity_epoch(identity.0)
+                && self.projection.is_current(),
+            "account live receive permit denied"
+        );
+        let received = Instant::now();
+        let deadline = received
+            .checked_add(COMMAND_TIMEOUT)
+            .ok_or_else(|| anyhow::Error::msg("account receive deadline overflow"))?;
+        Ok(SelectiveReceiveWindow {
+            authority: self.authority,
+            enrollment: self.enrollment,
+            grant_secs: self.grant_secs,
+            received,
+            deadline,
+            live_call: Some(self.call),
+            live_projection: Some(self.projection.clone()),
+        })
+    }
+}
+
+#[cfg(feature = "channel-speech-to-speech")]
+#[derive(Clone)]
+struct LiveProjection {
+    clock: Arc<SelectiveClock>,
+    actor_stop: CancellationToken,
+    call_stop: CancellationToken,
+    media_stop: CancellationToken,
+}
+#[cfg(feature = "channel-speech-to-speech")]
+impl LiveProjection {
+    fn is_current(&self) -> bool {
+        !self.actor_stop.is_cancelled()
+            && !self.call_stop.is_cancelled()
+            && !self.media_stop.is_cancelled()
+    }
+}
+
 /// Move-only admission metadata; never a transferable native client handle.
 pub struct SelectiveTextReceipt {
     window: SelectiveReceiveWindow,
@@ -147,6 +214,14 @@ impl SelectiveTextReceipt {
     }
 
     pub fn check_projection_deadline(&self) -> Result<()> {
+        #[cfg(feature = "channel-speech-to-speech")]
+        ensure!(
+            self.window
+                .live_projection
+                .as_ref()
+                .is_none_or(LiveProjection::is_current),
+            "account live projection revoked"
+        );
         ensure!(
             Instant::now() < self.window.deadline,
             "account selective receive deadline"
@@ -243,6 +318,32 @@ struct Active {
     claimed: bool,
     handed_off: bool,
 }
+/// A single wall-time high-water shared by the dedicated actor and the
+/// optional locally prepared live receive permit. Read the previous value
+/// before sampling the wall clock; a competing sample forces a fresh read,
+/// not a false regression from out-of-order scheduling.
+#[derive(Default)]
+struct SelectiveClock(AtomicU64);
+impl SelectiveClock {
+    fn now(&self) -> Result<u64> {
+        loop {
+            let previous = self.0.load(Ordering::Acquire);
+            let now = unix_now()?;
+            ensure!(
+                now != 0 && now >= previous,
+                "account receive clock regressed"
+            );
+            if self
+                .0
+                .compare_exchange(previous, now, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(now);
+            }
+        }
+    }
+}
+
 struct State {
     gate: OwnerGate<SqliteStore>,
     // Dropped after the gate/connection, keeping receipt ownership until close.
@@ -252,7 +353,7 @@ struct State {
     identity_ticket: Option<u128>,
     // Wall time is an actor-owned fact of the exact consent revision.
     selective_grant: Option<(Authority, u64)>,
-    selective_wall_high_water: u64,
+    selective_clock: Arc<SelectiveClock>,
     pending: HashMap<String, Pending>,
     active: HashMap<String, Active>,
     route: Option<(String, String)>,
@@ -266,12 +367,9 @@ struct State {
 }
 impl State {
     fn selective_now(&mut self) -> Result<u64> {
-        match unix_now() {
-            Ok(now) if now != 0 && now >= self.selective_wall_high_water => {
-                self.selective_wall_high_water = now;
-                Ok(now)
-            }
-            _ => {
+        match self.selective_clock.now() {
+            Ok(now) => Ok(now),
+            Err(_) => {
                 self.selective_grant = None;
                 self.identity_ticket = None;
                 self.clear_captures();
@@ -286,6 +384,13 @@ impl State {
     }
     fn check_selective_window(&mut self, window: &SelectiveReceiveWindow) -> Result<u64> {
         let now = self.selective_now()?;
+        #[cfg(feature = "channel-speech-to-speech")]
+        ensure!(
+            window.live_projection.as_ref().is_none_or(|proof| {
+                proof.is_current() && Arc::ptr_eq(&proof.clock, &self.selective_clock)
+            }),
+            "account live projection revoked"
+        );
         ensure!(
             Instant::now() < window.deadline
                 && window.enrollment == self.enrollment
@@ -466,6 +571,8 @@ type Work = Box<dyn FnOnce(&mut State) + Send>;
 struct Worker {
     tx: SyncSender<Work>,
     stop: CancellationToken,
+    #[cfg(feature = "channel-speech-to-speech")]
+    selective_clock: Arc<SelectiveClock>,
     done: Mutex<CloseState>,
 }
 impl Worker {
@@ -475,6 +582,8 @@ impl Worker {
         let (done_tx, done_rx) = oneshot::channel();
         let stop = CancellationToken::new();
         let worker_stop = stop.clone();
+        let selective_clock = Arc::new(SelectiveClock::default());
+        let actor_clock = selective_clock.clone();
         std::thread::Builder::new()
             .name("telegram-account".into())
             .spawn(move || {
@@ -493,7 +602,7 @@ impl Worker {
                         alias,
                         identity_ticket: None,
                         selective_grant: None,
-                        selective_wall_high_water: 0,
+                        selective_clock: actor_clock,
                         pending: HashMap::new(),
                         active: HashMap::new(),
                         route: None,
@@ -530,6 +639,8 @@ impl Worker {
         let worker = Self {
             tx,
             stop,
+            #[cfg(feature = "channel-speech-to-speech")]
+            selective_clock,
             done: Mutex::new(CloseState::Waiting(done_rx)),
         };
         tokio::time::timeout(COMMAND_TIMEOUT, ready_rx).await???;
@@ -1202,28 +1313,60 @@ impl TelegramAccountChannel {
             .await
     }
 
+    /// Prepare the exact current live grant once, before starting the local
+    /// provider. The actor and its lease still exclusively own authorization.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub(crate) fn prepare_live_receive_permit(
+        &self,
+        lease: &NativeCallLease,
+        media_stop: CancellationToken,
+    ) -> Result<NativeLiveReceivePermit> {
+        ensure!(
+            lease.media_claimed.load(Ordering::Acquire),
+            "account live media not claimed"
+        );
+        let authority = lease.authority();
+        let call_stop = lease.cancellation();
+        let actor_stop = self.worker.stop.clone();
+        let clock = self.worker.selective_clock.clone();
+        let deadline = (Instant::now() + COMMAND_TIMEOUT).min(lease.deadline());
+        self.worker.call_native(deadline, move |s| {
+            s.selective_now()?;
+            let (captured, grant_secs) = s
+                .selective_grant
+                .ok_or_else(|| anyhow::Error::msg("account selective grant absent"))?;
+            ensure!(
+                s.native_registered
+                    && s.route.is_some()
+                    && s.gate.call_is_current(authority.0)
+                    && s.gate.check_chat(captured).is_ok(),
+                "account live receive permit denied"
+            );
+            let projection = LiveProjection {
+                clock,
+                actor_stop,
+                call_stop,
+                media_stop,
+            };
+            ensure!(
+                projection.is_current(),
+                "account live receive permit revoked"
+            );
+            Ok(NativeLiveReceivePermit {
+                authority: captured,
+                enrollment: s.enrollment,
+                grant_secs,
+                call: authority.0,
+                projection,
+            })
+        })
+    }
+
     /// Capture at the trusted receive boundary, before handing the update to
     /// any backlog. Never recapture old raw messages after consent changes.
     pub fn begin_selective_receive_for(
         &self,
         identity: NativeIdentityEpoch,
-    ) -> Result<SelectiveReceiveWindow> {
-        self.begin_selective_receive(identity, None)
-    }
-
-    #[cfg(feature = "channel-speech-to-speech")]
-    pub(crate) fn begin_selective_receive_for_call(
-        &self,
-        identity: NativeIdentityEpoch,
-        call: NativeCallAuthority,
-    ) -> Result<SelectiveReceiveWindow> {
-        self.begin_selective_receive(identity, Some(call.0))
-    }
-
-    fn begin_selective_receive(
-        &self,
-        identity: NativeIdentityEpoch,
-        live_call: Option<CallToken>,
     ) -> Result<SelectiveReceiveWindow> {
         let received = Instant::now();
         let deadline = received
@@ -1232,8 +1375,7 @@ impl TelegramAccountChannel {
         self.worker.call_native(deadline, move |s| {
             s.selective_now()?;
             ensure!(
-                s.gate.same_identity_epoch(identity.0)
-                    && live_call.is_none_or(|call| s.gate.call_is_current(call)),
+                s.gate.same_identity_epoch(identity.0),
                 "account native identity epoch changed"
             );
             let (authority, grant_secs) = s
@@ -1248,7 +1390,9 @@ impl TelegramAccountChannel {
                 grant_secs,
                 received,
                 deadline,
-                live_call,
+                live_call: None,
+                #[cfg(feature = "channel-speech-to-speech")]
+                live_projection: None,
             })
         })
     }
@@ -1259,6 +1403,36 @@ impl TelegramAccountChannel {
         message_id: u64,
         sent_at_secs: u64,
     ) -> Result<SelectiveTextReceipt> {
+        #[cfg(feature = "channel-speech-to-speech")]
+        if let Some(proof) = &window.live_projection {
+            // The exact actor issued this grant before the receive. No actor
+            // command or storage on the native media owner; the durable claim
+            // rechecks all metadata and the exact current call.
+            ensure!(
+                tokio::runtime::Handle::try_current().is_err()
+                    && Arc::ptr_eq(&proof.clock, &self.worker.selective_clock)
+                    && proof.is_current()
+                    && Instant::now() < window.deadline,
+                "account live projection denied"
+            );
+            let now = proof
+                .clock
+                .now()
+                .inspect_err(|_| self.worker.stop.cancel())?;
+            ensure!(
+                valid_id(message_id)
+                    && sent_at_secs > window.grant_secs
+                    && sent_at_secs <= now
+                    && now - sent_at_secs <= MAX_EVENT_AGE_SECS
+                    && proof.is_current(),
+                "account live metadata denied"
+            );
+            return Ok(SelectiveTextReceipt {
+                window,
+                message_id,
+                sent_at_secs,
+            });
+        }
         self.worker.call_native(window.deadline, move |s| {
             s.check_selective_meta(&window, message_id, sent_at_secs)?;
             Ok(SelectiveTextReceipt {
@@ -2291,41 +2465,63 @@ mod tests {
         channel.grant_native_voice_consent(voice).await.unwrap();
         let observation = channel.begin_native_call_observation(epoch).await.unwrap();
         assert!(
-            channel.record_native_incoming_call(observation, 42, 7, -9)
-                .await.unwrap()
+            channel
+                .record_native_incoming_call(observation, 42, 7, -9)
+                .await
+                .unwrap()
         );
-        let offer = channel.prepare_native_incoming_call().await.unwrap().unwrap();
+        let offer = channel
+            .prepare_native_incoming_call()
+            .await
+            .unwrap()
+            .unwrap();
         channel.accept_native_incoming_call(offer).await.unwrap();
-        let lease = channel.take_native_incoming_call(epoch).await.unwrap().unwrap();
+        let lease = channel
+            .take_native_incoming_call(epoch)
+            .await
+            .unwrap()
+            .unwrap();
         let cancellation = lease.cancellation();
         let worker = channel.clone();
         let permit = std::thread::spawn(move || {
             worker.claim_native_voice_media_now(&lease).unwrap();
-            worker.prepare_live_receive_permit(&lease, lease.cancellation()).unwrap()
-        }).join().unwrap();
+            worker
+                .prepare_live_receive_permit(&lease, lease.cancellation())
+                .unwrap()
+        })
+        .join()
+        .unwrap();
         let cutoff = unix_now().unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             while unix_now().unwrap() <= cutoff {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
 
         // Simulate an actor busy with another operation: the native receive
         // boundary must not enqueue or wait for an actor round-trip.
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = mpsc::sync_channel(1);
-        channel.worker.tx.try_send(Box::new(move |_| {
-            let _ = started_tx.send(());
-            let _ = release_rx.recv_timeout(Duration::from_secs(3));
-        })).unwrap();
+        assert!(
+            channel
+                .worker
+                .tx
+                .try_send(Box::new(move |_| {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(3));
+                }))
+                .is_ok()
+        );
         started_rx.await.unwrap();
         let worker = channel.clone();
         let (done_tx, done_rx) = oneshot::channel();
         let capture_thread = std::thread::spawn(move || {
             let now = unix_now().unwrap();
-            let capture = permit.begin_receive(epoch).and_then(|window| {
-                worker.capture_selective_receive(window, 19, now)
-            });
+            let capture = permit
+                .begin_receive(epoch)
+                .and_then(|window| worker.capture_selective_receive(window, 19, now));
             let stale = permit.begin_receive(epoch);
             let _ = done_tx.send((permit, capture, stale));
         });
@@ -2339,12 +2535,17 @@ mod tests {
 
         channel.revoke_native_chat_consent().await.unwrap();
         assert!(cancellation.is_cancelled());
-        assert!(permit.begin_receive(epoch).is_err());
         assert!(receipt.check_projection_deadline().is_err());
         let worker = channel.clone();
-        assert!(std::thread::spawn(move || {
-            worker.capture_selective_receive(stale, 20, unix_now().unwrap())
-        }).join().unwrap().is_err());
+        assert!(
+            std::thread::spawn(move || {
+                assert!(permit.begin_receive(epoch).is_err());
+                worker.capture_selective_receive(stale, 20, unix_now().unwrap())
+            })
+            .join()
+            .unwrap()
+            .is_err()
+        );
         channel.close().await.unwrap();
     }
 

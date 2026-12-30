@@ -22,6 +22,12 @@ pub(crate) struct Authority {
     revision: u64,
 }
 
+impl Authority {
+    pub(crate) fn same_identity_epoch(self, other: Self) -> bool {
+        self.worker == other.worker && self.auth_epoch == other.auth_epoch
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ReceiptKey {
     account_generation: u64,
@@ -117,7 +123,7 @@ pub(crate) struct OwnerGate<S: ReceiptStore> {
     next_generation: u64,
 }
 
-fn valid_id(id: u64) -> bool {
+pub(crate) fn valid_id(id: u64) -> bool {
     (1..=INT53_MAX).contains(&id)
 }
 
@@ -252,9 +258,8 @@ impl<S: ReceiptStore> OwnerGate<S> {
     }
 
     pub(crate) fn same_identity_epoch(&self, captured: Authority) -> bool {
-        self.capture().is_ok_and(|current| {
-            current.worker == captured.worker && current.auth_epoch == captured.auth_epoch
-        })
+        self.capture()
+            .is_ok_and(|current| current.same_identity_epoch(captured))
     }
     pub(crate) fn capture(&self) -> Result<Authority, Denied> {
         if self.terminal {

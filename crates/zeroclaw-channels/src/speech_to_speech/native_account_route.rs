@@ -7,7 +7,8 @@ use super::{
 };
 use crate::telegram_account::{
     MAX_ACCOUNT_TEXT_BYTES, NativeCallAuthority, NativeCallLease, NativeIdentityEpoch,
-    SelectiveReceiveWindow, SelectiveTextReceipt, TelegramAccountChannel, TextUpdate,
+    NativeLiveReceivePermit, SelectiveReceiveWindow, SelectiveTextReceipt, TelegramAccountChannel,
+    TextUpdate,
 };
 use anyhow::{Result, ensure};
 use std::sync::Arc;
@@ -68,13 +69,16 @@ impl NativeVoiceRoute {
         let (endpoint, mut media) = self.admit_media_now(lease)?;
         let (tx, rx) = mpsc::channel(8);
         let authority = lease.authority();
+        let permit = self
+            .actor
+            .prepare_live_receive_permit(lease, media.stop.clone())?;
         media.live_text = Some(LiveTextInbox {
             actor: self.actor.clone(),
             authority,
             rx,
         });
         let ingress = NativeLiveTextIngress {
-            actor: self.actor.clone(),
+            permit,
             authority,
             stop: media.stop.clone(),
             tx,
@@ -111,7 +115,7 @@ pub enum LiveTextOutcome {
 /// Exact call-local ingress. It accepts only the opaque capture and body
 /// from this admitted actor. A full queue rejects before a durable claim.
 pub struct NativeLiveTextIngress {
-    actor: Arc<TelegramAccountChannel>,
+    permit: NativeLiveReceivePermit,
     authority: NativeCallAuthority,
     stop: CancellationToken,
     tx: mpsc::Sender<LiveTextInput>,
@@ -122,8 +126,7 @@ impl NativeLiveTextIngress {
     /// grants and this exact active call before body projection.
     pub fn begin_receive(&self, identity: NativeIdentityEpoch) -> Result<SelectiveReceiveWindow> {
         ensure!(!self.stop.is_cancelled(), "live text input closed");
-        self.actor
-            .begin_selective_receive_for_call(identity, self.authority)
+        self.permit.begin_receive(identity)
     }
 
     /// Never wait for the provider or actor on the native media owner.
