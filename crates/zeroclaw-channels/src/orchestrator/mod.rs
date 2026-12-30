@@ -12588,10 +12588,70 @@ async fn process_channel_message_body(
     // Fresh per-turn routing handle, scoped into TURN_ROUTING for the duration of
     // the tool-call loop below. Allocating per turn (rather than clearing a shared
     // handle) keeps concurrent same-agent turns from reading each other's routes.
-    let turn_routing: tools::TurnRoutingHandle =
-        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-
     let sender_voice = sender_prefers_voice(&ctx, &msg);
+    let routing_state = if let Some(channel) = target_channel.as_ref()
+        && channel.requires_individual_ingress()
+        && !use_draft_streaming
+        && !channel.supports_draft_updates()
+        && !ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
+        && sender_voice != Some(true)
+        && !msg.id.is_empty()
+        && msg.merged_message_ids.is_empty()
+        && ctx
+            .channels_by_name
+            .get(&channel_composite)
+            .is_some_and(|exact| Arc::ptr_eq(exact, channel))
+        && channel
+            .final_reply_attachment_readiness(&msg.reply_target, &msg.id)
+            .await
+            == zeroclaw_api::channel::ConversationCapabilityReadiness::Available
+    {
+        // Only an opting-in adapter's exact bound receipt can mint an origin.
+        // Preserve a minimal projection for the existing live restriction
+        // resolver; no inbound content or attachments are retained here.
+        let mut scope = ChannelMessage::new(
+            &msg.id,
+            &msg.sender,
+            &msg.reply_target,
+            "",
+            &msg.channel,
+            msg.timestamp,
+        );
+        scope.channel_alias = msg.channel_alias.clone();
+        let live_ctx = Arc::clone(&ctx);
+        let cancel = cancellation_token.clone();
+        tools::TurnRoutingState::with_final_origin(tools::FinalReplyOrigin::new(
+            channel_composite.clone(),
+            Arc::clone(channel),
+            msg.reply_target.clone(),
+            msg.id.clone(),
+            move || {
+                if cancel.is_cancelled()
+                    || live_ctx
+                        .hooks
+                        .as_ref()
+                        .is_some_and(|hooks| !hooks.is_empty())
+                    || !live_ctx.security.is_tool_allowed("send_via")
+                    || live_ctx
+                        .security
+                        .authorize_tool_operation(
+                            zeroclaw_config::policy::ToolOperation::Act,
+                            "send_via",
+                        )
+                        .is_err()
+                {
+                    return false;
+                }
+                let restriction = channel_tool_restriction(live_ctx.as_ref(), &scope);
+                !channel_turn_excluded_tools(live_ctx.as_ref(), &scope, &restriction)
+                    .iter()
+                    .any(|excluded| excluded.trim().eq_ignore_ascii_case("send_via"))
+            },
+        ))
+    } else {
+        tools::TurnRoutingState::default()
+    };
+    let turn_routing: tools::TurnRoutingHandle = Arc::new(Mutex::new(routing_state));
     let draft_updater = if use_draft_streaming {
         // Partial: accumulate text and edit a single draft message.
         if let (Some(rx), Some(draft_id_ref), Some(channel_ref)) = (
@@ -13356,6 +13416,18 @@ async fn process_channel_message_body(
     // acknowledgement once the turn ends.
     let reaction_succeeded = matches!(&llm_result, LlmExecutionResult::Completed(Ok(_)));
 
+    // Close the staging slot once the loop has returned. Quiet, failed or
+    // cancelled turns explicitly drop owned bytes without any delivery.
+    let staged_attachment = turn_routing
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_final_attachment();
+    let staged_attachment = if matches!(&llm_result, LlmExecutionResult::Completed(Ok(response)) if !is_quiet_reply(response))
+    {
+        staged_attachment
+    } else {
+        None
+    };
     match llm_result {
         LlmExecutionResult::Cancelled => {
             if !history_resync_failed && !completed_turn_messages.is_empty() {
@@ -13699,7 +13771,42 @@ async fn process_channel_message_body(
                     Complete,
                     Partial,
                 }
-                let delivery_result = if is_redirect {
+                let staged_final = staged_attachment.is_some();
+                let delivery_result = if let Some(staged) = staged_attachment {
+                    if is_redirect
+                        || force_voice_override
+                        || use_draft_streaming
+                        || channel.supports_draft_updates()
+                        || draft_message_id.is_some()
+                        || ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
+                        || cancellation_token.is_cancelled()
+                    {
+                        Err(anyhow::Error::msg(
+                            "staged final attachment no longer eligible",
+                        ))
+                    } else if let Some(attachment) = staged
+                        .into_verified(&channel_composite, channel, &delivery_recipient, &msg.id)
+                        .await
+                    {
+                        if cancellation_token.is_cancelled() {
+                            Err(anyhow::Error::msg("staged final attachment cancelled"))
+                        } else {
+                            let message = SendMessage::reply_to(&msg, &delivered_response)
+                                .with_cancellation(cancellation_token.clone())
+                                .with_attachments(vec![attachment])
+                                .with_inline_attachments(false)
+                                .suppress_voice();
+                            channel
+                                .send_final(&message)
+                                .await
+                                .map(|()| ReplyDelivery::Complete)
+                        }
+                    } else {
+                        Err(anyhow::Error::msg(
+                            "staged final attachment authorization changed",
+                        ))
+                    }
+                } else if is_redirect {
                     // Routing redirects to a different channel: cancel any in-progress
                     // draft on the originating channel before delivering elsewhere.
                     if let (Some(orig_ch), Some(draft_id)) =
@@ -13922,7 +14029,8 @@ async fn process_channel_message_body(
                 // copied bare. Only after a delivered reply (a notice for a reply nobody got would
                 // be noise), in the same thread, never voiced. A dropped send leaves a log signal
                 // and does not fail the turn.
-                if reply_delivered
+                if !staged_final
+                    && reply_delivered
                     && let Some(notice) = separate_fallback_notice.as_deref()
                     && let Err(e) = channel
                         .send(
@@ -13944,7 +14052,8 @@ async fn process_channel_message_body(
                 // The block is the operator-facing audit surface for the feature,
                 // so a dropped send must leave a log signal rather than silently
                 // disappear.
-                if let Some(ref block) = receipts_block
+                if !staged_final
+                    && let Some(ref block) = receipts_block
                     && let Err(e) = channel
                         .send(
                             &SendMessage::new(block, &delivery_recipient)
@@ -56626,6 +56735,331 @@ api_key = "other-key"
         );
     }
 
+    #[derive(Default)]
+    struct FinalAttachmentReceiptChannel {
+        admitted: std::sync::atomic::AtomicBool,
+        bound: std::sync::atomic::AtomicBool,
+        revoked: std::sync::atomic::AtomicBool,
+        generic: AtomicUsize,
+        finals: tokio::sync::Mutex<Vec<SendMessage>>,
+        drafts: bool,
+        non_individual: bool,
+    }
+
+    impl FinalAttachmentReceiptChannel {
+        fn exact(msg: &ChannelMessage) -> bool {
+            msg.id == "bound"
+                && msg.sender == "owner"
+                && msg.reply_target == "owner"
+                && msg.channel == "fixture_final"
+                && msg.channel_alias.as_deref() == Some("test")
+        }
+    }
+
+    impl zeroclaw_api::attribution::Attributable for FinalAttachmentReceiptChannel {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Channel(
+                zeroclaw_api::attribution::ChannelKind::Webhook,
+            )
+        }
+        fn alias(&self) -> &str {
+            "test"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Channel for FinalAttachmentReceiptChannel {
+        fn name(&self) -> &str {
+            "fixture_final"
+        }
+        fn requires_individual_ingress(&self) -> bool {
+            !self.non_individual
+        }
+        async fn admit_inbound(&self, msg: &ChannelMessage) -> anyhow::Result<bool> {
+            Ok(Self::exact(msg) && !self.admitted.swap(true, Ordering::SeqCst))
+        }
+        async fn inbound_authority_current(&self, msg: &ChannelMessage) -> anyhow::Result<bool> {
+            Ok(Self::exact(msg)
+                && self.admitted.load(Ordering::SeqCst)
+                && !self.revoked.load(Ordering::SeqCst))
+        }
+        async fn inbound_runtime_bound(
+            &self,
+            msg: &ChannelMessage,
+            _agent: &str,
+            _history: &str,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(self.inbound_authority_current(msg).await?);
+            self.bound.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn inbound_returned(&self, msg: &ChannelMessage) -> anyhow::Result<()> {
+            anyhow::ensure!(Self::exact(msg));
+            self.bound.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        fn supports_draft_updates(&self) -> bool {
+            self.drafts
+        }
+        async fn final_reply_attachment_readiness(
+            &self,
+            recipient: &str,
+            receipt: &str,
+        ) -> zeroclaw_api::channel::ConversationCapabilityReadiness {
+            use zeroclaw_api::channel::ConversationCapabilityReadiness::{Available, Blocked};
+            if recipient == "owner"
+                && receipt == "bound"
+                && (self.non_individual || self.bound.load(Ordering::SeqCst))
+                && !self.revoked.load(Ordering::SeqCst)
+            {
+                Available
+            } else {
+                Blocked
+            }
+        }
+        async fn send(&self, _message: &SendMessage) -> anyhow::Result<()> {
+            self.generic.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("fixture has no generic outbound authority")
+        }
+        async fn send_final(&self, message: &SendMessage) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                message.recipient == "owner" && message.in_reply_to.as_deref() == Some("bound")
+            );
+            if !message.attachments.is_empty() {
+                anyhow::ensure!(
+                    self.final_reply_attachment_readiness("owner", "bound")
+                        .await
+                        == zeroclaw_api::channel::ConversationCapabilityReadiness::Available
+                );
+            }
+            self.finals.lock().await.push(message.clone());
+            Ok(())
+        }
+        async fn listen(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FinalAttachmentModel {
+        calls: AtomicUsize,
+        staged: std::sync::atomic::AtomicBool,
+        channel: Arc<FinalAttachmentReceiptChannel>,
+        groups: Arc<
+            parking_lot::RwLock<HashMap<String, zeroclaw_config::multi_agent::PeerGroupConfig>>,
+        >,
+        cancel: CancellationToken,
+        mode: &'static str,
+    }
+    impl zeroclaw_api::attribution::Attributable for FinalAttachmentModel {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            DummyModelProvider.role()
+        }
+        fn alias(&self) -> &str {
+            "final-attachment-fixture"
+        }
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for FinalAttachmentModel {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("REPLY".into())
+        }
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+        async fn chat(
+            &self,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+            {
+                return verdict;
+            }
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(zeroclaw_providers::ChatResponse {
+                    text: None,
+                    tool_calls: vec![zeroclaw_providers::ToolCall {
+                        id: "stage-file".into(),
+                        name: "send_via".into(),
+                        arguments: r#"{"target":"mail","attachments":["file.txt"]}"#.into(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: None,
+                });
+            }
+            self.staged.store(
+                request
+                    .messages
+                    .iter()
+                    .any(|msg| msg.role == "tool" && msg.content.contains("staged")),
+                Ordering::SeqCst,
+            );
+            match self.mode {
+                "revoke" => self.channel.revoked.store(true, Ordering::SeqCst),
+                "policy" => {
+                    self.groups
+                        .write()
+                        .get_mut("mail")
+                        .unwrap()
+                        .attachments_enabled = false
+                }
+                "cancel" => self.cancel.cancel(),
+                _ => {}
+            }
+            Ok(zeroclaw_providers::ChatResponse {
+                text: Some(
+                    if self.mode == "quiet" {
+                        "NO_REPLY"
+                    } else {
+                        "final document reply"
+                    }
+                    .into(),
+                ),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+
+    #[test]
+    fn actual_dispatcher_consumes_staged_attachment_only_in_exact_final_reply() {
+        run_channel_dispatch_test(|| async {
+            use zeroclaw_config::multi_agent::{
+                AgentAlias, OutputModality, PeerGroupConfig, PeerUsername,
+            };
+            for mode in [
+                "success",
+                "quiet",
+                "revoke",
+                "policy",
+                "cancel",
+                "draft",
+                "hook",
+                "non_individual",
+            ] {
+                let workspace = tempfile::tempdir().unwrap();
+                let bytes = b"fixture attachment";
+                std::fs::write(workspace.path().join("file.txt"), bytes).unwrap();
+                let fixture = Arc::new(FinalAttachmentReceiptChannel {
+                    drafts: mode == "draft",
+                    non_individual: mode == "non_individual",
+                    ..Default::default()
+                });
+                let channel: Arc<dyn Channel> = fixture.clone();
+                let key = "fixture_final.test".to_string();
+                let groups = Arc::new(parking_lot::RwLock::new(HashMap::from([(
+                    "mail".into(),
+                    PeerGroupConfig {
+                        channel: key.clone().into(),
+                        agents: vec![AgentAlias::new("test-agent")],
+                        external_peers: vec![PeerUsername::new("owner")],
+                        output_modality: OutputModality::Text,
+                        attachments_enabled: true,
+                        ..Default::default()
+                    },
+                )])));
+                let security = Arc::new(SecurityPolicy {
+                    workspace_dir: workspace.path().to_path_buf(),
+                    autonomy: AutonomyLevel::Full,
+                    ..Default::default()
+                });
+                let send_via = tools::SendViaTool::new(
+                    security.clone(),
+                    Arc::new(parking_lot::RwLock::new(HashMap::from([(
+                        key.clone(),
+                        channel.clone(),
+                    )]))),
+                    {
+                        let groups = groups.clone();
+                        Arc::new(move || groups.read().clone())
+                    },
+                );
+                let cancel = CancellationToken::new();
+                let provider = Arc::new(FinalAttachmentModel {
+                    calls: AtomicUsize::new(0),
+                    staged: Default::default(),
+                    channel: fixture.clone(),
+                    groups,
+                    cancel: cancel.clone(),
+                    mode,
+                });
+                let hooks = if mode == "hook" {
+                    let mut runner = zeroclaw_runtime::hooks::HookRunner::new();
+                    runner.register(Box::new(TriggerInjectingHook));
+                    Some(Arc::new(runner))
+                } else {
+                    None
+                };
+                let mut ctx = test_runtime_ctx_with_observer_and_tools(
+                    channel.clone(),
+                    provider.clone(),
+                    Config::default(),
+                    Default::default(),
+                    "test-provider",
+                    hooks,
+                    Arc::new(NoopObserver),
+                    vec![Box::new(send_via)],
+                );
+                let inner = Arc::get_mut(&mut ctx).unwrap();
+                inner.channels_by_name = Arc::new(HashMap::from([(key.clone(), channel)]));
+                inner.security = security;
+                inner.show_tool_calls = false;
+                let agent = ctx.agent_alias.to_string();
+                let router = AgentRouter::multi(
+                    HashMap::from([(agent.clone(), ctx)]),
+                    HashMap::from([(key, agent)]),
+                    None,
+                    None,
+                    None,
+                );
+                let mut msg = ChannelMessage::new(
+                    "bound",
+                    "owner",
+                    "owner",
+                    "send my file",
+                    "fixture_final",
+                    1,
+                );
+                msg.channel_alias = Some("test".into());
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                tx.send(msg).await.unwrap();
+                drop(tx);
+                run_message_dispatch_loop_until_cancelled(rx, router, 1, cancel).await;
+                assert_eq!(fixture.generic.load(Ordering::SeqCst), 0, "{mode}");
+                let finals = fixture.finals.lock().await;
+                assert_eq!(
+                    provider.staged.load(Ordering::SeqCst),
+                    !matches!(mode, "draft" | "hook" | "non_individual"),
+                    "{mode}"
+                );
+                if mode == "success" {
+                    assert_eq!(finals.len(), 1);
+                    assert_eq!(finals[0].attachments.len(), 1);
+                    assert_eq!(finals[0].attachments[0].data, bytes);
+                    assert!(!finals[0].inline_attachments && finals[0].suppress_voice);
+                } else if matches!(mode, "draft" | "hook" | "non_individual") {
+                    assert_eq!(finals.len(), 1, "{mode}");
+                    assert!(finals[0].attachments.is_empty());
+                } else {
+                    assert!(finals.is_empty(), "{mode}: no text fallback");
+                }
+            }
+        });
+    }
+
     struct SendViaTextRoutingProvider;
 
     fn send_via_text_tool_call() -> String {
@@ -70451,7 +70885,8 @@ Done."#;
     async fn speech_preparation_reads_live_text_only_and_redirect_routes() {
         use zeroclaw_runtime::agent::loop_::StreamDelta;
         let recording = Arc::new(DraftRecordingChannel::new(false, false));
-        let routing: tools::TurnRoutingHandle = Arc::new(Mutex::new(Vec::new()));
+        let routing: tools::TurnRoutingHandle =
+            Arc::new(Mutex::new(tools::TurnRoutingState::default()));
         let channel_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
         channel_map.write().insert(
             "telegram.other".into(),
@@ -70496,7 +70931,7 @@ Done."#;
             ),
             (Some(serde_json::json!({"modality": "voice"})), true, true),
         ] {
-            routing.lock().unwrap().clear();
+            *routing.lock().unwrap() = tools::TurnRoutingState::default();
             if let Some(arguments) = arguments {
                 let result = tools::TURN_ROUTING
                     .scope(Some(routing.clone()), route_tool.execute(arguments))
