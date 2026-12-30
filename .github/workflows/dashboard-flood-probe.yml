@@ -1,0 +1,135 @@
+name: Dashboard flood baseline/candidate (fork-only)
+on:
+  push:
+    branches: ["ci/dashboard-flood-probe"]
+permissions:
+  contents: read
+concurrency:
+  group: dashboard-flood-probe
+  cancel-in-progress: false
+jobs:
+  compare:
+    if: github.repository == 'yanchenko/zeroclaw'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TERM_COLOR: never
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 2cdd1334bac68b27cca603b1ab9df7b1d073ba21
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Prepare disposable hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends lld clang expect libudev-dev cmake pkg-config
+          df -h .
+          mkdir -p web/dist
+          touch web/dist/.gitkeep
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: 1.100.1
+      - name: Compare exact focused and concurrent gateway tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline=21873db6e76ec43ad8bb5e5b5f177b20592e1461
+          candidate=2cdd1334bac68b27cca603b1ab9df7b1d073ba21
+          features='zeroclaw-channels/default-channels,channel-email,observability-prometheus'
+          filter=cannot_hold_off_a_lost_grant_or_a_sign_out
+          rustc -Vv
+          echo "FLOOD_CPUS=$(nproc)"
+          declare -A results
+          checkout_source() {
+            git checkout --detach "$1"
+            test "$(git rev-parse HEAD)" = "$1"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            echo "FLOOD_SOURCE=$(git rev-parse HEAD) GATEWAY_BLOB=$(git rev-parse HEAD:crates/zeroclaw-gateway/src/dashboard_core.rs)"
+          }
+          compile_gateway() {
+            local label="$1"
+            local output="$RUNNER_TEMP/flood-$label.jsonl"
+            local pid guard rc
+            setsid env --default-signal=INT --default-signal=QUIT cargo test --locked -p zeroclaw-gateway --lib --features "$features" --no-run --message-format=json-render-diagnostics > "$output" &
+            pid=$!
+            (
+              while kill -0 "$pid" 2>/dev/null; do
+                if [ "$(df -Pk . | awk 'NR==2 {print $4}')" -lt 2097152 ]; then
+                  echo "FLOOD_DISK_GUARD=triggered label=$label"
+                  kill -TERM -- "-$pid" 2>/dev/null || true
+                  exit
+                fi
+                sleep 15
+              done
+            ) &
+            guard=$!
+            set +e
+            wait "$pid"
+            rc=$?
+            set -e
+            kill "$guard" 2>/dev/null || true
+            test "$rc" = 0
+            local path
+            path=$(python3 - "$output" <<'PY'
+          import json,sys
+          candidates = []
+          for line in open(sys.argv[1]):
+              try:
+                  obj = json.loads(line)
+              except ValueError:
+                  continue
+              if obj.get("reason") == "compiler-artifact" and obj.get("profile", {}).get("test") and obj.get("target", {}).get("name") == "zeroclaw_gateway" and "lib" in obj.get("target", {}).get("kind", []) and obj.get("executable"):
+                  candidates.append(obj["executable"])
+          assert len(set(candidates)) == 1, candidates
+          print(candidates[0])
+          PY
+            )
+            test -x "$path"
+            cp --reflink=auto "$path" "$RUNNER_TEMP/flood-$label-tests"
+            echo "FLOOD_BINARY label=$label sha256=$(sha256sum "$RUNNER_TEMP/flood-$label-tests" | cut -d' ' -f1)"
+            "$RUNNER_TEMP/flood-$label-tests" "$filter" --list
+            df -h .
+          }
+          run_case() {
+            local label="$1" mode="$2" limit="$3"
+            shift 3
+            local start rc elapsed
+            start=$(date +%s)
+            echo "FLOOD_CASE_BEGIN label=$label mode=$mode source=$(git rev-parse HEAD)"
+            set +e
+            env --default-signal=INT --default-signal=QUIT timeout --signal=TERM --kill-after=5s "$limit" "$RUNNER_TEMP/flood-$label-tests" "$@" 2>&1 | tee "$RUNNER_TEMP/flood-$label-$mode.log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            elapsed=$(($(date +%s)-start))
+            results["$label-$mode"]=$rc
+            echo "FLOOD_RESULT label=$label mode=$mode status=$rc seconds=$elapsed"
+            printf '%s / %s: exit %s, %s seconds\n' "$label" "$mode" "$rc" "$elapsed" >> "$GITHUB_STEP_SUMMARY"
+          }
+          for label in baseline candidate; do
+            if [ "$label" = baseline ]; then checkout_source "$baseline"; else checkout_source "$candidate"; fi
+            compile_gateway "$label"
+            run_case "$label" serial 180s "$filter" --nocapture --test-threads=1
+            run_case "$label" trio 180s "$filter" --nocapture --test-threads=3
+          done
+          if [ "${results[baseline-serial]}" = 0 ] && [ "${results[baseline-trio]}" = 0 ] && [ "${results[candidate-serial]}" = 0 ] && [ "${results[candidate-trio]}" = 0 ]; then
+            echo 'FLOOD_BROAD_GATEWAY_LIB=started (both focused sets passed)'
+            checkout_source "$baseline"
+            run_case baseline gateway-lib 360s --test-threads=4
+            checkout_source "$candidate"
+            run_case candidate gateway-lib 360s --test-threads=4
+          else
+            echo 'FLOOD_BROAD_GATEWAY_LIB=skipped (focused result already discriminates)'
+          fi
+          for rc in "${results[@]}"; do
+            if [ "$rc" != 0 ]; then exit 1; fi
+          done
