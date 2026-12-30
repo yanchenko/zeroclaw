@@ -12,9 +12,10 @@ native-projection = [
   "dep:tdlib-native", "tdlib-native/native", "dep:zeroclaw-channels",
   "dep:zeroclaw-config", "dep:anyhow", "dep:serde",
   "dep:tokio", "dep:tokio-util", "dep:zeroize", "dep:base64", "dep:serde_json", "dep:zeroclaw-log",
+  "dep:zeroclaw-spawn",
 ]
 # Explicit local ABI3 shim; never enabled in a default binary.
-native-calls = ["native-projection", "dep:tgcalls-native", "tgcalls-native/native", "zeroclaw-channels/channel-speech-to-speech", "dep:zeroclaw-gemini-live", "dep:zeroclaw-spawn"]
+native-calls = ["native-projection", "dep:tgcalls-native", "tgcalls-native/native", "zeroclaw-channels/channel-speech-to-speech", "dep:zeroclaw-gemini-live"]
 grok-subscription-ws = ["native-calls", "zeroclaw-channels/grok-subscription-ws", "dep:zeroclaw-providers"]
 gpt-subscription-rtc = ["native-calls", "zeroclaw-channels/gpt-subscription-rtc", "dep:zeroclaw-providers"]
 

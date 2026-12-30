@@ -306,12 +306,16 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let claim = actor
-            .channel
-            .claim_outbound_for(actor.epoch, offer)
-            .await
-            .unwrap();
-        let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+        let mut submission = crate::native_owner::prepare_send(
+            actor.channel.clone(),
+            ENROLLMENT,
+            actor.epoch,
+            offer,
+            1,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
         assert_eq!(wire["chat_id"], 42);
         assert_eq!(wire["reply_to"]["@type"], "inputMessageReplyToMessage");
@@ -323,10 +327,6 @@ mod tests {
                 .contains("not sent")
         );
         assert!(submission.take_request().is_none());
-        submission
-            .authorize_handoff(&actor.channel, actor.epoch)
-            .await
-            .unwrap();
         assert!(
             submission
                 .authorize_handoff(&actor.channel, actor.epoch)
