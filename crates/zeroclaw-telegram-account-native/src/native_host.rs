@@ -504,7 +504,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    #[cfg(feature = "native-calls")]
     fn named_provider_config(dir: &std::path::Path) -> Config {
         use zeroclaw_config::{providers::ModelProviderRef, schema::AliasedAgentConfig};
         let mut config = Config::default();
@@ -727,6 +726,92 @@ mod tests {
         assert!(!host.control().identity_available().await);
         let channel = host.channel.clone();
         drop(host);
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn supervised_bootstrap_failure_seals_only_the_native_generation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let generation = CancellationToken::new();
+        let host = NativeAccountHost::open_in_generation(
+            "private".into(),
+            "agent".into(),
+            AccountEnrollment {
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+            },
+            dir.path().join("receipt.sqlite"),
+            generation.clone(),
+        )
+        .await
+        .unwrap();
+        let channel = host.channel.clone();
+        let config = named_provider_config(dir.path());
+        let bootstraps = Arc::new(AtomicUsize::new(0));
+        let supervisors = Arc::new(AtomicUsize::new(0));
+        let b = bootstraps.clone();
+        let s = supervisors.clone();
+        let error = host
+            .run_supervised(
+                config,
+                move |cancel| {
+                    assert!(!cancel.is_cancelled());
+                    b.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("synthetic native bootstrap refusal")
+                },
+                None,
+                move |snapshot, registration, child| async move {
+                    s.fetch_add(1, Ordering::SeqCst);
+                    registration.validate_config(&snapshot)?;
+                    child.cancelled().await;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "synthetic native bootstrap refusal");
+        assert_eq!(bootstraps.load(Ordering::SeqCst), 1);
+        assert_eq!(supervisors.load(Ordering::SeqCst), 1);
+        assert!(channel.native_transport_is_sealed());
+        assert!(!generation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn cancelled_parent_prevents_native_bootstrap_and_supervisor() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let generation = CancellationToken::new();
+        let host = NativeAccountHost::open_in_generation(
+            "private".into(),
+            "agent".into(),
+            AccountEnrollment {
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+            },
+            dir.path().join("receipt.sqlite"),
+            generation.clone(),
+        )
+        .await
+        .unwrap();
+        let channel = host.channel.clone();
+        generation.cancel();
+        let error = host
+            .run_supervised(
+                named_provider_config(dir.path()),
+                |_| anyhow::bail!("cancelled generation attempted native bootstrap"),
+                None,
+                |_, _, _| async { anyhow::bail!("cancelled generation attempted supervisor") },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "native host stopped");
+        assert!(channel.native_transport_is_sealed());
         channel.close().await.unwrap();
     }
 
