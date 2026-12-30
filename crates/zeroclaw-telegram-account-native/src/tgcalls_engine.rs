@@ -552,9 +552,31 @@ impl TgCallsEngine {
         if current_playback_epoch(Some(epoch), self.port.playback_epoch())?.is_none() {
             return Ok(()); // dropping the unoffered frame records provider loss
         }
+        // The native recorder already returns zeroes on an empty FIFO.
+        // Do not enqueue our guardless idle filler into its independently
+        // paced bounded queue. Real provider silence/fences still require
+        // the exact native receipt and retain their existing error policy.
+        if !frame.needs_native_enqueue() {
+            return Ok(());
+        }
         // The frame's RAII guard records loss if submission fails. Mark it
         // only after this exact native call accepts the physical 10 ms slot.
-        let native_sequence = native_operation("push_pcm_tracked", self.call.push_pcm_tracked(&frame.samples))?;
+        let pushed = self.call.push_pcm_tracked(&frame.samples);
+        if matches!(pushed, Err(tgcalls_native::Error::Full)) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(serde_json::json!({
+                        "accepted_frames": self.tx_progress.accepted,
+                        "observed_consumed_frames": self.tx_progress.consumed,
+                        "last_observed_pending": self.tx_progress.accepted - self.tx_progress.consumed,
+                        "provider_or_fence": frame.needs_native_enqueue(),
+                        "consumption_fence": frame.has_consumption_fence()
+                    })),
+                "Telegram native playback queue full"
+            );
+        }
+        let native_sequence = native_operation("push_pcm_tracked", pushed)?;
         let sequence = media_operation("tx_progress_accept", self.tx_progress.accept(native_sequence))?;
         if let Some(receipt) = frame.mark_enqueued(sequence) {
             ensure!(
@@ -755,6 +777,7 @@ mod tests {
         let (endpoint, media) = admitted_call_media("desk", &stop).unwrap();
         let (connector, mut probe) = LoopbackProbe::new().await.unwrap();
         let (started_tx, started_rx) = oneshot::channel();
+        let (idle_tx, idle_rx) = oneshot::channel();
         let (heard_tx, heard_rx) = oneshot::channel();
         // Native Call cannot cross owning thread. Create both real ABI3 peers
         // inside the single dedicated blocking thread; relay only local frames.
@@ -794,6 +817,7 @@ mod tests {
             let mut both_established = false;
             let mut heard = false;
             let mut heard_tx = Some(heard_tx);
+            let mut idle_tx = Some(idle_tx);
             while !lease.cancellation().is_cancelled() {
                 let step = (|| -> Result<()> {
                     ensure!(Instant::now() < deadline, "native fixture deadline");
@@ -806,6 +830,13 @@ mod tests {
                     both_established |= engine.call.state()? == State::Established
                         && caller.state()? == State::Established;
                     engine.tick()?;
+                    // Actual native Established ticks for longer than the
+                    // ABI3 32-frame capacity, with no provider playback yet.
+                    if both_established && engine.tick >= 40 && idle_tx.is_some() {
+                        assert_eq!(engine.tx_progress.accepted, 0);
+                        assert_eq!(engine.tx_progress.consumed, 0);
+                        if let Some(tx) = idle_tx.take() { let _ = tx.send(()); }
+                    }
                     let now = Instant::now();
                     if now >= next && both_established {
                         next = now + FRAME;
@@ -847,6 +878,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(10), async {
             probe.wait_ready().await.unwrap();
+            idle_rx.await.expect("native idle interval was not observed");
             // No direct broker injection: actual native caller tone must
             // traverse its peer, TgCallsEngine, Pcm48kBridge and real RTP.
             loop {
