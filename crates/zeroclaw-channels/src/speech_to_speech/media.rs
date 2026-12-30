@@ -368,7 +368,7 @@ impl AdmittedCallMedia {
             self.playback.lost_since_turn.store(true, Ordering::Release);
         }
         ensure!(
-            self.playback.mode == PlaybackMode::Tracked,
+            self.is_tracked(),
             "untracked playback cannot become tracked"
         );
         ensure!(
