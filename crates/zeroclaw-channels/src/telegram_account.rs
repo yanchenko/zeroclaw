@@ -4181,11 +4181,24 @@ mod tests {
         async_mpsc::Receiver<OutboundText>,
         NativeIdentityEpoch,
     ) {
-        let (channel, outbound) = TelegramAccountChannel::open_with_media_ingress(
+        enrolled_with_options_and_tts(db, options, None).await
+    }
+
+    async fn enrolled_with_options_and_tts(
+        db: PathBuf,
+        options: AccountChannelOptions,
+        voice_tts: Option<Arc<TtsManager>>,
+    ) -> (
+        Arc<TelegramAccountChannel>,
+        async_mpsc::Receiver<OutboundText>,
+        NativeIdentityEpoch,
+    ) {
+        let (channel, outbound) = TelegramAccountChannel::open_with_options(
             "private".into(),
             ENROLLMENT,
             db,
             options,
+            voice_tts,
         )
         .await
         .unwrap();
@@ -4996,6 +5009,69 @@ mod tests {
         // Serialized actor barrier: the timed out command could not have
         // enqueued its native offer after being released.
         channel.prepare_native_chat_consent().await.unwrap();
+        assert!(matches!(
+            outbound.try_recv(),
+            Err(async_mpsc::error::TryRecvError::Empty)
+        ));
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_unstarted_voice_preparation_timeout_never_synthesizes_or_seals() {
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, OpenAITtsProviderConfig, TtsProviderConfig,
+        };
+        let server = wiremock::MockServer::start().await;
+        let mut config = Config::default();
+        config.tts.enabled = true;
+        config.agents.insert(
+            "agent".into(),
+            AliasedAgentConfig {
+                tts_provider: "openai.fixture".into(),
+                ..Default::default()
+            },
+        );
+        config.providers.tts.openai.insert(
+            "fixture".into(),
+            OpenAITtsProviderConfig {
+                base: TtsProviderConfig {
+                    api_key: Some("fixture-key".into()),
+                    model: Some("fixture-model".into()),
+                    uri: Some(format!("{}/v1/audio/speech", server.uri())),
+                    response_format: Some("opus".into()),
+                    ..Default::default()
+                },
+            },
+        );
+        let manager = configured_voice_tts(&config, "agent", true).unwrap();
+        let dir = private_test_dir();
+        let (channel, mut outbound, epoch) = enrolled_with_options_and_tts(
+            dir.path().join("receipts.sqlite"),
+            AccountChannelOptions {
+                outbound_voice_notes: true,
+                ..Default::default()
+            },
+            Some(manager),
+        )
+        .await;
+        let (msg, listener) = bound_text(&channel, epoch).await;
+        channel
+            .update_native_voice_permissions(epoch, Some(true), Some(false))
+            .await
+            .unwrap();
+        let response = SendMessage::reply_to(
+            &msg,
+            "This verified owner reply is long enough for the configured speech provider.",
+        )
+        .force_voice();
+        let release = park_worker_for_timeout(&channel).await;
+        let result = channel.send_final(&response).await;
+        release.send(()).unwrap();
+        assert!(result.is_err());
+        assert!(!channel.native_transport_is_sealed());
+        channel.prepare_native_chat_consent().await.unwrap();
+        assert!(server.received_requests().await.unwrap().is_empty());
         assert!(matches!(
             outbound.try_recv(),
             Err(async_mpsc::error::TryRecvError::Empty)
