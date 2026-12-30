@@ -1,0 +1,60 @@
+name: SOP pilot engine contract
+on:
+  push:
+    branches: [ci/sop-pilot-probe]
+permissions:
+  contents: read
+concurrency:
+  group: sop-pilot-engine-contract
+  cancel-in-progress: false
+jobs:
+  engine-contract:
+    if: github.repository == 'yanchenko/zeroclaw' && github.ref == 'refs/heads/ci/sop-pilot-probe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          submodules: false
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: 1.100.1
+      - name: Prepare standard disposable hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends lld clang expect libudev-dev cmake pkg-config
+          df -h .
+      - name: Test actual SOP engine against exact pilot fixtures
+        env:
+          EXPECTED: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          sha256sum crates/zeroclaw-sop/tests/fixtures/weekly-test-quality/{SOP.toml,SOP.md,duplicate.json,incomplete.json}
+          log=$(mktemp)
+          setsid cargo test --locked -p zeroclaw-sop --no-default-features --test weekly_test_quality_contract -- --nocapture >"$log" 2>&1 & pid=$!
+          tail -f --pid="$pid" "$log" &
+          tailpid=$!
+          while kill -0 "$pid" 2>/dev/null; do
+            if (( $(df -Pk . | awk 'NR==2 {print $4}') < 2097152 )); then
+              echo 'Disk guard: less than 2 GiB available' >&2
+              kill -TERM -- "-$pid" || true; wait "$pid" || true; wait "$tailpid" || true; exit 1
+            fi
+            sleep 5
+          done
+          wait "$pid"
+          wait "$tailpid"
+          grep -Eq 'test result: ok\. 5 passed; 0 failed' "$log"
