@@ -2837,6 +2837,114 @@ mod tests {
         }
     }
 
+    // Occupy the actual actor without filling its queue, so the tested
+    // command is accepted but cannot start before its real deadline.
+    async fn park_worker_for_timeout(channel: &TelegramAccountChannel) -> SyncSender<()> {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        assert!(
+            channel
+                .worker
+                .tx
+                .try_send(Box::new(move |_| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                }))
+                .is_ok()
+        );
+        tokio::time::timeout(COMMAND_TIMEOUT, entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        release_tx
+    }
+
+    #[tokio::test]
+    async fn account_initial_outbound_enqueue_timeout_retires_without_sealing() {
+        let dir = private_test_dir();
+        let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let (msg, listener) = bound_text(&channel, epoch).await;
+        let response = SendMessage::reply_to(&msg, "response");
+        let release = park_worker_for_timeout(&channel).await;
+        assert!(channel.send_final(&response).await.is_err());
+        assert!(!channel.native_transport_is_sealed());
+        release.send(()).unwrap();
+        // Serialized actor barrier: the timed out command could not have
+        // enqueued its native offer after being released.
+        channel.prepare_native_chat_consent().await.unwrap();
+        assert!(matches!(
+            outbound.try_recv(),
+            Err(async_mpsc::error::TryRecvError::Empty)
+        ));
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn account_unstarted_live_notice_timeout_leaves_receipt_unclaimed() {
+        let dir = private_test_dir();
+        let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let (lease, permit, _) = accepted_live_receive_permit(&channel, epoch).await;
+        let cutoff = unix_now().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while unix_now().unwrap() <= cutoff {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let date = unix_now().unwrap();
+        let worker = channel.clone();
+        let (permit, receipt) = std::thread::spawn(move || {
+            let window = permit.begin_receive(epoch).unwrap();
+            let receipt = worker.capture_selective_receive(window, 19, date).unwrap();
+            (permit, receipt)
+        })
+        .join()
+        .unwrap();
+        let release = park_worker_for_timeout(&channel).await;
+        assert!(
+            channel
+                .send_live_input_notice(LiveInputNotice::unsupported(receipt))
+                .await
+                .is_err()
+        );
+        assert!(!channel.native_transport_is_sealed());
+        release.send(()).unwrap();
+        channel.prepare_native_chat_consent().await.unwrap();
+        assert!(matches!(
+            outbound.try_recv(),
+            Err(async_mpsc::error::TryRecvError::Empty)
+        ));
+        // A naturally repeated delivery of the same exact native metadata
+        // can still claim its durable key; the skipped notice never wrote it.
+        let worker = channel.clone();
+        let receipt = std::thread::spawn(move || {
+            let window = permit.begin_receive(epoch).unwrap();
+            worker.capture_selective_receive(window, 19, date).unwrap()
+        })
+        .join()
+        .unwrap();
+        let update = TextUpdate {
+            chat_id: 42,
+            sender_id: 42,
+            message_id: 19,
+            sent_at_secs: date,
+            ordinary_private_human: true,
+            safe_unforwarded_non_ephemeral: true,
+            body: "repeated native delivery".into(),
+        };
+        assert!(matches!(
+            channel
+                .claim_live_user_text(lease.authority(), receipt, update)
+                .await
+                .unwrap(),
+            LiveUserTextClaim::Claimed(_)
+        ));
+        channel.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn account_preoffer_actor_timeout_leaves_native_transport_available() {
         for before_claim in [true, false] {
@@ -2863,22 +2971,7 @@ mod tests {
             };
             // Park the actual actor, not the external native owner. Its
             // preparation reply times out before the sole native handoff.
-            let (entered_tx, entered_rx) = oneshot::channel();
-            let (release_tx, release_rx) = mpsc::sync_channel(1);
-            assert!(
-                channel
-                    .worker
-                    .tx
-                    .try_send(Box::new(move |_| {
-                        let _ = entered_tx.send(());
-                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
-                    }))
-                    .is_ok()
-            );
-            tokio::time::timeout(COMMAND_TIMEOUT, entered_rx)
-                .await
-                .unwrap()
-                .unwrap();
+            let release_tx = park_worker_for_timeout(&channel).await;
             if let Some(offer) = offer {
                 assert!(channel.claim_outbound_for(epoch, offer).await.is_err());
             }
