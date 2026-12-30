@@ -16996,6 +16996,21 @@ impl NativeAccountRegistration {
         )
     }
 
+    /// Validate the exact configured owner before the local host loads native
+    /// code or starts a second lifecycle.
+    pub fn validate_config(&self, config: &Config) -> Result<()> {
+        self.validate(config, &enabled_agent_aliases(config))?;
+        let owner = config
+            .agents
+            .get(&self.agent)
+            .ok_or_else(|| anyhow::Error::msg("native account configured owner absent"))?;
+        anyhow::ensure!(
+            runtime_defaults_from_config(config, owner.model_provider.as_str()).is_ok(),
+            "native account owner provider unavailable"
+        );
+        Ok(())
+    }
+
     fn validate(&self, config: &Config, enabled: &[String]) -> Result<()> {
         anyhow::ensure!(
             enabled.iter().any(|agent| agent == &self.agent),
