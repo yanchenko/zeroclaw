@@ -35,8 +35,8 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -1428,21 +1428,15 @@ mod tests {
         assert!(!frames.iter().any(|frame| frame.contains("revoked final")
             || frame.contains("revoked ack")
             || frame.contains("cancelled turn")));
-        assert!(
-            !frames
-                .iter()
-                .any(|f| f == &wire::build_realtime_input(&[1; 320]))
-        );
-        assert!(
-            !frames
-                .iter()
-                .any(|f| f == &wire::build_realtime_input(&[2; 320]))
-        );
-        assert!(
-            frames
-                .iter()
-                .any(|f| f == &wire::build_realtime_input(&[3; 320]))
-        );
+        assert!(!frames
+            .iter()
+            .any(|f| f == &wire::build_realtime_input(&[1; 320])));
+        assert!(!frames
+            .iter()
+            .any(|f| f == &wire::build_realtime_input(&[2; 320])));
+        assert!(frames
+            .iter()
+            .any(|f| f == &wire::build_realtime_input(&[3; 320])));
     }
 
     #[tokio::test]
