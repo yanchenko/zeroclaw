@@ -652,3 +652,184 @@ async fn live_unsupported_input_captures_exact_metadata_without_projecting_body(
     actor.channel.close().await.unwrap();
     listener.abort();
 }
+
+#[cfg(all(test, unix))]
+fn raw_sticker_fixture(date: u64, id: u64, format: &str, emoji: &str) -> serde_json::Value {
+    let mut raw = raw_fixture(date);
+    raw["message"]["id"] = id.into();
+    raw["message"]["content"] = serde_json::json!({
+        "@type": "messageSticker", "is_premium": false,
+        "sticker": {
+            "@type": "sticker", "id": "100", "set_id": "200",
+            "width": 512, "height": 512, "emoji": emoji,
+            "format": {"@type": format},
+            "full_type": {"@type": "stickerFullTypeRegular"},
+            "sticker": {"@type": "file", "id": 11, "local": {"path": "/ignored"}}
+        }
+    });
+    raw
+}
+
+#[cfg(all(test, unix))]
+fn raw_checklist_fixture(date: u64, id: u64) -> serde_json::Value {
+    let mut raw = raw_fixture(date);
+    raw["message"]["id"] = id.into();
+    raw["message"]["content"] = serde_json::json!({
+        "@type":"messageChecklist",
+        "list":{"@type":"checklist",
+            "title":{"@type":"formattedText","text":"Packing","entities":[]},
+            "tasks":[
+                {"@type":"checklistTask","id":1,"text":{"@type":"formattedText","text":"Passport","entities":[]},"completed_by":null,"completion_date":0},
+                {"@type":"checklistTask","id":2,"text":{"@type":"formattedText","text":"Tickets","entities":[]},"completed_by":{"@type":"messageSenderUser","user_id":991},"completion_date":1730000001}
+            ],
+            "others_can_add_tasks":false,"can_add_tasks":false,"others_can_mark_tasks_as_done":true,"can_mark_tasks_as_done":false
+        }
+    });
+    raw
+}
+
+#[cfg(all(test, unix, feature = "native-calls"))]
+#[tokio::test]
+async fn active_native_sticker_and_checklist_reach_one_registered_gemini_session_only() {
+    use crate::test_support::{Actor, now};
+    use zeroclaw_api::channel::Channel;
+    use zeroclaw_channels::speech_to_speech::{
+        build_broker_setup, media::PlaybackMode, native_account_route::LiveTextOutcome,
+    };
+    use zeroclaw_gemini_live::{
+        session::{ClientConfig, Session},
+        transport::FakeTransport,
+        wire,
+    };
+
+    let mut actor = Actor::open().await;
+    let (route, lease, broker_listener, mut broker_rx) =
+        actor.accepted_voice_route(PlaybackMode::Legacy).await;
+    let authority = lease.authority();
+    let (ordinary_tx, mut ordinary_rx) = tokio::sync::mpsc::channel(4);
+    let listener_channel = actor.channel.clone();
+    let ordinary_listener =
+        ::zeroclaw_spawn::spawn!(async move { listener_channel.listen(ordinary_tx).await });
+    let channel = actor.channel.clone();
+    let epoch = actor.epoch;
+    let admitted_route = route.clone();
+    let sticker = "[Animated sticker (TGS); associated emoji: 🐱]";
+    let checklist = r#"[Checklist] {"title":"Packing","tasks":[{"id":1,"text":"Passport","done":false},{"id":2,"text":"Tickets","done":true}]}"#;
+    let (_lease, endpoint, media, _ingress, deliveries, forbidden_ordinary) =
+        std::thread::spawn(move || {
+            let (endpoint, media, ingress) = admitted_route.admit_gemini_media_now(&lease).unwrap();
+            let date = now();
+            let capture = |raw: serde_json::Value, expected: &str| {
+                let wire = raw.to_string();
+                let source = RawFixture {
+                    wire: &wire,
+                    body_calls: std::cell::Cell::new(0),
+                };
+                let window = ingress.begin_receive(epoch).unwrap();
+                let (receipt, update) =
+                    capture_actor_text(&source, &channel, window, date).unwrap();
+                assert_eq!(source.body_calls.get(), 1);
+                assert_eq!(update.body, expected);
+                (receipt, update)
+            };
+            let mut deliveries = Vec::new();
+            for (raw, expected) in [
+                (
+                    raw_sticker_fixture(date, 19, "stickerFormatTgs", "🐱"),
+                    sticker,
+                ),
+                (raw_checklist_fixture(date, 20), checklist),
+            ] {
+                let (receipt, update) = capture(raw, expected);
+                deliveries.push(ingress.offer(receipt, update).unwrap());
+            }
+            let forbidden_ordinary = capture(
+                raw_sticker_fixture(date, 21, "stickerFormatTgs", "🐱"),
+                sticker,
+            );
+            (
+                lease,
+                endpoint,
+                media,
+                ingress,
+                deliveries,
+                forbidden_ordinary,
+            )
+        })
+        .join()
+        .unwrap();
+    assert!(
+        actor
+            .channel
+            .submit_selective_text(forbidden_ordinary.0, forbidden_ordinary.1)
+            .await
+            .is_err()
+    );
+
+    let mut fake = FakeTransport::new(true);
+    fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+    let sent = fake.sent.clone();
+    let profile = zeroclaw_config::schema::SpeechToSpeechConfig::default();
+    let setup = build_broker_setup(&profile, "fixture voice");
+    let client = ClientConfig {
+        model: setup.model,
+        setup,
+        api_key: "fixture".into(),
+        proxy: None,
+        max_reconnect_attempts: Some(0),
+    };
+    let broker = route.broker().clone();
+    let call = ::zeroclaw_spawn::spawn!(async move {
+        broker
+            .run_registered_media_session(media, || {
+                Session::connect_once_with_transport(client, fake)
+            })
+            .await
+    });
+    for delivery in deliveries {
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), delivery)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.outcome(), LiveTextOutcome::Written);
+        assert!(result.into_notice().is_none());
+    }
+    // Same registered connection still carries real nonzero synthetic PCM.
+    assert!(endpoint.capture([9; 320]));
+    let audio = wire::build_realtime_input(&[9; 320]);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !sent.lock().unwrap().iter().any(|frame| frame == &audio) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let frames = sent.lock().unwrap();
+        for expected in [sticker, checklist] {
+            let expected = wire::build_client_content(expected);
+            assert_eq!(frames.iter().filter(|frame| **frame == expected).count(), 1);
+        }
+        assert!(!frames.iter().any(|frame| frame.contains("/ignored")
+            || frame.contains("1730000001")
+            || frame.contains("991")));
+    }
+    assert!(matches!(
+        ordinary_rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        broker_rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    actor.channel.stop_native_call(authority).await.unwrap();
+    assert!(endpoint.is_closed());
+    tokio::time::timeout(std::time::Duration::from_secs(3), call)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    actor.channel.close().await.unwrap();
+    ordinary_listener.abort();
+    broker_listener.abort();
+}
