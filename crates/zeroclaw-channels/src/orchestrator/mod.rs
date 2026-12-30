@@ -9826,10 +9826,10 @@ async fn process_channel_message_with_delivery_id(
 }
 async fn process_channel_message_with_ingress(
     ctx: Arc<ChannelRuntimeContext>,
-    msg: zeroclaw_api::channel::ChannelMessage,
+    mut msg: zeroclaw_api::channel::ChannelMessage,
     cancellation_token: CancellationToken,
     delivery_message_id: String,
-    inbound_content: String,
+    mut inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
     receipt: Option<IngressReceipt>,
 ) {
@@ -9859,6 +9859,110 @@ async fn process_channel_message_with_ingress(
             return;
         }
     }
+    if let Some(receipt) = &receipt
+        && is_telegram_account_namespace(&msg.channel)
+    {
+        use zeroclaw_api::channel::ConversationCapabilityReadiness::*;
+        match receipt
+            .channel
+            .inbound_voice_note_readiness(&receipt.message)
+            .await
+        {
+            Unsupported => {}
+            Available => {
+                // A pre-materialization hook only sees the placeholder.
+                // Do not route actual speech around an installed policy hook.
+                if ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty()) {
+                    receipt
+                        .control_returned("deferred_voice_hook_unavailable")
+                        .await;
+                    return;
+                }
+                let transcriber = channel_media_transcription_manager(&ctx);
+                if !ctx.media_pipeline.enabled
+                    || !ctx.media_pipeline.transcribe_audio
+                    || !transcriber
+                        .as_ref()
+                        .is_some_and(|m| m.available_providers().contains(&m.bound_provider()))
+                {
+                    receipt.control_returned("deferred_voice_unavailable").await;
+                    return;
+                }
+                match receipt
+                    .channel
+                    .materialize_inbound_voice_note(&receipt.message, cancellation_token.clone())
+                    .await
+                {
+                    Ok((attachment, lifetime))
+                        if !cancellation_token.is_cancelled()
+                            && !lifetime.is_cancelled()
+                            && receipt
+                                .channel
+                                .inbound_voice_note_readiness(&receipt.message)
+                                .await
+                                == Available =>
+                    {
+                        // The exact admitted note is processed promptly through
+                        // the existing media pipeline. Do not propagate raw
+                        // private bytes into unrelated hooks/history/logs.
+                        let pipeline = media_pipeline::MediaPipeline::new(
+                            &ctx.media_pipeline,
+                            transcriber.as_ref(),
+                            false,
+                        );
+                        let transcript = tokio::select! {
+                            biased;
+                            _ = cancellation_token.cancelled() => {
+                                receipt.control_returned("deferred_voice_cancelled").await;
+                                return;
+                            }
+                            _ = lifetime.cancelled() => {
+                                receipt.control_returned("deferred_voice_denied").await;
+                                return;
+                            }
+                            result = pipeline.transcribe_audio_text(&attachment) => result,
+
+                        };
+                        if cancellation_token.is_cancelled()
+                            || receipt
+                                .channel
+                                .inbound_voice_note_readiness(&receipt.message)
+                                .await
+                                != Available
+                        {
+                            receipt.control_returned("deferred_voice_denied").await;
+                            return;
+                        }
+                        let Ok(transcript) = transcript else {
+                            receipt.control_returned("deferred_voice_unavailable").await;
+                            return;
+                        };
+                        // Deferred audio must not bypass the same bounded
+                        // owner-text contract used for ordinary messages.
+                        #[cfg(any(test, feature = "channel-telegram-account"))]
+                        let valid_transcript = !transcript.is_empty()
+                            && transcript.len() <= crate::telegram_account::MAX_ACCOUNT_TEXT_BYTES;
+                        #[cfg(not(any(test, feature = "channel-telegram-account")))]
+                        let valid_transcript = false;
+                        if !valid_transcript {
+                            receipt.control_returned("deferred_voice_unavailable").await;
+                            return;
+                        }
+                        msg.content = transcript;
+                        inbound_content.clone_from(&msg.content);
+                    }
+                    _ => {
+                        receipt.control_returned("deferred_voice_unavailable").await;
+                        return;
+                    }
+                }
+            }
+            Unknown | Blocked => {
+                receipt.control_returned("deferred_voice_denied").await;
+                return;
+            }
+        }
+    }
     let cancelled = cancellation_token.clone();
     process_channel_message_with_delivery_id_inner(
         ctx,
@@ -9882,6 +9986,23 @@ async fn process_channel_message_with_ingress(
                 ),
             "Channel ingress return receipt failed"
         );
+    }
+}
+
+fn channel_media_transcription_manager(
+    ctx: &ChannelRuntimeContext,
+) -> Option<zeroclaw_providers::transcription::TranscriptionManager> {
+    // Typed providers can populate an otherwise unconfigured legacy manager.
+    let base =
+        zeroclaw_providers::transcription::TranscriptionManager::new(&ctx.transcription_config)
+            .unwrap_or_else(|_| zeroclaw_providers::transcription::TranscriptionManager::empty());
+    let m = base
+        .with_typed_providers(&ctx.prompt_config.providers.transcription)
+        .with_agent_transcription_provider(ctx.agent_transcription_provider.clone());
+    if m.available_providers().is_empty() {
+        None
+    } else {
+        Some(m)
     }
 }
 
@@ -11107,7 +11228,7 @@ async fn process_channel_message_body(
                 "message_id": msg.id,
                 "reply_target": msg.reply_target,
                 "thread_ts": msg.thread_ts,
-                "content": msg.content,
+                "content": if is_telegram_account_namespace(&msg.channel) { "[private account content]" } else { &msg.content },
                 "attachments_count": msg.attachments.len(),
                 "passive_context": msg.passive_context,
             })
@@ -11293,23 +11414,7 @@ async fn process_channel_message_body(
     if ctx.media_pipeline.enabled && !msg.attachments.is_empty() {
         let vision =
             ctx.model_provider.supports_vision() || ctx.multimodal.vision_model_provider.is_some();
-        // Build from legacy config; if that fails (e.g. no legacy api_key
-        // but typed providers are configured), fall back to an empty shell
-        // so with_typed_providers() can still populate the registry.
-        let transcription_manager = {
-            let base = zeroclaw_providers::transcription::TranscriptionManager::new(
-                &ctx.transcription_config,
-            )
-            .unwrap_or_else(|_| zeroclaw_providers::transcription::TranscriptionManager::empty());
-            let m = base
-                .with_typed_providers(&ctx.prompt_config.providers.transcription)
-                .with_agent_transcription_provider(ctx.agent_transcription_provider.clone());
-            if m.available_providers().is_empty() {
-                None
-            } else {
-                Some(m)
-            }
-        };
+        let transcription_manager = channel_media_transcription_manager(&ctx);
         let pipeline = media_pipeline::MediaPipeline::new(
             &ctx.media_pipeline,
             transcription_manager.as_ref(),

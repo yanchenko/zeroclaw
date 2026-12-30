@@ -69,7 +69,9 @@ struct MessageMeta {
 struct ContentMeta {
     #[serde(rename = "@type")]
     kind: String,
-    text: FormattedMeta,
+    text: Option<FormattedMeta>,
+    caption: Option<FormattedMeta>,
+    voice_note: Option<IgnoredAny>,
     link_preview: Option<IgnoredAny>,
     link_preview_options: Option<IgnoredAny>,
 }
@@ -91,6 +93,14 @@ struct MessageHeader {
 }
 impl Envelope {
     fn validate(self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
+        self.validate_kind(enrolled, now_secs, false)
+    }
+    fn validate_kind(
+        self,
+        enrolled: AccountEnrollment,
+        now_secs: u64,
+        voice: bool,
+    ) -> Result<MessageHeader> {
         let m = self.message;
         ensure!(
             self.kind == "updateNewMessage"
@@ -195,16 +205,30 @@ impl Envelope {
             m.reply_markup.is_none(),
             "account message predicate reply_markup"
         );
+        let formatted = if voice {
+            ensure!(
+                m.content.kind == "messageVoiceNote"
+                    && m.content.text.is_none()
+                    && m.content.voice_note.is_some(),
+                "account message predicate content_kind"
+            );
+            m.content.caption
+        } else {
+            ensure!(
+                m.content.kind == "messageText"
+                    && m.content.caption.is_none()
+                    && m.content.voice_note.is_none(),
+                "account message predicate content_kind"
+            );
+            m.content.text
+        }
+        .ok_or_else(|| anyhow::Error::msg("account message predicate formatted_missing"))?;
         ensure!(
-            m.content.kind == "messageText",
-            "account message predicate content_kind"
-        );
-        ensure!(
-            m.content.text.kind == "formattedText",
+            formatted.kind == "formattedText",
             "account message predicate formatted_kind"
         );
         ensure!(
-            m.content.text.entities.is_empty(),
+            formatted.entities.is_empty(),
             "account message predicate entities"
         );
         ensure!(
@@ -396,6 +420,108 @@ mod native_composition {
         }
     }
 
+    #[derive(Deserialize)]
+    struct KindEnvelope {
+        message: KindMessage,
+    }
+    #[derive(Deserialize)]
+    struct KindMessage {
+        content: KindContent,
+    }
+    #[derive(Deserialize)]
+    struct KindContent {
+        #[serde(rename = "@type")]
+        kind: String,
+    }
+    pub(crate) fn is_voice_note(update: &ProjectedUpdate<'_>) -> bool {
+        update
+            .project::<KindEnvelope>()
+            .is_ok_and(|v| v.message.content.kind == "messageVoiceNote")
+    }
+    #[derive(Deserialize)]
+    struct VoiceEnvelope {
+        message: VoiceMessage,
+    }
+    #[derive(Deserialize)]
+    struct VoiceMessage {
+        content: VoiceContent,
+    }
+    #[derive(Deserialize)]
+    struct VoiceContent {
+        #[serde(rename = "@type")]
+        kind: String,
+        voice_note: VoiceMeta,
+        caption: VoiceCaption,
+    }
+    #[derive(Deserialize)]
+    struct VoiceCaption {
+        #[serde(rename = "@type")]
+        kind: String,
+        text: String,
+        entities: Vec<IgnoredAny>,
+    }
+    #[derive(Deserialize)]
+    struct VoiceMeta {
+        #[serde(rename = "@type")]
+        kind: String,
+        duration: i32,
+        mime_type: String,
+        voice: VoiceFile,
+    }
+    #[derive(Deserialize)]
+    struct VoiceFile {
+        #[serde(rename = "@type")]
+        kind: String,
+        id: i32,
+        size: tdlib_native::Int53,
+        expected_size: tdlib_native::Int53,
+    }
+    pub(crate) fn capture_projected_voice(
+        channel: &TelegramAccountChannel,
+        window: SelectiveReceiveWindow,
+        expected_client: ClientId,
+        actual_client: ClientId,
+        update: &ProjectedUpdate<'_>,
+    ) -> Result<(
+        zeroclaw_channels::telegram_account::SelectiveVoiceReceipt,
+        zeroclaw_channels::telegram_account::VoiceNoteDescriptor,
+    )> {
+        use zeroclaw_channels::telegram_account::VoiceNoteDescriptor;
+        ensure!(
+            actual_client == expected_client && update.kind() == "updateNewMessage",
+            "account voice receive denied"
+        );
+        let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let h = update
+            .project::<Envelope>()
+            .map_err(|_| anyhow::Error::msg("account voice metadata malformed"))?
+            .validate_kind(window.enrollment(), now_secs, true)?;
+        let receipt = channel.capture_selective_voice(window, h.message_id, h.sent_at_secs)?;
+        receipt.check_projection_deadline()?;
+        let v = update
+            .project::<VoiceEnvelope>()
+            .map_err(|_| anyhow::Error::msg("account voice descriptor malformed"))?
+            .message
+            .content;
+        ensure!(
+            v.kind == "messageVoiceNote"
+                && v.voice_note.kind == "voiceNote"
+                && v.voice_note.voice.kind == "file"
+                && v.caption.kind == "formattedText"
+                && v.caption.text.is_empty()
+                && v.caption.entities.is_empty(),
+            "account voice descriptor denied"
+        );
+        let d = VoiceNoteDescriptor::new(
+            v.voice_note.voice.id,
+            v.voice_note.voice.size.get(),
+            v.voice_note.voice.expected_size.get(),
+            v.voice_note.duration,
+            &v.voice_note.mime_type,
+        )?;
+        Ok((receipt, d))
+    }
+
     /// Call only within the same borrowed native receive callback, on the
     /// dedicated native owner thread. The owner must process identity and
     /// authorization updates before requesting another window; this routine
@@ -456,6 +582,8 @@ mod native_composition {
 pub use native_composition::capture_projected_text;
 #[cfg(feature = "native-projection")]
 pub(crate) use native_composition::exact_owner_message;
+#[cfg(feature = "native-projection")]
+pub(crate) use native_composition::{capture_projected_voice, is_voice_note};
 
 // Local debug only: map exact known error literals to static labels. Unknown
 // errors never print their source text or any account data.
@@ -595,6 +723,34 @@ mod tests {
             }
         })
     }
+    #[test]
+    fn voice_note_metadata_keeps_private_peer_and_safety_checks() {
+        let mut raw = raw_message();
+        raw["message"]["content"] = serde_json::json!({
+            "@type": "messageVoiceNote", "caption": {"@type":"formattedText","text":"","entities":[]},
+            "voice_note": {"@type":"voiceNote","duration":1,"mime_type":"audio/ogg","voice":{"@type":"file","id":7,"size":128,"expected_size":128}}
+        });
+        assert!(
+            serde_json::from_value::<Envelope>(raw.clone())
+                .unwrap()
+                .validate_kind(OWNER, 101, true)
+                .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<Envelope>(raw.clone())
+                .unwrap()
+                .validate(OWNER, 101)
+                .is_err()
+        );
+        raw["message"]["forward_info"] = serde_json::json!({"@type":"messageForwardInfo"});
+        assert!(
+            serde_json::from_value::<Envelope>(raw)
+                .unwrap()
+                .validate_kind(OWNER, 101, true)
+                .is_err()
+        );
+    }
+
     struct RecordedRaw<'a> {
         inner: SyntheticProjection<'a>,
         bodies: Cell<usize>,

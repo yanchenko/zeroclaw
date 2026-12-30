@@ -20337,6 +20337,11 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Behavior)]
     pub stream_mode: StreamMode,
+    /// Accept bounded Ogg/Opus voice notes from the enrolled owner only, using
+    /// the configured shared transcription pipeline. Disabled by default.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub voice_notes: bool,
     /// Stable enrollment namespace for durable ingress receipts. Keep unchanged
     /// across restarts; an intentional new enrollment requires separate state.
     #[serde(default)]
@@ -47001,6 +47006,7 @@ access_token = "tok"
             TelegramAccountConfig {
                 enabled: true,
                 stream_mode: StreamMode::Off,
+                voice_notes: false,
                 account_generation: 1,
                 self_id: 11,
                 owner_id: 42,

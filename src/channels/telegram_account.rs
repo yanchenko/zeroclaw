@@ -33,6 +33,7 @@ struct Activation {
     state: PathBuf,
     api_id: i32,
     draft_streaming: bool,
+    voice_notes: bool,
 }
 impl Activation {
     fn from_config(config: &Config, alias: &str) -> Result<Self> {
@@ -110,6 +111,7 @@ impl Activation {
             state,
             api_id: profile.api_id,
             draft_streaming: profile.draft_streaming_enabled()?,
+            voice_notes: profile.voice_notes,
         })
     }
 }
@@ -262,12 +264,15 @@ pub(super) async fn run(
         Zeroizing::new(key.as_bytes().to_vec()),
     )?;
     drop(key);
-    let host = NativeAccountHost::open_with_streaming(
+    let host = NativeAccountHost::open_with_options(
         activation.alias,
         activation.agent,
         activation.enrollment,
         state.join("receipts.sqlite"),
-        activation.draft_streaming,
+        zeroclaw_channels::telegram_account::AccountChannelOptions {
+            draft_streaming: activation.draft_streaming,
+            voice_notes: activation.voice_notes,
+        },
     )
     .await?;
     let control = host.control();
@@ -332,6 +337,7 @@ mod tests {
             TelegramAccountConfig {
                 enabled: true,
                 stream_mode: StreamMode::Off,
+                voice_notes: false,
                 account_generation: 1,
                 self_id: 11,
                 owner_id: 42,

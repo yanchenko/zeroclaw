@@ -6,7 +6,9 @@ use super::{
         updates::{IdentityEvent, classify},
     },
     owner_text_content,
-    selective::{exact_owner_message, inbound_debug_reason},
+    selective::{
+        capture_projected_voice, exact_owner_message, inbound_debug_reason, is_voice_note,
+    },
     send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
     voice_call::{CallEvent, VoiceEngineFactory, VoiceTransport},
 };
@@ -20,20 +22,22 @@ use tdlib_native::{
     Int53,
     api::{
         functions::{
-            Close, DeleteMessages, EditMessageText, GetChat, GetMe, GetMessageProperties, GetUser,
-            SearchPublicChat, SendChatAction,
+            CancelDownloadFile, Close, DeleteMessages, DownloadFile, EditMessageText, GetChat,
+            GetMe, GetMessageProperties, GetUser, ReadFilePart, SearchPublicChat, SendChatAction,
         },
         types::{
-            Chat, ChatAction, InputMessageContent, Message, MessageProperties, Ok as TdOk, User,
+            Chat, ChatAction, Data, File, InputMessageContent, Message, MessageProperties,
+            Ok as TdOk, User,
         },
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply},
 };
 use tokio::{runtime::Handle, sync::mpsc};
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, AccountOutboundAction, ClaimedOutboundText, IdentityTicket,
-    NativeIdentityEpoch, OutboundText, SelectiveReceiveWindow, SelectiveTextReceipt,
-    SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
+    AccountEnrollment, AccountOutboundAction, ClaimedOutboundText, ClaimedVoiceNote,
+    IdentityTicket, NativeIdentityEpoch, OutboundText, SelectiveReceiveWindow,
+    SelectiveTextReceipt, SelectiveVoiceReceipt, SubmissionOutcome, TelegramAccountChannel,
+    TextUpdate, VerifiedIdentity, VoiceNoteDescriptor, VoiceNoteOffer,
 };
 
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -478,6 +482,77 @@ impl NativeOutbound {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct DownloadedFile {
+    id: i32,
+    size: Int53,
+    local: DownloadedLocal,
+}
+impl DownloadedFile {
+    fn exact_size(&self, d: VoiceNoteDescriptor) -> Option<usize> {
+        (self.id == d.file_id()
+            && self.local.is_downloading_completed
+            && self.size.get() > 0
+            && self.size.get() as u64 <= d.download_limit())
+        .then_some(self.size.get() as usize)
+    }
+}
+#[cfg(test)]
+#[test]
+fn voice_note_download_requires_exact_completed_bounded_file() {
+    let d = VoiceNoteDescriptor::new(7, 128, 128, 1, "audio/ogg").unwrap();
+    let mut f = DownloadedFile {
+        id: 7,
+        size: Int53::new(128).unwrap(),
+        local: DownloadedLocal {
+            is_downloading_completed: true,
+        },
+    };
+    assert_eq!(f.exact_size(d), Some(128));
+    f.id = 8;
+    assert_eq!(f.exact_size(d), None);
+    f.id = 7;
+    f.local.is_downloading_completed = false;
+    assert_eq!(f.exact_size(d), None);
+    f.local.is_downloading_completed = true;
+    f.size = Int53::new(129).unwrap();
+    assert_eq!(f.exact_size(d), None);
+}
+#[derive(serde::Deserialize)]
+struct DownloadedLocal {
+    is_downloading_completed: bool,
+}
+enum VoiceNotePhase {
+    Download(Pending<File>),
+    Ready(usize),
+    Read(Pending<Data>, usize),
+}
+struct NativeVoiceNote {
+    claim: ClaimedVoiceNote,
+    epoch: NativeIdentityEpoch,
+    phase: VoiceNotePhase,
+}
+impl NativeVoiceNote {
+    fn retire(self, native: &mut Native, client: ClientId) {
+        match self.phase {
+            VoiceNotePhase::Download(pending) => {
+                native.retire(pending);
+                if let Ok(p) = native.send(
+                    client,
+                    &CancelDownloadFile {
+                        file_id: self.claim.descriptor().file_id(),
+                        only_if_pending: false,
+                    },
+                ) {
+                    native.retire(p);
+                }
+            }
+            VoiceNotePhase::Read(pending, _) => native.retire(pending),
+            VoiceNotePhase::Ready(_) => {}
+        }
+    }
+}
+
 enum Decision {
     Noop,
     Ready,
@@ -490,6 +565,8 @@ enum Decision {
     Verified,
     TextDenied,
     Text(SelectiveTextReceipt, TextUpdate),
+    VoiceNote(SelectiveVoiceReceipt, VoiceNoteDescriptor),
+    VoiceNoteData(Option<Vec<u8>>),
     Voice(CallEvent),
 }
 
@@ -545,6 +622,8 @@ pub struct NativeOwner {
     retired_temp: BTreeSet<i64>,
     send_sealed: bool,
     voice: Option<VoiceTransport>,
+    voice_notes: mpsc::Receiver<VoiceNoteOffer>,
+    voice_note: Option<NativeVoiceNote>,
 }
 impl NativeOwner {
     pub fn new(
@@ -571,6 +650,14 @@ impl NativeOwner {
             let _ = close_exact_native(&mut native, client, enrollment);
             return Err(error);
         }
+        let voice_notes = match runtime.block_on(channel.take_native_voice_receiver()) {
+            Ok(rx) => rx,
+            Err(error) => {
+                channel.seal_native_transport();
+                let _ = close_exact_native(&mut native, client, enrollment);
+                return Err(error);
+            }
+        };
         Ok(Self {
             native,
             client,
@@ -590,6 +677,8 @@ impl NativeOwner {
             retired_temp: BTreeSet::new(),
             send_sealed: false,
             voice: None,
+            voice_notes,
+            voice_note: None,
         })
     }
 
@@ -620,6 +709,9 @@ impl NativeOwner {
     }
     fn revoke(&mut self) -> Result<()> {
         self.verified = None;
+        if let Some(note) = self.voice_note.take() {
+            note.retire(&mut self.native, self.client);
+        }
         if let Some(verification) = self.verification.take() {
             verification.retire(&mut self.native);
         }
@@ -817,7 +909,86 @@ impl NativeOwner {
         if let Some(outcome) = self.start_next_send()? {
             return Ok(Some(outcome));
         }
+        if let Some(outcome) = self.progress_voice_note()? {
+            return Ok(Some(outcome));
+        }
         self.send_pending_typing()
+    }
+
+    fn progress_voice_note(&mut self) -> Result<Option<PollOutcome>> {
+        if self.send.is_some() || self.closed || self.send_sealed {
+            return Ok(None);
+        }
+        let Some(epoch) = self.verified else {
+            return Ok(None);
+        };
+        if let Some(mut note) = self.voice_note.take() {
+            if note.claim.cancelled_or_expired() {
+                note.retire(&mut self.native, self.client);
+                return Ok(Some(PollOutcome::Progress));
+            }
+            if let VoiceNotePhase::Ready(size) = note.phase {
+                if self
+                    .runtime
+                    .block_on(self.channel.authorize_voice_read(epoch, &note.claim))
+                    .is_err()
+                {
+                    return Ok(Some(PollOutcome::Progress));
+                }
+                if note.claim.cancelled_or_expired() {
+                    return Ok(Some(PollOutcome::Progress));
+                }
+                let request = ReadFilePart {
+                    file_id: note.claim.descriptor().file_id(),
+                    offset: Int53::new(0).expect("constant Int53"),
+                    count: Int53::new(size as i64)
+                        .ok_or_else(|| anyhow::Error::msg("account voice size denied"))?,
+                };
+                if let Ok(pending) = self.native.send(self.client, &request) {
+                    note.phase = VoiceNotePhase::Read(pending, size);
+                    self.voice_note = Some(note);
+                }
+                return Ok(Some(PollOutcome::Progress));
+            }
+            self.voice_note = Some(note);
+            return Ok(None);
+        }
+        let Ok(offer) = self.voice_notes.try_recv() else {
+            return Ok(None);
+        };
+        let Ok(claim) = self
+            .runtime
+            .block_on(self.channel.claim_native_voice_note(epoch, offer))
+        else {
+            return Ok(Some(PollOutcome::Progress));
+        };
+        if self
+            .runtime
+            .block_on(self.channel.authorize_voice_download(epoch, &claim))
+            .is_err()
+        {
+            return Ok(Some(PollOutcome::Progress));
+        }
+        if claim.cancelled_or_expired() {
+            return Ok(Some(PollOutcome::Progress));
+        }
+        let d = claim.descriptor();
+        let request = DownloadFile {
+            file_id: d.file_id(),
+            priority: 16,
+            offset: Int53::new(0).expect("constant Int53"),
+            limit: Int53::new(d.download_limit() as i64)
+                .ok_or_else(|| anyhow::Error::msg("account voice size denied"))?,
+            synchronous: true,
+        };
+        if let Ok(pending) = self.native.send(self.client, &request) {
+            self.voice_note = Some(NativeVoiceNote {
+                claim,
+                epoch,
+                phase: VoiceNotePhase::Download(pending),
+            });
+        }
+        Ok(Some(PollOutcome::Progress))
     }
 
     fn send_pending_typing(&mut self) -> Result<Option<PollOutcome>> {
@@ -1056,6 +1227,15 @@ impl NativeOwner {
         if self.closed {
             return Ok(PollOutcome::Closed);
         }
+        if self
+            .voice_note
+            .as_ref()
+            .is_some_and(|n| n.claim.cancelled_or_expired())
+            && let Some(note) = self.voice_note.take()
+        {
+            note.retire(&mut self.native, self.client);
+        }
+
         if let Some(voice) = self.voice.as_mut() {
             voice.check_lifecycle(&mut self.native, &self.channel, &self.runtime)?;
         }
@@ -1110,6 +1290,7 @@ impl NativeOwner {
         let voice = &mut self.voice;
         let verification = &mut self.verification;
         let active_send = &mut self.send;
+        let active_note = &mut self.voice_note;
         let retired = &self.retired_temp;
         let decision = self.native.receive_projected(
             timeout,
@@ -1157,6 +1338,12 @@ impl NativeOwner {
                                 let Some(window): Option<SelectiveReceiveWindow> = window else {
                                     return Ok(Decision::TextDenied);
                                 };
+                                if is_voice_note(&update) {
+                                    return Ok(match capture_projected_voice(channel, window, client, actual, &update) {
+                                        Ok((receipt, descriptor)) => Decision::VoiceNote(receipt, descriptor),
+                                        Err(_) => Decision::TextDenied,
+                                    });
+                                }
                                 Ok(
                                     match capture_projected_text(
                                         channel, window, client, actual, &update,
@@ -1192,6 +1379,29 @@ impl NativeOwner {
                                 Some(event) => Decision::Voice(event),
                                 None => Decision::Noop,
                             });
+                        }
+                        if let Some(note) = active_note.as_mut() {
+                            match &note.phase {
+                                VoiceNotePhase::Download(pending) if reply.matches(pending) => {
+                                    let d = note.claim.descriptor();
+                                    let size = (reply.kind() == "file")
+                                        .then(|| reply.project::<_, DownloadedFile>(pending).ok())
+                                        .flatten().and_then(|file| file.exact_size(d));
+                                    if let Some(size) = size {
+                                        note.phase = VoiceNotePhase::Ready(size);
+                                        return Ok(Decision::Noop);
+                                    }
+                                    return Ok(Decision::VoiceNoteData(None));
+                                }
+                                VoiceNotePhase::Read(pending, size) if reply.matches(pending) => {
+                                    let bytes = if channel.native_voice_read_current(note.epoch, &note.claim).unwrap_or(false) {
+                                        reply.project::<_, Data>(pending).ok().and_then(|Data::Data { data }|
+                                            (data.0.len() == *size).then_some(data.0))
+                                    } else { None };
+                                    return Ok(Decision::VoiceNoteData(bytes));
+                                }
+                                _ => {}
+                            }
                         }
                         if let Some(send) = active_send.as_mut() {
                             // Verification batch and active send never overlap.
@@ -1338,6 +1548,26 @@ impl NativeOwner {
                 // Explicit local set_consent is still required for text.
                 Ok(PollOutcome::IdentityVerified)
             }
+            Decision::VoiceNote(receipt, descriptor) => Ok(
+                match self
+                    .runtime
+                    .block_on(self.channel.submit_selective_voice(receipt, descriptor))
+                {
+                    Ok(()) => PollOutcome::TextSubmitted,
+                    Err(_) => PollOutcome::TextDenied,
+                },
+            ),
+            Decision::VoiceNoteData(data) => {
+                if let Some(note) = self.voice_note.take()
+                    && let Some(data) = data
+                {
+                    let _ = self.runtime.block_on(
+                        self.channel
+                            .complete_native_voice_note(note.epoch, note.claim, data),
+                    );
+                }
+                Ok(PollOutcome::Progress)
+            }
             Decision::Text(receipt, update) => Ok(
                 match self
                     .runtime
@@ -1367,6 +1597,9 @@ impl NativeOwner {
         if Handle::try_current().is_ok() {
             self.channel.seal_native_transport();
             return ShutdownStatus::Unknown;
+        }
+        if let Some(note) = self.voice_note.take() {
+            note.retire(&mut self.native, self.client);
         }
         if let Some(batch) = self.verification.take() {
             batch.retire(&mut self.native);
