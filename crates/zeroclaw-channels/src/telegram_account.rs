@@ -1497,9 +1497,25 @@ mod tests {
         async_mpsc::Receiver<OutboundText>,
         NativeIdentityEpoch,
     ) {
-        let (channel, outbound) = TelegramAccountChannel::open("private".into(), ENROLLMENT, db)
-            .await
-            .unwrap();
+        enrolled_with_reactions(db, false).await
+    }
+
+    async fn enrolled_with_reactions(
+        db: PathBuf,
+        explicit_reactions: bool,
+    ) -> (
+        Arc<TelegramAccountChannel>,
+        async_mpsc::Receiver<OutboundText>,
+        NativeIdentityEpoch,
+    ) {
+        let (channel, outbound) = TelegramAccountChannel::open_with_explicit_reactions(
+            "private".into(),
+            ENROLLMENT,
+            db,
+            explicit_reactions,
+        )
+        .await
+        .unwrap();
         channel.claim_native_registration().await.unwrap();
         channel
             .bind_owner_route("agent".into(), "history".into())
@@ -1622,6 +1638,96 @@ mod tests {
             .await
             .unwrap();
         channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_reaction_requires_opt_in_and_exact_current_receipt() {
+        let dir = private_test_dir();
+        let (disabled, _, epoch) = enrolled(dir.path().join("disabled.sqlite")).await;
+        let (msg, listener) = bound_text(&disabled, epoch).await;
+        assert!(
+            disabled
+                .add_explicit_reaction("42", &msg.id, "👍")
+                .await
+                .is_err()
+        );
+        disabled.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+
+        for revoke in [false, true] {
+            let (channel, _, epoch) =
+                enrolled_with_reactions(dir.path().join(format!("enabled-{revoke}.sqlite")), true)
+                    .await;
+            let mut native = channel.take_native_reaction_receiver().await.unwrap();
+            let (msg, listener) = bound_text(&channel, epoch).await;
+            // Automatic acknowledgement and arbitrary external IDs must never
+            // enqueue a native side effect, even on an opted-in account.
+            assert!(channel.add_reaction("42", &msg.id, "👍").await.is_err());
+            assert!(channel.remove_reaction("42", &msg.id, "👍").await.is_err());
+            assert!(
+                channel
+                    .add_explicit_reaction("99", &msg.id, "👍")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                channel
+                    .add_explicit_reaction("42", "7", "👍")
+                    .await
+                    .is_err()
+            );
+            assert!(native.try_recv().is_err());
+
+            let worker = channel.clone();
+            let receipt = msg.id.clone();
+            let waiter = ::zeroclaw_spawn::spawn!(async move {
+                worker.add_explicit_reaction("42", &receipt, "👍").await
+            });
+            let mut offer = tokio::time::timeout(COMMAND_TIMEOUT, native.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(offer.target(), (42, 7));
+            assert_eq!(offer.emoji(), "👍");
+            channel
+                .validate_native_reaction(epoch, &offer)
+                .await
+                .unwrap();
+            assert!(
+                channel
+                    .add_explicit_reaction("42", &msg.id, "👍")
+                    .await
+                    .is_err()
+            );
+            if revoke {
+                channel.revoke_native_chat_consent().await.unwrap();
+                grant(&channel).await;
+                assert!(
+                    channel
+                        .authorize_native_reaction(epoch, &mut offer)
+                        .await
+                        .is_err()
+                );
+            } else {
+                channel
+                    .authorize_native_reaction(epoch, &mut offer)
+                    .await
+                    .unwrap();
+                assert!(
+                    channel
+                        .authorize_native_reaction(epoch, &mut offer)
+                        .await
+                        .is_err()
+                );
+            }
+            // The actor rechecks the exact handed-off receipt when the
+            // native owner reports terminal delivery; not a live TDLib test.
+            channel.complete_native_reaction(epoch, offer, true).await;
+            assert_eq!(waiter.await.unwrap().is_ok(), !revoke);
+            assert!(native.try_recv().is_err());
+            channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]

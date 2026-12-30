@@ -72866,6 +72866,27 @@ Done."#;
     }
 
     #[test]
+    fn account_explicit_reaction_route_does_not_enable_automatic_ack() {
+        let ctx = ChannelRuntimeContext {
+            ack_reactions: true,
+            ..(*router_test_ctx()).clone()
+        };
+        let account = channel_message("telegram_account", Some("private"));
+        let bot = channel_message("telegram", Some("private"));
+        assert!(!resolve_channel_ack_reactions(&ctx, &account));
+        assert!(resolve_channel_ack_reactions(&ctx, &bot));
+        let preamble = build_channel_turn_context_preamble(&account, None);
+        assert!(
+            preamble.contains("Use `telegram_account.private` as the exact `channel` argument")
+        );
+        assert!(preamble.contains(&format!("message_id={}", account.id)));
+        assert!(
+            !build_channel_turn_context_preamble(&bot, None)
+                .contains("Account reactions are explicit add-only")
+        );
+    }
+
+    #[test]
     fn build_channel_turn_context_preamble_cron_hint_resolves_the_sending_instance() {
         let configured = ["home", "work"].map(|alias| ConfiguredChannel {
             display_name: "Signal",

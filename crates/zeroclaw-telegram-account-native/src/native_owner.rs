@@ -675,6 +675,64 @@ pub(super) fn close_exact_native(native: &mut Native, client_id: ClientId) -> Sh
 }
 #[cfg(test)]
 #[test]
+fn explicit_reaction_projects_selection_and_never_claims_manual_emoji() {
+    let enrollment = AccountEnrollment {
+        account_generation: 1,
+        self_id: 11,
+        owner_id: 42,
+        owner_chat_id: 42,
+    };
+    let mut message = serde_json::json!({
+        "@type": "message",
+        "id": 7,
+        "chat_id": 42,
+        "sender_id": { "@type": "messageSenderUser", "user_id": 42 },
+        "is_outgoing": false,
+        "interaction_info": null,
+        "content": {"@type": "messageText", "text": {"text": "ignored"}}
+    });
+    let permits = |value: &serde_json::Value| {
+        serde_json::from_value::<ReactionSelection>(value.clone())
+            .is_ok_and(|selection| selection.permits_add(enrollment, 7))
+    };
+    assert!(permits(&message));
+    message["interaction_info"] = serde_json::json!({
+        "reactions": {"are_tags": false, "reactions": [
+            {"is_chosen": false, "type": {"@type": "reactionTypeEmoji", "emoji": "👍"}}
+        ]}
+    });
+    // Another user's existing reaction is not owned by the logged-in user.
+    assert!(permits(&message));
+    message["interaction_info"]["reactions"]["reactions"][0]["is_chosen"] = serde_json::json!(true);
+    assert!(!permits(&message));
+    message["interaction_info"] = serde_json::Value::Null;
+    message["id"] = serde_json::json!(8);
+    assert!(!permits(&message));
+    message["id"] = serde_json::json!(7);
+    message.as_object_mut().unwrap().remove("interaction_info");
+    assert!(!permits(&message));
+
+    let update: ReactionInteractionUpdate = serde_json::from_value(serde_json::json!({
+        "@type":"updateMessageInteractionInfo", "chat_id":42, "message_id":7,
+        "interaction_info":{"reactions":null}
+    }))
+    .unwrap();
+    assert!(update.matches((42, 7)));
+    assert!(!update.matches((42, 8)));
+
+    let wire = serde_json::to_value(explicit_reaction_request(42, 7, "👍").unwrap()).unwrap();
+    assert_eq!(
+        wire,
+        serde_json::json!({
+            "@type": "addMessageReaction", "chat_id": 42, "message_id": 7,
+            "reaction_type": {"@type": "reactionTypeEmoji", "emoji": "👍"},
+            "is_big": false, "update_recent_reactions": false
+        })
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn typing_request_uses_only_enrolled_chat_and_typed_activity() {
     let enrollment = AccountEnrollment {
         account_generation: 1,
