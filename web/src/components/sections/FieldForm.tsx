@@ -778,6 +778,7 @@ const ALIAS_REF_TYPE_TO_SOURCE: Record<string, string> = {
   ModelProviderRef: "model_providers",
   TtsProviderRef: "tts_providers",
   TranscriptionProviderRef: "transcription_providers",
+  SpeechToSpeechProviderRef: "speech_to_speech_providers",
   RiskProfileRef: "risk_profiles",
   RuntimeProfileRef: "runtime_profiles",
   ChannelRef: "channels",
