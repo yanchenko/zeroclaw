@@ -228,10 +228,12 @@ struct Confirmation {
     setup_id: String,
     allow_chat: bool,
 }
-/// Project only the validated non-secret enrollment scope; consent and
-/// credentials never enter config.
+/// Project the validated non-secret enrollment scope. Preserve operator
+/// tool restrictions from the exact existing profile; consent and credentials
+/// never enter config.
 fn confirmed_profile(
     scope: &zeroclaw_telegram_account_native::EnrollmentScope,
+    existing: Option<&TelegramAccountConfig>,
 ) -> TelegramAccountConfig {
     TelegramAccountConfig {
         enabled: true,
@@ -243,6 +245,7 @@ fn confirmed_profile(
         native_library: scope.native_library.to_string_lossy().into_owned(),
         state_directory: scope.state_directory.to_string_lossy().into_owned(),
         voice_provider: scope.voice_provider.clone(),
+        excluded_tools: existing.map_or_else(Vec::new, |profile| profile.excluded_tools.clone()),
         web_vault: Some(TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT.into()),
     }
 }
@@ -271,10 +274,11 @@ async fn confirm(
     let profile_path = format!("channels.telegram_account.{}", scope.alias);
     let route_path = format!("agents.{}.channels", scope.agent);
     let key = format!("telegram_account.{}", scope.alias);
+    let profile = confirmed_profile(&scope, before.channels.telegram_account.get(&scope.alias));
     config
         .channels
         .telegram_account
-        .insert(scope.alias.clone(), confirmed_profile(&scope));
+        .insert(scope.alias.clone(), profile);
     let Some(agent) = config.agents.get_mut(&scope.agent) else {
         controller.confirmation_failed(&id, &form.setup_id).await;
         return no_store(StatusCode::CONFLICT);

@@ -1563,6 +1563,11 @@ mod tests {
 
     fn committed_config(cfg: &Config, scope: &EnrollmentScope) -> Config {
         let mut cfg = cfg.clone();
+        let excluded_tools = cfg
+            .channels
+            .telegram_account
+            .get(&scope.alias)
+            .map_or_else(Vec::new, |profile| profile.excluded_tools.clone());
         cfg.channels.telegram_account.insert(
             scope.alias.clone(),
             TelegramAccountConfig {
@@ -1575,6 +1580,7 @@ mod tests {
                 native_library: scope.native_library.to_str().unwrap().into(),
                 state_directory: scope.state_directory.to_str().unwrap().into(),
                 voice_provider: scope.voice_provider.clone(),
+                excluded_tools,
                 web_vault: Some(VAULT_FORMAT.into()),
             },
         );

@@ -660,6 +660,7 @@ mod tests {
                 native_library: library.to_str().unwrap().into(),
                 state_directory: root.to_str().unwrap().into(),
                 voice_provider: Some(provider.clone()),
+                excluded_tools: Vec::new(),
                 web_vault: Some(VAULT_FORMAT.into()),
             },
         );

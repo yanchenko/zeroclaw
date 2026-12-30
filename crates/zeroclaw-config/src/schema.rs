@@ -19792,6 +19792,7 @@ impl ChannelsConfig {
             .map_or(channel, |info| info.config_key);
         Some(match config_key {
             "telegram" => excluded!(telegram),
+            "telegram_account" => excluded!(telegram_account),
             "discord" => excluded!(discord),
             "slack" => excluded!(slack),
             "mattermost" => excluded!(mattermost),
@@ -20430,6 +20431,11 @@ pub struct TelegramAccountConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[tab(Behavior)]
     pub voice_provider: Option<crate::providers::SpeechToSpeechProviderRef>,
+    /// Tools excluded from turns arriving through this channel instance.
+    /// This is ordinary mutable channel policy, not an enrollment grant.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub excluded_tools: Vec<String>,
     /// Non-secret local vault backend name. Absence denies web activation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[tab(Connection)]
@@ -47149,6 +47155,7 @@ access_token = "tok"
                 voice_provider: Some(crate::providers::SpeechToSpeechProviderRef::new(
                     "gpt_live.personal",
                 )),
+                excluded_tools: Vec::new(),
                 web_vault: Some("encrypted_file".into()),
             },
         );
