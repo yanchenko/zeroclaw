@@ -11581,6 +11581,11 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             // terminal write too; see `SopDriverTeardown::unsettled_runs`.
             let mut carried_unsettled_sop_runs: Vec<String> = Vec::new();
             let mut carried_sop_settlements = None;
+            // One process-lifetime activation controller; the gateway and the
+            // generation starter share its exact state across daemon reloads.
+            #[cfg(feature = "channel-telegram-account-web")]
+            let telegram_onboarding =
+                zeroclaw_telegram_account_native::WebAccountController::default();
             loop {
                 if startup_feedback_enabled && daemon::stderr_is_interactive_foreground() {
                     let mut stderr = std::io::stderr().lock();
@@ -11625,6 +11630,15 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     iteration_config,
                     ownership,
                 );
+                // A plain Telegram account declaration cannot keep the native
+                // supervisor alive. Verify the protected candidate against this
+                // generation's snapshot without consuming its one-use claim.
+                #[cfg(feature = "channel-telegram-account-web")]
+                let managed_channel_candidate = telegram_onboarding
+                    .has_claim_candidate(&authority.snapshot_config())
+                    .await;
+                #[cfg(not(feature = "channel-telegram-account-web"))]
+                let managed_channel_candidate = false;
                 #[cfg(feature = "agent-runtime")]
                 if let Err(error) =
                     observability::runtime_trace::bind_rolling_limit(authority.live_handle())
@@ -11752,6 +11766,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 let dashboard_ingress = zeroclaw_runtime::relay_dashboard::DashboardIngress::new();
                 #[cfg(feature = "gateway")]
                 registry.register_gateway(Box::new({
+                    #[cfg(feature = "channel-telegram-account-web")]
+                    let telegram_onboarding = telegram_onboarding.clone();
                     let dashboard_ingress = dashboard_ingress.clone();
                     let sop_e = sop_engine.clone();
                     let sop_a = sop_audit.clone();
@@ -11774,6 +11790,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                         let sop_audit = sop_a.clone();
                         let sop_driver_handles = sop_dh.clone();
                         let plugin_webhooks = Arc::clone(&plugin_webhooks);
+                        #[cfg(feature = "channel-telegram-account-web")]
+                        let telegram_onboarding = telegram_onboarding.clone();
                         // Only a generation whose config serves the dashboard
                         // through the relay takes its connections.
                         let dashboard_ingress = config
@@ -11790,6 +11808,9 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                             )
                             .with_pinned_port(port_override.is_some())
                             .with_session_coordination(gateway_sessions);
+                            #[cfg(feature = "channel-telegram-account-web")]
+                            let supervision =
+                                supervision.with_telegram_onboarding(telegram_onboarding);
                             let supervision = match dashboard_ingress {
                                 Some(ingress) => supervision.with_dashboard_ingress(ingress),
                                 None => supervision,
@@ -11812,7 +11833,9 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     }
                 }));
 
-                registry.register_channels(Box::new({
+                registry.register_channels_with_managed_candidate(Box::new({
+                    #[cfg(feature = "channel-telegram-account-web")]
+                    let telegram_onboarding = telegram_onboarding.clone();
                     let sop_e = sop_engine.clone();
                     let sop_a = sop_audit.clone();
                     let sop_ds = sop_driver_sink.clone();
@@ -11823,7 +11846,50 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                         let sop_audit = sop_a.clone();
                         let sop_driver_sink = sop_ds.clone();
                         let plugin_webhooks = plugin_webhooks.clone();
+                        #[cfg(feature = "channel-telegram-account-web")]
+                        let telegram_onboarding = telegram_onboarding.clone();
                         Box::pin(async move {
+                            #[cfg(feature = "channel-telegram-account-web")]
+                            if managed_channel_candidate {
+                                let config = authority.snapshot_config();
+                                match telegram_onboarding.claim(&config, cancel.clone()).await {
+                                    Ok(Some(managed)) => {
+                                        let live = authority.live_handle();
+                                        // Keep generation cancellation distinct
+                                        // from the native child token. A failed
+                                        // native transport must not stop other
+                                        // channels or their shared dispatcher.
+                                        return Box::pin(managed.run(
+                                            config,
+                                            live,
+                                            move |_snapshot, registration, native_cancel| {
+                                                zeroclaw_channels::orchestrator::start_channels_with_authority_and_native_account(
+                                                    authority,
+                                                    Some(canvas_store),
+                                                    cancel,
+                                                    sop_engine,
+                                                    sop_audit,
+                                                    plugin_webhooks,
+                                                    sop_driver_sink,
+                                                    registration,
+                                                    native_cancel,
+                                                )
+                                            },
+                                        ))
+                                        .await
+                                        .map(|_| ());
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => telegram_onboarding.record_unavailable().await,
+                                }
+                                // A raced/revoked candidate is not permission to
+                                // retry the native host. Keep gateway onboarding
+                                // available while waiting for the next reload.
+                                if !authority.snapshot_config().channels.has_any_enabled() {
+                                    cancel.cancelled().await;
+                                    return Ok(());
+                                }
+                            }
                             Box::pin(
                                 zeroclaw_channels::orchestrator::start_channels_with_authority_and_plugin_webhooks(
                                     authority,
@@ -11838,7 +11904,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                             .await
                         })
                     }
-                }));
+                }), managed_channel_candidate);
 
                 #[cfg(feature = "channel-mqtt")]
                 registry.register_mqtt(Box::new({

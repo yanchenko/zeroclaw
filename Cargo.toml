@@ -479,6 +479,8 @@ channel-email = ["zeroclaw-channels/channel-email", "zeroclaw-gateway?/channel-e
 channel-telegram = ["zeroclaw-channels/channel-telegram"]
 channel-telegram-account = ["zeroclaw-channels/channel-telegram-account"]
 channel-telegram-account-native = ["agent-runtime", "channel-telegram-account", "dep:zeroclaw-telegram-account-native"]
+# Protected ordinary-account onboarding uses the existing daemon/gateway only.
+channel-telegram-account-web = ["channel-telegram-account-native", "gateway", "zeroclaw-telegram-account-native/web-onboarding", "zeroclaw-gateway/channel-telegram-account-web"]
 channel-lark = ["zeroclaw-channels/channel-lark"]
 channel-nostr = ["zeroclaw-channels/channel-nostr"]
 channel-matrix = ["zeroclaw-channels/channel-matrix"]
