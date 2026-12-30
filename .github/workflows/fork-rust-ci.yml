@@ -416,6 +416,9 @@ jobs:
               if [[ -n "${TGCALLS_NATIVE_LIB_DIR:-}" ]]; then
                 [[ -s "$TGCALLS_NATIVE_LIB_DIR/libtgcalls_native_shim.so" ]] || { echo 'Verified ABI fixture missing' >&2; return 1; }
                 add_feature native-calls
+                # Compile every declared native provider against the same verified ABI fixture.
+                add_feature grok-subscription-ws
+                add_feature gpt-subscription-rtc
                 [[ " ${enabled[*]} " == *" native-calls "* ]] || { echo 'Verified manifest feature not recognized by Cargo selector' >&2; return 1; }
               elif grep -qE '^native-calls[[:space:]]*=' "$manifest"; then
                 echo 'Native-calls declared but verified ABI fixture missing' >&2; return 1
@@ -463,6 +466,16 @@ jobs:
               done < <(jq -r '.tests[] | @tsv' <<<"$PLAN")
               if [[ -n "${TGCALLS_NATIVE_LIB_DIR:-}" ]] && ! jq -e 'any(.tests[]; .[0] == "zeroclaw-telegram-account-native" and (.[1] == "package" or (.[1] == "lib" and (.[2] == "tgcalls_engine::" or .[2] == "tgcalls_engine::tests" or .[2] == "tgcalls_engine::tests::"))))' <<<"$PLAN" >/dev/null; then
                 fast_test zeroclaw-telegram-account-native --lib tgcalls_engine::tests
+              fi
+              # The ordinary lib/package selection never executes ignored tests.
+              # Run this exact named-provider fixture only with both typed providers
+              # and the verified native shim, and require a nonzero passing result.
+              if [[ -n "${TGCALLS_NATIVE_LIB_DIR:-}" ]]; then
+                set_flags zeroclaw-telegram-account-native
+                if [[ " ${enabled[*]} " == *" grok-subscription-ws "* && " ${enabled[*]} " == *" gpt-subscription-rtc "* ]] &&
+                   grep -Eq '^[[:space:]]*async fn native_gpt_factory_refusal_closes_the_exact_owned_call\(' crates/zeroclaw-telegram-account-native/src/voice_call.rs; then
+                  fast_test zeroclaw-telegram-account-native --lib voice_call::named_factory_tests::native_gpt_factory_refusal_closes_the_exact_owned_call -- --ignored --exact
+                fi
               fi
               if has_profile typing; then fast_test zeroclaw-channels --lib typing; fi
               if has_profile account; then
