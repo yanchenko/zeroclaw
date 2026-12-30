@@ -862,3 +862,101 @@ mod named_factory_tests {
         channel.close().await.unwrap();
     }
 }
+#[cfg(all(test, unix, feature = "native-calls"))]
+mod prepared_live_input_tests {
+    use super::*;
+    use crate::test_support::{Actor, now};
+    use zeroclaw_channels::{
+        speech_to_speech::{media::PlaybackMode, native_account_route::LiveTextOutcome},
+        telegram_account::TextUpdate,
+    };
+
+    #[tokio::test]
+    async fn registered_gemini_prepares_early_input_once_without_starting_provider() {
+        let mut actor = Actor::open().await;
+        let (route, lease, listener, _rx) = actor.accepted_voice_route(PlaybackMode::Legacy).await;
+        let authority = lease.authority();
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let runtime = Handle::current();
+        let delivery = std::thread::spawn(move || {
+            let mut factory = super::super::tgcalls_engine::registered_gemini_voice(
+                route,
+                runtime,
+                || -> Result<zeroclaw_gemini_live::session::ClientConfig> {
+                    panic!("provider configuration maker ran before native Ready")
+                },
+            );
+            let prepared = factory.prepare_for_call(&lease).unwrap();
+            let Some(NativeInputRoute::Gemini(ingress)) = prepared.input.as_ref() else {
+                panic!("registered Gemini input route absent");
+            };
+            assert!(
+                factory.prepare_for_call(&lease).is_err(),
+                "duplicate media claim"
+            );
+            let date = now();
+            let window = ingress.begin_receive(epoch).unwrap();
+            let receipt = channel.capture_selective_receive(window, 19, date).unwrap();
+            let delivery = ingress
+                .offer(
+                    receipt,
+                    TextUpdate {
+                        chat_id: 42,
+                        sender_id: 42,
+                        message_id: 19,
+                        sent_at_secs: date,
+                        ordinary_private_human: true,
+                        safe_unforwarded_non_ephemeral: true,
+                        body: "early user text".into(),
+                    },
+                )
+                .unwrap();
+            drop(prepared); // Failed/closed handshake: never opened provider.
+            delivery
+        })
+        .join()
+        .unwrap();
+        actor.channel.stop_native_call(authority).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), delivery)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.outcome(), LiveTextOutcome::Rejected);
+        assert!(result.into_notice().is_some());
+        actor.channel.close().await.unwrap();
+        listener.abort();
+    }
+
+    #[cfg(feature = "gpt-subscription-rtc")]
+    #[tokio::test]
+    async fn registered_gpt_prepares_only_metadata_without_creating_exchange() {
+        let mut actor = Actor::open().await;
+        let (route, lease, listener, _rx) = actor.accepted_voice_route(PlaybackMode::Legacy).await;
+        let authority = lease.authority();
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let runtime = Handle::current();
+        std::thread::spawn(move || {
+            let mut factory =
+                super::super::tgcalls_engine::registered_gpt_voice(route, runtime, || {
+                    panic!("subscription exchange maker ran before native Ready");
+                    #[allow(unreachable_code)]
+                    Ok(|_: String| async { anyhow::bail!("synthetic exchange must not run") })
+                });
+            let prepared = factory.prepare_for_call(&lease).unwrap();
+            let Some(NativeInputRoute::Unsupported(Some(permit))) = prepared.input.as_ref() else {
+                panic!("subscription capability must be metadata only");
+            };
+            let window = permit.begin_receive(epoch).unwrap();
+            channel
+                .capture_selective_receive(window, 19, now())
+                .unwrap();
+        })
+        .join()
+        .unwrap();
+        actor.channel.stop_native_call(authority).await.unwrap();
+        actor.channel.close().await.unwrap();
+        listener.abort();
+    }
+}

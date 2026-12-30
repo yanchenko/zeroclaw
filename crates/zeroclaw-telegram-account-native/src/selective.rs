@@ -576,3 +576,43 @@ mod tests {
         actor.channel.close().await.unwrap();
     }
 }
+
+#[cfg(all(test, unix, feature = "native-calls"))]
+#[tokio::test]
+async fn live_unsupported_input_captures_exact_metadata_without_projecting_body() {
+    use crate::test_support::{Actor, now};
+    use zeroclaw_channels::speech_to_speech::media::PlaybackMode;
+    let mut actor = Actor::open().await;
+    let (route, lease, listener, _rx) = actor.accepted_voice_route(PlaybackMode::Legacy).await;
+    let authority = lease.authority();
+    let epoch = actor.epoch;
+    let channel = actor.channel.clone();
+    std::thread::spawn(move || {
+        let (_endpoint, _media, permit) = route.admit_unsupported_media_now(&lease).unwrap();
+        let permit = permit.unwrap();
+        let date = now();
+        let wire = raw_fixture(date).to_string();
+        let fixture = RawFixture {
+            wire: &wire,
+            body_calls: std::cell::Cell::new(0),
+        };
+        let window = permit.begin_receive(epoch).unwrap();
+        capture_actor_metadata(&fixture, &channel, window, date).unwrap();
+        assert_eq!(fixture.body_calls.get(), 0);
+        let mut wrong = raw_fixture(date);
+        wrong["message"]["sender_id"]["user_id"] = serde_json::json!(43);
+        let wire = wrong.to_string();
+        let fixture = RawFixture {
+            wire: &wire,
+            body_calls: std::cell::Cell::new(0),
+        };
+        let window = permit.begin_receive(epoch).unwrap();
+        assert!(capture_actor_metadata(&fixture, &channel, window, date).is_err());
+        assert_eq!(fixture.body_calls.get(), 0);
+    })
+    .join()
+    .unwrap();
+    actor.channel.stop_native_call(authority).await.unwrap();
+    actor.channel.close().await.unwrap();
+    listener.abort();
+}

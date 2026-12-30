@@ -126,15 +126,16 @@ mod test_support {
         }
 
         #[cfg(feature = "native-calls")]
-        pub async fn unsupported_live_input(
+        pub async fn accepted_voice_route(
             &mut self,
-        ) -> zeroclaw_channels::telegram_account::LiveInputNotice {
-            use zeroclaw_channels::speech_to_speech::media::PlaybackMode;
-            use zeroclaw_channels::telegram_account::LiveInputNotice;
-            let route = self
-                ._registration
-                .register_voice_route(PlaybackMode::Legacy)
-                .unwrap();
+            mode: zeroclaw_channels::speech_to_speech::media::PlaybackMode,
+        ) -> (
+            zeroclaw_channels::speech_to_speech::native_account_route::NativeVoiceRoute,
+            zeroclaw_channels::telegram_account::NativeCallLease,
+            tokio::task::JoinHandle<anyhow::Result<()>>,
+            mpsc::Receiver<ChannelMessage>,
+        ) {
+            let route = self._registration.register_voice_route(mode).unwrap();
             let voice = self.channel.prepare_native_voice_consent().await.unwrap();
             self.channel
                 .grant_native_voice_consent(voice)
@@ -167,7 +168,6 @@ mod test_support {
                 .await
                 .unwrap()
                 .unwrap();
-            let authority = lease.authority();
             let cutoff = now();
             tokio::time::timeout(Duration::from_secs(3), async {
                 while now() <= cutoff {
@@ -176,7 +176,7 @@ mod test_support {
             })
             .await
             .unwrap();
-            let (tx, _rx) = mpsc::channel(1);
+            let (tx, rx) = mpsc::channel(1);
             let broker = route.broker().clone();
             let listener = ::zeroclaw_spawn::spawn!(async move { broker.listen(tx).await });
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -186,6 +186,18 @@ mod test_support {
             })
             .await
             .unwrap();
+            (route, lease, listener, rx)
+        }
+
+        #[cfg(feature = "native-calls")]
+        pub async fn unsupported_live_input(
+            &mut self,
+        ) -> zeroclaw_channels::telegram_account::LiveInputNotice {
+            use zeroclaw_channels::speech_to_speech::media::PlaybackMode;
+            use zeroclaw_channels::telegram_account::LiveInputNotice;
+            let (route, lease, listener, _rx) =
+                self.accepted_voice_route(PlaybackMode::Legacy).await;
+            let authority = lease.authority();
             let channel = self.channel.clone();
             let epoch = self.epoch;
             let notice = std::thread::spawn(move || {
