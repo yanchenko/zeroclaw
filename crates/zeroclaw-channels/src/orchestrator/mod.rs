@@ -17405,6 +17405,39 @@ pub fn register_channels_for_tools(
     names
 }
 
+/// Populate the existing per-agent reaction handle without exposing an
+/// enrolled private account to another agent. Exact current ingress is then
+/// checked by that account's explicit reaction hook.
+fn populate_reaction_tool_channels(
+    map: &mut HashMap<String, Arc<dyn Channel>>,
+    channels: &HashMap<String, Arc<dyn Channel>>,
+    native: Option<&NativeAccountRegistration>,
+    agent: &str,
+) {
+    map.retain(|key, _| !is_telegram_account_namespace(key));
+    for (key, channel) in channels {
+        if is_telegram_account_namespace(key) {
+            #[cfg(any(test, feature = "channel-telegram-account"))]
+            {
+                let Some(registration) = native else { continue };
+                let exact: Arc<dyn Channel> = registration.channel.clone();
+                if registration.agent != agent
+                    || registration.key() != *key
+                    || !Arc::ptr_eq(channel, &exact)
+                {
+                    continue;
+                }
+            }
+            #[cfg(not(any(test, feature = "channel-telegram-account")))]
+            {
+                let _ = (native, agent);
+                continue;
+            }
+        }
+        map.insert(key.clone(), Arc::clone(channel));
+    }
+}
+
 /// Resolve the `transcription_provider` configured on the enabled agent that
 /// owns `channel_key` (for example `"telegram.support"`, `"discord.community"`,
 /// or `"voice_wake.frontdoor"`). Returns an empty string when no owning agent
@@ -20903,10 +20936,12 @@ async fn start_channels_with_registration(
         // Wire this agent's reaction / ask_user / channel room / escalate tool handles
         // into the shared `channels_by_name` map.
         {
-            let mut map = reaction_handle_ch.write();
-            for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
-            }
+            populate_reaction_tool_channels(
+                &mut reaction_handle_ch.write(),
+                channels_by_name.as_ref(),
+                native_account.as_ref(),
+                agent_alias,
+            );
         }
         if let Some(ref handle) = ask_user_handle_ch {
             let mut map = handle.write();

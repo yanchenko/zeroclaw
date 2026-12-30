@@ -1548,6 +1548,24 @@ impl Channel for TelegramAccountChannel {
             self.explicit_reactions,
             "account explicit reactions disabled"
         );
+        let ingress = zeroclaw_api::current_turn_ingress().ok_or_else(|| {
+            anyhow::Error::msg("account reaction requires current channel ingress")
+        })?;
+        use zeroclaw_api::ingress::{SourceClass, Transport, TurnOrigin};
+        ensure!(
+            ingress.source_class == SourceClass::External
+                && ingress.origin == TurnOrigin::Channel
+                && ingress.thread_ts.is_none()
+                && ingress.message_id.as_deref() == Some(message_id)
+                && matches!(
+                    &ingress.transport,
+                    Transport::Channel { kind, alias } if kind == KIND && alias == &self.alias
+                ),
+            "account reaction ingress denied"
+        );
+        let sender = ingress
+            .sender
+            .ok_or_else(|| anyhow::Error::msg("account reaction sender absent"))?;
         ensure!(
             recipient == self.owner_chat_id.to_string(),
             "account reaction recipient denied"
@@ -1569,6 +1587,10 @@ impl Channel for TelegramAccountChannel {
             .call(move |s| {
                 s.expire(Instant::now());
                 let chat_id = s.enrollment.owner_chat_id;
+                ensure!(
+                    sender == s.enrollment.owner_id.to_string(),
+                    "account reaction ingress sender denied"
+                );
                 let active = s
                     .active
                     .get_mut(&id)
