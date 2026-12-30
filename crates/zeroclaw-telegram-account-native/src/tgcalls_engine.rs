@@ -242,7 +242,7 @@ impl VoiceMediaPort for RegisteredBrokerPort {
     }
     fn playback_local(&mut self, tick: u64) -> Result<Option<PcmFrame>> {
         let frame = self.bridge.playback_local(tick);
-        Ok(self.bridge.take_current(frame))
+        Ok(self.bridge.take_current_provider_audio(frame))
     }
     fn tracked_playback(&self) -> bool {
         self.tracked

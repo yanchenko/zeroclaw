@@ -71,6 +71,7 @@ pub struct Playback48k {
     tick: u64,
     origin: Arc<()>,
     revision: u64,
+    provider_audio: bool,
     marker: Option<PlaybackMarker>,
     offer: Option<PlaybackOffer>,
 }
@@ -213,6 +214,7 @@ impl Pcm48kBridge {
             tick,
             origin: self.origin.clone(),
             revision: self.render_revision,
+            provider_audio,
             marker,
             offer: (provider_audio && self.tracking).then(|| self.endpoint.playback_offer()),
         }
@@ -374,6 +376,16 @@ impl Pcm48kBridge {
         // A legacy frame never proves tracked native consumption. Any
         // attached marker is dropped with the remainder of this frame.
         Some(frame.samples)
+    }
+
+    /// Native FIFO handoff for legacy providers. The native recorder already
+    /// emits underrun silence; never enqueue fabricated idle samples. Actual
+    /// provider frames (including all-zero PCM) keep normal epoch validation.
+    pub fn take_current_provider_audio(&self, frame: Playback48k) -> Option<[i16; 480]> {
+        if !frame.provider_audio {
+            return None;
+        }
+        self.take_current(frame)
     }
 
     /// Preserve the fence only on the second 10 ms half of the exact final
@@ -542,6 +554,29 @@ mod tests {
             CaptureDisposition::Dropped
         );
         assert!(driver.capture.try_recv().is_err());
+    }
+
+    #[test]
+    fn legacy_native_handoff_skips_idle_but_preserves_actual_provider_zeroes() {
+        let (mut bridge, driver, _owner) = bridge();
+        // Repeated idle slots must never fill the independently paced native FIFO.
+        for tick in 1..=128 {
+            let idle = bridge.playback_local(tick);
+            assert!(bridge.take_current_provider_audio(idle).is_none());
+        }
+        driver.output(&[0; 480]).unwrap();
+        for tick in [129, 130] {
+            let actual = bridge.playback_local(tick);
+            assert_eq!(bridge.take_current_provider_audio(actual), Some([0; 480]));
+        }
+        let idle = bridge.playback_local(131);
+        assert!(bridge.take_current_provider_audio(idle).is_none());
+        driver.output(&[2000; 480]).unwrap();
+        let retired = bridge.playback_local(132);
+        driver.interrupt();
+        assert!(bridge.take_current_provider_audio(retired).is_none());
+        let idle = bridge.playback_local(133);
+        assert!(bridge.take_current_provider_audio(idle).is_none());
     }
 
     #[test]
