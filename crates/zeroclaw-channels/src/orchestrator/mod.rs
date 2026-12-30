@@ -17232,6 +17232,37 @@ pub struct NativeAccountRegistration {
 }
 #[cfg(not(any(test, feature = "channel-telegram-account")))]
 struct NativeAccountRegistration;
+/// Validate the raw enabled-agent declarations before binding a native voice route.
+#[cfg(any(test, feature = "channel-telegram-account"))]
+pub fn validate_native_account_voice_owner(
+    config: &Config,
+    owner_agent: &str,
+    voice_key: &str,
+) -> Result<()> {
+    let mut count = 0;
+    anyhow::ensure!(
+        config
+            .agents
+            .get(owner_agent)
+            .is_some_and(|agent| agent.enabled),
+        "native account owner agent not enabled"
+    );
+    for (owner, agent) in config.agents.iter().filter(|(_, agent)| agent.enabled) {
+        for route in &agent.channels {
+            let route: &str = route.as_ref();
+            if route == voice_key {
+                anyhow::ensure!(owner == owner_agent, "native account voice owner collision");
+                count += 1;
+            }
+            anyhow::ensure!(
+                route != "speech_to_speech",
+                "native account bare voice collision"
+            );
+        }
+    }
+    anyhow::ensure!(count == 1, "native account voice owner absent or ambiguous");
+    Ok(())
+}
 #[cfg(any(test, feature = "channel-telegram-account"))]
 impl NativeAccountRegistration {
     pub async fn new(
@@ -17368,7 +17399,6 @@ impl NativeAccountRegistration {
         let voice_key = self
             .voice_alias()
             .map(|alias| format!("speech_to_speech.{alias}"));
-        let mut voice_owner_count = 0;
         #[cfg(feature = "channel-speech-to-speech")]
         if let Some(alias) = self.voice_alias() {
             let (backend, subscription) = self
@@ -17417,22 +17447,11 @@ impl NativeAccountRegistration {
                         "native account configured owner collision"
                     );
                 }
-                if voice_key.as_deref() == Some(route) {
-                    anyhow::ensure!(owner == &self.agent, "native account voice owner collision");
-                    voice_owner_count += 1;
-                }
-                if voice_key.is_some() {
-                    anyhow::ensure!(
-                        route != "speech_to_speech",
-                        "native account bare voice collision"
-                    );
-                }
             }
         }
-        anyhow::ensure!(
-            voice_key.is_none() || voice_owner_count == 1,
-            "native account voice owner absent or ambiguous"
-        );
+        if let Some(voice_key) = voice_key.as_deref() {
+            validate_native_account_voice_owner(config, &self.agent, voice_key)?;
+        }
         Ok(())
     }
 

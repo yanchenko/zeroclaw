@@ -126,3 +126,60 @@ test('local QR default renders newest matrix and clears before password input', 
   assert.equal(input(p=>p.type==='password').props.value,'');
   await act(async()=>tree.unmount());
 });
+
+test('voice setup is explicit and each reviewed incoming offer is decided once', async () => {
+  const root = '/api/telegram-account/onboarding';
+  let phase = 'confirm_owner';
+  let voice = false; let voicePending = false;
+  const calls: Array<{path:string;body:Record<string,unknown>}> = [];
+  const json = (v:unknown) => new Response(JSON.stringify(v),{headers:{'Content-Type':'application/json'}});
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input),'http://localhost:42617').pathname;
+    if(path === '/api/agents/available') return json({agents:[{alias:'agent',enabled:true}]});
+    if(path === root+'/status') return json({phase, setup_id:phase==='confirm_owner'?'voice-setup':null, qr_matrix:null,prompt:null,prompt_id:null,candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42},verified_username:'@owner_fixture',chat_allowed:false,voice_allowed:voice,voice_restart_required:voicePending,voice_profiles:phase==='confirm_owner'||(!voice&&!voicePending)?['openai-codex:fixture']:[]});
+    if(init?.method!=='POST') throw Error('unexpected request');
+    const body=JSON.parse(String(init.body)) as Record<string,unknown>; calls.push({path,body});
+    switch(path) {
+      case root+'/confirm': phase='needs_consent'; voice=body.voice_profile==='openai-codex:fixture'; break;
+      case root+'/voice-review': return json({offer_id:'opaque-fixture'});
+      case root+'/voice-decision': break;
+      case root+'/voice-revoke': voice=false; voicePending=false; break;
+      case root+'/voice-enable': voicePending=body.voice_profile==='openai-codex:fixture'; break;
+      default: throw Error('unexpected route');
+    }
+    return new Response(null,{status:204});
+  };
+  const flush=async()=>{for(let i=0;i<3;i++)await new Promise<void>(resolve=>setImmediate(resolve));};
+  let tree!:ReactTestRenderer;
+  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
+  const select=tree.root.findByType('select');
+  assert.equal(select.props.value,'');
+  const click=async(label:string)=>act(async()=>{tree.root.findAllByType('button').find(node=>node.children.includes(label))!.props.onClick();await flush();});
+  await act(async()=>{select.props.onChange({target:{value:'openai-codex:fixture'}});});
+  await click('Finish setup');
+  assert.deepEqual(calls[0],{path:root+'/confirm',body:{setup_id:'voice-setup',allow_chat:false,voice_profile:'openai-codex:fixture'}});
+  assert.equal(voice,true);
+  await act(async()=>{intervalCallback?.();await flush();});
+  assert.equal(calls.length,1,'status polling cannot mint a call review');
+  await click('Review incoming call');
+  await click('Accept this call');
+  assert.deepEqual(calls[2],{path:root+'/voice-decision',body:{offer_id:'opaque-fixture',accept:true}});
+  assert.equal(tree.root.findAllByType('button').some(n=>n.children.includes('Accept this call')),false);
+  await click('Review incoming call');
+  await click('Decline this call');
+  assert.deepEqual(calls[4],{path:root+'/voice-decision',body:{offer_id:'opaque-fixture',accept:false}});
+  await click('Disable voice and forget consent');
+  assert.equal(voice,false);
+  assert.equal(tree.root.findAllByType('button').some(n=>n.children.includes('Review incoming call')),false);
+  await act(async()=>{tree.root.findByType('select').props.onChange({target:{value:'openai-codex:fixture'}});});
+  await click('Remember voice consent (restart required)');
+  assert.equal(voice,false);
+  assert.equal(voicePending,true);
+  assert.deepEqual(calls[calls.length-1],{path:root+'/voice-enable',body:{voice_profile:'openai-codex:fixture'}});
+  assert.equal(tree.root.findAllByType('button').some(n=>n.children.includes('Review incoming call')),false);
+  await click('Disable voice and forget consent');
+  assert.equal(voicePending,false);
+  assert.equal(voice,false);
+  assert.deepEqual([...stored.values()],['fixture-paired-device']);
+  await act(async()=>tree.unmount());
+});

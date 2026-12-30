@@ -89,6 +89,7 @@ impl ForegroundCredentialScope {
                 database_key: database_key.to_vec(),
                 chat_allowed: false,
                 grant_nonce: None,
+                voice_grant: None,
             },
             config_dir: self.config_dir.clone(),
         })

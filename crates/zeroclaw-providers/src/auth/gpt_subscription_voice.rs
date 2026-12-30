@@ -77,6 +77,7 @@ fn client() -> Result<Client> {
 pub struct GptSubscriptionExchange {
     auth: AuthService,
     profile: String,
+    expected_account: Option<[u8; 32]>,
 }
 impl GptSubscriptionExchange {
     pub fn new(auth: AuthService, profile: String) -> Result<Self> {
@@ -84,7 +85,28 @@ impl GptSubscriptionExchange {
             valid_profile_name(&profile),
             "Exact managed Codex profile required"
         );
-        Ok(Self { auth, profile })
+        Ok(Self {
+            auth,
+            profile,
+            expected_account: None,
+        })
+    }
+
+    /// Select the same enrolled account even if its local token is refreshed.
+    pub fn new_for_account(
+        auth: AuthService,
+        profile: String,
+        account_binding: [u8; 32],
+    ) -> Result<Self> {
+        let mut exchange = Self::new(auth, profile)?;
+        exchange.expected_account = Some(account_binding);
+        Ok(exchange)
+    }
+    /// Validate the existing local OAuth grant without connecting or exposing its ID/token.
+    pub async fn account_binding(auth: &AuthService, profile: &str) -> Result<[u8; 32]> {
+        let exchange = Self::new(auth.clone(), profile.to_owned())?;
+        let (account, _tokens) = exchange.verified_access(false).await?;
+        Ok(account_digest(&account))
     }
 
     pub async fn exchange(
@@ -97,6 +119,30 @@ impl GptSubscriptionExchange {
         let config = session(&offer, &instructions, voice.as_deref());
         stage("setup_valid", json!(config.is_ok()));
         let config = config?;
+        let (account, tokens) = self.verified_access(true).await?;
+        ensure!(
+            self.expected_account
+                .is_none_or(|expected| account_digest(&account) == expected),
+            "Selected GPT subscription account changed"
+        );
+        // The server decides authentication and entitlement. No raw error
+        // or bearer leaves this provider module.
+        let transport = client();
+        stage("transport_created", json!(transport.is_ok()));
+        exchange_at(
+            transport?,
+            Url::parse(ENDPOINT)?,
+            &tokens.access_token,
+            &account,
+            config,
+        )
+        .await
+    }
+
+    async fn verified_access(
+        &self,
+        require_fresh: bool,
+    ) -> Result<(String, Box<super::profiles::TokenSet>)> {
         // One explicitly named existing locally stored OAuth access token.
         // No refresh, external credential reference, CLI credential-file access
         // or fallback. The caller has locally confirmed the selected account.
@@ -151,7 +197,7 @@ impl GptSubscriptionExchange {
             }),
         );
         ensure!(
-            identity_matches && stored_fresh && jwt_fresh,
+            identity_matches && (!require_fresh || (stored_fresh && jwt_fresh)),
             "GPT subscription account identity or expiry unverified"
         );
         let bearer_type = tokens
@@ -170,19 +216,16 @@ impl GptSubscriptionExchange {
             bearer_type && scope_allowed,
             "Selected profile has an incompatible authorization grant"
         );
-        // The server decides authentication and entitlement. No raw error
-        // or bearer leaves this provider module.
-        let transport = client();
-        stage("transport_created", json!(transport.is_ok()));
-        exchange_at(
-            transport?,
-            Url::parse(ENDPOINT)?,
-            &tokens.access_token,
-            &account,
-            config,
-        )
-        .await
+        Ok((account, tokens))
     }
+}
+
+fn account_digest(account: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"zeroclaw:gpt-voice-account/v1\0");
+    digest.update(account.as_bytes());
+    digest.finalize().into()
 }
 
 fn session(offer: &str, instructions: &str, voice: Option<&str>) -> Result<Value> {
@@ -297,6 +340,107 @@ mod tests {
     fn gpt_subscription_transport_builder_error_class_is_static() {
         let error = client().unwrap().get("not a URL").build().unwrap_err();
         assert_eq!(request_error_class(&error), "builder");
+    }
+
+    #[tokio::test]
+    async fn gpt_subscription_account_binding_allows_refresh_but_denies_replacement_before_request()
+    {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let temp = tempfile::tempdir().unwrap();
+        let auth = AuthService::new(temp.path(), true);
+        let tokens = |account: &str, seconds: i64| {
+            let expiry = Utc::now() + chrono::Duration::seconds(seconds);
+            let claim = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&json!({"chatgpt_account_id":account,"exp":expiry.timestamp()}))
+                    .unwrap(),
+            );
+            super::super::profiles::TokenSet {
+                access_token: format!("fixture.{claim}.fixture"),
+                refresh_token: None,
+                id_token: None,
+                expires_at: Some(expiry),
+                token_type: Some("Bearer".into()),
+                scope: None,
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+            }
+        };
+        auth.store_openai_tokens(
+            "fixture",
+            tokens("account-a", 120),
+            Some("account-a".into()),
+            false,
+        )
+        .await
+        .unwrap();
+        let profile = "openai-codex:fixture";
+        let binding = GptSubscriptionExchange::account_binding(&auth, profile)
+            .await
+            .unwrap();
+        auth.store_openai_tokens(
+            "fixture",
+            tokens("account-a", -60),
+            Some("account-a".into()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            GptSubscriptionExchange::account_binding(&auth, profile)
+                .await
+                .unwrap(),
+            binding
+        );
+        let expired =
+            GptSubscriptionExchange::new_for_account(auth.clone(), profile.into(), binding)
+                .unwrap();
+        assert_eq!(
+            expired
+                .exchange("v=0\r\n".into(), "fixture".into(), None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "GPT subscription account identity or expiry unverified"
+        );
+        auth.store_openai_tokens(
+            "fixture",
+            tokens("account-a", 180),
+            Some("account-a".into()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            GptSubscriptionExchange::account_binding(&auth, profile)
+                .await
+                .unwrap(),
+            binding
+        );
+        auth.store_openai_tokens(
+            "fixture",
+            tokens("account-b", 180),
+            Some("account-b".into()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            GptSubscriptionExchange::account_binding(&auth, profile)
+                .await
+                .unwrap(),
+            binding
+        );
+        let exchange =
+            GptSubscriptionExchange::new_for_account(auth, profile.into(), binding).unwrap();
+        assert_eq!(
+            exchange
+                .exchange("v=0\r\n".into(), "fixture".into(), None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "Selected GPT subscription account changed"
+        );
     }
 
     #[test]
