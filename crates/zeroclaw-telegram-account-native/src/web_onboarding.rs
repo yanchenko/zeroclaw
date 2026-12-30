@@ -1383,6 +1383,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn published_scope_changes_cancel_pending_qr_without_status_poll() {
+        let (_dir, cfg) = fixture();
+        let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+        let (mut draft, _tx) = draft(&cfg);
+        let cancel = draft.cancel.clone();
+        let (_qr_tx, qr) = watch::channel(Some(vec!["010".to_string()]));
+        draft.qr = Some(qr);
+        draft.config_revision = Some(live.published_revision());
+        let controller = WebAccountController::default();
+        {
+            let mut state = controller.0.lock().await;
+            state.native_claimed = true;
+            state.phase = "connecting";
+            state.draft = Some(draft);
+        }
+        let watcher = tokio::spawn(controller.clone().watch_draft(
+            live.handle(), "setup-fixture".into(), cancel.clone(), live.published_revision(),
+        ));
+        let own = controller.status(&live.handle(), "shared-operator").await;
+        assert!(own.qr_matrix.is_some());
+        let mut changed = cfg;
+        changed.agents.get_mut("agent").unwrap().enabled = false;
+        live.publish(live.next_revision().unwrap(), changed).unwrap();
+        // No status/answer/confirm call drives cancellation.
+        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled()).await.unwrap();
+        watcher.await.unwrap();
+        let status = controller.status(&live.handle(), "shared-operator").await;
+        assert_eq!(status.phase, "restart_required");
+        assert!(status.qr_matrix.is_none() && status.prompt.is_none() && status.candidate.is_none());
+    }
+
+    #[tokio::test]
+    async fn generation_close_retires_unconfirmed_draft_but_preserves_confirmed_handoff() {
+        for confirmed in [false, true] {
+            let (_dir, cfg) = fixture();
+            let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+            let (mut draft, _tx) = draft(&cfg);
+            let cancel = draft.cancel.clone();
+            let scope = draft.record.as_ref().unwrap().scope.clone();
+            draft.config_revision = Some(live.published_revision());
+            if confirmed {
+                draft.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(scope.enrollment()));
+            }
+            let controller = WebAccountController::default();
+            {
+                let mut state = controller.0.lock().await;
+                state.native_claimed = true;
+                state.phase = if confirmed { "confirm_owner" } else { "connecting" };
+                state.draft = Some(draft);
+            }
+            let watcher = tokio::spawn(controller.clone().watch_draft(
+                live.handle(), "setup-fixture".into(), cancel.clone(), live.published_revision(),
+            ));
+            let committed = if confirmed {
+                controller.confirm(&cfg, "shared-operator", "setup-fixture", false).await.unwrap();
+                let config = committed_config(&cfg, &scope);
+                live.publish(live.next_revision().unwrap(), config.clone()).unwrap();
+                Some(config)
+            } else { None };
+            drop(live);
+            tokio::time::timeout(Duration::from_secs(2), watcher).await.unwrap().unwrap();
+            if let Some(committed) = committed {
+                assert!(!cancel.is_cancelled());
+                assert!(controller.has_claim_candidate(&committed).await);
+            } else {
+                assert!(cancel.is_cancelled());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn pending_credentials_cannot_resume_under_changed_operator_or_provider() {
         let (_dir, cfg) = fixture();
         let plan = plan(&cfg, "private", "agent").unwrap();
