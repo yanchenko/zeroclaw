@@ -888,8 +888,11 @@ mod tests {
                 Some(reason)
             );
         }
-        // Existing explicit cross-delivery from a non-Telegram turn remains.
-        let ctx = test_ctx(&observer, &pacing, &tx);
+        // Existing explicit cross-delivery from a direct/headless agent turn remains.
+        let ctx = TurnCtx {
+            channel_name: "agent",
+            ..test_ctx(&observer, &pacing, &tx)
+        };
         let prepared = prepare_tool_calls(
             &ctx,
             &tools,
