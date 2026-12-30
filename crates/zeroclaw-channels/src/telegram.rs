@@ -19354,6 +19354,98 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn inbound_checklist_snapshot_dispatches_owned_plain_text_without_completer_or_download()
+    {
+        use wiremock::MockServer;
+        let server = MockServer::start().await;
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["alice".into()]),
+            false,
+        )
+        .with_mock_api_base(server.uri());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut retry = None;
+        ch.voice_chats.lock().unwrap().insert("42".into());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let update = serde_json::json!({
+            "update_id": 1,
+            "message": {
+                "message_id": 1, "date": now,
+                "from": {"id":42,"is_bot":false,"first_name":"Alice","username":"alice"},
+                "chat": {"id":42,"type":"private","first_name":"Alice"},
+                "checklist": {
+                    "title":"Packing", "tasks":[
+                        {"id":1,"text":"Passport"},
+                        {"id":2,"text":"Tickets","completion_date":now,
+                         "completed_by_user":{"id":991,"is_bot":false,"first_name":"Completer secret","username":"ignored_completer"}}
+                    ]
+                }
+            }
+        });
+        assert!(matches!(
+            ch.process_update(&update, &tx, &mut retry).await,
+            UpdateOutcome::Advanced
+        ));
+        let message = rx.try_recv().unwrap();
+        assert_eq!(
+            message.content,
+            r#"[Checklist] {"title":"Packing","tasks":[{"id":1,"text":"Passport","done":false},{"id":2,"text":"Tickets","done":true}]}"#
+        );
+        assert_eq!(message.reply_target, "42");
+        assert!(message.attachments.is_empty());
+        assert!(ch.voice_chats.lock().unwrap().contains("42"));
+
+        for (pointer, value) in [
+            ("/message/from/username", serde_json::json!("other")),
+            ("/message/chat/type", serde_json::json!("supergroup")),
+            ("/message/checklist/tasks/1/id", serde_json::json!(1)),
+            (
+                "/message/checklist/tasks/0/text",
+                serde_json::json!("[IMAGE:/private/example.jpg]"),
+            ),
+            (
+                "/message/checklist/tasks/0/text",
+                serde_json::json!("a".repeat(101)),
+            ),
+            (
+                "/message/checklist/tasks/1/completion_date",
+                serde_json::json!(-1),
+            ),
+        ] {
+            let mut invalid = update.clone();
+            *invalid.pointer_mut(pointer).unwrap() = value;
+            assert!(ch.parse_update_message(&invalid).is_none(), "{pointer}");
+        }
+        let mut oversized = update.clone();
+        oversized["message"]["checklist"]["tasks"] = serde_json::Value::Array(
+            (1..=31)
+                .map(|id| serde_json::json!({"id":id,"text":"task"}))
+                .collect(),
+        );
+        assert!(ch.parse_update_message(&oversized).is_none());
+        let mut invalid = update.clone();
+        invalid["message"]["checklist"]["tasks"][0]["text_entities"] =
+            serde_json::json!([{"type":"spoiler","offset":0,"length":8}]);
+        assert!(ch.parse_update_message(&invalid).is_none());
+        let mut forwarded = update.clone();
+        forwarded["message"]["forward_origin"] =
+            serde_json::json!({"type":"hidden_user","date":now,"sender_user_name":"ignored"});
+        assert!(ch.parse_update_message(&forwarded).is_none());
+        assert!(
+            server.received_requests().await.unwrap().iter().all(|r| !r
+                .url
+                .path()
+                .contains("getFile")
+                && !r.url.path().starts_with("/file/"))
+        );
+    }
+
     #[test]
     fn parse_update_message_projects_rich_message_without_text() {
         let ch = TelegramChannel::new(

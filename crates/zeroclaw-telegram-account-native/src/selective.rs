@@ -637,6 +637,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn owner_checklist_snapshot_uses_exact_receipt_and_discards_completion_identity() {
+        use zeroclaw_api::channel::Channel;
+        let actor = Actor::open().await;
+        let channel = actor.channel.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listener_channel = channel.clone();
+        let listener = ::zeroclaw_spawn::spawn!(async move { listener_channel.listen(tx).await });
+        let epoch = actor.epoch;
+        let (receipt, update) = std::thread::spawn(move || {
+            let mut raw = raw_fixture(now());
+            raw["message"]["content"] = serde_json::json!({
+                "@type":"messageChecklist",
+                "list":{"@type":"checklist",
+                    "title":{"@type":"formattedText","text":"Packing","entities":[]},
+                    "tasks":[
+                        {"@type":"checklistTask","id":1,"text":{"@type":"formattedText","text":"Passport","entities":[]},"completed_by":null,"completion_date":0},
+                        {"@type":"checklistTask","id":2,"text":{"@type":"formattedText","text":"Tickets","entities":[]},"completed_by":{"@type":"messageSenderUser","user_id":991},"completion_date":1730000001}
+                    ],
+                    "others_can_add_tasks":false,"can_add_tasks":false,"others_can_mark_tasks_as_done":true,"can_mark_tasks_as_done":false
+                }
+            });
+            let mut wrong = raw.clone();
+            wrong["message"]["chat_id"] = 43.into();
+            let wire = wrong.to_string();
+            let source = RawFixture { wire:&wire, body_calls:Cell::new(0) };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            assert!(capture_actor_text(&source, &channel, window, now()).is_err());
+            assert_eq!(source.body_calls.get(),0);
+            let mut malformed = raw.clone();
+            malformed["message"]["content"]["list"]["tasks"][1]["id"] = 1.into();
+            let wire = malformed.to_string();
+            let source = RawFixture { wire:&wire, body_calls:Cell::new(0) };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            assert!(capture_actor_text(&source, &channel, window, now()).is_err());
+            assert_eq!(source.body_calls.get(),1);
+            let wire = raw.to_string();
+            let source = RawFixture { wire:&wire, body_calls:Cell::new(0) };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            let captured = capture_actor_text(&source, &channel, window, now()).unwrap();
+            assert_eq!(source.body_calls.get(),1);
+            captured
+        }).join().unwrap();
+        actor
+            .channel
+            .submit_selective_text(receipt, update)
+            .await
+            .unwrap();
+        let message = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            message.content,
+            r#"[Checklist] {"title":"Packing","tasks":[{"id":1,"text":"Passport","done":false},{"id":2,"text":"Tickets","done":true}]}"#
+        );
+        assert_eq!(message.reply_target, "42");
+        assert!(message.attachments.is_empty());
+        assert!(actor.channel.admit_inbound(&message).await.unwrap());
+        actor.channel.close().await.unwrap();
+        listener.abort();
+    }
+
+    #[tokio::test]
     async fn actual_actor_capture_precedes_body_and_revoked_window_never_decodes() {
         let actor = Actor::open().await;
         let channel = actor.channel.clone();
