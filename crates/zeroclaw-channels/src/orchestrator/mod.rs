@@ -57008,6 +57008,383 @@ api_key = "other-key"
         );
     }
 
+    #[derive(Default)]
+    struct FinalAttachmentReceiptChannel {
+        admitted: std::sync::atomic::AtomicBool,
+        bound: std::sync::atomic::AtomicBool,
+        revoked: std::sync::atomic::AtomicBool,
+        generic: AtomicUsize,
+        immediate: tokio::sync::Mutex<Vec<SendMessage>>,
+        confirms_immediate: bool,
+        finals: tokio::sync::Mutex<Vec<SendMessage>>,
+        drafts: bool,
+        non_individual: bool,
+    }
+
+    impl FinalAttachmentReceiptChannel {
+        fn exact(msg: &ChannelMessage) -> bool {
+            msg.id == "bound"
+                && msg.sender == "owner"
+                && msg.reply_target == "owner"
+                && msg.channel == "fixture_final"
+                && msg.channel_alias.as_deref() == Some("test")
+        }
+    }
+
+    impl zeroclaw_api::attribution::Attributable for FinalAttachmentReceiptChannel {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Channel(
+                zeroclaw_api::attribution::ChannelKind::Webhook,
+            )
+        }
+        fn alias(&self) -> &str {
+            "test"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Channel for FinalAttachmentReceiptChannel {
+        fn name(&self) -> &str {
+            "fixture_final"
+        }
+        fn requires_individual_ingress(&self) -> bool {
+            !self.non_individual
+        }
+        async fn admit_inbound(&self, msg: &ChannelMessage) -> anyhow::Result<bool> {
+            Ok(Self::exact(msg) && !self.admitted.swap(true, Ordering::SeqCst))
+        }
+        async fn inbound_authority_current(&self, msg: &ChannelMessage) -> anyhow::Result<bool> {
+            Ok(Self::exact(msg)
+                && self.admitted.load(Ordering::SeqCst)
+                && !self.revoked.load(Ordering::SeqCst))
+        }
+        async fn inbound_runtime_bound(
+            &self,
+            msg: &ChannelMessage,
+            _agent: &str,
+            _history: &str,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(self.inbound_authority_current(msg).await?);
+            self.bound.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn inbound_returned(&self, msg: &ChannelMessage) -> anyhow::Result<()> {
+            anyhow::ensure!(Self::exact(msg));
+            self.bound.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        fn supports_draft_updates(&self) -> bool {
+            self.drafts
+        }
+        async fn final_reply_attachment_readiness(
+            &self,
+            recipient: &str,
+            receipt: &str,
+        ) -> zeroclaw_api::channel::ConversationCapabilityReadiness {
+            use zeroclaw_api::channel::ConversationCapabilityReadiness::{Available, Blocked};
+            if recipient == "owner"
+                && receipt == "bound"
+                && (self.non_individual || self.bound.load(Ordering::SeqCst))
+                && !self.revoked.load(Ordering::SeqCst)
+            {
+                Available
+            } else {
+                Blocked
+            }
+        }
+        async fn send(&self, _message: &SendMessage) -> anyhow::Result<()> {
+            self.generic.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("fixture has no generic outbound authority")
+        }
+        async fn send_with_delivery(
+            &self,
+            message: &SendMessage,
+        ) -> anyhow::Result<zeroclaw_api::channel::SendDelivery> {
+            if !self.confirms_immediate {
+                self.send(message).await?;
+                return Ok(zeroclaw_api::channel::SendDelivery::Unconfirmed);
+            }
+            anyhow::ensure!(message.recipient == "owner" && message.attachments.is_empty());
+            self.immediate.lock().await.push(message.clone());
+            Ok(zeroclaw_api::channel::SendDelivery::Text)
+        }
+        async fn send_final(&self, message: &SendMessage) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                message.recipient == "owner" && message.in_reply_to.as_deref() == Some("bound")
+            );
+            if !message.attachments.is_empty() {
+                anyhow::ensure!(
+                    self.final_reply_attachment_readiness("owner", "bound")
+                        .await
+                        == zeroclaw_api::channel::ConversationCapabilityReadiness::Available
+                );
+            }
+            self.finals.lock().await.push(message.clone());
+            Ok(())
+        }
+        async fn listen(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FinalAttachmentModel {
+        calls: AtomicUsize,
+        staged: std::sync::atomic::AtomicBool,
+        channel: Arc<FinalAttachmentReceiptChannel>,
+        groups: Arc<
+            parking_lot::RwLock<HashMap<String, zeroclaw_config::multi_agent::PeerGroupConfig>>,
+        >,
+        cancel: CancellationToken,
+        mode: &'static str,
+    }
+    impl zeroclaw_api::attribution::Attributable for FinalAttachmentModel {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            DummyModelProvider.role()
+        }
+        fn alias(&self) -> &str {
+            "final-attachment-fixture"
+        }
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for FinalAttachmentModel {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("REPLY".into())
+        }
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+        async fn chat(
+            &self,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+            {
+                return verdict;
+            }
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let has_immediate = matches!(self.mode, "immediate_then_stage" | "immediate_only");
+            if has_immediate && call == 0 {
+                return Ok(zeroclaw_providers::ChatResponse {
+                    text: None,
+                    tool_calls: vec![zeroclaw_providers::ToolCall {
+                        id: "immediate-text".into(),
+                        name: "send_via".into(),
+                        arguments:
+                            r#"{"target":"mail","body":"final document reply","modality":"text"}"#
+                                .into(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: None,
+                });
+            }
+            if (!has_immediate && call == 0) || (self.mode == "immediate_then_stage" && call == 1) {
+                return Ok(zeroclaw_providers::ChatResponse {
+                    text: None,
+                    tool_calls: vec![zeroclaw_providers::ToolCall {
+                        id: "stage-file".into(),
+                        name: "send_via".into(),
+                        arguments: r#"{"target":"mail","attachments":["file.txt"]}"#.into(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: None,
+                });
+            }
+            self.staged.store(
+                request
+                    .messages
+                    .iter()
+                    .any(|msg| msg.role == "tool" && msg.content.contains("staged")),
+                Ordering::SeqCst,
+            );
+            match self.mode {
+                "revoke" => self.channel.revoked.store(true, Ordering::SeqCst),
+                "policy" => {
+                    self.groups
+                        .write()
+                        .get_mut("mail")
+                        .unwrap()
+                        .attachments_enabled = false
+                }
+                "cancel" => self.cancel.cancel(),
+                _ => {}
+            }
+            Ok(zeroclaw_providers::ChatResponse {
+                text: Some(
+                    if self.mode == "quiet" {
+                        "NO_REPLY"
+                    } else {
+                        "final document reply"
+                    }
+                    .into(),
+                ),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+
+    #[test]
+    fn actual_dispatcher_consumes_staged_attachment_only_in_exact_final_reply() {
+        run_channel_dispatch_test(|| async {
+            use zeroclaw_config::multi_agent::{
+                AgentAlias, OutputModality, PeerGroupConfig, PeerUsername,
+            };
+            for mode in [
+                "success",
+                "quiet",
+                "revoke",
+                "policy",
+                "cancel",
+                "draft",
+                "hook",
+                "non_individual",
+                // The fixture is an opt-in channel implementing both public
+                // delivery contracts, not a claim that the native adapter
+                // itself supports generic immediate sends.
+                "immediate_then_stage",
+                "immediate_only",
+            ] {
+                let workspace = tempfile::tempdir().unwrap();
+                let bytes = b"fixture attachment";
+                std::fs::write(workspace.path().join("file.txt"), bytes).unwrap();
+                let fixture = Arc::new(FinalAttachmentReceiptChannel {
+                    drafts: mode == "draft",
+                    non_individual: mode == "non_individual",
+                    confirms_immediate: matches!(mode, "immediate_then_stage" | "immediate_only"),
+                    ..Default::default()
+                });
+                let channel: Arc<dyn Channel> = fixture.clone();
+                let key = "fixture_final.test".to_string();
+                let groups = Arc::new(parking_lot::RwLock::new(HashMap::from([(
+                    "mail".into(),
+                    PeerGroupConfig {
+                        channel: key.clone().into(),
+                        agents: vec![AgentAlias::new("test-agent")],
+                        external_peers: vec![PeerUsername::new("owner")],
+                        output_modality: OutputModality::Text,
+                        attachments_enabled: true,
+                        ..Default::default()
+                    },
+                )])));
+                let security = Arc::new(SecurityPolicy {
+                    workspace_dir: workspace.path().to_path_buf(),
+                    autonomy: AutonomyLevel::Full,
+                    ..Default::default()
+                });
+                let send_via = tools::SendViaTool::new(
+                    security.clone(),
+                    Arc::new(parking_lot::RwLock::new(HashMap::from([(
+                        key.clone(),
+                        channel.clone(),
+                    )]))),
+                    {
+                        let groups = groups.clone();
+                        Arc::new(move || groups.read().clone())
+                    },
+                );
+                let cancel = CancellationToken::new();
+                let provider = Arc::new(FinalAttachmentModel {
+                    calls: AtomicUsize::new(0),
+                    staged: Default::default(),
+                    channel: fixture.clone(),
+                    groups,
+                    cancel: cancel.clone(),
+                    mode,
+                });
+                let hooks = if mode == "hook" {
+                    let mut runner = zeroclaw_runtime::hooks::HookRunner::new();
+                    runner.register(Box::new(TriggerInjectingHook));
+                    Some(Arc::new(runner))
+                } else {
+                    None
+                };
+                let mut ctx = test_runtime_ctx_with_observer_and_tools(
+                    channel.clone(),
+                    provider.clone(),
+                    Config::default(),
+                    Default::default(),
+                    "test-provider",
+                    hooks,
+                    Arc::new(NoopObserver),
+                    vec![Box::new(send_via)],
+                );
+                let inner = Arc::get_mut(&mut ctx).unwrap();
+                inner.channels_by_name = Arc::new(HashMap::from([(key.clone(), channel)]));
+                inner.security = security;
+                inner.show_tool_calls = false;
+                let agent = ctx.agent_alias.to_string();
+                let router = AgentRouter::multi(
+                    HashMap::from([(agent.clone(), ctx)]),
+                    HashMap::from([(key, agent)]),
+                    None,
+                    None,
+                    None,
+                );
+                let mut msg = ChannelMessage::new(
+                    "bound",
+                    "owner",
+                    "owner",
+                    "send my file",
+                    "fixture_final",
+                    1,
+                );
+                msg.channel_alias = Some("test".into());
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                tx.send(msg).await.unwrap();
+                drop(tx);
+                run_message_dispatch_loop_until_cancelled(rx, router, 1, cancel).await;
+                assert_eq!(fixture.generic.load(Ordering::SeqCst), 0, "{mode}");
+                let finals = fixture.finals.lock().await;
+                assert_eq!(
+                    provider.staged.load(Ordering::SeqCst),
+                    !matches!(mode, "draft" | "hook" | "non_individual" | "immediate_only"),
+                    "{mode}"
+                );
+                let immediate = fixture.immediate.lock().await;
+                if matches!(mode, "immediate_then_stage" | "immediate_only") {
+                    assert_eq!(immediate.len(), 1, "{mode}");
+                    assert_eq!(immediate[0].content, "final document reply");
+                    assert_eq!(immediate[0].in_reply_to.as_deref(), Some("bound"));
+                } else {
+                    assert!(immediate.is_empty(), "{mode}");
+                }
+                if matches!(mode, "success" | "immediate_then_stage") {
+                    assert_eq!(finals.len(), 1);
+                    assert_eq!(finals[0].attachments.len(), 1);
+                    assert_eq!(finals[0].attachments[0].data, bytes);
+                    assert!(!finals[0].inline_attachments && finals[0].suppress_voice);
+                    if mode == "immediate_then_stage" {
+                        assert_eq!(finals[0].content, immediate[0].content);
+                        assert_eq!(finals[0].in_reply_to, immediate[0].in_reply_to);
+                        assert_eq!(finals[0].references, immediate[0].references);
+                    }
+                } else if mode == "immediate_only" {
+                    assert!(finals.is_empty(), "ordinary duplicate must be suppressed");
+                } else if matches!(mode, "draft" | "hook" | "non_individual") {
+                    assert_eq!(finals.len(), 1, "{mode}");
+                    assert!(finals[0].attachments.is_empty());
+                } else {
+                    assert!(finals.is_empty(), "{mode}: no text fallback");
+                }
+            }
+        });
+    }
+
     struct SendViaTextRoutingProvider;
 
     fn send_via_text_tool_call() -> String {
