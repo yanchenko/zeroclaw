@@ -14679,6 +14679,7 @@ dependencies = [
  "lapin",
  "lettre",
  "libc",
+ "log",
  "lru 0.18.4",
  "mail-parser",
  "matrix-sdk",
@@ -14723,6 +14724,8 @@ dependencies = [
  "tokio-websockets",
  "tokio-xmpp",
  "toml 1.1.2+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
  "url",
  "urlencoding",
  "uuid",
@@ -14949,8 +14952,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tokio-util",
  "tokio-tungstenite 0.29.0",
+ "tokio-util",
  "tracing",
 ]
 

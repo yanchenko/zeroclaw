@@ -1,29 +1,38 @@
-//! Grok Voice socket actor over an already supplied transport.
-//! No credential acquisition or network dial; the unique transport owner
-//! must eventually supply a verified playback consumption receipt. This
-//! private checkpoint is not registered as a provider or channel. Production
-//! integration also requires a 64-bit target until the WebSocket codec checks
-//! extended lengths before narrowing on 32-bit hosts.
+//! Fixed-host Grok subscription transport; explicit existing local OAuth only.
+//! No automatic fallback or retry. Requires actual tracked media ownership.
+#[cfg(test)]
+mod guarded_tls;
 mod owned;
 use super::grok_live_contract::{Event, Fault, GrokContract};
 use super::websocket_upgrade_guard::BoundedUpgradeIo;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::net::TcpStream;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{mpsc, oneshot},
     time::{Instant, timeout_at},
 };
+use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_util::sync::CancellationToken;
 use tokio_websockets::{ClientBuilder, Limits, Message, WebSocketStream};
+use zeroclaw_providers::auth::AuthService;
 
+const HOST: &str = "api.grok.com";
+const MINT: &str = "https://api.grok.com/v1/realtime/client_secrets";
+const MAX_GRANT: usize = 8192;
 const WS: &str = "wss://api.grok.com/v1/realtime?model=grok-voice-3.0";
 const MAX_WIRE: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GrokFault {
+    MissingSubscriptionProfile,
+    EntitlementRefused,
+    GrantRejected,
+    ProxyRequired,
     Protocol,
     Limit,
     Closed,
@@ -32,6 +41,124 @@ enum GrokFault {
     Transport,
 }
 type Result<T> = std::result::Result<T, GrokFault>;
+
+fn bearer(token: &str) -> Result<HeaderValue> {
+    if token.is_empty() || token.len() > 4096 || token.bytes().any(|b| !(0x21..=0x7e).contains(&b))
+    {
+        return Err(GrokFault::GrantRejected);
+    }
+    let mut header =
+        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| GrokFault::GrantRejected)?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+fn grant_payload(bytes: &[u8], now: u64) -> Result<HeaderValue> {
+    if bytes.len() > MAX_GRANT {
+        return Err(GrokFault::Limit);
+    }
+    let value =
+        super::voice_wire_json::parse_unique(bytes).map_err(|_| GrokFault::GrantRejected)?;
+    if value.get("client_secret").is_some()
+        && (value.get("value").is_some() || value.get("expires_at").is_some())
+    {
+        return Err(GrokFault::GrantRejected);
+    }
+    let nested = value.get("client_secret").unwrap_or(&value);
+    let token = nested
+        .get("value")
+        .and_then(Value::as_str)
+        .ok_or(GrokFault::GrantRejected)?;
+    let expiry = nested
+        .get("expires_at")
+        .and_then(Value::as_u64)
+        .ok_or(GrokFault::GrantRejected)?;
+    if expiry <= now || expiry > now.saturating_add(300) {
+        return Err(GrokFault::GrantRejected);
+    }
+    bearer(token)
+}
+
+async fn mint_subscription(
+    auth: &AuthService,
+    profile: &str,
+    deadline: Instant,
+) -> Result<HeaderValue> {
+    // Exact provider-qualified profile only, never use an API key or active/default fallback.
+    if !profile.strip_prefix("xai:").is_some_and(|name| {
+        !name.is_empty()
+            && name.len() <= 128
+            && !name.contains(':')
+            && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+    }) {
+        return Err(GrokFault::MissingSubscriptionProfile);
+    }
+    let token = auth
+        .get_xai_voice_oauth_access_only(profile)
+        .await
+        .map_err(|_| GrokFault::MissingSubscriptionProfile)?
+        .ok_or(GrokFault::MissingSubscriptionProfile)?;
+    // Refresh/re-enrolment happens only through the existing managed auth
+    // entry point; never retry mint after an entitlement denial.
+    if token.expires_at.is_none()
+        || token.is_expiring_within(Duration::from_secs(30))
+        || token
+            .token_type
+            .as_deref()
+            .is_some_and(|kind| !kind.eq_ignore_ascii_case("Bearer"))
+        || !token
+            .scope
+            .as_deref()
+            .is_some_and(|s| s.split_whitespace().any(|x| x == "api:access"))
+    {
+        return Err(GrokFault::MissingSubscriptionProfile);
+    }
+    let credential = bearer(&token.access_token)?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| GrokFault::Transport)?;
+    let response = timeout_at(
+        deadline,
+        client
+            .post(MINT)
+            .header(AUTHORIZATION, credential)
+            .json(&json!({"expires_after":{"seconds":300}}))
+            .send(),
+    )
+    .await
+    .map_err(|_| GrokFault::Timeout)?
+    .map_err(|_| GrokFault::Transport)?;
+    if matches!(response.status().as_u16(), 401 | 403 | 429) {
+        return Err(GrokFault::EntitlementRefused);
+    }
+    if !response.status().is_success() {
+        return Err(GrokFault::GrantRejected);
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_GRANT as u64)
+    {
+        return Err(GrokFault::Limit);
+    }
+    let (body, truncated) = timeout_at(
+        deadline,
+        crate::util::read_response_body_capped(response, MAX_GRANT as u64),
+    )
+    .await
+    .map_err(|_| GrokFault::Timeout)?
+    .map_err(|_| GrokFault::Transport)?;
+    if truncated {
+        return Err(GrokFault::Limit);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| GrokFault::GrantRejected)?
+        .as_secs();
+    grant_payload(&body, now)
+}
 
 // Only a single owner drives this socket; external caller's reservation and
 // cancellation are required before offering any operation to the provider.
@@ -56,6 +183,46 @@ enum GrokEvent {
     EndSession {
         call_id: String,
     },
+}
+
+impl GrokSession<TlsStream<TcpStream>> {
+    /// Deliberate subscription-only connection. Current provider docs describe
+    /// API-key-backed mint; existing Hermes demonstrates an OAuth path, but
+    /// this profile's entitlement and billing have not been verified live.
+    /// The trusted transport owner must explicitly select this capability.
+    async fn connect_subscription(
+        auth: &AuthService,
+        profile: &str,
+        generation: u64,
+        instructions: &str,
+        stop: CancellationToken,
+        deadline: Instant,
+    ) -> Result<Self> {
+        if generation == 0 || stop.is_cancelled() || Instant::now() >= deadline {
+            return Err(GrokFault::Closed);
+        }
+        if zeroclaw_config::schema::websocket_requires_proxy("channel.speech_to_speech", WS)
+            || zeroclaw_config::schema::websocket_requires_proxy("model_provider.xai", WS)
+        {
+            return Err(GrokFault::ProxyRequired);
+        }
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err(GrokFault::Closed),
+            result = timeout_at(deadline, async {
+                let authorization = mint_subscription(auth, profile, deadline).await?;
+                let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                    .with_safe_default_protocol_versions().map_err(|_| GrokFault::Transport)?
+                    .with_root_certificates(roots).with_no_client_auth();
+                let tcp = TcpStream::connect((HOST, 443)).await.map_err(|_| GrokFault::Transport)?;
+                let tls = TlsConnector::from(Arc::new(config)).connect(
+                    rustls::pki_types::ServerName::try_from(HOST).map_err(|_| GrokFault::Transport)?, tcp
+                ).await.map_err(|_| GrokFault::Transport)?;
+                Self::handshake(tls, authorization, generation, instructions, stop.clone(), deadline).await
+            }) => result.map_err(|_| GrokFault::Timeout)?,
+        }
+    }
 }
 
 fn protocol_fault(fault: Fault) -> GrokFault {
@@ -512,6 +679,7 @@ struct GrokHandle {
     events: mpsc::Receiver<GrokEvent>,
 }
 impl GrokHandle {
+    #[cfg(test)]
     async fn send_pcm(&self, samples: [i16; 320], deadline: Instant) -> Result<()> {
         self.control.send_pcm(samples, deadline).await
     }
@@ -552,6 +720,7 @@ impl<S> Drop for GrokSession<S> {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn registered_grok_loopback(
     broker: &crate::speech_to_speech::SpeechToSpeechChannel,
     media: crate::speech_to_speech::media::AdmittedCallMedia,
@@ -576,9 +745,156 @@ pub(crate) async fn registered_grok_loopback(
         .await
 }
 
+/// Connect one explicitly selected subscription profile through the existing
+/// owned broker. Only a trusted transport with tracked native consumption
+/// can invoke this; no route or credentials are acquired before admission.
+pub async fn run_registered_subscription(
+    broker: &crate::speech_to_speech::SpeechToSpeechChannel,
+    media: crate::speech_to_speech::media::AdmittedCallMedia,
+    auth: &AuthService,
+    profile: &str,
+    generation: u64,
+    instructions: &str,
+    deadline: std::time::Instant,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(media.is_tracked(), "Grok requires tracked playback");
+    anyhow::ensure!(
+        generation != 0
+            && std::time::Instant::now() < deadline
+            && deadline.saturating_duration_since(std::time::Instant::now())
+                <= Duration::from_secs(15 * 60),
+        "Grok call deadline invalid"
+    );
+    broker
+        .run_registered_owned_provider(media, move |stop| async move {
+            let session = GrokSession::connect_subscription(
+                auth,
+                profile,
+                generation,
+                instructions,
+                stop,
+                deadline.into(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::Error::msg(format!("Grok subscription connection unavailable: {e:?}"))
+            })?;
+            session.into_owned(deadline).map_err(|e| {
+                anyhow::Error::msg(format!("Grok subscription attachment unavailable: {e:?}"))
+            })
+        })
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn grok_registered_connection_refuses_untracked_or_expired_media_before_auth() {
+        use crate::speech_to_speech::{
+            SpeechToSpeechChannel,
+            media::{admitted_call_media, admitted_tracked_call_media},
+        };
+        let broker = SpeechToSpeechChannel::new_owned("grok-gate", "owner").unwrap();
+        let owner = CancellationToken::new();
+        let temp = tempfile::tempdir().unwrap();
+        let auth = AuthService::new(temp.path(), false);
+        let (_endpoint, media) = admitted_call_media("grok-gate", &owner).unwrap();
+        let error = run_registered_subscription(
+            &broker,
+            media,
+            &auth,
+            "xai:absent",
+            1,
+            "",
+            std::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Grok requires tracked playback");
+        let (_endpoint, media) = admitted_tracked_call_media("grok-gate", &owner).unwrap();
+        let error = run_registered_subscription(
+            &broker,
+            media,
+            &auth,
+            "xai:absent",
+            2,
+            "",
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Grok call deadline invalid");
+    }
+
+    #[test]
+    fn grok_subscription_grant_rejects_ambiguous_expired_or_oversized() {
+        assert!(
+            grant_payload(br#"{"value":"sample","expires_at":110}"#, 100)
+                .unwrap()
+                .is_sensitive()
+        );
+        for raw in [
+            br#"{"value":"sample","expires_at":100}"#.as_slice(),
+            br#"{"value":"sample","expires_at":401}"#,
+            br#"{"value":"sample","value":"other","expires_at":110}"#,
+            br#"{"value":"sample\r\n","expires_at":110}"#,
+        ] {
+            assert!(grant_payload(raw, 100).is_err());
+        }
+        assert!(grant_payload(&vec![0; MAX_GRANT + 1], 100).is_err());
+    }
+    #[tokio::test]
+    async fn grok_subscription_profile_is_exact_local_oauth_no_fallback() {
+        use zeroclaw_providers::auth::profiles::TokenSet;
+        let temporary = tempfile::tempdir().unwrap();
+        let auth = AuthService::new(temporary.path(), false);
+        let tokens = TokenSet {
+            access_token: "synthetic-owner".into(),
+            refresh_token: Some("synthetic-refresh".into()),
+            id_token: Some("synthetic-id".into()),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
+            token_type: Some("Bearer".into()),
+            scope: Some("api:access".into()),
+            dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+        };
+        auth.store_xai_tokens("owner", tokens, None, true)
+            .await
+            .unwrap();
+        auth.store_model_provider_token(
+            "xai",
+            "api",
+            "synthetic-plain-key",
+            Default::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        let selected = auth
+            .get_xai_voice_oauth_access_only("xai:owner")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.access_token, "synthetic-owner");
+        assert!(selected.refresh_token.is_none() && selected.id_token.is_none());
+        for omitted in [
+            "owner",
+            "xai:api",
+            "xai:missing",
+            "openai-codex:owner",
+            "xai:",
+        ] {
+            assert!(
+                auth.get_xai_voice_oauth_access_only(omitted)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
     use tokio_websockets::ServerBuilder;

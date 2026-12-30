@@ -16,17 +16,27 @@ use async_trait::async_trait;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-// Private protocol checkpoint: until the native consumption fence is
-// available, compile only its real wire tests, never a registered provider.
-#[cfg(test)]
+#[cfg(all(
+    target_pointer_width = "64",
+    any(test, feature = "grok-subscription-ws")
+))]
 mod grok_live_contract;
-#[cfg(test)]
-pub(crate) mod grok_subscription_ws;
+#[cfg(all(
+    target_pointer_width = "64",
+    any(test, feature = "grok-subscription-ws")
+))]
+pub mod grok_subscription_ws;
 pub mod media;
 pub mod owned_provider;
-#[cfg(test)]
+#[cfg(all(
+    target_pointer_width = "64",
+    any(test, feature = "grok-subscription-ws")
+))]
 mod voice_wire_json;
-#[cfg(test)]
+#[cfg(all(
+    target_pointer_width = "64",
+    any(test, feature = "grok-subscription-ws")
+))]
 mod websocket_upgrade_guard;
 use owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession};
 
