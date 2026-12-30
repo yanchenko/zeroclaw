@@ -485,6 +485,9 @@ impl NativeOwner {
             }
             return Ok(Some(PollOutcome::SendFinished(verdict)));
         }
+        // Local fixed-mode parsing creates no network receipt. The exact
+        // actor authority is still rechecked before the sole SendMessage.
+        submission.apply_telegram_formatting(|html| self.native.parse_telegram_html(html).ok());
         let request = submission
             .take_request()
             .ok_or_else(|| anyhow::Error::msg("native send request absent"))?;
