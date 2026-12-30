@@ -13,6 +13,7 @@ pub mod graph;
 pub mod metrics;
 mod port;
 pub mod procedural_memory;
+pub mod queue;
 pub mod route;
 pub mod rundata;
 pub mod schema;

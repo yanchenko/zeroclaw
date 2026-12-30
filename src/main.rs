@@ -17835,6 +17835,38 @@ async fn run_sop_maintenance_tick(
         ..SopMaintenanceTickReport::default()
     };
 
+    // Drain even with new admission disabled: accepted work remains the daemon's
+    // responsibility until it completes or is cancelled.
+    let authority = zeroclaw_runtime::sop::queue::configured_webhook_authority(config);
+    let queued_actions = engine
+        .lock()
+        .ok()
+        .map(|mut e| e.drain_queued_webhooks(authority.as_deref()));
+    match queued_actions {
+        Some(Ok(actions)) => {
+            for action in actions {
+                if matches!(
+                    action,
+                    zeroclaw_runtime::sop::SopRunAction::ExecuteStep { .. }
+                        | zeroclaw_runtime::sop::SopRunAction::DeterministicStep { .. }
+                ) {
+                    zeroclaw_runtime::sop::spawn_and_register_sop_driver(
+                        drivers,
+                        config.clone(),
+                        std::sync::Arc::clone(engine),
+                        audit.cloned(),
+                        action,
+                    );
+                }
+            }
+        }
+        Some(Err(_)) => zeroclaw_runtime::health::mark_component_error(
+            "sop_dispatch",
+            "durable webhook queue reconciliation failed",
+        ),
+        None => {}
+    }
+
     if let (Some(audit), Some(cache)) = (audit, cron_cache) {
         let results = zeroclaw_runtime::sop::dispatch::check_sop_cron_triggers(
             engine,

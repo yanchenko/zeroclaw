@@ -50,6 +50,26 @@ impl PersistedRun {
     }
 }
 
+/// Durable, scoped webhook receipt. Contains digests rather than credentials or
+/// caller-controlled delivery keys. Run state remains solely in `sop_runs`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookReceipt {
+    pub key_hash: String,
+    pub request_hash: String,
+    pub sop_name: String,
+    pub run_id: String,
+    pub definition_hash: String,
+    pub authority_hash: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum WebhookQueueAdmission {
+    Accepted(WebhookReceipt),
+    Existing(WebhookReceipt),
+    Full,
+    Conflict,
+}
+
 /// CAS claim handle. Opaque to the engine; the store validates it. The single
 /// admission primitive the concurrency tick and the out-of-band approver share.
 #[derive(Debug, Clone, Serialize, Deserialize)]
