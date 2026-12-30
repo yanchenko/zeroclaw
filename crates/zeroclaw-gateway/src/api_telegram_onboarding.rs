@@ -373,6 +373,27 @@ async fn consent(
     Ok(no_store(StatusCode::NO_CONTENT))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceConsent {
+    allow_voice: bool,
+}
+async fn voice_consent(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<VoiceConsent>,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller
+        .set_voice(&guard.current_config(), &id, form.allow_voice)
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(StatusCode::NO_CONTENT))
+}
+
 pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) -> Router<AppState> {
     Router::new()
         .route("/api/telegram-account/onboarding/status", get(status))
@@ -382,6 +403,10 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
         .route("/api/telegram-account/onboarding/confirm", post(confirm))
         .route("/api/telegram-account/onboarding/cancel", post(cancel))
         .route("/api/telegram-account/onboarding/consent", post(consent))
+        .route(
+            "/api/telegram-account/onboarding/voice-consent",
+            post(voice_consent),
+        )
         .layer(DefaultBodyLimit::max(16384))
         .layer(Extension(controller))
         .route_layer(axum::middleware::from_fn_with_state(
