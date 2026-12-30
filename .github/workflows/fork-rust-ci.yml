@@ -284,6 +284,8 @@ jobs:
                   profiles.add('telegram-bot')
               if 'telegram-bot' in profiles and ('crates/zeroclaw-channels/src/telegram_sticker.rs' in files or 'telegram-sticker' in ref):
                   profiles.add('telegram-stickers')
+              if 'telegram-bot' in profiles and 'crates/zeroclaw-channels/src/telegram_checklist.rs' in files:
+                  profiles.add('telegram-checklist')
               if profile(('postgres',)): profiles.add('postgres')
           native_call_delta = any(
               f.startswith(native_src) and f[len(native_src):] in {
@@ -602,6 +604,9 @@ jobs:
               if has_profile telegram-stickers; then
                 fast_test zeroclaw-channels --lib telegram::tests::inbound_stickers_dispatch_metadata_without_file_download
                 fast_test zeroclaw-channels --lib telegram::tests::listen_notifies_only_unauthorized_update_with_processable_content
+                if has_profile telegram-checklist; then
+                  fast_test zeroclaw-channels --lib telegram::tests::inbound_checklist_snapshot_dispatches_owned_plain_text_without_completer_or_download
+                fi
               elif has_profile telegram-bot; then
                 fast_test zeroclaw-channels --lib telegram::tests::
               fi
