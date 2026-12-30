@@ -20799,6 +20799,14 @@ pub struct SpeechToSpeechConfig {
 }
 
 impl SpeechToSpeechConfig {
+    pub const GPT_SUBSCRIPTION_VOICES: &[&str] = &[
+        "sol", "arbor", "breeze", "cove", "ember", "juniper", "maple", "spruce", "vale",
+    ];
+
+    pub fn valid_gpt_subscription_voice(voice: Option<&str>) -> bool {
+        voice.is_none_or(|voice| Self::GPT_SUBSCRIPTION_VOICES.contains(&voice))
+    }
+
     /// Configuration shape for an externally authorized GPT subscription SDP
     /// exchange. This is not entitlement and never enables a config-only route.
     pub fn external_gpt_subscription_profile(&self) -> bool {
@@ -20810,6 +20818,7 @@ impl SpeechToSpeechConfig {
             && self.grok_live_subscription_profile.is_none()
             && self.model_kind == ModelKind::NativeAudio
             && self.model == "gpt-live-1.1-codex"
+            && Self::valid_gpt_subscription_voice(self.voice.as_deref())
             && self.language.is_none()
             && self.temperature.is_none()
     }
@@ -28569,11 +28578,20 @@ impl Config {
                 continue;
             }
             if cfg.backend == SpeechBackend::GptLive {
+                let profile_hint = if cfg.gpt_live_auth == GptLiveAuth::ChatGptPlan {
+                    if cfg.external_gpt_subscription_profile() {
+                        " The configured shape requires a separately established managed-account voice capability."
+                    } else {
+                        " Select native_audio and gpt-live-1.1-codex, use an available subscription voice or leave it unset, and clear the API key, paid project permission, Grok profile, language and temperature."
+                    }
+                } else {
+                    ""
+                };
                 warnings.push(crate::validation_warnings::ValidationWarning::new(
                     "speech_to_speech_gpt_live_unavailable",
                     format!(
-                        "channels.speech_to_speech.{alias}: GPT Live capability {:?}. This build has no registered GPT Live transport. A separate, explicitly authorized project API may incur duration and backend charges; ChatGPT subscription voice is not a supported public API authorization route. No Gemini fallback is performed.",
-                        cfg.gpt_live_capability()
+                        "channels.speech_to_speech.{alias}: GPT Live capability {:?}. This build has no registered GPT Live transport. A separate, explicitly authorized project API may incur duration and backend charges; ChatGPT subscription voice is not a supported public API authorization route. No Gemini fallback is performed.{}",
+                        cfg.gpt_live_capability(), profile_hint
                     ),
                     format!("channels.speech_to_speech.{alias}.backend"),
                 ));
@@ -28583,7 +28601,7 @@ impl Config {
                 warnings.push(crate::validation_warnings::ValidationWarning::new(
                     "speech_to_speech_grok_live_unavailable",
                     format!(
-                        "channels.speech_to_speech.{alias}: Grok Voice capability {:?}. The standalone route is unavailable; managed subscription voice entitlement and actual native playback consumption must be established before activation. No API-key or Gemini fallback is performed.",
+                        "channels.speech_to_speech.{alias}: Grok Voice capability {:?}. The standalone route is unavailable; managed subscription voice entitlement and actual native playback consumption must be established before activation. No API-key or Gemini fallback is performed. Select native_audio, grok-voice-3.0, an exact xai: profile and eve or an unset voice; clear GPT authorization, paid permission, API key, language and temperature.",
                         cfg.grok_live_capability()
                     ),
                     format!("channels.speech_to_speech.{alias}.backend"),
@@ -63590,6 +63608,15 @@ model = "gpt-live-1.2"
         external.model = "gpt-live-1.1-codex".into();
         external.gpt_live_allow_paid_project_api = false;
         assert!(external.external_gpt_subscription_profile());
+        for voice in SpeechToSpeechConfig::GPT_SUBSCRIPTION_VOICES {
+            external.voice = Some((*voice).into());
+            assert!(external.external_gpt_subscription_profile(), "{voice}");
+        }
+        for voice in ["", "marin", "unknown"] {
+            external.voice = Some(voice.into());
+            assert!(!external.external_gpt_subscription_profile(), "{voice}");
+        }
+        external.voice = None;
         assert_eq!(external.gpt_live_capability(), C::UnsupportedSubscription);
         external.gpt_live_allow_paid_project_api = true;
         assert!(!external.external_gpt_subscription_profile());
