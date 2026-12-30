@@ -152,13 +152,35 @@ struct FormattedMeta {
     entities: Vec<IgnoredAny>,
 }
 
+/// The native envelope proves an attachment arrived, but not that this
+/// live provider can read its contents. Only this fixed typed fact is sent
+/// as a user-role semantic message, never a caption, filename or payload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveAttachmentKind {
+    Photo,
+    Document,
+    Audio,
+    VoiceNote,
+}
+impl LiveAttachmentKind {
+    #[cfg(feature = "native-calls")]
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Photo => "[Photo received; contents unavailable in this live session]",
+            Self::Document => "[Document received; contents unavailable in this live session]",
+            Self::Audio => "[Audio file received; contents unavailable in this live session]",
+            Self::VoiceNote => "[Voice note received; contents unavailable in this live session]",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TextKind {
     Plain,
     RegularEmoji,
     Sticker(StickerFormat),
     Checklist,
-    UnsupportedMedia,
+    LiveAttachment(LiveAttachmentKind),
 }
 #[derive(Clone, Copy)]
 struct MessageHeader {
@@ -400,9 +422,9 @@ impl Envelope {
                             && m.content.video.is_none(),
                         "account live attachment metadata denied"
                     );
-                    let eligible =
+                    let (attachment, eligible) =
                         match m.content.kind.as_str() {
-                            "messagePhoto" => {
+                            "messagePhoto" => (LiveAttachmentKind::Photo, {
                                 m.content.photo.as_ref().is_some_and(|photo| {
                                     photo.kind == "photo" && !photo.has_stickers
                                 }) && m.content.document.is_none()
@@ -410,8 +432,8 @@ impl Envelope {
                                     && m.content.voice_note.is_none()
                                     && m.content.has_spoiler == Some(false)
                                     && m.content.is_secret == Some(false)
-                            }
-                            "messageDocument" => {
+                            }),
+                            "messageDocument" => (LiveAttachmentKind::Document, {
                                 m.content
                                     .document
                                     .as_ref()
@@ -421,8 +443,8 @@ impl Envelope {
                                     && m.content.voice_note.is_none()
                                     && m.content.has_spoiler.is_none()
                                     && m.content.is_secret.is_none()
-                            }
-                            "messageAudio" => {
+                            }),
+                            "messageAudio" => (LiveAttachmentKind::Audio, {
                                 m.content
                                     .audio
                                     .as_ref()
@@ -432,8 +454,8 @@ impl Envelope {
                                     && m.content.voice_note.is_none()
                                     && m.content.has_spoiler.is_none()
                                     && m.content.is_secret.is_none()
-                            }
-                            "messageVoiceNote" => {
+                            }),
+                            "messageVoiceNote" => (LiveAttachmentKind::VoiceNote, {
                                 m.content
                                     .voice_note
                                     .as_ref()
@@ -443,11 +465,11 @@ impl Envelope {
                                     && m.content.audio.is_none()
                                     && m.content.has_spoiler.is_none()
                                     && m.content.is_secret.is_none()
-                            }
-                            _ => false,
+                            }),
+                            _ => anyhow::bail!("account live attachment metadata denied"),
                         };
                     ensure!(eligible, "account live attachment metadata denied");
-                    TextKind::UnsupportedMedia
+                    TextKind::LiveAttachment(attachment)
                 }
                 _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
             };
@@ -481,7 +503,7 @@ impl MessageHeader {
     }
     fn into_text(self, enrolled: AccountEnrollment, body: String) -> Result<TextUpdate> {
         ensure!(
-            self.kind != TextKind::UnsupportedMedia,
+            !matches!(self.kind, TextKind::LiveAttachment(_)),
             "account live attachment body denied"
         );
         let body = if let TextKind::Sticker(format) = self.kind {
@@ -491,16 +513,28 @@ impl MessageHeader {
         } else {
             body
         };
-        ensure!(
-            body.len() <= MAX_ACCOUNT_TEXT_BYTES && !body.trim().is_empty(),
-            "account plain text denied"
-        );
         if self.kind == TextKind::RegularEmoji {
             // The pinned TDLib schema identifies a regular emoji (not custom)
             // and supplies its corresponding Unicode string. Keep only that
             // small text representation; no sticker, sound, or file fetch.
             ensure!(is_bounded_emoji(&body), "account regular emoji text denied");
         }
+        self.into_update(enrolled, body)
+    }
+
+    #[cfg(feature = "native-calls")]
+    fn into_attachment_metadata(self, enrolled: AccountEnrollment) -> Result<TextUpdate> {
+        let TextKind::LiveAttachment(kind) = self.kind else {
+            anyhow::bail!("account live attachment metadata absent");
+        };
+        self.into_update(enrolled, kind.describe().into())
+    }
+
+    fn into_update(self, enrolled: AccountEnrollment, body: String) -> Result<TextUpdate> {
+        ensure!(
+            body.len() <= MAX_ACCOUNT_TEXT_BYTES && !body.trim().is_empty(),
+            "account plain text denied"
+        );
         Ok(TextUpdate {
             chat_id: enrolled.owner_chat_id,
             sender_id: enrolled.owner_id,
@@ -667,10 +701,17 @@ fn capture_actor_live_input<S: ProjectionSource>(
     use zeroclaw_channels::telegram_account::LiveInputNotice;
     let (header, enrolled, receipt) =
         capture_actor_header(source, channel, window, now_secs, true)?;
-    if header.kind == TextKind::UnsupportedMedia {
-        return Ok(LiveProjectedInput::Notice(
-            LiveInputNotice::unsupported_media(receipt),
-        ));
+    if matches!(header.kind, TextKind::LiveAttachment(_)) {
+        return if supports_text {
+            Ok(LiveProjectedInput::Text(
+                receipt,
+                header.into_attachment_metadata(enrolled)?,
+            ))
+        } else {
+            Ok(LiveProjectedInput::Notice(
+                LiveInputNotice::unsupported_media(receipt),
+            ))
+        };
     }
     if !supports_text {
         return Ok(LiveProjectedInput::Notice(LiveInputNotice::unsupported(
@@ -714,7 +755,7 @@ impl ProjectionSource for ProjectedUpdate<'_> {
             TextKind::Sticker(_) => self
                 .project::<StickerEnvelope>()
                 .map(|body| body.message.content.sticker.emoji),
-            TextKind::UnsupportedMedia => anyhow::bail!("account live attachment body denied"),
+            TextKind::LiveAttachment(_) => anyhow::bail!("account live attachment body denied"),
             TextKind::Checklist => {
                 return self
                     .project::<ChecklistEnvelope>()
@@ -811,7 +852,7 @@ impl ProjectionSource for RawFixture<'_> {
                 .map(|body| body.message.content.emoji),
             TextKind::Sticker(_) => serde_json::from_str::<StickerEnvelope>(self.wire)
                 .map(|body| body.message.content.sticker.emoji),
-            TextKind::UnsupportedMedia => anyhow::bail!("account live attachment body denied"),
+            TextKind::LiveAttachment(_) => anyhow::bail!("account live attachment body denied"),
             TextKind::Checklist => {
                 return serde_json::from_str::<ChecklistEnvelope>(self.wire)
                     .map_err(|_| anyhow::Error::msg("fixture checklist body malformed"))?
