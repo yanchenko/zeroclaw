@@ -38,11 +38,14 @@ struct Tag {
 }
 impl CallHeader {
     pub(super) fn correct_owner(&self, owner: AccountEnrollment) -> bool {
+        self.owner_matches(owner, false) && self.unique_id.0 != 0
+    }
+
+    pub(super) fn owner_matches(&self, owner: AccountEnrollment, outgoing: bool) -> bool {
         self.kind == "call"
             && self.id > 0
-            && self.unique_id.0 != 0
             && super::id(owner.owner_id).ok() == Some(self.user_id)
-            && !self.is_outgoing
+            && self.is_outgoing == outgoing
             && !self.is_video
     }
     pub(super) fn owner_id(&self) -> Option<u64> {

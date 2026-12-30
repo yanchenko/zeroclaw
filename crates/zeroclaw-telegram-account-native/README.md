@@ -108,8 +108,16 @@ denied/terminal offers never become leases. Incoming call updates do not carry
 a server creation timestamp; the grant check is at the native receive
 boundary, not proof that the server offer was created after consent. Explicit
 local acceptance is still required. Voice and Chat grants remain separate. Signaling is exact-client/current-lease only, bounded and ordered
-with one outstanding native signaling receipt. No outgoing creation or
-group/video call is supported.
+with one outstanding native signaling receipt. An explicitly approved local
+outgoing call reserves the same actor generation before the one typed
+CreateCall request. The exact returned local CallId and matching nonzero
+persistent ID/owner/direction bind that generation once; initial unique ID
+zero is not remote answer. Only bounded early metadata is retained before
+the receipt; Ready or signaling bodies cannot be replayed. The bound outgoing
+path never invokes AcceptCall, and tgcalls uses its actual outgoing direction.
+If local creation outcome is unknown, retire and end the native host rather
+than repeat it; only a known exact local ID may be discarded. Group/video
+calls are not supported.
 
 Only reference protocol 11.0.0 and layers 65–92 are advertised. Reflector
 server conversion follows the released Telegram Desktop mapping, with
@@ -120,15 +128,15 @@ server configuration and live compatibility are not yet verified.
 The tgcalls engine stays on the sole native owner thread, uses the actual
 48 kHz 10 ms PCM API and one media port per accepted lease. New acceptance
 requires an idle receive; existing call media and signaling progress also
-after processing unrelated safe events. The clock uses fixed 10ms cadence;
-it stops on a missed cadence, failure/full/closed/reconnecting, and stops instead of
+after processing unrelated safe events. After bounded initial negotiation, the clock uses fixed 10ms cadence;
+it stops on a missed cadence, failure/full/closed or reconnecting after establishment, and stops instead of
 pretending to retract native audio after an interruption epoch change.
-The pinned ABI2 native capture API atomically discards stale samples and
+The pinned ABI3 native capture API atomically discards stale samples and
 returns monotonic native sequence and age, measured at queue pop. The owner
 rejects nonmonotonic sequences, resets local pairing on gaps and drops
 capture after a conservative 20ms deadline subtracting queue age from the
 time before FFI. The concrete broker port must preserve that deadline through
-pairing/conversion and check before enqueue. ABI1 cannot be loaded as ABI2.
+pairing/conversion and check before enqueue. An ABI1 or ABI2 library cannot be loaded as ABI3.
 The shared speech provider's concrete PCM bridge/owned dispatcher route must
 be connected at integrated branch validation; this package does not create
 another agent loop. Native stop clears queues but its documented Drop can
@@ -180,6 +188,6 @@ activate this account.
 This foreground command presently connects the real text host; actual
 tgcalls/provider media routing is a separate integrated verification stage
 and is not advertised as available from this command yet. The opt-in native
-calls package feature needs a separately verified local ABI2 shim. No
+calls package feature needs a separately verified local ABI3 shim. No
 runtime/account execution, combined distribution or license clearance is
 claimed by this source checkpoint.

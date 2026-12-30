@@ -393,6 +393,30 @@ impl<S: ReceiptStore> OwnerGate<S> {
         if direction == Direction::Outgoing && !outgoing_approved {
             return Err(Denied::OutboundApprovalRequired);
         }
+        self.reserve_slot(captured, td_call_id, unique_call_id, direction)
+    }
+
+    /// The trusted local controller approved a new outgoing call before TDLib
+    /// has assigned native IDs. Reserve the same immutable generation now.
+    pub(crate) fn reserve_outgoing_create(
+        &mut self,
+        captured: Authority,
+        peer_id: u64,
+    ) -> Result<CallLease, Denied> {
+        self.check_voice(captured)?;
+        if peer_id != self.enrollment.owner_id {
+            return Err(Denied::WrongPeer);
+        }
+        self.reserve_slot(captured, 0, 0, Direction::Outgoing)
+    }
+
+    fn reserve_slot(
+        &mut self,
+        captured: Authority,
+        td_call_id: i32,
+        unique_call_id: i64,
+        direction: Direction,
+    ) -> Result<CallLease, Denied> {
         if self.active.is_some() {
             return Err(Denied::CallAlreadyActive);
         }
@@ -416,6 +440,36 @@ impl<S: ReceiptStore> OwnerGate<S> {
         });
         Ok(CallLease { token, closed })
     }
+    /// Bind the exact typed CreateCall receipt and persistent ID once.
+    /// Preserve generation and cancellation; the old unbound token expires.
+    pub(crate) fn bind_outgoing_create(
+        &mut self,
+        token: CallToken,
+        local: i32,
+        unique: i64,
+    ) -> Result<CallLease, Denied> {
+        if !self.call_is_current(token)
+            || token.direction != Direction::Outgoing
+            || token.td_call_id != 0
+            || token.unique_call_id != 0
+            || local <= 0
+            || unique == 0
+        {
+            return Err(Denied::StaleAuthority);
+        }
+        let active = self.active.as_mut().ok_or(Denied::StaleAuthority)?;
+        let bound = CallToken {
+            td_call_id: local,
+            unique_call_id: unique,
+            ..token
+        };
+        active.token = bound;
+        Ok(CallLease {
+            token: bound,
+            closed: active.closed.clone(),
+        })
+    }
+
     pub(crate) fn has_active_call(&self) -> bool {
         self.active.is_some()
     }
