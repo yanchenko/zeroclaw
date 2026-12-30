@@ -3084,6 +3084,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn final_attachment_rejects_extra_readable_root_but_keeps_workspace_and_existing_send() {
+        use std::sync::atomic::Ordering;
+        let fx = AttachmentFixture::new();
+        fx.write("inside.txt", b"workspace output");
+        let outside = fx.outside.join("outside.txt");
+        std::fs::write(&outside, b"external readable output").unwrap();
+        let security = SecurityPolicy {
+            allowed_roots_read_only: vec![fx.outside.clone()],
+            ..fx.security()
+        };
+        let ch = Arc::new(StubChannel::with_attachments("email"));
+        ch.final_ready.store(true, Ordering::SeqCst);
+        let (mut tool, _) = attachment_tool(
+            security,
+            ch.clone(),
+            mail_group(true),
+            SendViaToolConfig::default(),
+        );
+        // Existing explicit body+attachment remains able to use the authorized
+        // readable root. Only the new final receipt scope is more restrictive.
+        assert!(
+            tool.execute(send_with(json!([outside.to_str().unwrap()])))
+                .await
+                .unwrap()
+                .success
+        );
+        assert_eq!(ch.sent.read().len(), 1);
+        for (path, expected) in [(outside.to_str().unwrap(), false), ("inside.txt", true)] {
+            let routing = Arc::new(Mutex::new(TurnRouting::with_final_origin(
+                FinalReplyOrigin::new(
+                    "email.default".into(),
+                    ch.clone(),
+                    "ana@example.com".into(),
+                    "bound".into(),
+                    || true,
+                ),
+            )));
+            tool.routing = routing.clone();
+            let result = tool
+                .execute(json!({"target":"mail","attachments":[path]}))
+                .await
+                .unwrap();
+            assert_eq!(result.success, expected);
+            let staged = routing.lock().unwrap().take_final_attachment();
+            assert_eq!(staged.is_some(), expected);
+            assert_eq!(ch.sent.read().len(), 1, "staging must never send directly");
+        }
+    }
+
+    #[tokio::test]
     async fn final_attachment_wrong_target_or_existing_route_does_not_read_file() {
         for (prior_route, recipient) in [(false, "different"), (true, "ana@example.com")] {
             let fx = AttachmentFixture::new();
