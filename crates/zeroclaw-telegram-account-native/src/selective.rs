@@ -79,14 +79,26 @@ struct ContentMeta {
     animated_emoji: Option<AnimatedEmojiMeta>,
     emoji: Option<IgnoredAny>,
     caption: Option<FormattedMeta>,
-    voice_note: Option<IgnoredAny>,
-    audio: Option<IgnoredAny>,
-    photo: Option<IgnoredAny>,
+    voice_note: Option<KindMeta>,
+    audio: Option<KindMeta>,
+    photo: Option<PhotoHeaderMeta>,
+    document: Option<KindMeta>,
+    video: Option<IgnoredAny>,
+    has_spoiler: Option<bool>,
+    is_secret: Option<bool>,
     sticker: Option<StickerMeta>,
     list: Option<IgnoredAny>,
     is_premium: Option<bool>,
     link_preview: Option<IgnoredAny>,
     link_preview_options: Option<IgnoredAny>,
+}
+#[derive(Deserialize)]
+struct PhotoHeaderMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    has_stickers: bool,
+    #[serde(rename = "sizes")]
+    _sizes_presence: IgnoredAny,
 }
 #[derive(Deserialize)]
 struct StickerMeta {
@@ -146,6 +158,7 @@ enum TextKind {
     RegularEmoji,
     Sticker(StickerFormat),
     Checklist,
+    UnsupportedMedia,
 }
 #[derive(Clone, Copy)]
 struct MessageHeader {
@@ -154,7 +167,12 @@ struct MessageHeader {
     kind: TextKind,
 }
 impl Envelope {
-    fn validate(self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
+    fn validate(
+        self,
+        enrolled: AccountEnrollment,
+        now_secs: u64,
+        allow_live_attachments: bool,
+    ) -> Result<MessageHeader> {
         let m = self.message;
         ensure!(
             self.kind == "updateNewMessage"
@@ -279,6 +297,10 @@ impl Envelope {
                             && m.content.caption.is_none()
                             && m.content.voice_note.is_none()
                             && m.content.photo.is_none()
+                            && m.content.document.is_none()
+                            && m.content.video.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none()
                             && m.content.audio.is_none()
                             && m.content.sticker.is_none()
                             && m.content.list.is_none()
@@ -299,6 +321,10 @@ impl Envelope {
                             && m.content.caption.is_none()
                             && m.content.voice_note.is_none()
                             && m.content.photo.is_none()
+                            && m.content.document.is_none()
+                            && m.content.video.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none()
                             && m.content.audio.is_none()
                             && m.content.sticker.is_none()
                             && m.content.list.is_none()
@@ -316,6 +342,10 @@ impl Envelope {
                             && m.content.caption.is_none()
                             && m.content.voice_note.is_none()
                             && m.content.photo.is_none()
+                            && m.content.document.is_none()
+                            && m.content.video.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none()
                             && m.content.audio.is_none()
                             && m.content.list.is_none(),
                         "account message predicate content_kind"
@@ -337,12 +367,87 @@ impl Envelope {
                             && m.content.caption.is_none()
                             && m.content.voice_note.is_none()
                             && m.content.photo.is_none()
+                            && m.content.document.is_none()
+                            && m.content.video.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none()
                             && m.content.audio.is_none()
                             && m.content.sticker.is_none()
                             && m.content.is_premium.is_none(),
                         "account checklist metadata denied"
                     );
                     TextKind::Checklist
+                }
+                "messagePhoto" | "messageDocument" | "messageAudio" | "messageVoiceNote"
+                    if allow_live_attachments =>
+                {
+                    // Use the same private ordinary-message envelope and
+                    // content-kind constraints, but never decode a caption,
+                    // file, thumbnail, audio or other attachment payload.
+                    let caption =
+                        m.content.caption.as_ref().ok_or_else(|| {
+                            anyhow::Error::msg("account attachment caption missing")
+                        })?;
+                    ensure!(
+                        caption.kind == "formattedText"
+                            && caption.entities.is_empty()
+                            && m.content.text.is_none()
+                            && m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.list.is_none()
+                            && m.content.is_premium.is_none()
+                            && m.content.video.is_none(),
+                        "account live attachment metadata denied"
+                    );
+                    let eligible =
+                        match m.content.kind.as_str() {
+                            "messagePhoto" => {
+                                m.content.photo.as_ref().is_some_and(|photo| {
+                                    photo.kind == "photo" && !photo.has_stickers
+                                }) && m.content.document.is_none()
+                                    && m.content.audio.is_none()
+                                    && m.content.voice_note.is_none()
+                                    && m.content.has_spoiler == Some(false)
+                                    && m.content.is_secret == Some(false)
+                            }
+                            "messageDocument" => {
+                                m.content
+                                    .document
+                                    .as_ref()
+                                    .is_some_and(|document| document.kind == "document")
+                                    && m.content.photo.is_none()
+                                    && m.content.audio.is_none()
+                                    && m.content.voice_note.is_none()
+                                    && m.content.has_spoiler.is_none()
+                                    && m.content.is_secret.is_none()
+                            }
+                            "messageAudio" => {
+                                m.content
+                                    .audio
+                                    .as_ref()
+                                    .is_some_and(|audio| audio.kind == "audio")
+                                    && m.content.photo.is_none()
+                                    && m.content.document.is_none()
+                                    && m.content.voice_note.is_none()
+                                    && m.content.has_spoiler.is_none()
+                                    && m.content.is_secret.is_none()
+                            }
+                            "messageVoiceNote" => {
+                                m.content
+                                    .voice_note
+                                    .as_ref()
+                                    .is_some_and(|note| note.kind == "voiceNote")
+                                    && m.content.photo.is_none()
+                                    && m.content.document.is_none()
+                                    && m.content.audio.is_none()
+                                    && m.content.has_spoiler.is_none()
+                                    && m.content.is_secret.is_none()
+                            }
+                            _ => false,
+                        };
+                    ensure!(eligible, "account live attachment metadata denied");
+                    TextKind::UnsupportedMedia
                 }
                 _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
             };
@@ -375,6 +480,10 @@ impl MessageHeader {
         Ok(())
     }
     fn into_text(self, enrolled: AccountEnrollment, body: String) -> Result<TextUpdate> {
+        ensure!(
+            self.kind != TextKind::UnsupportedMedia,
+            "account live attachment body denied"
+        );
         let body = if let TextKind::Sticker(format) = self.kind {
             format
                 .describe(Some(&body))
@@ -518,7 +627,12 @@ impl ChecklistContent {
 }
 
 trait ProjectionSource {
-    fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader>;
+    fn header(
+        &self,
+        enrolled: AccountEnrollment,
+        now_secs: u64,
+        allow_live_attachments: bool,
+    ) -> Result<MessageHeader>;
     fn body(&self, kind: TextKind) -> Result<String>;
 }
 fn capture_actor_header<S: ProjectionSource>(
@@ -526,9 +640,10 @@ fn capture_actor_header<S: ProjectionSource>(
     channel: &TelegramAccountChannel,
     window: SelectiveReceiveWindow,
     now_secs: u64,
+    allow_live_attachments: bool,
 ) -> Result<(MessageHeader, AccountEnrollment, SelectiveTextReceipt)> {
     let enrolled = window.enrollment();
-    let header = source.header(enrolled, now_secs)?;
+    let header = source.header(enrolled, now_secs, allow_live_attachments)?;
     let receipt =
         channel.capture_selective_receive(window, header.message_id, header.sent_at_secs)?;
     receipt.check_projection_deadline()?;
@@ -536,14 +651,34 @@ fn capture_actor_header<S: ProjectionSource>(
 }
 
 #[cfg(feature = "native-calls")]
-fn capture_actor_metadata<S: ProjectionSource>(
+pub(super) enum LiveProjectedInput {
+    Text(SelectiveTextReceipt, TextUpdate),
+    Notice(zeroclaw_channels::telegram_account::LiveInputNotice),
+}
+
+#[cfg(feature = "native-calls")]
+fn capture_actor_live_input<S: ProjectionSource>(
     source: &S,
     channel: &TelegramAccountChannel,
     window: SelectiveReceiveWindow,
     now_secs: u64,
-) -> Result<SelectiveTextReceipt> {
-    let (_, _, receipt) = capture_actor_header(source, channel, window, now_secs)?;
-    Ok(receipt)
+    supports_text: bool,
+) -> Result<LiveProjectedInput> {
+    use zeroclaw_channels::telegram_account::LiveInputNotice;
+    let (header, enrolled, receipt) =
+        capture_actor_header(source, channel, window, now_secs, true)?;
+    if header.kind == TextKind::UnsupportedMedia {
+        return Ok(LiveProjectedInput::Notice(
+            LiveInputNotice::unsupported_media(receipt),
+        ));
+    }
+    if !supports_text {
+        return Ok(LiveProjectedInput::Notice(LiveInputNotice::unsupported(
+            receipt,
+        )));
+    }
+    let text = header.into_text(enrolled, source.body(header.kind)?)?;
+    Ok(LiveProjectedInput::Text(receipt, text))
 }
 
 fn capture_actor_text<S: ProjectionSource>(
@@ -552,15 +687,21 @@ fn capture_actor_text<S: ProjectionSource>(
     window: SelectiveReceiveWindow,
     now_secs: u64,
 ) -> Result<(SelectiveTextReceipt, TextUpdate)> {
-    let (header, enrolled, receipt) = capture_actor_header(source, channel, window, now_secs)?;
+    let (header, enrolled, receipt) =
+        capture_actor_header(source, channel, window, now_secs, false)?;
     let text = header.into_text(enrolled, source.body(header.kind)?)?;
     Ok((receipt, text))
 }
 impl ProjectionSource for ProjectedUpdate<'_> {
-    fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
+    fn header(
+        &self,
+        enrolled: AccountEnrollment,
+        now_secs: u64,
+        allow_live_attachments: bool,
+    ) -> Result<MessageHeader> {
         self.project::<Envelope>()
             .map_err(|_| anyhow::Error::msg("account native metadata malformed"))?
-            .validate(enrolled, now_secs)
+            .validate(enrolled, now_secs, allow_live_attachments)
     }
     fn body(&self, kind: TextKind) -> Result<String> {
         match kind {
@@ -573,6 +714,7 @@ impl ProjectionSource for ProjectedUpdate<'_> {
             TextKind::Sticker(_) => self
                 .project::<StickerEnvelope>()
                 .map(|body| body.message.content.sticker.emoji),
+            TextKind::UnsupportedMedia => anyhow::bail!("account live attachment body denied"),
             TextKind::Checklist => {
                 return self
                     .project::<ChecklistEnvelope>()
@@ -605,22 +747,24 @@ pub(super) fn capture_projected_text(
     capture_actor_text(update, channel, window, now_secs)
 }
 
-/// Exact private owner metadata only, for a provider without a verified
-/// typed-input capability. Never calls the body projection.
+/// Capture one exact current live input. Unsupported capabilities get a
+/// metadata-only local notice; supported semantic text uses the same decoder
+/// as ordinary chat. Neither route can fall back to the ordinary agent.
 #[cfg(feature = "native-calls")]
-pub(super) fn capture_projected_metadata(
+pub(super) fn capture_projected_live_input(
     channel: &TelegramAccountChannel,
     window: SelectiveReceiveWindow,
     expected_client: ClientId,
     actual_client: ClientId,
     update: &ProjectedUpdate<'_>,
-) -> Result<SelectiveTextReceipt> {
+    supports_text: bool,
+) -> Result<LiveProjectedInput> {
     ensure!(
         actual_client == expected_client && update.kind() == "updateNewMessage",
         "account native receive client/update denied"
     );
     let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    capture_actor_metadata(update, channel, window, now_secs)
+    capture_actor_live_input(update, channel, window, now_secs, supports_text)
 }
 
 #[cfg(all(test, unix))]
@@ -648,10 +792,15 @@ struct RawFixture<'a> {
 }
 #[cfg(all(test, unix))]
 impl ProjectionSource for RawFixture<'_> {
-    fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
+    fn header(
+        &self,
+        enrolled: AccountEnrollment,
+        now_secs: u64,
+        allow_live_attachments: bool,
+    ) -> Result<MessageHeader> {
         serde_json::from_str::<Envelope>(self.wire)
             .map_err(|_| anyhow::Error::msg("fixture metadata malformed"))?
-            .validate(enrolled, now_secs)
+            .validate(enrolled, now_secs, allow_live_attachments)
     }
     fn body(&self, kind: TextKind) -> Result<String> {
         self.body_calls.set(self.body_calls.get() + 1);
@@ -662,6 +811,7 @@ impl ProjectionSource for RawFixture<'_> {
                 .map(|body| body.message.content.emoji),
             TextKind::Sticker(_) => serde_json::from_str::<StickerEnvelope>(self.wire)
                 .map(|body| body.message.content.sticker.emoji),
+            TextKind::UnsupportedMedia => anyhow::bail!("account live attachment body denied"),
             TextKind::Checklist => {
                 return serde_json::from_str::<ChecklistEnvelope>(self.wire)
                     .map_err(|_| anyhow::Error::msg("fixture checklist body malformed"))?
@@ -936,7 +1086,7 @@ mod tests {
             plain["message"]["has_timestamped_media"]=true.into();
             let wire=plain.to_string();
             let source=RawFixture{wire:&wire,body_calls:Cell::new(0)};
-            assert!(source.header(ENROLLMENT,now()).is_ok());
+            assert!(source.header(ENROLLMENT,now(),false).is_ok());
         }).join().unwrap();
         actor.channel.close().await.unwrap();
     }
@@ -967,7 +1117,10 @@ async fn live_unsupported_input_captures_exact_metadata_without_projecting_body(
                 body_calls: std::cell::Cell::new(0),
             };
             let window = permit.begin_receive(epoch).unwrap();
-            capture_actor_metadata(&fixture, &channel, window, date).unwrap();
+            assert!(matches!(
+                capture_actor_live_input(&fixture, &channel, window, date, false).unwrap(),
+                LiveProjectedInput::Notice(_)
+            ));
             assert_eq!(fixture.body_calls.get(), 0);
         }
         let mut wrong = raw_fixture(date);
@@ -978,7 +1131,7 @@ async fn live_unsupported_input_captures_exact_metadata_without_projecting_body(
             body_calls: std::cell::Cell::new(0),
         };
         let window = permit.begin_receive(epoch).unwrap();
-        assert!(capture_actor_metadata(&fixture, &channel, window, date).is_err());
+        assert!(capture_actor_live_input(&fixture, &channel, window, date, false).is_err());
         assert_eq!(fixture.body_calls.get(), 0);
     })
     .join()
@@ -1111,7 +1264,11 @@ async fn active_native_sticker_and_checklist_reach_one_registered_gemini_session
                 body_calls: std::cell::Cell::new(0),
             };
             let window = ingress.begin_receive(epoch).unwrap();
-            let (receipt, update) = capture_actor_text(&source, &channel, window, date).unwrap();
+            let LiveProjectedInput::Text(receipt, update) =
+                capture_actor_live_input(&source, &channel, window, date, true).unwrap()
+            else {
+                panic!("supported metadata was not routed to live text")
+            };
             assert_eq!(source.body_calls.get(), 1);
             assert_eq!(update.body, expected);
             (receipt, update)
@@ -1250,6 +1407,17 @@ async fn live_attachments_are_local_metadata_refusals_never_body_or_ordinary_dis
             assert!(capture_actor_live_input(&source, &channel, window, date, true).is_err());
             assert_eq!(source.body_calls.get(), 0);
         }
+        let mut malformed = raw_fixture(date);
+        malformed["message"]["id"] = 35.into();
+        malformed["message"]["content"] = serde_json::json!({
+            "@type":"messageDocument", "document":{"@type":"photo"},
+            "caption":caption.clone()
+        });
+        let wire = malformed.to_string();
+        let source = RawFixture { wire: &wire, body_calls: std::cell::Cell::new(0) };
+        let window = ingress.begin_receive(epoch).unwrap();
+        assert!(capture_actor_live_input(&source, &channel, window, date, true).is_err());
+        assert_eq!(source.body_calls.get(), 0);
         // Protected/secret media must not even create a local refusal.
         let mut secret = raw_fixture(date);
         secret["message"]["id"] = 34.into();
