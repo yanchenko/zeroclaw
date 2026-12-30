@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, mpsc as async_mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+pub use zeroclaw_api::channel::DeferredMediaKind;
 use zeroclaw_api::{
     attribution::{Attributable, ChannelKind, Role},
     channel::{
@@ -26,33 +27,65 @@ pub const MAX_ACCOUNT_TEXT_BYTES: usize = MAX_TEXT_BYTES;
 pub const MAX_ACCOUNT_EVENT_AGE_SECS: u64 = MAX_EVENT_AGE_SECS;
 const TTL: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_PHOTO_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_DEFERRED_MEDIA_BYTES: u64 = 2 * 1024 * 1024;
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Opt-in media kinds at the trusted host boundary. Neither enables Chat consent.
+#[derive(Default, Clone, Copy)]
+pub struct AccountChannelOptions {
+    pub photos: bool,
+    pub documents: bool,
+}
+impl AccountChannelOptions {
+    fn allows(self, kind: DeferredMediaKind) -> bool {
+        match kind {
+            DeferredMediaKind::Photo => self.photos,
+            DeferredMediaKind::Document => self.documents,
+        }
+    }
+}
 
 /// Only scalar TDLib metadata crosses the native projection boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PhotoDescriptor {
+pub struct DeferredMediaDescriptor {
+    kind: DeferredMediaKind,
     file_id: i32,
     limit: u64,
 }
-impl PhotoDescriptor {
-    pub fn new(file_id: i32, size: i64, expected: i64, width: i32, height: i32) -> Result<Self> {
+impl DeferredMediaDescriptor {
+    pub fn photo(file_id: i32, size: i64, expected: i64, width: i32, height: i32) -> Result<Self> {
         ensure!(
-            file_id > 0
-                && size >= 0
-                && expected >= 0
-                && (1..=2048).contains(&width)
-                && (1..=2048).contains(&height),
+            (1..=2048).contains(&width) && (1..=2048).contains(&height),
             "account photo metadata denied"
+        );
+        Self::bounded(DeferredMediaKind::Photo, file_id, size, expected)
+    }
+    pub fn document(file_id: i32, size: i64, expected: i64, mime: &str) -> Result<Self> {
+        ensure!(
+            matches!(mime, "text/plain" | "text/markdown"),
+            "account document type denied"
+        );
+        Self::bounded(DeferredMediaKind::Document, file_id, size, expected)
+    }
+    fn bounded(kind: DeferredMediaKind, file_id: i32, size: i64, expected: i64) -> Result<Self> {
+        let max = MAX_DEFERRED_MEDIA_BYTES;
+        ensure!(
+            file_id > 0 && size >= 0 && expected >= 0,
+            "account media metadata denied"
         );
         let limit = u64::try_from(if size > 0 { size } else { expected })?;
         ensure!(
-            (1..=MAX_PHOTO_BYTES).contains(&limit)
-                && size as u64 <= MAX_PHOTO_BYTES
-                && expected as u64 <= MAX_PHOTO_BYTES,
-            "account photo size denied"
+            (1..=max).contains(&limit) && size as u64 <= max && expected as u64 <= max,
+            "account media size denied"
         );
-        Ok(Self { file_id, limit })
+        Ok(Self {
+            kind,
+            file_id,
+            limit,
+        })
+    }
+    pub fn kind(self) -> DeferredMediaKind {
+        self.kind
     }
     pub fn file_id(self) -> i32 {
         self.file_id
@@ -62,16 +95,33 @@ impl PhotoDescriptor {
     }
     fn attachment(self, data: Vec<u8>) -> Result<MediaAttachment> {
         ensure!(
-            !data.is_empty()
-                && data.len() as u64 <= self.limit
-                && zeroclaw_api::media::image_mime_from_magic(&data) == Some("image/jpeg")
-                && crate::util::jpeg_dimensions(&data).is_some_and(|(w, h)| w <= 2048 && h <= 2048),
-            "account photo data denied"
+            !data.is_empty() && data.len() as u64 <= self.limit,
+            "account media bytes denied"
         );
+        let (name, mime) = match self.kind {
+            DeferredMediaKind::Photo => {
+                ensure!(
+                    zeroclaw_api::media::image_mime_from_magic(&data) == Some("image/jpeg")
+                        && crate::util::jpeg_dimensions(&data)
+                            .is_some_and(|(w, h)| w <= 2048 && h <= 2048),
+                    "account photo data denied"
+                );
+                ("photo.jpg", "image/jpeg")
+            }
+            DeferredMediaKind::Document => {
+                ensure!(
+                    std::str::from_utf8(&data).is_ok_and(|text| !text
+                        .chars()
+                        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))),
+                    "account document data denied"
+                );
+                ("attachment.txt", "text/plain")
+            }
+        };
         Ok(MediaAttachment {
-            file_name: "photo.jpg".into(),
+            file_name: name.into(),
             data,
-            mime_type: Some("image/jpeg".into()),
+            mime_type: Some(mime.into()),
             marker: None,
         })
     }
@@ -87,7 +137,7 @@ enum MediaStage {
 }
 struct ActiveMedia {
     message_id: u64,
-    descriptor: PhotoDescriptor,
+    descriptor: DeferredMediaDescriptor,
     stage: MediaStage,
     lifetime: CancellationToken,
 }
@@ -100,7 +150,7 @@ impl Drop for ActiveMedia {
 struct MediaKey {
     id: String,
     captured: Authority,
-    descriptor: PhotoDescriptor,
+    descriptor: DeferredMediaDescriptor,
     deadline: Instant,
     cancel: CancellationToken,
     lifetime: CancellationToken,
@@ -121,7 +171,7 @@ pub struct ClaimedDeferredMedia {
     completion: oneshot::Sender<MediaAttachment>,
 }
 impl ClaimedDeferredMedia {
-    pub fn descriptor(&self) -> PhotoDescriptor {
+    pub fn descriptor(&self) -> DeferredMediaDescriptor {
         self.key.descriptor
     }
     pub fn cancelled_or_expired(&self) -> bool {
@@ -181,8 +231,8 @@ impl SelectiveReceiveWindow {
     }
 }
 /// Move-only admission metadata; never a transferable native client handle.
-pub struct SelectivePhotoReceipt(SelectiveTextReceipt);
-impl SelectivePhotoReceipt {
+pub struct SelectiveMediaReceipt(SelectiveTextReceipt, DeferredMediaKind);
+impl SelectiveMediaReceipt {
     pub fn check_projection_deadline(&self) -> Result<()> {
         self.0.check_projection_deadline()
     }
@@ -277,7 +327,7 @@ impl ClaimedOutboundText {
     }
 }
 struct Pending {
-    photo: Option<PhotoDescriptor>,
+    media: Option<DeferredMediaDescriptor>,
     captured: Authority,
     meta: MessageMeta,
     original: ChannelMessage,
@@ -689,7 +739,7 @@ pub struct TelegramAccountChannel {
     incoming_tx: async_mpsc::Sender<ChannelMessage>,
     incoming_rx: Mutex<Option<async_mpsc::Receiver<ChannelMessage>>>,
     outgoing_tx: async_mpsc::Sender<OutboundText>,
-    photos: bool,
+    options: AccountChannelOptions,
     media_tx: async_mpsc::Sender<DeferredMediaOffer>,
     media_rx: Mutex<Option<async_mpsc::Receiver<DeferredMediaOffer>>>,
     listener_cancel: std::sync::Mutex<Option<CancellationToken>>,
@@ -700,7 +750,7 @@ impl TelegramAccountChannel {
         enrollment: AccountEnrollment,
         db: PathBuf,
     ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
-        Self::open_with_photo_ingress(alias, enrollment, db, false).await
+        Self::open_with_media_ingress(alias, enrollment, db, AccountChannelOptions::default()).await
     }
 
     /// Explicit trusted opt-in; not a model tool or an account-wide grant.
@@ -709,6 +759,24 @@ impl TelegramAccountChannel {
         enrollment: AccountEnrollment,
         db: PathBuf,
         photos: bool,
+    ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
+        Self::open_with_media_ingress(
+            alias,
+            enrollment,
+            db,
+            AccountChannelOptions {
+                photos,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn open_with_media_ingress(
+        alias: String,
+        enrollment: AccountEnrollment,
+        db: PathBuf,
+        options: AccountChannelOptions,
     ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
         zeroclaw_config::helpers::validate_alias_key(&alias)
             .map_err(|_| anyhow::Error::msg("invalid account alias"))?;
@@ -724,7 +792,7 @@ impl TelegramAccountChannel {
                 incoming_tx,
                 incoming_rx: Mutex::new(Some(incoming_rx)),
                 outgoing_tx,
-                photos,
+                options,
                 media_tx,
                 media_rx: Mutex::new(Some(media_rx)),
                 listener_cancel: std::sync::Mutex::new(None),
@@ -932,8 +1000,8 @@ impl TelegramAccountChannel {
         result
     }
     /// A permanent deletion in the verified owner chat retires only the
-    /// matching photo captures, including an already-materialized receipt.
-    pub async fn retire_deleted_native_photos(
+    /// matching media captures, including an already-materialized receipt.
+    pub async fn retire_deleted_native_media(
         &self,
         epoch: NativeIdentityEpoch,
         chat_id: u64,
@@ -945,7 +1013,7 @@ impl TelegramAccountChannel {
                     return Ok(());
                 }
                 s.pending.retain(|_, pending| {
-                    pending.photo.is_none() || !message_ids.contains(&pending.meta.message_id)
+                    pending.media.is_none() || !message_ids.contains(&pending.meta.message_id)
                 });
                 s.active.retain(|_, active| {
                     !active
@@ -1016,25 +1084,28 @@ impl TelegramAccountChannel {
             })
         })
     }
-    pub fn capture_selective_photo(
+    pub fn capture_selective_media(
         &self,
         window: SelectiveReceiveWindow,
         message_id: u64,
         sent_at_secs: u64,
-    ) -> Result<SelectivePhotoReceipt> {
-        ensure!(self.photos, "account photo ingress disabled");
+        kind: DeferredMediaKind,
+    ) -> Result<SelectiveMediaReceipt> {
+        ensure!(self.options.allows(kind), "account media ingress disabled");
         self.capture_selective_receive(window, message_id, sent_at_secs)
-            .map(SelectivePhotoReceipt)
+            .map(|receipt| SelectiveMediaReceipt(receipt, kind))
     }
-    pub async fn submit_selective_photo(
+    pub async fn submit_selective_media(
         &self,
-        receipt: SelectivePhotoReceipt,
-        descriptor: PhotoDescriptor,
+        receipt: SelectiveMediaReceipt,
+        descriptor: DeferredMediaDescriptor,
         caption: String,
     ) -> Result<()> {
         ensure!(
-            self.photos && caption.len() <= MAX_ACCOUNT_TEXT_BYTES,
-            "account photo caption denied"
+            self.options.allows(descriptor.kind())
+                && receipt.1 == descriptor.kind()
+                && caption.len() <= MAX_ACCOUNT_TEXT_BYTES,
+            "account media caption denied"
         );
         let receipt = receipt.0;
         let update = TextUpdate {
@@ -1045,7 +1116,10 @@ impl TelegramAccountChannel {
             ordinary_private_human: true,
             safe_unforwarded_non_ephemeral: true,
             body: if caption.trim().is_empty() {
-                "[Photo]".into()
+                match descriptor.kind() {
+                    DeferredMediaKind::Photo => "[Photo]".into(),
+                    DeferredMediaKind::Document => "[Document]".into(),
+                }
             } else {
                 caption
             },
@@ -1065,7 +1139,7 @@ impl TelegramAccountChannel {
         &self,
         receipt: SelectiveTextReceipt,
         update: TextUpdate,
-        photo: Option<PhotoDescriptor>,
+        media: Option<DeferredMediaDescriptor>,
     ) -> Result<()> {
         ensure!(
             update.message_id == receipt.message_id
@@ -1124,7 +1198,7 @@ impl TelegramAccountChannel {
                 s.pending.insert(
                     id,
                     Pending {
-                        photo,
+                        media,
                         captured,
                         meta,
                         original: msg.clone(),
@@ -1528,7 +1602,7 @@ impl Channel for TelegramAccountChannel {
                 s.active.insert(
                     msg.id,
                     Active {
-                        media: p.photo.map(|descriptor| ActiveMedia {
+                        media: p.media.map(|descriptor| ActiveMedia {
                             message_id: p.meta.message_id,
                             descriptor,
                             stage: MediaStage::Ready,
@@ -1562,7 +1636,7 @@ impl Channel for TelegramAccountChannel {
             .await
     }
     async fn inbound_media_status(&self, msg: &ChannelMessage) -> DeferredMediaStatus {
-        if !self.photos {
+        if !self.options.photos && !self.options.documents {
             return DeferredMediaStatus::None;
         }
         let msg = msg.clone();
@@ -1583,7 +1657,7 @@ impl Channel for TelegramAccountChannel {
                     Some(m)
                         if matches!(m.stage, MediaStage::Ready | MediaStage::Done) && !a.sent =>
                     {
-                        DeferredMediaStatus::PhotoReady
+                        DeferredMediaStatus::Ready(m.descriptor.kind())
                     }
                     Some(_) => DeferredMediaStatus::Blocked,
                 })
@@ -1598,7 +1672,7 @@ impl Channel for TelegramAccountChannel {
         cancel: CancellationToken,
     ) -> Result<(MediaAttachment, CancellationToken)> {
         ensure!(
-            self.photos && !cancel.is_cancelled(),
+            (self.options.photos || self.options.documents) && !cancel.is_cancelled(),
             "account media disabled or cancelled"
         );
         let msg = msg.clone();
@@ -1959,16 +2033,17 @@ mod tests {
             let worker = channel.clone();
             let receipt = std::thread::spawn(move || {
                 let window = worker.begin_selective_receive_for(epoch)?;
-                worker.capture_selective_photo(window, 7, now)
+                worker.capture_selective_media(window, 7, now, DeferredMediaKind::Photo)
             })
             .join()
             .unwrap()
             .unwrap();
             let data = crate::util::jpeg_test_header(0xc0, 16, 16, false);
             let descriptor =
-                PhotoDescriptor::new(17, data.len() as i64, data.len() as i64, 16, 16).unwrap();
+                DeferredMediaDescriptor::photo(17, data.len() as i64, data.len() as i64, 16, 16)
+                    .unwrap();
             channel
-                .submit_selective_photo(receipt, descriptor, "caption".into())
+                .submit_selective_media(receipt, descriptor, "caption".into())
                 .await
                 .unwrap();
             let msg = tokio::time::timeout(COMMAND_TIMEOUT, inbound.recv())
@@ -1993,7 +2068,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 channel.inbound_media_status(&msg).await,
-                DeferredMediaStatus::PhotoReady
+                DeferredMediaStatus::Ready(DeferredMediaKind::Photo)
             );
             let cancel = CancellationToken::new();
             let work = channel.materialize_inbound_media(&msg, cancel.clone());
@@ -2046,7 +2121,7 @@ mod tests {
             (1, i64::MAX, 1, 1, 1),
             (1, 1, 1, 0, 1),
         ] {
-            assert!(PhotoDescriptor::new(id, size, expected, width, height).is_err());
+            assert!(DeferredMediaDescriptor::photo(id, size, expected, width, height).is_err());
         }
     }
 

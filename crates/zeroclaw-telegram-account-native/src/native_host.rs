@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_channels::{
     orchestrator::{NativeAccountRegistration, start_channels_with_native_account},
     telegram_account::{
-        AccountEnrollment, NativeConsentTicket, OutboundText, SubmissionOutcome,
-        TelegramAccountChannel,
+        AccountChannelOptions, AccountEnrollment, NativeConsentTicket, OutboundText,
+        SubmissionOutcome, TelegramAccountChannel,
     },
 };
 use zeroclaw_config::schema::Config;
@@ -102,8 +102,29 @@ impl NativeAccountHost {
         receipt_db: PathBuf,
         photos: bool,
     ) -> Result<Self> {
+        Self::open_with_media_ingress(
+            alias,
+            agent,
+            enrollment,
+            receipt_db,
+            AccountChannelOptions {
+                photos,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Trusted, explicit media kinds; no account login or consent implied.
+    pub async fn open_with_media_ingress(
+        alias: String,
+        agent: String,
+        enrollment: AccountEnrollment,
+        receipt_db: PathBuf,
+        options: AccountChannelOptions,
+    ) -> Result<Self> {
         let (channel, outbound) =
-            TelegramAccountChannel::open_with_photo_ingress(alias, enrollment, receipt_db, photos)
+            TelegramAccountChannel::open_with_media_ingress(alias, enrollment, receipt_db, options)
                 .await?;
         let channel = Arc::new(channel);
         let registration = NativeAccountRegistration::new(channel.clone(), agent).await?;

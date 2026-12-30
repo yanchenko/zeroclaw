@@ -2,7 +2,7 @@
 use super::*;
 use crate::telegram_account::{
     AccountChannelOptions, AccountEnrollment, DeferredMediaDescriptor, NativeIdentityEpoch,
-    PhotoDescriptor, SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
+    SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 use std::sync::Mutex as StdMutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -166,7 +166,7 @@ impl AccountFixture {
         &self,
         key: u64,
         caption: &str,
-        descriptor: PhotoDescriptor,
+        descriptor: DeferredMediaDescriptor,
     ) -> anyhow::Result<ChannelMessage> {
         self.media_candidate(key, caption, descriptor).await
     }
@@ -802,7 +802,8 @@ async fn telegram_account_photo_current_turn_only_and_caption_cannot_load_other_
         .write_to(&mut jpeg, image::ImageFormat::Jpeg)
         .unwrap();
     let data = jpeg.into_inner();
-    let descriptor = PhotoDescriptor::new(7, data.len() as i64, data.len() as i64, 1, 1).unwrap();
+    let descriptor =
+        DeferredMediaDescriptor::photo(7, data.len() as i64, data.len() as i64, 1, 1).unwrap();
     let msg = f
         .photo_candidate(
             7,
@@ -892,7 +893,11 @@ async fn telegram_account_photo_without_vision_does_not_download() {
         ..Default::default()
     };
     let msg = f
-        .photo_candidate(7, "photo", PhotoDescriptor::new(7, 128, 128, 1, 1).unwrap())
+        .photo_candidate(
+            7,
+            "photo",
+            DeferredMediaDescriptor::photo(7, 128, 128, 1, 1).unwrap(),
+        )
         .await
         .unwrap();
     let mut offers = f.take_native_media_receiver().await.unwrap();
@@ -1227,7 +1232,7 @@ async fn telegram_account_photo_revoke_or_delete_does_not_cancel_dispatch_genera
             .unwrap();
         let data = jpeg.into_inner();
         let descriptor =
-            PhotoDescriptor::new(7, data.len() as i64, data.len() as i64, 1, 1).unwrap();
+            DeferredMediaDescriptor::photo(7, data.len() as i64, data.len() as i64, 1, 1).unwrap();
         let photo = f
             .photo_candidate(7, "what is this?", descriptor)
             .await
@@ -1252,7 +1257,7 @@ async fn telegram_account_photo_revoke_or_delete_does_not_cancel_dispatch_genera
             f.complete_native_media(f.epoch, claim, data).await.unwrap();
             provider.started.notified().await;
             if delete {
-                f.retire_deleted_native_photos(f.epoch, 42, vec![7])
+                f.retire_deleted_native_media(f.epoch, 42, vec![7])
                     .await
                     .unwrap();
             } else {
@@ -1284,17 +1289,17 @@ async fn telegram_account_delete_retires_only_matching_pending_photo() {
     let dir = crate::telegram_account::private_test_dir();
     let f =
         Arc::new(AccountFixture::open_with_photos(&dir.path().join("receipts.sqlite"), true).await);
-    let descriptor = PhotoDescriptor::new(7, 128, 128, 1, 1).unwrap();
+    let descriptor = DeferredMediaDescriptor::photo(7, 128, 128, 1, 1).unwrap();
     let deleted = f.photo_candidate(7, "deleted", descriptor).await.unwrap();
     let other = f
         .photo_candidate(8, "still present", descriptor)
         .await
         .unwrap();
     let text = f.candidate(9, "text still present").await.unwrap();
-    f.retire_deleted_native_photos(f.epoch, 41, vec![7])
+    f.retire_deleted_native_media(f.epoch, 41, vec![7])
         .await
         .unwrap();
-    f.retire_deleted_native_photos(f.epoch, 42, vec![7, 9])
+    f.retire_deleted_native_media(f.epoch, 42, vec![7, 9])
         .await
         .unwrap();
     assert!(!f.admit_inbound(&deleted).await.unwrap());

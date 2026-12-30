@@ -7,9 +7,9 @@ use tdlib_native::{
     native::{ClientId, ProjectedUpdate},
 };
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES, PhotoDescriptor,
-    SelectivePhotoReceipt, SelectiveReceiveWindow, SelectiveTextReceipt, TelegramAccountChannel,
-    TextUpdate,
+    AccountEnrollment, DeferredMediaDescriptor, DeferredMediaKind, MAX_ACCOUNT_EVENT_AGE_SECS,
+    MAX_ACCOUNT_TEXT_BYTES, SelectiveMediaReceipt, SelectiveReceiveWindow, SelectiveTextReceipt,
+    TelegramAccountChannel, TextUpdate,
 };
 use zeroclaw_channels::telegram_sticker::{StickerFormat, is_bounded_emoji};
 /// Required scalar facts have no serde defaults. Unknown/forbidden object
@@ -80,6 +80,7 @@ struct ContentMeta {
     voice_note: Option<IgnoredAny>,
     audio: Option<IgnoredAny>,
     photo: Option<PhotoHeaderMeta>,
+    document: Option<IgnoredAny>,
     video: Option<IgnoredAny>,
     has_spoiler: Option<bool>,
     is_secret: Option<bool>,
@@ -153,7 +154,7 @@ enum TextKind {
     Plain,
     RegularEmoji,
     Sticker(StickerFormat),
-    Photo,
+    Media(DeferredMediaKind),
 }
 #[derive(Clone, Copy)]
 struct MessageHeader {
@@ -287,6 +288,7 @@ impl Envelope {
                             && m.content.caption.is_none()
                             && m.content.voice_note.is_none()
                             && m.content.photo.is_none()
+                            && m.content.document.is_none()
                             && m.content.video.is_none()
                             && m.content.has_spoiler.is_none()
                             && m.content.is_secret.is_none()
@@ -309,6 +311,7 @@ impl Envelope {
                             && m.content.caption.is_none()
                             && m.content.voice_note.is_none()
                             && m.content.photo.is_none()
+                            && m.content.document.is_none()
                             && m.content.video.is_none()
                             && m.content.has_spoiler.is_none()
                             && m.content.is_secret.is_none()
@@ -332,6 +335,7 @@ impl Envelope {
                                 .photo
                                 .as_ref()
                                 .is_some_and(|photo| photo.kind == "photo" && !photo.has_stickers)
+                            && m.content.document.is_none()
                             && m.content.has_spoiler == Some(false)
                             && m.content.is_secret == Some(false)
                             && m.content.video.is_none()
@@ -344,7 +348,31 @@ impl Envelope {
                             && m.content.is_premium.is_none(),
                         "account photo metadata denied"
                     );
-                    TextKind::Photo
+                    TextKind::Media(DeferredMediaKind::Photo)
+                }
+                "messageDocument" => {
+                    let caption =
+                        m.content.caption.as_ref().ok_or_else(|| {
+                            anyhow::Error::msg("account document caption missing")
+                        })?;
+                    ensure!(
+                        caption.kind == "formattedText"
+                            && caption.entities.is_empty()
+                            && m.content.document.is_some()
+                            && m.content.photo.is_none()
+                            && m.content.video.is_none()
+                            && m.content.text.is_none()
+                            && m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none(),
+                        "account document metadata denied"
+                    );
+                    TextKind::Media(DeferredMediaKind::Document)
                 }
                 "messageSticker" => {
                     ensure!(
@@ -355,6 +383,7 @@ impl Envelope {
                             && m.content.caption.is_none()
                             && m.content.voice_note.is_none()
                             && m.content.photo.is_none()
+                            && m.content.document.is_none()
                             && m.content.video.is_none()
                             && m.content.has_spoiler.is_none()
                             && m.content.is_secret.is_none()
@@ -398,7 +427,10 @@ impl MessageHeader {
         Ok(())
     }
     fn into_text(self, enrolled: AccountEnrollment, body: String) -> Result<TextUpdate> {
-        ensure!(self.kind != TextKind::Photo, "photo is not text");
+        ensure!(
+            !matches!(self.kind, TextKind::Media(_)),
+            "media is not text"
+        );
         let body = if let TextKind::Sticker(format) = self.kind {
             format
                 .describe(Some(&body))
@@ -510,12 +542,12 @@ struct PhotoMeta {
 struct PhotoSize {
     #[serde(rename = "@type")]
     kind: String,
-    photo: PhotoFile,
+    photo: MediaFile,
     width: i32,
     height: i32,
 }
 #[derive(Deserialize)]
-struct PhotoFile {
+struct MediaFile {
     #[serde(rename = "@type")]
     kind: String,
     id: i32,
@@ -523,7 +555,7 @@ struct PhotoFile {
     expected_size: Int53,
 }
 impl PhotoContent {
-    fn descriptor(self) -> Result<(PhotoDescriptor, String)> {
+    fn descriptor(self) -> Result<(DeferredMediaDescriptor, String)> {
         ensure!(
             self.kind == "messagePhoto"
                 && self.photo.kind == "photo"
@@ -545,7 +577,7 @@ impl PhotoContent {
             .flatten()
             .filter(|s| s.kind == "photoSize" && s.photo.kind == "file")
             .filter_map(|s| {
-                PhotoDescriptor::new(
+                DeferredMediaDescriptor::photo(
                     s.photo.id,
                     s.photo.size.get(),
                     s.photo.expected_size.get(),
@@ -572,15 +604,61 @@ impl PhotoContent {
     }
 }
 
+#[derive(Deserialize)]
+struct DocumentEnvelope {
+    message: DocumentMessage,
+}
+#[derive(Deserialize)]
+struct DocumentMessage {
+    content: DocumentContent,
+}
+#[derive(Deserialize)]
+struct DocumentContent {
+    #[serde(rename = "@type")]
+    kind: String,
+    document: DocumentMeta,
+    caption: CaptionBody,
+}
+#[derive(Deserialize)]
+struct DocumentMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    mime_type: String,
+    document: MediaFile,
+}
+impl DocumentContent {
+    fn descriptor(self) -> Result<(DeferredMediaDescriptor, String)> {
+        ensure!(
+            self.kind == "messageDocument"
+                && self.document.kind == "document"
+                && self.document.document.kind == "file"
+                && self.caption.kind == "formattedText"
+                && self.caption.entities.is_empty()
+                && self.caption.text.len() <= MAX_ACCOUNT_TEXT_BYTES,
+            "account document descriptor denied"
+        );
+        let file = self.document.document;
+        Ok((
+            DeferredMediaDescriptor::document(
+                file.id,
+                file.size.get(),
+                file.expected_size.get(),
+                &self.document.mime_type,
+            )?,
+            self.caption.text,
+        ))
+    }
+}
+
 pub(super) enum ProjectedInbound {
     Text(SelectiveTextReceipt, TextUpdate),
-    Photo(SelectivePhotoReceipt, PhotoDescriptor, String),
+    Media(SelectiveMediaReceipt, DeferredMediaDescriptor, String),
 }
 
 trait ProjectionSource {
     fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader>;
     fn body(&self, kind: TextKind) -> Result<String>;
-    fn photo(&self) -> Result<(PhotoDescriptor, String)>;
+    fn media(&self, kind: DeferredMediaKind) -> Result<(DeferredMediaDescriptor, String)>;
 }
 fn capture_actor_message<S: ProjectionSource>(
     source: &S,
@@ -590,13 +668,17 @@ fn capture_actor_message<S: ProjectionSource>(
 ) -> Result<ProjectedInbound> {
     let enrolled = window.enrollment();
     let header = source.header(enrolled, now_secs)?;
-    if header.kind == TextKind::Photo {
-        let receipt =
-            channel.capture_selective_photo(window, header.message_id, header.sent_at_secs)?;
+    if let TextKind::Media(kind) = header.kind {
+        let receipt = channel.capture_selective_media(
+            window,
+            header.message_id,
+            header.sent_at_secs,
+            kind,
+        )?;
         receipt.check_projection_deadline()?;
         // Same borrowed update and receive window; never project a file or caption before capture.
-        let (descriptor, caption) = source.photo()?;
-        return Ok(ProjectedInbound::Photo(receipt, descriptor, caption));
+        let (descriptor, caption) = source.media(kind)?;
+        return Ok(ProjectedInbound::Media(receipt, descriptor, caption));
     }
     let receipt =
         channel.capture_selective_receive(window, header.message_id, header.sent_at_secs)?;
@@ -613,7 +695,7 @@ fn capture_actor_text<S: ProjectionSource>(
 ) -> Result<(SelectiveTextReceipt, TextUpdate)> {
     match capture_actor_message(source, channel, window, now_secs)? {
         ProjectedInbound::Text(receipt, text) => Ok((receipt, text)),
-        ProjectedInbound::Photo(..) => anyhow::bail!("photo is not text"),
+        ProjectedInbound::Media(..) => anyhow::bail!("media is not text"),
     }
 }
 impl ProjectionSource for ProjectedUpdate<'_> {
@@ -633,16 +715,25 @@ impl ProjectionSource for ProjectedUpdate<'_> {
             TextKind::Sticker(_) => self
                 .project::<StickerEnvelope>()
                 .map(|body| body.message.content.sticker.emoji),
-            TextKind::Photo => anyhow::bail!("photo is not text"),
+            TextKind::Media(_) => anyhow::bail!("media is not text"),
         }
         .map_err(|_| anyhow::Error::msg("account native body malformed"))
     }
-    fn photo(&self) -> Result<(PhotoDescriptor, String)> {
-        self.project::<PhotoEnvelope>()
-            .map_err(|_| anyhow::Error::msg("account photo body malformed"))?
-            .message
-            .content
-            .descriptor()
+    fn media(&self, kind: DeferredMediaKind) -> Result<(DeferredMediaDescriptor, String)> {
+        match kind {
+            DeferredMediaKind::Photo => self
+                .project::<PhotoEnvelope>()
+                .map_err(|_| anyhow::Error::msg("account photo body malformed"))?
+                .message
+                .content
+                .descriptor(),
+            DeferredMediaKind::Document => self
+                .project::<DocumentEnvelope>()
+                .map_err(|_| anyhow::Error::msg("account document body malformed"))?
+                .message
+                .content
+                .descriptor(),
+        }
     }
 }
 /// Call only within the same borrowed native receive callback, on the
@@ -704,17 +795,24 @@ impl ProjectionSource for RawFixture<'_> {
                 .map(|body| body.message.content.emoji),
             TextKind::Sticker(_) => serde_json::from_str::<StickerEnvelope>(self.wire)
                 .map(|body| body.message.content.sticker.emoji),
-            TextKind::Photo => anyhow::bail!("photo is not text"),
+            TextKind::Media(_) => anyhow::bail!("media is not text"),
         }
         .map_err(|_| anyhow::Error::msg("fixture body malformed"))
     }
-    fn photo(&self) -> Result<(PhotoDescriptor, String)> {
+    fn media(&self, kind: DeferredMediaKind) -> Result<(DeferredMediaDescriptor, String)> {
         self.body_calls.set(self.body_calls.get() + 1);
-        serde_json::from_str::<PhotoEnvelope>(self.wire)
-            .map_err(|_| anyhow::Error::msg("fixture photo malformed"))?
-            .message
-            .content
-            .descriptor()
+        match kind {
+            DeferredMediaKind::Photo => serde_json::from_str::<PhotoEnvelope>(self.wire)
+                .map_err(|_| anyhow::Error::msg("fixture photo malformed"))?
+                .message
+                .content
+                .descriptor(),
+            DeferredMediaKind::Document => serde_json::from_str::<DocumentEnvelope>(self.wire)
+                .map_err(|_| anyhow::Error::msg("fixture document malformed"))?
+                .message
+                .content
+                .descriptor(),
+        }
     }
 }
 #[cfg(all(test, unix))]
@@ -769,7 +867,7 @@ mod tests {
             let source=RawFixture {wire:&wire,body_calls:Cell::new(0)};
             let window=channel.begin_selective_receive_for(epoch).unwrap();
             match capture_actor_message(&source,&channel,window,now()).unwrap() {
-                ProjectedInbound::Photo(receipt,descriptor,caption)=>(receipt,descriptor,caption),
+                ProjectedInbound::Media(receipt,descriptor,caption)=>(receipt,descriptor,caption),
                 _=>panic!("expected photo"),
             }
         }).join().unwrap();
@@ -779,7 +877,7 @@ mod tests {
         assert!(
             actor
                 .channel
-                .submit_selective_photo(receipt, descriptor, caption)
+                .submit_selective_media(receipt, descriptor, caption)
                 .await
                 .is_err()
         );
