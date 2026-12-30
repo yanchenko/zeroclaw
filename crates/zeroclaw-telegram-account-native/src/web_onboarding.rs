@@ -19,8 +19,14 @@ use std::{
 };
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
-use zeroclaw_channels::{orchestrator::NativeAccountRegistration, telegram_account::AccountEnrollment};
-use zeroclaw_config::{live::{ConfigRevision, LiveConfigHandle}, providers::SpeechToSpeechProviderRef, schema::{Config, TelegramAccountConfig}};
+use zeroclaw_channels::{
+    orchestrator::NativeAccountRegistration, telegram_account::AccountEnrollment,
+};
+use zeroclaw_config::{
+    live::{ConfigRevision, LiveConfigHandle},
+    providers::SpeechToSpeechProviderRef,
+    schema::{Config, TelegramAccountConfig},
+};
 use zeroize::Zeroizing;
 
 fn nonce() -> Result<String> {
@@ -199,7 +205,10 @@ fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
                 "libtdjson.so"
             }),
     };
-    ensure!(library.is_absolute(), "Telegram native library path must be absolute");
+    ensure!(
+        library.is_absolute(),
+        "Telegram native library path must be absolute"
+    );
     let library = library.canonicalize()?;
     let digest = digest_library(&library)?;
     let requested_state = match profile.filter(|p| !p.state_directory.is_empty()) {
@@ -361,16 +370,25 @@ impl WebAccountController {
         generation_closed: bool,
     ) {
         let phase = state.phase;
-        let Some(draft) = state.draft.as_mut() else { return; };
+        let Some(draft) = state.draft.as_mut() else {
+            return;
+        };
         let candidate_expired = matches!(phase, "confirm_owner" | "starting")
-            && draft.candidate.as_ref().is_some_and(|candidate| !candidate.is_current());
+            && draft
+                .candidate
+                .as_ref()
+                .is_some_and(|candidate| !candidate.is_current());
         let stale = if candidate_expired || !operator_still_allowed(config, &draft.operator) {
             true
         } else if generation_closed || draft.config_revision != Some(revision) {
-            let published = phase == "starting" && draft.record.as_ref()
-                .is_some_and(|record| scope_matches(config, &record.scope).is_ok());
-            let previous = !generation_closed && plan(config, &draft.plan.preview.alias, &draft.plan.preview.agent)
-                .is_ok_and(|current| draft.plan.same_binding(&current));
+            let published = phase == "starting"
+                && draft
+                    .record
+                    .as_ref()
+                    .is_some_and(|record| scope_matches(config, &record.scope).is_ok());
+            let previous = !generation_closed
+                && plan(config, &draft.plan.preview.alias, &draft.plan.preview.agent)
+                    .is_ok_and(|current| draft.plan.same_binding(&current));
             !published && !previous
         } else {
             false
@@ -427,7 +445,11 @@ impl WebAccountController {
                 change = live.changed_since(revision) => change,
             };
             let mut state = self.0.lock().await;
-            if !state.draft.as_ref().is_some_and(|draft| draft.setup_id == setup_id) {
+            if !state
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.setup_id == setup_id)
+            {
                 return;
             }
             let (config, current) = live.snapshot_with_revision();
@@ -461,7 +483,13 @@ impl WebAccountController {
                 None
             };
             return SetupStatus {
-                phase: if prompt.is_some() { "login" } else if qr_matrix.is_some() { "qr" } else { phase },
+                phase: if prompt.is_some() {
+                    "login"
+                } else if qr_matrix.is_some() {
+                    "qr"
+                } else {
+                    phase
+                },
                 setup_id: Some(draft.setup_id.clone()),
                 prompt,
                 prompt_id,
@@ -509,7 +537,8 @@ impl WebAccountController {
             } else {
                 None
             };
-            let expose_prompt = !matches!(phase, "restart_required" | "connected" | "needs_consent");
+            let expose_prompt =
+                !matches!(phase, "restart_required" | "connected" | "needs_consent");
             let mut result = empty_status(phase);
             result.candidate = Some(active.scope.clone());
             result.chat_allowed = phase == "connected" && active.chat_allowed;
@@ -722,7 +751,10 @@ impl WebAccountController {
         // The live publication observer owns stale-scope cancellation even
         // if the browser disconnects or scans a QR without a prompt callback.
         tokio::spawn(self.clone().watch_draft(
-            live.clone(), task_id.clone(), task_cancel.clone(), revision,
+            live.clone(),
+            task_id.clone(),
+            task_cancel.clone(),
+            revision,
         ));
         // This task is intentionally retained if the HTTP request disconnects;
         // the local setup ID, cancellation and native input deadlines own it.
@@ -789,7 +821,10 @@ impl WebAccountController {
         prompt_id: &str,
         value: Zeroizing<String>,
     ) -> Result<()> {
-        ensure!(operator_still_allowed(config, operator), "Telegram operator unavailable");
+        ensure!(
+            operator_still_allowed(config, operator),
+            "Telegram operator unavailable"
+        );
         let mut state = self.0.lock().await;
         if let Some(active) = state
             .active
@@ -797,7 +832,10 @@ impl WebAccountController {
             .filter(|active| active.scope.operator == operator && active.login_id == setup_id)
         {
             scope_matches(config, &active.scope)?;
-            ensure!(!active.control.native_transport_stopped(), "Telegram native login stopped");
+            ensure!(
+                !active.control.native_transport_stopped(),
+                "Telegram native login stopped"
+            );
             ensure!(
                 !value.is_empty()
                     && value.len() <= 256
@@ -908,10 +946,17 @@ impl WebAccountController {
         if state.phase != "starting" {
             return;
         }
-        let Some(draft) = state.draft.as_mut().filter(|draft| {
-            draft.operator == operator && draft.setup_id == setup_id
-        }) else { return; };
-        let mut usable = draft.candidate.as_ref().is_some_and(DiscoveredEnrollment::is_current);
+        let Some(draft) = state
+            .draft
+            .as_mut()
+            .filter(|draft| draft.operator == operator && draft.setup_id == setup_id)
+        else {
+            return;
+        };
+        let mut usable = draft
+            .candidate
+            .as_ref()
+            .is_some_and(DiscoveredEnrollment::is_current);
         if let Some(record) = draft.record.as_mut() {
             let chat = revoke_remembered(&draft.plan.config_dir, &record.scope);
             let voice = revoke_remembered_voice(&draft.plan.config_dir, &record.scope);
@@ -943,7 +988,10 @@ impl WebAccountController {
             let voice = revoke_remembered_voice(&active.config_dir, &active.scope);
             active.chat_allowed = false;
             state.phase = "restart_required";
-            ensure!(chat.is_ok() && voice.is_ok(), "Telegram cancelled grant revocation unverified");
+            ensure!(
+                chat.is_ok() && voice.is_ok(),
+                "Telegram cancelled grant revocation unverified"
+            );
             return Ok(());
         }
 
@@ -972,7 +1020,9 @@ impl WebAccountController {
         if state.active.is_some() {
             return false;
         }
-        let Ok(Some(record)) = managed_record(config) else { return false; };
+        let Ok(Some(record)) = managed_record(config) else {
+            return false;
+        };
         if state.native_claimed || state.phase == "starting" {
             return candidate_matches(&state, &record);
         }
@@ -990,14 +1040,22 @@ impl WebAccountController {
         if state.active.is_some() {
             return Ok(None);
         }
-        ensure!(!generation.is_cancelled(), "Telegram daemon generation cancelled");
-        let Some(record) = managed_record(config)? else { return Ok(None); };
+        ensure!(
+            !generation.is_cancelled(),
+            "Telegram daemon generation cancelled"
+        );
+        let Some(record) = managed_record(config)? else {
+            return Ok(None);
+        };
         let candidate = if state.phase == "starting" {
             ensure!(
                 candidate_matches(&state, &record),
                 "Telegram setup scope changed before activation"
             );
-            state.draft.as_mut().and_then(|draft| draft.candidate.take())
+            state
+                .draft
+                .as_mut()
+                .and_then(|draft| draft.candidate.take())
         } else {
             None
         };
@@ -1012,9 +1070,13 @@ impl WebAccountController {
             (None, None)
         };
         let host = NativeAccountHost::open_in_generation(
-            record.scope.alias.clone(), record.scope.agent.clone(), record.scope.enrollment(),
-            record.scope.state_directory.join("receipts.sqlite"), generation,
-        ).await?;
+            record.scope.alias.clone(),
+            record.scope.agent.clone(),
+            record.scope.enrollment(),
+            record.scope.state_directory.join("receipts.sqlite"),
+            generation,
+        )
+        .await?;
         let control = host.control();
         let (prompt_tx, prompts) = if candidate.is_none() {
             let (tx, rx) = mpsc::channel(1);
@@ -1038,26 +1100,49 @@ impl WebAccountController {
             qr,
         });
         Ok(Some(ManagedAccount {
-            host, candidate, parameters, prompt_tx, controller: self.clone(), control,
+            host,
+            candidate,
+            parameters,
+            prompt_tx,
+            controller: self.clone(),
+            control,
         }))
     }
 
     /// Explicit current paired operator Chat grant/revoke; never Voice.
     pub async fn set_chat(&self, config: &Config, operator: &str, allow: bool) -> Result<()> {
-        ensure!(operator_still_allowed(config, operator), "Telegram operator unavailable");
+        ensure!(
+            operator_still_allowed(config, operator),
+            "Telegram operator unavailable"
+        );
         let mut state = self.0.lock().await;
         ensure!(
             !allow || matches!(state.phase, "connected" | "needs_consent"),
             "Telegram identity not verified"
         );
-        let active = state.active.as_mut().filter(|active| active.scope.operator == operator)
-            .ok_or_else(|| anyhow::Error::msg("Telegram managed account absent or operator mismatch"))?;
+        let active = state
+            .active
+            .as_mut()
+            .filter(|active| active.scope.operator == operator)
+            .ok_or_else(|| {
+                anyhow::Error::msg("Telegram managed account absent or operator mismatch")
+            })?;
         if allow {
             scope_matches(config, &active.scope)?;
-            ensure!(active.control.identity_available().await, "Telegram identity not verified");
-            let vault = Vault::open(&active.config_dir, &active.scope.state_directory, &active.scope.alias)?;
+            ensure!(
+                active.control.identity_available().await,
+                "Telegram identity not verified"
+            );
+            let vault = Vault::open(
+                &active.config_dir,
+                &active.scope.state_directory,
+                &active.scope.alias,
+            )?;
             let mut record = vault.read()?;
-            ensure!(record.scope == active.scope, "Telegram protected scope changed");
+            ensure!(
+                record.scope == active.scope,
+                "Telegram protected scope changed"
+            );
             let ticket = active.control.prepare_chat_consent().await?;
             active.control.grant_chat_consent(ticket).await?;
             if vault.remember(&mut record).is_err() {
@@ -1085,13 +1170,26 @@ impl WebAccountController {
 
     async fn restore_consent(&self, live: &zeroclaw_config::live::LiveConfigHandle) -> Result<()> {
         let mut state = self.0.lock().await;
-        let active = state.active.as_mut().ok_or_else(|| anyhow::Error::msg("Telegram managed account absent"))?;
+        let active = state
+            .active
+            .as_mut()
+            .ok_or_else(|| anyhow::Error::msg("Telegram managed account absent"))?;
         let (config, revision) = live.snapshot_with_revision();
         scope_matches(&config, &active.scope)?;
-        ensure!(active.control.identity_available().await, "Telegram identity not verified");
-        let vault = Vault::open(&active.config_dir, &active.scope.state_directory, &active.scope.alias)?;
+        ensure!(
+            active.control.identity_available().await,
+            "Telegram identity not verified"
+        );
+        let vault = Vault::open(
+            &active.config_dir,
+            &active.scope.state_directory,
+            &active.scope.alias,
+        )?;
         let record = vault.read()?;
-        ensure!(record.scope == active.scope, "Telegram protected scope changed");
+        ensure!(
+            record.scope == active.scope,
+            "Telegram protected scope changed"
+        );
         active.chat_allowed = false;
         if vault.remembered(&record) {
             let ticket = active.control.prepare_chat_consent().await?;
@@ -1103,7 +1201,11 @@ impl WebAccountController {
             active.chat_allowed = true;
         }
         active.operator_revision = Some(revision);
-        state.phase = if active.chat_allowed { "connected" } else { "needs_consent" };
+        state.phase = if active.chat_allowed {
+            "connected"
+        } else {
+            "needs_consent"
+        };
         Ok(())
     }
 
@@ -1126,13 +1228,19 @@ impl WebAccountController {
             }
         }
         if state.draft.is_none() {
-            state.phase = if state.native_claimed { "restart_required" } else { "needs_setup" };
+            state.phase = if state.native_claimed {
+                "restart_required"
+            } else {
+                "needs_setup"
+            };
         }
     }
 
     async fn operator_current(&self, live: &zeroclaw_config::live::LiveConfigHandle) -> bool {
         let mut state = self.0.lock().await;
-        let Some(active) = state.active.as_mut() else { return false; };
+        let Some(active) = state.active.as_mut() else {
+            return false;
+        };
         if active.control.native_transport_stopped() {
             active.chat_allowed = false;
             return false;
@@ -1146,12 +1254,16 @@ impl WebAccountController {
             }
         }
         if active.chat_allowed {
-            let current = Vault::open(&active.config_dir, &active.scope.state_directory, &active.scope.alias)
-                .and_then(|vault| {
-                    let record = vault.read()?;
-                    Ok(record.scope == active.scope && vault.remembered(&record))
-                })
-                .unwrap_or(false);
+            let current = Vault::open(
+                &active.config_dir,
+                &active.scope.state_directory,
+                &active.scope.alias,
+            )
+            .and_then(|vault| {
+                let record = vault.read()?;
+                Ok(record.scope == active.scope && vault.remembered(&record))
+            })
+            .unwrap_or(false);
             if !current || !active.control.identity_available().await {
                 let revoked = active.control.revoke_chat_consent().await;
                 let durable = revoke_remembered(&active.config_dir, &active.scope);
@@ -1175,30 +1287,55 @@ impl WebAccountController {
 }
 
 fn managed_record(config: &Config) -> Result<Option<VaultRecord>> {
-    let mut managed = config.channels.telegram_account.iter()
-        .filter(|(_, profile)| profile.enabled && profile.web_vault.as_deref() == Some(VAULT_FORMAT));
-    let Some((alias, profile)) = managed.next() else { return Ok(None); };
-    ensure!(managed.next().is_none(), "Multiple managed Telegram accounts unsupported");
-    let vault = Vault::open(config_dir(config)?, Path::new(&profile.state_directory), alias)?;
+    let mut managed = config
+        .channels
+        .telegram_account
+        .iter()
+        .filter(|(_, profile)| {
+            profile.enabled && profile.web_vault.as_deref() == Some(VAULT_FORMAT)
+        });
+    let Some((alias, profile)) = managed.next() else {
+        return Ok(None);
+    };
+    ensure!(
+        managed.next().is_none(),
+        "Multiple managed Telegram accounts unsupported"
+    );
+    let vault = Vault::open(
+        config_dir(config)?,
+        Path::new(&profile.state_directory),
+        alias,
+    )?;
     let record = vault.read()?;
     scope_matches(config, &record.scope)?;
     Ok(Some(record))
 }
 
 fn candidate_matches(state: &State, record: &VaultRecord) -> bool {
-    state.phase == "starting" && state.draft.as_ref().is_some_and(|draft| {
-        draft.record.as_ref().is_some_and(|expected| expected.scope == record.scope)
-            && draft.candidate.as_ref().is_some_and(|candidate| {
-                candidate.is_current() && candidate.enrollment() == record.scope.enrollment()
-            })
-    })
+    state.phase == "starting"
+        && state.draft.as_ref().is_some_and(|draft| {
+            draft
+                .record
+                .as_ref()
+                .is_some_and(|expected| expected.scope == record.scope)
+                && draft.candidate.as_ref().is_some_and(|candidate| {
+                    candidate.is_current() && candidate.enrollment() == record.scope.enrollment()
+                })
+        })
 }
 
 fn empty_status(phase: &'static str) -> SetupStatus {
     SetupStatus {
-        phase, setup_id: None, prompt: None, prompt_id: None,
-        qr_matrix: None, candidate: None, verified_username: None,
-        chat_allowed: false, voice_allowed: false, voice_available: false,
+        phase,
+        setup_id: None,
+        prompt: None,
+        prompt_id: None,
+        qr_matrix: None,
+        candidate: None,
+        verified_username: None,
+        chat_allowed: false,
+        voice_allowed: false,
+        voice_available: false,
     }
 }
 
@@ -1215,14 +1352,21 @@ fn poll_prompt(
     }
 }
 
-fn prompt_status(pending: Option<&(String, LoginPrompt)>) -> (Option<String>, Option<&'static str>) {
-    pending.map(|(id, prompt)| {
-        (Some(id.clone()), Some(match prompt.kind() {
-            LoginPromptKind::PhoneNumber => "phone",
-            LoginPromptKind::Code => "code",
-            LoginPromptKind::Password => "password",
-        }))
-    }).unwrap_or((None, None))
+fn prompt_status(
+    pending: Option<&(String, LoginPrompt)>,
+) -> (Option<String>, Option<&'static str>) {
+    pending
+        .map(|(id, prompt)| {
+            (
+                Some(id.clone()),
+                Some(match prompt.kind() {
+                    LoginPromptKind::PhoneNumber => "phone",
+                    LoginPromptKind::Code => "code",
+                    LoginPromptKind::Password => "password",
+                }),
+            )
+        })
+        .unwrap_or((None, None))
 }
 
 pub struct ManagedAccount {
@@ -1244,11 +1388,24 @@ impl ManagedAccount {
         S: FnOnce(Config, NativeAccountRegistration, CancellationToken) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        let Self { host, candidate, parameters, prompt_tx, controller, control } = self;
+        let Self {
+            host,
+            candidate,
+            parameters,
+            prompt_tx,
+            controller,
+            control,
+        } = self;
         let restore = async {
             loop {
-                ensure!(!control.native_transport_stopped(), "Telegram native transport stopped");
-                ensure!(controller.operator_current(&live).await, "Telegram local operator revoked");
+                ensure!(
+                    !control.native_transport_stopped(),
+                    "Telegram native transport stopped"
+                );
+                ensure!(
+                    controller.operator_current(&live).await,
+                    "Telegram local operator revoked"
+                );
                 if control.identity_available().await {
                     return controller.restore_consent(&live).await;
                 }
@@ -1257,12 +1414,19 @@ impl ManagedAccount {
         };
         let worker = async {
             if let Some(candidate) = candidate {
-                host.run_discovered_session(config, candidate, None, supervise).await
+                host.run_discovered_session(config, candidate, None, supervise)
+                    .await
             } else {
-                let parameters = parameters.ok_or_else(|| anyhow::Error::msg("Telegram parameters absent"))?;
+                let parameters =
+                    parameters.ok_or_else(|| anyhow::Error::msg("Telegram parameters absent"))?;
                 // SAFETY: the exact persisted scope and library digest were
                 // validated by the one process-lifetime exclusive controller.
-                unsafe { host.run_supervised_login_session(config, parameters, prompt_tx, None, supervise).await }
+                unsafe {
+                    host.run_supervised_login_session(
+                        config, parameters, prompt_tx, None, supervise,
+                    )
+                    .await
+                }
             }
         };
         tokio::pin!(worker, restore);
@@ -1334,10 +1498,8 @@ mod tests {
             },
         );
         assert!(operator_still_allowed(&cfg, "other-operator"));
-        cfg.agents.insert(
-            "agent".into(),
-            AliasedAgentConfig::default(),
-        );
+        cfg.agents
+            .insert("agent".into(), AliasedAgentConfig::default());
         cfg.channels.telegram_account.insert(
             "private".into(),
             TelegramAccountConfig {
@@ -1417,9 +1579,11 @@ mod tests {
                 web_vault: Some(VAULT_FORMAT.into()),
             },
         );
-        cfg.agents.get_mut(&scope.agent).unwrap().channels.push(
-            format!("telegram_account.{}", scope.alias).into()
-        );
+        cfg.agents
+            .get_mut(&scope.agent)
+            .unwrap()
+            .channels
+            .push(format!("telegram_account.{}", scope.alias).into());
         cfg
     }
 
@@ -1438,21 +1602,90 @@ mod tests {
         let (prompt, receiver) =
             super::super::authenticated_bootstrap::test_login_prompt(LoginPromptKind::Code);
         tx.send(prompt).await.unwrap();
-        let own = controller.status(&zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(), "shared-operator").await;
+        let own = controller
+            .status(
+                &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
+                "shared-operator",
+            )
+            .await;
         assert_eq!(own.prompt, Some("code"));
         let id = own.prompt_id.unwrap();
-        let other = controller.status(&zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(), "other-operator").await;
+        let other = controller
+            .status(
+                &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
+                "other-operator",
+            )
+            .await;
         assert!(other.prompt_id.is_none() && other.candidate.is_none());
-        assert!(controller.answer(&cfg, "other-operator", "setup-fixture", &id, Zeroizing::new("test".into())).await.is_err());
-        assert!(controller.answer(&cfg, "shared-operator", "wrong", &id, Zeroizing::new("test".into())).await.is_err());
-        controller.answer(&cfg, "shared-operator", "setup-fixture", &id, Zeroizing::new("test".into())).await.unwrap();
+        assert!(
+            controller
+                .answer(
+                    &cfg,
+                    "other-operator",
+                    "setup-fixture",
+                    &id,
+                    Zeroizing::new("test".into())
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            controller
+                .answer(
+                    &cfg,
+                    "shared-operator",
+                    "wrong",
+                    &id,
+                    Zeroizing::new("test".into())
+                )
+                .await
+                .is_err()
+        );
+        controller
+            .answer(
+                &cfg,
+                "shared-operator",
+                "setup-fixture",
+                &id,
+                Zeroizing::new("test".into()),
+            )
+            .await
+            .unwrap();
         assert_eq!(receiver.try_recv().unwrap().as_str(), "test");
-        assert!(controller.answer(&cfg, "shared-operator", "setup-fixture", &id, Zeroizing::new("test".into())).await.is_err());
+        assert!(
+            controller
+                .answer(
+                    &cfg,
+                    "shared-operator",
+                    "setup-fixture",
+                    &id,
+                    Zeroizing::new("test".into())
+                )
+                .await
+                .is_err()
+        );
         assert!(controller.cancel("shared-operator", "wrong").await.is_err());
-        controller.cancel("shared-operator", "setup-fixture").await.unwrap();
+        controller
+            .cancel("shared-operator", "setup-fixture")
+            .await
+            .unwrap();
         assert!(cancel.is_cancelled());
-        assert_eq!(controller.status(&zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(), "shared-operator").await.phase, "restart_required");
-        assert!(controller.cancel("shared-operator", "setup-fixture").await.is_err());
+        assert_eq!(
+            controller
+                .status(
+                    &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
+                    "shared-operator"
+                )
+                .await
+                .phase,
+            "restart_required"
+        );
+        assert!(
+            controller
+                .cancel("shared-operator", "setup-fixture")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1472,19 +1705,27 @@ mod tests {
             state.draft = Some(draft);
         }
         let watcher = tokio::spawn(controller.clone().watch_draft(
-            live.handle(), "setup-fixture".into(), cancel.clone(), live.published_revision(),
+            live.handle(),
+            "setup-fixture".into(),
+            cancel.clone(),
+            live.published_revision(),
         ));
         let own = controller.status(&live.handle(), "shared-operator").await;
         assert!(own.qr_matrix.is_some());
         let mut changed = cfg;
         changed.agents.get_mut("agent").unwrap().enabled = false;
-        live.publish(live.next_revision().unwrap(), changed).unwrap();
+        live.publish(live.next_revision().unwrap(), changed)
+            .unwrap();
         // No status/answer/confirm call drives cancellation.
-        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
+            .await
+            .unwrap();
         watcher.await.unwrap();
         let status = controller.status(&live.handle(), "shared-operator").await;
         assert_eq!(status.phase, "restart_required");
-        assert!(status.qr_matrix.is_none() && status.prompt.is_none() && status.candidate.is_none());
+        assert!(
+            status.qr_matrix.is_none() && status.prompt.is_none() && status.candidate.is_none()
+        );
     }
 
     #[tokio::test]
@@ -1497,26 +1738,44 @@ mod tests {
             let scope = draft.record.as_ref().unwrap().scope.clone();
             draft.config_revision = Some(live.published_revision());
             if confirmed {
-                draft.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(scope.enrollment()));
+                draft.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
+                    scope.enrollment(),
+                ));
             }
             let controller = WebAccountController::default();
             {
                 let mut state = controller.0.lock().await;
                 state.native_claimed = true;
-                state.phase = if confirmed { "confirm_owner" } else { "connecting" };
+                state.phase = if confirmed {
+                    "confirm_owner"
+                } else {
+                    "connecting"
+                };
                 state.draft = Some(draft);
             }
             let watcher = tokio::spawn(controller.clone().watch_draft(
-                live.handle(), "setup-fixture".into(), cancel.clone(), live.published_revision(),
+                live.handle(),
+                "setup-fixture".into(),
+                cancel.clone(),
+                live.published_revision(),
             ));
             let committed = if confirmed {
-                controller.confirm(&cfg, "shared-operator", "setup-fixture", false).await.unwrap();
+                controller
+                    .confirm(&cfg, "shared-operator", "setup-fixture", false)
+                    .await
+                    .unwrap();
                 let config = committed_config(&cfg, &scope);
-                live.publish(live.next_revision().unwrap(), config.clone()).unwrap();
+                live.publish(live.next_revision().unwrap(), config.clone())
+                    .unwrap();
                 Some(config)
-            } else { None };
+            } else {
+                None
+            };
             drop(live);
-            tokio::time::timeout(Duration::from_secs(2), watcher).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), watcher)
+                .await
+                .unwrap()
+                .unwrap();
             if let Some(committed) = committed {
                 assert!(!cancel.is_cancelled());
                 assert!(controller.has_claim_candidate(&committed).await);
@@ -1556,12 +1815,28 @@ mod tests {
             login_method: LoginMethod::Qr,
         };
         let controller = WebAccountController::default();
-        assert!(controller.begin(&zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(), form()).await.is_err());
+        assert!(
+            controller
+                .begin(
+                    &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
+                    form()
+                )
+                .await
+                .is_err()
+        );
         assert!(!controller.0.lock().await.native_claimed);
         pending.operator = "shared-operator".into();
         pending.voice_provider = Some(SpeechToSpeechProviderRef::new("gpt_live.other"));
         vault.write_pending(&pending).unwrap();
-        assert!(controller.begin(&zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(), form()).await.is_err());
+        assert!(
+            controller
+                .begin(
+                    &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
+                    form()
+                )
+                .await
+                .is_err()
+        );
         assert!(!controller.0.lock().await.native_claimed);
         // Never call begin with the correct pending scope: that would reach
         // the native loading boundary, which this offline fixture cannot prove.
@@ -1572,7 +1847,9 @@ mod tests {
         let (_dir, cfg) = fixture();
         let (mut draft, _tx) = draft(&cfg);
         let scope = draft.record.as_ref().unwrap().scope.clone();
-        draft.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(scope.enrollment()));
+        draft.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
+            scope.enrollment(),
+        ));
         let controller = WebAccountController::default();
         {
             let mut state = controller.0.lock().await;
@@ -1580,28 +1857,98 @@ mod tests {
             state.phase = "confirm_owner";
             state.draft = Some(draft);
         }
-        assert!(controller.confirm(&cfg, "other-operator", "setup-fixture", true).await.is_err());
-        assert!(controller.confirm(&cfg, "shared-operator", "wrong", true).await.is_err());
-        assert_eq!(controller.confirm(&cfg, "shared-operator", "setup-fixture", true).await.unwrap(), scope);
-        let vault = Vault::open(config_dir(&cfg).unwrap(), &scope.state_directory, &scope.alias).unwrap();
+        assert!(
+            controller
+                .confirm(&cfg, "other-operator", "setup-fixture", true)
+                .await
+                .is_err()
+        );
+        assert!(
+            controller
+                .confirm(&cfg, "shared-operator", "wrong", true)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            controller
+                .confirm(&cfg, "shared-operator", "setup-fixture", true)
+                .await
+                .unwrap(),
+            scope
+        );
+        let vault = Vault::open(
+            config_dir(&cfg).unwrap(),
+            &scope.state_directory,
+            &scope.alias,
+        )
+        .unwrap();
         assert!(vault.remembered(&vault.read().unwrap()));
-        assert!(controller.confirm(&cfg, "shared-operator", "setup-fixture", true).await.is_err());
-        assert!(controller.cancel("shared-operator", "setup-fixture").await.is_err());
-        controller.confirmation_failed("shared-operator", "wrong").await;
+        assert!(
+            controller
+                .confirm(&cfg, "shared-operator", "setup-fixture", true)
+                .await
+                .is_err()
+        );
+        assert!(
+            controller
+                .cancel("shared-operator", "setup-fixture")
+                .await
+                .is_err()
+        );
+        controller
+            .confirmation_failed("shared-operator", "wrong")
+            .await;
         assert!(vault.remembered(&vault.read().unwrap()));
-        controller.confirmation_failed("shared-operator", "setup-fixture").await;
+        controller
+            .confirmation_failed("shared-operator", "setup-fixture")
+            .await;
         assert!(!vault.remembered(&vault.read().unwrap()));
-        assert_eq!(controller.confirm(&cfg, "shared-operator", "setup-fixture", true).await.unwrap(), scope);
+        assert_eq!(
+            controller
+                .confirm(&cfg, "shared-operator", "setup-fixture", true)
+                .await
+                .unwrap(),
+            scope
+        );
         let committed = committed_config(&cfg, &scope);
         let mut wrong = committed.clone();
-        wrong.channels.telegram_account.get_mut("private").unwrap().owner_id = 43;
-        assert!(controller.claim(&wrong, CancellationToken::new()).await.is_err());
+        wrong
+            .channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .owner_id = 43;
+        assert!(
+            controller
+                .claim(&wrong, CancellationToken::new())
+                .await
+                .is_err()
+        );
         assert!(!controller.has_claim_candidate(&wrong).await);
         assert!(controller.has_claim_candidate(&committed).await);
-        let managed = controller.claim(&committed, CancellationToken::new()).await.unwrap().unwrap();
+        let managed = controller
+            .claim(&committed, CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!controller.has_claim_candidate(&committed).await);
-        assert!(controller.claim(&committed, CancellationToken::new()).await.unwrap().is_none());
-        assert!(controller.status(&zeroclaw_config::live::LiveConfig::new(committed.clone()).handle(), "other-operator").await.candidate.is_none());
+        assert!(
+            controller
+                .claim(&committed, CancellationToken::new())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            controller
+                .status(
+                    &zeroclaw_config::live::LiveConfig::new(committed.clone()).handle(),
+                    "other-operator"
+                )
+                .await
+                .candidate
+                .is_none()
+        );
         drop(managed);
     }
 
@@ -1611,41 +1958,86 @@ mod tests {
         let (mut draft, _tx) = draft(&cfg);
         let mut record = draft.record.take().unwrap();
         let scope = record.scope.clone();
-        let vault = Vault::open(config_dir(&cfg).unwrap(), &scope.state_directory, &scope.alias).unwrap();
+        let vault = Vault::open(
+            config_dir(&cfg).unwrap(),
+            &scope.state_directory,
+            &scope.alias,
+        )
+        .unwrap();
         vault.remember(&mut record).unwrap();
         let cfg = committed_config(&cfg, &scope);
         let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
         let host = NativeAccountHost::open(
-            scope.alias.clone(), scope.agent.clone(), scope.enrollment(),
+            scope.alias.clone(),
+            scope.agent.clone(),
+            scope.enrollment(),
             scope.state_directory.join("receipts.sqlite"),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         let channel = host.test_channel();
-        channel.bind_owner_route(scope.agent.clone(), "history".into()).await.unwrap();
+        channel
+            .bind_owner_route(scope.agent.clone(), "history".into())
+            .await
+            .unwrap();
         let ticket = channel.begin_authorization().await.unwrap();
-        let epoch = channel.verify_native_identity(ticket, zeroclaw_channels::telegram_account::VerifiedIdentity {
-            self_id: 11, owner_id: 42, owner_chat_id: 42, ordinary_private: true,
-        }).await.unwrap();
+        let epoch = channel
+            .verify_native_identity(
+                ticket,
+                zeroclaw_channels::telegram_account::VerifiedIdentity {
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    ordinary_private: true,
+                },
+            )
+            .await
+            .unwrap();
         let controller = WebAccountController::default();
         {
             let mut state = controller.0.lock().await;
             state.phase = "verifying";
             state.active = Some(Active {
-                scope: scope.clone(), config_dir: config_dir(&cfg).unwrap().to_owned(),
-                control: host.control(), chat_allowed: false,
-                operator_revision: None, login_id: "fixture".into(),
-                prompts: None, pending: None, qr: None,
+                scope: scope.clone(),
+                config_dir: config_dir(&cfg).unwrap().to_owned(),
+                control: host.control(),
+                chat_allowed: false,
+                operator_revision: None,
+                login_id: "fixture".into(),
+                prompts: None,
+                pending: None,
+                qr: None,
             });
         }
         controller.restore_consent(&live.handle()).await.unwrap();
-        assert!(controller.status(&live.handle(), "shared-operator").await.chat_allowed);
+        assert!(
+            controller
+                .status(&live.handle(), "shared-operator")
+                .await
+                .chat_allowed
+        );
         assert!(channel.begin_native_call_observation(epoch).await.is_err());
         vault.revoke_record(&scope).unwrap();
         assert!(controller.operator_current(&live.handle()).await);
-        assert!(!controller.status(&live.handle(), "shared-operator").await.chat_allowed);
-        controller.set_chat(&cfg, "shared-operator", true).await.unwrap();
+        assert!(
+            !controller
+                .status(&live.handle(), "shared-operator")
+                .await
+                .chat_allowed
+        );
+        controller
+            .set_chat(&cfg, "shared-operator", true)
+            .await
+            .unwrap();
         let mut changed = cfg.clone();
-        changed.channels.telegram_account.get_mut("private").unwrap().owner_id = 43;
-        live.publish(live.next_revision().unwrap(), changed).unwrap();
+        changed
+            .channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .owner_id = 43;
+        live.publish(live.next_revision().unwrap(), changed)
+            .unwrap();
         assert!(!controller.operator_current(&live.handle()).await);
         assert!(!vault.remembered(&vault.read().unwrap()));
         assert!(!host.control().identity_available().await);

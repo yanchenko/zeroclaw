@@ -2549,7 +2549,10 @@ mod tests {
         channel.grant_native_voice_consent(voice).await.unwrap();
         // A prepared local ticket excludes incoming offers; neither has native I/O yet.
         let declined = channel.prepare_native_outgoing_call().await.unwrap();
-        let observed = channel.begin_native_call_observation(identity).await.unwrap();
+        let observed = channel
+            .begin_native_call_observation(identity)
+            .await
+            .unwrap();
         assert!(
             channel
                 .record_native_incoming_call(observed, 42, 91, -19)
@@ -2674,6 +2677,4 @@ mod tests {
         );
         channel.close().await.unwrap();
     }
-
-
 }

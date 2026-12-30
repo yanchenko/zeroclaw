@@ -299,10 +299,7 @@ impl Vault {
         let bytes = self.read_bytes()?;
         let record: VaultRecord = serde_json::from_slice(&bytes)
             .map_err(|_| anyhow::Error::msg("Telegram vault malformed"))?;
-        ensure!(
-            self.scope_matches(&record),
-            "Telegram vault scope mismatch"
-        );
+        ensure!(self.scope_matches(&record), "Telegram vault scope mismatch");
         Ok(record)
     }
     fn read_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
@@ -438,7 +435,9 @@ impl Vault {
             *record = current;
         } else {
             ensure!(
-                !record.chat_allowed && record.grant_nonce.is_none() && record.voice_grant.is_none(),
+                !record.chat_allowed
+                    && record.grant_nonce.is_none()
+                    && record.voice_grant.is_none(),
                 "Telegram initial enrollment cannot carry positive grants"
             );
         }
@@ -513,11 +512,17 @@ impl Vault {
                 .strip_prefix("gpt_live.")
                 .is_some_and(|alias| !alias.is_empty())
                 && Some(provider) == record.scope.voice_provider.as_ref()
-        }) && grant.profile.strip_prefix("openai-codex:").is_some_and(|name| {
-            !name.is_empty()
-                && name.len() <= 128
-                && !name.chars().any(|c| c.is_whitespace() || c.is_control() || c == ':')
-        }) && grant.account_binding.is_some()
+        }) && grant
+            .profile
+            .strip_prefix("openai-codex:")
+            .is_some_and(|name| {
+                !name.is_empty()
+                    && name.len() <= 128
+                    && !name
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control() || c == ':')
+            })
+            && grant.account_binding.is_some()
     }
 
     /// Compare with the controller's independently verified current provider
@@ -657,13 +662,28 @@ mod tests {
             },
         );
         assert!(scope.validate_config(&cfg).is_ok());
-        cfg.channels.telegram_account.get_mut("private").unwrap().account_generation = 2;
+        cfg.channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .account_generation = 2;
         assert!(scope.validate_config(&cfg).is_err());
-        cfg.channels.telegram_account.get_mut("private").unwrap().account_generation = 1;
-        cfg.channels.telegram_account.get_mut("private").unwrap().voice_provider =
-            Some(SpeechToSpeechProviderRef::new("gpt_live.other"));
+        cfg.channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .account_generation = 1;
+        cfg.channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .voice_provider = Some(SpeechToSpeechProviderRef::new("gpt_live.other"));
         assert!(scope.validate_config(&cfg).is_err());
-        cfg.channels.telegram_account.get_mut("private").unwrap().voice_provider = Some(provider);
+        cfg.channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .voice_provider = Some(provider);
         cfg.agents.get_mut("owner").unwrap().enabled = false;
         assert!(scope.validate_config(&cfg).is_err());
         cfg.agents.get_mut("owner").unwrap().enabled = true;
@@ -768,12 +788,42 @@ mod tests {
         );
         let read = vault.read().unwrap();
         let selected = provider.as_ref().unwrap();
-        assert!(vault.remembered_voice_matching(&read, selected, "openai-codex:fixture", [7; 32], [8; 32]));
-        assert!(!vault.remembered_voice_matching(&read, selected, "openai-codex:other", [7; 32], [8; 32]));
-        assert!(!vault.remembered_voice_matching(&read, selected, "openai-codex:fixture", [9; 32], [8; 32]));
-        assert!(!vault.remembered_voice_matching(&read, selected, "openai-codex:fixture", [7; 32], [9; 32]));
+        assert!(vault.remembered_voice_matching(
+            &read,
+            selected,
+            "openai-codex:fixture",
+            [7; 32],
+            [8; 32]
+        ));
+        assert!(!vault.remembered_voice_matching(
+            &read,
+            selected,
+            "openai-codex:other",
+            [7; 32],
+            [8; 32]
+        ));
+        assert!(!vault.remembered_voice_matching(
+            &read,
+            selected,
+            "openai-codex:fixture",
+            [9; 32],
+            [8; 32]
+        ));
+        assert!(!vault.remembered_voice_matching(
+            &read,
+            selected,
+            "openai-codex:fixture",
+            [7; 32],
+            [9; 32]
+        ));
         let wrong = zeroclaw_config::providers::SpeechToSpeechProviderRef::new("gpt_live.other");
-        assert!(!vault.remembered_voice_matching(&read, &wrong, "openai-codex:fixture", [7; 32], [8; 32]));
+        assert!(!vault.remembered_voice_matching(
+            &read,
+            &wrong,
+            "openai-codex:fixture",
+            [7; 32],
+            [8; 32]
+        ));
         let same_dir_wrong_alias = Vault::open(&root, &root, "other").unwrap();
         assert!(same_dir_wrong_alias.read().is_err());
         let mut no_grants = vault.read().unwrap();
@@ -782,7 +832,10 @@ mod tests {
         no_grants.voice_grant = None;
         assert!(same_dir_wrong_alias.write(&no_grants).is_err());
         let mut legacy_grant = serde_json::to_value(&record).unwrap();
-        legacy_grant["voice_grant"].as_object_mut().unwrap().remove("provider");
+        legacy_grant["voice_grant"]
+            .as_object_mut()
+            .unwrap()
+            .remove("provider");
         let legacy = serde_json::from_value::<VaultRecord>(legacy_grant).unwrap();
         assert!(vault.remembered_voice(&legacy).is_none());
         assert!(vault.remembered(&legacy));

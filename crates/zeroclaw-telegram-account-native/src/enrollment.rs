@@ -117,7 +117,9 @@ pub(super) fn synthetic_discovered_enrollment(
                 Err(sync_mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
-        let _ = done.send(Err(anyhow::Error::msg("synthetic enrollment fixture stopped")));
+        let _ = done.send(Err(anyhow::Error::msg(
+            "synthetic enrollment fixture stopped",
+        )));
     });
     DiscoveredEnrollment {
         enrollment,

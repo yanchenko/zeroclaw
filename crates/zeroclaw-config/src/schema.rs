@@ -20443,7 +20443,9 @@ impl TelegramAccountConfig {
         anyhow::ensure!(
             !alias.is_empty()
                 && alias.len() <= 64
-                && alias.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                && alias
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
             "Telegram account alias invalid"
         );
         if !self.enabled {
@@ -47153,17 +47155,27 @@ access_token = "tok"
         config.agents.insert(
             "owner".into(),
             AliasedAgentConfig {
-                channels: vec![crate::providers::ChannelRef::new("telegram_account.private")],
+                channels: vec![crate::providers::ChannelRef::new(
+                    "telegram_account.private",
+                )],
                 ..Default::default()
             },
         );
-        assert!(config.telegram_account_web_profile("private", "owner").is_err());
+        assert!(
+            config
+                .telegram_account_web_profile("private", "owner")
+                .is_err()
+        );
         config
             .providers
             .speech_to_speech
             .gpt_live
             .insert("personal".into(), Default::default());
-        assert!(config.telegram_account_web_profile("private", "owner").is_ok());
+        assert!(
+            config
+                .telegram_account_web_profile("private", "owner")
+                .is_ok()
+        );
         assert!(config.channels.is_channel_configured("telegram_account"));
         assert!(!config.channels.is_channel_deliverable("telegram_account"));
         assert!(!config.channels.has_any_enabled());
@@ -47171,7 +47183,9 @@ access_token = "tok"
             config
                 .validate_agent_channels(
                     "owner",
-                    &[crate::providers::ChannelRef::new("telegram_account.private")],
+                    &[crate::providers::ChannelRef::new(
+                        "telegram_account.private"
+                    )],
                 )
                 .is_ok()
         );
@@ -47181,11 +47195,17 @@ access_token = "tok"
         config.agents.insert(
             "other".into(),
             AliasedAgentConfig {
-                channels: vec![crate::providers::ChannelRef::new("telegram_account.private")],
+                channels: vec![crate::providers::ChannelRef::new(
+                    "telegram_account.private",
+                )],
                 ..Default::default()
             },
         );
-        assert!(config.telegram_account_web_profile("private", "owner").is_err());
+        assert!(
+            config
+                .telegram_account_web_profile("private", "owner")
+                .is_err()
+        );
     }
 
     #[test]

@@ -32,7 +32,10 @@ pub mod native_account_route;
 pub mod owned_provider;
 #[cfg(any(
     feature = "gpt-subscription-rtc",
-    all(target_pointer_width = "64", any(test, feature = "grok-subscription-ws"))
+    all(
+        target_pointer_width = "64",
+        any(test, feature = "grok-subscription-ws")
+    )
 ))]
 mod voice_wire_json;
 #[cfg(all(

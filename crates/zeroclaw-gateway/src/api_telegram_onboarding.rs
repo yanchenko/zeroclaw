@@ -125,9 +125,7 @@ async fn status(
     principal: RequestPrincipal,
 ) -> HttpResult<Response> {
     let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::GET).await?;
-    Ok(no_store(Json(
-        controller.status(&state.config, &id).await,
-    )))
+    Ok(no_store(Json(controller.status(&state.config, &id).await)))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
