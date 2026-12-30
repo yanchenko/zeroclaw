@@ -45,7 +45,6 @@ type OpenEngine =
 /// latter is advisory and never substitutes for the actor's call authority.
 pub struct VoiceEngineFactory {
     ready: Box<dyn Fn() -> bool + Send>,
-    offer_ready: Option<Box<dyn Fn() -> bool + Send>>,
     open: OpenEngine,
 }
 impl VoiceEngineFactory {
@@ -56,22 +55,8 @@ impl VoiceEngineFactory {
     {
         Self {
             ready: Box::new(ready),
-            offer_ready: None,
             open: Box::new(open),
         }
-    }
-
-    #[cfg(feature = "gpt-subscription-rtc")]
-    pub(super) fn with_offer_readiness<R>(mut self, ready: R) -> Self
-    where
-        R: Fn() -> bool + Send + 'static,
-    {
-        self.offer_ready = Some(Box::new(ready));
-        self
-    }
-
-    fn is_offer_ready(&self) -> bool {
-        self.is_ready() && self.offer_ready.as_ref().is_none_or(|ready| ready())
     }
 
     fn is_ready(&self) -> bool {
@@ -79,10 +64,32 @@ impl VoiceEngineFactory {
     }
 
     fn open(&mut self, ready: VoiceReady, lease: &NativeCallLease) -> Result<Box<dyn VoiceEngine>> {
-        ensure!(self.is_offer_ready(), "native voice dispatcher unavailable");
+        ensure!(self.is_ready(), "native voice dispatcher unavailable");
         (self.open)(ready, lease)
     }
 }
+/// Consume exactly one provider exchange attempt per monotonically increasing
+/// actor-owned call generation. The maker only constructs the trusted local
+/// callback; actual network exchange remains behind admitted-media readiness.
+#[cfg(any(test, feature = "gpt-subscription-rtc"))]
+pub(super) fn claim_gpt_exchange<M, E>(
+    lease: &NativeCallLease,
+    last_generation: &mut u64,
+    make_exchange: &mut M,
+) -> Result<E>
+where
+    M: FnMut() -> Result<E>,
+{
+    let generation = lease.generation();
+    ensure!(
+        !lease.cancellation().is_cancelled() && generation > *last_generation,
+        "native voice exchange generation unavailable"
+    );
+    // Burn before invoking the maker: a refusal or error cannot authorize retry.
+    *last_generation = generation;
+    make_exchange()
+}
+
 pub trait VoiceEngine {
     fn receive_signaling(&mut self, bytes: &[u8]) -> Result<()>;
     fn pop_signaling(&mut self) -> Result<Option<Vec<u8>>>;
@@ -190,7 +197,7 @@ impl VoiceTransport {
         self.active.is_some() || self.creating.is_some() || self.closing.is_some()
     }
     pub(super) fn wants_offer(&self) -> bool {
-        !self.sealed && !self.occupied() && self.factory.is_offer_ready()
+        !self.sealed && !self.occupied() && self.factory.is_ready()
     }
     pub(super) fn poll_interval_ms(&self) -> u16 {
         if self.occupied() { 2 } else { 50 }
@@ -601,7 +608,7 @@ impl VoiceTransport {
             return Ok(());
         };
         if Instant::now() >= lease.deadline()
-            || !self.factory.is_offer_ready()
+            || !self.factory.is_ready()
             || runtime
                 .block_on(channel.check_native_call(identity, lease.authority()))
                 .is_err()
@@ -618,7 +625,7 @@ impl VoiceTransport {
             protocol: Some(Box::new(call_wire::protocol())),
             is_video: false,
         };
-        if !self.factory.is_offer_ready() || lease.cancellation().is_cancelled() {
+        if !self.factory.is_ready() || lease.cancellation().is_cancelled() {
             let _ = runtime.block_on(channel.stop_native_call(lease.authority()));
             return Ok(());
         }
@@ -659,7 +666,7 @@ impl VoiceTransport {
             return Ok(());
         }
         if self.active.is_none() {
-            if !idle || !self.factory.is_offer_ready() {
+            if !idle || !self.factory.is_ready() {
                 return Ok(());
             }
             let Some(identity) = identity else {
@@ -669,7 +676,7 @@ impl VoiceTransport {
                 return self.start_outgoing(native, client, identity, channel, runtime);
             };
             if Instant::now() >= lease.deadline()
-                || !self.factory.is_offer_ready()
+                || !self.factory.is_ready()
                 || runtime
                     .block_on(channel.check_native_call(identity, lease.authority()))
                     .is_err()
@@ -680,7 +687,7 @@ impl VoiceTransport {
             let deadline = Instant::now()
                 .checked_add(HANDSHAKE_TIMEOUT)
                 .ok_or_else(|| anyhow::Error::msg("call deadline overflow"))?;
-            if !self.factory.is_offer_ready() || lease.cancellation().is_cancelled() {
+            if !self.factory.is_ready() || lease.cancellation().is_cancelled() {
                 let _ = runtime.block_on(channel.stop_native_call(lease.authority()));
                 return Ok(());
             }
@@ -972,36 +979,230 @@ impl VoiceTransport {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "gpt-subscription-rtc")]
-    #[test]
-    fn one_shot_factory_consumption_preserves_active_readiness() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-        let listener = Arc::new(AtomicBool::new(true));
-        let unspent = Arc::new(AtomicBool::new(true));
-        let mut factory = VoiceEngineFactory::new(
-            {
-                let listener = listener.clone();
-                move || listener.load(Ordering::Acquire)
-            },
-            |_, _| unreachable!("readiness test never opens a native engine"),
+    use super::*;
+
+    #[cfg(unix)]
+    async fn accepted_owner_call(
+        account: &TelegramAccountChannel,
+        identity: NativeIdentityEpoch,
+        local_id: i32,
+        unique_id: i64,
+    ) -> NativeCallLease {
+        let observed = account
+            .begin_native_call_observation(identity)
+            .await
+            .unwrap();
+        assert!(
+            account
+                .record_native_incoming_call(observed, 42, local_id, unique_id)
+                .await
+                .unwrap()
         );
-        assert!(factory.is_offer_ready() && factory.is_ready());
-        factory = factory.with_offer_readiness({
-            let unspent = unspent.clone();
-            move || unspent.load(Ordering::Acquire)
-        });
-        assert!(factory.is_offer_ready() && factory.is_ready());
-        unspent.store(false, Ordering::Release);
-        assert!(!factory.is_offer_ready());
-        assert!(factory.is_ready());
-        listener.store(false, Ordering::Release);
-        assert!(!factory.is_offer_ready() && !factory.is_ready());
+        let offer = account
+            .prepare_native_incoming_call()
+            .await
+            .unwrap()
+            .unwrap();
+        account.accept_native_incoming_call(offer).await.unwrap();
+        let lease = account
+            .take_native_incoming_call(identity)
+            .await
+            .unwrap()
+            .unwrap();
+        account
+            .check_native_call(identity, lease.authority())
+            .await
+            .unwrap();
+        lease
     }
 
-    use super::*;
+    #[cfg(unix)]
+    async fn verified_voice_fixture() -> (
+        tempfile::TempDir,
+        TelegramAccountChannel,
+        NativeIdentityEpoch,
+        tokio::sync::mpsc::Receiver<zeroclaw_channels::telegram_account::OutboundText>,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        use zeroclaw_channels::telegram_account::VerifiedIdentity;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (account, outbound) = TelegramAccountChannel::open(
+            "fixture".into(),
+            AccountEnrollment {
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+            },
+            dir.path().join("receipts.sqlite"),
+        )
+        .await
+        .unwrap();
+        let authorization = account.begin_authorization().await.unwrap();
+        let identity = account
+            .verify_native_identity(
+                authorization,
+                VerifiedIdentity {
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    ordinary_private: true,
+                },
+            )
+            .await
+            .unwrap();
+        let chat = account.prepare_native_chat_consent().await.unwrap();
+        account.grant_native_chat_consent(chat).await.unwrap();
+        let voice = account.prepare_native_voice_consent().await.unwrap();
+        account.grant_native_voice_consent(voice).await.unwrap();
+        (dir, account, identity, outbound)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gpt_exchange_requires_fresh_actor_generation_and_never_retries_failed_maker() {
+        let (_dir, account, identity, _outbound) = verified_voice_fixture().await;
+        let mut latest = 0;
+        let mut attempts = 0;
+        let first = accepted_owner_call(&account, identity, 7, 9).await;
+        assert!(
+            claim_gpt_exchange(&first, &mut latest, &mut || {
+                attempts += 1;
+                Ok(())
+            })
+            .is_ok()
+        );
+        assert_eq!(latest, first.generation());
+        assert!(
+            claim_gpt_exchange(&first, &mut latest, &mut || {
+                attempts += 1;
+                Ok(())
+            })
+            .is_err()
+        );
+        account.stop_native_call(first.authority()).await.unwrap();
+        let second = accepted_owner_call(&account, identity, 8, 10).await;
+        assert!(second.generation() > first.generation());
+        let refused: Result<()> = claim_gpt_exchange(&second, &mut latest, &mut || {
+            attempts += 1;
+            anyhow::bail!("synthetic maker refusal")
+        });
+        assert_eq!(refused.unwrap_err().to_string(), "synthetic maker refusal");
+        assert_eq!(latest, second.generation());
+        assert!(
+            claim_gpt_exchange(&second, &mut latest, &mut || {
+                attempts += 1;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(
+            claim_gpt_exchange(&first, &mut latest, &mut || {
+                attempts += 1;
+                Ok(())
+            })
+            .is_err()
+        );
+        account.stop_native_call(second.authority()).await.unwrap();
+        let third = accepted_owner_call(&account, identity, 9, 11).await;
+        account.revoke_native_voice_consent().await.unwrap();
+        assert!(third.cancellation().is_cancelled());
+        assert!(
+            claim_gpt_exchange(&third, &mut latest, &mut || {
+                attempts += 1;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(attempts, 2);
+        assert_eq!(latest, second.generation());
+        // A new explicit Voice grant and fresh accepted call is independent
+        // of the earlier refusal or revoked generation.
+        let voice = account.prepare_native_voice_consent().await.unwrap();
+        account.grant_native_voice_consent(voice).await.unwrap();
+        let fourth = accepted_owner_call(&account, identity, 10, 12).await;
+        assert!(
+            claim_gpt_exchange(&fourth, &mut latest, &mut || {
+                attempts += 1;
+                Ok(())
+            })
+            .is_ok()
+        );
+        assert_eq!(attempts, 3);
+        assert_eq!(latest, fourth.generation());
+        account.stop_native_call(fourth.authority()).await.unwrap();
+        account.close().await.unwrap();
+    }
+
+    #[cfg(all(unix, feature = "gpt-subscription-rtc"))]
+    #[tokio::test]
+    #[ignore = "requires real native ABI3 shim; run in isolated no-egress lane"]
+    async fn gpt_native_factory_maker_refusal_does_not_spend_next_approved_call() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use zeroclaw_api::channel::Channel;
+        use zeroclaw_channels::speech_to_speech::SpeechToSpeechChannel;
+        use zeroclaw_config::schema::{GptLiveAuth, SpeechBackend, SpeechToSpeechConfig};
+        let (dir, account, identity, _outbound) = verified_voice_fixture().await;
+        let broker = Arc::new(SpeechToSpeechChannel::new_owned("desk", "owner").unwrap());
+        let (tx, _rx) = tokio::sync::mpsc::channel(2);
+        let listener = {
+            let broker = broker.clone();
+            ::zeroclaw_spawn::spawn!(async move { broker.listen(tx).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !broker.registered_media_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        type NeverExchange =
+            fn(String, String, Option<String>) -> std::future::Ready<Result<String>>;
+        let mut factory = super::super::tgcalls_engine::registered_gpt_subscription_voice(
+            broker,
+            "desk".into(),
+            SpeechToSpeechConfig {
+                enabled: true,
+                backend: SpeechBackend::GptLive,
+                gpt_live_auth: GptLiveAuth::ChatGptPlan,
+                model: "gpt-live-1.1-codex".into(),
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+            Handle::current(),
+            {
+                let attempts = attempts.clone();
+                move || -> Result<NeverExchange> {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("synthetic maker refusal")
+                }
+            },
+        );
+        for (index, (local_id, unique_id)) in [(7, 9), (8, 10)].into_iter().enumerate() {
+            let lease = accepted_owner_call(&account, identity, local_id, unique_id).await;
+            let authority = lease.authority();
+            factory = tokio::task::spawn_blocking(move || {
+                let error = match factory.open(VoiceReady::local_fixture([17; 256]), &lease) {
+                    Ok(_) => panic!("refused maker cannot create a media engine"),
+                    Err(error) => error,
+                };
+                assert_eq!(error.to_string(), "synthetic maker refusal");
+                assert!(factory.is_ready());
+                factory
+            })
+            .await
+            .unwrap();
+            assert_eq!(attempts.load(Ordering::SeqCst), index + 1);
+            account.stop_native_call(authority).await.unwrap();
+        }
+        listener.abort();
+        account.close().await.unwrap();
+    }
 
     fn outgoing_header(local: i32, unique: i64, state: &str) -> CallHeader {
         let value = serde_json::json!({

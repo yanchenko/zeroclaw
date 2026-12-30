@@ -292,7 +292,7 @@ pub enum ChannelCommands {
         /// Attest independently verified Grok Voice inclusion in the named subscription, with no separate API billing (local 15-minute call cap).
         #[arg(long)]
         confirm_grok_subscription_entitlement: bool,
-        /// Exact existing local Codex OAuth profile for one experimental GPT subscription call.
+        /// Exact existing local Codex OAuth profile for explicitly approved experimental GPT subscription calls.
         #[arg(long)]
         gpt_subscription_profile: Option<String>,
         /// Remember credentials in ZeroClaw's existing local encrypted secret store after identity verification.

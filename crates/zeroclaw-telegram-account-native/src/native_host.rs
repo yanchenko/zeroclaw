@@ -384,18 +384,20 @@ impl NativeAccountHost {
     }
 
     /// Explicit programmatic GPT subscription provisioning. The caller must
-    /// own an independently authorized one-shot SDP exchange for the named
-    /// subscription and confirmed frameless client-delegation profile. The
+    /// own an independently authorized maker of one-shot SDP exchanges for
+    /// the named subscription and confirmed frameless client-delegation
+    /// profile. Each exact approved call generation consumes one attempt. The
     /// regular config-only path remains unavailable, including with an API key.
     #[cfg(feature = "gpt-subscription-rtc")]
-    pub fn register_gpt_subscription_voice<E, F>(
+    pub fn register_gpt_subscription_voice<M, E, F>(
         &mut self,
         config: &Config,
         alias: &str,
         allow_provider: bool,
-        exchange: E,
+        make_exchange: M,
     ) -> Result<VoiceEngineFactory>
     where
+        M: FnMut() -> Result<E> + Send + 'static,
         E: FnOnce(String, String, Option<String>) -> F + Send + 'static,
         F: std::future::Future<Output = Result<String>> + Send + 'static,
     {
@@ -428,7 +430,7 @@ impl NativeAccountHost {
             profile,
             workspace,
             Handle::current(),
-            exchange,
+            make_exchange,
         ))
     }
 
@@ -909,9 +911,12 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let exchange = || {
             let calls = calls.clone();
-            move |_: String, _: String, _: Option<String>| async move {
-                calls.fetch_add(1, Ordering::SeqCst);
-                anyhow::bail!("fixture must not connect before accepted Ready call")
+            move || {
+                let calls = calls.clone();
+                Ok(move |_: String, _: String, _: Option<String>| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("fixture must not connect before accepted Ready call")
+                })
             }
         };
         assert!(host.register_voice(&config, "call", true, false).is_err());

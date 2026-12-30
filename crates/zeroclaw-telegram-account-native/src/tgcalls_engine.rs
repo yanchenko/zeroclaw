@@ -424,28 +424,27 @@ pub(super) fn registered_grok_voice(
     )
 }
 
-/// Exactly one host-authorized SDP exchange, consumed at the first admitted
-/// Ready call. The host supplies the bearer-free transport callback; nothing
-/// here discovers an account or selects another provider.
+/// Exactly one host-authorized SDP exchange per distinct admitted Ready
+/// generation. The trusted maker supplies a fresh bearer-free transport
+/// callback; no profile discovery, retry, or provider fallback.
 #[cfg(feature = "gpt-subscription-rtc")]
-pub(super) fn registered_gpt_subscription_voice<E, F>(
+pub(super) fn registered_gpt_subscription_voice<M, E, F>(
     broker: Arc<SpeechToSpeechChannel>,
     alias: String,
     profile: SpeechToSpeechConfig,
     workspace: PathBuf,
     runtime: tokio::runtime::Handle,
-    exchange: E,
+    mut make_exchange: M,
 ) -> VoiceEngineFactory
 where
+    M: FnMut() -> Result<E> + Send + 'static,
     E: FnOnce(String, String, Option<String>) -> F + Send + 'static,
     F: std::future::Future<Output = Result<String>> + Send + 'static,
 {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use super::voice_call::claim_gpt_exchange;
     use zeroclaw_channels::speech_to_speech::gpt_subscription_rtc::driver;
     let readiness = broker.clone();
-    let unspent = Arc::new(AtomicBool::new(true));
-    let available = unspent.clone();
-    let mut exchange = Some(exchange);
+    let mut last_generation = 0;
     tgcalls_voice_factory(
         move || readiness.registered_media_ready(),
         move |lease| -> Result<Box<dyn VoiceMediaPort>> {
@@ -459,12 +458,11 @@ where
             let instructions = build_broker_setup(&profile, &persona).system_instruction;
             let voice = profile.voice.clone();
             let (endpoint, media) = admitted_call_media(alias.clone(), &lease.cancellation())?;
-            // Consume before constructing any provider future. No retry even
-            // if the connection, native engine opening or callback fails.
-            let exchange = exchange
-                .take()
-                .ok_or_else(|| anyhow::Error::msg("external voice exchange spent"))?;
-            unspent.store(false, Ordering::Release);
+            let exchange = claim_gpt_exchange(lease, &mut last_generation, &mut make_exchange)?;
+            ensure!(
+                !lease.cancellation().is_cancelled(),
+                "native voice lease revoked"
+            );
             let broker = broker.clone();
             {
                 let _enter = runtime.enter();
@@ -486,7 +484,6 @@ where
             )))
         },
     )
-    .with_offer_readiness(move || available.load(Ordering::Acquire))
 }
 
 // Same physical native call, never shared with another generation.

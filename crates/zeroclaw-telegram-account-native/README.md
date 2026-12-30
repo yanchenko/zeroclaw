@@ -200,7 +200,8 @@ outgoing call O, or stop Q. A remembered credential record is not a grant.
 The experimental subscription-only GPT route additionally requires
 `channel-telegram-account-gpt-subscription`, the eligible GPT voice profile,
 and an exact existing `--gpt-subscription-profile openai-codex:NAME` plus
-explicit confirmation. One authorized exchange is consumed per process;
+explicit session confirmation. One authorized exchange is consumed per
+individually approved call generation;
 no paid API fallback or retries. Grok requires an eligible named subscription
 and independently verified inclusion, explicitly acknowledged with
 `--confirm-grok-subscription-entitlement`; no API-key fallback. The local

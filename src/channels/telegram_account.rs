@@ -531,10 +531,12 @@ pub(super) async fn run(
             .map(|alias| {
                 #[cfg(feature = "channel-telegram-account-gpt-subscription")]
                 if let Some(profile) = gpt_subscription_profile.clone() {
-                    let exchange = zeroclaw_providers::auth::gpt_subscription_voice::GptSubscriptionExchange::new(
-                        zeroclaw_providers::auth::AuthService::from_config(config), profile)?;
+                    let auth = zeroclaw_providers::auth::AuthService::from_config(config);
                     return host.register_gpt_subscription_voice(config, alias, allow_voice_provider,
-                        move |offer, instructions, voice| exchange.exchange(offer, instructions, voice));
+                        move || {
+                            let exchange = zeroclaw_providers::auth::gpt_subscription_voice::GptSubscriptionExchange::new(auth.clone(), profile.clone())?;
+                            Ok(move |offer, instructions, voice| exchange.exchange(offer, instructions, voice))
+                        });
                 }
                 host.register_voice(
                     config,
