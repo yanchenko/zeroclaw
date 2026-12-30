@@ -20463,7 +20463,7 @@ pub async fn start_channels_with_native_account(
     cancel: CancellationToken,
 ) -> Result<()> {
     let authority = zeroclaw_runtime::LiveConfigAuthority::new_owned(config)?;
-    Box::pin(start_channels_with_registration(
+    start_channels_with_authority_and_native_account(
         authority,
         None,
         cancel,
@@ -20471,6 +20471,32 @@ pub async fn start_channels_with_native_account(
         None,
         None,
         None,
+        registration,
+    )
+    .await
+}
+
+/// Join the existing daemon generation's channel supervisor with its exact
+/// native account registration and shared live-config authority.
+#[cfg(feature = "channel-telegram-account")]
+pub async fn start_channels_with_authority_and_native_account(
+    authority: zeroclaw_runtime::LiveConfigAuthority,
+    canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
+    cancel: CancellationToken,
+    sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
+    sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
+    plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
+    sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
+    registration: NativeAccountRegistration,
+) -> Result<()> {
+    Box::pin(start_channels_with_registration(
+        authority,
+        canvas_store,
+        cancel,
+        sop_engine,
+        sop_audit,
+        plugin_webhooks,
+        sop_driver_sink,
         Some(registration),
     ))
     .await

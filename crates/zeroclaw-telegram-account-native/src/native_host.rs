@@ -137,16 +137,39 @@ impl NativeAccountHost {
         enrollment: AccountEnrollment,
         receipt_db: PathBuf,
     ) -> Result<Self> {
+        Self::open_in_generation(
+            alias,
+            agent,
+            enrollment,
+            receipt_db,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Attach to an existing daemon generation. The host owns only a child
+    /// cancellation token: stopping the native actor must not stop other
+    /// channels or the daemon's shared services.
+    pub async fn open_in_generation(
+        alias: String,
+        agent: String,
+        enrollment: AccountEnrollment,
+        receipt_db: PathBuf,
+        generation: CancellationToken,
+    ) -> Result<Self> {
+        let cancel = generation.child_token();
+        ensure!(!cancel.is_cancelled(), "native account generation stopped");
         let (channel, outbound) =
             TelegramAccountChannel::open(alias, enrollment, receipt_db).await?;
         let channel = Arc::new(channel);
         let registration = NativeAccountRegistration::new(channel.clone(), agent).await?;
+        ensure!(!cancel.is_cancelled(), "native account generation stopped");
         Ok(Self {
             channel,
             outbound,
             registration,
             enrollment,
-            cancel: CancellationToken::new(),
+            cancel,
         })
     }
     /// Attach the one internal voice route before building the trusted local
@@ -388,6 +411,65 @@ impl NativeAccountHost {
         parameters: ExistingSessionParameters,
         factory: Option<VoiceEngineFactory>,
     ) -> Result<ShutdownStatus> {
+        // SAFETY: preserve the existing local trust and exclusive process contract.
+        unsafe {
+            self.run_supervised_existing_session(
+                config,
+                parameters,
+                factory,
+                start_channels_with_native_account,
+            )
+            .await
+        }
+    }
+
+    /// Use the caller's one existing channel supervisor and live authority.
+    /// The exact registration is moved into it; this path does not create a
+    /// second dispatcher or config authority. The config is a preflight
+    /// snapshot, not another runtime-owned configuration.
+    ///
+    /// # Safety
+    /// Caller has verified the native library and dependencies and owns
+    /// exclusive TDLib process/database access throughout this generation.
+    pub async unsafe fn run_supervised_existing_session<S, Fut>(
+        self,
+        config: Config,
+        parameters: ExistingSessionParameters,
+        factory: Option<VoiceEngineFactory>,
+        supervise: S,
+    ) -> Result<ShutdownStatus>
+    where
+        S: FnOnce(Config, NativeAccountRegistration, CancellationToken) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        self.run_supervised(
+            config,
+            move |cancel| {
+                // SAFETY: loading the verified library is authorized by caller.
+                unsafe { authenticate_local(parameters, cancel) }
+            },
+            factory,
+            supervise,
+        )
+        .await
+    }
+
+    async fn run_supervised<B, S, Fut>(
+        self,
+        config: Config,
+        bootstrap: B,
+        factory: Option<VoiceEngineFactory>,
+        supervise: S,
+    ) -> Result<ShutdownStatus>
+    where
+        B: FnOnce(
+                &CancellationToken,
+            ) -> Result<super::authenticated_bootstrap::AuthenticatedNative>
+            + Send
+            + 'static,
+        S: FnOnce(Config, NativeAccountRegistration, CancellationToken) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         ensure!(!self.cancel.is_cancelled(), "native host stopped");
         self.registration.validate_config(&config)?;
         #[cfg(feature = "native-calls")]
@@ -395,6 +477,7 @@ impl NativeAccountHost {
             !self.registration.has_voice_route() || factory.is_some(),
             "registered native voice route requires a trusted factory"
         );
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
         let Self {
             channel,
             outbound,
@@ -411,9 +494,11 @@ impl NativeAccountHost {
             .name("telegram-native-owner".into())
             .spawn(move || {
                 let result = (|| -> Result<ShutdownStatus> {
-                    // SAFETY: caller has verified library trust and exclusive
-                    // process/database ownership; Bootstrap executes on this thread.
-                    let authenticated = unsafe { authenticate_local(parameters, &native_cancel) }?;
+                    ensure!(
+                        !native_cancel.is_cancelled(),
+                        "native host stopped before bootstrap"
+                    );
+                    let authenticated = bootstrap(&native_cancel)?;
                     let mut owner = NativeOwner::from_authenticated(
                         authenticated,
                         native_channel.clone(),
@@ -456,7 +541,7 @@ impl NativeAccountHost {
                 let _ = done_tx.send(result);
             })?;
 
-        let supervisor = start_channels_with_native_account(config, registration, cancel.clone());
+        let supervisor = supervise(config, registration, cancel.clone());
         join_native_supervisor(channel, cancel, thread, done_rx, supervisor).await
     }
 }
