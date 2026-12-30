@@ -446,6 +446,7 @@ mod tests {
             .await
             .unwrap();
         let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+        submission.apply_telegram_formatting(|_| panic!("literal plain text must not call parser"));
         let request = submission.take_request().unwrap();
         assert!(submission.take_request().is_none());
         let wire = serde_json::to_value(request).unwrap();
@@ -524,6 +525,133 @@ mod tests {
         listener.await.unwrap().unwrap();
     }
 
+    #[test]
+    fn shared_native_formatter_accepts_table_pre_and_rejects_invalid_entities() {
+        use crate::telegram_formatting::format_owner_text;
+        let original = "| A | B |\n| --- | --- |\n| 1 | 2 |";
+        let parsed = format_owner_text(original, |html| {
+            assert!(html.starts_with("<pre><code>") && html.ends_with("</code></pre>"));
+            assert!(html.contains("| 1 | 2 |"));
+            Some(
+                serde_json::from_value(serde_json::json!({
+                    "@type": "formattedText", "text": original,
+                    "entities": [{"@type":"textEntity", "offset":0,
+                        "length":original.encode_utf16().count(),
+                        "type":{"@type":"textEntityTypePreCode","language":""}}]
+                }))
+                .unwrap(),
+            )
+        })
+        .expect("valid local table entity");
+        let FormattedText::FormattedText { text, entities } = parsed;
+        assert_eq!(text, original);
+        assert_eq!(entities.len(), 1);
+
+        for entities in [
+            serde_json::json!([{"@type":"textEntity","offset":0,"length":2,"type":{"@type":"textEntityTypeBold"}},
+                {"@type":"textEntity","offset":1,"length":2,"type":{"@type":"textEntityTypeItalic"}}]),
+            serde_json::json!([{"@type":"textEntity","offset":0,"length":0,"type":{"@type":"textEntityTypeBold"}}]),
+            serde_json::json!([{"@type":"textEntity","offset":0,"length":99,"type":{"@type":"textEntityTypeBold"}}]),
+            serde_json::json!([{"@type":"textEntity","offset":0,"length":1,"type":{"@type":"textEntityTypeBotCommand"}}]),
+        ] {
+            assert!(
+                format_owner_text("**abc**", |_| Some(
+                    serde_json::from_value(serde_json::json!({
+                        "@type":"formattedText","text":"abc","entities":entities
+                    }))
+                    .unwrap()
+                ))
+                .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn formatted_final_text_uses_one_exact_receipt_and_literal_fallback() {
+        const ORIGINAL: &str = "🦀 **hello** [web](https://example.com)";
+        const PLAIN: &str = "🦀 hello web";
+        for case in [
+            "valid",
+            "split-surrogate",
+            "unsafe-url",
+            "parse-error",
+            "non-http-literal",
+        ] {
+            let mut actor = Actor::open().await;
+            let (msg, listener) = actor.bound_text().await;
+            let original = if case == "non-http-literal" {
+                "[owner](tg://user?id=42)"
+            } else {
+                ORIGINAL
+            };
+            let response = ChannelSend::reply_to(&msg, original);
+            let mut waiter = Box::pin(actor.channel.send_final(&response));
+            assert!(matches!(
+                std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+                Poll::Pending
+            ));
+            let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = actor
+                .channel
+                .claim_outbound_for(actor.epoch, offer)
+                .await
+                .unwrap();
+            let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+            submission.apply_telegram_formatting(|html| {
+                assert_ne!(case, "non-http-literal");
+                assert_eq!(html, "🦀 <b>hello</b> <a href=\"https://example.com\">web</a>");
+                if case == "parse-error" { return None; }
+                let offset = if case == "split-surrogate" { 1 } else { 3 };
+                let url = if case == "unsafe-url" { "tg://user?id=42" } else { "https://example.com" };
+                Some(serde_json::from_value(serde_json::json!({
+                    "@type":"formattedText", "text":PLAIN, "entities":[
+                        {"@type":"textEntity","offset":offset,"length":5,"type":{"@type":"textEntityTypeBold"}},
+                        {"@type":"textEntity","offset":9,"length":3,"type":{"@type":"textEntityTypeTextUrl","url":url}}
+                    ]
+                })).unwrap())
+            });
+            let request = submission.take_request().unwrap();
+            assert!(submission.take_request().is_none());
+            let wire = serde_json::to_value(request).unwrap();
+            assert_eq!(wire["chat_id"], 42);
+            assert_eq!(wire["options"]["sending_id"], 1);
+            let content = &wire["input_message_content"];
+            assert_eq!(content["link_preview_options"]["is_disabled"], true);
+            let valid = case == "valid";
+            assert_eq!(
+                content["text"]["text"],
+                if valid { PLAIN } else { original }
+            );
+            let entities = content["text"]["entities"].as_array().unwrap();
+            assert_eq!(entities.len(), if valid { 2 } else { 0 });
+            if valid {
+                assert_eq!(entities[0]["offset"], 3);
+                assert_eq!(entities[1]["type"]["url"], "https://example.com");
+            }
+            submission
+                .authorize_handoff(&actor.channel, actor.epoch)
+                .await
+                .unwrap();
+            submission.bind_local_meta(local(1)).unwrap();
+            submission.observe_terminal_meta(success(456));
+            assert_eq!(
+                submission
+                    .complete_native(&actor.channel, actor.epoch)
+                    .await
+                    .unwrap(),
+                SubmissionOutcome::Delivered
+            );
+            assert!(waiter.await.is_ok());
+            assert!(actor.channel.send_final(&response).await.is_err());
+            assert!(actor.outbound.try_recv().is_err());
+            actor.channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn owner_document_requires_current_permission_and_uses_one_owned_snapshot() {
         use zeroclaw_api::{
@@ -552,7 +680,7 @@ mod tests {
                     .await,
                 expected
             );
-            let response = ChannelSend::reply_to(&msg, "report")
+            let response = ChannelSend::reply_to(&msg, "**report**")
                 .with_attachments(vec![document.clone()])
                 .with_inline_attachments(false)
                 .suppress_voice();
@@ -617,9 +745,14 @@ mod tests {
                     .await
                     .unwrap();
                 let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+                submission.apply_telegram_formatting(|_| {
+                    panic!("binary media or caption must remain literal")
+                });
                 let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
                 let media = &wire["input_message_content"];
                 assert_eq!(media["@type"], "inputMessageDocument");
+                assert_eq!(media["caption"]["text"], "**report**");
+                assert!(media["caption"]["entities"].as_array().unwrap().is_empty());
                 assert_eq!(media["document"]["document"]["@type"], "inputFileLocal");
                 let path = std::path::PathBuf::from(
                     media["document"]["document"]["path"].as_str().unwrap(),
@@ -916,6 +1049,9 @@ mod tests {
                     .await
                     .unwrap();
                 let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+                submission.apply_telegram_formatting(|_| {
+                    panic!("binary media or caption must remain literal")
+                });
                 let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
                 let content = &wire["input_message_content"];
                 assert_eq!(wire["chat_id"], 42);
