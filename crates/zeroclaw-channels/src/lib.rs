@@ -25,6 +25,8 @@ pub(crate) mod speech_segment;
 pub mod telegram_account;
 #[cfg(any(test, feature = "channel-telegram-account"))]
 mod telegram_owner_gate;
+#[cfg(any(feature = "channel-telegram", feature = "channel-telegram-account"))]
+pub mod telegram_text;
 #[cfg(feature = "channel-telegram")]
 pub(crate) mod tts;
 pub mod util;

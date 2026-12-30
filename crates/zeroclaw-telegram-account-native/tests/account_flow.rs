@@ -165,7 +165,16 @@ enum SendCase {
     CachedDelete,
     WrongSendingId,
 }
-async fn run_actual_flow(case: SendCase) {
+#[derive(Clone, Copy)]
+enum FormatCase {
+    Plain,
+    Valid,
+    InvalidOffset,
+    UnsupportedEntity,
+    ParseError,
+}
+
+async fn run_actual_flow(case: SendCase, format: FormatCase) {
     use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -228,10 +237,15 @@ async fn run_actual_flow(case: SendCase) {
         .inbound_runtime_bound(&receipt, "agent", "history")
         .await
         .unwrap();
+    let final_text = if matches!(format, FormatCase::Plain) {
+        "synthetic final"
+    } else {
+        "🦀 **synthetic final**"
+    };
     let sender = channel.clone();
     let task = tokio::spawn(async move {
         sender
-            .send_final(&SendMessage::reply_to(&msg, "synthetic final"))
+            .send_final(&SendMessage::reply_to(&msg, final_text))
             .await
     });
     let offer = tokio::time::timeout(std::time::Duration::from_secs(2), outbound.recv())
@@ -240,6 +254,21 @@ async fn run_actual_flow(case: SendCase) {
         .unwrap();
     let claimed = channel.claim_outbound_for(identity, offer).await.unwrap();
     let mut submission = PreparedSend::new(OWNER, claimed, 13).unwrap();
+    submission.apply_telegram_formatting(|html| {
+        assert_eq!(html, "🦀 <b>synthetic final</b>");
+        let offset = match format {
+            FormatCase::Plain => panic!("plain text must not require parsing"),
+            FormatCase::ParseError => return None,
+            FormatCase::Valid | FormatCase::UnsupportedEntity => 3,
+            FormatCase::InvalidOffset => 1, // Splits the crab's surrogate pair.
+        };
+        let entity_type = if matches!(format, FormatCase::UnsupportedEntity) {
+            serde_json::json!({"@type":"textEntityTypeMentionName", "user_id":99})
+        } else {
+            serde_json::json!({"@type":"textEntityTypeBold"})
+        };
+        Some(serde_json::from_value(serde_json::json!({"@type":"formattedText", "text":"🦀 synthetic final", "entities":[{"@type":"textEntity", "offset":offset,"length":15,"type":entity_type}]})).unwrap())
+    });
     let request = submission.take_request().unwrap();
     assert!(submission.take_request().is_none());
     submission
@@ -251,7 +280,18 @@ async fn run_actual_flow(case: SendCase) {
     assert_eq!(wire["chat_id"], 42);
     assert_eq!(
         wire["input_message_content"]["text"]["text"],
-        "synthetic final"
+        if matches!(format, FormatCase::Valid) {
+            "🦀 synthetic final"
+        } else {
+            final_text
+        }
+    );
+    assert_eq!(
+        wire["input_message_content"]["text"]["entities"]
+            .as_array()
+            .unwrap()
+            .len(),
+        usize::from(matches!(format, FormatCase::Valid))
     );
     assert_eq!(wire["options"]["allow_paid_broadcast"], false);
     assert_eq!(wire["options"]["paid_message_star_count"], 0);
@@ -318,20 +358,27 @@ async fn run_actual_flow(case: SendCase) {
 
 #[tokio::test]
 async fn generated_tdlib_update_reaches_actual_account_channel_and_exact_terminal_receipt() {
-    run_actual_flow(SendCase::EarlySuccess).await;
+    run_actual_flow(SendCase::EarlySuccess, FormatCase::Valid).await;
 }
 
 #[tokio::test]
 async fn generated_tdlib_conflicting_early_terminal_updates_are_unknown_not_success() {
-    run_actual_flow(SendCase::EarlyConflict).await;
+    run_actual_flow(SendCase::EarlyConflict, FormatCase::Plain).await;
 }
 
 #[tokio::test]
 async fn generated_native_local_then_terminal_is_delivered() {
-    run_actual_flow(SendCase::LocalSuccess).await;
+    run_actual_flow(SendCase::LocalSuccess, FormatCase::Plain).await;
 }
 #[tokio::test]
 async fn generated_native_cached_delete_and_wrong_sending_id_are_unknown() {
-    run_actual_flow(SendCase::CachedDelete).await;
-    run_actual_flow(SendCase::WrongSendingId).await;
+    run_actual_flow(SendCase::CachedDelete, FormatCase::Plain).await;
+    run_actual_flow(SendCase::WrongSendingId, FormatCase::Plain).await;
+}
+
+#[tokio::test]
+async fn native_formatting_invalid_or_disallowed_entities_and_parser_error_preserve_literal_send() {
+    run_actual_flow(SendCase::LocalSuccess, FormatCase::InvalidOffset).await;
+    run_actual_flow(SendCase::LocalSuccess, FormatCase::UnsupportedEntity).await;
+    run_actual_flow(SendCase::LocalSuccess, FormatCase::ParseError).await;
 }
