@@ -43,7 +43,7 @@ use zeroclaw_channels::telegram_account::{
 
 #[cfg(feature = "native-calls")]
 use super::{
-    selective::{capture_projected_metadata, capture_projected_text},
+    selective::{LiveProjectedInput, capture_projected_live_input},
     voice_call::NativeInputRoute,
 };
 #[cfg(feature = "native-calls")]
@@ -405,7 +405,7 @@ const LIVE_OUTCOME_CAPACITY: usize = 16;
 #[cfg(feature = "native-calls")]
 enum LiveOutcome {
     Provider(oneshot::Receiver<LiveTextDelivery>),
-    Notice(LiveInputNotice),
+    Notice(Box<LiveInputNotice>),
 }
 
 #[cfg(feature = "native-calls")]
@@ -468,7 +468,7 @@ async fn drive_live_outcomes(
                                         None
                                     }
                                 },
-                                LiveOutcome::Notice(notice) => Some(notice),
+                                LiveOutcome::Notice(notice) => Some(*notice),
                             };
                             if let Some(notice) = notice
                                 && channel.send_live_input_notice(notice).await.is_err()
@@ -568,7 +568,7 @@ enum Decision {
         TextUpdate,
     ),
     #[cfg(feature = "native-calls")]
-    LiveNotice(mpsc::OwnedPermit<LiveOutcome>, SelectiveTextReceipt),
+    LiveNotice(mpsc::OwnedPermit<LiveOutcome>, LiveInputNotice),
     Voice(CallEvent),
     Media(SelectiveMediaReceipt, DeferredMediaDescriptor, String),
     DeletedMedia(u64, Vec<u64>),
@@ -1338,23 +1338,19 @@ impl NativeOwner {
                                     return Ok(Decision::TextDenied);
                                 };
                                 *saturated = false;
-                                return Ok(if supported {
-                                    match capture_projected_text(
-                                        channel, window, client, actual, &update,
+                                return Ok(
+                                    match capture_projected_live_input(
+                                        channel, window, client, actual, &update, supported,
                                     ) {
-                                        Ok((receipt, text)) => {
+                                        Ok(LiveProjectedInput::Text(receipt, text)) => {
                                             Decision::LiveText(slot, receipt, text)
                                         }
+                                        Ok(LiveProjectedInput::Notice(notice)) => {
+                                            Decision::LiveNotice(slot, notice)
+                                        }
                                         Err(_) => Decision::TextDenied,
-                                    }
-                                } else {
-                                    match capture_projected_metadata(
-                                        channel, window, client, actual, &update,
-                                    ) {
-                                        Ok(receipt) => Decision::LiveNotice(slot, receipt),
-                                        Err(_) => Decision::TextDenied,
-                                    }
-                                });
+                                    },
+                                );
                             }
                             Ok(
                                 match capture_projected_message(
@@ -1490,12 +1486,16 @@ impl NativeOwner {
                 } else {
                     // Never retarget the old call's receipt to the ordinary
                     // agent or another provider generation.
-                    drop(slot.send(LiveOutcome::Notice(LiveInputNotice::not_offered(receipt))));
+                    drop(
+                        slot.send(LiveOutcome::Notice(Box::new(LiveInputNotice::not_offered(
+                            receipt,
+                        )))),
+                    );
                 }
             }
             #[cfg(feature = "native-calls")]
-            Decision::LiveNotice(slot, receipt) => {
-                drop(slot.send(LiveOutcome::Notice(LiveInputNotice::unsupported(receipt))));
+            Decision::LiveNotice(slot, notice) => {
+                drop(slot.send(LiveOutcome::Notice(Box::new(notice))));
             }
             Decision::Voice(event) => {
                 if let Some(voice) = self.voice.as_mut() {
@@ -1867,7 +1867,11 @@ mod scheduling_tests {
         let (_pending, receipt) = oneshot::channel();
         let lane = LiveOutcomeLane::new(&Handle::current(), actor.channel.clone());
         drop(lane.reserve().unwrap().send(LiveOutcome::Provider(receipt)));
-        drop(lane.reserve().unwrap().send(LiveOutcome::Notice(notice)));
+        drop(
+            lane.reserve()
+                .unwrap()
+                .send(LiveOutcome::Notice(Box::new(notice))),
+        );
         let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
             .await
             .unwrap()

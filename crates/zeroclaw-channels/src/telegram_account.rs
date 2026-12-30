@@ -675,6 +675,7 @@ pub(crate) struct LiveNoticeTicket {
 #[cfg(feature = "channel-speech-to-speech")]
 pub(crate) enum LiveNoticeKind {
     Unsupported,
+    UnsupportedMedia,
     NotOffered,
     Unknown,
 }
@@ -684,6 +685,9 @@ impl LiveNoticeKind {
         match self {
             Self::Unsupported => {
                 "Your message was not sent to the live model: this voice session does not support typed input."
+            }
+            Self::UnsupportedMedia => {
+                "Your attachment was not sent to the live model: this voice session does not support that attachment."
             }
             Self::NotOffered => {
                 "Your message was not sent to the live model. Please resend it if needed."
@@ -702,6 +706,15 @@ impl LiveInputNotice {
         Self {
             source: LiveNoticeSource::Unclaimed(receipt),
             kind: LiveNoticeKind::Unsupported,
+        }
+    }
+
+    /// Exact metadata-only local refusal. No attachment body or file is
+    /// projected, and no ordinary-agent fallback is authorized.
+    pub fn unsupported_media(receipt: SelectiveTextReceipt) -> Self {
+        Self {
+            source: LiveNoticeSource::Unclaimed(receipt),
+            kind: LiveNoticeKind::UnsupportedMedia,
         }
     }
 
