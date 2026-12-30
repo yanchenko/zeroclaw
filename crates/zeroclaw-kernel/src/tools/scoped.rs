@@ -2256,6 +2256,125 @@ mod tests {
         out.registry.iter().map(|t| t.name().to_string()).collect()
     }
 
+    #[tokio::test]
+    async fn persistent_file_read_requires_actual_runtime_and_native_admission() {
+        use crate::approval::ApprovalManager;
+        use crate::tools::FileReadTool;
+        use zeroclaw_config::schema::{DockerRuntimeConfig, RiskProfileConfig};
+
+        let config = builtin_deferral_config(true);
+        let security = Arc::new(SecurityPolicy::default());
+        let approved = ApprovalManager::from_risk_profile(&RiskProfileConfig {
+            auto_approve: vec!["file_read".into()],
+            ..RiskProfileConfig::default()
+        });
+        let prompt = ApprovalManager::from_risk_profile(&RiskProfileConfig {
+            always_ask: vec!["file_read".into()],
+            ..RiskProfileConfig::default()
+        });
+        for persistent in [true, false] {
+            // Both assembled registries expose a native reader, but only
+            // the actual mounted runtime can consume a persistent upload.
+            let runtime: Arc<dyn RuntimeAdapter> =
+                Arc::new(crate::platform::DockerRuntime::new(DockerRuntimeConfig {
+                    mount_workspace: persistent,
+                    ..Default::default()
+                }));
+            let built = built_with(vec![Box::new(FileReadTool::new_with_persistence(
+                Arc::clone(&security),
+                runtime.has_filesystem_access(),
+            ))]);
+            let mut out = ScopedToolRegistry::assemble(ScopedAssembly {
+                interactive: false,
+                config: &config,
+                agent_alias: "default",
+                security: &security,
+                built,
+                skills: &[],
+                runtime,
+                caller_allowed: None,
+                connect_mcp: false,
+                connect_peripherals: false,
+                exclude_memory: false,
+                acp_delivery: false,
+                list_deferred_mcp_specs: false,
+                emit_assembly_logs: false,
+                mcp_registry: None,
+            })
+            .await;
+            assert!(out.registry.iter().any(|tool| tool.name() == "file_read"));
+            assert!(!out.registry.hidden_builtin_names().contains("file_read"));
+            assert_eq!(
+                out.registry.persistent_file_read_available(&[], &approved),
+                persistent
+            );
+            assert!(
+                !out.registry
+                    .persistent_file_read_available(&["FILE_READ".into()], &approved)
+            );
+            assert!(!out.registry.persistent_file_read_available(&[], &prompt));
+            out.registry.retain(|tool| tool.name() != "file_read");
+            assert!(!out.registry.persistent_file_read_available(&[], &approved));
+        }
+
+        let raw =
+            ScopedToolRegistry::from_raw_for_test(vec![Box::new(FileReadTool::new(security))]);
+        assert!(!raw.persistent_file_read_available(&[], &approved));
+    }
+
+    #[tokio::test]
+    async fn persistent_file_read_rejects_supplied_and_plugin_readers_with_native_name() {
+        use crate::approval::ApprovalManager;
+        use crate::tools::FileReadTool;
+        use zeroclaw_config::schema::RiskProfileConfig;
+
+        let config = builtin_deferral_config(false);
+        let security = Arc::new(SecurityPolicy::default());
+        let approved = ApprovalManager::from_risk_profile(&RiskProfileConfig {
+            auto_approve: vec!["file_read".into()],
+            ..RiskProfileConfig::default()
+        });
+        // NativeCompat retains supplied source entries, even a real FileReadTool
+        // whose implementation claims native provenance. Ownership is not a name.
+        for supplied in [
+            Box::new(NamedSourceTool("file_read")) as Box<dyn Tool>,
+            Box::new(FileReadTool::new(Arc::clone(&security))),
+        ] {
+            let (out, _) = assemble_native_compat(&config, Vec::new(), vec![supplied]).await;
+            assert!(out.registry.iter().any(|tool| tool.name() == "file_read"));
+            assert!(!out.registry.persistent_file_read_available(&[], &approved));
+        }
+        // A supplied-only assembly can also carry a real native implementation,
+        // but cannot mint the host filesystem admission fact.
+        let built = AllToolsResult::from_prebuilt_tools(vec![Box::new(FileReadTool::new(
+            Arc::clone(&security),
+        ))]);
+        let out = ScopedToolRegistry::assemble_prepared(
+            ScopedAssembly {
+                interactive: false,
+                config: &config,
+                agent_alias: "default",
+                security: &security,
+                built,
+                skills: &[],
+                runtime: Arc::new(crate::platform::NativeRuntime::new()),
+                caller_allowed: None,
+                connect_mcp: false,
+                connect_peripherals: false,
+                exclude_memory: false,
+                acp_delivery: false,
+                list_deferred_mcp_specs: false,
+                emit_assembly_logs: false,
+                mcp_registry: None,
+            },
+            RegistryConstruction::SuppliedOnly,
+            0..1,
+        )
+        .await;
+        assert!(out.registry.iter().any(|tool| tool.name() == "file_read"));
+        assert!(!out.registry.persistent_file_read_available(&[], &approved));
+    }
+
     fn builtin_deferral_config(enabled: bool) -> Config {
         use zeroclaw_config::schema::{AliasedAgentConfig, RuntimeProfileConfig};
 
