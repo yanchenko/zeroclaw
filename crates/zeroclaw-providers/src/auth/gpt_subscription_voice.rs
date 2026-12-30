@@ -1,3 +1,282 @@
+//! One-shot voice exchange for an explicitly selected, already locally
+//! authorized managed Codex profile. The previously validated subscription
+//! call protocol uses the fixed endpoint below with honest ZeroClaw identity.
+//! A server refusal is terminal. No login, credential import or refresh,
+//! redirects, retries, alternate provider, API key or paid route.
+use super::{
+    AuthService, OPENAI_CODEX_PROVIDER,
+    profiles::{AccessSecretPolicy, OAuthAccessSnapshot, TokenSet},
+};
+use anyhow::{Result, ensure};
+use chrono::Utc;
+use reqwest::{
+    Client, Url,
+    header::{AUTHORIZATION, HeaderValue, LOCATION},
+};
+use serde_json::{Value, json};
+use std::time::Duration;
+use zeroclaw_config::providers::GptLiveSpeechProviderConfig;
+
+const ENDPOINT: &str =
+    "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas";
+const MAX_SDP: usize = 64 * 1024;
+const LIMIT: Duration = Duration::from_secs(15);
+
+/// No configured proxy may be bypassed by the direct-only subscription path.
+pub fn direct_subscription_available() -> bool {
+    let proxy = zeroclaw_config::schema::runtime_proxy_config();
+    !(proxy.enabled && proxy.has_any_proxy_url())
+        && zeroclaw_config::schema::environment_proxy_for_url(ENDPOINT).is_none()
+}
+
+fn valid_profile_name(profile: &str) -> bool {
+    let config = GptLiveSpeechProviderConfig {
+        model: Some(GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()),
+        auth_profile: Some(profile.into()),
+        ..Default::default()
+    };
+    config.subscription_profile() == Some(profile)
+}
+
+fn valid_sdp(s: &str) -> bool {
+    s.len() <= MAX_SDP && (s.starts_with("v=0\r\n") || s.starts_with("v=0\n")) && !s.contains('\0')
+}
+
+fn client() -> Result<Client> {
+    crate::bounded::client(
+        Client::builder()
+            .timeout(LIMIT)
+            .connect_timeout(Duration::from_secs(10))
+            .no_proxy(),
+        None,
+    )
+    .map_err(|_| anyhow::Error::msg("GPT subscription transport unavailable"))
+}
+
+/// A move-only account-bound exchange. Only an explicit trusted host can
+/// provide the confirmed account digest. Construction performs no I/O; the
+/// native provider starts the single exchange after its accepted Ready event.
+pub struct GptSubscriptionExchange {
+    auth: AuthService,
+    profile: String,
+    expected_account: [u8; 32],
+}
+impl GptSubscriptionExchange {
+    pub fn new_for_account(
+        auth: AuthService,
+        profile: String,
+        account_binding: [u8; 32],
+    ) -> Result<Self> {
+        ensure!(
+            valid_profile_name(&profile),
+            "Exact managed Codex profile required"
+        );
+        Ok(Self {
+            auth,
+            profile,
+            expected_account: account_binding,
+        })
+    }
+
+    /// Nonsecret binding for protected enrollment. Same account identity can
+    /// persist across normal local token refresh; actual exchange additionally
+    /// checks both access-expiry sources. Not proof of remote entitlement.
+    pub async fn account_binding(auth: &AuthService, profile: &str) -> Result<[u8; 32]> {
+        let (account, _tokens) = verified_access(auth, profile, false).await?;
+        Ok(account_digest(&account))
+    }
+
+    async fn verified_exchange_access(&self) -> Result<(String, Box<TokenSet>)> {
+        let (account, tokens) = verified_access(&self.auth, &self.profile, true).await?;
+        ensure!(
+            account_digest(&account) == self.expected_account,
+            "Selected GPT subscription account changed"
+        );
+        Ok((account, tokens))
+    }
+
+    pub async fn exchange(
+        self,
+        offer: String,
+        instructions: String,
+        model: String,
+        voice: Option<String>,
+    ) -> Result<String> {
+        ensure!(
+            direct_subscription_available(),
+            "GPT subscription does not support the required proxy"
+        );
+        let body = session(&offer, &instructions, &model, voice.as_deref())?;
+        let (account, tokens) = self.verified_exchange_access().await?;
+        // Recheck current policy after the awaited local access snapshot.
+        // Neither a refresh nor a second credential lookup can occur here.
+        ensure!(
+            direct_subscription_available(),
+            "GPT subscription does not support the required proxy"
+        );
+        exchange_at(
+            client()?,
+            Url::parse(ENDPOINT)
+                .map_err(|_| anyhow::Error::msg("Invalid GPT subscription endpoint"))?,
+            &tokens.access_token,
+            &account,
+            body,
+        )
+        .await
+    }
+}
+
+async fn verified_access(
+    auth: &AuthService,
+    profile: &str,
+    require_fresh: bool,
+) -> Result<(String, Box<TokenSet>)> {
+    ensure!(
+        valid_profile_name(profile),
+        "Exact managed Codex profile required"
+    );
+    // Single explicit locally stored OAuth access credential, never an
+    // active/default alternate profile, secret command or imported file.
+    let Some(OAuthAccessSnapshot::Access {
+        account_id: Some(account),
+        tokens,
+    }) = auth
+        .get_oauth_profile_access_only(
+            OPENAI_CODEX_PROVIDER,
+            Some(profile),
+            AccessSecretPolicy::LocalOnly,
+        )
+        .await
+        .map_err(|_| anyhow::Error::msg("GPT subscription profile unavailable"))?
+    else {
+        anyhow::bail!("GPT subscription profile unavailable");
+    };
+    let identity_matches =
+        super::openai_oauth::extract_chatgpt_account_id_from_jwt(&tokens.access_token).as_deref()
+            == Some(account.as_str());
+    let fresh_after = Utc::now() + chrono::Duration::seconds(30);
+    let stored_fresh = tokens.expires_at.is_some_and(|expiry| expiry > fresh_after);
+    let jwt_fresh = super::openai_oauth::extract_expiry_from_jwt(&tokens.access_token)
+        .is_some_and(|expiry| expiry > fresh_after);
+    ensure!(
+        identity_matches && (!require_fresh || (stored_fresh && jwt_fresh)),
+        "GPT subscription account identity or expiry unverified"
+    );
+    let bearer_type = tokens
+        .token_type
+        .as_deref()
+        .is_none_or(|v| v.eq_ignore_ascii_case("bearer"));
+    // These incompatible grant scopes do not establish this Codex call
+    // capability. Never reissue or alter the selected OAuth grant.
+    let incompatible_scope = tokens.scope.as_deref().is_some_and(|s| {
+        s.split_ascii_whitespace()
+            .any(|scope| scope == "chatgpt.tokens.use.direct" || scope == "resource.invoke")
+    });
+    ensure!(
+        bearer_type && !incompatible_scope,
+        "Selected profile has an incompatible authorization grant"
+    );
+    Ok((account, tokens))
+}
+
+fn account_digest(account: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    // Preserve the existing protected enrollment binding format.
+    digest.update(b"zeroclaw:gpt-voice-account/v1\0");
+    digest.update(account.as_bytes());
+    digest.finalize().into()
+}
+
+fn session(offer: &str, instructions: &str, model: &str, voice: Option<&str>) -> Result<Value> {
+    ensure!(
+        model == GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL
+            && valid_sdp(offer)
+            && !instructions.trim().is_empty()
+            && instructions.len() <= 16384
+            && !instructions.contains('\0'),
+        "Invalid GPT subscription voice setup"
+    );
+    let mut session = json!({
+        "model": model,
+        "instructions": instructions,
+        "delegation": {"type": "client"},
+    });
+    if let Some(voice) = voice {
+        ensure!(
+            GptLiveSpeechProviderConfig::SUBSCRIPTION_VOICES.contains(&voice),
+            "Unsupported GPT subscription voice"
+        );
+        session["audio"] = json!({"output":{"voice":voice}});
+    }
+    Ok(json!({"sdp":offer,"session":session}))
+}
+
+async fn exchange_at(
+    client: Client,
+    endpoint: Url,
+    bearer: &str,
+    account: &str,
+    session: Value,
+) -> Result<String> {
+    let mut authorization = HeaderValue::from_str(&format!("Bearer {bearer}"))
+        .map_err(|_| anyhow::Error::msg("Invalid GPT subscription credential"))?;
+    authorization.set_sensitive(true);
+    let mut account_header = HeaderValue::from_str(account)
+        .map_err(|_| anyhow::Error::msg("Invalid GPT subscription account identity"))?;
+    account_header.set_sensitive(true);
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let response = client
+        .post(endpoint)
+        .header(AUTHORIZATION, authorization)
+        .header(
+            "User-Agent",
+            concat!("ZeroClaw/", env!("CARGO_PKG_VERSION")),
+        )
+        .header("originator", "zeroclaw")
+        .header("ChatGPT-Account-ID", account_header)
+        .header("OpenAI-Alpha", "quicksilver=v2")
+        .header("session-id", &request_id)
+        .header("thread-id", &request_id)
+        .header("x-session-id", request_id)
+        .json(&session)
+        .send()
+        .await
+        .map_err(|_| anyhow::Error::msg("GPT subscription call transport failed"))?;
+    // Service acceptance/refusal is not audible delivery. Never log the
+    // credential, account/call ID, SDP, URL or response body.
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_attrs(json!({"http_status": response.status().as_u16()})),
+        "GPT subscription SDP response"
+    );
+    ensure!(
+        response.status().is_success(),
+        "GPT subscription call refused (HTTP {})",
+        response.status().as_u16()
+    );
+    ensure!(
+        response
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit('/').next())
+            .is_some_and(|v| (v.starts_with("rtc_") || v.starts_with("live_"))
+                && v.len() <= 512
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')),
+        "GPT subscription call identity missing"
+    );
+    let body = crate::compatible::read_body_capped(response, MAX_SDP as u64)
+        .await
+        .map_err(|_| anyhow::Error::msg("GPT subscription response failed or exceeded limit"))?;
+    let answer =
+        String::from_utf8(body).map_err(|_| anyhow::Error::msg("Invalid GPT subscription SDP"))?;
+    ensure!(valid_sdp(&answer), "Invalid GPT subscription SDP");
+    Ok(answer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
