@@ -17504,6 +17504,7 @@ fn collect_configured_channels_with_authority(
             feature = "channel-sendblue",
             feature = "channel-signal",
             feature = "channel-slack",
+            feature = "channel-speech-to-speech",
             feature = "channel-telegram",
             feature = "channel-twitter",
             feature = "channel-voice-call",
