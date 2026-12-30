@@ -1,6 +1,6 @@
 //! The one explicit native account host joins the existing runtime supervisor.
 use super::{
-    ExistingSessionParameters,
+    ExistingSessionParameters, VoiceEngineFactory,
     authenticated_bootstrap::authenticate_local,
     native_owner::{NativeOwner, PollOutcome, ShutdownStatus},
 };
@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_channels::{
     orchestrator::{NativeAccountRegistration, start_channels_with_native_account},
     telegram_account::{
-        AccountEnrollment, NativeConsentTicket, OutboundText, SubmissionOutcome,
-        TelegramAccountChannel,
+        AccountEnrollment, NativeConsentTicket, NativeIncomingCallOffer, OutboundText,
+        SubmissionOutcome, TelegramAccountChannel,
     },
 };
 use zeroclaw_config::schema::Config;
@@ -66,6 +66,52 @@ impl NativeHostControl {
             .upgrade()
             .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         channel.revoke_native_chat_consent().await
+    }
+    pub async fn prepare_voice_consent(&self) -> Result<NativeConsentTicket> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.prepare_native_voice_consent().await
+    }
+    pub async fn grant_voice_consent(&self, ticket: NativeConsentTicket) -> Result<()> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.grant_native_voice_consent(ticket).await
+    }
+    pub async fn revoke_voice_consent(&self) -> Result<()> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        channel.revoke_native_voice_consent().await
+    }
+    pub async fn incoming_call(&self) -> Result<Option<NativeIncomingCallOffer>> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.prepare_native_incoming_call().await
+    }
+    pub async fn accept_incoming_call(&self, offer: NativeIncomingCallOffer) -> Result<()> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.accept_native_incoming_call(offer).await
+    }
+    pub async fn decline_incoming_call(&self, offer: NativeIncomingCallOffer) -> Result<()> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        channel.decline_native_incoming_call(offer).await
     }
     pub fn stop(&self) {
         self.cancel.cancel();
@@ -125,6 +171,36 @@ impl NativeAccountHost {
         config: Config,
         parameters: ExistingSessionParameters,
     ) -> Result<ShutdownStatus> {
+        // SAFETY: preserve the exact existing-session caller contract.
+        unsafe {
+            self.run_existing_session_with_optional_voice(config, parameters, None)
+                .await
+        }
+    }
+
+    /// Same trust and exclusive native-process contract as run_existing_session;
+    /// the trusted caller supplies one local factory, never a remote command.
+    ///
+    /// # Safety
+    /// Caller guarantees the native library and exclusive TDLib process/database.
+    pub async unsafe fn run_existing_session_with_voice(
+        self,
+        config: Config,
+        parameters: ExistingSessionParameters,
+        factory: VoiceEngineFactory,
+    ) -> Result<ShutdownStatus> {
+        // SAFETY: preserve the exact existing-session caller contract.
+        unsafe {
+            self.run_existing_session_with_optional_voice(config, parameters, Some(factory))
+                .await
+        }
+    }
+    async unsafe fn run_existing_session_with_optional_voice(
+        self,
+        config: Config,
+        parameters: ExistingSessionParameters,
+        factory: Option<VoiceEngineFactory>,
+    ) -> Result<ShutdownStatus> {
         ensure!(!self.cancel.is_cancelled(), "native host stopped");
         self.registration.validate_config(&config)?;
         let Self {
@@ -153,6 +229,9 @@ impl NativeAccountHost {
                         runtime,
                         outbound,
                     )?;
+                    if let Some(factory) = factory {
+                        owner = owner.with_voice_factory(factory);
+                    }
                     let mut failure = None;
                     while !native_cancel.is_cancelled() {
                         match owner.poll_once() {

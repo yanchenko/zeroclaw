@@ -4,7 +4,6 @@
 #![cfg(feature = "native-projection")]
 
 mod authenticated_bootstrap;
-#[cfg(test)]
 mod call_wire;
 mod identity;
 mod native_host;
@@ -12,10 +11,13 @@ mod native_owner;
 mod selective;
 mod send_meta;
 mod submission;
+mod voice_call;
 
 pub use authenticated_bootstrap::ExistingSessionParameters;
+pub use call_wire::{VoiceReady, VoiceServer};
 pub use native_host::{NativeAccountHost, NativeHostControl};
 pub use native_owner::ShutdownStatus;
+pub use voice_call::{VoiceEngine, VoiceEngineFactory};
 
 use anyhow::{Result, ensure};
 use tdlib_native::Int53;

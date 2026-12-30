@@ -15538,6 +15538,7 @@ name = "zeroclaw-telegram-account-native"
 version = "0.9.1"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "serde",
  "serde_json",
  "tdlib-native",
@@ -15547,6 +15548,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-channels",
  "zeroclaw-config",
+ "zeroclaw-log",
  "zeroclaw-spawn",
  "zeroize",
 ]
