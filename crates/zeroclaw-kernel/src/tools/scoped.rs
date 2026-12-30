@@ -396,6 +396,9 @@ pub struct ScopedToolRegistry(
     /// The session memory route the registry's memory-starting tools share;
     /// see [`ScopedToolRegistry::pin_session_memory`].
     Option<Arc<zeroclaw_tools::session_memory::SessionMemoryRoute>>,
+    /// Actual filesystem capability of the native runtime used at assembly.
+    /// Supplied-only and raw fixture registries never assert persistence.
+    bool,
 );
 
 impl std::ops::Deref for ScopedToolRegistry {
@@ -406,6 +409,33 @@ impl std::ops::Deref for ScopedToolRegistry {
 }
 
 impl ScopedToolRegistry {
+    /// Whether a host-provided workspace file can be consumed by the current
+    /// static native reader without prompting. This is a read-only admission
+    /// fact, not permission to write, read a particular path, or invoke a tool.
+    /// Callers must separately check the selected model's callable protocol,
+    /// actual path policy, and recheck authorization before materialization.
+    pub fn persistent_file_read_available(
+        &self,
+        excluded_tools: &[String],
+        approval: &crate::approval::ApprovalManager,
+    ) -> bool {
+        use crate::agent::tool_execution::{ToolDispatchContext, native_file_read_admitted};
+
+        self.6
+            && self
+                .iter()
+                .any(|tool| tool.name() == "file_read" && !self.3.is_supplied_entry(tool.as_ref()))
+            && !self.hidden_builtin_names().contains("file_read")
+            && native_file_read_admitted(ToolDispatchContext {
+                tools_registry: self,
+                activated_tools: None,
+                excluded_tools,
+                approval: Some(approval),
+                model_switch_callback: None,
+                interactive_authorization: false,
+            })
+    }
+
     /// Consume the assembled registry into the owned `Vec` for non-turn
     /// consumers such as the gateway's listing-only registry. Turn carriers
     /// accept only the sealed type.
@@ -577,6 +607,7 @@ impl ScopedToolRegistry {
             Default::default(),
             None,
             None,
+            false,
         )
     }
 }
@@ -840,6 +871,7 @@ impl ScopedToolRegistry {
                     built.native_memory,
                     built.delegate_handle.clone(),
                     built.session_memory,
+                    false,
                 ),
                 delegate_handle: built.delegate_handle,
                 ask_user_handle: built.ask_user_handle,
@@ -872,6 +904,7 @@ impl ScopedToolRegistry {
             emit_assembly_logs,
             mcp_registry: overrides_mcp_registry,
         } = spec;
+        let persistent_workspace = runtime.has_filesystem_access();
 
         #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
         tools::late_tool_search_observer::record("phase", "factory", 1, 0);
@@ -1760,6 +1793,7 @@ impl ScopedToolRegistry {
                 native_memory,
                 delegate_handle.clone(),
                 session_memory,
+                persistent_workspace,
             ),
             delegate_handle,
             ask_user_handle,
@@ -3238,6 +3272,7 @@ mod tests {
                 Default::default(),
                 None,
                 None,
+                false,
             );
             supplied_only
                 .check_session_memory_pin(&pin_target())
@@ -3257,6 +3292,7 @@ mod tests {
                 projection,
                 None,
                 None,
+                false,
             );
             native_compat
                 .check_session_memory_pin(&pin_target())
@@ -3270,6 +3306,7 @@ mod tests {
                 Default::default(),
                 None,
                 None,
+                false,
             );
             assert!(
                 native.check_session_memory_pin(&pin_target()).is_err(),
@@ -3848,6 +3885,7 @@ mod tests {
                 Default::default(),
                 None,
                 None,
+                false,
             ),
             delegate_handle: None,
             ask_user_handle: None,
