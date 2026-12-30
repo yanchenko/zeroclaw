@@ -4,9 +4,9 @@
 //! Wire shapes follow openai/codex public source:
 //! codex-rs/codex-api/src/endpoint/realtime_websocket/{protocol,methods}_frameless_bidi.rs.
 
-use super::{PeerEvent, SubscriptionPeer};
+use super::{CaptureAdmission, PeerEvent, SubscriptionPeer};
 use crate::speech_to_speech::{
-    owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession},
+    owned_provider::{CaptureWriteOutcome, OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession},
     voice_wire_json::parse_unique,
 };
 use anyhow::{Result, anyhow, ensure};
@@ -28,6 +28,62 @@ const MAX_TEXT: usize = 16_384;
 const MAX_TRANSCRIPT_ITEMS: usize = 32_768;
 const APPEND_BYTES: usize = 500;
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn note(stage: &'static str, reason: &'static str, kind: &'static str) {
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_attrs(json!({"stage": stage, "reason": reason, "kind": kind})),
+        "GPT subscription driver stage"
+    );
+}
+
+// Only fixed known protocol classes. Never log raw event types, messages,
+// provider error strings, IDs or transcript content.
+fn event_kind(value: &Value) -> &'static str {
+    match value.get("type").and_then(Value::as_str) {
+        Some("session.started") => "session_started",
+        Some("session.updated") => "session_updated",
+        Some("session.closed") => "session_closed",
+        Some("error") => "provider_error",
+        Some("input_transcript.added") => "input_transcript",
+        Some("output_transcript.added") => "output_transcript",
+        Some("delegation.created") => "delegation_created",
+        Some("turn.done") => "turn_done",
+        Some("output_audio.delta") => "output_audio_delta",
+        Some(_) => "unknown",
+        None => "missing",
+    }
+}
+
+fn error_class(error: &anyhow::Error) -> &'static str {
+    match error.to_string().as_str() {
+        "voice session not ready" => "session_not_ready",
+        "voice session identity changed" => "session_identity_changed",
+        "invalid voice identity" => "invalid_identity",
+        "invalid voice event" | "voice event type missing" => "invalid_event",
+        "invalid input transcript item" | "invalid input transcript" => "invalid_input_transcript",
+        "duplicate or excessive transcript items" => "duplicate_transcript",
+        "voice transcript too large" => "transcript_limit",
+        "invalid overlapping voice delegation" => "overlapping_delegation",
+        "voice delegation not client targeted" => "nonclient_delegation",
+        "voice delegation lacks observed user input" => "missing_observed_input",
+        "duplicate or excessive user turn completion" => "duplicate_turn",
+        "invalid user turn completion" => "invalid_turn",
+        "voice peer closed" => "peer_closed",
+        "voice event queue full" => "event_queue_full",
+        "voice command no longer admitted" | "voice command expired" => "command_expired",
+        "voice command write unconfirmed" | "voice write unconfirmed" => "write_unconfirmed",
+        "stale voice capture" | "voice write admission closed" => "capture_stale_or_closed",
+        "voice write expired" => "peer_write_expired",
+        "voice write failed" => "peer_write_failed",
+        "voice capture write unknown" => "capture_write_unknown",
+        "voice generation revoked" | "voice owner revoked" => "generation_revoked",
+        "voice reply revoked" => "reply_revoked",
+        "voice driver unavailable" | "voice driver ended" => "driver_unavailable",
+        _ => "other",
+    }
+}
 
 #[derive(Default, PartialEq, Eq)]
 enum UserTurn {
@@ -51,7 +107,22 @@ struct Protocol {
 
 impl Protocol {
     fn data(&mut self, raw: &str) -> Result<Option<OwnedVoiceEvent>> {
-        let value = parse_unique(raw.as_bytes()).map_err(|_| anyhow!("invalid voice event"))?;
+        let value = parse_unique(raw.as_bytes()).map_err(|_| {
+            note("protocol", "invalid_json", "unknown");
+            anyhow::Error::msg("invalid voice event")
+        })?;
+        let kind = event_kind(&value);
+        let result = self.data_event(&value);
+        match &result {
+            Err(error) => note("protocol_rejected", error_class(error), kind),
+            Ok(Some(OwnedVoiceEvent::Ready)) => note("protocol", "ready", kind),
+            Ok(Some(OwnedVoiceEvent::Closed)) => note("protocol", "provider_closed", kind),
+            _ => {}
+        }
+        result
+    }
+
+    fn data_event(&mut self, value: &Value) -> Result<Option<OwnedVoiceEvent>> {
         match value.get("type").and_then(Value::as_str) {
             Some("session.started" | "session.updated") => {
                 let session = checked_id(&value["session"]["id"])?;
@@ -194,20 +265,77 @@ fn checked_id(value: &Value) -> Result<&str> {
 }
 
 enum Payload {
-    Audio([i16; 320]),
+    Audio {
+        frame: [i16; 320],
+        admission: Arc<CaptureAdmission>,
+    },
     Reply { delegation: String, text: String },
 }
 struct Command {
     payload: Payload,
     deadline: Instant,
     cancellation: Option<CancellationToken>,
-    written: oneshot::Sender<Result<()>>,
+    written: oneshot::Sender<Result<CaptureWriteOutcome>>,
 }
 struct Control {
     commands: mpsc::Sender<Command>,
     stop: CancellationToken,
 }
+
+// A cancelled waiter before its deadline still closes this generation. At
+// the exact original deadline it can release the session only if the actual
+// writer has not claimed the packet. Dropped state can never be reclaimed.
+struct CaptureWaiter {
+    admission: Arc<CaptureAdmission>,
+    stop: CancellationToken,
+    deadline: Instant,
+    armed: bool,
+}
+impl Drop for CaptureWaiter {
+    fn drop(&mut self) {
+        if self.armed && !(Instant::now() >= self.deadline && self.admission.drop_before_write()) {
+            self.stop.cancel();
+        }
+    }
+}
+
 impl Control {
+    async fn capture(&self, frame: [i16; 320], deadline: Instant) -> Result<CaptureWriteOutcome> {
+        ensure!(!self.stop.is_cancelled(), "voice generation revoked");
+        if Instant::now() >= deadline {
+            return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
+        }
+        let admission = Arc::new(CaptureAdmission::default());
+        let mut guard = CaptureWaiter {
+            admission: admission.clone(), stop: self.stop.clone(), deadline, armed: true,
+        };
+        let (written, receipt) = oneshot::channel();
+        self.commands.try_send(Command {
+            payload: Payload::Audio { frame, admission: admission.clone() },
+            deadline, cancellation: None, written,
+        }).map_err(|_| anyhow::Error::msg("voice driver unavailable"))?;
+        let result = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => Err(anyhow::Error::msg("voice generation revoked")),
+            received = tokio::time::timeout_at(deadline.into(), receipt) => match received {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err(anyhow::Error::msg("voice driver ended")),
+                Err(_) if admission.drop_before_write() => {
+                    note("command_receipt", "capture_dropped_before_write", "capture");
+                    Ok(CaptureWriteOutcome::DroppedBeforeWrite)
+                }
+                Err(_) => {
+                    note("command_receipt", "capture_claimed_deadline", "capture");
+                    Err(anyhow::Error::msg("voice command write unconfirmed"))
+                }
+            }
+        };
+        if result.is_ok() {
+            guard.armed = false;
+        }
+        result
+    }
+
     async fn write(
         &self,
         payload: Payload,
@@ -234,19 +362,33 @@ impl Control {
             biased;
             _ = self.stop.cancelled() => Err(anyhow!("voice generation revoked")),
             result = tokio::time::timeout_at(deadline.into(), receipt) =>
-                result.map_err(|_| anyhow!("voice command write unconfirmed"))?
-                    .map_err(|_| anyhow!("voice driver ended"))?,
+                result.map_err(|_| {
+                    note("command_receipt", "deadline", "none");
+                    anyhow::Error::msg("voice command write unconfirmed")
+                })?.map_err(|_| {
+                    note("command_receipt", "driver_ended", "none");
+                    anyhow::Error::msg("voice driver ended")
+                })?,
         };
-        if result.is_ok() {
-            guard.disarm();
+        match result? {
+            CaptureWriteOutcome::Written => {
+                guard.disarm();
+                Ok(())
+            }
+            CaptureWriteOutcome::DroppedBeforeWrite => anyhow::bail!("voice reply write unconfirmed"),
         }
-        result
     }
 }
 #[async_trait]
 impl OwnedVoiceControl for Control {
     async fn send_pcm(&self, frame: [i16; 320], deadline: Instant) -> Result<()> {
-        self.write(Payload::Audio(frame), deadline, None).await
+        match self.capture(frame, deadline).await? {
+            CaptureWriteOutcome::Written => Ok(()),
+            CaptureWriteOutcome::DroppedBeforeWrite => anyhow::bail!("stale voice capture"),
+        }
+    }
+    async fn send_capture(&self, frame: [i16; 320], deadline: Instant) -> Result<CaptureWriteOutcome> {
+        self.capture(frame, deadline).await
     }
     async fn send_reply(
         &self,
@@ -303,7 +445,11 @@ pub(super) fn start(peer: SubscriptionPeer, generation: CancellationToken) -> Ow
         let generation = generation.clone();
         async move {
             let _seal = generation.clone().drop_guard();
-            let _ = drive(peer, input, events, generation).await;
+            let result = drive(peer, input, events, generation).await;
+            match &result {
+                Ok(()) => note("driver_exit", "cancelled_or_consumer_closed", "none"),
+                Err(error) => note("driver_exit", error_class(error), "none"),
+            }
         }
     });
     OwnedVoiceSession::new(
@@ -344,27 +490,55 @@ async fn drive(
             }
             command = input.recv() => {
                 let Some(command) = command else {return Ok(());};
-                if stop.is_cancelled() || command.written.is_closed() || cancelled(&command.cancellation) || Instant::now() >= command.deadline {
+                if stop.is_cancelled() || cancelled(&command.cancellation) {
                     anyhow::bail!("voice command no longer admitted");
                 }
+                let admission = match &command.payload {
+                    Payload::Audio { admission, .. } => Some(admission.clone()),
+                    Payload::Reply { .. } => None,
+                };
+                if let Some(admission) = &admission
+                    && (Instant::now() >= command.deadline || admission.is_dropped())
+                    && admission.drop_before_write()
+                {
+                    let _ = command.written.send(Ok(CaptureWriteOutcome::DroppedBeforeWrite));
+                    continue;
+                }
+                if command.written.is_closed() || Instant::now() >= command.deadline {
+                    anyhow::bail!("voice command no longer admitted");
+                }
+                let kind = if admission.is_some() { "capture" } else { "reply" };
                 let result = tokio::select! {
                     biased;
                     _ = stop.cancelled() => Err(anyhow!("voice generation revoked")),
                     _ = reply_cancelled(command.cancellation.as_ref()) => Err(anyhow!("voice reply revoked")),
                     result = tokio::time::timeout_at(command.deadline.into(), async {
                         match command.payload {
-                            Payload::Audio(frame) => peer.send_pcm(frame, command.deadline).await,
+                            Payload::Audio { frame, admission } => peer.send_capture(frame, command.deadline, &admission).await,
                             Payload::Reply { delegation, text } => {
                                 for frame in protocol.reply_frames(&delegation, &text)? {
                                     ensure!(!stop.is_cancelled() && !cancelled(&command.cancellation) && !command.written.is_closed() && Instant::now() < command.deadline, "voice reply expired");
                                     peer.send_control(frame).await?;
                                 }
                                 protocol.active = None;
-                                Ok(())
+                                Ok(CaptureWriteOutcome::Written)
                             }
                         }
-                    }) => result.map_err(|_| anyhow!("voice write unconfirmed"))?,
+                    }) => match result {
+                        Ok(result) => result,
+                        Err(_) if admission.as_ref().is_some_and(|a| a.drop_before_write()) => {
+                            note("command_write", "capture_dropped_before_write", kind);
+                            Ok(CaptureWriteOutcome::DroppedBeforeWrite)
+                        }
+                        Err(_) => {
+                            note("command_write", "deadline", kind);
+                            return Err(anyhow::Error::msg("voice write unconfirmed"));
+                        }
+                    },
                 };
+                if let Err(error) = &result {
+                    note("command_write", error_class(error), kind);
+                }
                 let success = result.is_ok();
                 let _ = command.written.send(result);
                 ensure!(success, "voice write unconfirmed");
@@ -376,6 +550,79 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gpt_capture_expiry_while_driver_stalled_drops_unclaimed_without_closing() {
+        let stop = CancellationToken::new();
+        let (commands, mut input) = mpsc::channel(1);
+        let control = Control { commands, stop: stop.clone() };
+        let deadline = Instant::now() + Duration::from_millis(20);
+        assert_eq!(
+            control.send_capture([0;320], deadline).await.unwrap(),
+            CaptureWriteOutcome::DroppedBeforeWrite,
+        );
+        assert!(!stop.is_cancelled());
+        let queued = input.try_recv().expect("command reached bounded queue");
+        assert!(queued.written.is_closed());
+        let Payload::Audio { admission, .. } = queued.payload else { panic!("wrong payload"); };
+        assert!(!admission.claim()); // a later driver cannot write that frame
+        assert!(Instant::now() >= queued.deadline);
+
+        // The same generation can admit a fresh, distinct frame. This
+        // fixture acknowledges only a genuine successful claim, not RTP.
+        let next = control.send_capture([1;320], Instant::now() + Duration::from_secs(1));
+        let respond = async {
+            let cmd = input.recv().await.unwrap();
+            let Payload::Audio { frame, admission } = cmd.payload else { panic!("wrong payload"); };
+            assert_eq!(frame, [1;320]);
+            assert!(admission.claim());
+            cmd.written.send(Ok(CaptureWriteOutcome::Written)).unwrap();
+        };
+        let (outcome, ()) = tokio::join!(next, respond);
+        assert_eq!(outcome.unwrap(), CaptureWriteOutcome::Written);
+        assert!(!stop.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn gpt_capture_expiry_after_writer_claim_remains_fail_closed() {
+        let stop = CancellationToken::new();
+        let (commands, mut input) = mpsc::channel(1);
+        let control = Control { commands, stop: stop.clone() };
+        let send = control.send_capture([0;320], Instant::now() + Duration::from_millis(20));
+        let claim_and_stall = async {
+            let cmd = input.recv().await.unwrap();
+            let Payload::Audio { admission, .. } = cmd.payload else { panic!("wrong payload"); };
+            assert!(admission.claim());
+            stop.cancelled().await;
+            assert!(cmd.written.is_closed());
+            assert!(!admission.drop_before_write());
+        };
+        let (result, ()) = tokio::join!(send, claim_and_stall);
+        assert!(result.is_err());
+        assert!(stop.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn gpt_capture_waiter_dropped_before_deadline_revokes_generation() {
+        let stop = CancellationToken::new();
+        let (commands, mut input) = mpsc::channel(1);
+        let control = Control { commands, stop: stop.clone() };
+        let mut send = Box::pin(control.send_capture([0;320], Instant::now() + Duration::from_secs(1)));
+        let cmd = tokio::select! {
+            command = input.recv() => command.unwrap(),
+            _ = &mut send => panic!("capture completed before claim"),
+        };
+        drop(send); // explicit cancellation, not ordinary stale expiry
+        assert!(stop.is_cancelled());
+        assert!(cmd.written.is_closed());
+    }
+
+    #[test]
+    fn gpt_diagnostic_classifies_only_known_event_and_error_families() {
+        assert_eq!(event_kind(&json!({"type":"session.started","session":{"id":"fixture"}})), "session_started");
+        assert_eq!(event_kind(&json!({"type":"synthetic sensitive contents"})), "unknown");
+        assert_eq!(error_class(&anyhow::Error::msg("synthetic sensitive contents")), "other");
+    }
 
     #[test]
     fn gpt_frameless_discards_old_undelegated_turn_and_late_completion() {

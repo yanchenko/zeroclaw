@@ -11,12 +11,13 @@ use std::{
     future::Future,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use anyhow::{Result, anyhow, ensure};
+use super::owned_provider::CaptureWriteOutcome;
 use opus::{Application, Channels, Decoder, Encoder};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -40,6 +41,48 @@ const CONTROL: Duration = Duration::from_millis(250);
 const MAX_SDP: usize = 64 * 1024;
 const MAX_EVENT: usize = 64 * 1024;
 const AUDIO_FRAME: Duration = Duration::from_millis(20);
+
+// One queued audio frame, not a new media generation. Only the waiter or
+// actual writer may retire Pending; once Claimed no timeout can prove the
+// write did not happen. The original absolute capture deadline never moves.
+#[derive(Default)]
+struct CaptureAdmission(AtomicU8);
+impl CaptureAdmission {
+    const PENDING: u8 = 0;
+    const CLAIMED: u8 = 1;
+    const DROPPED: u8 = 2;
+
+    fn drop_before_write(&self) -> bool {
+        matches!(
+            self.0.compare_exchange(Self::PENDING, Self::DROPPED, Ordering::AcqRel, Ordering::Acquire),
+            Ok(_) | Err(Self::DROPPED)
+        )
+    }
+
+    fn claim(&self) -> bool {
+        self.0.compare_exchange(Self::PENDING, Self::CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn is_dropped(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::DROPPED
+    }
+}
+
+fn peer_note(stage: &'static str, reason: &'static str) {
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_attrs(serde_json::json!({"stage": stage, "reason": reason})),
+        "GPT subscription RTC stage"
+    );
+}
+
+fn peer_cancel(stop: &CancellationToken, reason: &'static str) {
+    if !stop.is_cancelled() {
+        peer_note("peer_cancel", reason);
+        stop.cancel();
+    }
+}
 
 /// No credentials cross this boundary. The trusted embedding code owns
 /// authorization and maps a refused/unsupported subscription to Err.
@@ -74,8 +117,12 @@ fn opus_codec() -> RTCRtpCodecCapability {
 }
 
 fn enqueue(tx: &mpsc::Sender<PeerEvent>, stop: &CancellationToken, event: PeerEvent) {
+    let overflow = match &event {
+        PeerEvent::Data(_) => "data_queue_unavailable",
+        PeerEvent::Audio { .. } => "audio_queue_unavailable",
+    };
     if !stop.is_cancelled() && tx.try_send(event).is_err() {
-        stop.cancel();
+        peer_cancel(stop, overflow);
     }
 }
 
@@ -188,13 +235,12 @@ impl SubscriptionPeer {
         peer.on_peer_connection_state_change(Box::new({
             let stop = stop.clone();
             move |state| {
-                if matches!(
-                    state,
-                    RTCPeerConnectionState::Failed
-                        | RTCPeerConnectionState::Disconnected
-                        | RTCPeerConnectionState::Closed
-                ) {
-                    stop.cancel();
+                match state {
+                    RTCPeerConnectionState::Connected => peer_note("connection", "connected"),
+                    RTCPeerConnectionState::Failed => peer_cancel(&stop, "peer_failed"),
+                    RTCPeerConnectionState::Disconnected => peer_cancel(&stop, "peer_disconnected"),
+                    RTCPeerConnectionState::Closed => peer_cancel(&stop, "peer_closed"),
+                    _ => {}
                 }
                 Box::pin(async {})
             }
@@ -209,12 +255,19 @@ impl SubscriptionPeer {
                 let duplicate = seen_track.swap(true, Ordering::AcqRel);
                 Box::pin(async move {
                     if duplicate {
-                        stop.cancel();
+                        peer_cancel(&stop, "duplicate_remote_track");
                     } else {
+                        peer_note("remote_track", "received");
                         // Reading RTP must not block the peer's own callback loop.
                         tokio::spawn(async move {
-                            if receive_audio(track, tx, stop.clone()).await.is_err() {
-                                stop.cancel();
+                            if let Err(error) = receive_audio(track, tx, stop.clone()).await {
+                                let reason = match error.to_string().as_str() {
+                                    "invalid voice codec" => "remote_codec_invalid",
+                                    "voice RTP read failed" => "rtp_read_failed",
+                                    "empty voice RTP payload" => "rtp_empty",
+                                    _ => "rtp_decode_failed",
+                                };
+                                peer_cancel(&stop, reason);
                             }
                         });
                     }
@@ -226,7 +279,7 @@ impl SubscriptionPeer {
         peer.on_data_channel(Box::new({
             let stop = stop.clone();
             move |_| {
-                stop.cancel();
+                peer_cancel(&stop, "unexpected_remote_data_channel");
                 Box::pin(async {})
             }
         }));
@@ -245,7 +298,7 @@ impl SubscriptionPeer {
                     tokio::select! {
                         biased;
                         _ = stop.cancelled() => break,
-                        result = sender.read_rtcp() => if result.is_err() { stop.cancel(); break; }
+                        result = sender.read_rtcp() => if result.is_err() { peer_cancel(&stop, "rtcp_read_failed"); break; }
                     }
                 }
             }
@@ -256,6 +309,7 @@ impl SubscriptionPeer {
         data.on_open(Box::new({
             let opened = opened.clone();
             move || {
+                peer_note("data_channel", "open");
                 opened.notify_one();
                 Box::pin(async {})
             }
@@ -263,7 +317,7 @@ impl SubscriptionPeer {
         data.on_close(Box::new({
             let stop = stop.clone();
             move || {
-                stop.cancel();
+                peer_cancel(&stop, "data_channel_closed");
                 Box::pin(async {})
             }
         }));
@@ -276,7 +330,7 @@ impl SubscriptionPeer {
                     {
                         enqueue(&tx, &stop, PeerEvent::Data(body.to_owned()))
                     }
-                    _ => stop.cancel(),
+                    _ => peer_cancel(&stop, "invalid_data_message_type_or_size"),
                 }
                 Box::pin(async {})
             }
@@ -317,6 +371,7 @@ impl SubscriptionPeer {
         peer.set_remote_description(answer)
             .await
             .map_err(|_| anyhow!("voice SDP answer rejected"))?;
+        peer_note("remote_description", "accepted");
         if data.ready_state() != RTCDataChannelState::Open {
             opened.notified().await;
         }
@@ -334,27 +389,46 @@ impl SubscriptionPeer {
         })
     }
 
-    /// Input is the broker's exact 20ms/16kHz frame. Capture expiry is checked
-    /// before encoding and again just before handing it to the peer.
+    /// Input is the broker's exact 20ms/16kHz frame. The public raw
+    /// transport keeps its original Written-only result contract.
     pub async fn send_pcm(&mut self, pcm: [i16; 320], deadline: Instant) -> Result<()> {
-        ensure!(
-            !self.stop.is_cancelled() && Instant::now() < deadline,
-            "stale voice capture"
-        );
+        let admission = CaptureAdmission::default();
+        match self.send_capture(pcm, deadline, &admission).await? {
+            CaptureWriteOutcome::Written => Ok(()),
+            CaptureWriteOutcome::DroppedBeforeWrite => anyhow::bail!("stale voice capture"),
+        }
+    }
+
+    async fn send_capture(
+        &mut self, pcm: [i16; 320], deadline: Instant, admission: &CaptureAdmission,
+    ) -> Result<CaptureWriteOutcome> {
+        ensure!(!self.stop.is_cancelled(), "voice owner revoked");
+        if Instant::now() >= deadline || admission.is_dropped() {
+            ensure!(admission.drop_before_write(), "voice capture write unknown");
+            return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
+        }
         let mut payload = [0u8; 1275];
         let len = self.encoder.encode(&pcm, &mut payload)?;
-        ensure!(
-            !self.stop.is_cancelled() && Instant::now() < deadline,
-            "stale voice capture"
-        );
+        ensure!(!self.stop.is_cancelled(), "voice owner revoked");
         let sample = Sample {
             data: payload[..len].to_vec().into(),
             duration: AUDIO_FRAME,
             ..Default::default()
         };
-        guarded_write(&self.stop, deadline, self.track.write_sample(&sample))
-            .await
-            .map(|_| ())
+        // This is the actual RTP writer claim, after all preparation. A
+        // competing expiry may retire Pending; no later packet can use it.
+        if Instant::now() >= deadline || admission.is_dropped() {
+            ensure!(admission.drop_before_write(), "voice capture write unknown");
+            self.encoder.reset_state()?;
+            return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
+        }
+        if !admission.claim() {
+            ensure!(admission.is_dropped(), "voice capture write unknown");
+            self.encoder.reset_state()?;
+            return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
+        }
+        guarded_write(&self.stop, deadline, self.track.write_sample(&sample)).await?;
+        Ok(CaptureWriteOutcome::Written)
     }
 
     /// Ordered control delivery is only a local SCTP write, not provider
@@ -382,7 +456,7 @@ impl SubscriptionPeer {
         if self.stop.is_cancelled()
             || matches!(&event, PeerEvent::Audio { received_at, .. } if received_at.elapsed() >= CONTROL)
         {
-            self.stop.cancel();
+            peer_cancel(&self.stop, "decoded_event_stale");
             return None;
         }
         Some(event)
@@ -415,6 +489,13 @@ async fn guarded_write<T, E>(
     };
     if result.is_ok() {
         guard.disarm();
+    } else {
+        let reason = match result.as_ref().err().map(ToString::to_string).as_deref() {
+            Some("voice owner revoked") => "write_owner_revoked",
+            Some("voice write expired") => "write_expired",
+            _ => "write_failed",
+        };
+        peer_note("guarded_write", reason);
     }
     result
 }
