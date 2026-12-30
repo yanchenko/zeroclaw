@@ -25262,7 +25262,7 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction
 #[cfg(test)]
 pub(crate) mod tests {
     #[cfg(feature = "channel-speech-to-speech")]
-    mod gpt_live_integration;
+    mod owned_voice_integration;
     #[test]
     fn turn_delta_boundary_preserves_inbound_equal_to_generated_prompt() {
         let history = vec![
