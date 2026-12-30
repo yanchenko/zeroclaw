@@ -1232,9 +1232,9 @@ impl Worker {
             .await
     }
 
-    // Outbound preparation cannot perform physical I/O. If this actor
-    // command's reply is lost, its move-only offer/authorization is retired
-    // rather than retried; there is no ambiguous external side effect.
+    // Preparation or local receipt-only completion cannot perform external
+    // I/O. A lost reply retires its move-only offer/authorization rather
+    // than retrying or sealing an unrelated live call.
     async fn call_before_native_handoff<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
@@ -3075,9 +3075,9 @@ impl TelegramAccountChannel {
         let key = claim.key.clone();
         let current = self
             .worker
-            .call(move |s| Ok(s.media_current(&key, epoch, MediaStage::Read)))
+            .call_before_native_handoff(move |s| Ok(s.media_current(&key, epoch, MediaStage::Read)))
             .await?;
-        Ok(current && !claim.cancelled_or_expired())
+        Ok(current && !self.worker.stop.is_cancelled() && !claim.cancelled_or_expired())
     }
     pub async fn complete_native_media(
         &self,
@@ -3085,13 +3085,21 @@ impl TelegramAccountChannel {
         claim: ClaimedDeferredMedia,
         data: Vec<u8>,
     ) -> Result<()> {
-        ensure!(!claim.cancelled_or_expired(), "account media cancelled");
+        ensure!(
+            !self.worker.stop.is_cancelled() && !claim.cancelled_or_expired(),
+            "account media cancelled"
+        );
         let attachment = claim.key.descriptor.attachment(data)?;
         let key = claim.key.clone();
         self.worker
-            .call(move |s| s.advance_media(&key, epoch, MediaStage::Read, MediaStage::Done))
+            .call_before_native_handoff(move |s| {
+                s.advance_media(&key, epoch, MediaStage::Read, MediaStage::Done)
+            })
             .await?;
-        ensure!(!claim.cancelled_or_expired(), "account media cancelled");
+        ensure!(
+            !self.worker.stop.is_cancelled() && !claim.cancelled_or_expired(),
+            "account media cancelled"
+        );
         claim
             .completion
             .send(attachment)
@@ -3794,7 +3802,12 @@ mod tests {
 
     #[tokio::test]
     async fn photo_materialization_requires_exact_bound_receipt_and_revocation_retires_it() {
-        for (revoke, call) in [(false, false), (true, false), (false, true)] {
+        for (revoke, call, timeout_read) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
             use zeroclaw_api::channel::DeferredMediaStatus;
             let dir = private_test_dir();
             let (channel, _, epoch) =
@@ -3869,6 +3882,10 @@ mod tests {
                 .authorize_media_download(epoch, &claim)
                 .await
                 .unwrap();
+            if timeout_read {
+                channel.authorize_media_read(epoch, &claim).await.unwrap();
+            }
+            let mut active_lease = None;
             if call {
                 let observed = channel.begin_native_call_observation(epoch).await.unwrap();
                 assert!(
@@ -3892,7 +3909,11 @@ mod tests {
                     !claim.cancelled_or_expired(),
                     "pre-call receipt remains owned by its ordinary turn"
                 );
-                channel.stop_native_call(lease.authority()).await.unwrap();
+                if timeout_read {
+                    active_lease = Some(lease);
+                } else {
+                    channel.stop_native_call(lease.authority()).await.unwrap();
+                }
                 assert!(!claim.cancelled_or_expired());
             }
             if revoke {
@@ -3900,7 +3921,9 @@ mod tests {
                 assert!(channel.authorize_media_read(epoch, &claim).await.is_err());
                 assert!(work.await.is_err());
             } else {
-                channel.authorize_media_read(epoch, &claim).await.unwrap();
+                if !timeout_read {
+                    channel.authorize_media_read(epoch, &claim).await.unwrap();
+                }
                 if call {
                     // Real parked actor: the pre-projection authority future
                     // yields instead of blocking the polling/native owner.
@@ -3923,8 +3946,27 @@ mod tests {
                         std::future::poll_fn(|cx| Poll::Ready(check.as_mut().poll(cx))).await,
                         Poll::Pending
                     ));
-                    release_tx.send(()).unwrap();
-                    assert!(check.await.unwrap());
+                    if timeout_read {
+                        assert!(check.await.is_err());
+                        release_tx.send(()).unwrap();
+                        let lease = active_lease.as_ref().unwrap();
+                        assert!(lease.check_current(epoch).is_ok());
+                        assert!(!channel.native_transport_is_sealed());
+                    } else {
+                        release_tx.send(()).unwrap();
+                        assert!(check.await.unwrap());
+                    }
+                }
+                if timeout_read {
+                    drop(claim);
+                    assert!(work.await.is_err());
+                    let lease = active_lease.take().unwrap();
+                    assert!(lease.check_current(epoch).is_ok());
+                    channel.stop_native_call(lease.authority()).await.unwrap();
+                    assert!(!channel.native_transport_is_sealed());
+                    channel.close().await.unwrap();
+                    listener.abort();
+                    continue;
                 }
                 channel
                     .complete_native_media(epoch, claim, data.clone())
