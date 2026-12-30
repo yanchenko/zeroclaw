@@ -1320,7 +1320,7 @@ impl TelegramAccountChannel {
         &self,
         lease: &NativeCallLease,
         media_stop: CancellationToken,
-    ) -> Result<NativeLiveReceivePermit> {
+    ) -> Result<Option<NativeLiveReceivePermit>> {
         ensure!(
             lease.media_claimed.load(Ordering::Acquire),
             "account live media not claimed"
@@ -1332,15 +1332,18 @@ impl TelegramAccountChannel {
         let deadline = (Instant::now() + COMMAND_TIMEOUT).min(lease.deadline());
         self.worker.call_native(deadline, move |s| {
             s.selective_now()?;
-            let (captured, grant_secs) = s
-                .selective_grant
-                .ok_or_else(|| anyhow::Error::msg("account selective grant absent"))?;
             ensure!(
-                s.native_registered
-                    && s.route.is_some()
-                    && s.gate.call_is_current(authority.0)
-                    && s.gate.check_chat(captured).is_ok(),
+                s.native_registered && s.route.is_some() && s.gate.call_is_current(authority.0),
                 "account live receive permit denied"
+            );
+            // Voice consent alone must still permit the call. It does not
+            // authorize reading or sending typed user content.
+            let Some((captured, grant_secs)) = s.selective_grant else {
+                return Ok(None);
+            };
+            ensure!(
+                s.gate.check_chat(captured).is_ok(),
+                "account live Chat grant denied"
             );
             let projection = LiveProjection {
                 clock,
@@ -1352,13 +1355,13 @@ impl TelegramAccountChannel {
                 projection.is_current(),
                 "account live receive permit revoked"
             );
-            Ok(NativeLiveReceivePermit {
+            Ok(Some(NativeLiveReceivePermit {
                 authority: captured,
                 enrollment: s.enrollment,
                 grant_secs,
                 call: authority.0,
                 projection,
-            })
+            }))
         })
     }
 
@@ -2488,6 +2491,7 @@ mod tests {
             worker
                 .prepare_live_receive_permit(&lease, lease.cancellation())
                 .unwrap()
+                .unwrap()
         })
         .join()
         .unwrap();
@@ -2546,6 +2550,42 @@ mod tests {
             .unwrap()
             .is_err()
         );
+        // A subsequent voice-only call retains Voice permission but cannot
+        // mint any typed receive permit even when media has been claimed.
+        let observation = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(
+            channel
+                .record_native_incoming_call(observation, 42, 8, -10)
+                .await
+                .unwrap()
+        );
+        let offer = channel
+            .prepare_native_incoming_call()
+            .await
+            .unwrap()
+            .unwrap();
+        channel.accept_native_incoming_call(offer).await.unwrap();
+        let lease = channel
+            .take_native_incoming_call(epoch)
+            .await
+            .unwrap()
+            .unwrap();
+        let token = lease.authority();
+        let worker = channel.clone();
+        let lease = std::thread::spawn(move || {
+            worker.claim_native_voice_media_now(&lease).unwrap();
+            assert!(
+                worker
+                    .prepare_live_receive_permit(&lease, lease.cancellation())
+                    .unwrap()
+                    .is_none()
+            );
+            lease
+        })
+        .join()
+        .unwrap();
+        assert!(!lease.cancellation().is_cancelled());
+        channel.check_native_call(epoch, token).await.unwrap();
         channel.close().await.unwrap();
     }
 

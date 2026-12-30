@@ -115,7 +115,7 @@ pub enum LiveTextOutcome {
 /// Exact call-local ingress. It accepts only the opaque capture and body
 /// from this admitted actor. A full queue rejects before a durable claim.
 pub struct NativeLiveTextIngress {
-    permit: NativeLiveReceivePermit,
+    permit: Option<NativeLiveReceivePermit>,
     authority: NativeCallAuthority,
     stop: CancellationToken,
     tx: mpsc::Sender<LiveTextInput>,
@@ -126,7 +126,10 @@ impl NativeLiveTextIngress {
     /// grants and this exact active call before body projection.
     pub fn begin_receive(&self, identity: NativeIdentityEpoch) -> Result<SelectiveReceiveWindow> {
         ensure!(!self.stop.is_cancelled(), "live text input closed");
-        self.permit.begin_receive(identity)
+        self.permit
+            .as_ref()
+            .ok_or_else(|| anyhow::Error::msg("account live Chat grant absent"))?
+            .begin_receive(identity)
     }
 
     /// Never wait for the provider or actor on the native media owner.
