@@ -11894,7 +11894,7 @@ impl Channel for TelegramChannel {
             .await
             .map_err(|_| {
                 anyhow::Error::msg(telegram_cli_string(
-                    "channel-telegram-poll-delivery-unconfirmed"
+                    "channel-telegram-poll-delivery-unconfirmed",
                 ))
             })?;
         anyhow::ensure!(
@@ -11907,7 +11907,7 @@ impl Channel for TelegramChannel {
                 .await
                 .map_err(|_| {
                     anyhow::Error::msg(telegram_cli_string(
-                        "channel-telegram-poll-response-invalid"
+                        "channel-telegram-poll-response-invalid",
                     ))
                 })?;
         anyhow::ensure!(
