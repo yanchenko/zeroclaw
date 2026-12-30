@@ -468,6 +468,65 @@ mod tests {
     use std::cell::Cell;
 
     #[tokio::test]
+    async fn owner_stickers_dispatch_metadata_without_projecting_file_or_bypassing_grant() {
+        use zeroclaw_api::channel::Channel;
+        let actor = Actor::open().await;
+        let channel = actor.channel.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listener = ::zeroclaw_spawn::spawn!(async move { channel.listen(tx).await });
+        for (id, format, emoji, expected) in [
+            (7, "stickerFormatWebp", "😀", "[Static sticker; associated emoji: 😀]"),
+            (8, "stickerFormatTgs", "❤️", "[Animated sticker (TGS); associated emoji: ❤️]"),
+            (9, "stickerFormatWebm", "", "[Video sticker (WebM)]"),
+        ] {
+            let channel = actor.channel.clone();
+            let epoch = actor.epoch;
+            let (receipt, update) = std::thread::spawn(move || {
+                let mut raw = raw_fixture(now());
+                raw["message"]["id"] = id.into();
+                raw["message"]["content"] = serde_json::json!({
+                    "@type": "messageSticker", "is_premium": false,
+                    "sticker": {
+                        "@type": "sticker", "id": "100", "set_id": "200",
+                        "width": 512, "height": 512, "emoji": emoji,
+                        "format": {"@type": format},
+                        "full_type": {"@type": "stickerFullTypeRegular"},
+                        "sticker": {"@type": "file", "id": 11, "local": {"path": "/ignored"}}
+                    }
+                });
+                // Wrong peer and custom emoji never reach the body projection.
+                for (path, replacement) in [
+                    ("/message/chat_id", serde_json::json!(43)),
+                    ("/message/content/sticker/full_type", serde_json::json!({"@type": "stickerFullTypeCustomEmoji"})),
+                ] {
+                    let mut invalid = raw.clone();
+                    *invalid.pointer_mut(path).unwrap() = replacement;
+                    let wire = invalid.to_string();
+                    let source = RawFixture { wire: &wire, body_calls: Cell::new(0) };
+                    let window = channel.begin_selective_receive_for(epoch).unwrap();
+                    assert!(capture_actor_text(&source, &channel, window, now()).is_err());
+                    assert_eq!(source.body_calls.get(), 0);
+                }
+                let wire = raw.to_string();
+                let source = RawFixture { wire: &wire, body_calls: Cell::new(0) };
+                let window = channel.begin_selective_receive_for(epoch).unwrap();
+                let captured = capture_actor_text(&source, &channel, window, now()).unwrap();
+                assert_eq!(source.body_calls.get(), 1);
+                captured
+            }).join().unwrap();
+            actor.channel.submit_selective_text(receipt, update).await.unwrap();
+            let message = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await.unwrap().unwrap();
+            assert_eq!(message.content, expected);
+            assert_eq!(message.reply_target, "42");
+            assert!(message.attachments.is_empty());
+            assert!(actor.channel.admit_inbound(&message).await.unwrap());
+        }
+        actor.channel.close().await.unwrap();
+        listener.abort();
+    }
+
+    #[tokio::test]
     async fn actual_actor_capture_precedes_body_and_revoked_window_never_decodes() {
         let actor = Actor::open().await;
         let channel = actor.channel.clone();

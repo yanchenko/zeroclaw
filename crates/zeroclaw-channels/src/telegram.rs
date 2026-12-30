@@ -19215,6 +19215,63 @@ mod tests {
         assert!(projected.contains("| 1 | 2 |"));
     }
 
+    #[tokio::test]
+    async fn inbound_stickers_dispatch_metadata_without_file_download() {
+        use wiremock::MockServer;
+        let server = MockServer::start().await;
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["alice".into()]),
+            false,
+        )
+        .with_mock_api_base(server.uri());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut retry = None;
+        for (id, animated, video, emoji, expected) in [
+            (1, false, false, Some("😀"), "[Static sticker; associated emoji: 😀]"),
+            (2, true, false, Some("❤️"), "[Animated sticker (TGS); associated emoji: ❤️]"),
+            (3, false, true, None, "[Video sticker (WebM)]"),
+        ] {
+            let mut update = serde_json::json!({
+                "update_id": id,
+                "message": {
+                    "message_id": id,
+                    "from": {"id": 7, "username": "alice"},
+                    "chat": {"id": 42, "type": "private"},
+                    "sticker": {
+                        "file_id": "fixture-file", "file_unique_id": "fixture-unique",
+                        "type": "regular", "width": 512, "height": 512,
+                        "is_animated": animated, "is_video": video,
+                        "set_name": "ignored_set"
+                    }
+                }
+            });
+            if let Some(emoji) = emoji {
+                update["message"]["sticker"]["emoji"] = emoji.into();
+            }
+            assert!(matches!(
+                ch.process_update(&update, &tx, &mut retry).await,
+                UpdateOutcome::Advanced
+            ));
+            let message = rx.try_recv().expect("sticker must dispatch as channel content");
+            assert_eq!(message.content, expected);
+            assert_eq!(message.reply_target, "42");
+            assert!(message.attachments.is_empty());
+
+            // Existing sender and message scope, not the sticker's emoji, grants access.
+            update["message"]["from"] = serde_json::json!({"id": 8, "username": "other"});
+            assert!(ch.parse_update_message(&update).is_none());
+            update["message"]["from"] = serde_json::json!({"id": 7, "username": "alice"});
+            update["message"]["sticker"]["is_animated"] = true.into();
+            update["message"]["sticker"]["is_video"] = true.into();
+            assert!(ch.parse_update_message(&update).is_none());
+        }
+        assert!(server.received_requests().await.unwrap().iter().all(|request| {
+            !request.url.path().contains("getFile") && !request.url.path().starts_with("/file/")
+        }));
+    }
+
     #[test]
     fn parse_update_message_projects_rich_message_without_text() {
         let ch = TelegramChannel::new(
