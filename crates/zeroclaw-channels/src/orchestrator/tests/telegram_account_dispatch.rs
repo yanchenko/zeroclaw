@@ -1026,3 +1026,233 @@ async fn native_child_stop_keeps_ordinary_supervised_listener_delivering() {
         .unwrap()
         .unwrap();
 }
+
+fn gated_native_turn_provider() -> Arc<GatedCallSequenceProvider> {
+    Arc::new(GatedCallSequenceProvider {
+        classifier_gate: false,
+        gate_first_history_call: true,
+        release: Arc::new(tokio::sync::Notify::new()),
+        first_gated_call_started: Arc::new(tokio::sync::Notify::new()),
+        calls: StdMutex::new(Vec::new()),
+        completed: StdMutex::new(Vec::new()),
+        classifier_calls: AtomicUsize::new(0),
+        history_calls: AtomicUsize::new(0),
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        peak_in_flight: Arc::new(AtomicUsize::new(0)),
+    })
+}
+
+/// Exercise the real dispatcher with one execution permit. The native
+/// provider stays blocked until cancellation, so an ordinary turn cannot
+/// complete unless the native worker actually releases that permit.
+async fn assert_native_stop_releases_active_turn(
+    f: &AccountFixture,
+    mut ctx: Arc<ChannelRuntimeContext>,
+    msg: ChannelMessage,
+    provider: Arc<GatedCallSequenceProvider>,
+    generation: CancellationToken,
+    native: CancellationToken,
+) {
+    let ordinary = Arc::new(RecordingChannel::default());
+    let mut channels = (*ctx.channels_by_name).clone();
+    channels.insert("test-channel".into(), ordinary.clone());
+    Arc::get_mut(&mut ctx).unwrap().channels_by_name = Arc::new(channels);
+    let owner = ctx.agent_alias.to_string();
+    let native_route = format!("{}.{ALIAS}", msg.channel);
+    let router = AgentRouter::multi(
+        HashMap::from([(owner.clone(), ctx)]),
+        HashMap::from([
+            (native_route, owner.clone()),
+            ("test-channel".into(), owner),
+        ]),
+        None,
+        None,
+        None,
+    );
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let dispatch = ::zeroclaw_spawn::spawn!(run_message_dispatch_loop_until_cancelled(
+        rx,
+        router,
+        1,
+        generation.clone(),
+        Some(native.clone()),
+    ));
+    tx.send(msg).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while provider.in_flight.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the native turn must enter the gated model");
+    native.cancel();
+    f.channel.seal_native_transport();
+    tx.send(ChannelMessage::new(
+        "ordinary-after-native",
+        "ordinary",
+        "ordinary",
+        "ordinary question after the native stop",
+        "test-channel",
+        wall(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if ordinary
+                .sent_messages
+                .lock()
+                .await
+                .iter()
+                .any(|msg| msg.contains("response-2"))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("ordinary turn must run without releasing the blocked native model");
+    assert!(!generation.is_cancelled());
+    assert_eq!(provider.completed.lock().unwrap().len(), 1);
+    assert_eq!(provider.in_flight.load(Ordering::SeqCst), 0);
+    assert_eq!(f.sent_count(), 0);
+    assert!(
+        ordinary
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .any(|msg| msg.contains("response-2"))
+    );
+    generation.cancel();
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(2), dispatch)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn native_text_stop_cancels_active_turn_without_stopping_ordinary_turns() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("owner.sqlite")).await);
+    let provider = gated_native_turn_provider();
+    let ctx = context_with_provider(
+        f.clone(),
+        Arc::new(RecordingObserver::default()),
+        None,
+        provider.clone(),
+    )
+    .await;
+    let msg = f.candidate(7, "private native question").await.unwrap();
+    let generation = CancellationToken::new();
+    let native = generation.child_token();
+    assert_native_stop_releases_active_turn(&f, ctx, msg, provider, generation, native).await;
+    f.close().await.unwrap();
+}
+
+#[cfg(feature = "channel-speech-to-speech")]
+#[tokio::test]
+async fn native_voice_stop_cancels_active_consult_without_stopping_ordinary_turns() {
+    use crate::speech_to_speech::{
+        media::PlaybackMode,
+        owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession},
+    };
+    struct VoiceReplyCapture(tokio::sync::mpsc::Sender<String>);
+    #[async_trait::async_trait]
+    impl OwnedVoiceControl for VoiceReplyCapture {
+        async fn send_pcm(&self, _: [i16; 320], _: std::time::Instant) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn send_reply(
+            &self,
+            _: &str,
+            reply: &str,
+            _: std::time::Instant,
+            _: Option<CancellationToken>,
+        ) -> anyhow::Result<()> {
+            self.0.send(reply.into()).await?;
+            Ok(())
+        }
+    }
+
+    let dir = crate::telegram_account::private_test_dir();
+    let mut f = AccountFixture::open(&dir.path().join("owner.sqlite")).await;
+    let voice = f
+        .registration
+        .register_voice_route(PlaybackMode::Tracked)
+        .unwrap();
+    let f = Arc::new(f);
+    let provider = gated_native_turn_provider();
+    let ctx = context_with_provider(
+        f.clone(),
+        Arc::new(RecordingObserver::default()),
+        None,
+        provider.clone(),
+    )
+    .await;
+    let generation = CancellationToken::new();
+    let native = generation.child_token();
+    voice.broker().set_cancel_token(native.clone());
+    let (tx, mut pending) = tokio::sync::mpsc::channel(4);
+    let broker = voice.broker().clone();
+    let listener = ::zeroclaw_spawn::spawn!(async move { broker.listen(tx).await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !voice.is_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let lease = accepted_voice_call(&f, 7, -9).await;
+    let route = voice.clone();
+    let (lease, _endpoint, media) = std::thread::spawn(move || {
+        let (endpoint, media) = route.admit_media_now(&lease).unwrap();
+        (lease, endpoint, media)
+    })
+    .join()
+    .unwrap();
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel(4);
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(4);
+    let broker = voice.broker().clone();
+    let call = ::zeroclaw_spawn::spawn!(async move {
+        broker
+            .run_registered_owned_provider(media, move |epoch| async move {
+                Ok(OwnedVoiceSession::new(
+                    event_rx,
+                    Arc::new(VoiceReplyCapture(reply_tx)),
+                    epoch,
+                ))
+            })
+            .await
+    });
+    event_tx.send(OwnedVoiceEvent::Ready).await.unwrap();
+    event_tx
+        .send(OwnedVoiceEvent::Consult {
+            id: "native-cancelled-consult".into(),
+            prompt: "check the agenda".into(),
+        })
+        .await
+        .unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(2), pending.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg.channel, "telegram_account_voice");
+    assert_native_stop_releases_active_turn(&f, ctx, msg, provider, generation, native).await;
+    assert!(reply_rx.try_recv().is_err());
+    f.close().await.unwrap();
+    lease.cancellation().cancel();
+    drop(event_tx);
+    drop(pending);
+    let _ = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), listener)
+        .await
+        .unwrap()
+        .unwrap();
+}
