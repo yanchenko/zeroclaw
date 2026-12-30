@@ -42,6 +42,11 @@ mod voice_wire_json;
 mod websocket_upgrade_guard;
 use owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession};
 
+#[cfg(feature = "gpt-subscription-rtc")]
+pub mod gpt_subscription_rtc;
+#[cfg(feature = "gpt-subscription-rtc")]
+mod voice_wire_json;
+
 use zeroclaw_api::channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage};
 use zeroclaw_config::paths::{normalize_lexical, resolve_under};
 use zeroclaw_config::schema::{ModelKind, SpeechToSpeechConfig};
