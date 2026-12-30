@@ -15,7 +15,7 @@ native-projection = ["tdlib-native/native", "dep:tokio", "dep:tokio-util", "dep:
 native-calls = ["native-projection", "dep:tgcalls-native", "tgcalls-native/native"]
 
 [dependencies]
-tdlib-native = { git = "https://github.com/yanchenko/tdlib-native", rev = "a9642572058623f5e31e51c399ca4072876993f3", default-features = false }
+tdlib-native = { git = "https://github.com/yanchenko/tdlib-native", rev = "3b4a1eb75c495308ffb41ead7b38740b8d01f06a", default-features = false }
 tgcalls-native = { git = "https://github.com/yanchenko/tgcalls-native", rev = "df4f4a63a47677ce2958bb69018fc28793b9e486", default-features = false, optional = true }
 zeroclaw-channels = { workspace = true, features = ["channel-telegram-account"] }
 anyhow = "1.0"

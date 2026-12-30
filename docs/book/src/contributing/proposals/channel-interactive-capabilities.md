@@ -66,3 +66,15 @@ when readiness cannot be established. No group scope or native poll support
 is granted by this branch. The shared PollTool tests cover refusal and no
 fallback directly. Premium-dependent features, checklists, pinning, reactions,
 and correlated votes remain separate follow-up owner probes.
+
+### Conversation-scoped draft readiness
+
+The partial-streaming follow-up uses the same four owner-derived readiness
+states as polls (`ConversationCapabilityReadiness`; the existing poll type is
+an alias). Existing channels retain their static draft support semantics. The
+ordinary-account adapter reports Available only for its enabled Partial mode,
+exact enrolled human owner, current verified Chat grant, and a bound,
+unconsumed receipt. Unknown and Blocked never expose a partial response;
+ordinary final delivery still requires its independent exact receipt. The
+adapter rechecks the specific receipt and every native mutation, not just the
+probe. See the [account stream boundary](./telegram-account-voice.md#one-message-partial-streaming).

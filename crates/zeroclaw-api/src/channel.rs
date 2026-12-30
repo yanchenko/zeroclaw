@@ -630,17 +630,20 @@ pub enum PollVoteReply {
 /// On-demand evidence owned by the channel for one conversation. This is
 /// not a capability catalog or authorization to perform an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NativePollReadiness {
-    /// Current adapter-owned evidence admits the native poll path for this exact
+pub enum ConversationCapabilityReadiness {
+    /// Current adapter-owned evidence admits the capability for this exact
     /// recipient. Delivery and remote permission are still checked at execution.
     Available,
-    /// No native implementation for this recipient; text fallback is possible.
+    /// No native implementation for this recipient; ordinary text fallback is possible.
     Unsupported,
     /// The adapter cannot safely establish readiness.
     Unknown,
     /// The adapter knows the conversation or peer disallows the action.
     Blocked,
 }
+
+/// Existing poll readiness contract, now shared by other conversation capabilities.
+pub use ConversationCapabilityReadiness as NativePollReadiness;
 
 /// A native poll to post in a chat.
 ///
@@ -1346,6 +1349,23 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
 
     /// Whether this channel supports progressive message updates via draft edits.
     fn supports_draft_updates(&self) -> bool {
+        false
+    }
+
+    /// Conversation-scoped readiness for the existing draft lifecycle.
+    /// Existing channels retain their previous static eligibility; an adapter
+    /// with a scoped permission boundary must override and recheck at execution.
+    async fn draft_update_readiness(&self, _recipient: &str) -> ConversationCapabilityReadiness {
+        if self.supports_draft_updates() {
+            ConversationCapabilityReadiness::Available
+        } else {
+            ConversationCapabilityReadiness::Unsupported
+        }
+    }
+
+    /// Strict account adapters may disallow speculative drafts if an installed
+    /// outbound hook could later veto or rewrite the complete response.
+    fn draft_previews_require_unhooked_outbound(&self) -> bool {
         false
     }
 

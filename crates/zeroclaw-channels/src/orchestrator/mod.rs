@@ -12217,9 +12217,14 @@ async fn process_channel_message_body(
         return;
     }
 
-    let use_draft_streaming = target_channel
-        .as_ref()
-        .is_some_and(|ch| ch.supports_draft_updates());
+    let use_draft_streaming = if let Some(channel) = target_channel.as_ref() {
+        !(channel.draft_previews_require_unhooked_outbound()
+            && ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty()))
+            && channel.draft_update_readiness(&msg.reply_target).await
+                == zeroclaw_api::channel::ConversationCapabilityReadiness::Available
+    } else {
+        false
+    };
 
     ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"has_target_channel": target_channel.is_some(), "use_draft_streaming": use_draft_streaming})), "Streaming decision");
 
@@ -12240,10 +12245,10 @@ async fn process_channel_message_body(
                 stop_matrix_single_message_typing_scope(scope).await;
             }
             match channel
-                .send_draft(&SendMessage::reply_to(
-                    &msg,
-                    zeroclaw_runtime::agent::loop_::DRAFT_PLACEHOLDER,
-                ))
+                .send_draft(
+                    &SendMessage::reply_to(&msg, zeroclaw_runtime::agent::loop_::DRAFT_PLACEHOLDER)
+                        .with_cancellation(cancellation_token.clone()),
+                )
                 .await
             {
                 Ok(id) => id,
@@ -12372,9 +12377,11 @@ async fn process_channel_message_body(
     // Preserve the existing typing task placement and lifecycle for all other
     // modes. Matrix single-message has already completed its short typing
     // scope before its first visible draft delivery.
-    let is_partial_draft = target_channel
-        .as_ref()
-        .is_some_and(|ch| ch.supports_draft_updates() && !ch.supports_multi_message_streaming())
+    let is_partial_draft = (draft_message_id.is_some()
+        && use_draft_streaming
+        && target_channel
+            .as_ref()
+            .is_some_and(|ch| !ch.supports_multi_message_streaming()))
         || matrix_single_message_streaming;
     let typing_controller = if is_partial_draft {
         None

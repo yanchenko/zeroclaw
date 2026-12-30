@@ -2383,7 +2383,8 @@ fn outbound_caption<'a>(
 const TELEGRAM_MAX_FILE_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Default minimum interval between Telegram draft edits.
-const TELEGRAM_DRAFT_UPDATE_INTERVAL_MS: u64 = 1000;
+const TELEGRAM_DRAFT_UPDATE_INTERVAL_MS: u64 =
+    zeroclaw_config::schema::DEFAULT_DRAFT_UPDATE_INTERVAL_MS;
 
 /// Character cap for the reasoning shown in a partial draft. Bounds the
 /// blockquote so the in-progress answer always keeps room in the message.
