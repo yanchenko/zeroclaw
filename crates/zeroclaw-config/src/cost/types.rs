@@ -33,11 +33,11 @@ pub struct TokenUsage {
     /// from recomputed `total_tokens` above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_total_tokens: Option<u64>,
-    /// Provider-reported spend in USD when captured from the wire. Distinct
-    /// from rate-sheet `cost_usd`.
+    /// Provider-reported spend in USD when captured from the wire. When valid,
+    /// it supplies `cost_usd` instead of the rate-sheet estimate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_cost_usd: Option<f64>,
-    /// Calculated cost in USD
+    /// Effective cost in USD
     pub cost_usd: f64,
     /// Token-bearing dimensions that had no valid resolved price when this
     /// record was created. This is the canonical exposure count for new rows;

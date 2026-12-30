@@ -231,7 +231,7 @@ pub struct TokenUsage {
     /// ledger's recomputed `total_tokens`.
     pub provider_total_tokens: Option<u64>,
     /// Provider-reported spend in USD when the wire exposes it (for example
-    /// OpenRouter `usage.cost`). Distinct from rate-sheet `cost_usd`.
+    /// OpenRouter `usage.cost`). Valid reported spend takes precedence over rate-sheet estimates.
     pub provider_cost_usd: Option<f64>,
 }
 
