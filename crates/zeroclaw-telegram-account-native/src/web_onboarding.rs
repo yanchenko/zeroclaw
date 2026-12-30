@@ -750,12 +750,12 @@ impl WebAccountController {
         });
         // The live publication observer owns stale-scope cancellation even
         // if the browser disconnects or scans a QR without a prompt callback.
-        ::zeroclaw_spawn::spawn!(self.clone().watch_draft(
-            live.clone(),
-            task_id.clone(),
-            task_cancel.clone(),
-            revision,
-        ));
+        // Construct the future before the attributed spawn captures it.
+        // Both detached tasks need their own owned handles to the same setup.
+        let watcher =
+            self.clone()
+                .watch_draft(live.clone(), task_id.clone(), task_cancel.clone(), revision);
+        ::zeroclaw_spawn::spawn!(watcher);
         // This task is intentionally retained if the HTTP request disconnects;
         // the local setup ID, cancellation and native input deadlines own it.
         ::zeroclaw_spawn::spawn!(async move {
@@ -1703,12 +1703,13 @@ mod tests {
             state.phase = "connecting";
             state.draft = Some(draft);
         }
-        let watcher = ::zeroclaw_spawn::spawn!(controller.clone().watch_draft(
+        let watch = controller.clone().watch_draft(
             live.handle(),
             "setup-fixture".into(),
             cancel.clone(),
             live.published_revision(),
-        ));
+        );
+        let watcher = ::zeroclaw_spawn::spawn!(watch);
         let own = controller.status(&live.handle(), "shared-operator").await;
         assert!(own.qr_matrix.is_some());
         let mut changed = cfg;
@@ -1752,12 +1753,13 @@ mod tests {
                 };
                 state.draft = Some(draft);
             }
-            let watcher = ::zeroclaw_spawn::spawn!(controller.clone().watch_draft(
+            let watch = controller.clone().watch_draft(
                 live.handle(),
                 "setup-fixture".into(),
                 cancel.clone(),
                 live.published_revision(),
-            ));
+            );
+            let watcher = ::zeroclaw_spawn::spawn!(watch);
             let committed = if confirmed {
                 controller
                     .confirm(&cfg, "shared-operator", "setup-fixture", false)
