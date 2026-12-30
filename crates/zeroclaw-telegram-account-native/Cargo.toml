@@ -34,6 +34,7 @@ zeroclaw-providers = { workspace = true, optional = true }
 zeroclaw-spawn = { workspace = true, optional = true }
 
 [dev-dependencies]
+zeroclaw-channels = { workspace = true, features = ["test-util"] }
 zeroclaw-api.workspace = true
 tempfile = "3.26"
 tokio = { version = "1.52", features = ["macros", "rt", "sync", "time"] }

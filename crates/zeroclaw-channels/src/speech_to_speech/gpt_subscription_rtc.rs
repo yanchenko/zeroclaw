@@ -554,7 +554,7 @@ impl Drop for PeerLifetime {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 fn local_settings() -> SettingEngine {
     let mut settings = SettingEngine::default();
     settings.set_include_loopback_candidate(true);
@@ -562,7 +562,7 @@ fn local_settings() -> SettingEngine {
     settings
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 async fn answer_peer() -> Arc<RTCPeerConnection> {
     let mut engine = MediaEngine::default();
     engine
@@ -584,6 +584,168 @@ async fn answer_peer() -> Arc<RTCPeerConnection> {
             .await
             .unwrap(),
     )
+}
+
+/// Native integration tests may own this strictly local synthetic peer.
+/// No production endpoint, auth, token, or network server can be supplied.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use super::*;
+    use crate::speech_to_speech::owned_provider::OwnedVoiceSession;
+
+    pub struct LoopbackConnector(Arc<RTCPeerConnection>);
+
+    impl LoopbackConnector {
+        pub async fn connect(self, stop: CancellationToken) -> Result<OwnedVoiceSession> {
+            let remote = self.0;
+            let peer = SubscriptionPeer::connect_with_settings(
+                &stop,
+                move |offer| async move {
+                    remote
+                        .set_remote_description(RTCSessionDescription::offer(offer)?)
+                        .await?;
+                    let answer = remote.create_answer(None).await?;
+                    let mut gathered = remote.gathering_complete_promise().await;
+                    remote.set_local_description(answer).await?;
+                    let _ = gathered.recv().await;
+                    remote
+                        .local_description()
+                        .await
+                        .map(|d| d.sdp)
+                        .ok_or_else(|| anyhow::Error::msg("loopback answer missing"))
+                },
+                local_settings(),
+            )
+            .await?;
+            Ok(driver::start(peer, stop))
+        }
+    }
+
+    pub struct LoopbackProbe {
+        remote: Arc<RTCPeerConnection>,
+        track: Arc<TrackLocalStaticSample>,
+        ready: mpsc::Receiver<Arc<RTCDataChannel>>,
+        channel: Option<Arc<RTCDataChannel>>,
+        audio: mpsc::Receiver<[i16; 320]>,
+        received: mpsc::Receiver<String>,
+        encoder: Encoder,
+    }
+
+    impl LoopbackProbe {
+        pub async fn new() -> Result<(LoopbackConnector, Self)> {
+            let remote = answer_peer().await;
+            let track = Arc::new(TrackLocalStaticSample::new(
+                opus_codec(),
+                "fixture".into(),
+                "local".into(),
+            ));
+            remote.add_track(track.clone()).await?;
+            let (audio_tx, audio) = mpsc::channel(32);
+            remote.on_track(Box::new(move |track, _, _| {
+                let audio_tx = audio_tx.clone();
+                Box::pin(async move {
+                    ::zeroclaw_spawn::spawn!(async move {
+                        let Ok(mut decoder) = Decoder::new(16_000, Channels::Mono) else {
+                            return;
+                        };
+                        while let Ok((packet, _)) = track.read_rtp().await {
+                            let mut pcm = [0; 320];
+                            if let Ok(320) = decoder.decode(&packet.payload, &mut pcm, false) {
+                                if audio_tx.send(pcm).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                })
+            }));
+            let (opened_tx, ready) = mpsc::channel(1);
+            let (received_tx, received) = mpsc::channel(4);
+            remote.on_data_channel(Box::new(move |channel| {
+                let opened = channel.clone();
+                let opened_tx = opened_tx.clone();
+                channel.on_open(Box::new(move || {
+                    Box::pin(async move {
+                        if opened
+                            .send_text(
+                                r#"{"type":"session.started","session":{"id":"fixture-session"}}"#,
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            let _ = opened_tx.send(opened).await;
+                        }
+                    })
+                }));
+                let received_tx = received_tx.clone();
+                channel.on_message(Box::new(move |message| {
+                    let received_tx = received_tx.clone();
+                    Box::pin(async move {
+                        if let Ok(raw) = String::from_utf8(message.data.to_vec()) {
+                            let _ = received_tx.send(raw).await;
+                        }
+                    })
+                }));
+                Box::pin(async {})
+            }));
+            Ok((
+                LoopbackConnector(remote.clone()),
+                Self {
+                    remote,
+                    track,
+                    ready,
+                    channel: None,
+                    audio,
+                    received,
+                    encoder: Encoder::new(24_000, Channels::Mono, Application::Voip)?,
+                },
+            ))
+        }
+
+        pub async fn wait_ready(&mut self) -> Result<()> {
+            self.channel = Some(
+                self.ready
+                    .recv()
+                    .await
+                    .ok_or_else(|| anyhow::Error::msg("loopback channel absent"))?,
+            );
+            Ok(())
+        }
+
+        pub async fn capture(&mut self) -> Option<[i16; 320]> {
+            self.audio.recv().await
+        }
+
+        pub async fn send_event(&self, raw: &str) -> Result<()> {
+            self.channel
+                .as_ref()
+                .ok_or_else(|| anyhow::Error::msg("loopback not ready"))?
+                .send_text(raw.to_owned())
+                .await?;
+            Ok(())
+        }
+
+        pub async fn receive_reply(&mut self) -> Option<String> {
+            self.received.recv().await
+        }
+
+        pub async fn audio_frame(&mut self, pcm: [i16; 480]) -> Result<()> {
+            let encoded = self.encoder.encode_vec(&pcm, 1275)?;
+            self.track
+                .write_sample(&Sample {
+                    data: encoded.into(),
+                    duration: AUDIO_FRAME,
+                    ..Default::default()
+                })
+                .await?;
+            Ok(())
+        }
+
+        pub async fn close(self) -> Result<()> {
+            self.remote.close().await?;
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

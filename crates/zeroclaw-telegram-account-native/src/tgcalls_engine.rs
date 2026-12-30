@@ -811,6 +811,297 @@ impl Drop for TgCallsEngine {
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "gpt-subscription-rtc", unix))]
+    #[tokio::test]
+    #[ignore = "real native + local WebRTC integration; run separately with process watchdog"]
+    async fn native_gpt_subscription_loopback_audio_delegation_and_revoke() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::sync::{mpsc, oneshot};
+        use zeroclaw_api::channel::{Channel, SendMessage};
+        use zeroclaw_channels::{
+            speech_to_speech::gpt_subscription_rtc::test_util::LoopbackProbe,
+            telegram_account::{AccountEnrollment, TelegramAccountChannel, VerifiedIdentity},
+        };
+
+        fn tone<const N: usize>(frequency: f64, sample_rate: f64, frame: usize) -> [i16; N] {
+            std::array::from_fn(|i| {
+                ((std::f64::consts::TAU * frequency * (frame * N + i) as f64 / sample_rate).sin()
+                    * 4000.0) as i16
+            })
+        }
+        fn energy(samples: &[i16], frequency: f64, sample_rate: f64) -> f64 {
+            let (mut sin, mut cos) = (0.0, 0.0);
+            for (i, sample) in samples.iter().enumerate() {
+                let p = std::f64::consts::TAU * frequency * i as f64 / sample_rate;
+                sin += f64::from(*sample) * p.sin();
+                cos += f64::from(*sample) * p.cos();
+            }
+            (sin * sin + cos * cos).sqrt() / samples.len() as f64
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (account, _outbound) = TelegramAccountChannel::open(
+            "fixture".into(),
+            AccountEnrollment {
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+            },
+            dir.path().join("receipts.sqlite"),
+        )
+        .await
+        .unwrap();
+        let ticket = account.begin_authorization().await.unwrap();
+        let identity = account
+            .verify_native_identity(
+                ticket,
+                VerifiedIdentity {
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    ordinary_private: true,
+                },
+            )
+            .await
+            .unwrap();
+        let chat = account.prepare_native_chat_consent().await.unwrap();
+        account.grant_native_chat_consent(chat).await.unwrap();
+        let voice = account.prepare_native_voice_consent().await.unwrap();
+        account.grant_native_voice_consent(voice).await.unwrap();
+        let observation = account
+            .begin_native_call_observation(identity)
+            .await
+            .unwrap();
+        assert!(
+            account
+                .record_native_incoming_call(observation, 42, 7, 9)
+                .await
+                .unwrap()
+        );
+        let offer = account
+            .prepare_native_incoming_call()
+            .await
+            .unwrap()
+            .unwrap();
+        account.accept_native_incoming_call(offer).await.unwrap();
+        let lease = account
+            .take_native_incoming_call(identity)
+            .await
+            .unwrap()
+            .unwrap();
+        account
+            .check_native_call(identity, lease.authority())
+            .await
+            .unwrap();
+
+        let stop = lease.cancellation();
+        let _cancel_on_failure = stop.clone().drop_guard();
+        let broker = Arc::new(SpeechToSpeechChannel::new_owned("desk", "owner").unwrap());
+        let (tx, mut ingress) = mpsc::channel(4);
+        let listener = {
+            let broker = broker.clone();
+            ::zeroclaw_spawn::spawn!(async move { broker.listen(tx).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !broker.registered_media_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let (endpoint, media) = admitted_call_media("desk", &stop).unwrap();
+        let (connector, mut probe) = LoopbackProbe::new().await.unwrap();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (idle_tx, idle_rx) = oneshot::channel();
+        let (heard_tx, heard_rx) = oneshot::channel();
+        // Native Call cannot cross owning thread. Create both real ABI3 peers
+        // inside the single dedicated blocking thread; relay only local frames.
+        let native = tokio::task::spawn_blocking(move || -> Result<(bool, bool)> {
+            let key = [17u8; 256];
+            let call = TgCallsEngine::create_call(VoiceReady::local_fixture(key), &lease)?;
+            let mut engine = TgCallsEngine {
+                call,
+                port: Box::new(RegisteredBrokerPort::new(
+                    Pcm48kBridge::new_tracked(endpoint),
+                    true,
+                )),
+                cancel: lease.cancellation(),
+                next: Instant::now(),
+                initial_deadline: Instant::now() + NATIVE_INITIAL_CONNECT_TIMEOUT,
+                media_started: false,
+                tick: 0,
+                epoch: None,
+                capture_sequence: None,
+                tx_progress: TxProgress::default(),
+                pending_consumption: None,
+                flow: native_flow_meter(),
+                stopped: false,
+            };
+            // The actual reference engine emits Reconnecting before the
+            // first ICE negotiation; prove this before relaying remote SDP.
+            let baseline = Instant::now() + Duration::from_secs(1);
+            loop {
+                let native_state = engine.call.state()?;
+                engine.tick()?;
+                if native_state == State::Reconnecting {
+                    assert!(!engine.media_started);
+                    break;
+                }
+                ensure!(
+                    Instant::now() < baseline,
+                    "native initial state not observed"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut caller = Call::new(Config {
+                version: VOICE_VERSION,
+                key: &key,
+                outgoing: true,
+                enable_p2p: true,
+                max_api_layer: crate::call_wire::MAX_LAYER,
+                servers: &[],
+            })?;
+            let _ = started_tx.send(());
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut next = Instant::now();
+            let mut frame = 0usize;
+            let mut both_established = false;
+            let mut heard = false;
+            let mut heard_tx = Some(heard_tx);
+            let mut idle_tx = Some(idle_tx);
+            while !lease.cancellation().is_cancelled() {
+                let step = (|| -> Result<()> {
+                    ensure!(Instant::now() < deadline, "native fixture deadline");
+                    while let Some(signal) = caller.pop_signaling()? {
+                        engine.receive_signaling(&signal)?;
+                    }
+                    while let Some(signal) = engine.pop_signaling()? {
+                        caller.receive_signaling(&signal)?;
+                    }
+                    both_established |= engine.call.state()? == State::Established
+                        && caller.state()? == State::Established;
+                    engine.tick()?;
+                    // Actual native Established ticks for longer than the
+                    // ABI3 32-frame capacity, with no provider playback yet.
+                    if both_established && engine.tick >= 40 && idle_tx.is_some() {
+                        assert_eq!(engine.tx_progress.accepted, 0);
+                        assert_eq!(engine.tx_progress.consumed, 0);
+                        if let Some(tx) = idle_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    let now = Instant::now();
+                    if now >= next && both_established {
+                        next = now + FRAME;
+                        caller.push_pcm(&tone::<480>(400.0, 48_000.0, frame))?;
+                        frame += 1;
+                    }
+                    while let Some(capture) = caller.pop_pcm_fresh(Duration::from_millis(100))? {
+                        if energy(&capture.frame, 700.0, 48_000.0) > 200.0
+                            && energy(&capture.frame, 700.0, 48_000.0)
+                                > 3.0 * energy(&capture.frame, 400.0, 48_000.0)
+                        {
+                            // Reverse audio and the native recorder watermark
+                            // both prove an actual data path, not a tracked GPT
+                            // turn-completion receipt.
+                            assert!(engine.tx_progress.consumed > 0);
+                            assert!(engine.tx_progress.consumed <= engine.tx_progress.accepted);
+                            heard = true;
+                            if let Some(tx) = heard_tx.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if lease.cancellation().is_cancelled() {
+                    break;
+                }
+                step?;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(engine.is_closed());
+            engine.stop()?;
+            caller.stop(Duration::from_secs(2))?;
+            Ok((both_established, heard))
+        });
+        tokio::time::timeout(Duration::from_secs(3), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let driver = {
+            let broker = broker.clone();
+            ::zeroclaw_spawn::spawn!(async move {
+                broker
+                    .run_registered_owned_provider(media, |stop| connector.connect(stop))
+                    .await
+            })
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            probe.wait_ready().await.unwrap();
+            idle_rx.await.expect("native idle interval was not observed");
+            // No direct broker injection: actual native caller tone must
+            // traverse its peer, TgCallsEngine, Pcm48kBridge and real RTP.
+            loop {
+                let pcm = probe.capture().await.expect("remote RTP closed");
+                if energy(&pcm, 400.0, 16_000.0) > 200.0
+                    && energy(&pcm, 400.0, 16_000.0) > 3.0 * energy(&pcm, 700.0, 16_000.0) {
+                    break;
+                }
+            }
+            // Fake speech recognition only. Send the real provider wire event
+            // after the causal audio evidence, not a fabricated ChannelMessage.
+            probe.send_event(r#"{"type":"input_transcript.added","item":{"id":"t1","type":"input_transcript","text":"native fixture request"}}"#).await.unwrap();
+            probe.send_event(r#"{"type":"delegation.created","item":{"id":"d1","type":"delegation","target":"client"}}"#).await.unwrap();
+            // Real owned broker receipt and its actual channel hooks. This
+            // is not a full dispatcher/model integration test.
+            let msg = ingress.recv().await.expect("owned broker closed");
+            assert!(msg.content.contains("native fixture request"));
+            assert!(broker.admit_inbound(&msg).await.unwrap());
+            let history = zeroclaw_channels::orchestrator::conversation_history_key(&msg);
+            broker.inbound_runtime_bound(&msg, "owner", &history).await.unwrap();
+            let mut reply = SendMessage::new("fixture answer", &msg.reply_target);
+            reply.in_reply_to = Some(msg.id.clone());
+            broker.send_final(&reply).await.unwrap();
+            let raw = probe.receive_reply().await.expect("provider reply absent");
+            let event: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(event["type"], "delegation.context.append");
+            assert_eq!(event["delegation_item_id"], "d1");
+            assert_eq!(event["content"][0]["text"], "fixture answer");
+            // Actual provider RTP in the reverse direction with distinct
+            // frequency. Native peer, not sink mock, must decode it.
+            for frame in 0..15 {
+                probe.audio_frame(tone::<480>(700.0, 24_000.0, frame)).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            heard_rx.await.unwrap();
+            account.revoke_native_voice_consent().await.unwrap();
+            assert!(stop.is_cancelled());
+            assert!(broker.send_final(&reply).await.is_err());
+        }).await.expect("local end-to-end deadline");
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), native)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            (true, true)
+        );
+        tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        probe.close().await.unwrap();
+        listener.abort();
+        account.close().await.unwrap();
+    }
+
     #[test]
     fn native_voice_cadence_begins_with_first_established_media_slot() {
         let now = Instant::now();

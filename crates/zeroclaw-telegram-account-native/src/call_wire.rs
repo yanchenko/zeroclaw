@@ -237,6 +237,15 @@ pub struct VoiceReady {
     pub(super) enable_p2p: bool,
 }
 impl VoiceReady {
+    #[cfg(all(test, feature = "gpt-subscription-rtc", unix))]
+    pub(super) fn local_fixture(key: [u8; 256]) -> Self {
+        Self {
+            key: Key(key),
+            servers: Vec::new(),
+            max_layer: MAX_LAYER,
+            enable_p2p: true,
+        }
+    }
     #[cfg(any(test, feature = "native-calls"))]
     pub(super) fn key(&self) -> &[u8; 256] {
         &self.key.0
