@@ -17,8 +17,8 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_api::{
     attribution::{Attributable, ChannelKind, Role},
     channel::{
-        Channel, ChannelConversationScope, ChannelMessage, NativePollReadiness, PollRequest,
-        SendMessage,
+        Channel, ChannelConversationScope, ChannelMessage, FinalizeUndelivered,
+        NativePollReadiness, PollRequest, SendMessage,
     },
 };
 
@@ -183,10 +183,21 @@ pub enum SubmissionOutcome {
     Unknown,
 }
 
+/// Exactly one initial message creation per receipt; later mutations are only
+/// of the server-confirmed message created by that receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountOutboundAction {
+    Create,
+    CreateDraft,
+    Edit { message_id: i64, revision: u64 },
+    Delete { message_id: i64, revision: u64 },
+}
+
 /// A one-shot command produced only after exact current bound receipt. The
 /// transport owns final correlation; consuming this object ends the command.
 pub struct OutboundText {
     id: String,
+    action: AccountOutboundAction,
     captured: Authority,
     text: String,
     cancel: Option<CancellationToken>,
@@ -197,6 +208,7 @@ pub struct OutboundText {
 /// claimed I/O may race revocation and is not retractable.
 pub struct ClaimedOutboundText {
     pub chat_id: u64,
+    pub action: AccountOutboundAction,
     pub text: String,
     id: String,
     captured: Authority,
@@ -238,6 +250,43 @@ struct Active {
     sent: bool,
     claimed: bool,
     handed_off: bool,
+    draft: Option<ActiveDraft>,
+}
+struct ActiveDraft {
+    server_id: Option<i64>,
+    pending: Option<AccountOutboundAction>,
+    revision: u64,
+    last_text: Option<String>,
+    pending_text: Option<String>,
+    last_edit: Option<Instant>,
+    cancel: Option<CancellationToken>,
+    finalizing: bool,
+    closed: bool,
+}
+impl ActiveDraft {
+    fn reject_unsubmitted(&mut self, action: AccountOutboundAction) {
+        if self.pending == Some(action) {
+            self.pending = None;
+            self.pending_text = None;
+            // A cancelled turn can still clean up its already confirmed draft
+            // under fresh authority; all text mutations retain the cancelled token.
+            self.closed |= !self
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled);
+        }
+    }
+}
+impl Active {
+    fn action_current(&self, action: AccountOutboundAction) -> bool {
+        match &self.draft {
+            None => action == AccountOutboundAction::Create,
+            Some(draft) => {
+                draft.pending == Some(action)
+                    && (!draft.closed || matches!(action, AccountOutboundAction::Delete { .. }))
+            }
+        }
+    }
 }
 
 // A single coalesced best-effort activity request, not an outbound message.
@@ -647,6 +696,7 @@ pub struct TelegramAccountChannel {
     outgoing_tx: async_mpsc::Sender<OutboundText>,
     // Hint only, never authority: avoid an actor round trip on every idle poll.
     typing_pending: AtomicBool,
+    draft_streaming: bool,
     listener_cancel: std::sync::Mutex<Option<CancellationToken>>,
 }
 impl TelegramAccountChannel {
@@ -654,6 +704,14 @@ impl TelegramAccountChannel {
         alias: String,
         enrollment: AccountEnrollment,
         db: PathBuf,
+    ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
+        Self::open_with_streaming(alias, enrollment, db, false).await
+    }
+    pub async fn open_with_streaming(
+        alias: String,
+        enrollment: AccountEnrollment,
+        db: PathBuf,
+        draft_streaming: bool,
     ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
         ensure!(
             !alias.is_empty()
@@ -675,6 +733,7 @@ impl TelegramAccountChannel {
                 incoming_rx: Mutex::new(Some(incoming_rx)),
                 outgoing_tx,
                 typing_pending: AtomicBool::new(false),
+                draft_streaming,
                 listener_cancel: std::sync::Mutex::new(None),
             },
             outgoing_rx,
@@ -1431,6 +1490,7 @@ impl TelegramAccountChannel {
         );
         let id = claim.id.clone();
         let captured = claim.captured;
+        let action = claim.action;
         let deadline = claim.deadline;
         let cancel = claim.cancel.clone();
         self.worker
@@ -1452,7 +1512,8 @@ impl TelegramAccountChannel {
                         && active.bound
                         && active.sent
                         && active.claimed
-                        && !active.handed_off,
+                        && !active.handed_off
+                        && active.action_current(action),
                     "account native handoff already used or denied"
                 );
                 active.handed_off = true;
@@ -1473,6 +1534,18 @@ impl TelegramAccountChannel {
         claim: ClaimedOutboundText,
         outcome: SubmissionOutcome,
     ) -> Result<SubmissionOutcome> {
+        self.complete_native_claim_with_id(identity, claim, outcome, None)
+            .await
+    }
+    /// The native reducer supplies a final server ID only from its correlated
+    /// successful initial SendMessage update; local/temp IDs cannot bind drafts.
+    pub async fn complete_native_claim_with_id(
+        &self,
+        identity: NativeIdentityEpoch,
+        claim: ClaimedOutboundText,
+        outcome: SubmissionOutcome,
+        confirmed_id: Option<i64>,
+    ) -> Result<SubmissionOutcome> {
         self.worker
             .call(move |s| {
                 s.expire(Instant::now());
@@ -1485,17 +1558,64 @@ impl TelegramAccountChannel {
                             && a.sent
                             && a.claimed
                             && a.handed_off
+                            && a.action_current(claim.action)
                     });
-                let verdict = if allowed {
+                let mut verdict = if allowed {
                     outcome
                 } else {
                     SubmissionOutcome::Unknown
                 };
+                if let Some(draft) = s.active.get_mut(&claim.id).and_then(|a| a.draft.as_mut()) {
+                    if draft.pending == Some(claim.action) {
+                        if verdict == SubmissionOutcome::Delivered
+                            && claim.action == AccountOutboundAction::CreateDraft
+                        {
+                            match confirmed_id.filter(|id| *id > 0) {
+                                Some(id) => draft.server_id = Some(id),
+                                None => verdict = SubmissionOutcome::Unknown,
+                            }
+                        }
+                        draft.pending = None;
+                        let pending_text = draft.pending_text.take();
+                        if verdict == SubmissionOutcome::Delivered {
+                            draft.last_text = pending_text;
+                        }
+                        draft.closed |= draft.finalizing || verdict != SubmissionOutcome::Delivered;
+                    }
+                }
                 Ok(if claim.completion.send(verdict).is_ok() {
                     verdict
                 } else {
+                    if let Some(draft) = s.active.get_mut(&claim.id).and_then(|a| a.draft.as_mut())
+                    {
+                        draft.closed = true;
+                    }
                     SubmissionOutcome::Unknown
                 })
+            })
+            .await
+    }
+    /// Native owner only: finish a draft command before invoking its mutation
+    /// FFI. This never authorizes delivery or a write, including after revoke.
+    /// Do not use after a possible native submission.
+    pub async fn reject_native_draft_unsubmitted(
+        &self,
+        claim: ClaimedOutboundText,
+    ) -> Result<SubmissionOutcome> {
+        ensure!(
+            claim.action != AccountOutboundAction::Create,
+            "not a draft command"
+        );
+        self.worker
+            .call(move |s| {
+                if let Some(active) = s.active.get_mut(&claim.id)
+                    && active.captured == claim.captured
+                    && let Some(draft) = active.draft.as_mut()
+                {
+                    draft.reject_unsubmitted(claim.action);
+                }
+                let _ = claim.completion.send(SubmissionOutcome::Rejected);
+                Ok(SubmissionOutcome::Rejected)
             })
             .await
     }
@@ -1521,10 +1641,18 @@ impl TelegramAccountChannel {
                         a.bound
                             && a.sent
                             && !a.claimed
+                            && a.action_current(offer.action)
                             && a.captured == offer.captured
                             && s.gate.check_chat(a.captured).is_ok()
                     });
                 if !allowed {
+                    if let Some(active) = s.active.get_mut(&offer.id)
+                        && active.captured == offer.captured
+                        && !active.claimed
+                        && let Some(draft) = active.draft.as_mut()
+                    {
+                        draft.reject_unsubmitted(offer.action);
+                    }
                     let _ = offer.completion.send(SubmissionOutcome::Rejected);
                     return Err(anyhow!("account outbound claim denied"));
                 }
@@ -1535,6 +1663,7 @@ impl TelegramAccountChannel {
                 active.claimed = true;
                 Ok(ClaimedOutboundText {
                     chat_id: s.enrollment.owner_chat_id,
+                    action: offer.action,
                     text: offer.text,
                     id: offer.id,
                     captured: offer.captured,
@@ -1545,6 +1674,197 @@ impl TelegramAccountChannel {
             })
             .await
     }
+    fn outbound_receipt(&self, message: &SendMessage) -> Result<String> {
+        ensure!(
+            message.recipient == self.owner_chat_id.to_string()
+                && message.attachments.is_empty()
+                && message.thread_ts.is_none()
+                && message.subject.is_none()
+                && message.routed_peer.is_none()
+                && message.merged_in_reply_to.is_empty()
+                && !message.error_notice
+                && !message.force_voice
+                && !message.content.is_empty()
+                && message.content.len() <= MAX_TEXT,
+            "account send denied"
+        );
+        let id = message
+            .in_reply_to
+            .clone()
+            .ok_or_else(|| anyhow!("account reply id absent"))?;
+        // ChannelMessage.references must be empty. The shared reply_to helper
+        // appends the original id on every final reply, even for non-email
+        // channels. Accept only that exact generated singleton (or absence),
+        // never an unrelated or multi-message References chain.
+        ensure!(
+            message.references.is_empty()
+                || (message.references.len() == 1 && message.references.first() == Some(&id)),
+            "account reply references denied"
+        );
+        Ok(id)
+    }
+
+    async fn wait_outbound(
+        &self,
+        receipt: oneshot::Receiver<SubmissionOutcome>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<()> {
+        let result = tokio::select! {biased;
+            _=self.worker.stop.cancelled()=>None,
+            _=async{if let Some(c)=cancel.as_ref(){c.cancelled().await;}else{std::future::pending::<()>().await;}}=>None,
+            receipt=tokio::time::timeout(COMMAND_TIMEOUT,receipt)=>receipt.ok().and_then(|r|r.ok()),
+        };
+        match result {
+            Some(SubmissionOutcome::Delivered) => Ok(()),
+            Some(SubmissionOutcome::Rejected) => Err(anyhow!("account send rejected")),
+            _ => {
+                self.worker.stop.cancel();
+                Err(anyhow!("account send outcome unknown"))
+            }
+        }
+    }
+
+    /// Queue the one initial draft, or a mutation of the exact confirmed
+    /// server ID only. Core's draft updater already serializes/coalesces edits.
+    async fn submit_draft(
+        &self,
+        recipient: &str,
+        id: &str,
+        text: Option<&str>,
+        finalizing: bool,
+    ) -> Result<()> {
+        ensure!(
+            self.draft_streaming && recipient == self.owner_chat_id.to_string(),
+            "account draft recipient denied"
+        );
+        if let Some(text) = text {
+            ensure!(
+                !text.trim().is_empty() && text.len() <= MAX_TEXT,
+                "account draft text denied"
+            );
+        }
+        let id = id.to_owned();
+        let text = text.map(str::to_owned);
+        let (completion, receipt) = oneshot::channel();
+        let outbound = self.outgoing_tx.clone();
+        let queued = self
+            .worker
+            .call(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                let Some(active) = s.active.get_mut(&id) else {
+                    return Err(anyhow!("account draft receipt absent"));
+                };
+                ensure!(
+                    active.bound && s.gate.check_chat(active.captured).is_ok(),
+                    "account draft authority denied"
+                );
+                let draft = active
+                    .draft
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("account draft absent"))?;
+                if text.is_none() && draft.closed {
+                    return Ok(false);
+                }
+                if text.is_none() && draft.pending.is_some() {
+                    // A cancellation with uncertain native I/O cannot create a
+                    // new mutation or infer an ID. Stop all later activity.
+                    draft.closed = true;
+                    return Ok(false);
+                }
+                ensure!(
+                    !draft.closed && draft.pending.is_none(),
+                    "account draft unavailable"
+                );
+                let cancel = if text.is_some() {
+                    draft.cancel.clone()
+                } else {
+                    None
+                };
+                ensure!(
+                    !cancel.as_ref().is_some_and(CancellationToken::is_cancelled),
+                    "account draft cancelled"
+                );
+                if text
+                    .as_ref()
+                    .is_some_and(|text| draft.last_text.as_ref() == Some(text))
+                {
+                    draft.closed |= finalizing;
+                    return Ok(false);
+                }
+                if text.is_some()
+                    && !finalizing
+                    && draft.last_edit.is_some_and(|last| {
+                        now.saturating_duration_since(last)
+                            < Duration::from_millis(
+                                zeroclaw_config::schema::DEFAULT_DRAFT_UPDATE_INTERVAL_MS,
+                            )
+                    })
+                {
+                    // Core passes cumulative answer text. Skipping intermediate
+                    // frames is lossless because finalization bypasses cadence.
+                    return Ok(false);
+                }
+                let action = match (draft.server_id, text.is_some()) {
+                    (None, true) if !active.sent => AccountOutboundAction::CreateDraft,
+                    (Some(message_id), edit) => {
+                        draft.revision = draft
+                            .revision
+                            .checked_add(1)
+                            .ok_or_else(|| anyhow!("account draft revision exhausted"))?;
+                        if edit {
+                            AccountOutboundAction::Edit {
+                                message_id,
+                                revision: draft.revision,
+                            }
+                        } else {
+                            AccountOutboundAction::Delete {
+                                message_id,
+                                revision: draft.revision,
+                            }
+                        }
+                    }
+                    (None, false) => {
+                        draft.closed = true;
+                        return Ok(false);
+                    }
+                    _ => return Err(anyhow!("account draft initial send was already used")),
+                };
+                let deadline = active.deadline.min(now + COMMAND_TIMEOUT);
+                active.sent = true;
+                active.claimed = false;
+                active.handed_off = false;
+                draft.pending = Some(action);
+                draft.last_edit = Some(now);
+                draft.pending_text = text.clone();
+                draft.finalizing = finalizing;
+                if outbound
+                    .try_send(OutboundText {
+                        id,
+                        action,
+                        captured: active.captured,
+                        text: text.unwrap_or_default(),
+                        cancel: cancel.clone(),
+                        deadline,
+                        completion,
+                    })
+                    .is_err()
+                {
+                    draft.pending = None;
+                    draft.pending_text = None;
+                    draft.closed = true;
+                    return Err(anyhow!("account draft outbound queue full"));
+                }
+                Ok(true)
+            })
+            .await?;
+        if queued {
+            self.wait_outbound(receipt, None).await
+        } else {
+            Ok(())
+        }
+    }
+
     async fn queue_typing(&self, recipient: &str, typing: bool) -> Result<()> {
         ensure!(
             recipient == self.owner_chat_id.to_string(),
@@ -1792,6 +2112,7 @@ impl Channel for TelegramAccountChannel {
                         sent: false,
                         claimed: false,
                         handed_off: false,
+                        draft: None,
                     },
                 );
                 Ok(true)
@@ -1894,38 +2215,125 @@ impl Channel for TelegramAccountChannel {
     async fn stop_typing(&self, recipient: &str) -> Result<()> {
         self.queue_typing(recipient, false).await
     }
+    fn supports_draft_updates(&self) -> bool {
+        self.draft_streaming
+    }
+    fn draft_previews_require_unhooked_outbound(&self) -> bool {
+        true
+    }
+    async fn draft_update_readiness(
+        &self,
+        recipient: &str,
+    ) -> zeroclaw_api::channel::ConversationCapabilityReadiness {
+        use zeroclaw_api::channel::ConversationCapabilityReadiness as R;
+        if recipient != self.owner_chat_id.to_string() {
+            return R::Blocked;
+        }
+        if !self.draft_streaming {
+            return R::Unsupported;
+        }
+        self.worker
+            .call(|s| {
+                s.expire(Instant::now());
+                let Ok(authority) = s.gate.capture() else {
+                    return Ok(R::Unknown);
+                };
+                if s.gate.check_chat(authority).is_err() {
+                    return Ok(R::Blocked);
+                }
+                Ok(
+                    if s.active.values().any(|a| {
+                        a.bound
+                            && !a.sent
+                            && a.draft.is_none()
+                            && s.gate.check_chat(a.captured).is_ok()
+                    }) {
+                        R::Available
+                    } else {
+                        R::Unknown
+                    },
+                )
+            })
+            .await
+            .unwrap_or(R::Unknown)
+    }
+    async fn send_draft(&self, message: &SendMessage) -> Result<Option<String>> {
+        if !self.draft_streaming {
+            return Ok(None);
+        }
+        let id = self.outbound_receipt(message)?;
+        let receipt = id.clone();
+        let cancel = message.cancellation_token.clone();
+        ensure!(
+            !cancel.as_ref().is_some_and(CancellationToken::is_cancelled),
+            "account draft cancelled"
+        );
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let active = s
+                    .active
+                    .get_mut(&receipt)
+                    .ok_or_else(|| anyhow!("account draft receipt absent"))?;
+                ensure!(
+                    active.bound
+                        && !active.sent
+                        && active.draft.is_none()
+                        && s.gate.check_chat(active.captured).is_ok(),
+                    "account draft authority denied"
+                );
+                active.draft = Some(ActiveDraft {
+                    server_id: None,
+                    pending: None,
+                    revision: 0,
+                    last_text: None,
+                    pending_text: None,
+                    last_edit: None,
+                    cancel,
+                    finalizing: false,
+                    closed: false,
+                });
+                Ok(())
+            })
+            .await?;
+        self.submit_draft(&message.recipient, &id, Some(&message.content), false)
+            .await?;
+        Ok(Some(id))
+    }
+    async fn update_draft(&self, recipient: &str, message_id: &str, text: &str) -> Result<()> {
+        // An empty or temporarily oversized preview is not final delivery.
+        if text.trim().is_empty() || text.len() > MAX_TEXT {
+            return Ok(());
+        }
+        self.submit_draft(recipient, message_id, Some(text), false)
+            .await
+    }
+    async fn finalize_draft(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        text: &str,
+        _: bool,
+    ) -> Result<()> {
+        self.submit_draft(recipient, message_id, Some(text), true)
+            .await
+            .map_err(|_| {
+                FinalizeUndelivered {
+                    reason: "account draft final edit not confirmed; no resend".into(),
+                }
+                .into()
+            })
+    }
+    async fn cancel_draft(&self, recipient: &str, message_id: &str) -> Result<()> {
+        self.submit_draft(recipient, message_id, None, true).await
+    }
     async fn send(&self, _: &SendMessage) -> Result<()> {
         anyhow::bail!("account generic send unsupported")
     }
     /// Only shared runtime final response may consume the one-shot receipt.
     /// Progress, system notices and error routes must not consume it.
     async fn send_final(&self, message: &SendMessage) -> Result<()> {
-        ensure!(
-            message.recipient == self.owner_chat_id.to_string()
-                && message.attachments.is_empty()
-                && message.thread_ts.is_none()
-                && message.subject.is_none()
-                && message.routed_peer.is_none()
-                && message.merged_in_reply_to.is_empty()
-                && !message.error_notice
-                && !message.force_voice
-                && !message.content.is_empty()
-                && message.content.len() <= MAX_TEXT,
-            "account send denied"
-        );
-        let id = message
-            .in_reply_to
-            .clone()
-            .ok_or_else(|| anyhow!("account reply id absent"))?;
-        // ChannelMessage.references must be empty. The shared reply_to helper
-        // appends the original id on every final reply, even for non-email
-        // channels. Accept only that exact generated singleton (or absence),
-        // never an unrelated or multi-message References chain.
-        ensure!(
-            message.references.is_empty()
-                || (message.references.len() == 1 && message.references.first() == Some(&id)),
-            "account reply references denied"
-        );
+        let id = self.outbound_receipt(message)?;
         let text = message.content.clone();
         let (completion, receipt) = oneshot::channel();
         let outbound = self.outgoing_tx.clone();
@@ -1940,10 +2348,9 @@ impl Channel for TelegramAccountChannel {
                         .is_some_and(CancellationToken::is_cancelled),
                     "account send cancelled"
                 );
-                let allowed = s
-                    .active
-                    .get(&id)
-                    .is_some_and(|a| a.bound && !a.sent && s.gate.check_chat(a.captured).is_ok());
+                let allowed = s.active.get(&id).is_some_and(|a| {
+                    a.bound && !a.sent && a.draft.is_none() && s.gate.check_chat(a.captured).is_ok()
+                });
                 ensure!(allowed, "account send authority denied");
                 let active = s
                     .active
@@ -1961,6 +2368,7 @@ impl Channel for TelegramAccountChannel {
                 outbound
                     .try_send(OutboundText {
                         id,
+                        action: AccountOutboundAction::Create,
                         captured,
                         text,
                         cancel: cancel_before,
@@ -1971,19 +2379,7 @@ impl Channel for TelegramAccountChannel {
                 Ok(())
             })
             .await?;
-        let result = tokio::select! {biased;
-            _=self.worker.stop.cancelled()=>None,
-            _=async{if let Some(c)=cancel.as_ref(){c.cancelled().await;}else{std::future::pending::<()>().await;}}=>None,
-            receipt=tokio::time::timeout(COMMAND_TIMEOUT,receipt)=>receipt.ok().and_then(|r|r.ok()),
-        };
-        match result {
-            Some(SubmissionOutcome::Delivered) => Ok(()),
-            Some(SubmissionOutcome::Rejected) => Err(anyhow!("account send rejected")),
-            _ => {
-                self.worker.stop.cancel();
-                Err(anyhow!("account send outcome unknown"))
-            }
-        }
+        self.wait_outbound(receipt, cancel).await
     }
 }
 
@@ -2062,7 +2458,13 @@ pub(crate) fn private_test_dir() -> tempfile::TempDir {
 mod tests {
     use super::*;
     async fn enrolled(db: PathBuf) -> (TelegramAccountChannel, async_mpsc::Receiver<OutboundText>) {
-        let (channel, rx) = TelegramAccountChannel::open(
+        enrolled_with_streaming(db, false).await
+    }
+    async fn enrolled_with_streaming(
+        db: PathBuf,
+        streaming: bool,
+    ) -> (TelegramAccountChannel, async_mpsc::Receiver<OutboundText>) {
+        let (channel, rx) = TelegramAccountChannel::open_with_streaming(
             "private".into(),
             AccountEnrollment {
                 account_generation: 1,
@@ -2071,6 +2473,7 @@ mod tests {
                 owner_chat_id: 42,
             },
             db,
+            streaming,
         )
         .await
         .unwrap();
@@ -2092,6 +2495,283 @@ mod tests {
             .unwrap();
         (channel, rx)
     }
+    async fn bound_draft_candidate(channel: &TelegramAccountChannel, key: u64) -> ChannelMessage {
+        let msg = channel
+            .test_candidate(key, "hello", Instant::now())
+            .await
+            .unwrap();
+        assert!(channel.admit_inbound(&msg).await.unwrap());
+        channel
+            .inbound_runtime_bound(&msg, "agent", "history")
+            .await
+            .unwrap();
+        msg
+    }
+    async fn finish_draft_action(
+        channel: &TelegramAccountChannel,
+        rx: &mut async_mpsc::Receiver<OutboundText>,
+        epoch: NativeIdentityEpoch,
+        expected: AccountOutboundAction,
+        final_id: Option<i64>,
+    ) {
+        let offer = tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+        assert_eq!(claim.action, expected);
+        assert_eq!(claim.chat_id, 42);
+        channel.validate_native_claim(epoch, &claim).await.unwrap();
+        assert_eq!(
+            channel
+                .complete_native_claim_with_id(epoch, claim, SubmissionOutcome::Delivered, final_id)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Delivered
+        );
+    }
+    #[tokio::test]
+    async fn draft_receipt_creates_once_and_mutates_only_confirmed_server_id() {
+        use zeroclaw_api::channel::ConversationCapabilityReadiness as R;
+        let dir = private_test_dir();
+        let (channel, mut rx) =
+            enrolled_with_streaming(dir.path().join("receipts.sqlite"), true).await;
+        let epoch = channel
+            .worker
+            .call(|s| Ok(NativeIdentityEpoch(s.gate.capture().unwrap())))
+            .await
+            .unwrap();
+        assert_eq!(channel.draft_update_readiness("42").await, R::Unknown);
+        assert_eq!(channel.draft_update_readiness("99").await, R::Blocked);
+        let msg = bound_draft_candidate(&channel, 1).await;
+        assert_eq!(channel.draft_update_readiness("42").await, R::Available);
+        let placeholder = SendMessage::reply_to(&msg, "...");
+        let (draft, ()) = tokio::join!(
+            channel.send_draft(&placeholder),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::CreateDraft,
+                Some(100)
+            )
+        );
+        let draft = draft.unwrap().unwrap();
+        assert!(channel.send_draft(&placeholder).await.is_err());
+        assert!(
+            channel
+                .send_final(&SendMessage::reply_to(&msg, "duplicate"))
+                .await
+                .is_err()
+        );
+        assert!(
+            channel
+                .update_draft("99", &draft, "wrong peer")
+                .await
+                .is_err()
+        );
+        assert!(
+            channel
+                .update_draft("42", "native-message-id", "wrong handle")
+                .await
+                .is_err()
+        );
+        channel
+            .update_draft("42", &draft, "too soon")
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        tokio::time::sleep(Duration::from_millis(
+            zeroclaw_config::schema::DEFAULT_DRAFT_UPDATE_INTERVAL_MS + 1,
+        ))
+        .await;
+        let (edit, ()) = tokio::join!(
+            channel.update_draft("42", &draft, "response"),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::Edit {
+                    message_id: 100,
+                    revision: 1
+                },
+                None
+            )
+        );
+        edit.unwrap();
+        // Core final text frequently equals the last successful preview. No
+        // redundant native edit or second message is needed.
+        channel
+            .finalize_draft("42", &draft, "response", false)
+            .await
+            .unwrap();
+        assert!(
+            channel
+                .update_draft("42", &draft, "late edit")
+                .await
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        channel.close().await.unwrap();
+    }
+    #[tokio::test]
+    async fn draft_cancel_and_revoke_never_mutate_an_unconfirmed_or_other_message() {
+        let dir = private_test_dir();
+        let (channel, mut rx) =
+            enrolled_with_streaming(dir.path().join("receipts.sqlite"), true).await;
+        let epoch = channel
+            .worker
+            .call(|s| Ok(NativeIdentityEpoch(s.gate.capture().unwrap())))
+            .await
+            .unwrap();
+        let msg = bound_draft_candidate(&channel, 1).await;
+        let placeholder = SendMessage::reply_to(&msg, "...");
+        let (draft, ()) = tokio::join!(
+            channel.send_draft(&placeholder),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::CreateDraft,
+                Some(101)
+            )
+        );
+        let draft = draft.unwrap().unwrap();
+        let (deleted, ()) = tokio::join!(
+            channel.cancel_draft("42", &draft),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::Delete {
+                    message_id: 101,
+                    revision: 1
+                },
+                None
+            )
+        );
+        deleted.unwrap();
+        assert!(channel.update_draft("42", &draft, "late").await.is_err());
+        assert!(rx.try_recv().is_err());
+        let msg = bound_draft_candidate(&channel, 2).await;
+        let placeholder = SendMessage::reply_to(&msg, "...");
+        let (draft, ()) = tokio::join!(
+            channel.send_draft(&placeholder),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::CreateDraft,
+                Some(102)
+            )
+        );
+        let draft = draft.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(
+            zeroclaw_config::schema::DEFAULT_DRAFT_UPDATE_INTERVAL_MS + 1,
+        ))
+        .await;
+        let (edit, ()) = tokio::join!(channel.update_draft("42", &draft, "new"), async {
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+            channel.set_consent(false, false).await.unwrap();
+            assert!(channel.validate_native_claim(epoch, &claim).await.is_err());
+            assert_eq!(
+                channel
+                    .complete_native_claim(epoch, claim, SubmissionOutcome::Unknown)
+                    .await
+                    .unwrap(),
+                SubmissionOutcome::Unknown
+            );
+        });
+        assert!(edit.is_err());
+        assert!(rx.try_recv().is_err());
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_unsubmitted_draft_edit_can_cleanup_exact_message_without_stopping_actor() {
+        let dir = private_test_dir();
+        let (channel, mut rx) =
+            enrolled_with_streaming(dir.path().join("receipts.sqlite"), true).await;
+        let epoch = channel
+            .worker
+            .call(|s| Ok(NativeIdentityEpoch(s.gate.capture().unwrap())))
+            .await
+            .unwrap();
+        let msg = bound_draft_candidate(&channel, 1).await;
+        let cancel = CancellationToken::new();
+        let placeholder = SendMessage::reply_to(&msg, "...").with_cancellation(cancel.clone());
+        let (draft, ()) = tokio::join!(
+            channel.send_draft(&placeholder),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::CreateDraft,
+                Some(103)
+            )
+        );
+        let draft = draft.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(
+            zeroclaw_config::schema::DEFAULT_DRAFT_UPDATE_INTERVAL_MS + 1,
+        ))
+        .await;
+        let (edit, ()) = tokio::join!(
+            channel.update_draft("42", &draft, "cancelled text"),
+            async {
+                let offer = tokio::time::timeout(COMMAND_TIMEOUT, rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+                cancel.cancel();
+                assert!(channel.validate_native_claim(epoch, &claim).await.is_err());
+                assert_eq!(
+                    channel
+                        .reject_native_draft_unsubmitted(claim)
+                        .await
+                        .unwrap(),
+                    SubmissionOutcome::Rejected
+                );
+            }
+        );
+        assert!(edit.is_err());
+        // The cancelled turn cannot edit; cleanup is allowed for the exact
+        // previously confirmed server ID under the still valid Chat grant.
+        assert!(channel.update_draft("42", &draft, "late").await.is_err());
+        let (cleanup, ()) = tokio::join!(
+            channel.cancel_draft("42", &draft),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::Delete {
+                    message_id: 103,
+                    revision: 2
+                },
+                None
+            )
+        );
+        cleanup.unwrap();
+        let next = bound_draft_candidate(&channel, 2).await;
+        let final_reply = SendMessage::reply_to(&next, "next turn");
+        let (sent, ()) = tokio::join!(
+            channel.send_final(&final_reply),
+            finish_draft_action(
+                &channel,
+                &mut rx,
+                epoch,
+                AccountOutboundAction::Create,
+                None
+            )
+        );
+        sent.unwrap();
+        channel.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn typing_hooks_only_claim_current_bound_owner_activity() {
         let dir = private_test_dir();

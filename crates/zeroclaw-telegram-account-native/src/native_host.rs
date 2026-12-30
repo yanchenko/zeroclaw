@@ -147,8 +147,22 @@ impl NativeAccountHost {
         enrollment: AccountEnrollment,
         receipt_db: PathBuf,
     ) -> Result<Self> {
-        let (channel, outbound) =
-            TelegramAccountChannel::open(alias, enrollment, receipt_db).await?;
+        Self::open_with_streaming(alias, agent, enrollment, receipt_db, false).await
+    }
+    pub async fn open_with_streaming(
+        alias: String,
+        agent: String,
+        enrollment: AccountEnrollment,
+        receipt_db: PathBuf,
+        draft_streaming: bool,
+    ) -> Result<Self> {
+        let (channel, outbound) = TelegramAccountChannel::open_with_streaming(
+            alias,
+            enrollment,
+            receipt_db,
+            draft_streaming,
+        )
+        .await?;
         let channel = Arc::new(channel);
         let registration = NativeAccountRegistration::new(channel.clone(), agent).await?;
         Ok(Self {

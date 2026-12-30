@@ -40,6 +40,45 @@ The direct experiment and companion share a narrow typed control/data boundary, 
 
 The initial private-account channel reserves its exact namespace, refuses missing/ambiguous composite registry ownership and malformed aliases, accepts ordinary text only, and declines early controls until separately authorized. An existing modifying hook may change bounded text, not the identity or route envelope. Recheck current admitted authority before executing the hook and again before agent binding; revocation cannot retract work already admitted to the hook or agent. Ordinary channels' existing control and fallback semantics remain unchanged.
 
+### One-message partial streaming
+
+Final-only remains the default. The explicit ordinary-account profile may
+choose `stream_mode = "partial"` to show guarded answer text while the model
+works; `multi_message` is refused. Reuse the existing shared draft lifecycle
+and [recipient readiness](./channel-interactive-capabilities.md#conversation-scoped-draft-readiness), not a new timer or raw RPC. The native Telegram composer-draft
+API is not a peer-visible draft and must not be used for that effect.
+
+An initial placeholder consumes the one exact bound receipt, just like a
+normal final send. Only the correlated native terminal success can bind its
+positive final server message ID; never its provisional local ID, another
+recipient, an arbitrary message ID, or a model-provided target. Subsequent
+progress and final answer edits use that same message through typed
+`EditMessageText`, the shared safe HTML renderer, and disabled link previews.
+Reasoning and tool/status events are not delivered. Installed outbound hooks
+that could veto or rewrite the final answer disable this speculative account
+preview; the normal final reply remains subject to those hooks. Intermediate
+frames use the existing shared default draft cadence; finalization and cleanup
+bypass it. An unchanged confirmed preview needs no duplicate edit. All mutations use the existing bounded
+outbound queue and sole native owner. Read-only `GetMessageProperties` must
+permit edit or delete, then the current identity/Chat grant/receipt and
+cancellation/deadline are rechecked immediately before the native mutation.
+Cancellation can revoke the exact confirmed draft for both parties only if
+permitted; no speculative deletion or cleanup after consent revocation.
+
+Unknown creation or edit outcomes remain unknown, never a second message or
+retry. A cancellation or denial proven before the mutation handoff is rejected
+without sealing the account; a still-authorized exact previously confirmed
+draft may be cleaned up. Cancellation after possible native handoff is
+conservatively Unknown and seals the account worker (a restart may be needed),
+not permission to replay or delete an uncertain message. Stale, wrong-peer,
+cancelled or expired receipts deny any further
+mutation. The existing receipt TTL is not enlarged. Finalization failure uses
+the shared no-resend contract and must not trigger the generic full-message
+fallback. Offline fixtures exercise the actual actor/terminal reducer and
+one-create/exact-ID mutation lifecycle; native live peer behavior requires a
+separate explicitly authorized verification.
+
+
 ### Calls and media
 
 - Reserve one immutable call generation before invoking any transport or provider. Distinguish the downstream Telegram call from the provider connection epoch; every callback, tool result, output offer, ACK, stop and teardown must match the correct generation. Reconnection does not authorize replay. Stale callbacks cannot mutate or terminate a replacement call.

@@ -5,7 +5,7 @@ use std::{
 };
 use tdlib_native::api::types::{AuthorizationState, Chat, Message, Update, User};
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, SubmissionOutcome, TelegramAccountChannel,
+    AccountEnrollment, AccountOutboundAction, SubmissionOutcome, TelegramAccountChannel,
 };
 use zeroclaw_telegram_account_native::{OwnerProjection, PreparedSend};
 
@@ -174,14 +174,18 @@ enum FormatCase {
     ParseError,
 }
 
-async fn run_actual_flow(case: SendCase, format: FormatCase) {
+async fn run_actual_flow(case: SendCase, format: FormatCase, draft: bool) {
     use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let (channel, mut outbound) =
-        TelegramAccountChannel::open("private".into(), OWNER, dir.path().join("receipt.sqlite"))
-            .await
-            .unwrap();
+    let (channel, mut outbound) = TelegramAccountChannel::open_with_streaming(
+        "private".into(),
+        OWNER,
+        dir.path().join("receipt.sqlite"),
+        draft,
+    )
+    .await
+    .unwrap();
     let channel = std::sync::Arc::new(channel);
     let p = OwnerProjection::new(OWNER).unwrap();
     let ticket = channel.begin_authorization().await.unwrap();
@@ -237,16 +241,24 @@ async fn run_actual_flow(case: SendCase, format: FormatCase) {
         .inbound_runtime_bound(&receipt, "agent", "history")
         .await
         .unwrap();
-    let final_text = if matches!(format, FormatCase::Plain) {
+    let final_text = if draft {
+        "..."
+    } else if matches!(format, FormatCase::Plain) {
         "synthetic final"
     } else {
         "🦀 **synthetic final**"
     };
     let sender = channel.clone();
     let task = tokio::spawn(async move {
-        sender
-            .send_final(&SendMessage::reply_to(&msg, final_text))
-            .await
+        let reply = SendMessage::reply_to(&msg, final_text);
+        if draft {
+            sender
+                .send_draft(&reply)
+                .await
+                .map(|id| assert_eq!(id.as_deref(), Some(msg.id.as_str())))
+        } else {
+            sender.send_final(&reply).await
+        }
     });
     let offer = tokio::time::timeout(std::time::Duration::from_secs(2), outbound.recv())
         .await
@@ -350,6 +362,41 @@ async fn run_actual_flow(case: SendCase, format: FormatCase) {
         assert!(task.await.unwrap().is_err());
     } else {
         task.await.unwrap().unwrap();
+        if draft {
+            let (finalized, ()) = tokio::join!(
+                channel.finalize_draft("42", &receipt.id, "final", false),
+                async {
+                    let offer =
+                        tokio::time::timeout(std::time::Duration::from_secs(2), outbound.recv())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    let claim = channel.claim_outbound_for(identity, offer).await.unwrap();
+                    // The exact correlated terminal server ID (101), not the
+                    // provisional local ID (100) or foreign successful update.
+                    assert_eq!(
+                        claim.action,
+                        AccountOutboundAction::Edit {
+                            message_id: 101,
+                            revision: 1
+                        }
+                    );
+                    channel
+                        .validate_native_claim(identity, &claim)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        channel
+                            .complete_native_claim(identity, claim, SubmissionOutcome::Delivered)
+                            .await
+                            .unwrap(),
+                        SubmissionOutcome::Delivered
+                    );
+                }
+            );
+            finalized.unwrap();
+            assert!(outbound.try_recv().is_err());
+        }
         channel.inbound_returned(&receipt).await.unwrap();
     }
     channel.close().await.unwrap();
@@ -358,27 +405,33 @@ async fn run_actual_flow(case: SendCase, format: FormatCase) {
 
 #[tokio::test]
 async fn generated_tdlib_update_reaches_actual_account_channel_and_exact_terminal_receipt() {
-    run_actual_flow(SendCase::EarlySuccess, FormatCase::Valid).await;
+    run_actual_flow(SendCase::EarlySuccess, FormatCase::Valid, false).await;
 }
 
 #[tokio::test]
 async fn generated_tdlib_conflicting_early_terminal_updates_are_unknown_not_success() {
-    run_actual_flow(SendCase::EarlyConflict, FormatCase::Plain).await;
+    run_actual_flow(SendCase::EarlyConflict, FormatCase::Plain, false).await;
 }
 
 #[tokio::test]
 async fn generated_native_local_then_terminal_is_delivered() {
-    run_actual_flow(SendCase::LocalSuccess, FormatCase::Plain).await;
+    run_actual_flow(SendCase::LocalSuccess, FormatCase::Plain, false).await;
 }
 #[tokio::test]
 async fn generated_native_cached_delete_and_wrong_sending_id_are_unknown() {
-    run_actual_flow(SendCase::CachedDelete, FormatCase::Plain).await;
-    run_actual_flow(SendCase::WrongSendingId, FormatCase::Plain).await;
+    run_actual_flow(SendCase::CachedDelete, FormatCase::Plain, false).await;
+    run_actual_flow(SendCase::WrongSendingId, FormatCase::Plain, false).await;
 }
 
 #[tokio::test]
 async fn native_formatting_invalid_or_disallowed_entities_and_parser_error_preserve_literal_send() {
-    run_actual_flow(SendCase::LocalSuccess, FormatCase::InvalidOffset).await;
-    run_actual_flow(SendCase::LocalSuccess, FormatCase::UnsupportedEntity).await;
-    run_actual_flow(SendCase::LocalSuccess, FormatCase::ParseError).await;
+    run_actual_flow(SendCase::LocalSuccess, FormatCase::InvalidOffset, false).await;
+    run_actual_flow(SendCase::LocalSuccess, FormatCase::UnsupportedEntity, false).await;
+    run_actual_flow(SendCase::LocalSuccess, FormatCase::ParseError, false).await;
+}
+
+#[tokio::test]
+async fn draft_reducer_binds_only_confirmed_server_message_not_local_or_foreign_ids() {
+    run_actual_flow(SendCase::EarlySuccess, FormatCase::Plain, true).await;
+    run_actual_flow(SendCase::EarlyConflict, FormatCase::Plain, true).await;
 }

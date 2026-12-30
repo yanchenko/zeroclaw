@@ -52,8 +52,8 @@ use tdlib_native::{
     },
 };
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, ClaimedOutboundText, MAX_ACCOUNT_TEXT_BYTES, SubmissionOutcome, TextUpdate,
-    VerifiedIdentity,
+    AccountEnrollment, AccountOutboundAction, ClaimedOutboundText, MAX_ACCOUNT_TEXT_BYTES,
+    SubmissionOutcome, TextUpdate, VerifiedIdentity,
 };
 
 fn id(value: u64) -> Result<Int53> {
@@ -142,6 +142,7 @@ pub struct PreparedSend {
     temp_id: Option<i64>,
     early: BTreeMap<i64, Terminal>,
     outcome: Option<SubmissionOutcome>,
+    confirmed_id: Option<i64>,
 }
 /// The shared HTML converter only emits a narrow set of formatting tags; the
 /// fixed-mode local parser must return valid UTF-16 ranges and no other actions.
@@ -208,6 +209,41 @@ fn valid_owner_formatting(formatted: &FormattedText) -> bool {
     true
 }
 
+fn owner_text_content(text: String) -> InputMessageContent {
+    InputMessageContent::InputMessageText {
+        text: Some(Box::new(FormattedText::FormattedText {
+            text,
+            entities: vec![],
+        })),
+        link_preview_options: Some(Box::new(LinkPreviewOptions::LinkPreviewOptions {
+            is_disabled: true,
+            url: String::new(),
+            force_small_media: false,
+            force_large_media: false,
+            show_above_text: false,
+        })),
+        clear_draft: false,
+    }
+}
+fn format_owner_content(
+    content: &mut InputMessageContent,
+    parse: impl FnOnce(String) -> Option<FormattedText>,
+) {
+    let InputMessageContent::InputMessageText { text, .. } = content else {
+        return;
+    };
+    let Some(FormattedText::FormattedText { text: original, .. }) = text.as_deref() else {
+        return;
+    };
+    let html = zeroclaw_channels::telegram_text::markdown_to_telegram_html(original);
+    if html == *original {
+        return;
+    }
+    if let Some(formatted) = parse(html).filter(valid_owner_formatting) {
+        *text = Some(Box::new(formatted));
+    }
+}
+
 impl PreparedSend {
     pub fn new(
         owner: AccountEnrollment,
@@ -217,6 +253,10 @@ impl PreparedSend {
         OwnerProjection::new(owner)?;
         ensure!(
             claim.chat_id == owner.owner_chat_id
+                && matches!(
+                    claim.action,
+                    AccountOutboundAction::Create | AccountOutboundAction::CreateDraft
+                )
                 && sending_id > 0
                 && !claim.text.trim().is_empty()
                 && claim.text.len() <= MAX_ACCOUNT_TEXT_BYTES,
@@ -241,20 +281,9 @@ impl PreparedSend {
                 only_preview: false,
             })),
             reply_markup: None,
-            input_message_content: Some(Box::new(InputMessageContent::InputMessageText {
-                text: Some(Box::new(FormattedText::FormattedText {
-                    text: std::mem::take(&mut claim.text),
-                    entities: vec![],
-                })),
-                link_preview_options: Some(Box::new(LinkPreviewOptions::LinkPreviewOptions {
-                    is_disabled: true,
-                    url: String::new(),
-                    force_small_media: false,
-                    force_large_media: false,
-                    show_above_text: false,
-                })),
-                clear_draft: false,
-            })),
+            input_message_content: Some(Box::new(owner_text_content(std::mem::take(
+                &mut claim.text,
+            )))),
         };
         Ok(Self {
             owner,
@@ -264,6 +293,7 @@ impl PreparedSend {
             temp_id: None,
             early: BTreeMap::new(),
             outcome: None,
+            confirmed_id: None,
         })
     }
     /// Apply the shared Bot API formatting to the already claimed final text
@@ -273,26 +303,14 @@ impl PreparedSend {
         &mut self,
         parse: impl FnOnce(String) -> Option<FormattedText>,
     ) {
-        let Some(request) = self.request.as_mut() else {
-            return;
-        };
-        let Some(InputMessageContent::InputMessageText { text, .. }) =
-            request.input_message_content.as_deref_mut()
-        else {
-            return;
-        };
-        let Some(FormattedText::FormattedText { text: original, .. }) = text.as_deref() else {
-            return;
-        };
-        let html = zeroclaw_channels::telegram_text::markdown_to_telegram_html(original);
-        if html == *original {
-            return;
-        }
-        if let Some(formatted) = parse(html).filter(valid_owner_formatting) {
-            *text = Some(Box::new(formatted));
+        if let Some(content) = self
+            .request
+            .as_mut()
+            .and_then(|r| r.input_message_content.as_deref_mut())
+        {
+            format_owner_content(content, parse);
         }
     }
-
     pub fn take_request(&mut self) -> Option<SendMessage> {
         if self.outcome.is_some() {
             None
@@ -325,10 +343,17 @@ impl PreparedSend {
         let temp = message.id.get();
         self.temp_id = Some(temp);
         if let Some(terminal) = self.early.remove(&temp) {
-            self.outcome = Some(terminal.into());
+            self.record_terminal(terminal);
         }
         self.early.clear();
         Ok(())
+    }
+    fn record_terminal(&mut self, terminal: Terminal) {
+        self.confirmed_id = match terminal {
+            Terminal::Success(id) => Some(id),
+            _ => None,
+        };
+        self.outcome = Some(terminal.into());
     }
     fn unknown(&mut self) {
         if self.outcome.is_none() {
@@ -346,7 +371,7 @@ impl PreparedSend {
         }
         if let Some(temp) = self.temp_id {
             if old == temp {
-                self.outcome = Some(terminal.into());
+                self.record_terminal(terminal);
             }
             return;
         }
@@ -444,7 +469,16 @@ impl PreparedSend {
     ) -> Result<SubmissionOutcome> {
         let outcome = self.outcome.unwrap_or(SubmissionOutcome::Unknown);
         channel
-            .complete_native_claim(epoch, self.claim, outcome)
+            .complete_native_claim_with_id(
+                epoch,
+                self.claim,
+                outcome,
+                if outcome == SubmissionOutcome::Delivered {
+                    self.confirmed_id
+                } else {
+                    None
+                },
+            )
             .await
     }
     pub async fn authorize_handoff(
