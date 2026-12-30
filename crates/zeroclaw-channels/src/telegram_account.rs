@@ -321,7 +321,7 @@ pub struct ClaimedOutboundText {
     text: String,
     purpose: OutboundPurpose,
     #[cfg(feature = "channel-speech-to-speech")]
-    notice_handed_off: AtomicBool,
+    notice_handed_off: Option<Arc<AtomicBool>>,
     captured: Authority,
     cancel: Option<CancellationToken>,
     deadline: Instant,
@@ -1850,9 +1850,10 @@ impl TelegramAccountChannel {
                 Ok(ClaimedOutboundText {
                     chat_id: s.enrollment.owner_chat_id,
                     text: offer.text,
-                    purpose: offer.purpose,
                     #[cfg(feature = "channel-speech-to-speech")]
-                    notice_handed_off: AtomicBool::new(false),
+                    notice_handed_off: matches!(&offer.purpose, OutboundPurpose::LiveNotice(_))
+                        .then(|| Arc::new(AtomicBool::new(false))),
+                    purpose: offer.purpose,
                     captured: offer.captured,
                     cancel: offer.cancel,
                     deadline,
@@ -1874,6 +1875,8 @@ impl TelegramAccountChannel {
         let captured = claim.captured;
         let deadline = claim.deadline;
         let cancel = claim.cancel.clone();
+        #[cfg(feature = "channel-speech-to-speech")]
+        let notice_handed_off = claim.notice_handed_off.clone();
         self.worker
             .call(move |s| {
                 s.expire(Instant::now());
@@ -1902,7 +1905,19 @@ impl TelegramAccountChannel {
                     }
                     #[cfg(feature = "channel-speech-to-speech")]
                     OutboundPurpose::LiveNotice(_) => {
-                        ensure!(s.route.is_some(), "account notice route absent");
+                        ensure!(
+                            s.route.is_some()
+                                && notice_handed_off.as_ref().is_some_and(|flag| {
+                                    flag.compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                                }),
+                            "account notice handoff already used or denied"
+                        );
                     }
                 }
                 Ok(())
@@ -1912,16 +1927,6 @@ impl TelegramAccountChannel {
             !claim.cancelled_or_expired(),
             "account native claim expired"
         );
-        #[cfg(feature = "channel-speech-to-speech")]
-        if matches!(&claim.purpose, OutboundPurpose::LiveNotice(_)) {
-            ensure!(
-                claim
-                    .notice_handed_off
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok(),
-                "account notice handoff already used"
-            );
-        }
         Ok(())
     }
     /// Complete the exact native submission under the same actor authority
@@ -1948,7 +1953,11 @@ impl TelegramAccountChannel {
                         }),
                         #[cfg(feature = "channel-speech-to-speech")]
                         OutboundPurpose::LiveNotice(_) => {
-                            s.route.is_some() && claim.notice_handed_off.load(Ordering::Acquire)
+                            s.route.is_some()
+                                && claim
+                                    .notice_handed_off
+                                    .as_ref()
+                                    .is_some_and(|flag| flag.load(Ordering::Acquire))
                         }
                     };
                 let verdict = if allowed {
