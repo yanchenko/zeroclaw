@@ -203,6 +203,27 @@ struct Confirmation {
     setup_id: String,
     allow_chat: bool,
 }
+/// Update enrollment metadata without granting any capability not already
+/// selected on an imported profile. A new profile uses default-off options.
+fn confirmed_profile(
+    scope: &zeroclaw_telegram_account_native::EnrollmentScope,
+    previous: Option<&TelegramAccountConfig>,
+) -> TelegramAccountConfig {
+    TelegramAccountConfig {
+        enabled: true,
+        account_generation: scope.account_generation,
+        self_id: scope.self_id,
+        owner_id: scope.owner_id,
+        owner_chat_id: scope.owner_chat_id,
+        api_id: scope.api_id,
+        native_library: scope.native_library.to_string_lossy().into_owned(),
+        state_directory: scope.state_directory.to_string_lossy().into_owned(),
+        voice_channel: scope.voice_channel.clone(),
+        web_vault: Some("encrypted_file".into()),
+        ..previous.cloned().unwrap_or_default()
+    }
+}
+
 async fn confirm(
     State(state): State<AppState>,
     Extension(controller): Extension<WebAccountController>,
@@ -229,26 +250,7 @@ async fn confirm(
     let key = format!("telegram_account.{}", scope.alias);
     config.channels.telegram_account.insert(
         scope.alias.clone(),
-        TelegramAccountConfig {
-            enabled: true,
-            account_generation: scope.account_generation,
-            self_id: scope.self_id,
-            owner_id: scope.owner_id,
-            owner_chat_id: scope.owner_chat_id,
-            api_id: scope.api_id,
-            native_library: scope.native_library.to_string_lossy().into_owned(),
-            state_directory: scope.state_directory.to_string_lossy().into_owned(),
-            voice_channel: scope.voice_channel.clone(),
-            web_vault: Some("encrypted_file".into()),
-            // Import changes enrollment ownership, not the existing explicit
-            // media/stream preferences. New profiles keep default-off values.
-            ..before
-                .channels
-                .telegram_account
-                .get(&scope.alias)
-                .cloned()
-                .unwrap_or_default()
-        },
+        confirmed_profile(&scope, before.channels.telegram_account.get(&scope.alias)),
     );
     let Some(agent) = config.agents.get_mut(&scope.agent) else {
         controller.confirmation_failed(&id, &form.setup_id).await;
@@ -363,6 +365,43 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn telegram_onboarding_import_preserves_only_existing_media_options() {
+        use zeroclaw_config::schema::StreamMode;
+        let scope = zeroclaw_telegram_account_native::EnrollmentScope {
+            alias: "local".into(),
+            agent: "owner".into(),
+            operator: "fixture".into(),
+            account_generation: 2,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+            api_id: 1,
+            native_library: "/trusted/tdlib.so".into(),
+            native_digest: [0; 32],
+            state_directory: "/private/account".into(),
+            voice_channel: Some("speech_to_speech.call".into()),
+        };
+        let fresh = confirmed_profile(&scope, None);
+        assert!(!fresh.draft_streaming_enabled().unwrap());
+        assert!(!fresh.voice_notes && !fresh.audio_files && !fresh.photos);
+        let previous = TelegramAccountConfig {
+            stream_mode: StreamMode::Partial,
+            voice_notes: true,
+            audio_files: true,
+            photos: true,
+            owner_id: 999,
+            ..Default::default()
+        };
+        let imported = confirmed_profile(&scope, Some(&previous));
+        assert!(imported.draft_streaming_enabled().unwrap());
+        assert!(imported.voice_notes && imported.audio_files && imported.photos);
+        assert_eq!(imported.owner_id, scope.owner_id);
+        assert_eq!(imported.account_generation, scope.account_generation);
+        assert_eq!(imported.voice_channel, scope.voice_channel);
+        assert_eq!(imported.web_vault.as_deref(), Some("encrypted_file"));
+    }
+
     #[test]
     fn telegram_onboarding_rejects_relay_remote_and_cross_origin_posts() {
         let peer: SocketAddr = "127.0.0.1:7777".parse().unwrap();
