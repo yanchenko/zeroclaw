@@ -1,6 +1,6 @@
 //! Per-turn output routing tool (`send_via`).
 
-use crate::helpers::outbound_attachment::read_workspace_attachment;
+use crate::helpers::outbound_attachment::{read_final_workspace_attachment, read_workspace_attachment};
 use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashMap;
@@ -783,7 +783,7 @@ impl SendViaTool {
         let security = Arc::clone(&self.security);
         let path = path.to_owned();
         let attachment = tokio::task::spawn_blocking(move || {
-            read_workspace_attachment(&security, &path, max_bytes)
+            read_final_workspace_attachment(&security, &path, max_bytes)
         })
         .await
         .map_err(|_| {
