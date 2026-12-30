@@ -198,6 +198,13 @@ async fn context_with_provider(
         .await
         .unwrap();
     assert_eq!(owners.get(&key), Some(ctx.agent_alias.as_ref()));
+    #[cfg(feature = "channel-speech-to-speech")]
+    if f.registration.has_voice_route() {
+        assert_eq!(
+            owners.get(&format!("telegram_account_voice.{ALIAS}")),
+            Some(ctx.agent_alias.as_ref())
+        );
+    }
     ctx
 }
 
@@ -594,4 +601,290 @@ async fn telegram_account_native_registration_rejects_conflicting_owner_and_dupl
     assert!(Arc::ptr_eq(registry.get(&route).unwrap(), &exact));
     assert!(!registry.contains_key(KIND));
     f.close().await.unwrap();
+}
+
+#[cfg(feature = "channel-speech-to-speech")]
+async fn accepted_voice_call(
+    f: &AccountFixture,
+    call_id: i32,
+    unique_id: i64,
+) -> crate::telegram_account::NativeCallLease {
+    let ticket = f.channel.prepare_native_voice_consent().await.unwrap();
+    f.channel.grant_native_voice_consent(ticket).await.unwrap();
+    let observed = f
+        .channel
+        .begin_native_call_observation(f.epoch)
+        .await
+        .unwrap();
+    assert!(
+        f.channel
+            .record_native_incoming_call(observed, 42, call_id, unique_id)
+            .await
+            .unwrap()
+    );
+    let offer = f
+        .channel
+        .prepare_native_incoming_call()
+        .await
+        .unwrap()
+        .unwrap();
+    f.channel.accept_native_incoming_call(offer).await.unwrap();
+    f.channel
+        .take_native_incoming_call(f.epoch)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[cfg(feature = "channel-speech-to-speech")]
+#[tokio::test]
+async fn registered_native_voice_route_admits_one_exact_actor_lease_and_dispatches_consult() {
+    use crate::speech_to_speech::{
+        media::{PlaybackMode, admitted_tracked_call_media},
+        owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession},
+    };
+
+    struct ReplyCapture(tokio::sync::mpsc::Sender<(String, String)>);
+    #[async_trait::async_trait]
+    impl OwnedVoiceControl for ReplyCapture {
+        async fn send_pcm(&self, _: [i16; 320], _: std::time::Instant) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn send_reply(
+            &self,
+            id: &str,
+            reply: &str,
+            _: std::time::Instant,
+            _: Option<CancellationToken>,
+        ) -> anyhow::Result<()> {
+            self.0.send((id.into(), reply.into())).await?;
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = AccountFixture::open(&dir.path().join("owner.sqlite")).await;
+    let voice = f
+        .registration
+        .register_voice_route(PlaybackMode::Tracked)
+        .unwrap();
+    assert!(
+        f.registration
+            .register_voice_route(PlaybackMode::Tracked)
+            .is_err()
+    );
+    let f = Arc::new(f);
+    // Real owner binding inserts the internal subroute for this account only.
+    let mut ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
+    let route = "telegram_account_voice.private";
+    let registered = ctx.channels_by_name.get(route).unwrap();
+    let expected: Arc<dyn Channel> = voice.broker().clone();
+    assert!(Arc::ptr_eq(registered, &expected));
+    assert!(!ctx.channels_by_name.contains_key("telegram_account_voice"));
+    assert!(is_private_account_namespace("telegram_account_voice"));
+    assert!(is_speech_broker_channel("telegram_account_voice"));
+
+    let lease = accepted_voice_call(&f, 7, -9).await;
+
+    // Generic media helpers alone (same alias and token) cannot manufacture
+    // an internal native voice media admission.
+    let (_forged_ep, forged) = admitted_tracked_call_media(ALIAS, &lease.cancellation()).unwrap();
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (tx, mut pending) = tokio::sync::mpsc::channel(8);
+    let listener = {
+        let broker = voice.broker().clone();
+        ::zeroclaw_spawn::spawn!(async move { broker.listen(tx).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !voice.is_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // An accepted lease from another actor with identical aliases and
+    // numeric Telegram IDs is not authority for this registered actor.
+    let foreign = AccountFixture::open(&dir.path().join("foreign.sqlite")).await;
+    let foreign_lease = accepted_voice_call(&foreign, 7, -9).await;
+    let foreign_route = voice.clone();
+    assert!(
+        std::thread::spawn(move || foreign_route.admit_media_now(&foreign_lease).is_err())
+            .join()
+            .unwrap()
+    );
+    foreign.channel.revoke_native_voice_consent().await.unwrap();
+    drop(foreign);
+
+    let flag = called.clone();
+    assert!(
+        voice
+            .broker()
+            .run_registered_owned_provider(forged, move |_| async move {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("untrusted media must not reach the connector")
+            })
+            .await
+            .is_err()
+    );
+    assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+
+    let route_handle = voice.clone();
+    let (lease, endpoint, media) = std::thread::spawn(move || {
+        let (endpoint, media) = route_handle.admit_media_now(&lease).unwrap();
+        // This exact accepted call cannot start a second provider.
+        assert!(route_handle.admit_media_now(&lease).is_err());
+        (lease, endpoint, media)
+    })
+    .join()
+    .unwrap();
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel(8);
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(8);
+    let broker = voice.broker().clone();
+    let call = ::zeroclaw_spawn::spawn!(async move {
+        broker
+            .run_registered_owned_provider(media, move |generation| async move {
+                Ok(OwnedVoiceSession::new(
+                    event_rx,
+                    Arc::new(ReplyCapture(reply_tx)),
+                    generation,
+                ))
+            })
+            .await
+    });
+    event_tx.send(OwnedVoiceEvent::Ready).await.unwrap();
+    event_tx
+        .send(OwnedVoiceEvent::Consult {
+            id: "native-consult".into(),
+            prompt: "check the agenda".into(),
+        })
+        .await
+        .unwrap();
+    let msg = tokio::time::timeout(std::time::Duration::from_secs(2), pending.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg.channel, "telegram_account_voice");
+    assert_eq!(msg.channel_alias.as_deref(), Some(ALIAS));
+    assert!(!telegram_account_plain_message(&msg));
+    struct RetargetNativeVoice;
+    #[async_trait::async_trait]
+    impl zeroclaw_runtime::hooks::HookHandler for RetargetNativeVoice {
+        fn name(&self) -> &str {
+            "native-voice-retarget-fixture"
+        }
+        async fn on_message_received(
+            &self,
+            mut message: ChannelMessage,
+        ) -> zeroclaw_runtime::hooks::HookResult<ChannelMessage> {
+            message.channel = KIND.into();
+            zeroclaw_runtime::hooks::HookResult::Continue(message)
+        }
+    }
+    let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+    hooks.register(Box::new(RetargetNativeVoice));
+    Arc::get_mut(&mut ctx).unwrap().hooks = Some(Arc::new(hooks));
+    assert!(run_inbound_message_hook(&ctx, msg.clone()).await.is_none());
+    Arc::get_mut(&mut ctx).unwrap().hooks = None;
+
+    let mut fake = msg.clone();
+    fake.channel_alias = Some("other".into());
+    assert!(find_channel_for_message(&ctx.channels_by_name, &fake).is_none());
+    fake = msg.clone();
+    fake.id = "forged".into();
+
+    let agent = ctx.agent_alias.to_string();
+    let router = AgentRouter::multi(
+        HashMap::from([(agent.clone(), ctx.clone())]),
+        HashMap::from([
+            (route.to_string(), agent.clone()),
+            (format!("{KIND}.{ALIAS}"), agent),
+        ]),
+        None,
+        None,
+        None,
+    );
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(4);
+    in_tx.send(fake).await.unwrap();
+    in_tx.send(msg.clone()).await.unwrap();
+    in_tx.send(msg.clone()).await.unwrap();
+    drop(in_tx);
+    run_message_dispatch_loop(in_rx, router, 1).await;
+    let (id, reply) = tokio::time::timeout(std::time::Duration::from_secs(2), reply_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(id, "native-consult");
+    assert!(!reply.trim().is_empty());
+    assert!(reply_rx.try_recv().is_err());
+    assert_eq!(
+        f.sent_count(),
+        0,
+        "voice result must not be sent as Telegram text"
+    );
+
+    f.channel.revoke_native_voice_consent().await.unwrap();
+    assert!(lease.cancellation().is_cancelled());
+    assert!(!voice.broker().admit_inbound(&msg).await.unwrap());
+    let route_handle = voice.clone();
+    assert!(
+        std::thread::spawn(move || route_handle.admit_media_now(&lease).is_err())
+            .join()
+            .unwrap()
+    );
+    endpoint.close();
+    call.await.unwrap().unwrap();
+    // A new generation can be admitted after the first lease ended, but
+    // revoking it while a real broker delegation is offered prevents admission.
+    let second = accepted_voice_call(&f, 8, -10).await;
+    let route_handle = voice.clone();
+    let (second, endpoint2, media2) = std::thread::spawn(move || {
+        let (endpoint, media) = route_handle.admit_media_now(&second).unwrap();
+        (second, endpoint, media)
+    })
+    .join()
+    .unwrap();
+    let (events2, input2) = tokio::sync::mpsc::channel(8);
+    let (reply2, mut replies2) = tokio::sync::mpsc::channel(8);
+    let broker2 = voice.broker().clone();
+    let call2 = ::zeroclaw_spawn::spawn!(async move {
+        broker2
+            .run_registered_owned_provider(media2, move |generation| async move {
+                Ok(OwnedVoiceSession::new(
+                    input2,
+                    Arc::new(ReplyCapture(reply2)),
+                    generation,
+                ))
+            })
+            .await
+    });
+    events2.send(OwnedVoiceEvent::Ready).await.unwrap();
+    events2
+        .send(OwnedVoiceEvent::Consult {
+            id: "stale-consult".into(),
+            prompt: "never execute this".into(),
+        })
+        .await
+        .unwrap();
+    let stale = tokio::time::timeout(std::time::Duration::from_secs(2), pending.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    f.channel.revoke_native_voice_consent().await.unwrap();
+    assert!(second.cancellation().is_cancelled());
+    assert!(!voice.broker().admit_inbound(&stale).await.unwrap());
+    endpoint2.close();
+    call2.await.unwrap().unwrap();
+    assert!(replies2.try_recv().is_err());
+    // Voice revocation and its receipt do not affect the ordinary private
+    // text route; its existing independent chat grant continues to work.
+    let ordinary = f
+        .candidate(101, "ordinary text remains available")
+        .await
+        .unwrap();
+    dispatch(ctx, vec![ordinary]).await;
+    assert_eq!(f.sent_count(), 1);
+
+    drop(pending);
+    listener.await.unwrap().unwrap();
 }
