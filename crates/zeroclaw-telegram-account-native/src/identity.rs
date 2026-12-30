@@ -332,7 +332,17 @@ mod update_tests {
             (
                 "updateChatPermissions",
                 r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true}}"#,
-                Unchanged,
+                DocumentPermission(None),
+            ),
+            (
+                "updateChatPermissions",
+                r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true,"can_send_documents":false}}"#,
+                DocumentPermission(Some(false)),
+            ),
+            (
+                "updateChatPermissions",
+                r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true,"can_send_documents":true}}"#,
+                DocumentPermission(Some(true)),
             ),
             (
                 "updateChatPermissions",
