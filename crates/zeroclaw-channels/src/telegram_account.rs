@@ -9,6 +9,8 @@ use crate::telegram_owner_gate::{
 use anyhow::{Result, ensure};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+#[cfg(feature = "channel-speech-to-speech")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, mpsc as async_mpsc, oneshot};
@@ -91,6 +93,8 @@ pub struct NativeCallAuthority(CallToken);
 pub struct NativeCallLease {
     lease: CallLease,
     deadline: Instant,
+    #[cfg(feature = "channel-speech-to-speech")]
+    media_claimed: AtomicBool,
 }
 impl NativeCallLease {
     pub fn authority(&self) -> NativeCallAuthority {
@@ -903,6 +907,8 @@ impl TelegramAccountChannel {
                 s.approved_native_call = Some(NativeCallLease {
                     lease,
                     deadline: offer.0.deadline,
+                    #[cfg(feature = "channel-speech-to-speech")]
+                    media_claimed: AtomicBool::new(false),
                 });
                 Ok(())
             })
@@ -1027,6 +1033,39 @@ impl TelegramAccountChannel {
             Ok(())
         })
     }
+    /// Dedicated native owner thread only. Check this actor's exact current
+    /// call token before claiming the single local provider/media construction.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub(crate) fn claim_native_voice_media_now(&self, lease: &NativeCallLease) -> Result<()> {
+        let now = Instant::now();
+        ensure!(
+            now < lease.deadline() && !lease.cancellation().is_cancelled(),
+            "native voice lease revoked"
+        );
+        let authority = lease.authority();
+        let deadline = lease.deadline().min(
+            now.checked_add(COMMAND_TIMEOUT)
+                .ok_or_else(|| anyhow::Error::msg("account media authority deadline overflow"))?,
+        );
+        self.worker.call_native(deadline, move |s| {
+            s.expire(Instant::now());
+            ensure!(
+                s.native_registered && s.route.is_some() && s.gate.call_is_current(authority.0),
+                "native voice actor authority denied"
+            );
+            Ok(())
+        })?;
+        ensure!(
+            !lease.media_claimed.swap(true, Ordering::AcqRel),
+            "native voice lease already claimed"
+        );
+        ensure!(
+            !lease.cancellation().is_cancelled() && Instant::now() < lease.deadline(),
+            "native voice lease revoked"
+        );
+        Ok(())
+    }
+
     pub async fn stop_native_call(&self, authority: NativeCallAuthority) -> Result<()> {
         let mut guard = StopOnDrop::new(self.worker.stop.clone());
         let result = self
