@@ -33,6 +33,16 @@ fn wall() -> u64 {
         .unwrap()
         .as_secs()
 }
+async fn wait_for_next_native_date(cutoff: u64) {
+    // Native Telegram dates resolve to seconds; never manufacture a future message.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while wall() <= cutoff {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
 impl AccountFixture {
     async fn open(db: &std::path::Path) -> Self {
         let (channel, mut outbound) = TelegramAccountChannel::open(
@@ -111,11 +121,7 @@ impl AccountFixture {
             .grant_native_chat_consent(ticket)
             .await
             .unwrap();
-        let cutoff = wall();
-        // The native date has seconds resolution. Never manufacture a future message.
-        while wall() <= cutoff {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        wait_for_next_native_date(wall()).await;
     }
     async fn candidate(&self, key: u64, body: &str) -> anyhow::Result<ChannelMessage> {
         let now = wall();
@@ -873,13 +879,16 @@ async fn registered_native_voice_route_admits_one_exact_actor_lease_and_dispatch
         .unwrap()
         .unwrap();
     f.channel.revoke_native_voice_consent().await.unwrap();
+    let voice_revoked_at = wall();
     assert!(second.cancellation().is_cancelled());
     assert!(!voice.broker().admit_inbound(&stale).await.unwrap());
     endpoint2.close();
     call2.await.unwrap().unwrap();
     assert!(replies2.try_recv().is_err());
-    // Voice revocation and its receipt do not affect the ordinary private
-    // text route; its existing independent chat grant continues to work.
+    // Voice revocation retires the shared receive authority, advancing the
+    // native date floor. Chat remains granted, without requesting a new grant.
+    // A new message must actually arrive after that floor.
+    wait_for_next_native_date(voice_revoked_at).await;
     let ordinary = f
         .candidate(101, "ordinary text remains available")
         .await
