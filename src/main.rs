@@ -17846,7 +17846,8 @@ async fn run_sop_maintenance_tick(
         Some(Ok(actions)) => {
             for action in actions {
                 if let Some(audit) = audit {
-                    let run_id = zeroclaw_runtime::sop::dispatch::extract_run_id_from_action(&action);
+                    let run_id =
+                        zeroclaw_runtime::sop::dispatch::extract_run_id_from_action(&action);
                     let run = engine.lock().ok().and_then(|e| e.get_run(run_id).cloned());
                     if let Some(run) = run {
                         zeroclaw_runtime::sop::dispatch::audit_initial_run(audit, &run).await;
@@ -23631,7 +23632,13 @@ mod tests {
             SopEngine, SopRunStatus, SopTrigger, queue::WebhookAcceptance, store::SqliteRunStore,
         };
         let mut harness = cron_sop_harness(Some(CRON_SOP_AGENT)).await;
-        let mut sop = harness.engine.lock().unwrap().get_sop("cron-sop").unwrap().clone();
+        let mut sop = harness
+            .engine
+            .lock()
+            .unwrap()
+            .get_sop("cron-sop")
+            .unwrap()
+            .clone();
         sop.triggers = vec![SopTrigger::Webhook {
             path: "/sop/deploy".into(),
         }];
@@ -23639,9 +23646,8 @@ mod tests {
         harness.config.gateway.require_pairing = false;
         harness.config.gateway.webhook_secret = Some("test-secret".into());
         let binding = zeroclaw_runtime::sop::queue::webhook_authority_hash("test-secret");
-        let store = Arc::new(
-            SqliteRunStore::open(&harness._tmp.path().join("queued-runs.db")).unwrap(),
-        );
+        let store =
+            Arc::new(SqliteRunStore::open(&harness._tmp.path().join("queued-runs.db")).unwrap());
         let mut engine = SopEngine::new(harness.config.sop.clone()).with_store(store);
         engine.set_sops_for_test(vec![sop]);
         let WebhookAcceptance::Accepted(receipt) = engine
@@ -23650,8 +23656,15 @@ mod tests {
         else {
             panic!("expected durable admission")
         };
-        harness.engine = Arc::new(Mutex::new(engine));
-        assert!(harness.audit.get_run(&receipt.run_id).await.unwrap().is_none());
+        harness.engine = Arc::new(std::sync::Mutex::new(engine));
+        assert!(
+            harness
+                .audit
+                .get_run(&receipt.run_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let mut last_cron_check = chrono::Utc::now();
         run_sop_maintenance_tick(
             &harness.config,
@@ -23673,7 +23686,12 @@ mod tests {
             driver.await.unwrap();
         }
         harness.drivers = SopDriverSet::default();
-        let audited = harness.audit.get_run(&receipt.run_id).await.unwrap().unwrap();
+        let audited = harness
+            .audit
+            .get_run(&receipt.run_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(audited.status, SopRunStatus::Completed);
         assert_eq!(audited.step_results.len(), 1);
         run_sop_maintenance_tick(
@@ -23688,7 +23706,12 @@ mod tests {
         .expect("second maintenance tick should complete");
         assert!(harness.drivers.lock().unwrap().is_empty());
         assert_eq!(
-            harness.engine.lock().unwrap().finished_runs(Some("cron-sop")).len(),
+            harness
+                .engine
+                .lock()
+                .unwrap()
+                .finished_runs(Some("cron-sop"))
+                .len(),
             1
         );
     }

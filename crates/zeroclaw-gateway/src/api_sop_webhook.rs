@@ -189,9 +189,7 @@ fn dispatch_queued_webhook(
     headers: &HeaderMap,
     auth: super::WebhookAuthVerdict,
 ) -> WebhookJsonResponse {
-    use zeroclaw_runtime::sop::queue::{
-        WebhookAcceptance, webhook_authority_hash,
-    };
+    use zeroclaw_runtime::sop::queue::{WebhookAcceptance, webhook_authority_hash};
     let (Some(engine), Some(_audit), Some(_drivers)) = (
         &state.sop_engine,
         &state.sop_audit,

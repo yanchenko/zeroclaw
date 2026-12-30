@@ -2638,9 +2638,10 @@ impl SopEngine {
             return Ok(None);
         };
         // Reject revoked custody even while execution slots are occupied.
-        let current_binding = self.execution_capability.as_ref().map(|c| {
-            super::queue::configured_webhook_authority(&c.config_handle().read())
-        });
+        let current_binding = self
+            .execution_capability
+            .as_ref()
+            .map(|c| super::queue::configured_webhook_authority(&c.config_handle().read()));
         let current = match &current_binding {
             Some(binding) => binding.as_deref(),
             None => current_authority_hash,
@@ -9860,9 +9861,8 @@ mod tests {
             ..SopConfig::default()
         };
         let auth = webhook_authority_hash("test-secret");
-        let mut accepting =
-            engine_with_config_sops(config.clone(), vec![sop.clone()])
-                .with_store(Arc::new(SqliteRunStore::open(&db).unwrap()));
+        let mut accepting = engine_with_config_sops(config.clone(), vec![sop.clone()])
+            .with_store(Arc::new(SqliteRunStore::open(&db).unwrap()));
         let WebhookAcceptance::Accepted(receipt) = accepting
             .enqueue_webhook("/sop/queued", Some("{}"), "one", &auth)
             .unwrap()
@@ -9876,7 +9876,12 @@ mod tests {
         let actions = rebuilt.drain_queued_webhooks(Some(&auth)).unwrap();
         assert_eq!(actions.len(), 1);
         assert_eq!(extract_run_id(&actions[0]), receipt.run_id);
-        assert!(rebuilt.drain_queued_webhooks(Some(&auth)).unwrap().is_empty());
+        assert!(
+            rebuilt
+                .drain_queued_webhooks(Some(&auth))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

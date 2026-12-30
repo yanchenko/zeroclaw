@@ -155,17 +155,23 @@ key for each distinct delivery and repeat the same key for a retry:
 - `400` or `422`: invalid input, unsupported queue policy or authentication
   mode, or content rejected by the input safety screen.
 
-A queued run holds no execution claim. The daemon drains eligible entries
+A queued run holds no execution claim. The HTTP handler records custody only;
+the daemon drains eligible entries on its existing maintenance interval,
 through the normal driver under the existing concurrency limits. Run
 inspection and cancellation use the canonical SOP run ID; waiting-for-
-approval remains a separate state. Changed definitions or revoked webhook
-credentials are refused at dequeue. Already executing work whose outcome is
+approval remains a separate state. This slice exposes the queue state in the
+run API and CLI; localized Web/TUI queue presentation is a separate change. Changed
+definitions or revoked webhook credentials are refused at dequeue. Already executing work whose outcome is
 uncertain after restart is not blindly replayed; it is reported failed.
 
 To stop admitting new queued requests, set `max_queued_runs = 0`. Keep the
 same `runs.db`, SOP subsystem, and maintenance tick active while draining
-or cancelling existing accepted work. Retained receipts remain replayable
-with unchanged authentication, including after admission is disabled.
+or cancelling existing accepted work. If maintenance is disabled, accepted
+work remains stored but does not advance until maintenance resumes. Retained
+receipts remain replayable with unchanged authentication, including after new
+admission is disabled. If the configured persistent store cannot be opened,
+keyed SOP webhook receipt lookup fails closed instead of falling through to
+legacy execution.
 Receipt retention includes the retained run history and a bounded window of
 4,096 pruned-run receipts. A retry after receipt eviction is a new attempt.
 
