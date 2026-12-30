@@ -2,7 +2,7 @@
 use super::call_wire::{
     self, CallHeader, CallHeaderEnvelope, ReadyEnvelope, SignalEnvelope, SignalHeader, VoiceReady,
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -25,6 +25,15 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const EARLY_SIGNALS: usize = 8;
 
+fn report_stop(reason: &'static str) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_attrs(serde_json::json!({"reason": reason})),
+        "Telegram voice stopped"
+    );
+}
+
 /// Trusted native media endpoint factory. It receives negotiated material
 /// only after an exact accepted lease and successful TDLib handshake.
 /// The implementation must own the real media engine on this thread and
@@ -36,6 +45,7 @@ type OpenEngine =
 /// latter is advisory and never substitutes for the actor's call authority.
 pub struct VoiceEngineFactory {
     ready: Box<dyn Fn() -> bool + Send>,
+    offer_ready: Option<Box<dyn Fn() -> bool + Send>>,
     open: OpenEngine,
 }
 impl VoiceEngineFactory {
@@ -46,8 +56,22 @@ impl VoiceEngineFactory {
     {
         Self {
             ready: Box::new(ready),
+            offer_ready: None,
             open: Box::new(open),
         }
+    }
+
+    #[cfg(feature = "gpt-subscription-rtc")]
+    pub(super) fn with_offer_readiness<R>(mut self, ready: R) -> Self
+    where
+        R: Fn() -> bool + Send + 'static,
+    {
+        self.offer_ready = Some(Box::new(ready));
+        self
+    }
+
+    fn is_offer_ready(&self) -> bool {
+        self.is_ready() && self.offer_ready.as_ref().is_none_or(|ready| ready())
     }
 
     fn is_ready(&self) -> bool {
@@ -55,7 +79,7 @@ impl VoiceEngineFactory {
     }
 
     fn open(&mut self, ready: VoiceReady, lease: &NativeCallLease) -> Result<Box<dyn VoiceEngine>> {
-        ensure!(self.is_ready(), "native voice dispatcher unavailable");
+        ensure!(self.is_offer_ready(), "native voice dispatcher unavailable");
         (self.open)(ready, lease)
     }
 }
@@ -166,7 +190,7 @@ impl VoiceTransport {
         self.active.is_some() || self.creating.is_some() || self.closing.is_some()
     }
     pub(super) fn wants_offer(&self) -> bool {
-        !self.sealed && !self.occupied()
+        !self.sealed && !self.occupied() && self.factory.is_offer_ready()
     }
     pub(super) fn poll_interval_ms(&self) -> u16 {
         if self.occupied() { 2 } else { 50 }
@@ -180,7 +204,7 @@ impl VoiceTransport {
         let creation = self
             .creating
             .as_ref()
-            .ok_or_else(|| anyhow!("outgoing creation absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("outgoing creation absent"))?;
         ensure!(
             creation.pending.is_none()
                 && creation.local_id == Some(header.id)
@@ -193,7 +217,7 @@ impl VoiceTransport {
             &creation.lease,
             header
                 .owner_id()
-                .ok_or_else(|| anyhow!("outgoing peer absent"))?,
+                .ok_or_else(|| anyhow::Error::msg("outgoing peer absent"))?,
             header.id,
             header.unique_id.0,
             creation.deadline,
@@ -201,7 +225,7 @@ impl VoiceTransport {
         let creation = self
             .creating
             .take()
-            .ok_or_else(|| anyhow!("outgoing creation absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("outgoing creation absent"))?;
         self.active = Some(ActiveCall {
             client: creation.client,
             identity: creation.identity,
@@ -390,22 +414,22 @@ impl VoiceTransport {
                 .is_some_and(|c| c.pending.as_ref().is_some_and(|p| reply.matches(p)))
     }
     pub(super) fn reply(&mut self, reply: ProjectedReply<'_>) -> Option<CallEvent> {
-        if let Some(creation) = self.creating.as_mut() {
-            if creation.pending.as_ref().is_some_and(|p| reply.matches(p)) {
-                let key = creation.pending.take()?;
-                let Ok(TdCallId::CallId { id }) = reply.decode(&key) else {
-                    return Some(CallEvent::Invalid);
-                };
-                if id <= 0 {
-                    return Some(CallEvent::Invalid);
-                }
-                creation.local_id = Some(id);
-                return match creation.early.take_for(id) {
-                    Ok(Some(header)) => Some(CallEvent::OutgoingMetadata(header)),
-                    Ok(None) => None,
-                    Err(_) => Some(CallEvent::Invalid),
-                };
+        if let Some(creation) = self.creating.as_mut()
+            && creation.pending.as_ref().is_some_and(|p| reply.matches(p))
+        {
+            let key = creation.pending.take()?;
+            let Ok(TdCallId::CallId { id }) = reply.decode(&key) else {
+                return Some(CallEvent::Invalid);
+            };
+            if id <= 0 {
+                return Some(CallEvent::Invalid);
             }
+            creation.local_id = Some(id);
+            return match creation.early.take_for(id) {
+                Ok(Some(header)) => Some(CallEvent::OutgoingMetadata(header)),
+                Ok(None) => None,
+                Err(_) => Some(CallEvent::Invalid),
+            };
         }
         if let Some(active) = self.active.as_mut() {
             if active.accept.as_ref().is_some_and(|p| reply.matches(p)) {
@@ -425,14 +449,14 @@ impl VoiceTransport {
                 return Some(CallEvent::Invalid);
             }
         }
-        if let Some(closing) = self.closing.as_mut() {
-            if closing.pending.as_ref().is_some_and(|p| reply.matches(p)) {
-                let key = closing.pending.take()?;
-                if matches!(reply.decode(&key), Ok(TdOk::Ok)) {
-                    closing.ack = true;
-                } else {
-                    self.sealed = true;
-                }
+        if let Some(closing) = self.closing.as_mut()
+            && closing.pending.as_ref().is_some_and(|p| reply.matches(p))
+        {
+            let key = closing.pending.take()?;
+            if matches!(reply.decode(&key), Ok(TdOk::Ok)) {
+                closing.ack = true;
+            } else {
+                self.sealed = true;
             }
         }
         None
@@ -454,7 +478,7 @@ impl VoiceTransport {
                         observed,
                         header
                             .owner_id()
-                            .ok_or_else(|| anyhow!("account call peer invalid"))?,
+                            .ok_or_else(|| anyhow::Error::msg("account call peer invalid"))?,
                         header.id,
                         header.unique_id.0,
                     ),
@@ -507,9 +531,18 @@ impl VoiceTransport {
                     self.stop(native, channel, runtime, false)?;
                 }
             }
-            CallEvent::Terminal => self.stop(native, channel, runtime, true)?,
-            CallEvent::HangingUp => self.hanging_up(native, channel, runtime)?,
-            CallEvent::Invalid => self.stop(native, channel, runtime, false)?,
+            CallEvent::Terminal => {
+                report_stop("native_terminal");
+                self.stop(native, channel, runtime, true)?;
+            }
+            CallEvent::HangingUp => {
+                report_stop("native_hanging_up");
+                self.hanging_up(native, channel, runtime)?;
+            }
+            CallEvent::Invalid => {
+                report_stop("native_event_invalid");
+                self.stop(native, channel, runtime, false)?;
+            }
         }
         Ok(())
     }
@@ -541,7 +574,7 @@ impl VoiceTransport {
         if let Some((client, call_id, unique_id, outgoing)) = target {
             let deadline = Instant::now()
                 .checked_add(CLOSE_TIMEOUT)
-                .ok_or_else(|| anyhow!("call close deadline overflow"))?;
+                .ok_or_else(|| anyhow::Error::msg("call close deadline overflow"))?;
             self.closing = Some(Closing {
                 client,
                 call_id,
@@ -568,7 +601,7 @@ impl VoiceTransport {
             return Ok(());
         };
         if Instant::now() >= lease.deadline()
-            || !self.factory.is_ready()
+            || !self.factory.is_offer_ready()
             || runtime
                 .block_on(channel.check_native_call(identity, lease.authority()))
                 .is_err()
@@ -578,14 +611,14 @@ impl VoiceTransport {
         }
         let deadline = Instant::now()
             .checked_add(HANDSHAKE_TIMEOUT)
-            .ok_or_else(|| anyhow!("outgoing call deadline overflow"))?
+            .ok_or_else(|| anyhow::Error::msg("outgoing call deadline overflow"))?
             .min(lease.deadline());
         let request = CreateCall {
             user_id: super::id(lease.peer_id())?,
             protocol: Some(Box::new(call_wire::protocol())),
             is_video: false,
         };
-        if !self.factory.is_ready() || lease.cancellation().is_cancelled() {
+        if !self.factory.is_offer_ready() || lease.cancellation().is_cancelled() {
             let _ = runtime.block_on(channel.stop_native_call(lease.authority()));
             return Ok(());
         }
@@ -626,7 +659,7 @@ impl VoiceTransport {
             return Ok(());
         }
         if self.active.is_none() {
-            if !idle {
+            if !idle || !self.factory.is_offer_ready() {
                 return Ok(());
             }
             let Some(identity) = identity else {
@@ -636,6 +669,7 @@ impl VoiceTransport {
                 return self.start_outgoing(native, client, identity, channel, runtime);
             };
             if Instant::now() >= lease.deadline()
+                || !self.factory.is_offer_ready()
                 || runtime
                     .block_on(channel.check_native_call(identity, lease.authority()))
                     .is_err()
@@ -645,7 +679,11 @@ impl VoiceTransport {
             }
             let deadline = Instant::now()
                 .checked_add(HANDSHAKE_TIMEOUT)
-                .ok_or_else(|| anyhow!("call deadline overflow"))?;
+                .ok_or_else(|| anyhow::Error::msg("call deadline overflow"))?;
+            if !self.factory.is_offer_ready() || lease.cancellation().is_cancelled() {
+                let _ = runtime.block_on(channel.stop_native_call(lease.authority()));
+                return Ok(());
+            }
             let pending = match native.send(
                 client,
                 &AcceptCall {
@@ -683,26 +721,61 @@ impl VoiceTransport {
             .block_on(channel.check_native_call(active.identity, active.lease.authority()))
             .is_err()
         {
+            report_stop("native_actor_authority");
             return self.stop(native, channel, runtime, false);
         }
-        if active.engine.is_none() && active.accepted {
-            if let Some(ready) = active.ready.take() {
-                match self.factory.open(ready, &active.lease) {
-                    Ok(mut engine) => {
-                        while let Some(bytes) = active.early.pop_front() {
-                            if engine.receive_signaling(&bytes).is_err() {
-                                let _ = engine.stop();
-                                return self.stop(native, channel, runtime, false);
-                            }
+        if active.engine.is_none()
+            && active.accepted
+            && let Some(ready) = active.ready.take()
+        {
+            match self.factory.open(ready, &active.lease) {
+                Ok(mut engine) => {
+                    while let Some(bytes) = active.early.pop_front() {
+                        if engine.receive_signaling(&bytes).is_err() {
+                            let _ = engine.stop();
+                            return self.stop(native, channel, runtime, false);
                         }
-                        active.engine = Some(engine);
                     }
-                    Err(_) => return self.stop(native, channel, runtime, false),
+                    active.engine = Some(engine);
                 }
+                Err(_) => return self.stop(native, channel, runtime, false),
             }
         }
         if let Some(engine) = active.engine.as_mut() {
-            if engine.is_closed() || engine.tick().is_err() {
+            if engine.is_closed() {
+                report_stop("native_engine_closed");
+                return self.stop(native, channel, runtime, false);
+            }
+            if let Err(error) = engine.tick() {
+                // Emit only known fixed messages, never raw native errors.
+                let reason = match error.to_string().as_str() {
+                    "native voice cadence overrun" => "cadence_overrun",
+                    "native voice failed" => "native_failed",
+                    "native voice closed state" => "native_closed",
+                    "native voice initial connect timeout" => "native_initial_connect_timeout",
+                    "native voice reconnecting after establishment" => {
+                        "native_reconnecting_after_established"
+                    }
+                    "native voice waiting after establishment" => {
+                        "native_waiting_after_established"
+                    }
+                    "native voice closed" => "media_closed",
+                    "native voice playback epoch changed" => "playback_epoch_changed",
+                    "native playback fence retired or lost" => "playback_fence_lost",
+                    "native capture freshness invalid" => "capture_freshness",
+                    "native capture sequence invalid" => "capture_sequence_invalid",
+                    "native playback acceptance sequence invalid" => {
+                        "playback_acceptance_sequence_invalid"
+                    }
+                    "native playback consumption sequence invalid" => {
+                        "playback_consumption_sequence_invalid"
+                    }
+                    "native playback fence absent" => "playback_fence_absent",
+                    "overlapping native playback fences" => "overlapping_playback_fences",
+                    "owned speech media closed" => "owned_media_closed",
+                    _ => "native_tick_failed",
+                };
+                report_stop(reason);
                 return self.stop(native, channel, runtime, false);
             }
             if active.signaling.is_none() {
@@ -755,27 +828,39 @@ impl VoiceTransport {
         }) {
             self.stop(native, channel, runtime, false)?;
         }
-        if self.active.as_ref().is_some_and(|a| {
-            a.lease.cancellation().is_cancelled()
-                || a.engine.as_ref().is_some_and(|engine| engine.is_closed())
-                || a.signaling_deadline
-                    .is_some_and(|deadline| Instant::now() >= deadline)
-                || (a.engine.is_none() && Instant::now() >= a.deadline)
-        }) {
+        let active_stop = self.active.as_ref().and_then(|a| {
+            if a.lease.cancellation().is_cancelled() {
+                Some("lease_revoked")
+            } else if !self.factory.is_ready() {
+                Some("dispatcher_unavailable")
+            } else if a.engine.as_ref().is_some_and(|engine| engine.is_closed()) {
+                Some("engine_closed")
+            } else if a
+                .signaling_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                Some("signaling_deadline")
+            } else if a.engine.is_none() && Instant::now() >= a.deadline {
+                Some("native_ready_deadline")
+            } else {
+                None
+            }
+        });
+        if let Some(reason) = active_stop {
+            report_stop(reason);
             self.stop(native, channel, runtime, false)?;
         }
         if self
             .closing
             .as_ref()
             .is_some_and(|c| c.ack && c.terminal || Instant::now() >= c.deadline)
+            && let Some(mut closing) = self.closing.take()
         {
-            if let Some(mut closing) = self.closing.take() {
-                if let Some(pending) = closing.pending.take() {
-                    native.retire(pending);
-                }
-                if !(closing.ack && closing.terminal) {
-                    self.sealed = true;
-                }
+            if let Some(pending) = closing.pending.take() {
+                native.retire(pending);
+            }
+            if !(closing.ack && closing.terminal) {
+                self.sealed = true;
             }
         }
         Ok(())
@@ -822,10 +907,10 @@ impl VoiceTransport {
                 call.lease.outgoing(),
             )?;
         }
-        if let Some(mut engine) = call.engine.take() {
-            if engine.stop().is_err() {
-                self.sealed = true;
-            }
+        if let Some(mut engine) = call.engine.take()
+            && engine.stop().is_err()
+        {
+            self.sealed = true;
         }
         Ok(())
     }
@@ -840,7 +925,7 @@ impl VoiceTransport {
     ) -> Result<()> {
         let deadline = Instant::now()
             .checked_add(CLOSE_TIMEOUT)
-            .ok_or_else(|| anyhow!("call close deadline overflow"))?;
+            .ok_or_else(|| anyhow::Error::msg("call close deadline overflow"))?;
         match native.send(
             client,
             &DiscardCall {
@@ -876,10 +961,10 @@ impl VoiceTransport {
         runtime: &Handle,
     ) {
         let _ = self.stop(native, channel, runtime, false);
-        if let Some(mut closing) = self.closing.take() {
-            if let Some(pending) = closing.pending.take() {
-                native.retire(pending);
-            }
+        if let Some(mut closing) = self.closing.take()
+            && let Some(pending) = closing.pending.take()
+        {
+            native.retire(pending);
         }
         self.sealed = true;
     }
@@ -887,6 +972,35 @@ impl VoiceTransport {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "gpt-subscription-rtc")]
+    #[test]
+    fn one_shot_factory_consumption_preserves_active_readiness() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let listener = Arc::new(AtomicBool::new(true));
+        let unspent = Arc::new(AtomicBool::new(true));
+        let mut factory = VoiceEngineFactory::new(
+            {
+                let listener = listener.clone();
+                move || listener.load(Ordering::Acquire)
+            },
+            |_, _| unreachable!("readiness test never opens a native engine"),
+        );
+        assert!(factory.is_offer_ready() && factory.is_ready());
+        factory = factory.with_offer_readiness({
+            let unspent = unspent.clone();
+            move || unspent.load(Ordering::Acquire)
+        });
+        assert!(factory.is_offer_ready() && factory.is_ready());
+        unspent.store(false, Ordering::Release);
+        assert!(!factory.is_offer_ready());
+        assert!(factory.is_ready());
+        listener.store(false, Ordering::Release);
+        assert!(!factory.is_offer_ready() && !factory.is_ready());
+    }
+
     use super::*;
 
     fn outgoing_header(local: i32, unique: i64, state: &str) -> CallHeader {

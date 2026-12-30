@@ -103,6 +103,10 @@ impl NativeCallLease {
     pub fn authority(&self) -> NativeCallAuthority {
         NativeCallAuthority(self.lease.token())
     }
+    /// Provider correlation derives only from the exact actor-owned call generation.
+    pub fn generation(&self) -> u64 {
+        self.lease.generation()
+    }
     pub fn cancellation(&self) -> CancellationToken {
         self.lease.cancellation()
     }

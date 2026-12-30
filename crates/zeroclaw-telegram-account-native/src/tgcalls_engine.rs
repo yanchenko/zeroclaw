@@ -1,15 +1,34 @@
 //! Explicit local tgcalls adapter. No native shim download or default link.
 use super::{VoiceEngine, VoiceEngineFactory, VoiceReady, call_wire::VOICE_VERSION};
 use anyhow::{Result, ensure};
-use std::time::{Duration, Instant};
+use std::{
+    num::NonZeroU64,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tgcalls_native::{Call, Config, PcmFrame, RtcServer, State};
 use tokio_util::sync::CancellationToken;
-use zeroclaw_channels::telegram_account::NativeCallLease;
+use zeroclaw_channels::{
+    speech_to_speech::{
+        SpeechToSpeechChannel, build_broker_setup,
+        media::{
+            VoiceFlowMeter, admitted_call_media,
+            pcm48k::{CaptureDisposition, NativePlayback48k, Pcm48kBridge, PlaybackConsumption},
+        },
+        resolve_persona,
+    },
+    telegram_account::NativeCallLease,
+};
+use zeroclaw_config::schema::SpeechToSpeechConfig;
+use zeroclaw_gemini_live::session::{ClientConfig, Session};
 
 const FRAME: Duration = Duration::from_millis(10);
 const CAPTURE_FRESHNESS: Duration = Duration::from_millis(20);
 // Pinned InstanceV2ReferenceImpl uses a 20s disconnected-state timeout.
 const NATIVE_INITIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+// Local experimental session cap, not a provider-imposed limit.
+const GROK_SESSION_CAP: Duration = Duration::from_secs(15 * 60);
 
 fn media_slot_missed(
     state: State,
@@ -104,11 +123,23 @@ pub trait VoiceMediaPort {
     /// concrete bridge must preserve it through pairing/conversion and check
     /// before enqueuing the corresponding audio into the voice broker.
     fn capture_remote(&mut self, tick: u64, frame: PcmFrame, deadline: Instant) -> Result<()>;
-    /// None means no provider frame; native recorder supplies idle silence.
-    /// Some all-zero samples still represent a real provider frame.
     fn playback_local(&mut self, tick: u64) -> Result<Option<PcmFrame>>;
+    /// Only an explicitly tracked provider uses the ABI3 receipt path.
+    fn tracked_playback(&self) -> bool {
+        false
+    }
+    fn playback_local_tracked(&mut self, _tick: u64) -> Result<Option<NativePlayback48k>> {
+        anyhow::bail!("tracked native playback unavailable")
+    }
+    fn confirm_playback(&self, _receipt: PlaybackConsumption, _consumed: u64) -> bool {
+        false
+    }
+
     fn playback_epoch(&self) -> Option<u64>;
     fn reset(&mut self);
+    fn reset_capture(&mut self) {
+        self.reset();
+    }
     fn is_closed(&self) -> bool;
     fn close(&mut self);
 }
@@ -158,10 +189,348 @@ where
             tick: 0,
             epoch: None,
             capture_sequence: None,
+            tx_progress: TxProgress::default(),
+            pending_consumption: None,
+            flow: native_flow_meter(),
             stopped: false,
         }))
     })
 }
+/// The transport uses the exact owned speech channel and its existing
+/// supervised dispatcher, not a second agent loop or arbitrary Sender.
+struct RegisteredBrokerPort {
+    bridge: Pcm48kBridge,
+    tracked: bool,
+    flow: VoiceFlowMeter<6>,
+}
+impl RegisteredBrokerPort {
+    fn new(bridge: Pcm48kBridge, tracked: bool) -> Self {
+        Self {
+            bridge,
+            tracked,
+            flow: VoiceFlowMeter::new(
+                "native_capture_bridge",
+                [
+                    "input_10ms_frames",
+                    "input_signal_frames",
+                    "buffered_halves",
+                    "submitted_20ms_pairs",
+                    "dropped",
+                    "closed",
+                ],
+            ),
+        }
+    }
+}
+impl VoiceMediaPort for RegisteredBrokerPort {
+    fn capture_remote(&mut self, tick: u64, frame: PcmFrame, deadline: Instant) -> Result<()> {
+        self.flow.pcm(0, 1, &frame);
+        let disposition = self.bridge.capture_remote(tick, frame, deadline);
+        self.flow.inc(match disposition {
+            CaptureDisposition::Buffered => 2,
+            CaptureDisposition::Submitted => 3,
+            CaptureDisposition::Dropped => 4,
+            CaptureDisposition::Closed => 5,
+        });
+        match disposition {
+            CaptureDisposition::Closed => anyhow::bail!("owned speech media closed"),
+            // A stale/full capture is dropped, never retried or restamped.
+            CaptureDisposition::Buffered
+            | CaptureDisposition::Submitted
+            | CaptureDisposition::Dropped => Ok(()),
+        }
+    }
+    fn playback_local(&mut self, tick: u64) -> Result<Option<PcmFrame>> {
+        let frame = self.bridge.playback_local(tick);
+        Ok(self.bridge.take_current(frame))
+    }
+    fn tracked_playback(&self) -> bool {
+        self.tracked
+    }
+    fn playback_local_tracked(&mut self, tick: u64) -> Result<Option<NativePlayback48k>> {
+        ensure!(self.tracked, "tracked playback required");
+        let frame = self.bridge.playback_local(tick);
+        Ok(self.bridge.take_current_tracked(frame))
+    }
+    fn confirm_playback(&self, receipt: PlaybackConsumption, consumed: u64) -> bool {
+        self.tracked && self.bridge.confirm_consumed(receipt, consumed)
+    }
+    fn playback_epoch(&self) -> Option<u64> {
+        self.bridge.playback_epoch()
+    }
+    fn reset(&mut self) {
+        self.bridge.reset();
+    }
+    fn reset_capture(&mut self) {
+        if self.tracked {
+            self.bridge.reset_capture();
+        } else {
+            self.bridge.reset(); // preserve legacy Gemini discontinuity policy
+        }
+    }
+    fn is_closed(&self) -> bool {
+        self.bridge.is_closed()
+    }
+    fn close(&mut self) {
+        self.bridge.close();
+    }
+}
+
+pub(super) fn registered_gemini_voice(
+    broker: Arc<SpeechToSpeechChannel>,
+    account: Arc<zeroclaw_channels::telegram_account::TelegramAccountChannel>,
+    alias: String,
+    profile: SpeechToSpeechConfig,
+    workspace: PathBuf,
+    runtime: tokio::runtime::Handle,
+) -> VoiceEngineFactory {
+    let readiness = broker.clone();
+    tgcalls_voice_factory(
+        move || {
+            readiness.registered_media_ready()
+                && !zeroclaw_config::schema::websocket_requires_proxy(
+                    "channel.speech_to_speech",
+                    "wss://generativelanguage.googleapis.com/",
+                )
+        },
+        move |lease| -> Result<Box<dyn VoiceMediaPort>> {
+            ensure!(
+                !lease.cancellation().is_cancelled() && broker.registered_media_ready(),
+                "native call or exact owned broker unavailable"
+            );
+            ensure!(
+                !zeroclaw_config::schema::websocket_requires_proxy(
+                    "channel.speech_to_speech",
+                    "wss://generativelanguage.googleapis.com/"
+                ),
+                "native Gemini voice does not support the required proxy"
+            );
+            let persona = resolve_persona(&profile, &workspace)?;
+            let setup = build_broker_setup(&profile, &persona);
+            let config = ClientConfig {
+                model: setup.model,
+                api_key: profile
+                    .api_key
+                    .clone()
+                    .ok_or_else(|| anyhow::Error::msg("Gemini key absent"))?,
+                proxy: None,
+                setup,
+                max_reconnect_attempts: Some(0),
+            };
+            let (endpoint, media) = admitted_call_media(alias.clone(), &lease.cancellation())?;
+            let broker = broker.clone();
+            let account = account.clone();
+            let authority = lease.authority();
+            // Enter only for the task spawn, not for native receive/FFI.
+            // The broker reserves its exact listener before invoking connect,
+            // and dropping media closes the native endpoint on provider error.
+            {
+                let _enter = runtime.enter();
+                let _task = ::zeroclaw_spawn::spawn!(async move {
+                    let _ = broker
+                        .run_registered_native_media_session(
+                            media,
+                            move || Session::connect_once(config),
+                            account,
+                            authority,
+                        )
+                        .await;
+                });
+            }
+            Ok(Box::new(RegisteredBrokerPort::new(
+                Pcm48kBridge::new(endpoint),
+                false,
+            )))
+        },
+    )
+}
+
+/// Only the explicit named subscription profile and the operator's separate
+/// verified-entitlement attestation reach this factory. No API-key fallback.
+pub(super) fn registered_grok_voice(
+    broker: Arc<SpeechToSpeechChannel>,
+    alias: String,
+    profile: SpeechToSpeechConfig,
+    auth: zeroclaw_providers::auth::AuthService,
+    profile_name: String,
+    workspace: PathBuf,
+    runtime: tokio::runtime::Handle,
+) -> VoiceEngineFactory {
+    use zeroclaw_channels::speech_to_speech::grok_subscription_ws::GrokSession;
+    let readiness = broker.clone();
+    tgcalls_voice_factory(
+        move || {
+            readiness.registered_media_ready()
+                && !zeroclaw_config::schema::websocket_requires_proxy(
+                    "channel.speech_to_speech",
+                    "wss://api.grok.com/",
+                )
+        },
+        move |lease| -> Result<Box<dyn VoiceMediaPort>> {
+            ensure!(
+                !lease.cancellation().is_cancelled()
+                    && broker.registered_media_ready()
+                    && lease.generation() != 0,
+                "native call or exact owned broker unavailable"
+            );
+            ensure!(
+                !zeroclaw_config::schema::websocket_requires_proxy(
+                    "channel.speech_to_speech",
+                    "wss://api.grok.com/",
+                ),
+                "native Grok voice does not support required proxy"
+            );
+            let persona = resolve_persona(&profile, &workspace)?;
+            let instructions = build_broker_setup(&profile, &persona).system_instruction;
+            let generation = lease.generation();
+            // The lease deadline is only the original acceptance offer TTL.
+            // Start one fixed active-provider lifetime at exact Ready.
+            let deadline = Instant::now()
+                .checked_add(GROK_SESSION_CAP)
+                .ok_or_else(|| anyhow::Error::msg("native Grok session deadline overflow"))?;
+            let (endpoint, media) = admitted_call_media(alias.clone(), &lease.cancellation())?;
+            let broker = broker.clone();
+            let auth = auth.clone();
+            let profile_name = profile_name.clone();
+            {
+                let _enter = runtime.enter();
+                let _task = ::zeroclaw_spawn::spawn!(async move {
+                    let _ = broker
+                        .run_registered_owned_provider(media, move |stop| async move {
+                            let session = GrokSession::connect_subscription(
+                                &auth,
+                                &profile_name,
+                                generation,
+                                &instructions,
+                                stop,
+                                deadline.into(),
+                            )
+                            .await
+                            .map_err(|_| {
+                                anyhow::Error::msg("Grok subscription voice unavailable")
+                            })?;
+                            session.into_owned(deadline).map_err(|_| {
+                                anyhow::Error::msg("Grok subscription voice unavailable")
+                            })
+                        })
+                        .await;
+                });
+            }
+            Ok(Box::new(RegisteredBrokerPort::new(
+                Pcm48kBridge::new_tracked(endpoint),
+                true,
+            )))
+        },
+    )
+}
+
+/// Exactly one host-authorized SDP exchange, consumed at the first admitted
+/// Ready call. The host supplies the bearer-free transport callback; nothing
+/// here discovers an account or selects another provider.
+#[cfg(feature = "gpt-subscription-rtc")]
+pub(super) fn registered_gpt_subscription_voice<E, F>(
+    broker: Arc<SpeechToSpeechChannel>,
+    alias: String,
+    profile: SpeechToSpeechConfig,
+    workspace: PathBuf,
+    runtime: tokio::runtime::Handle,
+    exchange: E,
+) -> VoiceEngineFactory
+where
+    E: FnOnce(String, String, Option<String>) -> F + Send + 'static,
+    F: std::future::Future<Output = Result<String>> + Send + 'static,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zeroclaw_channels::speech_to_speech::gpt_subscription_rtc::driver;
+    let readiness = broker.clone();
+    let unspent = Arc::new(AtomicBool::new(true));
+    let available = unspent.clone();
+    let mut exchange = Some(exchange);
+    tgcalls_voice_factory(
+        move || readiness.registered_media_ready(),
+        move |lease| -> Result<Box<dyn VoiceMediaPort>> {
+            ensure!(
+                !lease.cancellation().is_cancelled()
+                    && broker.registered_media_ready()
+                    && lease.generation() != 0,
+                "native call or exact owned broker unavailable"
+            );
+            let persona = resolve_persona(&profile, &workspace)?;
+            let instructions = build_broker_setup(&profile, &persona).system_instruction;
+            let voice = profile.voice.clone();
+            let (endpoint, media) = admitted_call_media(alias.clone(), &lease.cancellation())?;
+            // Consume before constructing any provider future. No retry even
+            // if the connection, native engine opening or callback fails.
+            let exchange = exchange
+                .take()
+                .ok_or_else(|| anyhow::Error::msg("external voice exchange spent"))?;
+            unspent.store(false, Ordering::Release);
+            let broker = broker.clone();
+            {
+                let _enter = runtime.enter();
+                let _task = ::zeroclaw_spawn::spawn!(async move {
+                    let _ = broker
+                        .run_registered_owned_provider(media, move |stop| async move {
+                            driver::connect(stop, move |offer| exchange(offer, instructions, voice))
+                                .await
+                                .map_err(|_| {
+                                    anyhow::Error::msg("GPT subscription voice unavailable")
+                                })
+                        })
+                        .await;
+                });
+            }
+            Ok(Box::new(RegisteredBrokerPort::new(
+                Pcm48kBridge::new_tracked(endpoint),
+                true,
+            )))
+        },
+    )
+    .with_offer_readiness(move || available.load(Ordering::Acquire))
+}
+
+// Same physical native call, never shared with another generation.
+#[derive(Default)]
+struct TxProgress {
+    accepted: u64,
+    consumed: u64,
+}
+impl TxProgress {
+    fn accept(&mut self, sequence: u64) -> Result<NonZeroU64> {
+        ensure!(
+            self.accepted.checked_add(1) == Some(sequence),
+            "native playback acceptance sequence invalid"
+        );
+        self.accepted = sequence;
+        NonZeroU64::new(sequence)
+            .ok_or_else(|| anyhow::Error::msg("native playback acceptance sequence invalid"))
+    }
+    fn observe(&mut self, consumed: u64) -> Result<()> {
+        ensure!(
+            self.consumed <= consumed && consumed <= self.accepted,
+            "native playback consumption sequence invalid"
+        );
+        self.consumed = consumed;
+        Ok(())
+    }
+}
+
+fn native_flow_meter() -> VoiceFlowMeter<8> {
+    VoiceFlowMeter::new(
+        "telegram_native",
+        [
+            "capture_10ms_frames",
+            "capture_signal_frames",
+            "capture_expired",
+            "capture_sequence_gaps",
+            "tracked_playback_10ms_enqueued",
+            "tracked_playback_signal_frames",
+            "tracked_native_accepted",
+            "tracked_native_consumed_observed",
+        ],
+    )
+}
+
 struct TgCallsEngine {
     call: Call,
     port: Box<dyn VoiceMediaPort>,
@@ -172,13 +541,16 @@ struct TgCallsEngine {
     tick: u64,
     epoch: Option<u64>,
     capture_sequence: Option<u64>,
+    tx_progress: TxProgress,
+    pending_consumption: Option<(NonZeroU64, PlaybackConsumption)>,
+    flow: VoiceFlowMeter<8>,
     stopped: bool,
 }
 impl TgCallsEngine {
     fn create_call(ready: VoiceReady, lease: &NativeCallLease) -> Result<Call> {
         ensure!(
             !lease.cancellation().is_cancelled(),
-            "native voice lease revoked"
+            "native voice lease closed"
         );
         let servers = ready
             .servers
@@ -205,9 +577,9 @@ impl TgCallsEngine {
         // engine creation. A subsequent revocation cannot recall prior I/O.
         ensure!(
             !lease.cancellation().is_cancelled(),
-            "native voice lease revoked"
+            "native voice lease closed"
         );
-        native_operation("create_call", Call::new(config))
+        Ok(Call::new(config)?)
     }
     fn check(&self) -> Result<()> {
         ensure!(
@@ -217,6 +589,84 @@ impl TgCallsEngine {
         Ok(())
     }
 }
+impl TgCallsEngine {
+    fn tick_tracked(&mut self, epoch: u64) -> Result<()> {
+        self.check()?;
+        let consumed = native_operation("tx_consumed_sequence", self.call.tx_consumed_sequence())?;
+        media_operation("tx_progress_observe", self.tx_progress.observe(consumed))?;
+        self.flow.set(7, consumed);
+        if self
+            .pending_consumption
+            .as_ref()
+            .is_some_and(|(seq, _)| consumed >= seq.get())
+        {
+            self.check()?;
+            if current_playback_epoch(Some(epoch), self.port.playback_epoch())?.is_none() {
+                return Ok(()); // no authority to consume the fence on contention
+            }
+            let (_, receipt) = self
+                .pending_consumption
+                .take()
+                .ok_or_else(|| anyhow::Error::msg("native playback fence absent"))?;
+            ensure!(
+                self.port.confirm_playback(receipt, consumed),
+                "native playback fence retired or lost"
+            );
+        }
+        let Some(frame) = media_operation(
+            "playback_local_tracked",
+            self.port.playback_local_tracked(self.tick),
+        )?
+        else {
+            self.check()?;
+            return Ok(());
+        };
+        self.check()?;
+        if current_playback_epoch(Some(epoch), self.port.playback_epoch())?.is_none() {
+            return Ok(()); // dropping the unoffered frame records provider loss
+        }
+        // The native recorder already returns zeroes on an empty FIFO.
+        // Do not enqueue our guardless idle filler into its independently
+        // paced bounded queue. Real provider silence/fences still require
+        // the exact native receipt and retain their existing error policy.
+        if !frame.needs_native_enqueue() {
+            return Ok(());
+        }
+        // The frame's RAII guard records loss if submission fails. Mark it
+        // only after this exact native call accepts the physical 10 ms slot.
+        let pushed = self.call.push_pcm_tracked(&frame.samples);
+        if matches!(pushed, Err(tgcalls_native::Error::Full)) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(serde_json::json!({
+                        "accepted_frames": self.tx_progress.accepted,
+                        "observed_consumed_frames": self.tx_progress.consumed,
+                        "last_observed_pending": self.tx_progress.accepted - self.tx_progress.consumed,
+                        "provider_or_fence": frame.needs_native_enqueue(),
+                        "consumption_fence": frame.has_consumption_fence()
+                    })),
+                "Telegram native playback queue full"
+            );
+        }
+        let native_sequence = native_operation("push_pcm_tracked", pushed)?;
+        let sequence = media_operation(
+            "tx_progress_accept",
+            self.tx_progress.accept(native_sequence),
+        )?;
+        self.flow.pcm(4, 5, &frame.samples);
+        self.flow.set(6, self.tx_progress.accepted);
+        if let Some(receipt) = frame.mark_enqueued(sequence) {
+            ensure!(
+                self.pending_consumption.is_none(),
+                "overlapping native playback fences"
+            );
+            self.pending_consumption = Some((sequence, receipt));
+        }
+        Ok(())
+    }
+}
+
 impl VoiceEngine for TgCallsEngine {
     fn receive_signaling(&mut self, bytes: &[u8]) -> Result<()> {
         self.check()?;
@@ -278,6 +728,7 @@ impl VoiceEngine for TgCallsEngine {
         if let Some(capture) =
             native_operation("pop_pcm_fresh", self.call.pop_pcm_fresh(CAPTURE_FRESHNESS))?
         {
+            self.flow.pcm(0, 1, &capture.frame);
             ensure!(
                 capture.sequence != 0
                     && self
@@ -290,9 +741,10 @@ impl VoiceEngine for TgCallsEngine {
                 .is_some_and(|previous| previous.checked_add(1) != Some(capture.sequence));
             self.capture_sequence = Some(capture.sequence);
             if discontinuity {
+                self.flow.inc(3);
                 // Native overflow/stale discard gaps cannot be paired as
                 // consecutive source frames by the local resampler.
-                self.port.reset();
+                self.port.reset_capture();
             }
             let deadline = capture_deadline(pop_started, capture.age)?;
             self.check()?;
@@ -302,29 +754,34 @@ impl VoiceEngine for TgCallsEngine {
                     self.port.capture_remote(self.tick, capture.frame, deadline),
                 )?;
             } else {
+                self.flow.inc(2);
                 // Include elapsed FFI and handoff time, never re-stamp at pop.
-                self.port.reset();
+                self.port.reset_capture();
             }
         }
         self.check()?;
         let Some(epoch) = current_playback_epoch(self.epoch, self.port.playback_epoch())? else {
-            self.check()?; // transient contention; no frame or replay
+            // A busy broker queue cannot authorize a frame. Skip this
+            // handoff; the native engine supplies silence on underrun.
+            self.check()?;
             return Ok(());
         };
         self.epoch = Some(epoch);
+        if self.port.tracked_playback() {
+            return self.tick_tracked(epoch);
+        }
         let Some(frame) = media_operation("playback_local", self.port.playback_local(self.tick))?
         else {
             self.check()?;
-            // Native recorder already generates silence on empty FIFO. Do
-            // not enqueue guardless idle filler into its independently
-            // paced bounded queue. A real Some(silent frame) is preserved.
+            // Native recorder already emits underrun silence. Only actual provider frames enter the FIFO.
             return Ok(());
         };
         self.check()?;
-        if current_playback_epoch(Some(epoch), self.port.playback_epoch())?.is_none() {
+        let Some(_) = current_playback_epoch(Some(epoch), self.port.playback_epoch())? else {
+            // Do not replay a rendered frame after temporary contention.
             self.check()?;
-            return Ok(()); // drop unhanded frame, never replay
-        }
+            return Ok(());
+        };
         native_operation("push_pcm", self.call.push_pcm(&frame))?;
         Ok(())
     }
@@ -336,6 +793,7 @@ impl VoiceEngine for TgCallsEngine {
             return Ok(());
         }
         self.stopped = true;
+        drop(self.pending_consumption.take());
         self.port.close();
         // The wrapper clears queues and waits for native completion; it
         // documents that Drop may still wait and cannot guarantee a hard
@@ -405,6 +863,19 @@ mod tests {
                 .to_string(),
             "native voice reconnecting after establishment"
         );
+    }
+
+    #[test]
+    fn native_tx_progress_requires_contiguous_acceptance_and_bounded_consumption() {
+        let mut progress = TxProgress::default();
+        assert!(progress.observe(1).is_err());
+        assert_eq!(progress.accept(1).unwrap().get(), 1);
+        assert!(progress.accept(3).is_err());
+        assert!(progress.observe(0).is_ok());
+        assert_eq!(progress.accept(2).unwrap().get(), 2);
+        progress.observe(2).unwrap();
+        assert!(progress.observe(1).is_err());
+        assert!(progress.observe(3).is_err());
     }
 
     #[test]
