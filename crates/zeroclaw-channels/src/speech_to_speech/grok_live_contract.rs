@@ -409,7 +409,6 @@ impl GrokContract {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::speech_to_speech::gpt_live_contract::{AuthMode, LiveContract};
 
     fn receive(s: &mut GrokContract, value: Value) -> Result<Event> {
         s.receive(&serde_json::to_vec(&value).unwrap())
@@ -462,13 +461,8 @@ mod tests {
     }
 
     #[test]
-    fn grok_broker_setup_and_distinct_gpt_delegation() {
+    fn grok_broker_setup_uses_exact_approved_functions() {
         assert_eq!(MODEL, "grok-voice-3.0");
-        let mut gpt = LiveContract::new(AuthMode::OfflineFixture).unwrap();
-        let cmd = gpt.start("Delegate to the existing agent").unwrap();
-        assert_eq!(cmd["session"]["store"], false);
-        assert_eq!(cmd["session"]["delegation"]["type"], "client");
-        assert!(cmd["session"].get("tools").is_none());
         let mut s = GrokContract::new(1);
         assert!(s.microphone(&vec![0; MIC_BYTES]).is_err());
         let setup = ready(&mut s);

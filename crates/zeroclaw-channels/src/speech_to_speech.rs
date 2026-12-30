@@ -26,11 +26,6 @@ use zeroclaw_gemini_live::session::{
 };
 use zeroclaw_gemini_live::types::{FunctionDecl, Model, SetupConfig};
 
-#[cfg(test)]
-pub(crate) mod gpt_live_call;
-#[cfg(test)]
-mod gpt_live_contract;
-pub mod gpt_live_transport;
 #[cfg(feature = "gpt-subscription-rtc")]
 pub mod gpt_subscription_rtc;
 #[cfg(any(test, feature = "grok-subscription-ws"))]
@@ -46,6 +41,8 @@ use owned_provider::{CaptureWriteOutcome, OwnedVoiceControl, OwnedVoiceEvent, Ow
     feature = "gpt-subscription-rtc"
 ))]
 mod voice_wire_json;
+#[cfg(any(test, feature = "grok-subscription-ws"))]
+mod websocket_upgrade_guard;
 
 /// Build the Gemini Live `SetupConfig` for a broker session.
 ///

@@ -559,3 +559,57 @@ test("an edit made while the Discard all refresh is pending stays staged and is 
   await f.click("Save");
   assert.deepEqual(f.patches, [[{ op: "replace", path: token, value: 650 }]]);
 });
+
+test("speech alias reloads persisted provider metadata and clears a stale language", async (t) => {
+  const prefix = "channels.speech_to_speech.fixture";
+  const backend = `${prefix}.backend`, language = `${prefix}.language`, voice = `${prefix}.voice`;
+  const profile = `${prefix}.grok_live_subscription_profile`;
+  const restores: (() => void)[] = [];
+  for (const [key, value] of Object.entries({window: testWindow, document: new EventTarget(), IS_REACT_ACT_ENVIRONMENT: true})) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, {value, configurable: true});
+    restores.push(() => { if (previous) Object.defineProperty(globalThis,key,previous); else Reflect.deleteProperty(globalThis,key); });
+  }
+  let view: ReactTestRenderer | undefined;
+  t.after(async () => { await act(async () => view?.unmount()); restores.reverse().forEach(restore => restore()); });
+  let savedBackend = "gemini_live", savedLanguage: string | null = "ru-RU", reads = 0;
+  const patches: PatchOp[][] = [];
+  const entry = (path:string, value:string|null, kind:string, type_hint:string, enum_variants?:string[]) => ({path, category:"Speech",value:value ?? "<unset>",populated:value!==null,is_secret:false,kind,type_hint,enum_variants});
+  t.mock.method(globalThis,"fetch",async (input:unknown,init?:RequestInit) => {
+    const url=String(input);
+    if(init?.method==="OPTIONS" || url==="/api/config/schema") return Response.json({});
+    if(url==="/api/config/sections") return Response.json({sections:[]});
+    if(url==="/api/channels") return Response.json([]);
+    if(url===`/api/config/list?prefix=${prefix}`) {
+      reads++;
+      const grok=savedBackend==="grok_live";
+      const entries=[entry(backend,savedBackend,"enum","SpeechBackend",["gemini_live","gpt_live","grok_live"]),entry(`${prefix}.model_kind`,"half_cascade","enum","ModelKind",["native_audio","half_cascade"]),entry(voice,null,grok?"enum":"string","Option<String>",grok?["eve"]:undefined)];
+      if(!grok || savedLanguage!==null) entries.push(entry(language,savedLanguage,"string","Option<String>"));
+      if(grok) entries.push(entry(profile,null,"string","Option<String>"));
+      return Response.json({entries});
+    }
+    assert.equal(url,"/api/config"); assert.equal(init?.method,"PATCH");
+    const ops=JSON.parse(String(init?.body)) as PatchOp[]; patches.push(ops);
+    for(const op of ops) { assert.equal(op.op,"replace"); if(op.path===backend) savedBackend=String(op.value); else if(op.path===language) savedLanguage=op.value===""?null:String(op.value); else assert.fail(`unexpected patch ${op.path}`); }
+    return Response.json({saved:true,results:ops,warnings:[]});
+  });
+  const {default:FieldForm}=await jiti.import<typeof import("./FieldForm.tsx")>("./FieldForm.tsx");
+  const {ConfigDraftProvider}=await jiti.import<typeof import("../../lib/draftStore.tsx")>("../../lib/draftStore.tsx");
+  const ref=createRef<FieldFormHandle>();
+  const show=async(key:string)=>{await act(async()=>{const element=createElement(ConfigDraftProvider,null,createElement(FieldForm,{key,ref,prefix})); if(view)view.update(element);else view=create(element);});await act(flush);};
+  const input=(id:string)=>view!.root.findAllByType("input").find(n=>n.props.id===id);
+  const combo=(id:string)=>view!.root.findAllByType("button").find(n=>n.props.id===id && n.props.role==="combobox");
+  const save=async()=>{await act(async()=>assert.equal(await ref.current?.flushSave(),true));await act(flush);};
+  await show("first"); assert.equal(input(language)?.props.value,"ru-RU"); assert.ok(input(voice)); assert.equal(input(profile),undefined);
+  const before=reads;
+  await act(async()=>combo(backend)!.props.onClick());
+  const option=view!.root.findAllByType("button").find(n=>n.props.role==="option" && n.props["data-idx"]===3); assert.ok(option);
+  await act(async()=>option.props.onClick());
+  assert.equal(reads,before); assert.equal(patches.length,0); assert.equal(input(language)?.props.value,"ru-RU"); assert.ok(input(voice)); assert.equal(input(profile),undefined);
+  await save(); assert.deepEqual(patches[0],[{op:"replace",path:backend,value:"grok_live"}]); assert.ok(reads>before);
+  assert.equal(input(language)?.props.value,"ru-RU"); assert.ok(combo(voice)); assert.ok(input(profile));
+  await show("reopen"); assert.equal(input(language)?.props.value,"ru-RU"); assert.ok(combo(voice));
+  await act(async()=>input(language)!.props.onChange({target:{value:""}})); await save();
+  assert.deepEqual(patches[1],[{op:"replace",path:language,value:""}]); assert.equal(input(language),undefined); assert.ok(combo(voice));
+  await show("reopen-cleared"); assert.equal(input(language),undefined); assert.ok(combo(voice));
+});

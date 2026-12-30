@@ -5,8 +5,8 @@
 //!
 //! https://docs.grok.com/developers/model-capabilities/audio/ephemeral-tokens
 //! https://docs.grok.com/developers/model-capabilities/audio/speech-to-speech
-use super::gpt_live_transport::upgrade_guard::BoundedUpgradeIo;
 use super::grok_live_contract::{Event, Fault, GrokContract};
+use super::websocket_upgrade_guard::BoundedUpgradeIo;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde_json::{Value, json};
@@ -22,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_websockets::{ClientBuilder, Limits, Message, WebSocketStream};
 use zeroclaw_providers::auth::AuthService;
 
+#[cfg(all(test, target_pointer_width = "64"))]
+mod guarded_tls;
 mod owned;
 
 const HOST: &str = "api.grok.com";

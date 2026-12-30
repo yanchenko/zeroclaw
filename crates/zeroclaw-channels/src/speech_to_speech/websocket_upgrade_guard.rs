@@ -1,5 +1,5 @@
-//! Offline bounded HTTP-upgrade guard. No connection, credentials or live
-//! provider data. The WebSocket dependency must independently verify the
+//! Bounded HTTP-upgrade guard used by the Grok WebSocket transport.
+//! The WebSocket dependency must independently verify the
 //! actual nonce-derived Sec-WebSocket-Accept; this guard validates format.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::{

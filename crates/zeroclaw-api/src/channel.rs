@@ -652,6 +652,7 @@ pub enum DeferredMediaKind {
     VoiceNote,
     AudioFile,
     Photo,
+    Document,
 }
 
 /// A native poll to post in a chat.
@@ -1368,12 +1369,14 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         self.send(&SendMessage::new(trimmed, recipient)).await
     }
 
-    /// Signal that the bot is processing a response (e.g. "typing" indicator).
+    /// Send one bounded typing-indicator refresh. The caller owns refresh
+    /// cadence and cancellation; implementations must not start recurring tasks.
     async fn start_typing(&self, _recipient: &str) -> anyhow::Result<()> {
         Ok(())
     }
 
-    /// Stop any active typing indicator.
+    /// Stop the typing indicator if the transport supports explicit cancellation.
+    /// A transport with expiring indicators may implement this as a no-op.
     async fn stop_typing(&self, _recipient: &str) -> anyhow::Result<()> {
         Ok(())
     }
@@ -1436,6 +1439,19 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// bytes in `MediaAttachment::data`.
     fn supports_outbound_attachments(&self) -> bool {
         false
+    }
+
+    /// Recipient- and ingress-receipt-scoped readiness for one attachment on
+    /// the current final reply. Not generic send permission. An opting-in
+    /// adapter must revalidate the exact receipt and deliver the given bytes
+    /// through `send_final` once, never silently drop them or retry an uncertain
+    /// mutation. Existing channels do not gain this capability.
+    async fn final_reply_attachment_readiness(
+        &self,
+        _recipient: &str,
+        _receipt: &str,
+    ) -> ConversationCapabilityReadiness {
+        ConversationCapabilityReadiness::Unsupported
     }
 
     /// Whether this channel identifies external peers by user rather than by a

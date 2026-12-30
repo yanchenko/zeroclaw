@@ -22,6 +22,9 @@ interface Status {
   qr_matrix: string[] | null;
   candidate: { alias: string; agent: string; self_id: number; owner_id: number; owner_chat_id: number } | null;
   chat_allowed: boolean;
+  voice_allowed?: boolean;
+  voice_profiles?: string[];
+  voice_restart_required?: boolean;
   verified_username: string | null;
 }
 const inputClass = 'w-full rounded-[var(--radius-md)] border border-pc-border bg-pc-base px-3 py-2 text-sm text-pc-text';
@@ -45,6 +48,9 @@ export function TelegramAccountOnboarding() {
   const [loginMethod, setLoginMethod] = useState<'qr' | 'phone'>('qr');
   const [promptValue, setPromptValue] = useState('');
   const [allowChat, setAllowChat] = useState(false);
+  const [voiceProfile, setVoiceProfile] = useState('');
+  const [voiceOffer, setVoiceOffer] = useState<string | null>(null);
+  const [voiceReviewed, setVoiceReviewed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
 
@@ -59,7 +65,7 @@ export function TelegramAccountOnboarding() {
       if (err instanceof UnauthorizedError || err instanceof OperatorRequiredError ||
           ((err instanceof HttpError || err instanceof ApiError) && [401, 403].includes(err.status))) {
         setStatus(null); setPreview(null); setApiHash(''); setDbKey('');
-        setPromptValue(''); setTrust(false); setAllowChat(false); setUsername(''); setLoginMethod('qr');
+        setPromptValue(''); setTrust(false); setAllowChat(false); setUsername(''); setLoginMethod('qr'); setVoiceProfile(''); setVoiceOffer(null); setVoiceReviewed(false);
       }
       else setStatus(current => current?.phase === 'qr' ? { ...current, qr_matrix: null } : current);
       // Feature-disabled/open/remote dashboards don't expose the interface.
@@ -88,6 +94,8 @@ export function TelegramAccountOnboarding() {
     return () => { alive = false; };
   }, [available]);
   useEffect(() => { setPromptValue(''); }, [status?.prompt_id]);
+  useEffect(() => { if (!status?.voice_allowed) { setVoiceOffer(null); setVoiceReviewed(false); } }, [status?.voice_allowed]);
+  useEffect(() => { setVoiceProfile(''); }, [status?.setup_id]);
   const action = async (work: () => Promise<unknown>) => {
     setBusy(true);
     setError(false);
@@ -177,7 +185,15 @@ export function TelegramAccountOnboarding() {
             <p>{t('telegram_account.agent')}: {status.candidate.agent}</p>
           </div>
           <label className="flex gap-2 text-sm"><input type="checkbox" checked={allowChat} onChange={e => setAllowChat(e.target.checked)} />{t('telegram_account.remember_chat')}</label>
-          <Button disabled={busy} onClick={() => void action(() => post('/confirm', { setup_id: status.setup_id, allow_chat: allowChat }))}>{t('telegram_account.finish')}</Button>
+          {!!status.voice_profiles?.length && (
+            <label className="block text-sm">{t('telegram_account.voice_profile')}
+              <select className={inputClass} value={voiceProfile} onChange={e => setVoiceProfile(e.target.value)}>
+                <option value="">{t('telegram_account.voice_disabled')}</option>
+                {status.voice_profiles.map(profile => <option key={profile} value={profile}>{profile}</option>)}
+              </select>
+            </label>
+          )}
+          <Button disabled={busy || (!!voiceProfile && !status.voice_profiles?.includes(voiceProfile))} onClick={() => void action(() => post('/confirm', { setup_id: status.setup_id, allow_chat: allowChat, ...(voiceProfile ? { voice_profile: voiceProfile } : {}) }))}>{t('telegram_account.finish')}</Button>
         </div>
       )}
       {status.setup_id && ['connecting', 'login', 'qr', 'confirm_owner'].includes(phase) && (
@@ -187,7 +203,35 @@ export function TelegramAccountOnboarding() {
         <div className="space-y-2">
           <p className="text-sm">{t('telegram_account.owner_id')}: {status.candidate.owner_id} · {t('telegram_account.agent')}: {status.candidate.agent}</p>
           <label className="flex gap-2 text-sm"><input type="checkbox" checked={status.chat_allowed} disabled={busy} onChange={e => { const value = e.target.checked; void action(() => post('/consent', { allow_chat: value })); }} />{t('telegram_account.remember_chat')}</label>
-          <p className="text-xs text-pc-text-muted">{t('telegram_account.voice_later')}</p>
+          {status.voice_allowed ? (
+            <div className="space-y-2 border-t border-pc-border pt-2">
+              <p className="text-sm">{t('telegram_account.voice_enabled')}</p>
+              <div className="flex flex-wrap gap-2">
+                <Button disabled={busy} onClick={() => void action(async () => { setVoiceOffer(null); const reply = await post<{offer_id: string | null}>('/voice-review', {}); setVoiceOffer(reply.offer_id); setVoiceReviewed(true); })}>{t('telegram_account.voice_review')}</Button>
+                <Button variant="ghost" disabled={busy} onClick={() => void action(async () => { setVoiceOffer(null); setVoiceReviewed(false); await post('/voice-revoke', {}); })}>{t('telegram_account.voice_revoke')}</Button>
+              </div>
+              {voiceReviewed && !voiceOffer && <p className="text-xs">{t('telegram_account.voice_no_offer')}</p>}
+              {voiceOffer && <div className="flex gap-2">
+                <Button disabled={busy} onClick={() => { const offer_id = voiceOffer; setVoiceOffer(null); setVoiceReviewed(false); void action(() => post('/voice-decision', {offer_id, accept: true})); }}>{t('telegram_account.voice_accept')}</Button>
+                <Button variant="ghost" disabled={busy} onClick={() => { const offer_id = voiceOffer; setVoiceOffer(null); setVoiceReviewed(false); void action(() => post('/voice-decision', {offer_id, accept: false})); }}>{t('telegram_account.voice_decline')}</Button>
+              </div>}
+            </div>
+          ) : status.voice_restart_required ? (
+            <div className="space-y-2">
+              <p className="text-sm">{t('telegram_account.voice_restart_required')}</p>
+              <Button variant="ghost" disabled={busy} onClick={() => void action(() => post('/voice-revoke', {}))}>{t('telegram_account.voice_revoke')}</Button>
+            </div>
+          ) : status.voice_profiles?.length ? (
+            <div className="space-y-2">
+              <label className="block text-sm">{t('telegram_account.voice_profile')}
+                <select className={inputClass} value={voiceProfile} onChange={e => setVoiceProfile(e.target.value)}>
+                  <option value="">{t('telegram_account.voice_disabled')}</option>
+                  {status.voice_profiles.map(profile => <option key={profile} value={profile}>{profile}</option>)}
+                </select>
+              </label>
+              <Button disabled={busy || !voiceProfile || !status.voice_profiles.includes(voiceProfile)} onClick={() => void action(async () => { await post('/voice-enable', {voice_profile:voiceProfile}); setVoiceProfile(''); })}>{t('telegram_account.voice_enable')}</Button>
+            </div>
+          ) : <p className="text-xs text-pc-text-muted">{t('telegram_account.voice_later')}</p>}
         </div>
       )}
     </Card>

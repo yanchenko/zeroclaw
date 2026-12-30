@@ -40,6 +40,15 @@ impl EnrollmentScope {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct VoiceGrant {
+    pub profile: String,
+    pub config_digest: [u8; 32],
+    #[serde(default)]
+    pub account_binding: Option<[u8; 32]>,
+    pub nonce: String,
+}
+
 /// Intentionally lacks Debug and is never returned from a dashboard handler.
 #[derive(Serialize, Deserialize)]
 pub(super) struct VaultRecord {
@@ -49,6 +58,8 @@ pub(super) struct VaultRecord {
     pub database_key: Vec<u8>,
     pub chat_allowed: bool,
     pub grant_nonce: Option<String>,
+    #[serde(default)]
+    pub voice_grant: Option<VoiceGrant>,
 }
 impl Drop for VaultRecord {
     fn drop(&mut self) {
@@ -164,8 +175,16 @@ fn atomic_private_write(root: &Path, name: &str, data: &[u8]) -> Result<()> {
 
 #[cfg(feature = "web-onboarding")]
 pub(super) fn clear_grant_marker(root: &Path) -> Result<()> {
+    clear_named_grant_marker(root, "chat-grant")
+}
+#[cfg(feature = "web-onboarding")]
+pub(super) fn clear_voice_grant_marker(root: &Path) -> Result<()> {
+    clear_named_grant_marker(root, "voice-grant")
+}
+#[cfg(feature = "web-onboarding")]
+fn clear_named_grant_marker(root: &Path, name: &str) -> Result<()> {
     let root = private_dir(root, false)?;
-    match fs::remove_file(root.join("chat-grant")) {
+    match fs::remove_file(root.join(name)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -201,11 +220,7 @@ impl Drop for PendingCredentials {
 impl Vault {
     pub fn open(config_dir: &Path, state: &Path, alias: &str) -> Result<Self> {
         ensure!(
-            !alias.is_empty()
-                && alias.len() <= 64
-                && alias
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            zeroclaw_config::helpers::validate_alias_key(alias).is_ok(),
             "Telegram alias invalid"
         );
         let root = private_dir(state, false)?;
@@ -360,7 +375,12 @@ impl Vault {
         let Some(nonce) = record.grant_nonce.as_deref() else {
             return false;
         };
-        let marker = self.root.join("chat-grant");
+        self.marker_matches("chat-grant", nonce)
+    }
+
+    #[cfg(feature = "web-onboarding")]
+    fn marker_matches(&self, name: &str, nonce: &str) -> bool {
+        let marker = self.root.join(name);
         let Ok(meta) = fs::symlink_metadata(&marker) else {
             return false;
         };
@@ -417,6 +437,61 @@ impl Vault {
         Ok(())
     }
     #[cfg(feature = "web-onboarding")]
+    pub fn remembered_voice(&self, record: &VaultRecord) -> Option<VoiceGrant> {
+        record
+            .voice_grant
+            .as_ref()
+            .filter(|grant| {
+                grant.account_binding.is_some() && self.marker_matches("voice-grant", &grant.nonce)
+            })
+            .cloned()
+    }
+
+    #[cfg(feature = "web-onboarding")]
+    pub fn remember_voice(&self, record: &mut VaultRecord, grant: VoiceGrant) -> Result<()> {
+        self.remember_voice_with_publish(record, grant, atomic_private_write)
+    }
+
+    #[cfg(feature = "web-onboarding")]
+    fn remember_voice_with_publish(
+        &self,
+        record: &mut VaultRecord,
+        mut grant: VoiceGrant,
+        publish: impl FnOnce(&Path, &str, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if clear_voice_grant_marker(&self.root).is_err() {
+            let _ = self.revoke_voice_record(&record.scope);
+            anyhow::bail!("Telegram remembered voice marker could not be retired");
+        }
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| anyhow::Error::msg("Telegram voice grant nonce unavailable"))?;
+        grant.nonce = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let nonce = grant.nonce.clone();
+        record.voice_grant = Some(grant);
+        self.write(record)?;
+        if publish(&self.root, "voice-grant", nonce.as_bytes()).is_err() {
+            let marker = clear_voice_grant_marker(&self.root);
+            record.voice_grant = None;
+            let protected = self.write(record);
+            ensure!(
+                marker.is_ok() || protected.is_ok(),
+                "Telegram voice grant outcome unknown"
+            );
+            anyhow::bail!("Telegram remembered voice grant publication failed");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "web-onboarding")]
+    pub fn revoke_voice_record(&self, scope: &EnrollmentScope) -> Result<()> {
+        let mut record = self.read()?;
+        ensure!(&record.scope == scope, "Telegram protected scope changed");
+        record.voice_grant = None;
+        self.write(&record)
+    }
+
+    #[cfg(feature = "web-onboarding")]
     pub fn revoke_record(&self, scope: &EnrollmentScope) -> Result<()> {
         let mut record = self.read()?;
         ensure!(&record.scope == scope, "Telegram protected scope changed");
@@ -429,6 +504,26 @@ impl Vault {
 #[cfg(all(test, unix, feature = "web-onboarding"))]
 mod tests {
     use super::*;
+    #[test]
+    fn vault_open_uses_canonical_account_alias_grammar() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let limit = "a".repeat(63);
+        let too_long = "a".repeat(64);
+        for alias in ["local", "local_2", limit.as_str()] {
+            assert!(Vault::open(&root, &root, alias).is_ok());
+        }
+        // An invalid alias must deny before even probing a nonexistent state directory.
+        for alias in ["Bad-Alias", "foo__bar", "_bad", "bad_", too_long.as_str()] {
+            let error = Vault::open(&root, &root.join("nonexistent"), alias)
+                .err()
+                .expect("invalid alias must deny");
+            assert_eq!(error.to_string(), "Telegram alias invalid");
+        }
+    }
+
     #[test]
     fn explicit_file_vault_keeps_database_key_and_grant_out_of_plaintext() {
         use std::os::unix::fs::PermissionsExt;
@@ -457,7 +552,17 @@ mod tests {
             database_key: key.to_vec(),
             chat_allowed: false,
             grant_nonce: None,
+            voice_grant: None,
         };
+        // A pre-voice serialized vault is accepted without creating Voice.
+        let mut legacy = serde_json::to_value(&record).unwrap();
+        legacy.as_object_mut().unwrap().remove("voice_grant");
+        assert!(
+            serde_json::from_value::<VaultRecord>(legacy)
+                .unwrap()
+                .voice_grant
+                .is_none()
+        );
         vault.remember(&mut record).unwrap();
         let encrypted = fs::read_to_string(root.join("web-vault.enc")).unwrap();
         assert!(encrypted.starts_with("enc2:"));
@@ -488,5 +593,41 @@ mod tests {
         assert!(!root.join("chat-grant").exists());
         assert!(!vault.read().unwrap().chat_allowed);
         assert!(!vault.remembered(&vault.read().unwrap()));
+        // Voice uses the same two independent positive halves, separate from Chat.
+        vault.remember(&mut record).unwrap();
+        let grant = || VoiceGrant {
+            profile: "openai-codex:fixture".into(),
+            config_digest: [7; 32],
+            account_binding: Some([8; 32]),
+            nonce: String::new(),
+        };
+        assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
+        vault.remember_voice(&mut record, grant()).unwrap();
+        assert_eq!(
+            vault
+                .remembered_voice(&vault.read().unwrap())
+                .unwrap()
+                .profile,
+            "openai-codex:fixture"
+        );
+        clear_voice_grant_marker(&root).unwrap();
+        assert!(vault.read().unwrap().voice_grant.is_some());
+        assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
+        assert!(vault.remembered(&vault.read().unwrap()));
+        vault.remember_voice(&mut record, grant()).unwrap();
+        vault.revoke_voice_record(&record.scope).unwrap();
+        assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
+        assert!(vault.remembered(&vault.read().unwrap()));
+        let failed =
+            vault.remember_voice_with_publish(&mut record, grant(), |root, name, bytes| {
+                atomic_private_write(root, name, bytes)?;
+                Err(anyhow::Error::msg(
+                    "injected post-rename voice durability failure",
+                ))
+            });
+        assert!(failed.is_err());
+        assert!(!root.join("voice-grant").exists());
+        assert!(vault.read().unwrap().voice_grant.is_none());
+        assert!(vault.remembered(&vault.read().unwrap()));
     }
 }

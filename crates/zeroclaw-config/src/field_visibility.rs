@@ -300,6 +300,22 @@ mod tests {
         assert!(!hidden("project", "api_key"));
         assert!(!hidden("grok", "grok_live_subscription_profile"));
         assert!(!hidden("subscription", "gpt_live_auth"));
+        // The dashboard saves a provider change before refreshing metadata.
+        // A previously populated language must remain editable until cleared.
+        let language = "channels.speech_to_speech.half.language";
+        cfg.set_prop(language, "ru-RU").unwrap();
+        cfg.set_prop("channels.speech_to_speech.half.backend", "grok_live")
+            .unwrap();
+        assert!(!is_excluded(
+            language,
+            &excluded_paths(&cfg, "channels.speech_to_speech")
+        ));
+        assert_eq!(get(&cfg, "half", "language").display_value, "ru-RU");
+        cfg.set_prop(language, "").unwrap();
+        assert!(is_excluded(
+            language,
+            &excluded_paths(&cfg, "channels.speech_to_speech")
+        ));
         let stale = cfg
             .channels
             .speech_to_speech

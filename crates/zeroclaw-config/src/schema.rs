@@ -20357,6 +20357,24 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Behavior)]
     pub photos: bool,
+    /// Accept bounded UTF-8 text documents from the verified owner and
+    /// save them in the selected agent's uploads workspace when its actual
+    /// native file reader and path policy allow it. Default off.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub documents: bool,
+    /// Allow one bounded document to accompany an exact verified owner final
+    /// reply. Requires stream mode Off and peer-group attachment permission.
+    /// Disabled by default; does not permit generic or unsolicited sends.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub outbound_documents: bool,
+    /// Allow a voice-only final reply through the owning agent's configured
+    /// TTS provider. Requires stream mode Off and recipient voice permission.
+    /// Disabled by default; never enables live calls or another TTS provider.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub outbound_voice_notes: bool,
     /// Stable enrollment namespace for durable ingress receipts. Keep unchanged
     /// across restarts; an intentional new enrollment requires separate state.
     #[serde(default)]
@@ -47238,6 +47256,9 @@ access_token = "tok"
                 voice_notes: false,
                 audio_files: false,
                 photos: false,
+                documents: false,
+                outbound_documents: false,
+                outbound_voice_notes: false,
                 account_generation: 1,
                 self_id: 11,
                 owner_id: 42,

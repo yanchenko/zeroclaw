@@ -9318,7 +9318,7 @@ fn scrub_typing_error(error: &anyhow::Error) -> String {
     zeroclaw_runtime::security::scrub(&error.to_string())
 }
 
-fn spawn_scoped_typing_task(
+pub(super) fn spawn_scoped_typing_task(
     channel: Arc<dyn Channel>,
     recipient: String,
     cancellation_token: CancellationToken,
@@ -9334,7 +9334,12 @@ fn spawn_scoped_typing_task(
                 biased;
                 () = stop_signal.cancelled() => break,
                 _ = interval.tick() => {
-                    if let Err(e) = channel.start_typing(&recipient).await {
+                    let result = tokio::select! {
+                        biased;
+                        () = stop_signal.cancelled() => break,
+                        result = channel.start_typing(&recipient) => result,
+                    };
+                    if let Err(e) = result {
                         ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"error": scrub_typing_error(&e)})), "failed to start typing");
                     }
                 }
@@ -9981,6 +9986,8 @@ async fn process_channel_message_with_ingress(
         }
     }
     let mut media_lifetime = None;
+    let mut document_ingress = None;
+    let mut document_lifetime = None;
     if let Some(receipt) = &receipt
         && is_telegram_account_namespace(&msg.channel)
     {
@@ -10003,6 +10010,22 @@ async fn process_channel_message_with_ingress(
             .await
         {
             (Unsupported, None) => {}
+            (Available, Some(DeferredMediaKind::Document)) => {
+                // Document bytes must wait for the actual routed model and
+                // agent file-reader capability, not just ingress admission.
+                if ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
+                    || ctx.sop_engine.is_some()
+                    || ctx.sop_audit.is_some()
+                {
+                    receipt
+                        .control_returned("deferred_document_unavailable")
+                        .await;
+                    return;
+                }
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                document_ingress = Some((receipt.clone(), tx));
+                document_lifetime = Some(rx);
+            }
             (Available, Some(kind)) => {
                 // Installed hooks saw only text/caption; do not send additional
                 // attachment material around a content-filtering policy hook.
@@ -10034,6 +10057,7 @@ async fn process_channel_message_with_ingress(
                             ctx.media_pipeline.describe_images
                                 && ctx.model_provider.supports_vision()
                         }
+                        DeferredMediaKind::Document => false,
                     };
                 if !usable {
                     receipt.control_returned("deferred_media_unavailable").await;
@@ -10116,6 +10140,7 @@ async fn process_channel_message_with_ingress(
                         msg.attachments.push(attachment);
                         media_lifetime = Some(lifetime);
                     }
+                    DeferredMediaKind::Document => return,
                 }
             }
             _ => {
@@ -10132,8 +10157,27 @@ async fn process_channel_message_with_ingress(
         delivery_message_id,
         inbound_content,
         turn_lease,
+        document_ingress,
     );
-    if let Some(lifetime) = media_lifetime {
+    // Documents obtain their lifetime only after the route is resolved.
+    if let Some(rx) = document_lifetime {
+        tokio::pin!(inner);
+        tokio::select! {
+            biased;
+            result = rx => {
+                if let Ok(lifetime) = result {
+                    tokio::select! {
+                        biased;
+                        _ = lifetime.cancelled() => { cancelled.cancel(); inner.await; }
+                        _ = &mut inner => {}
+                    }
+                } else {
+                    inner.await;
+                }
+            }
+            _ = &mut inner => {}
+        }
+    } else if let Some(lifetime) = media_lifetime {
         tokio::pin!(inner);
         tokio::select! {
             biased;
@@ -10180,6 +10224,78 @@ fn channel_media_transcription_manager(
     }
 }
 
+/// Materialize an admitted document into the same workspace substrate used
+/// by existing resource delivery. Only a generated relative hash reference
+/// reaches the provider; neither remote names nor attachment bytes enter the
+/// conversation history.
+#[cfg(feature = "channel-telegram-account")]
+async fn materialize_channel_document(
+    ctx: &ChannelRuntimeContext,
+    receipt: &IngressReceipt,
+    lifetime_tx: tokio::sync::oneshot::Sender<CancellationToken>,
+    cancel: &CancellationToken,
+    authorized: impl Fn() -> bool,
+) -> Option<String> {
+    use zeroclaw_api::channel::{ConversationCapabilityReadiness::Available, DeferredMediaKind};
+    use zeroclaw_tools::embedded_resource::{content_hash_name, persist_content_addressed};
+
+    let workspace = ctx.workspace_dir.canonicalize().ok()?;
+    if ctx.security.workspace_dir.canonicalize().ok()? != workspace {
+        return None;
+    }
+    let (attachment, lifetime) = receipt
+        .channel
+        .materialize_inbound_media(&receipt.message, cancel.clone())
+        .await
+        .ok()?;
+    if cancel.is_cancelled()
+        || lifetime.is_cancelled()
+        || attachment.mime_type.as_deref() != Some("text/plain")
+        || attachment.file_name != "attachment.txt"
+        || receipt
+            .channel
+            .inbound_media_readiness(&receipt.message)
+            .await
+            != (Available, Some(DeferredMediaKind::Document))
+    {
+        return None;
+    }
+    let name = content_hash_name(&attachment.data, "txt");
+    let relative = format!("uploads/{name}");
+    let target = workspace.join(&relative);
+    if !authorized()
+        || !ctx.security.is_resolved_path_readable(&target)
+        || !ctx.security.is_file_read_pattern_allowed(&target)
+        || !ctx.security.is_resolved_path_allowed(&target)
+        || cancel.is_cancelled()
+        || lifetime.is_cancelled()
+    {
+        return None;
+    }
+    // Register the already-existing receipt lifetime before handing private
+    // bytes to the persistent workspace. The outer turn drains cancellation.
+    lifetime_tx.send(lifetime.clone()).ok()?;
+    if cancel.is_cancelled() || lifetime.is_cancelled() {
+        return None;
+    }
+    let path = persist_content_addressed(&workspace, &attachment.data, "txt").ok()?;
+    if path != target || cancel.is_cancelled() || lifetime.is_cancelled() {
+        return None;
+    }
+    Some(format!("[Document: attachment.txt] {relative}"))
+}
+
+#[cfg(not(feature = "channel-telegram-account"))]
+async fn materialize_channel_document(
+    _ctx: &ChannelRuntimeContext,
+    _receipt: &IngressReceipt,
+    _lifetime_tx: tokio::sync::oneshot::Sender<CancellationToken>,
+    _cancel: &CancellationToken,
+    _authorized: impl Fn() -> bool,
+) -> Option<String> {
+    None
+}
+
 async fn process_channel_message_with_delivery_id_inner(
     ctx: Arc<ChannelRuntimeContext>,
     msg: zeroclaw_api::channel::ChannelMessage,
@@ -10187,6 +10303,10 @@ async fn process_channel_message_with_delivery_id_inner(
     delivery_message_id: String,
     inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
+    document_ingress: Option<(
+        IngressReceipt,
+        tokio::sync::oneshot::Sender<CancellationToken>,
+    )>,
 ) {
     if cancellation_token.is_cancelled() {
         return;
@@ -10215,6 +10335,7 @@ async fn process_channel_message_with_delivery_id_inner(
                 delivery_message_id,
                 inbound_content,
                 turn_lease,
+                document_ingress,
             )
             .await;
         }
@@ -11393,6 +11514,10 @@ async fn process_channel_message_body(
     delivery_message_id: String,
     inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
+    document_ingress: Option<(
+        IngressReceipt,
+        tokio::sync::oneshot::Sender<CancellationToken>,
+    )>,
 ) {
     ::zeroclaw_log::record!(
         INFO,
@@ -11780,6 +11905,49 @@ async fn process_channel_message_body(
             return;
         }
     };
+    let document_reference = if let Some((receipt, lifetime_tx)) = document_ingress {
+        // Compute the same exclusions and actual native provider capability
+        // the tool loop uses; text-only tool protocol is not enough for this
+        // initial narrow document capability. Do not retrieve any bytes yet.
+        let native_protocol = active_model_provider
+            .capabilities_for_model(route.model.as_str())
+            .native_tool_calling;
+        let authorized = || {
+            let restriction = channel_tool_restriction(ctx.as_ref(), &msg);
+            let excluded = channel_turn_excluded_tools(ctx.as_ref(), &msg, &restriction);
+            let approved = ctx.approval_manager.for_new_turn();
+            native_protocol
+                && ctx
+                    .tools_registry
+                    .persistent_file_read_available(&excluded, &approved)
+                && ctx.security.is_tool_allowed("file_read")
+                && ctx
+                    .security
+                    .authorize_tool_operation(
+                        zeroclaw_config::policy::ToolOperation::Act,
+                        "telegram document storage",
+                    )
+                    .is_ok()
+                && !cancellation_token.is_cancelled()
+        };
+        if !authorized() {
+            return;
+        }
+        let Some(reference) = materialize_channel_document(
+            ctx.as_ref(),
+            &receipt,
+            lifetime_tx,
+            &cancellation_token,
+            authorized,
+        )
+        .await
+        else {
+            return;
+        };
+        Some(reference)
+    } else {
+        None
+    };
     let history_user_content = msg.content.clone();
     // Autosave must not persist heavy/private inline `data:` image bytes into
     // durable memory. Strip them here (path/markers are preserved) before the
@@ -12137,6 +12305,10 @@ async fn process_channel_message_body(
     // row even when the loop appended user-role rows after it.
     let mut outgoing_user_turn_composed_content: Option<String> = None;
     let mut preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref());
+    if let Some(reference) = document_reference {
+        preamble.push_str(&reference);
+        preamble.push_str("\n\n");
+    }
     if let Some(context) = target_channel
         .as_ref()
         .and_then(|channel| channel.inbound_transient_context(&msg))
@@ -12588,10 +12760,70 @@ async fn process_channel_message_body(
     // Fresh per-turn routing handle, scoped into TURN_ROUTING for the duration of
     // the tool-call loop below. Allocating per turn (rather than clearing a shared
     // handle) keeps concurrent same-agent turns from reading each other's routes.
-    let turn_routing: tools::TurnRoutingHandle =
-        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-
     let sender_voice = sender_prefers_voice(&ctx, &msg);
+    let routing_state = if let Some(channel) = target_channel.as_ref()
+        && channel.requires_individual_ingress()
+        && !use_draft_streaming
+        && !channel.supports_draft_updates()
+        && !ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
+        && sender_voice != Some(true)
+        && !msg.id.is_empty()
+        && msg.merged_message_ids.is_empty()
+        && ctx
+            .channels_by_name
+            .get(&channel_composite)
+            .is_some_and(|exact| Arc::ptr_eq(exact, channel))
+        && channel
+            .final_reply_attachment_readiness(&msg.reply_target, &msg.id)
+            .await
+            == zeroclaw_api::channel::ConversationCapabilityReadiness::Available
+    {
+        // Only an opting-in adapter's exact bound receipt can mint an origin.
+        // Preserve a minimal projection for the existing live restriction
+        // resolver; no inbound content or attachments are retained here.
+        let mut scope = ChannelMessage::new(
+            &msg.id,
+            &msg.sender,
+            &msg.reply_target,
+            "",
+            &msg.channel,
+            msg.timestamp,
+        );
+        scope.channel_alias = msg.channel_alias.clone();
+        let live_ctx = Arc::clone(&ctx);
+        let cancel = cancellation_token.clone();
+        tools::TurnRoutingState::with_final_origin(tools::FinalReplyOrigin::new(
+            channel_composite.clone(),
+            Arc::clone(channel),
+            msg.reply_target.clone(),
+            msg.id.clone(),
+            move || {
+                if cancel.is_cancelled()
+                    || live_ctx
+                        .hooks
+                        .as_ref()
+                        .is_some_and(|hooks| !hooks.is_empty())
+                    || !live_ctx.security.is_tool_allowed("send_via")
+                    || live_ctx
+                        .security
+                        .authorize_tool_operation(
+                            zeroclaw_config::policy::ToolOperation::Act,
+                            "send_via",
+                        )
+                        .is_err()
+                {
+                    return false;
+                }
+                let restriction = channel_tool_restriction(live_ctx.as_ref(), &scope);
+                !channel_turn_excluded_tools(live_ctx.as_ref(), &scope, &restriction)
+                    .iter()
+                    .any(|excluded| excluded.trim().eq_ignore_ascii_case("send_via"))
+            },
+        ))
+    } else {
+        tools::TurnRoutingState::default()
+    };
+    let turn_routing: tools::TurnRoutingHandle = Arc::new(Mutex::new(routing_state));
     let draft_updater = if use_draft_streaming {
         // Partial: accumulate text and edit a single draft message.
         if let (Some(rx), Some(draft_id_ref), Some(channel_ref)) = (
@@ -13356,6 +13588,18 @@ async fn process_channel_message_body(
     // acknowledgement once the turn ends.
     let reaction_succeeded = matches!(&llm_result, LlmExecutionResult::Completed(Ok(_)));
 
+    // Close the staging slot once the loop has returned. Quiet, failed or
+    // cancelled turns explicitly drop owned bytes without any delivery.
+    let staged_attachment = turn_routing
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_final_attachment();
+    let staged_attachment = if matches!(&llm_result, LlmExecutionResult::Completed(Ok(response)) if !is_quiet_reply(response))
+    {
+        staged_attachment
+    } else {
+        None
+    };
     match llm_result {
         LlmExecutionResult::Cancelled => {
             if !history_resync_failed && !completed_turn_messages.is_empty() {
@@ -13699,7 +13943,42 @@ async fn process_channel_message_body(
                     Complete,
                     Partial,
                 }
-                let delivery_result = if is_redirect {
+                let staged_final = staged_attachment.is_some();
+                let delivery_result = if let Some(staged) = staged_attachment {
+                    if is_redirect
+                        || force_voice_override
+                        || use_draft_streaming
+                        || channel.supports_draft_updates()
+                        || draft_message_id.is_some()
+                        || ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
+                        || cancellation_token.is_cancelled()
+                    {
+                        Err(anyhow::Error::msg(
+                            "staged final attachment no longer eligible",
+                        ))
+                    } else if let Some(attachment) = staged
+                        .into_verified(&channel_composite, channel, &delivery_recipient, &msg.id)
+                        .await
+                    {
+                        if cancellation_token.is_cancelled() {
+                            Err(anyhow::Error::msg("staged final attachment cancelled"))
+                        } else {
+                            let message = SendMessage::reply_to(&msg, &delivered_response)
+                                .with_cancellation(cancellation_token.clone())
+                                .with_attachments(vec![attachment])
+                                .with_inline_attachments(false)
+                                .suppress_voice();
+                            channel
+                                .send_final(&message)
+                                .await
+                                .map(|()| ReplyDelivery::Complete)
+                        }
+                    } else {
+                        Err(anyhow::Error::msg(
+                            "staged final attachment authorization changed",
+                        ))
+                    }
+                } else if is_redirect {
                     // Routing redirects to a different channel: cancel any in-progress
                     // draft on the originating channel before delivering elsewhere.
                     if let (Some(orig_ch), Some(draft_id)) =
@@ -13922,7 +14201,8 @@ async fn process_channel_message_body(
                 // copied bare. Only after a delivered reply (a notice for a reply nobody got would
                 // be noise), in the same thread, never voiced. A dropped send leaves a log signal
                 // and does not fail the turn.
-                if reply_delivered
+                if !staged_final
+                    && reply_delivered
                     && let Some(notice) = separate_fallback_notice.as_deref()
                     && let Err(e) = channel
                         .send(
@@ -13944,7 +14224,8 @@ async fn process_channel_message_body(
                 // The block is the operator-facing audit surface for the feature,
                 // so a dropped send must leave a log signal rather than silently
                 // disappear.
-                if let Some(ref block) = receipts_block
+                if !staged_final
+                    && let Some(ref block) = receipts_block
                     && let Err(e) = channel
                         .send(
                             &SendMessage::new(block, &delivery_recipient)
@@ -17232,6 +17513,37 @@ pub struct NativeAccountRegistration {
 }
 #[cfg(not(any(test, feature = "channel-telegram-account")))]
 struct NativeAccountRegistration;
+/// Validate the raw enabled-agent declarations before binding a native voice route.
+#[cfg(any(test, feature = "channel-telegram-account"))]
+pub fn validate_native_account_voice_owner(
+    config: &Config,
+    owner_agent: &str,
+    voice_key: &str,
+) -> Result<()> {
+    let mut count = 0;
+    anyhow::ensure!(
+        config
+            .agents
+            .get(owner_agent)
+            .is_some_and(|agent| agent.enabled),
+        "native account owner agent not enabled"
+    );
+    for (owner, agent) in config.agents.iter().filter(|(_, agent)| agent.enabled) {
+        for route in &agent.channels {
+            let route: &str = route.as_ref();
+            if route == voice_key {
+                anyhow::ensure!(owner == owner_agent, "native account voice owner collision");
+                count += 1;
+            }
+            anyhow::ensure!(
+                route != "speech_to_speech",
+                "native account bare voice collision"
+            );
+        }
+    }
+    anyhow::ensure!(count == 1, "native account voice owner absent or ambiguous");
+    Ok(())
+}
 #[cfg(any(test, feature = "channel-telegram-account"))]
 impl NativeAccountRegistration {
     pub async fn new(
@@ -17368,7 +17680,6 @@ impl NativeAccountRegistration {
         let voice_key = self
             .voice_alias()
             .map(|alias| format!("speech_to_speech.{alias}"));
-        let mut voice_owner_count = 0;
         #[cfg(feature = "channel-speech-to-speech")]
         if let Some(alias) = self.voice_alias() {
             let (backend, subscription) = self
@@ -17417,22 +17728,11 @@ impl NativeAccountRegistration {
                         "native account configured owner collision"
                     );
                 }
-                if voice_key.as_deref() == Some(route) {
-                    anyhow::ensure!(owner == &self.agent, "native account voice owner collision");
-                    voice_owner_count += 1;
-                }
-                if voice_key.is_some() {
-                    anyhow::ensure!(
-                        route != "speech_to_speech",
-                        "native account bare voice collision"
-                    );
-                }
             }
         }
-        anyhow::ensure!(
-            voice_key.is_none() || voice_owner_count == 1,
-            "native account voice owner absent or ambiguous"
-        );
+        if let Some(voice_key) = voice_key.as_deref() {
+            validate_native_account_voice_owner(config, &self.agent, voice_key)?;
+        }
         Ok(())
     }
 
@@ -25262,7 +25562,7 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction
 #[cfg(test)]
 pub(crate) mod tests {
     #[cfg(feature = "channel-speech-to-speech")]
-    mod gpt_live_integration;
+    mod owned_voice_integration;
     #[test]
     fn turn_delta_boundary_preserves_inbound_equal_to_generated_prompt() {
         let history = vec![
@@ -37444,6 +37744,7 @@ BTC is currently around $65,000 based on latest tool output."#
     struct HistoryCaptureModelProvider {
         calls: std::sync::Mutex<Vec<Vec<(String, String)>>>,
         vision: bool,
+        native_tools: bool,
     }
 
     #[async_trait::async_trait]
@@ -37480,6 +37781,9 @@ BTC is currently around $65,000 based on latest tool output."#
 
         fn supports_vision(&self) -> bool {
             self.vision
+        }
+        fn supports_native_tools(&self) -> bool {
+            self.native_tools
         }
     }
     impl ::zeroclaw_api::attribution::Attributable for HistoryCaptureModelProvider {
@@ -48460,6 +48764,225 @@ api_key = "other-key"
         assert_eq!(stops, 1, "stop_typing should be called once");
     }
 
+    #[cfg(feature = "channel-wechat")]
+    #[tokio::test]
+    async fn wechat_concurrent_tool_turns_keep_recipient_typing_until_final_delivery() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Use the real WeChat transport and tool-running turn path. Delay the
+        // post-tool model call so peer-b's turn is active after peer-a ends.
+        struct DelayedToolAnswer(Duration);
+
+        #[async_trait::async_trait]
+        impl ModelProvider for DelayedToolAnswer {
+            async fn chat_with_system(
+                &self,
+                system_prompt: Option<&str>,
+                message: &str,
+                model: &str,
+                temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                ToolCallingModelProvider
+                    .chat_with_system(system_prompt, message, model, temperature)
+                    .await
+            }
+
+            async fn chat_with_history(
+                &self,
+                messages: &[ChatMessage],
+                model: &str,
+                temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                let answer = ToolCallingModelProvider
+                    .chat_with_history(messages, model, temperature)
+                    .await?;
+                if messages
+                    .iter()
+                    .any(|msg| msg.role == "user" && msg.content.contains("[Tool results]"))
+                {
+                    tokio::time::sleep(self.0).await;
+                }
+                Ok(answer)
+            }
+        }
+
+        impl ::zeroclaw_api::attribution::Attributable for DelayedToolAnswer {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Attributable::role(&ToolCallingModelProvider)
+            }
+            fn alias(&self) -> &str {
+                "DelayedToolAnswer"
+            }
+        }
+
+        let server = MockServer::start().await;
+        let state = tempfile::tempdir().unwrap();
+        let channel = Arc::new(crate::wechat::tests::wechat_channel_for_mock(
+            state.path().join("state"),
+            server.uri(),
+        ));
+        for recipient in ["peer-a", "peer-b", "peer-c"] {
+            let context_token = format!("context-{recipient}");
+            crate::wechat::tests::seed_inbound_context_token(&channel, recipient, &context_token);
+            Mock::given(method("POST"))
+                .and(path("/ilink/bot/getconfig"))
+                .and(body_partial_json(serde_json::json!({
+                    "ilink_user_id": recipient,
+                    "context_token": context_token
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ret": 0, "typing_ticket": format!("ticket-{recipient}")}),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        // The platform receives the cancel request but takes a long time to
+        // acknowledge it. Best-effort cleanup must not hold up peer-a's reply.
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendtyping"))
+            .and(body_partial_json(serde_json::json!({
+                "ilink_user_id": "peer-a",
+                "status": 2
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ret": 0}))
+                    .set_delay(Duration::from_secs(8)),
+            )
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        for endpoint in ["sendtyping", "sendmessage"] {
+            Mock::given(method("POST"))
+                .and(path(format!("/ilink/bot/{endpoint}")))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"ret": 0})),
+                )
+                .mount(&server)
+                .await;
+        }
+
+        let turn = |recipient: &str, delay: Duration, show_tool_calls: bool| {
+            let mut config = zeroclaw_config::schema::Config::default();
+            config.channels.show_tool_calls = show_tool_calls;
+            let mut ctx = test_runtime_ctx_with_observer_and_tools(
+                channel.clone(),
+                Arc::new(DelayedToolAnswer(delay)),
+                config,
+                Default::default(),
+                "test-provider",
+                None,
+                Arc::new(NoopObserver),
+                vec![Box::new(MockPriceTool)],
+            );
+            // The generic test helper hardcodes true; production carries the
+            // configured value. The default is false.
+            Arc::get_mut(&mut ctx).unwrap().show_tool_calls = show_tool_calls;
+            process_channel_message(
+                ctx,
+                zeroclaw_api::channel::ChannelMessage {
+                    id: format!("msg-{recipient}"),
+                    sender: recipient.to_string(),
+                    reply_target: recipient.to_string(),
+                    channel: "wechat".into(),
+                    explicitly_addressed: true,
+                    ..message_sent_hook_test_message()
+                },
+                CancellationToken::new(),
+            )
+        };
+
+        let (peer_a_result, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                turn("peer-a", Duration::from_secs(1), false)
+            ),
+            turn(
+                "peer-b",
+                Duration::from_secs(CHANNEL_TYPING_REFRESH_INTERVAL_SECS + 2),
+                false
+            ),
+        );
+        assert!(
+            peer_a_result.is_ok(),
+            "slow native cancellation must not delay final delivery"
+        );
+
+        let requests = server.received_requests().await.unwrap();
+        let prior_request_count = requests.len();
+        let mut events = Vec::new();
+        for request in requests {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            match request.url.path() {
+                "/ilink/bot/sendtyping" => {
+                    let recipient = body["ilink_user_id"].as_str().unwrap();
+                    assert_eq!(body["typing_ticket"], format!("ticket-{recipient}"));
+                    events.push((recipient.to_owned(), body["status"].as_i64().unwrap()));
+                }
+                "/ilink/bot/sendmessage" => {
+                    let recipient = body["msg"]["to_user_id"].as_str().unwrap();
+                    assert_eq!(body["msg"]["context_token"], format!("context-{recipient}"));
+                    let items = body["msg"]["item_list"].as_array().unwrap();
+                    assert_eq!(items.len(), 1);
+                    assert_eq!(
+                        items[0]["text_item"]["text"],
+                        "BTC is currently around $65,000 based on latest tool output."
+                    );
+                    events.push((recipient.to_owned(), 0));
+                }
+                _ => {}
+            }
+        }
+        // Exact per-peer order and one final message; no fake draft or
+        // detached retry loop. peer-b must refresh after peer-a's final message.
+        for (recipient, expected) in [("peer-a", vec![1, 2, 0]), ("peer-b", vec![1, 1, 2, 0])] {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|(peer, _)| peer == recipient)
+                    .map(|(_, state)| *state)
+                    .collect::<Vec<_>>(),
+                expected,
+                "{events:?}",
+            );
+        }
+        let peer_a_final = events
+            .iter()
+            .position(|(peer, state)| peer == "peer-a" && *state == 0)
+            .unwrap();
+        assert!(
+            events[peer_a_final + 1..]
+                .iter()
+                .any(|(peer, state)| peer == "peer-b" && *state == 1)
+        );
+
+        // With the setting enabled, the ordinary turn is allowed to deliver
+        // tool progress as a native text message, followed by the final reply.
+        turn("peer-c", Duration::from_secs(1), true).await;
+        let requests = server.received_requests().await.unwrap();
+        let messages: Vec<String> = requests[prior_request_count..]
+            .iter()
+            .filter(|request| request.url.path() == "/ilink/bot/sendmessage")
+            .map(|request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["msg"]["to_user_id"], "peer-c");
+                assert_eq!(body["msg"]["context_token"], "context-peer-c");
+                let items = body["msg"]["item_list"].as_array().unwrap();
+                assert_eq!(items.len(), 1);
+                items[0]["text_item"]["text"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages[0].starts_with('\u{1F527}') && messages[0].contains("mock_price"));
+        assert_eq!(
+            messages[1],
+            "BTC is currently around $65,000 based on latest tool output."
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn aborting_a_channel_message_stops_typing_without_another_refresh() {
         let channel = Arc::new(RecordingChannel::default());
@@ -56624,6 +57147,331 @@ api_key = "other-key"
             !entry.3,
             "a non-member's streaming finalization must stay text, got {entry:?}"
         );
+    }
+
+    #[derive(Default)]
+    struct FinalAttachmentReceiptChannel {
+        admitted: std::sync::atomic::AtomicBool,
+        bound: std::sync::atomic::AtomicBool,
+        revoked: std::sync::atomic::AtomicBool,
+        generic: AtomicUsize,
+        finals: tokio::sync::Mutex<Vec<SendMessage>>,
+        drafts: bool,
+        non_individual: bool,
+    }
+
+    impl FinalAttachmentReceiptChannel {
+        fn exact(msg: &ChannelMessage) -> bool {
+            msg.id == "bound"
+                && msg.sender == "owner"
+                && msg.reply_target == "owner"
+                && msg.channel == "fixture_final"
+                && msg.channel_alias.as_deref() == Some("test")
+        }
+    }
+
+    impl zeroclaw_api::attribution::Attributable for FinalAttachmentReceiptChannel {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Channel(
+                zeroclaw_api::attribution::ChannelKind::Webhook,
+            )
+        }
+        fn alias(&self) -> &str {
+            "test"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Channel for FinalAttachmentReceiptChannel {
+        fn name(&self) -> &str {
+            "fixture_final"
+        }
+        fn requires_individual_ingress(&self) -> bool {
+            !self.non_individual
+        }
+        async fn admit_inbound(&self, msg: &ChannelMessage) -> anyhow::Result<bool> {
+            Ok(Self::exact(msg) && !self.admitted.swap(true, Ordering::SeqCst))
+        }
+        async fn inbound_authority_current(&self, msg: &ChannelMessage) -> anyhow::Result<bool> {
+            Ok(Self::exact(msg)
+                && self.admitted.load(Ordering::SeqCst)
+                && !self.revoked.load(Ordering::SeqCst))
+        }
+        async fn inbound_runtime_bound(
+            &self,
+            msg: &ChannelMessage,
+            _agent: &str,
+            _history: &str,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(self.inbound_authority_current(msg).await?);
+            self.bound.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn inbound_returned(&self, msg: &ChannelMessage) -> anyhow::Result<()> {
+            anyhow::ensure!(Self::exact(msg));
+            self.bound.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        fn supports_draft_updates(&self) -> bool {
+            self.drafts
+        }
+        async fn final_reply_attachment_readiness(
+            &self,
+            recipient: &str,
+            receipt: &str,
+        ) -> zeroclaw_api::channel::ConversationCapabilityReadiness {
+            use zeroclaw_api::channel::ConversationCapabilityReadiness::{Available, Blocked};
+            if recipient == "owner"
+                && receipt == "bound"
+                && (self.non_individual || self.bound.load(Ordering::SeqCst))
+                && !self.revoked.load(Ordering::SeqCst)
+            {
+                Available
+            } else {
+                Blocked
+            }
+        }
+        async fn send(&self, _message: &SendMessage) -> anyhow::Result<()> {
+            self.generic.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("fixture has no generic outbound authority")
+        }
+        async fn send_final(&self, message: &SendMessage) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                message.recipient == "owner" && message.in_reply_to.as_deref() == Some("bound")
+            );
+            if !message.attachments.is_empty() {
+                anyhow::ensure!(
+                    self.final_reply_attachment_readiness("owner", "bound")
+                        .await
+                        == zeroclaw_api::channel::ConversationCapabilityReadiness::Available
+                );
+            }
+            self.finals.lock().await.push(message.clone());
+            Ok(())
+        }
+        async fn listen(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FinalAttachmentModel {
+        calls: AtomicUsize,
+        staged: std::sync::atomic::AtomicBool,
+        channel: Arc<FinalAttachmentReceiptChannel>,
+        groups: Arc<
+            parking_lot::RwLock<HashMap<String, zeroclaw_config::multi_agent::PeerGroupConfig>>,
+        >,
+        cancel: CancellationToken,
+        mode: &'static str,
+    }
+    impl zeroclaw_api::attribution::Attributable for FinalAttachmentModel {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            DummyModelProvider.role()
+        }
+        fn alias(&self) -> &str {
+            "final-attachment-fixture"
+        }
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for FinalAttachmentModel {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("REPLY".into())
+        }
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+        async fn chat(
+            &self,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+            {
+                return verdict;
+            }
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(zeroclaw_providers::ChatResponse {
+                    text: None,
+                    tool_calls: vec![zeroclaw_providers::ToolCall {
+                        id: "stage-file".into(),
+                        name: "send_via".into(),
+                        arguments: r#"{"target":"mail","attachments":["file.txt"]}"#.into(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: None,
+                });
+            }
+            self.staged.store(
+                request
+                    .messages
+                    .iter()
+                    .any(|msg| msg.role == "tool" && msg.content.contains("staged")),
+                Ordering::SeqCst,
+            );
+            match self.mode {
+                "revoke" => self.channel.revoked.store(true, Ordering::SeqCst),
+                "policy" => {
+                    self.groups
+                        .write()
+                        .get_mut("mail")
+                        .unwrap()
+                        .attachments_enabled = false
+                }
+                "cancel" => self.cancel.cancel(),
+                _ => {}
+            }
+            Ok(zeroclaw_providers::ChatResponse {
+                text: Some(
+                    if self.mode == "quiet" {
+                        "NO_REPLY"
+                    } else {
+                        "final document reply"
+                    }
+                    .into(),
+                ),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+
+    #[test]
+    fn actual_dispatcher_consumes_staged_attachment_only_in_exact_final_reply() {
+        run_channel_dispatch_test(|| async {
+            use zeroclaw_config::multi_agent::{
+                AgentAlias, OutputModality, PeerGroupConfig, PeerUsername,
+            };
+            for mode in [
+                "success",
+                "quiet",
+                "revoke",
+                "policy",
+                "cancel",
+                "draft",
+                "hook",
+                "non_individual",
+            ] {
+                let workspace = tempfile::tempdir().unwrap();
+                let bytes = b"fixture attachment";
+                std::fs::write(workspace.path().join("file.txt"), bytes).unwrap();
+                let fixture = Arc::new(FinalAttachmentReceiptChannel {
+                    drafts: mode == "draft",
+                    non_individual: mode == "non_individual",
+                    ..Default::default()
+                });
+                let channel: Arc<dyn Channel> = fixture.clone();
+                let key = "fixture_final.test".to_string();
+                let groups = Arc::new(parking_lot::RwLock::new(HashMap::from([(
+                    "mail".into(),
+                    PeerGroupConfig {
+                        channel: key.clone().into(),
+                        agents: vec![AgentAlias::new("test-agent")],
+                        external_peers: vec![PeerUsername::new("owner")],
+                        output_modality: OutputModality::Text,
+                        attachments_enabled: true,
+                        ..Default::default()
+                    },
+                )])));
+                let security = Arc::new(SecurityPolicy {
+                    workspace_dir: workspace.path().to_path_buf(),
+                    autonomy: AutonomyLevel::Full,
+                    ..Default::default()
+                });
+                let send_via = tools::SendViaTool::new(
+                    security.clone(),
+                    Arc::new(parking_lot::RwLock::new(HashMap::from([(
+                        key.clone(),
+                        channel.clone(),
+                    )]))),
+                    {
+                        let groups = groups.clone();
+                        Arc::new(move || groups.read().clone())
+                    },
+                );
+                let cancel = CancellationToken::new();
+                let provider = Arc::new(FinalAttachmentModel {
+                    calls: AtomicUsize::new(0),
+                    staged: Default::default(),
+                    channel: fixture.clone(),
+                    groups,
+                    cancel: cancel.clone(),
+                    mode,
+                });
+                let hooks = if mode == "hook" {
+                    let mut runner = zeroclaw_runtime::hooks::HookRunner::new();
+                    runner.register(Box::new(TriggerInjectingHook));
+                    Some(Arc::new(runner))
+                } else {
+                    None
+                };
+                let mut ctx = test_runtime_ctx_with_observer_and_tools(
+                    channel.clone(),
+                    provider.clone(),
+                    Config::default(),
+                    Default::default(),
+                    "test-provider",
+                    hooks,
+                    Arc::new(NoopObserver),
+                    vec![Box::new(send_via)],
+                );
+                let inner = Arc::get_mut(&mut ctx).unwrap();
+                inner.channels_by_name = Arc::new(HashMap::from([(key.clone(), channel)]));
+                inner.security = security;
+                inner.show_tool_calls = false;
+                let agent = ctx.agent_alias.to_string();
+                let router = AgentRouter::multi(
+                    HashMap::from([(agent.clone(), ctx)]),
+                    HashMap::from([(key, agent)]),
+                    None,
+                    None,
+                    None,
+                );
+                let mut msg = ChannelMessage::new(
+                    "bound",
+                    "owner",
+                    "owner",
+                    "send my file",
+                    "fixture_final",
+                    1,
+                );
+                msg.channel_alias = Some("test".into());
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                tx.send(msg).await.unwrap();
+                drop(tx);
+                run_message_dispatch_loop_until_cancelled(rx, router, 1, cancel).await;
+                assert_eq!(fixture.generic.load(Ordering::SeqCst), 0, "{mode}");
+                let finals = fixture.finals.lock().await;
+                assert_eq!(
+                    provider.staged.load(Ordering::SeqCst),
+                    !matches!(mode, "draft" | "hook" | "non_individual"),
+                    "{mode}"
+                );
+                if mode == "success" {
+                    assert_eq!(finals.len(), 1);
+                    assert_eq!(finals[0].attachments.len(), 1);
+                    assert_eq!(finals[0].attachments[0].data, bytes);
+                    assert!(!finals[0].inline_attachments && finals[0].suppress_voice);
+                } else if matches!(mode, "draft" | "hook" | "non_individual") {
+                    assert_eq!(finals.len(), 1, "{mode}");
+                    assert!(finals[0].attachments.is_empty());
+                } else {
+                    assert!(finals.is_empty(), "{mode}: no text fallback");
+                }
+            }
+        });
     }
 
     struct SendViaTextRoutingProvider;
@@ -65587,6 +66435,7 @@ This is an example JSON object for profile settings."#;
         let provider_impl = Arc::new(HistoryCaptureModelProvider {
             calls: std::sync::Mutex::new(Vec::new()),
             vision: true,
+            native_tools: false,
         });
         let base_ctx = peer_prompt_test_context(
             channels_by_name,
@@ -65753,6 +66602,7 @@ This is an example JSON object for profile settings."#;
             let provider_impl = Arc::new(HistoryCaptureModelProvider {
                 calls: std::sync::Mutex::new(Vec::new()),
                 vision: true,
+                native_tools: false,
             });
             let base_ctx = peer_prompt_test_context(
                 channels_by_name,
@@ -70451,7 +71301,8 @@ Done."#;
     async fn speech_preparation_reads_live_text_only_and_redirect_routes() {
         use zeroclaw_runtime::agent::loop_::StreamDelta;
         let recording = Arc::new(DraftRecordingChannel::new(false, false));
-        let routing: tools::TurnRoutingHandle = Arc::new(Mutex::new(Vec::new()));
+        let routing: tools::TurnRoutingHandle =
+            Arc::new(Mutex::new(tools::TurnRoutingState::default()));
         let channel_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
         channel_map.write().insert(
             "telegram.other".into(),
@@ -70496,7 +71347,7 @@ Done."#;
             ),
             (Some(serde_json::json!({"modality": "voice"})), true, true),
         ] {
-            routing.lock().unwrap().clear();
+            *routing.lock().unwrap() = tools::TurnRoutingState::default();
             if let Some(arguments) = arguments {
                 let result = tools::TURN_ROUTING
                     .scope(Some(routing.clone()), route_tool.execute(arguments))

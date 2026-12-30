@@ -383,6 +383,11 @@ impl NativeAccountHost {
         }
     }
 
+    #[cfg(all(feature = "web-onboarding", feature = "gpt-subscription-rtc"))]
+    pub(crate) fn validate_text_registration(&self, config: &Config) -> Result<()> {
+        self.registration.validate_config(config)
+    }
+
     /// Explicit programmatic GPT subscription provisioning. The caller must
     /// own an independently authorized maker of one-shot SDP exchanges for
     /// the named subscription and confirmed frameless client-delegation
@@ -420,10 +425,16 @@ impl NativeAccountHost {
         );
         let workspace = config.agent_workspace_dir(self.registration.owner_agent());
         zeroclaw_channels::speech_to_speech::resolve_persona(&profile, &workspace)?;
+        // Validate before mutation: failed preparation leaves text registration intact.
+        self.registration.validate_config(config)?;
+        zeroclaw_channels::orchestrator::validate_native_account_voice_owner(
+            config,
+            self.registration.owner_agent(),
+            &format!("speech_to_speech.{alias}"),
+        )?;
         let broker = self
             .registration
             .register_owned_gpt_subscription(alias, &profile)?;
-        self.registration.validate_config(config)?;
         Ok(super::tgcalls_engine::registered_gpt_subscription_voice(
             broker,
             alias.to_owned(),

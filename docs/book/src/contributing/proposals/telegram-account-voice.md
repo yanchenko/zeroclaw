@@ -94,7 +94,7 @@ owner, with empty caption, declared `audio/ogg` and bounded file metadata, is
 eligible. The 300-second limit is sender-declared TDLib duration, not verified
 decoded playback length; actual retrieved bytes are limited to 2 MiB and must
 start with an Ogg Opus identification header. Unknown size with no bounded
-estimate, other media, captions and attachments on outbound replies remain
+estimate, other media and captions on inbound voice notes remain
 unsupported. No network file retrieval before durable receipt admission and
 exact runtime binding. Typed TDLib `DownloadFile` and `ReadFilePart` use the
 one captured file ID and positive byte bounds; only a completed exact file
@@ -143,10 +143,102 @@ ID3-tagged or FF FB-header MP3; some otherwise valid untagged MPEG variants
 are refused conservatively. Sniffing is not compressed-audio decoding;
 the transcriber remains responsible for decoding. A failed or empty
 transcription does not run the model. No music analysis, other audio-container
-acceptance, or filename-based routing is inferred. Documents and outbound media
-remain separate work.
+acceptance, or filename-based routing is inferred. Inbound documents and
+specialized outbound photo/audio-file messages remain separate work.
 Offline fixture tests are not proof of interoperability with a live Telegram
 account or external model provider.
+
+### One outbound document on an exact final reply
+
+Set the ordinary-account profile's separate `outbound_documents = true`
+(default off) with stream mode Off. The selected agent must have the existing
+`send_via` file-read permissions and a peer group with `attachments_enabled`
+for the exact enrolled owner's private chat. The verified TDLib chat must
+also currently declare `can_send_documents`. Missing permission is unknown,
+denial is blocked, and neither permits staging. The existing live permission
+projection invalidates the document attempt before native handoff or terminal
+completion; ordinary text remains governed by its original gate.
+
+Within an eligible verified turn, `send_via` may stage exactly one workspace
+file without a body, addressed to the unchanged owner reply (not an immediate
+or generic send). Reuse its bounded approved file bytes; the ordinary account
+accepts at most 2 MiB, a safe portable basename, no inline markers, and a
+nonempty caption fitting the same trimmed UTF-16 media-caption limit as
+Telegram Bot API. Long captions, drafts, mixed routing and installed outbound
+hooks are refused, not split into additional messages. The native owner
+constructs exactly one typed TDLib `InputMessageDocument`, with automatic
+content-type detection disabled and no thumbnail; no alternate file path,
+URL, retry or second text message. A private temporary snapshot lives through
+the correlated local/terminal send reducer. An ambiguous handoff seals the
+submission and retains its temporary snapshot until native close/owner
+teardown; normal completion releases it. This only governs the application's
+own snapshot, not any copy already handed to TDLib's cache or Telegram.
+Offline typed fixtures exercise this path, not live document delivery.
+
+### One outbound voice-note final reply
+
+Set the separate ordinary-account profile's `outbound_voice_notes = true`
+(default off) with stream mode Off and an explicitly configured, enabled
+`[tts]` provider selected by the exact channel-owning agent. These options
+and the TTS manager are captured when the channel activates; restart or
+replace that channel generation to apply configuration changes. This is TTS
+rather than GPT Live or a live Telegram call; the configured provider may
+charge for synthesis. An explicitly voice-only peer group or turn-local
+`send_via` voice modality for the existing reply selects this path. A
+different target, generic send, draft, attachment, quiet/error reply or
+unavailable voice provider does not permit it. Ordinary text remains its
+existing default, and no text or alternate-provider fallback is sent when
+an explicitly requested voice-only reply cannot be delivered.
+
+Both the exact verified private chat's `can_send_voice_notes` permission
+and the enrolled owner's `userFullInfo.has_restricted_voice_and_video_note_messages`
+privacy setting must explicitly permit it. Full-info metadata is a bounded
+one-shot correlated owner query after basic identity verification, not a
+second login or a text startup dependency. A scoped native update replaces
+that evidence; missing or denied evidence refuses speech.
+
+Reserve the same one-shot bound owner receipt before contacting the existing
+agent TTS manager. The shared voice-reply prose policy and one existing
+synthesis request/Opus encoder are reused, with bounded text and receipt
+lifetime; no draft speculation,
+new encoder, external provider fallback, or retry. Expiry of the original
+30-second receipt, turn cancellation or privacy revocation cancels any still
+running local synthesis and invalidates the reserved/queued voice result.
+A provider request already handed off cannot be retracted and may still
+incur provider charges. The ordinary account accepts at most 2 MiB of
+Ogg/Opus (the accepted audio size, not a network response buffering limit;
+the existing provider may allocate more before validation), with declared mono
+identification and a measured positive container playback duration up to
+300 seconds; other formats, stereo/unknown duration and oversize bytes are
+rejected, not silently converted again. This container probe is not a full
+audio decode or integrity check.
+
+One typed TDLib `InputMessageVoiceNote` uses the same native submission
+correlation and private temporary upload snapshot as documents. No caption,
+self-destruct, supplied waveform, second message or retry. Empty waveform
+means no waveform was generated by ZeroClaw. The existing bounded native
+terminal wait remains unchanged; slow media upload can be unconfirmed, and
+the receipt is never replayed. Offline configured-provider/typed account
+fixtures are not live Telegram upload or provider account verification.
+
+### Current interactive scope
+
+The ordinary-account channel accepts only the verified owner's private
+conversation and delivers its exact bound final reply. It does not support
+immediate generic sends, mid-turn `ask_user` prompts or native choice
+requests; unsupported prompts are errors, not user dismissals. This does not
+remove the current final-reply document or voice-note path. Native polls are
+blocked for ordinary human-private chats (TDLib permits private polls only
+with bots or in Saved Messages), even with Premium.
+
+Native TDLib offers regular reactions and pinning, but these are not exposed:
+account-level changes cannot yet distinguish a manually chosen reaction or
+pin from a turn-owned mutation. Premium checklists require their own shared
+capability and scoped creation/update contract. Inline bot keyboards and
+HTML widgets are not ordinary-account capabilities. Groups and topics need
+a separate explicit enrollment/trust contract rather than widening the
+verified private-owner route. None of these follow-ons is advertised as
+available by this profile.
 
 ### Calls and media
 

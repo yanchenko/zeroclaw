@@ -724,6 +724,47 @@ mod tests {
     }
 
     #[test]
+    fn gpt_frameless_rejects_ambiguous_json_and_bounded_delegation_input() {
+        let fresh = || {
+            let mut protocol = Protocol::default();
+            protocol
+                .data(r#"{"type":"session.started","session":{"id":"s1"}}"#)
+                .unwrap();
+            protocol
+        };
+        let transcript = |id: &str, words: &str| {
+            json!({"type":"input_transcript.added","item":{"id":id,"type":"input_transcript","text":words}}).to_string()
+        };
+        // Every invalid wire event is terminal in the real driver. Use an
+        // independently started session for each rejected event.
+        assert!(fresh().data(r#"{"type":"input_transcript.added","item":{"id":"a","type":"input_transcript","text":"one","t\u0065xt":"two"}}"#).is_err());
+        assert!(
+            fresh()
+                .data(&transcript("large", &"x".repeat(MAX_TEXT + 1)))
+                .is_err()
+        );
+        let mut protocol = fresh();
+        protocol
+            .data(&transcript("a", &"x".repeat(MAX_TEXT)))
+            .unwrap();
+        assert!(protocol.data(&transcript("b", "x")).is_err());
+        let mut protocol = fresh();
+        protocol.data(&transcript("a", "observed request")).unwrap();
+        assert!(protocol.data(r#"{"type":"delegation.created","item":{"id":"d0","type":"delegation","target":"other"}}"#).is_err());
+        let mut protocol = fresh();
+        protocol.data(&transcript("a", "observed request")).unwrap();
+        assert!(matches!(protocol.data(r#"{"type":"delegation.created","item":{"id":"d1","type":"delegation","target":"client"}}"#).unwrap(), Some(OwnedVoiceEvent::Consult { .. })));
+        // reply_frames itself is a pure pre-write validator.
+        assert!(
+            protocol
+                .reply_frames("d1", &"x".repeat(MAX_TEXT + 1))
+                .is_err()
+        );
+        assert!(protocol.reply_frames("d1", " ").is_err());
+        assert!(protocol.data(r#"{"type":"delegation.created","item":{"id":"d2","type":"delegation","target":"client"}}"#).is_err());
+    }
+
+    #[test]
     fn gpt_frameless_discards_old_undelegated_turn_and_late_completion() {
         let mut protocol = Protocol::default();
         protocol
@@ -754,6 +795,10 @@ mod tests {
             Some(OwnedVoiceEvent::Ready)
         ));
         assert!(protocol.data(r#"{"type":"delegation.created","item":{"id":"f","type":"delegation","target":"client","content":[{"type":"input_text","text":"generated command"}]}}"#).is_err());
+        let mut protocol = Protocol::default();
+        protocol
+            .data(r#"{"type":"session.started","session":{"id":"s1"}}"#)
+            .unwrap();
         // The observed frameless dialect carries timing outside the item,
         // with separate input/output transcript items and handoff metadata.
         // Use synthetic content/IDs but the shape captured in the real
@@ -793,6 +838,10 @@ mod tests {
                 .data(r#"{"type":"input_transcript.added","item":{"id":"t1","type":"input_transcript","text":"replayed"}}"#)
                 .is_err()
         );
+        let mut protocol = Protocol::default();
+        protocol
+            .data(r#"{"type":"session.started","session":{"id":"s1"}}"#)
+            .unwrap();
         assert!(
             protocol
                 .data(r#"{"type":"session.updated","session":{"id":"s2"}}"#)

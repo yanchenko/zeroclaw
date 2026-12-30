@@ -1048,6 +1048,8 @@ mod tests {
                     owner_id: 42,
                     owner_chat_id: 42,
                     ordinary_private: true,
+                    document_permission: None,
+                    voice_note_permission: None,
                 },
             )
             .await

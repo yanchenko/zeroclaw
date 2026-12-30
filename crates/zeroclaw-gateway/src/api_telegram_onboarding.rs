@@ -109,8 +109,10 @@ async fn status(
     headers: HeaderMap,
     principal: RequestPrincipal,
 ) -> HttpResult<Response> {
-    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::GET).await?;
-    Ok(no_store(Json(controller.status(&id).await)))
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::GET).await?;
+    Ok(no_store(Json(
+        controller.status(&guard.current_config(), &id).await,
+    )))
 }
 #[derive(Deserialize)]
 struct Preview {
@@ -202,6 +204,8 @@ async fn answer(
 struct Confirmation {
     setup_id: String,
     allow_chat: bool,
+    #[serde(default)]
+    voice_profile: Option<String>,
 }
 /// Update enrollment metadata without granting any capability not already
 /// selected on an imported profile. A new profile uses default-off options.
@@ -238,7 +242,13 @@ async fn confirm(
     };
     let before = guard.current_config();
     let scope = match controller
-        .confirm(&before, &id, &form.setup_id, form.allow_chat)
+        .confirm(
+            &before,
+            &id,
+            &form.setup_id,
+            form.allow_chat,
+            form.voice_profile.as_deref(),
+        )
         .await
     {
         Ok(value) => value,
@@ -342,6 +352,70 @@ async fn consent(
     Ok(no_store(StatusCode::NO_CONTENT))
 }
 
+async fn voice_review(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    let offer_id = controller
+        .review_incoming(&guard.current_config(), &id)
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(Json(serde_json::json!({"offer_id": offer_id}))))
+}
+#[derive(Deserialize)]
+struct VoiceDecision {
+    offer_id: String,
+    accept: bool,
+}
+async fn voice_decision(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<VoiceDecision>,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller
+        .decide_incoming(&guard.current_config(), &id, &form.offer_id, form.accept)
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(StatusCode::NO_CONTENT))
+}
+#[derive(Deserialize)]
+struct VoiceEnable {
+    voice_profile: String,
+}
+async fn voice_enable(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<VoiceEnable>,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller
+        .enable_voice_after_restart(&guard.current_config(), &id, &form.voice_profile)
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(StatusCode::NO_CONTENT))
+}
+async fn voice_revoke(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+) -> HttpResult<Response> {
+    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller.revoke_voice(&id).await.map_err(unavailable)?;
+    Ok(no_store(StatusCode::NO_CONTENT))
+}
 pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) -> Router<AppState> {
     Router::new()
         .route("/api/telegram-account/onboarding/status", get(status))
@@ -351,6 +425,22 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
         .route("/api/telegram-account/onboarding/confirm", post(confirm))
         .route("/api/telegram-account/onboarding/cancel", post(cancel))
         .route("/api/telegram-account/onboarding/consent", post(consent))
+        .route(
+            "/api/telegram-account/onboarding/voice-review",
+            post(voice_review),
+        )
+        .route(
+            "/api/telegram-account/onboarding/voice-decision",
+            post(voice_decision),
+        )
+        .route(
+            "/api/telegram-account/onboarding/voice-revoke",
+            post(voice_revoke),
+        )
+        .route(
+            "/api/telegram-account/onboarding/voice-enable",
+            post(voice_enable),
+        )
         .layer(DefaultBodyLimit::max(16384))
         .layer(Extension(controller))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -384,18 +474,35 @@ mod tests {
         };
         let fresh = confirmed_profile(&scope, None);
         assert!(!fresh.draft_streaming_enabled().unwrap());
-        assert!(!fresh.voice_notes && !fresh.audio_files && !fresh.photos);
+        assert!(
+            !fresh.voice_notes
+                && !fresh.audio_files
+                && !fresh.photos
+                && !fresh.documents
+                && !fresh.outbound_documents
+                && !fresh.outbound_voice_notes
+        );
         let previous = TelegramAccountConfig {
             stream_mode: StreamMode::Partial,
             voice_notes: true,
             audio_files: true,
             photos: true,
+            documents: true,
+            outbound_documents: true,
+            outbound_voice_notes: true,
             owner_id: 999,
             ..Default::default()
         };
         let imported = confirmed_profile(&scope, Some(&previous));
         assert!(imported.draft_streaming_enabled().unwrap());
-        assert!(imported.voice_notes && imported.audio_files && imported.photos);
+        assert!(
+            imported.voice_notes
+                && imported.audio_files
+                && imported.photos
+                && imported.documents
+                && imported.outbound_documents
+                && imported.outbound_voice_notes
+        );
         assert_eq!(imported.owner_id, scope.owner_id);
         assert_eq!(imported.account_generation, scope.account_generation);
         assert_eq!(imported.voice_channel, scope.voice_channel);
@@ -470,7 +577,9 @@ mod tests {
             }
             let body = if method == "POST" {
                 builder = builder.header(header::CONTENT_TYPE, "application/json");
-                Body::from(r#"{"setup_id":"invalid-fixture"}"#)
+                Body::from(
+                    r#"{"setup_id":"invalid-fixture","offer_id":"invalid-fixture","accept":true,"voice_profile":"openai-codex:fixture"}"#,
+                )
             } else {
                 Body::empty()
             };
@@ -543,5 +652,65 @@ mod tests {
             .status(),
             StatusCode::CONFLICT
         );
+        for route in [
+            "voice-review",
+            "voice-decision",
+            "voice-revoke",
+            "voice-enable",
+        ] {
+            assert_eq!(
+                send(
+                    &paired,
+                    "127.0.0.1:1234",
+                    "POST",
+                    route,
+                    false,
+                    Some("http://localhost:42617")
+                )
+                .await
+                .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                send(
+                    &paired,
+                    "192.0.2.7:1234",
+                    "POST",
+                    route,
+                    true,
+                    Some("http://localhost:42617")
+                )
+                .await
+                .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                send(
+                    &paired,
+                    "127.0.0.1:1234",
+                    "POST",
+                    route,
+                    true,
+                    Some("http://localhost:9999")
+                )
+                .await
+                .status(),
+                StatusCode::FORBIDDEN
+            );
+            // Valid local paired operator reaches the actual controller, which has no active verified account.
+            assert_eq!(
+                send(
+                    &paired,
+                    "127.0.0.1:1234",
+                    "POST",
+                    route,
+                    true,
+                    Some("http://localhost:42617")
+                )
+                .await
+                .status(),
+                StatusCode::CONFLICT
+            );
+        }
     }
 }

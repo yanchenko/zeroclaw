@@ -396,6 +396,9 @@ pub struct ScopedToolRegistry(
     /// The session memory route the registry's memory-starting tools share;
     /// see [`ScopedToolRegistry::pin_session_memory`].
     Option<Arc<zeroclaw_tools::session_memory::SessionMemoryRoute>>,
+    /// Actual filesystem capability of the native runtime used at assembly.
+    /// Supplied-only and raw fixture registries never assert persistence.
+    bool,
 );
 
 impl std::ops::Deref for ScopedToolRegistry {
@@ -406,6 +409,33 @@ impl std::ops::Deref for ScopedToolRegistry {
 }
 
 impl ScopedToolRegistry {
+    /// Whether a host-provided workspace file can be consumed by the current
+    /// static native reader without prompting. This is a read-only admission
+    /// fact, not permission to write, read a particular path, or invoke a tool.
+    /// Callers must separately check the selected model's callable protocol,
+    /// actual path policy, and recheck authorization before materialization.
+    pub fn persistent_file_read_available(
+        &self,
+        excluded_tools: &[String],
+        approval: &crate::approval::ApprovalManager,
+    ) -> bool {
+        use crate::agent::tool_execution::{ToolDispatchContext, native_file_read_admitted};
+
+        self.6
+            && self.iter().any(|tool| {
+                tool.name() == "file_read" && !self.3.is_supplied_entry(tool.as_ref())
+            })
+            && !self.hidden_builtin_names().contains("file_read")
+            && native_file_read_admitted(ToolDispatchContext {
+                tools_registry: self,
+                activated_tools: None,
+                excluded_tools,
+                approval: Some(approval),
+                model_switch_callback: None,
+                interactive_authorization: false,
+            })
+    }
+
     /// Consume the assembled registry into the owned `Vec` for non-turn
     /// consumers such as the gateway's listing-only registry. Turn carriers
     /// accept only the sealed type.
@@ -577,6 +607,7 @@ impl ScopedToolRegistry {
             Default::default(),
             None,
             None,
+            false,
         )
     }
 }
@@ -840,6 +871,7 @@ impl ScopedToolRegistry {
                     built.native_memory,
                     built.delegate_handle.clone(),
                     built.session_memory,
+                    false,
                 ),
                 delegate_handle: built.delegate_handle,
                 ask_user_handle: built.ask_user_handle,
@@ -872,6 +904,7 @@ impl ScopedToolRegistry {
             emit_assembly_logs,
             mcp_registry: overrides_mcp_registry,
         } = spec;
+        let persistent_workspace = runtime.has_filesystem_access();
 
         #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
         tools::late_tool_search_observer::record("phase", "factory", 1, 0);
@@ -1760,6 +1793,7 @@ impl ScopedToolRegistry {
                 native_memory,
                 delegate_handle.clone(),
                 session_memory,
+                persistent_workspace,
             ),
             delegate_handle,
             ask_user_handle,
@@ -2254,6 +2288,71 @@ mod tests {
         })
         .await;
         out.registry.iter().map(|t| t.name().to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn persistent_file_read_requires_actual_runtime_and_native_admission() {
+        use crate::approval::ApprovalManager;
+        use crate::tools::FileReadTool;
+        use zeroclaw_config::schema::{DockerRuntimeConfig, RiskProfileConfig};
+
+        let config = builtin_deferral_config(false);
+        let security = Arc::new(SecurityPolicy::default());
+        let approved = ApprovalManager::from_risk_profile(&RiskProfileConfig {
+            auto_approve: vec!["file_read".into()],
+            ..RiskProfileConfig::default()
+        });
+        let prompt = ApprovalManager::from_risk_profile(&RiskProfileConfig {
+            always_ask: vec!["file_read".into()],
+            ..RiskProfileConfig::default()
+        });
+        for persistent in [true, false] {
+            // Both assembled registries expose a native reader, but only
+            // the actual mounted runtime can consume a persistent upload.
+            let runtime: Arc<dyn RuntimeAdapter> =
+                Arc::new(crate::platform::DockerRuntime::new(DockerRuntimeConfig {
+                    mount_workspace: persistent,
+                    ..Default::default()
+                }));
+            let built = built_with(vec![Box::new(FileReadTool::new_with_persistence(
+                Arc::clone(&security),
+                runtime.has_filesystem_access(),
+            ))]);
+            let mut out = ScopedToolRegistry::assemble(ScopedAssembly {
+                interactive: false,
+                config: &config,
+                agent_alias: "default",
+                security: &security,
+                built,
+                skills: &[],
+                runtime,
+                caller_allowed: None,
+                connect_mcp: false,
+                connect_peripherals: false,
+                exclude_memory: false,
+                acp_delivery: false,
+                list_deferred_mcp_specs: false,
+                emit_assembly_logs: false,
+                mcp_registry: None,
+            })
+            .await;
+            assert!(out.registry.iter().any(|tool| tool.name() == "file_read"));
+            assert_eq!(
+                out.registry.persistent_file_read_available(&[], &approved),
+                persistent
+            );
+            assert!(
+                !out.registry
+                    .persistent_file_read_available(&["FILE_READ".into()], &approved)
+            );
+            assert!(!out.registry.persistent_file_read_available(&[], &prompt));
+            out.registry.retain(|tool| tool.name() != "file_read");
+            assert!(!out.registry.persistent_file_read_available(&[], &approved));
+        }
+
+        let raw =
+            ScopedToolRegistry::from_raw_for_test(vec![Box::new(FileReadTool::new(security))]);
+        assert!(!raw.persistent_file_read_available(&[], &approved));
     }
 
     fn builtin_deferral_config(enabled: bool) -> Config {
@@ -3119,6 +3218,7 @@ mod tests {
                 Default::default(),
                 None,
                 None,
+                false,
             );
             supplied_only
                 .check_session_memory_pin(&pin_target())
@@ -3138,6 +3238,7 @@ mod tests {
                 projection,
                 None,
                 None,
+                false,
             );
             native_compat
                 .check_session_memory_pin(&pin_target())
@@ -3151,6 +3252,7 @@ mod tests {
                 Default::default(),
                 None,
                 None,
+                false,
             );
             assert!(
                 native.check_session_memory_pin(&pin_target()).is_err(),
@@ -3729,6 +3831,7 @@ mod tests {
                 Default::default(),
                 None,
                 None,
+                false,
             ),
             delegate_handle: None,
             ask_user_handle: None,

@@ -249,7 +249,7 @@ ws-transport = ["zeroclaw-config/ws-transport", "dep:tokio-tungstenite"]
 image-normalization = ["dep:image"]
 channel-telegram = ["image-normalization"]
 # Experimental typed account adapter only; no native library or listener factory.
-channel-telegram-account = ["dep:rusqlite", "dep:infer"]
+channel-telegram-account = ["dep:rusqlite", "dep:infer", "dep:zeroclaw-tools"]
 channel-lark = ["dep:aes", "dep:axum", "dep:cbc", "dep:prost", "ws-transport"]
 channel-git = ["provider-github", "provider-gitea"]
 # Forge providers for the git channel. `provider-github` (GitHub Apps) and

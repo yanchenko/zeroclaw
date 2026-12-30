@@ -36,6 +36,9 @@ struct Activation {
     voice_notes: bool,
     audio_files: bool,
     photos: bool,
+    documents: bool,
+    outbound_documents: bool,
+    outbound_voice_notes: bool,
     voice_channel: Option<String>,
 }
 impl Activation {
@@ -47,11 +50,7 @@ impl Activation {
 
     fn from_config(config: &Config, alias: &str) -> Result<Self> {
         ensure!(
-            !alias.is_empty()
-                && alias.len() <= 64
-                && alias
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            zeroclaw_config::helpers::validate_alias_key(alias).is_ok(),
             text("cli-telegram-account-profile-invalid")
         );
         let profile = config
@@ -174,6 +173,9 @@ impl Activation {
             voice_notes: profile.voice_notes,
             audio_files: profile.audio_files,
             photos: profile.photos,
+            documents: profile.documents,
+            outbound_documents: profile.outbound_documents,
+            outbound_voice_notes: profile.outbound_voice_notes,
             voice_channel: profile.voice_channel.clone(),
         })
     }
@@ -511,6 +513,11 @@ pub(super) async fn run(
         }
     };
     let voice_alias = activation.voice_alias().map(str::to_owned);
+    let voice_tts = zeroclaw_channels::telegram_account::configured_voice_tts(
+        config,
+        &activation.agent,
+        activation.outbound_voice_notes && !activation.draft_streaming,
+    );
     let host = NativeAccountHost::open_with_options(
         activation.alias,
         activation.agent,
@@ -521,6 +528,9 @@ pub(super) async fn run(
             voice_notes: activation.voice_notes,
             audio_files: activation.audio_files,
             photos: activation.photos,
+            documents: activation.documents,
+            outbound_documents: activation.outbound_documents,
+            voice_tts,
         },
     )
     .await?;
@@ -617,6 +627,57 @@ mod tests {
     use zeroclaw_config::schema::{AliasedAgentConfig, StreamMode, TelegramAccountConfig};
 
     #[test]
+    fn foreground_rejects_account_aliases_outside_config_grammar() {
+        let limit = "a".repeat(63);
+        let too_long = "a".repeat(64);
+        for (alias, accepted) in [
+            ("local", true),
+            ("local_2", true),
+            (limit.as_str(), true),
+            ("Bad-Alias", false),
+            ("foo__bar", false),
+            ("_bad", false),
+            ("bad_", false),
+            (too_long.as_str(), false),
+        ] {
+            // Otherwise-valid exact owner and profile: failure is the alias,
+            // not missing credentials, owner or a native library load.
+            let mut config = Config::default();
+            config.channels.telegram_account.insert(
+                alias.into(),
+                TelegramAccountConfig {
+                    enabled: true,
+                    account_generation: 1,
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    api_id: 1,
+                    native_library: "/trusted/unloaded-libtdjson.so".into(),
+                    state_directory: "/private/account".into(),
+                    ..Default::default()
+                },
+            );
+            config.agents.insert(
+                "owner".into(),
+                AliasedAgentConfig {
+                    channels: vec![format!("telegram_account.{alias}").into()],
+                    ..Default::default()
+                },
+            );
+            let result = Activation::from_config(&config, alias);
+            if accepted {
+                assert_eq!(result.unwrap().alias, alias);
+            } else {
+                let error = result.err().expect("invalid alias must deny");
+                assert_eq!(
+                    error.to_string(),
+                    text("cli-telegram-account-profile-invalid")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn foreground_profile_requires_one_exact_enabled_owner_and_no_other_channel() {
         let mut config = Config::default();
         config.channels.telegram_account.insert(
@@ -627,6 +688,9 @@ mod tests {
                 voice_notes: false,
                 audio_files: false,
                 photos: false,
+                documents: false,
+                outbound_documents: false,
+                outbound_voice_notes: false,
                 account_generation: 1,
                 self_id: 11,
                 owner_id: 42,

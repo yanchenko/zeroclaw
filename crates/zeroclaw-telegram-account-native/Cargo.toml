@@ -11,7 +11,7 @@ publish = false
 [features]
 default = ["native-projection"]
 native-projection = ["tdlib-native/native", "dep:tokio", "dep:tokio-util", "dep:zeroclaw-config", "dep:base64", "dep:zeroize", "dep:zeroclaw-log"]
-remember-credentials = ["native-projection", "dep:getrandom", "dep:sha2", "dep:tempfile"]
+remember-credentials = ["native-projection", "dep:getrandom", "dep:sha2"]
 web-onboarding = ["remember-credentials", "dep:qrcode"]
 # Explicit local shim required. Never enabled by default or distribution.
 native-calls = ["native-projection", "dep:tgcalls-native", "tgcalls-native/native", "zeroclaw-channels/channel-speech-to-speech", "zeroclaw-channels/grok-subscription-ws", "dep:zeroclaw-gemini-live", "dep:zeroclaw-providers", "dep:zeroclaw-spawn"]
@@ -22,6 +22,7 @@ gpt-subscription-rtc = ["native-calls", "zeroclaw-channels/gpt-subscription-rtc"
 tdlib-native = { git = "https://github.com/yanchenko/tdlib-native", rev = "3b4a1eb75c495308ffb41ead7b38740b8d01f06a", default-features = false }
 tgcalls-native = { git = "https://github.com/yanchenko/tgcalls-native", rev = "7df0e81382fb9939fb37fe28537a6bd4ce0e03d2", default-features = false, optional = true }
 zeroclaw-channels = { workspace = true, features = ["channel-telegram-account"] }
+zeroclaw-api.workspace = true
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -29,7 +30,7 @@ base64 = { version = "0.22", optional = true }
 zeroize = { version = "1.8", optional = true }
 getrandom = { version = "0.4", optional = true }
 sha2 = { version = "0.10", optional = true }
-tempfile = { version = "3.26", optional = true }
+tempfile = "3.26"
 qrcode = { version = "0.14", default-features = false, optional = true }
 
 tokio = { version = "1.52", features = ["macros", "rt", "sync", "time"], optional = true }
@@ -41,7 +42,8 @@ zeroclaw-providers = { workspace = true, optional = true }
 zeroclaw-spawn = { workspace = true, optional = true }
 
 [dev-dependencies]
+wiremock = "0.6"
+zeroclaw-config.workspace = true
+tokio-util = { version = "0.7", default-features = false }
 zeroclaw-channels = { workspace = true, features = ["test-util"] }
-zeroclaw-api.workspace = true
-tempfile = "3.26"
 tokio = { version = "1.52", features = ["macros", "rt", "sync", "time"] }
