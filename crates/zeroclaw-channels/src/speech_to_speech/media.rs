@@ -103,7 +103,9 @@ mod diagnostic_tests {
     }
 }
 
-const CAPTURE_AGE: Duration = Duration::from_millis(100);
+/// Shared end-to-end capture budget, measured from the original transport
+/// capture time, including assembly, resampling and provider handoff.
+pub const CAPTURE_AGE: Duration = Duration::from_millis(100);
 // Bound buffered *future playout*, not total response or call duration.
 // Models can generate speech faster than realtime. A stalled consumer, not
 // the time a future sample was generated, determines whether a queue is stale.

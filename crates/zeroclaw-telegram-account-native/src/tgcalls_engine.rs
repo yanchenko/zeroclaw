@@ -13,7 +13,7 @@ use zeroclaw_channels::{
     speech_to_speech::{
         SpeechToSpeechChannel, build_broker_setup,
         media::{
-            VoiceFlowMeter, admitted_call_media,
+            CAPTURE_AGE, VoiceFlowMeter, admitted_call_media,
             pcm48k::{CaptureDisposition, NativePlayback48k, Pcm48kBridge, PlaybackConsumption},
         },
         resolve_persona,
@@ -24,7 +24,8 @@ use zeroclaw_config::schema::SpeechToSpeechConfig;
 use zeroclaw_gemini_live::session::{ClientConfig, Session};
 
 const FRAME: Duration = Duration::from_millis(10);
-const CAPTURE_FRESHNESS: Duration = Duration::from_millis(20);
+// Strict dequeue age cap; not the total shared capture-to-provider budget.
+const NATIVE_CAPTURE_MAX_AGE: Duration = Duration::from_millis(20);
 // Pinned InstanceV2ReferenceImpl uses a 20s disconnected-state timeout.
 const NATIVE_INITIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 // Local experimental session cap, not a provider-imposed limit.
@@ -96,7 +97,13 @@ fn media_operation<T>(operation: &'static str, result: Result<T>) -> Result<T> {
 }
 
 fn capture_deadline(pop_started: Instant, queue_age: Duration) -> Result<Instant> {
-    CAPTURE_FRESHNESS
+    ensure!(
+        queue_age <= NATIVE_CAPTURE_MAX_AGE,
+        "native capture freshness invalid"
+    );
+    // Native age measured at pop includes original enqueue age. Starting
+    // from before the pop is conservative, and pairing cannot renew it.
+    CAPTURE_AGE
         .checked_sub(queue_age)
         .and_then(|remaining| pop_started.checked_add(remaining))
         .ok_or_else(|| anyhow::Error::msg("native capture freshness invalid"))
@@ -201,7 +208,7 @@ where
 struct RegisteredBrokerPort {
     bridge: Pcm48kBridge,
     tracked: bool,
-    flow: VoiceFlowMeter<6>,
+    flow: VoiceFlowMeter<8>,
 }
 impl RegisteredBrokerPort {
     fn new(bridge: Pcm48kBridge, tracked: bool) -> Self {
@@ -217,6 +224,8 @@ impl RegisteredBrokerPort {
                     "submitted_20ms_pairs",
                     "dropped",
                     "closed",
+                    "pending_half_expired",
+                    "pending_half_nonadjacent",
                 ],
             ),
         }
@@ -272,6 +281,9 @@ impl VoiceMediaPort for RegisteredBrokerPort {
         self.bridge.is_closed()
     }
     fn close(&mut self) {
+        let (expired, nonadjacent) = self.bridge.capture_half_losses();
+        self.flow.set(6, expired);
+        self.flow.set(7, nonadjacent);
         self.bridge.close();
     }
 }
@@ -722,9 +734,10 @@ impl VoiceEngine for TgCallsEngine {
         }
         self.check()?;
         let pop_started = Instant::now();
-        if let Some(capture) =
-            native_operation("pop_pcm_fresh", self.call.pop_pcm_fresh(CAPTURE_FRESHNESS))?
-        {
+        if let Some(capture) = native_operation(
+            "pop_pcm_fresh",
+            self.call.pop_pcm_fresh(NATIVE_CAPTURE_MAX_AGE),
+        )? {
             self.flow.pcm(0, 1, &capture.frame);
             ensure!(
                 capture.sequence != 0
@@ -1174,12 +1187,61 @@ mod tests {
         assert!(current_playback_epoch(Some(7), Some(8)).is_err());
     }
 
+    #[tokio::test]
+    async fn native_capture_phase_pairs_with_absolute_budget_without_revival() {
+        let stop = CancellationToken::new();
+        let (old_endpoint, _old_driver) = admitted_call_media("fixture", &stop).unwrap();
+        let (endpoint, _driver) = admitted_call_media("fixture", &stop).unwrap();
+        let mut old = Pcm48kBridge::new_tracked(old_endpoint);
+        let mut bridge = Pcm48kBridge::new_tracked(endpoint);
+        // Realistic 15ms native dequeue age on both 10ms host slots. The old
+        // total budget equaled the dequeue cap, leaving just 5ms to pair.
+        let age = Duration::from_millis(15);
+        let first = Instant::now();
+        assert_eq!(
+            old.capture_remote(1, [1000; 480], first + NATIVE_CAPTURE_MAX_AGE - age),
+            CaptureDisposition::Buffered
+        );
+        assert_eq!(
+            bridge.capture_remote(1, [1000; 480], capture_deadline(first, age).unwrap()),
+            CaptureDisposition::Buffered
+        );
+        tokio::time::sleep_until((first + FRAME).into()).await;
+        let second = Instant::now();
+        assert_eq!(
+            old.capture_remote(2, [1000; 480], second + NATIVE_CAPTURE_MAX_AGE - age),
+            CaptureDisposition::Buffered
+        );
+        assert_eq!(old.capture_half_losses(), (1, 0));
+        assert_eq!(
+            bridge.capture_remote(2, [1000; 480], capture_deadline(second, age).unwrap()),
+            CaptureDisposition::Submitted
+        );
+        assert_eq!(bridge.capture_half_losses(), (0, 0));
+        // A missing slot still retires an old unsubmitted half.
+        let now = Instant::now();
+        assert_eq!(
+            bridge.capture_remote(3, [1000; 480], capture_deadline(now, age).unwrap()),
+            CaptureDisposition::Buffered
+        );
+        assert_eq!(
+            bridge.capture_remote(5, [1000; 480], capture_deadline(now, age).unwrap()),
+            CaptureDisposition::Buffered
+        );
+        assert_eq!(bridge.capture_half_losses(), (0, 1));
+        // Stale native frames still cannot enter even if the shared budget remains.
+        assert!(capture_deadline(now, Duration::from_millis(21)).is_err());
+    }
+
     #[test]
     fn native_queue_age_and_elapsed_pop_share_one_capture_deadline() {
         let before_pop = Instant::now();
         let deadline = capture_deadline(before_pop, Duration::from_millis(15)).unwrap();
-        assert!(before_pop + Duration::from_millis(4) < deadline);
-        assert_eq!(before_pop + Duration::from_millis(5), deadline);
+        assert_eq!(
+            before_pop + CAPTURE_AGE - Duration::from_millis(15),
+            deadline
+        );
+        assert!(before_pop + FRAME < deadline);
         assert!(capture_deadline(before_pop, Duration::from_millis(21)).is_err());
     }
 }

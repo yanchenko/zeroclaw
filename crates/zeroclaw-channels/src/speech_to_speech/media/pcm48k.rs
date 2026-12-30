@@ -137,6 +137,8 @@ pub struct Pcm48kBridge {
     down: Fir<97>,
     pending_capture: Option<(Instant, [i16; 160])>,
     last_capture: Option<u64>,
+    pending_half_expired: u64,
+    pending_half_nonadjacent: u64,
     up: Fir<65>,
     pending_playback: Option<([i16; 480], Option<PlaybackMarker>)>,
     last_playback: Option<u64>,
@@ -164,6 +166,8 @@ impl Pcm48kBridge {
             down: Fir::default(),
             pending_capture: None,
             last_capture: None,
+            pending_half_expired: 0,
+            pending_half_nonadjacent: 0,
             up: Fir::default(),
             pending_playback: None,
             last_playback: None,
@@ -179,6 +183,12 @@ impl Pcm48kBridge {
 
     pub fn close(&self) {
         self.endpoint.close();
+    }
+
+    /// Per-call loss counts (expired first half, nonadjacent local slot).
+    /// Sample once on close, never log while pacing PCM.
+    pub fn capture_half_losses(&self) -> (u64, u64) {
+        (self.pending_half_expired, self.pending_half_nonadjacent)
     }
 
     /// Drop an incomplete or stale capture pair without resetting unrelated
@@ -244,6 +254,9 @@ impl Pcm48kBridge {
                 return CaptureDisposition::Dropped;
             }
             if previous.checked_add(1) != Some(tick) {
+                if self.pending_capture.is_some() {
+                    self.pending_half_nonadjacent = self.pending_half_nonadjacent.saturating_add(1);
+                }
                 self.reset_capture();
             }
         }
@@ -260,6 +273,7 @@ impl Pcm48kBridge {
         {
             // Old first half is unusable; the still-current second slot can
             // begin a fresh pair, with cleared old filter history.
+            self.pending_half_expired = self.pending_half_expired.saturating_add(1);
             self.reset_capture();
         }
         let mut half = [0; 160];
