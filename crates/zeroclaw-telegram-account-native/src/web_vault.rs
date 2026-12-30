@@ -671,6 +671,7 @@ mod tests {
                 state_directory: root.to_str().unwrap().into(),
                 voice_provider: Some(provider.clone()),
                 capabilities: Default::default(),
+                excluded_tools: Vec::new(),
                 web_vault: Some(VAULT_FORMAT.into()),
             },
         );

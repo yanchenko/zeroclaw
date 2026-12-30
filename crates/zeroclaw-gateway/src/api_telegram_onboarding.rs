@@ -232,10 +232,12 @@ struct Confirmation {
     #[serde(default)]
     capabilities: Option<TelegramAccountCapabilities>,
 }
-/// Project only the validated non-secret enrollment scope; consent and
-/// credentials never enter config.
+/// Project the validated non-secret enrollment scope. Preserve operator
+/// tool restrictions from the exact existing profile; consent and credentials
+/// never enter config.
 fn confirmed_profile(
     scope: &zeroclaw_telegram_account_native::EnrollmentScope,
+    existing: Option<&TelegramAccountConfig>,
 ) -> TelegramAccountConfig {
     TelegramAccountConfig {
         enabled: true,
@@ -248,6 +250,7 @@ fn confirmed_profile(
         state_directory: scope.state_directory.to_string_lossy().into_owned(),
         voice_provider: scope.voice_provider.clone(),
         capabilities: scope.capabilities,
+        excluded_tools: existing.map_or_else(Vec::new, |profile| profile.excluded_tools.clone()),
         web_vault: Some(TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT.into()),
     }
 }
@@ -282,10 +285,11 @@ async fn confirm(
     let profile_path = format!("channels.telegram_account.{}", scope.alias);
     let route_path = format!("agents.{}.channels", scope.agent);
     let key = format!("telegram_account.{}", scope.alias);
+    let profile = confirmed_profile(&scope, before.channels.telegram_account.get(&scope.alias));
     config
         .channels
         .telegram_account
-        .insert(scope.alias.clone(), confirmed_profile(&scope));
+        .insert(scope.alias.clone(), profile);
     let Some(agent) = config.agents.get_mut(&scope.agent) else {
         controller.confirmation_failed(&id, &form.setup_id).await;
         return no_store(StatusCode::CONFLICT);
@@ -412,8 +416,6 @@ mod tests {
         };
         let mut scope = scope;
         scope.capabilities.photos = true;
-        let profile = confirmed_profile(&scope);
-        assert_eq!(profile.capabilities, scope.capabilities);
         let legacy: Confirmation =
             serde_json::from_str(r#"{"setup_id":"fixture","allow_chat":false}"#).unwrap();
         assert!(legacy.capabilities.is_none());
@@ -423,6 +425,14 @@ mod tests {
             )
             .is_err()
         );
+        let existing = TelegramAccountConfig {
+            excluded_tools: vec!["shell".into(), "http_request".into()],
+            ..Default::default()
+        };
+        let profile = confirmed_profile(&scope, Some(&existing));
+        assert_eq!(profile.excluded_tools, existing.excluded_tools);
+        assert!(confirmed_profile(&scope, None).excluded_tools.is_empty());
+        assert_eq!(profile.capabilities, scope.capabilities);
         assert!(profile.enabled);
         assert_eq!(profile.owner_id, scope.owner_id);
         assert_eq!(profile.account_generation, scope.account_generation);
