@@ -3,7 +3,9 @@ use parking_lot::RwLock;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
-use zeroclaw_api::channel::{Channel, PollRequest, PollVoteReply, SendMessage};
+use zeroclaw_api::channel::{
+    Channel, ConversationCapabilityReadiness, PollRequest, PollVoteReply, SendMessage,
+};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::policy::ToolOperation;
@@ -677,6 +679,7 @@ mod tests {
         name: String,
         polls: Arc<RwLock<Vec<PollRequest>>>,
         sent: Arc<RwLock<Vec<String>>>,
+        readiness: RwLock<Option<ConversationCapabilityReadiness>>,
         fail: bool,
     }
 
@@ -686,6 +689,7 @@ mod tests {
                 name: name.to_string(),
                 polls: Arc::new(RwLock::new(Vec::new())),
                 sent: Arc::new(RwLock::new(Vec::new())),
+                readiness: RwLock::new(None),
                 fail,
             }
         }
@@ -712,6 +716,13 @@ mod tests {
             true
         }
 
+        async fn native_poll_readiness(
+            &self,
+            _recipient: &str,
+        ) -> Option<ConversationCapabilityReadiness> {
+            *self.readiness.read()
+        }
+
         async fn send_poll(&self, poll: &PollRequest) -> anyhow::Result<()> {
             if self.fail {
                 anyhow::bail!("poll rejected by the platform");
@@ -731,6 +742,32 @@ mod tests {
         ) -> anyhow::Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn explicit_poll_readiness_distinguishes_block_unknown_and_fallback() {
+        use ConversationCapabilityReadiness::{Available, Blocked, Unknown, Unsupported};
+        let channel = Arc::new(NativePollChannel::new("poll-fixture", false));
+        let tool = PollTool::new(
+            Arc::new(SecurityPolicy::default()),
+            make_channel_map(vec![channel.clone()]),
+        );
+        let args = || json!({"question":"Choose", "options":["A","B"], "channel":"poll-fixture","recipient":"peer"});
+        for readiness in [Blocked, Unknown] {
+            *channel.readiness.write() = Some(readiness);
+            assert!(!tool.execute(args()).await.unwrap().success);
+            assert!(channel.polls.read().is_empty());
+            assert!(channel.sent.read().is_empty());
+        }
+        *channel.readiness.write() = Some(Unsupported);
+        assert!(tool.execute(args()).await.unwrap().success);
+        assert!(channel.polls.read().is_empty());
+        assert_eq!(channel.sent.read().len(), 1);
+        *channel.readiness.write() = Some(Available);
+        assert!(tool.execute(args()).await.unwrap().success);
+        assert_eq!(channel.polls.read().len(), 1);
+        assert_eq!(channel.sent.read().len(), 1);
+        // Existing legacy WhatsApp test below covers None -> native implementation.
     }
 
     #[tokio::test]

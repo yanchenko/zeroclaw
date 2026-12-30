@@ -1516,6 +1516,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordinary_account_poll_readiness_is_exact_known_block_or_unknown() {
+        use zeroclaw_api::channel::{
+            ConversationCapabilityReadiness::{Blocked, Unknown},
+            PollRequest,
+        };
+        let dir = private_test_dir();
+        let (channel, mut outbound, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        assert_eq!(channel.native_poll_readiness("42").await, Some(Blocked));
+        assert_eq!(channel.native_poll_readiness("99").await, Some(Blocked));
+        assert!(
+            channel
+                .send_poll(&PollRequest::new(
+                    "42",
+                    "Question?",
+                    vec!["A".into(), "B".into()]
+                ))
+                .await
+                .is_err()
+        );
+        assert!(outbound.try_recv().is_err());
+        // Revoked Chat is still known ineligible; stale native identity is
+        // different evidence. No other recipient becomes available.
+        channel.revoke_native_chat_consent().await.unwrap();
+        assert_eq!(channel.native_poll_readiness("42").await, Some(Blocked));
+        channel.invalidate_identity().await.unwrap();
+        assert_eq!(channel.native_poll_readiness("42").await, Some(Unknown));
+        assert_eq!(channel.native_poll_readiness("99").await, Some(Blocked));
+        assert!(outbound.try_recv().is_err());
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn account_oversized_typed_update_refused_before_actor_queue() {
         let dir = private_test_dir();
         let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
