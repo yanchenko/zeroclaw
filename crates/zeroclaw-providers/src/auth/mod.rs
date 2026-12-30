@@ -2,6 +2,7 @@ pub mod anthropic_token;
 pub mod dpop;
 pub mod email_oauth2;
 pub mod gemini_oauth;
+pub mod gpt_subscription_voice;
 pub mod oauth_common;
 pub mod openai_oauth;
 pub mod profiles;
