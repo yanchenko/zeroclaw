@@ -239,7 +239,7 @@ enum SendPhase {
         epoch: NativeIdentityEpoch,
         task: OwnerTask<Result<Option<PreparedSend>>>,
     },
-    Native(NativeSend),
+    Native(Box<NativeSend>),
     Completing(OwnerTask<Result<SubmissionOutcome>>),
 }
 
@@ -578,7 +578,7 @@ impl NativeOwner {
     fn retire_send_on_shutdown(&mut self) {
         match self.send.take() {
             Some(SendPhase::Native(send)) => {
-                let (submission, epoch) = self.retire_send(send, true);
+                let (submission, epoch) = self.retire_send(*send, true);
                 let verdict = self
                     .runtime
                     .block_on(submission.complete_native(&self.channel, epoch));
@@ -658,7 +658,7 @@ impl NativeOwner {
                 match self.native.send(self.client, &request) {
                     Ok(pending) => {
                         send.pending = Some(pending);
-                        self.send = Some(SendPhase::Native(send));
+                        self.send = Some(SendPhase::Native(Box::new(send)));
                     }
                     Err(_) => self.begin_completion(send, true),
                 }
@@ -762,7 +762,7 @@ impl NativeOwner {
             let Some(SendPhase::Native(send)) = self.send.take() else {
                 anyhow::bail!("native send absent");
             };
-            self.begin_completion(send, true);
+            self.begin_completion(*send, true);
         }
         if self
             .verification
@@ -984,7 +984,7 @@ impl NativeOwner {
             let Some(SendPhase::Native(send)) = self.send.take() else {
                 anyhow::bail!("native send absent");
             };
-            self.begin_completion(send, false);
+            self.begin_completion(*send, false);
         }
         if let Some(outcome) = self.poll_completion()? {
             return Ok(outcome);
