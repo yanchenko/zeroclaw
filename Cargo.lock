@@ -16434,6 +16434,7 @@ version = "0.9.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "getrandom 0.4.3",
  "qrcode",
  "serde",
  "serde_json",
