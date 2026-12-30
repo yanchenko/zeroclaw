@@ -16980,6 +16980,10 @@ pub struct NativeAccountRegistration {
     channel: Arc<crate::telegram_account::TelegramAccountChannel>,
     projection: ChannelMessage,
     agent: String,
+    #[cfg(feature = "channel-speech-to-speech")]
+    owned_voice: Option<Arc<crate::speech_to_speech::SpeechToSpeechChannel>>,
+    #[cfg(feature = "channel-speech-to-speech")]
+    voice_backend: Option<(zeroclaw_config::schema::SpeechBackend, Option<String>)>,
 }
 #[cfg(not(any(test, feature = "channel-telegram-account")))]
 struct NativeAccountRegistration;
@@ -16995,7 +16999,110 @@ impl NativeAccountRegistration {
             channel,
             projection,
             agent,
+            #[cfg(feature = "channel-speech-to-speech")]
+            owned_voice: None,
+            #[cfg(feature = "channel-speech-to-speech")]
+            voice_backend: None,
         })
+    }
+
+    /// Construct the exact owned broker on the same registration. It cannot
+    /// be supplied by a second legacy factory or route a different agent.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub fn register_owned_voice(
+        &mut self,
+        alias: &str,
+    ) -> Result<Arc<crate::speech_to_speech::SpeechToSpeechChannel>> {
+        self.register_owned_voice_backend(
+            alias,
+            zeroclaw_config::schema::SpeechBackend::GeminiLive,
+            None,
+        )
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub fn register_owned_voice_for_profile(
+        &mut self,
+        alias: &str,
+        profile: &zeroclaw_config::schema::SpeechToSpeechConfig,
+    ) -> Result<Arc<crate::speech_to_speech::SpeechToSpeechChannel>> {
+        use zeroclaw_config::schema::SpeechBackend;
+        let subscription = match profile.backend {
+            SpeechBackend::GeminiLive => None,
+            SpeechBackend::GrokLive => Some(
+                profile
+                    .eligible_grok_live_profile()
+                    .ok_or_else(|| {
+                        anyhow::Error::msg("eligible named Grok subscription profile required")
+                    })?
+                    .to_owned(),
+            ),
+            SpeechBackend::GptLive => anyhow::bail!("unsupported native account voice provider"),
+        };
+        self.register_owned_voice_backend(alias, profile.backend, subscription)
+    }
+
+    /// Trusted local host supplies the external subscription exchange in its
+    /// media factory; the ordinary profile-only constructor still rejects GPT.
+    #[cfg(feature = "gpt-subscription-rtc")]
+    pub fn register_owned_gpt_subscription(
+        &mut self,
+        alias: &str,
+        profile: &zeroclaw_config::schema::SpeechToSpeechConfig,
+    ) -> Result<Arc<crate::speech_to_speech::SpeechToSpeechChannel>> {
+        anyhow::ensure!(
+            profile.external_gpt_subscription_profile(),
+            "external GPT subscription profile required"
+        );
+        self.register_owned_voice_backend(alias, profile.backend, None)
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    fn register_owned_voice_backend(
+        &mut self,
+        alias: &str,
+        backend: zeroclaw_config::schema::SpeechBackend,
+        subscription: Option<String>,
+    ) -> Result<Arc<crate::speech_to_speech::SpeechToSpeechChannel>> {
+        anyhow::ensure!(
+            self.owned_voice.is_none()
+                && !alias.is_empty()
+                && alias.len() <= 64
+                && alias
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "native account voice alias invalid or already registered"
+        );
+        let channel = Arc::new(crate::speech_to_speech::SpeechToSpeechChannel::new_owned(
+            alias,
+            self.agent.clone(),
+        )?);
+        self.owned_voice = Some(channel.clone());
+        self.voice_backend = Some((backend, subscription));
+        Ok(channel)
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub fn owner_agent(&self) -> &str {
+        &self.agent
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub fn validate_config(&self, config: &Config) -> Result<()> {
+        self.validate(config, &enabled_agent_aliases(config))
+    }
+
+    fn voice_alias(&self) -> Option<&str> {
+        #[cfg(feature = "channel-speech-to-speech")]
+        {
+            self.owned_voice
+                .as_ref()
+                .map(|voice| zeroclaw_api::attribution::Attributable::alias(voice.as_ref()))
+        }
+        #[cfg(not(feature = "channel-speech-to-speech"))]
+        {
+            None
+        }
     }
 
     fn key(&self) -> String {
@@ -17013,6 +17120,41 @@ impl NativeAccountRegistration {
             "native account owner agent not enabled"
         );
         let key = self.key();
+        let voice_key = self
+            .voice_alias()
+            .map(|alias| format!("speech_to_speech.{alias}"));
+        let mut voice_owner_count = 0;
+        #[cfg(feature = "channel-speech-to-speech")]
+        if let Some(alias) = self.voice_alias() {
+            let (backend, subscription) = self
+                .voice_backend
+                .as_ref()
+                .ok_or_else(|| anyhow::Error::msg("native account voice backend absent"))?;
+            anyhow::ensure!(
+                config
+                    .channels
+                    .speech_to_speech
+                    .get(alias)
+                    .is_some_and(|voice| {
+                        voice.enabled
+                            && voice.backend == *backend
+                            && match backend {
+                                zeroclaw_config::schema::SpeechBackend::GeminiLive => {
+                                    subscription.is_none()
+                                }
+                                zeroclaw_config::schema::SpeechBackend::GrokLive => {
+                                    voice.eligible_grok_live_profile() == subscription.as_deref()
+                                }
+                                zeroclaw_config::schema::SpeechBackend::GptLive => {
+                                    cfg!(feature = "gpt-subscription-rtc")
+                                        && subscription.is_none()
+                                        && voice.external_gpt_subscription_profile()
+                                }
+                            }
+                    }),
+                "native account owned voice requires exact profile"
+            );
+        }
         // A declared exact route must agree with the explicit registration.
         // Reject alternate private aliases/namespace ownership, not a
         // legacy fallback inferred from configurations with no bindings.
@@ -17030,8 +17172,22 @@ impl NativeAccountRegistration {
                         "native account configured owner collision"
                     );
                 }
+                if voice_key.as_deref() == Some(route) {
+                    anyhow::ensure!(owner == &self.agent, "native account voice owner collision");
+                    voice_owner_count += 1;
+                }
+                if voice_key.is_some() {
+                    anyhow::ensure!(
+                        route != "speech_to_speech",
+                        "native account bare voice collision"
+                    );
+                }
             }
         }
+        anyhow::ensure!(
+            voice_key.is_none() || voice_owner_count == 1,
+            "native account voice owner absent or ambiguous"
+        );
         Ok(())
     }
 
@@ -17054,6 +17210,23 @@ impl NativeAccountRegistration {
             ),
             channel,
         });
+        #[cfg(feature = "channel-speech-to-speech")]
+        if let Some(voice) = &self.owned_voice {
+            let alias = zeroclaw_api::attribution::Attributable::alias(voice.as_ref());
+            anyhow::ensure!(
+                !channels.iter().any(|channel| {
+                    channel.channel.name() == "speech_to_speech"
+                        && channel.alias.as_deref() == Some(alias)
+                }),
+                "native account voice registration collision"
+            );
+            let channel: Arc<dyn Channel> = voice.clone();
+            channels.push(ConfiguredChannel {
+                display_name: "Speech-to-Speech",
+                alias: Some(alias.to_string()),
+                channel,
+            });
+        }
         Ok(())
     }
 
@@ -17064,7 +17237,7 @@ impl NativeAccountRegistration {
     ) -> Result<()> {
         let ctx = agent_ctxs
             .get(&self.agent)
-            .ok_or_else(|| anyhow::anyhow!("native account owner agent absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("native account owner agent absent"))?;
         let key = self.key();
         let exact: Arc<dyn Channel> = self.channel.clone();
         anyhow::ensure!(
@@ -17080,6 +17253,24 @@ impl NativeAccountRegistration {
             .await?;
         owners.retain(|route, _| !is_telegram_account_namespace(route));
         owners.insert(key, self.agent.clone());
+        #[cfg(feature = "channel-speech-to-speech")]
+        if let Some(voice) = &self.owned_voice {
+            let alias = zeroclaw_api::attribution::Attributable::alias(voice.as_ref());
+            let key = format!("speech_to_speech.{alias}");
+            let exact: Arc<dyn Channel> = voice.clone();
+            anyhow::ensure!(
+                ctx.channels_by_name
+                    .get(&key)
+                    .is_some_and(|ch| Arc::ptr_eq(ch, &exact))
+                    && !ctx
+                        .channels_by_name
+                        .get("speech_to_speech")
+                        .is_some_and(|ch| Arc::ptr_eq(ch, &exact)),
+                "native account voice registry mismatch"
+            );
+            owners.insert(key, self.agent.clone());
+            owners.remove("speech_to_speech");
+        }
         Ok(())
     }
 }
@@ -17153,7 +17344,9 @@ fn configured_channel_map(configured: &[ConfiguredChannel]) -> HashMap<String, A
         let name = cc.channel.name();
         let composite = composite_channel_key(name, cc.alias.as_deref());
         map.insert(composite, Arc::clone(&cc.channel));
-        if !is_telegram_account_namespace(name) && name_counts.get(name).copied().unwrap_or(0) == 1
+        if !is_telegram_account_namespace(name)
+            && !(is_speech_broker_channel(name) && cc.channel.requires_individual_ingress())
+            && name_counts.get(name).copied().unwrap_or(0) == 1
         {
             map.entry(name.to_string())
                 .or_insert_with(|| Arc::clone(&cc.channel));
@@ -17769,6 +17962,7 @@ fn collect_configured_channels(
         sop_engine,
         sop_audit,
         sop_driver_sink,
+        None,
     )
 }
 
@@ -17781,7 +17975,9 @@ fn collect_configured_channels_with_authority(
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
+    reserved_speech_alias: Option<&str>,
 ) -> Vec<ConfiguredChannel> {
+    let _ = reserved_speech_alias;
     let _ = authority;
     let _ = matrix_skip_context;
     let _ = tool_specs;
@@ -19553,6 +19749,9 @@ fn collect_configured_channels_with_authority(
 
     #[cfg(feature = "channel-speech-to-speech")]
     for (alias, s2s) in &config.channels.speech_to_speech {
+        if reserved_speech_alias == Some(alias.as_str()) {
+            continue;
+        }
         if !active_channel_aliases.contains(&format!("speech_to_speech.{alias}")) {
             continue;
         }
@@ -20881,6 +21080,12 @@ async fn start_channels_with_registration(
                 );
             }
 
+            #[cfg(any(test, feature = "channel-telegram-account"))]
+            let reserved_speech_alias = native_account
+                .as_ref()
+                .and_then(NativeAccountRegistration::voice_alias);
+            #[cfg(not(any(test, feature = "channel-telegram-account")))]
+            let reserved_speech_alias = None;
             let mut configured_channels: Vec<ConfiguredChannel> =
                 collect_configured_channels_with_authority(
                     &config_arc,
@@ -20892,6 +21097,7 @@ async fn start_channels_with_registration(
                     sop_engine.clone(),
                     sop_audit.clone(),
                     sop_driver_sink.clone(),
+                    reserved_speech_alias,
                 );
 
             #[cfg(feature = "channel-nostr")]
