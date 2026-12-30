@@ -11048,6 +11048,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tgcalls-native"
+version = "0.1.0"
+source = "git+https://github.com/yanchenko/tgcalls-native?rev=7df0e81382fb9939fb37fe28537a6bd4ce0e03d2#7df0e81382fb9939fb37fe28537a6bd4ce0e03d2"
+dependencies = [
+ "tgcalls-native-sys",
+]
+
+[[package]]
+name = "tgcalls-native-sys"
+version = "0.1.0"
+source = "git+https://github.com/yanchenko/tgcalls-native?rev=7df0e81382fb9939fb37fe28537a6bd4ce0e03d2#7df0e81382fb9939fb37fe28537a6bd4ce0e03d2"
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14971,8 +14984,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tokio-util",
  "tokio-tungstenite 0.29.0",
+ "tokio-util",
  "tracing",
 ]
 
@@ -15546,6 +15559,7 @@ dependencies = [
  "serde_json",
  "tdlib-native",
  "tempfile",
+ "tgcalls-native",
  "tokio",
  "tokio-util",
  "zeroclaw-api",

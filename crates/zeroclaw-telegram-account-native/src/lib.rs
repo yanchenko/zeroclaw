@@ -11,6 +11,8 @@ mod native_owner;
 mod selective;
 mod send_meta;
 mod submission;
+#[cfg(feature = "native-calls")]
+mod tgcalls_engine;
 mod voice_call;
 
 pub use authenticated_bootstrap::ExistingSessionParameters;
