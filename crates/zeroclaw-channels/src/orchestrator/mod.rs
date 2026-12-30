@@ -12261,10 +12261,70 @@ async fn process_channel_message_body(
     // Fresh per-turn routing handle, scoped into TURN_ROUTING for the duration of
     // the tool-call loop below. Allocating per turn (rather than clearing a shared
     // handle) keeps concurrent same-agent turns from reading each other's routes.
-    let turn_routing: tools::TurnRoutingHandle =
-        std::sync::Arc::new(std::sync::Mutex::new(tools::TurnRouting::default()));
-
     let sender_voice = sender_prefers_voice(&ctx, &msg);
+    let routing_state = if let Some(channel) = target_channel.as_ref()
+        && channel.requires_individual_ingress()
+        && !use_draft_streaming
+        && !channel.supports_draft_updates()
+        && !ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
+        && sender_voice != Some(true)
+        && !msg.id.is_empty()
+        && msg.merged_message_ids.is_empty()
+        && ctx
+            .channels_by_name
+            .get(&channel_composite)
+            .is_some_and(|exact| Arc::ptr_eq(exact, channel))
+        && channel
+            .final_reply_attachment_readiness(&msg.reply_target, &msg.id)
+            .await
+            == zeroclaw_api::channel::ConversationCapabilityReadiness::Available
+    {
+        // Only an opting-in adapter's exact bound receipt can mint an origin.
+        // Preserve a minimal projection for the existing live restriction
+        // resolver; no inbound content or attachments are retained here.
+        let mut scope = ChannelMessage::new(
+            &msg.id,
+            &msg.sender,
+            &msg.reply_target,
+            "",
+            &msg.channel,
+            msg.timestamp,
+        );
+        scope.channel_alias = msg.channel_alias.clone();
+        let live_ctx = Arc::clone(&ctx);
+        let cancel = cancellation_token.clone();
+        tools::TurnRouting::with_final_origin(tools::FinalReplyOrigin::new(
+            channel_composite.clone(),
+            Arc::clone(channel),
+            msg.reply_target.clone(),
+            msg.id.clone(),
+            move || {
+                if cancel.is_cancelled()
+                    || live_ctx
+                        .hooks
+                        .as_ref()
+                        .is_some_and(|hooks| !hooks.is_empty())
+                    || !live_ctx.security.is_tool_allowed("send_via")
+                    || live_ctx
+                        .security
+                        .authorize_tool_operation(
+                            zeroclaw_config::policy::ToolOperation::Act,
+                            "send_via",
+                        )
+                        .is_err()
+                {
+                    return false;
+                }
+                let restriction = channel_tool_restriction(live_ctx.as_ref(), &scope);
+                !channel_turn_excluded_tools(live_ctx.as_ref(), &scope, &restriction)
+                    .iter()
+                    .any(|excluded| excluded.trim().eq_ignore_ascii_case("send_via"))
+            },
+        ))
+    } else {
+        tools::TurnRouting::default()
+    };
+    let turn_routing: tools::TurnRoutingHandle = Arc::new(Mutex::new(routing_state));
     let draft_updater = if use_draft_streaming {
         // Partial: accumulate text and edit a single draft message.
         if let (Some(rx), Some(draft_id_ref), Some(channel_ref)) = (
@@ -13025,6 +13085,18 @@ async fn process_channel_message_body(
     // acknowledgement once the turn ends.
     let reaction_succeeded = matches!(&llm_result, LlmExecutionResult::Completed(Ok(_)));
 
+    // Close the staging slot once the loop has returned. Quiet, failed or
+    // cancelled turns explicitly drop owned bytes without any delivery.
+    let staged_attachment = turn_routing
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_final_attachment();
+    let staged_attachment = if matches!(&llm_result, LlmExecutionResult::Completed(Ok(response)) if !is_quiet_reply(response))
+    {
+        staged_attachment
+    } else {
+        None
+    };
     match llm_result {
         LlmExecutionResult::Cancelled => {
             if !history_resync_failed && !completed_turn_messages.is_empty() {
@@ -13412,7 +13484,41 @@ async fn process_channel_message_body(
                     Complete,
                     Partial,
                 }
-                let delivery_result = if duplicate_of_immediate_send {
+                let staged_final = staged_attachment.is_some();
+                let delivery_result = if let Some(staged) = staged_attachment {
+                    if is_redirect
+                        || force_voice_override
+                        || use_draft_streaming
+                        || channel.supports_draft_updates()
+                        || draft_message_id.is_some()
+                        || ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
+                        || cancellation_token.is_cancelled()
+                    {
+                        Err(anyhow::Error::msg(
+                            "staged final attachment no longer eligible",
+                        ))
+                    } else if let Some(attachment) = staged
+                        .into_verified(&channel_composite, channel, &delivery_recipient, &msg.id)
+                        .await
+                    {
+                        if cancellation_token.is_cancelled() {
+                            Err(anyhow::Error::msg("staged final attachment cancelled"))
+                        } else {
+                            let message = final_message
+                                .with_attachments(vec![attachment])
+                                .with_inline_attachments(false)
+                                .suppress_voice();
+                            channel
+                                .send_final(&message)
+                                .await
+                                .map(|()| ReplyDelivery::Complete)
+                        }
+                    } else {
+                        Err(anyhow::Error::msg(
+                            "staged final attachment authorization changed",
+                        ))
+                    }
+                } else if duplicate_of_immediate_send {
                     // The draft belongs to the originating channel/recipient,
                     // even when routing later redirected the final reply.
                     if let (Some(orig_ch), Some(draft_id)) =
@@ -13666,7 +13772,8 @@ async fn process_channel_message_body(
                 // copied bare. Only after a delivered reply (a notice for a reply nobody got would
                 // be noise), in the same thread, never voiced. A dropped send leaves a log signal
                 // and does not fail the turn.
-                if reply_delivered
+                if !staged_final
+                    && reply_delivered
                     && let Some(notice) = separate_fallback_notice.as_deref()
                     && let Err(e) = channel
                         .send(
@@ -13688,7 +13795,8 @@ async fn process_channel_message_body(
                 // The block is the operator-facing audit surface for the feature,
                 // so a dropped send must leave a log signal rather than silently
                 // disappear.
-                if let Some(ref block) = receipts_block
+                if !staged_final
+                    && let Some(ref block) = receipts_block
                     && let Err(e) = channel
                         .send(
                             &SendMessage::new(block, &delivery_recipient)
