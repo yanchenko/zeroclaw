@@ -1,0 +1,888 @@
+{
+  "run_kind": "fixture",
+  "fixture_case": "duplicate",
+  "base_sha": "21873db6e76ec43ad8bb5e5b5f177b20592e1461",
+  "scope": "Fixed integration-agent unknown-tool recovery source excerpts",
+  "source": [
+    {
+      "path": "AGENTS.md",
+      "blob_sha": "8371098e235642ef164ffd6336e13d6ad4e1a754",
+      "first_line": 20,
+      "last_line": 37,
+      "lines": [
+        {
+          "line": 20,
+          "text": "- Production paths must propagate errors. Avoid `unwrap()` and `expect()` unless a documented invariant makes panic impossible."
+        },
+        {
+          "line": 21,
+          "text": "- Do not suppress unused production code with underscore names or `#[allow(dead_code)]`; remove it, connect it, or track it. Underscore names remain valid for required but intentionally unused API, trait, or callback parameters."
+        },
+        {
+          "line": 22,
+          "text": ""
+        },
+        {
+          "line": 23,
+          "text": "## Working Rules"
+        },
+        {
+          "line": 24,
+          "text": ""
+        },
+        {
+          "line": 25,
+          "text": "1. Read the owning module, factory wiring, adjacent tests, and relevant docs before editing."
+        },
+        {
+          "line": 26,
+          "text": "2. For architecture, config, security, workflow, governance, CI, release, or agent-assisted changes, start with `docs/book/src/contributing/architecture-map.md`."
+        },
+        {
+          "line": 27,
+          "text": "3. Name the source of truth before introducing state."
+        },
+        {
+          "line": 28,
+          "text": "4. Keep one concern per PR. Avoid unrelated cleanup and do not mix broad formatting changes with functional changes."
+        },
+        {
+          "line": 29,
+          "text": "5. Do not add heavy dependencies for minor convenience, speculative abstractions, or config keys and feature flags without a concrete use case."
+        },
+        {
+          "line": 30,
+          "text": "6. Add the smallest useful implementation and tests at the real behavior boundary."
+        },
+        {
+          "line": 31,
+          "text": "7. Validate at the change's risk level, report commands actually run, and document behavior, risk, side effects, and rollback."
+        },
+        {
+          "line": 32,
+          "text": "8. Use a non-`master` branch, open a PR to `master`, and never push directly to `master`."
+        },
+        {
+          "line": 33,
+          "text": "9. Use conventional commits and the full PR template. Prefer small PRs and do not add bot or AI attribution footers."
+        },
+        {
+          "line": 34,
+          "text": "10. Declare stacked work with `Depends on #...` and replacement work with `Supersedes #...`."
+        },
+        {
+          "line": 35,
+          "text": ""
+        },
+        {
+          "line": 36,
+          "text": "Subagents must set their working directory to the repository root before shell or filesystem work. Do not assume an inherited working directory."
+        },
+        {
+          "line": 37,
+          "text": ""
+        }
+      ]
+    },
+    {
+      "path": "docs/book/src/contributing/testing.md",
+      "blob_sha": "be2c721b0110e2420bffaefc505a4641c9c7e273",
+      "first_line": 1,
+      "last_line": 25,
+      "lines": [
+        {
+          "line": 1,
+          "text": "# Testing"
+        },
+        {
+          "line": 2,
+          "text": ""
+        },
+        {
+          "line": 3,
+          "text": "ZeroClaw uses a five-level testing taxonomy backed by filesystem layout. Each level has a different boundary and a different cost; pick the lowest level that proves what you need to prove."
+        },
+        {
+          "line": 4,
+          "text": ""
+        },
+        {
+          "line": 5,
+          "text": "When a PR claims behavior that a user directly runs, clicks, sends, installs, or observes, use [User-boundary proof](./user-boundary-proof.md) to identify the smallest test or manual check that reaches that boundary."
+        },
+        {
+          "line": 6,
+          "text": ""
+        },
+        {
+          "line": 7,
+          "text": "## The five levels"
+        },
+        {
+          "line": 8,
+          "text": ""
+        },
+        {
+          "line": 9,
+          "text": "| Level | What it tests | Boundary | Where it lives |"
+        },
+        {
+          "line": 10,
+          "text": "|---|---|---|---|"
+        },
+        {
+          "line": 11,
+          "text": "| **Unit** | A single function or struct | Everything mocked | `#[cfg(test)]` blocks in `src/**` or co-located `tests.rs` |"
+        },
+        {
+          "line": 12,
+          "text": "| **Component** | One subsystem inside its own boundary | Subsystem real, everything else mocked | `tests/component/` |"
+        },
+        {
+          "line": 13,
+          "text": "| **Integration** | Multiple internal components wired together | Real internals, external APIs mocked | `tests/integration/` |"
+        },
+        {
+          "line": 14,
+          "text": "| **System** | Full request \u2192 response across all internal boundaries | Only external APIs mocked | `tests/system/` |"
+        },
+        {
+          "line": 15,
+          "text": "| **Live** | Full stack with real external services | Nothing mocked, `#[ignore]`'d | `tests/live/` |"
+        },
+        {
+          "line": 16,
+          "text": ""
+        },
+        {
+          "line": 17,
+          "text": "Plus two non-test directories:"
+        },
+        {
+          "line": 18,
+          "text": ""
+        },
+        {
+          "line": 19,
+          "text": "| Directory | Purpose |"
+        },
+        {
+          "line": 20,
+          "text": "|---|---|"
+        },
+        {
+          "line": 21,
+          "text": "| `tests/manual/` | Human-driven test scripts (shell, Python), run directly, not via cargo |"
+        },
+        {
+          "line": 22,
+          "text": "| `tests/support/` | Shared mock infrastructure, not a test binary, included as `mod support;` from each level |"
+        },
+        {
+          "line": 23,
+          "text": ""
+        },
+        {
+          "line": 24,
+          "text": "## Running tests"
+        },
+        {
+          "line": 25,
+          "text": ""
+        }
+      ]
+    },
+    {
+      "path": "docs/book/src/contributing/user-boundary-proof.md",
+      "blob_sha": "17a419e87a260b621409ace2766dd74d9db1949b",
+      "first_line": 1,
+      "last_line": 20,
+      "lines": [
+        {
+          "line": 1,
+          "text": "# User-Boundary Proof"
+        },
+        {
+          "line": 2,
+          "text": ""
+        },
+        {
+          "line": 3,
+          "text": "A user-visible behavior claim is proved by reaching the outermost production boundary affected by the claim and checking the result a user observes. Unit, component, and compile checks remain useful, but they do not by themselves prove a command, terminal, browser, channel, daemon, package, or external-service path."
+        },
+        {
+          "line": 4,
+          "text": ""
+        },
+        {
+          "line": 5,
+          "text": "Use the smallest credible proof that reaches the changed boundary. A focused automated test is preferable when it exercises that boundary reliably. Add manual or environment-specific evidence only when the remaining uncertainty depends on a real terminal, browser, operating system, package manager, vendor service, credential exchange, reconnect, or side effect. Reserve a live test for the full-stack, real-external-service level defined in [Testing](./testing.md)."
+        },
+        {
+          "line": 6,
+          "text": ""
+        },
+        {
+          "line": 7,
+          "text": "## Choose the boundary"
+        },
+        {
+          "line": 8,
+          "text": ""
+        },
+        {
+          "line": 9,
+          "text": "1. State the user action and observable result claimed by the PR."
+        },
+        {
+          "line": 10,
+          "text": "2. Name the outermost production boundary affected by the claim: process, terminal, local or remote transport, HTTP or browser, channel API, provider API, approval front door, execution wrapper, lifecycle owner, installer, or package."
+        },
+        {
+          "line": 11,
+          "text": "3. Identify existing automated evidence that reaches that boundary on the current head."
+        },
+        {
+          "line": 12,
+          "text": "4. Add only the evidence needed for the uncovered part of the claim."
+        },
+        {
+          "line": 13,
+          "text": ""
+        },
+        {
+          "line": 14,
+          "text": "Fresh required CI counts when it reaches the named boundary. Follow [CI & Actions](../maintainers/ci-and-actions.md) for the current required coverage and the gaps that justify additional evidence."
+        },
+        {
+          "line": 15,
+          "text": ""
+        },
+        {
+          "line": 16,
+          "text": "## Visual presentation changes"
+        },
+        {
+          "line": 17,
+          "text": ""
+        },
+        {
+          "line": 18,
+          "text": "Changes whose result or risk includes layout, spacing, alignment, wrapping, clipping, typography, color, focus, selection, responsive behavior, graphical composition, or another presentation-sensitive state require evidence from the actual supported interface. Exercise the changed state on an identifiable revision in zerocode, the web dashboard, the desktop app, an interactive CLI or TUI, an installer, or the other affected surface. Use representative terminal or viewport dimensions and include one or more privacy-safe screenshots that show the changed content with enough surrounding layout to judge the result. Record numerical dimensions only when needed to reproduce or assess a concrete presentation concern, such as wrapping, clipping, or responsive layout."
+        },
+        {
+          "line": 19,
+          "text": ""
+        },
+        {
+          "line": 20,
+          "text": "Rendered text alone is not automatically a visual presentation change. A semantic-only rendered-interface change may use exact-head automated evidence from the final supported-interface output instead of a screenshot when it cannot affect layout, styling, clipping, wrapping, focus, selection, or interaction behavior. The evidence must exercise the real interface through its final renderer, observe the output users receive, and identify the changed state and observed result. Source inspection, pre-render composition, component-only snapshots, and helper-level assertions do not qualify. A concrete presentation concern restores the actual-interface screenshot requirement above. A noninteractive, unstyled, deterministic plain-text CLI, stdout, stderr, or log change may use exact output from the supported interface when it makes no presentation-sensitive claim and no reviewer has identified a concrete presentation concern. Record relevant output-shaping context such as locale and terminal width."
+        }
+      ]
+    },
+    {
+      "path": "tests/test_integration.rs",
+      "blob_sha": "d37fb1951ee53b1cdbeff38f6bef5156b36d3d62",
+      "first_line": 1,
+      "last_line": 2,
+      "lines": [
+        {
+          "line": 1,
+          "text": "mod integration;"
+        },
+        {
+          "line": 2,
+          "text": "mod support;"
+        }
+      ]
+    },
+    {
+      "path": "tests/integration/mod.rs",
+      "blob_sha": "457a61a4e8012917e5bc2b2bc0435c1556554b4b",
+      "first_line": 1,
+      "last_line": 2,
+      "lines": [
+        {
+          "line": 1,
+          "text": "mod agent;"
+        },
+        {
+          "line": 2,
+          "text": "mod agent_robustness;"
+        }
+      ]
+    },
+    {
+      "path": "tests/integration/agent_robustness.rs",
+      "blob_sha": "026531daeec1b8ab2e5cbb49eafe1e3167465bbd",
+      "first_line": 10,
+      "last_line": 39,
+      "lines": [
+        {
+          "line": 10,
+          "text": "async fn check_tool_recovery("
+        },
+        {
+          "line": 11,
+          "text": "    calls: Vec<ToolCall>,"
+        },
+        {
+          "line": 12,
+          "text": "    tools: Vec<Box<dyn Tool>>,"
+        },
+        {
+          "line": 13,
+          "text": "    expected_results: &[(&str, &str)],"
+        },
+        {
+          "line": 14,
+          "text": ") {"
+        },
+        {
+          "line": 15,
+          "text": "    let (provider, requests) = RecordingModelProvider::new(vec!["
+        },
+        {
+          "line": 16,
+          "text": "        tool_response(calls),"
+        },
+        {
+          "line": 17,
+          "text": "        text_response(\"completed after dispatch\"),"
+        },
+        {
+          "line": 18,
+          "text": "    ]);"
+        },
+        {
+          "line": 19,
+          "text": "    let mut agent = build_agent(Box::new(provider), tools);"
+        },
+        {
+          "line": 20,
+          "text": "    assert_eq!("
+        },
+        {
+          "line": 21,
+          "text": "        agent.turn(\"use the requested tools\").await.unwrap(),"
+        },
+        {
+          "line": 22,
+          "text": "        \"completed after dispatch\""
+        },
+        {
+          "line": 23,
+          "text": "    );"
+        },
+        {
+          "line": 24,
+          "text": "    let requests = requests.lock().unwrap();"
+        },
+        {
+          "line": 25,
+          "text": "    assert_eq!(requests.len(), 2);"
+        },
+        {
+          "line": 26,
+          "text": "    let results: Vec<serde_json::Value> = requests[1]"
+        },
+        {
+          "line": 27,
+          "text": "        .iter()"
+        },
+        {
+          "line": 28,
+          "text": "        .filter(|message| message.role == \"tool\")"
+        },
+        {
+          "line": 29,
+          "text": "        .map(|message| serde_json::from_str(&message.content).expect(\"native tool result\"))"
+        },
+        {
+          "line": 30,
+          "text": "        .collect();"
+        },
+        {
+          "line": 31,
+          "text": "    assert_eq!(results.len(), expected_results.len());"
+        },
+        {
+          "line": 32,
+          "text": "    for &(id, content) in expected_results {"
+        },
+        {
+          "line": 33,
+          "text": "        let result = results"
+        },
+        {
+          "line": 34,
+          "text": "            .iter()"
+        },
+        {
+          "line": 35,
+          "text": "            .find(|result| result[\"tool_call_id\"] == id)"
+        },
+        {
+          "line": 36,
+          "text": "            .unwrap_or_else(|| panic!(\"missing result for {id} in {results:?}\"));"
+        },
+        {
+          "line": 37,
+          "text": "        assert_eq!(result[\"content\"], content, \"tool result for {id}\");"
+        },
+        {
+          "line": 38,
+          "text": "    }"
+        },
+        {
+          "line": 39,
+          "text": "}"
+        }
+      ]
+    },
+    {
+      "path": "tests/integration/agent_robustness.rs",
+      "blob_sha": "026531daeec1b8ab2e5cbb49eafe1e3167465bbd",
+      "first_line": 74,
+      "last_line": 87,
+      "lines": [
+        {
+          "line": 74,
+          "text": "#[tokio::test]"
+        },
+        {
+          "line": 75,
+          "text": "async fn agent_handles_nonexistent_tool_gracefully() {"
+        },
+        {
+          "line": 76,
+          "text": "    check_tool_recovery("
+        },
+        {
+          "line": 77,
+          "text": "        vec![ToolCall {"
+        },
+        {
+          "line": 78,
+          "text": "            id: \"tc1\".into(),"
+        },
+        {
+          "line": 79,
+          "text": "            name: \"absolutely_nonexistent_tool\".into(),"
+        },
+        {
+          "line": 80,
+          "text": "            arguments: \"{}\".into(),"
+        },
+        {
+          "line": 81,
+          "text": "            extra_content: None,"
+        },
+        {
+          "line": 82,
+          "text": "        }],"
+        },
+        {
+          "line": 83,
+          "text": "        vec![Box::new(EchoTool)],"
+        },
+        {
+          "line": 84,
+          "text": "        &[(\"tc1\", \"Unknown tool: absolutely_nonexistent_tool\")],"
+        },
+        {
+          "line": 85,
+          "text": "    )"
+        },
+        {
+          "line": 86,
+          "text": "    .await;"
+        },
+        {
+          "line": 87,
+          "text": "}"
+        }
+      ]
+    },
+    {
+      "path": "tests/support/helpers.rs",
+      "blob_sha": "088da5de2fc4c37f707d7118651e26e2577c2eb0",
+      "first_line": 49,
+      "last_line": 60,
+      "lines": [
+        {
+          "line": 49,
+          "text": "/// Build an agent with `NativeToolDispatcher`."
+        },
+        {
+          "line": 50,
+          "text": "pub fn build_agent(model_provider: Box<dyn ModelProvider>, tools: Vec<Box<dyn Tool>>) -> Agent {"
+        },
+        {
+          "line": 51,
+          "text": "    Agent::builder()"
+        },
+        {
+          "line": 52,
+          "text": "        .model_provider(model_provider)"
+        },
+        {
+          "line": 53,
+          "text": "        .tools(zeroclaw::tools::scoped::ScopedToolRegistry::from_raw_for_test(tools))"
+        },
+        {
+          "line": 54,
+          "text": "        .memory(make_memory())"
+        },
+        {
+          "line": 55,
+          "text": "        .observer(make_observer())"
+        },
+        {
+          "line": 56,
+          "text": "        .tool_dispatcher(Box::new(NativeToolDispatcher))"
+        },
+        {
+          "line": 57,
+          "text": "        .workspace_dir(std::env::temp_dir())"
+        },
+        {
+          "line": 58,
+          "text": "        .build()"
+        },
+        {
+          "line": 59,
+          "text": "        .unwrap()"
+        },
+        {
+          "line": 60,
+          "text": "}"
+        }
+      ]
+    },
+    {
+      "path": "tests/support/mock_model_provider.rs",
+      "blob_sha": "3102ca779d57ab8c53c6ea00581513b6d9d8e388",
+      "first_line": 56,
+      "last_line": 71,
+      "lines": [
+        {
+          "line": 56,
+          "text": "    async fn chat("
+        },
+        {
+          "line": 57,
+          "text": "        &self,"
+        },
+        {
+          "line": 58,
+          "text": "        _request: ChatRequest<'_>,"
+        },
+        {
+          "line": 59,
+          "text": "        _model: &str,"
+        },
+        {
+          "line": 60,
+          "text": "        _temperature: Option<f64>,"
+        },
+        {
+          "line": 61,
+          "text": "    ) -> Result<ChatResponse> {"
+        },
+        {
+          "line": 62,
+          "text": "        let mut guard = self.responses.lock().unwrap();"
+        },
+        {
+          "line": 63,
+          "text": "        if guard.is_empty() {"
+        },
+        {
+          "line": 64,
+          "text": "            return Ok(ChatResponse {"
+        },
+        {
+          "line": 65,
+          "text": "                text: Some(\"done\".into()),"
+        },
+        {
+          "line": 66,
+          "text": "                tool_calls: vec![],"
+        },
+        {
+          "line": 67,
+          "text": "                usage: None,"
+        },
+        {
+          "line": 68,
+          "text": "                reasoning_content: None,"
+        },
+        {
+          "line": 69,
+          "text": "            });"
+        },
+        {
+          "line": 70,
+          "text": "        }"
+        },
+        {
+          "line": 71,
+          "text": "        Ok(guard.remove(0))"
+        }
+      ]
+    },
+    {
+      "path": "crates/zeroclaw-kernel/src/agent/agent.rs",
+      "blob_sha": "5791cd8d5047379c7f4c13dddccf75b7a3e73bb1",
+      "first_line": 4959,
+      "last_line": 4970,
+      "lines": [
+        {
+          "line": 4959,
+          "text": "    pub async fn turn(&mut self, user_message: &str) -> Result<String> {"
+        },
+        {
+          "line": 4960,
+          "text": "        let session_agent = self"
+        },
+        {
+          "line": 4961,
+          "text": "            .forwarded_environment"
+        },
+        {
+          "line": 4962,
+          "text": "            .as_ref()"
+        },
+        {
+          "line": 4963,
+          "text": "            .and_then(|environment| environment.get(\"SSH_AUTH_SOCK\"))"
+        },
+        {
+          "line": 4964,
+          "text": "            .map(std::ffi::OsString::from);"
+        },
+        {
+          "line": 4965,
+          "text": "        zeroclaw_tools::task_ssh::scope_with_agent("
+        },
+        {
+          "line": 4966,
+          "text": "            session_agent,"
+        },
+        {
+          "line": 4967,
+          "text": "            Box::pin(self.turn_body(user_message)),"
+        },
+        {
+          "line": 4968,
+          "text": "        )"
+        },
+        {
+          "line": 4969,
+          "text": "        .await"
+        },
+        {
+          "line": 4970,
+          "text": "    }"
+        }
+      ]
+    },
+    {
+      "path": "crates/zeroclaw-kernel/src/agent/tool_execution.rs",
+      "blob_sha": "5914ef87f281236d43bad098e0acb465b7487391",
+      "first_line": 309,
+      "last_line": 334,
+      "lines": [
+        {
+          "line": 309,
+          "text": "fn unknown_tool_outcome("
+        },
+        {
+          "line": 310,
+          "text": "    call_name: &str,"
+        },
+        {
+          "line": 311,
+          "text": "    tool_call_id_owned: Option<String>,"
+        },
+        {
+          "line": 312,
+          "text": "    observable_args: Option<&str>,"
+        },
+        {
+          "line": 313,
+          "text": "    meta: &TurnMeta<'_>,"
+        },
+        {
+          "line": 314,
+          "text": "    observer: &dyn Observer,"
+        },
+        {
+          "line": 315,
+          "text": "    duration: Duration,"
+        },
+        {
+          "line": 316,
+          "text": ") -> ToolExecutionOutcome {"
+        },
+        {
+          "line": 317,
+          "text": "    let reason = format!(\"Unknown tool: {call_name}\");"
+        },
+        {
+          "line": 318,
+          "text": "    observer.record_event(&ObserverEvent::ToolCall {"
+        },
+        {
+          "line": 319,
+          "text": "        tool: call_name.to_string(),"
+        },
+        {
+          "line": 320,
+          "text": "        tool_call_id: tool_call_id_owned,"
+        },
+        {
+          "line": 321,
+          "text": "        duration,"
+        },
+        {
+          "line": 322,
+          "text": "        success: false,"
+        },
+        {
+          "line": 323,
+          "text": "        arguments: observable_args.map(str::to_string),"
+        },
+        {
+          "line": 324,
+          "text": "        result: Some(scrub_credentials(&reason)),"
+        },
+        {
+          "line": 325,
+          "text": "        channel: Some(meta.channel_name.to_string()),"
+        },
+        {
+          "line": 326,
+          "text": "        agent_alias: meta.agent_alias.map(|s| s.to_string()),"
+        },
+        {
+          "line": 327,
+          "text": "        parent_agent_alias: meta.parent_agent_alias.map(|s| s.to_string()),"
+        },
+        {
+          "line": 328,
+          "text": "        turn_id: Some(meta.turn_id.to_string()),"
+        },
+        {
+          "line": 329,
+          "text": "    });"
+        },
+        {
+          "line": 330,
+          "text": "    ToolExecutionOutcome {"
+        },
+        {
+          "line": 331,
+          "text": "        output: reason.clone(),"
+        },
+        {
+          "line": 332,
+          "text": "        success: false,"
+        },
+        {
+          "line": 333,
+          "text": "        error_reason: Some(reason),"
+        },
+        {
+          "line": 334,
+          "text": "        duration,"
+        }
+      ]
+    },
+    {
+      "path": "tests/integration/agent.rs",
+      "blob_sha": "8969ab3a327a2a674a71629af16dc2b24e9ae5df",
+      "first_line": 151,
+      "last_line": 169,
+      "lines": [
+        {
+          "line": 151,
+          "text": "#[tokio::test]"
+        },
+        {
+          "line": 152,
+          "text": "async fn e2e_unknown_tool_recovery() {"
+        },
+        {
+          "line": 153,
+          "text": "    let model_provider = Box::new(MockModelProvider::new(vec!["
+        },
+        {
+          "line": 154,
+          "text": "        tool_response(vec![ToolCall {"
+        },
+        {
+          "line": 155,
+          "text": "            id: \"tc1\".into(),"
+        },
+        {
+          "line": 156,
+          "text": "            name: \"nonexistent_tool\".into(),"
+        },
+        {
+          "line": 157,
+          "text": "            arguments: \"{}\".into(),"
+        },
+        {
+          "line": 158,
+          "text": "            extra_content: None,"
+        },
+        {
+          "line": 159,
+          "text": "        }]),"
+        },
+        {
+          "line": 160,
+          "text": "        text_response(\"Recovered from unknown tool\"),"
+        },
+        {
+          "line": 161,
+          "text": "    ]));"
+        },
+        {
+          "line": 162,
+          "text": ""
+        },
+        {
+          "line": 163,
+          "text": "    let mut agent = build_agent(model_provider, vec![Box::new(EchoTool)]);"
+        },
+        {
+          "line": 164,
+          "text": "    let response = agent.turn(\"call missing tool\").await.unwrap();"
+        },
+        {
+          "line": 165,
+          "text": "    assert!("
+        },
+        {
+          "line": 166,
+          "text": "        !response.is_empty(),"
+        },
+        {
+          "line": 167,
+          "text": "        \"Expected non-empty response after unknown tool recovery\""
+        },
+        {
+          "line": 168,
+          "text": "    );"
+        },
+        {
+          "line": 169,
+          "text": "}"
+        }
+      ]
+    }
+  ]
+}
