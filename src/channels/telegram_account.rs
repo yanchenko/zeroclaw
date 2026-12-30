@@ -34,6 +34,7 @@ struct Activation {
     api_id: i32,
     draft_streaming: bool,
     voice_notes: bool,
+    photos: bool,
 }
 impl Activation {
     fn from_config(config: &Config, alias: &str) -> Result<Self> {
@@ -112,6 +113,7 @@ impl Activation {
             api_id: profile.api_id,
             draft_streaming: profile.draft_streaming_enabled()?,
             voice_notes: profile.voice_notes,
+            photos: profile.photos,
         })
     }
 }
@@ -272,6 +274,7 @@ pub(super) async fn run(
         zeroclaw_channels::telegram_account::AccountChannelOptions {
             draft_streaming: activation.draft_streaming,
             voice_notes: activation.voice_notes,
+            photos: activation.photos,
         },
     )
     .await?;
@@ -338,6 +341,7 @@ mod tests {
                 enabled: true,
                 stream_mode: StreamMode::Off,
                 voice_notes: false,
+                photos: false,
                 account_generation: 1,
                 self_id: 11,
                 owner_id: 42,

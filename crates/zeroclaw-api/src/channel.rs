@@ -645,6 +645,14 @@ pub enum ConversationCapabilityReadiness {
 /// Existing poll readiness contract, now shared by other conversation capabilities.
 pub use ConversationCapabilityReadiness as NativePollReadiness;
 
+/// Deferred input variant supported by a strict receipt-owning adapter.
+/// The runtime selects its existing processing pipeline before any retrieval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeferredMediaKind {
+    VoiceNote,
+    Photo,
+}
+
 /// A native poll to post in a chat.
 ///
 /// Channels that cannot post one report [`Channel::supports_native_polls`] as
@@ -1194,20 +1202,20 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         Ok(())
     }
 
-    /// Readiness for deferred voice material for one bound ingress receipt.
-    async fn inbound_voice_note_readiness(
+    /// Readiness and type of deferred media for one bound ingress receipt.
+    async fn inbound_media_readiness(
         &self,
         _message: &ChannelMessage,
-    ) -> ConversationCapabilityReadiness {
-        ConversationCapabilityReadiness::Unsupported
+    ) -> (ConversationCapabilityReadiness, Option<DeferredMediaKind>) {
+        (ConversationCapabilityReadiness::Unsupported, None)
     }
     /// Materialize only an admitted, bound, still-current receipt.
-    async fn materialize_inbound_voice_note(
+    async fn materialize_inbound_media(
         &self,
         _message: &ChannelMessage,
         _cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<(crate::media::MediaAttachment, CancellationToken)> {
-        anyhow::bail!("deferred voice note unsupported")
+        anyhow::bail!("deferred media unsupported")
     }
 
     /// Send a message through this channel

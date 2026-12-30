@@ -108,6 +108,37 @@ processes the audio bytes, and only intelligible nonempty text enters the
 normal agent turn, within the existing 16 KiB owner text limit. Live voice-note interoperability is not established by
 offline fixture tests.
 
+### Bounded inbound static photos
+
+Set the ordinary-account profile's separate `photos = true` (default off) to
+accept static JPEG photo messages through the same exact deferred ingress and
+file retrieval lane as voice notes. The configured shared image media pipeline
+must be enabled with image description and the currently bound primary provider
+must declare vision support; a merely possible fallback is insufficient.
+Plain bounded captions are allowed; sender-authored media references are
+neutralized before the approved image is appended. Installed policy hooks
+that could inspect or rewrite only the caption disable this deferred path.
+
+The sole selected TDLib `photoSize` is the largest eligible variant with
+positive dimensions up to 2048×2048 and a positive known/bounded estimated
+file size at most 2 MiB. No live photo video, secret/spoiler photos, stickers,
+albums, forward/import/ephemeral content, minithumbnail or neighboring file
+retrieval. The existing shared JPEG header probe must confirm bounded
+positive decoded-header dimensions, actual JPEG magic and a complete SOF
+segment; it is not a full decoder. The existing provider-side image decoder
+and byte/pixel budgets still apply. As with notes, download/read begins only
+after durable owner admission, exact agent binding and a usable pipeline;
+revocation or cancellation discards stale data and cancels the active turn.
+Already handed off provider requests cannot be recalled.
+
+Use the same existing typed image pipeline for the current model request.
+Only the existing redacted image-history representation and caption are
+retained in canonical durable history and memory; the original image is not
+reloaded on a follow-up. No new file store, model route or general access to
+Telegram attachments. Documents and outbound media remain separate work.
+Offline fixture tests are not proof of interoperability with a live Telegram
+account or external model provider.
+
 ### Calls and media
 
 - Reserve one immutable call generation before invoking any transport or provider. Distinguish the downstream Telegram call from the provider connection epoch; every callback, tool result, output offer, ACK, stop and teardown must match the correct generation. Reconnection does not authorize replay. Stale callbacks cannot mutate or terminate a replacement call.

@@ -5,7 +5,8 @@ use serde::{Deserialize, de::IgnoredAny};
 use std::time::Instant;
 use tdlib_native::{Int53, Int64, api::types::Update};
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES, TextUpdate,
+    AccountEnrollment, DeferredMediaKind, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES,
+    TextUpdate,
 };
 
 /// Required scalar facts have no serde defaults. Unknown/forbidden object
@@ -74,6 +75,7 @@ struct ContentMeta {
     emoji: Option<IgnoredAny>,
     caption: Option<FormattedMeta>,
     voice_note: Option<IgnoredAny>,
+    photo: Option<IgnoredAny>,
     link_preview: Option<IgnoredAny>,
     link_preview_options: Option<IgnoredAny>,
 }
@@ -108,13 +110,13 @@ struct MessageHeader {
 }
 impl Envelope {
     fn validate(self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
-        self.validate_kind(enrolled, now_secs, false)
+        self.validate_kind(enrolled, now_secs, None)
     }
     fn validate_kind(
         self,
         enrolled: AccountEnrollment,
         now_secs: u64,
-        voice: bool,
+        media: Option<DeferredMediaKind>,
     ) -> Result<MessageHeader> {
         let m = self.message;
         ensure!(
@@ -220,26 +222,34 @@ impl Envelope {
             m.reply_markup.is_none(),
             "account message predicate reply_markup"
         );
-        let kind = if voice {
-            ensure!(
-                m.content.kind == "messageVoiceNote"
-                    && m.content.text.is_none()
-                    && m.content.voice_note.is_some()
-                    && m.content.animated_emoji.is_none()
-                    && m.content.emoji.is_none(),
-                "account message predicate content_kind"
-            );
-            let caption =
-                m.content.caption.as_ref().ok_or_else(|| {
+        let kind = match media {
+            Some(media) => {
+                ensure!(
+                    m.content.text.is_none()
+                        && m.content.animated_emoji.is_none()
+                        && m.content.emoji.is_none()
+                        && match media {
+                            DeferredMediaKind::VoiceNote =>
+                                m.content.kind == "messageVoiceNote"
+                                    && m.content.voice_note.is_some()
+                                    && m.content.photo.is_none(),
+                            DeferredMediaKind::Photo =>
+                                m.content.kind == "messagePhoto"
+                                    && m.content.photo.is_some()
+                                    && m.content.voice_note.is_none(),
+                        },
+                    "account message predicate content_kind"
+                );
+                let caption = m.content.caption.as_ref().ok_or_else(|| {
                     anyhow::Error::msg("account message predicate formatted_missing")
                 })?;
-            ensure!(
-                caption.kind == "formattedText" && caption.entities.is_empty(),
-                "account message predicate formatted_kind"
-            );
-            TextKind::DeferredMedia
-        } else {
-            match m.content.kind.as_str() {
+                ensure!(
+                    caption.kind == "formattedText" && caption.entities.is_empty(),
+                    "account message predicate formatted_kind"
+                );
+                TextKind::DeferredMedia
+            }
+            None => match m.content.kind.as_str() {
                 "messageText" => {
                     let text = m.content.text.as_ref().ok_or_else(|| {
                         anyhow::Error::msg("account message predicate formatted_kind")
@@ -256,7 +266,8 @@ impl Envelope {
                         m.content.animated_emoji.is_none()
                             && m.content.emoji.is_none()
                             && m.content.caption.is_none()
-                            && m.content.voice_note.is_none(),
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none(),
                         "account message predicate content_kind"
                     );
                     TextKind::Plain
@@ -271,13 +282,14 @@ impl Envelope {
                             && m.content.emoji.is_some()
                             && m.content.text.is_none()
                             && m.content.caption.is_none()
-                            && m.content.voice_note.is_none(),
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none(),
                         "account message predicate regular_emoji"
                     );
                     TextKind::RegularEmoji
                 }
                 _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
-            }
+            },
         };
         ensure!(
             m.content.link_preview.is_none(),
@@ -531,32 +543,52 @@ mod native_composition {
         #[serde(rename = "@type")]
         kind: String,
     }
-    pub(crate) fn is_voice_note(update: &ProjectedUpdate<'_>) -> bool {
-        update
+    pub(crate) fn deferred_media_kind(update: &ProjectedUpdate<'_>) -> Option<DeferredMediaKind> {
+        match update
             .project::<KindEnvelope>()
-            .is_ok_and(|v| v.message.content.kind == "messageVoiceNote")
+            .ok()?
+            .message
+            .content
+            .kind
+            .as_str()
+        {
+            "messageVoiceNote" => Some(DeferredMediaKind::VoiceNote),
+            "messagePhoto" => Some(DeferredMediaKind::Photo),
+            _ => None,
+        }
     }
     #[derive(Deserialize)]
-    struct VoiceEnvelope {
-        message: VoiceMessage,
+    struct MediaEnvelope<T> {
+        message: MediaMessage<T>,
     }
     #[derive(Deserialize)]
-    struct VoiceMessage {
-        content: VoiceContent,
+    struct MediaMessage<T> {
+        content: T,
     }
     #[derive(Deserialize)]
     struct VoiceContent {
         #[serde(rename = "@type")]
         kind: String,
         voice_note: VoiceMeta,
-        caption: VoiceCaption,
+        caption: MediaCaption,
     }
     #[derive(Deserialize)]
-    struct VoiceCaption {
+    struct MediaCaption {
         #[serde(rename = "@type")]
         kind: String,
         text: String,
         entities: Vec<IgnoredAny>,
+    }
+    impl MediaCaption {
+        fn into_plain(self) -> Result<String> {
+            ensure!(
+                self.kind == "formattedText"
+                    && self.entities.is_empty()
+                    && self.text.len() <= MAX_ACCOUNT_TEXT_BYTES,
+                "account media caption denied"
+            );
+            Ok(self.text)
+        }
     }
     #[derive(Deserialize)]
     struct VoiceMeta {
@@ -564,60 +596,202 @@ mod native_composition {
         kind: String,
         duration: i32,
         mime_type: String,
-        voice: VoiceFile,
+        voice: MediaFile,
     }
     #[derive(Deserialize)]
-    struct VoiceFile {
+    struct PhotoContent {
+        #[serde(rename = "@type")]
+        kind: String,
+        photo: PhotoMeta,
+        video: Option<IgnoredAny>,
+        caption: MediaCaption,
+        has_spoiler: bool,
+        is_secret: bool,
+    }
+    #[derive(Deserialize)]
+    struct PhotoMeta {
+        #[serde(rename = "@type")]
+        kind: String,
+        has_stickers: bool,
+        sizes: Vec<Option<PhotoSize>>,
+    }
+    #[derive(Deserialize)]
+    struct PhotoSize {
+        #[serde(rename = "@type")]
+        kind: String,
+        photo: MediaFile,
+        width: i32,
+        height: i32,
+    }
+    #[derive(Deserialize)]
+    struct MediaFile {
         #[serde(rename = "@type")]
         kind: String,
         id: i32,
         size: tdlib_native::Int53,
         expected_size: tdlib_native::Int53,
     }
-    pub(crate) fn capture_projected_voice(
+    impl PhotoContent {
+        fn descriptor(
+            self,
+        ) -> Result<(
+            zeroclaw_channels::telegram_account::DeferredMediaDescriptor,
+            String,
+        )> {
+            use zeroclaw_channels::telegram_account::DeferredMediaDescriptor;
+            ensure!(
+                self.kind == "messagePhoto"
+                    && self.photo.kind == "photo"
+                    && !self.has_spoiler
+                    && !self.is_secret
+                    && self.video.is_none()
+                    && !self.photo.has_stickers
+                    && !self.photo.sizes.is_empty()
+                    && self.photo.sizes.len() <= 16,
+                "account photo descriptor denied"
+            );
+            let caption = self.caption.into_plain()?;
+            let descriptor = self
+                .photo
+                .sizes
+                .into_iter()
+                .flatten()
+                .filter(|s| s.kind == "photoSize" && s.photo.kind == "file")
+                .filter_map(|s| {
+                    DeferredMediaDescriptor::photo(
+                        s.photo.id,
+                        s.photo.size.get(),
+                        s.photo.expected_size.get(),
+                        s.width,
+                        s.height,
+                    )
+                    .ok()
+                    .map(|d| {
+                        (
+                            (
+                                i64::from(s.width) * i64::from(s.height),
+                                s.width,
+                                s.height,
+                                -i64::from(s.photo.id),
+                            ),
+                            d,
+                        )
+                    })
+                })
+                .max_by_key(|(key, _)| *key)
+                .map(|(_, d)| d)
+                .ok_or_else(|| anyhow::Error::msg("account photo no bounded variant"))?;
+            Ok((descriptor, caption))
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn photo_projection_selects_largest_bounded_variant_and_rejects_private_media() {
+        let size = |id, bytes, width, height| {
+            serde_json::json!({
+                "@type":"photoSize", "width":width, "height":height,
+                "photo":{"@type":"file","id":id,"size":bytes,"expected_size":bytes}
+            })
+        };
+        let mut photo = serde_json::json!({
+            "@type":"messagePhoto", "photo":{"@type":"photo","has_stickers":false,
+            "sizes":[size(7,128,320,240),size(8,256,640,480),size(9,3_000_000,1280,960)]},
+            "video":null, "caption":{"@type":"formattedText","text":"what is this?","entities":[]},
+            "has_spoiler":false, "is_secret":false
+        });
+        let (d, caption) = serde_json::from_value::<PhotoContent>(photo.clone())
+            .unwrap()
+            .descriptor()
+            .unwrap();
+        assert_eq!(d.file_id(), 8);
+        assert_eq!(d.kind(), DeferredMediaKind::Photo);
+        assert_eq!(caption, "what is this?");
+        for flag in ["has_spoiler", "is_secret"] {
+            photo[flag] = serde_json::Value::Bool(true);
+            assert!(
+                serde_json::from_value::<PhotoContent>(photo.clone())
+                    .unwrap()
+                    .descriptor()
+                    .is_err()
+            );
+            photo[flag] = serde_json::Value::Bool(false);
+        }
+        photo["photo"]["has_stickers"] = serde_json::Value::Bool(true);
+        assert!(
+            serde_json::from_value::<PhotoContent>(photo.clone())
+                .unwrap()
+                .descriptor()
+                .is_err()
+        );
+        photo["photo"]["has_stickers"] = serde_json::Value::Bool(false);
+        photo["video"] = serde_json::json!({"@type":"video"});
+        assert!(
+            serde_json::from_value::<PhotoContent>(photo)
+                .unwrap()
+                .descriptor()
+                .is_err()
+        );
+    }
+
+    pub(crate) fn capture_projected_media(
         channel: &TelegramAccountChannel,
         window: SelectiveReceiveWindow,
         expected_client: ClientId,
         actual_client: ClientId,
         update: &ProjectedUpdate<'_>,
+        media: DeferredMediaKind,
     ) -> Result<(
-        zeroclaw_channels::telegram_account::SelectiveVoiceReceipt,
-        zeroclaw_channels::telegram_account::VoiceNoteDescriptor,
+        zeroclaw_channels::telegram_account::SelectiveMediaReceipt,
+        zeroclaw_channels::telegram_account::DeferredMediaDescriptor,
+        String,
     )> {
-        use zeroclaw_channels::telegram_account::VoiceNoteDescriptor;
+        use zeroclaw_channels::telegram_account::DeferredMediaDescriptor;
         ensure!(
             actual_client == expected_client && update.kind() == "updateNewMessage",
-            "account voice receive denied"
+            "account media receive denied"
         );
         let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let h = update
             .project::<Envelope>()
-            .map_err(|_| anyhow::Error::msg("account voice metadata malformed"))?
-            .validate_kind(window.enrollment(), now_secs, true)?;
-        let receipt = channel.capture_selective_voice(window, h.message_id, h.sent_at_secs)?;
+            .map_err(|_| anyhow::Error::msg("account media metadata malformed"))?
+            .validate_kind(window.enrollment(), now_secs, Some(media))?;
+        let receipt =
+            channel.capture_selective_media(window, h.message_id, h.sent_at_secs, media)?;
         receipt.check_projection_deadline()?;
-        let v = update
-            .project::<VoiceEnvelope>()
-            .map_err(|_| anyhow::Error::msg("account voice descriptor malformed"))?
-            .message
-            .content;
-        ensure!(
-            v.kind == "messageVoiceNote"
-                && v.voice_note.kind == "voiceNote"
-                && v.voice_note.voice.kind == "file"
-                && v.caption.kind == "formattedText"
-                && v.caption.text.is_empty()
-                && v.caption.entities.is_empty(),
-            "account voice descriptor denied"
-        );
-        let d = VoiceNoteDescriptor::new(
-            v.voice_note.voice.id,
-            v.voice_note.voice.size.get(),
-            v.voice_note.voice.expected_size.get(),
-            v.voice_note.duration,
-            &v.voice_note.mime_type,
-        )?;
-        Ok((receipt, d))
+        let (descriptor, caption) = match media {
+            DeferredMediaKind::VoiceNote => {
+                let v = update
+                    .project::<MediaEnvelope<VoiceContent>>()
+                    .map_err(|_| anyhow::Error::msg("account voice descriptor malformed"))?
+                    .message
+                    .content;
+                let caption = v.caption.into_plain()?;
+                ensure!(
+                    v.kind == "messageVoiceNote"
+                        && v.voice_note.kind == "voiceNote"
+                        && v.voice_note.voice.kind == "file"
+                        && caption.is_empty(),
+                    "account voice descriptor denied"
+                );
+                (
+                    DeferredMediaDescriptor::voice_note(
+                        v.voice_note.voice.id,
+                        v.voice_note.voice.size.get(),
+                        v.voice_note.voice.expected_size.get(),
+                        v.voice_note.duration,
+                        &v.voice_note.mime_type,
+                    )?,
+                    caption,
+                )
+            }
+            DeferredMediaKind::Photo => update
+                .project::<MediaEnvelope<PhotoContent>>()
+                .map_err(|_| anyhow::Error::msg("account photo descriptor malformed"))?
+                .message
+                .content
+                .descriptor()?,
+        };
+        Ok((receipt, descriptor, caption))
     }
 
     /// Call only within the same borrowed native receive callback, on the
@@ -681,7 +855,7 @@ pub use native_composition::capture_projected_text;
 #[cfg(feature = "native-projection")]
 pub(crate) use native_composition::exact_owner_message;
 #[cfg(feature = "native-projection")]
-pub(crate) use native_composition::{capture_projected_voice, is_voice_note};
+pub(crate) use native_composition::{capture_projected_media, deferred_media_kind};
 
 // Local debug only: map exact known error literals to static labels. Unknown
 // errors never print their source text or any account data.
@@ -834,7 +1008,7 @@ mod tests {
         assert!(
             serde_json::from_value::<Envelope>(raw.clone())
                 .unwrap()
-                .validate_kind(OWNER, 101, true)
+                .validate_kind(OWNER, 101, Some(DeferredMediaKind::VoiceNote))
                 .is_ok()
         );
         assert!(
@@ -847,7 +1021,7 @@ mod tests {
         assert!(
             serde_json::from_value::<Envelope>(raw)
                 .unwrap()
-                .validate_kind(OWNER, 101, true)
+                .validate_kind(OWNER, 101, Some(DeferredMediaKind::VoiceNote))
                 .is_err()
         );
     }
