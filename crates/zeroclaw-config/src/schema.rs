@@ -46978,6 +46978,54 @@ access_token = "tok"
     }
 
     #[test]
+    async fn ordinary_telegram_web_enrollment_is_typed_default_off_and_private() {
+        let mut config = Config::default();
+        assert!(!TelegramAccountConfig::default().enabled);
+        assert!(TelegramAccountConfig::default().voice_provider.is_none());
+        assert!(!config.channels.is_channel_configured("telegram_account"));
+        config.channels.telegram_account.insert(
+            "private".into(),
+            TelegramAccountConfig {
+                enabled: true,
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+                api_id: 1,
+                native_library: "/trusted/libtdjson.so".into(),
+                state_directory: "/private/account".into(),
+                voice_provider: Some(crate::providers::SpeechToSpeechProviderRef::new("gpt_live.personal")),
+                web_vault: Some("encrypted_file".into()),
+            },
+        );
+        config.agents.insert(
+            "owner".into(),
+            AliasedAgentConfig {
+                channels: vec![crate::providers::ChannelRef::new("telegram_account.private")],
+                ..Default::default()
+            },
+        );
+        assert!(config.telegram_account_web_profile("private", "owner").is_err());
+        config.providers.speech_to_speech.gpt_live.insert("personal".into(), Default::default());
+        assert!(config.telegram_account_web_profile("private", "owner").is_ok());
+        assert!(config.channels.is_channel_configured("telegram_account"));
+        assert!(!config.channels.is_channel_deliverable("telegram_account"));
+        assert!(!config.channels.has_any_enabled());
+        assert!(config.validate_agent_channels("owner", &[crate::providers::ChannelRef::new("telegram_account.private")]).is_ok());
+        let serialized = toml::to_string(&config.channels).unwrap();
+        assert!(serialized.contains("voice_provider = \"gpt_live.personal\""));
+        assert!(!serialized.contains("voice_channel"));
+        config.agents.insert(
+            "other".into(),
+            AliasedAgentConfig {
+                channels: vec![crate::providers::ChannelRef::new("telegram_account.private")],
+                ..Default::default()
+            },
+        );
+        assert!(config.telegram_account_web_profile("private", "owner").is_err());
+    }
+
+    #[test]
     async fn channels_with_imessage_and_matrix() {
         let c = ChannelsConfig {
             ack_reaction_in_progress: default_ack_reaction_in_progress(),
