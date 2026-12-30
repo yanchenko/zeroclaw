@@ -37,7 +37,7 @@ mod grok_live_contract;
 pub mod grok_subscription_ws;
 pub mod media;
 pub mod owned_provider;
-use owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession};
+use owned_provider::{CaptureWriteOutcome, OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession};
 #[cfg(any(
     test,
     feature = "grok-subscription-ws",
@@ -953,25 +953,94 @@ impl SpeechToSpeechChannel {
         C: FnOnce(CancellationToken) -> F,
         F: Future<Output = Result<OwnedVoiceSession>>,
     {
+        // Declare before the attachment/provider so they seal this exact
+        // generation before the final aggregate can enter the log writer.
+        let mut flow = media::VoiceFlowMeter::new(
+            "owned_broker",
+            [
+                "capture_20ms_frames",
+                "capture_signal_frames",
+                "capture_expired_before_send",
+                "capture_written",
+                "capture_dropped_before_write",
+                "output_chunks",
+                "output_signal_chunks",
+                "consult_offers",
+            ],
+        );
         let (tx, attachment) = self.reserve_owned_media(&media)?;
         let stop = media.stop.clone();
         let mut provider = tokio::select! {
             biased;
-            _ = attachment.stop.notified() => return Ok(()),
-            _ = stop.cancelled() => return Ok(()),
-            _ = tx.closed() => anyhow::bail!("owned dispatcher closed"),
-            result = tokio::time::timeout(MEDIA_CONNECT_TIMEOUT, async { connect(stop.clone()).await }) =>
-                result.map_err(|_| anyhow::anyhow!("media provider connection timed out"))?
-                    .map_err(|_| anyhow::anyhow!("media provider connection failed"))?,
+            _ = attachment.stop.notified() => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(serde_json::json!({"reason": "attachment_revoked"})),
+                    "Owned voice connect stopped"
+                );
+                return Ok(());
+            }
+            _ = stop.cancelled() => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(serde_json::json!({"reason": "media_revoked"})),
+                    "Owned voice connect stopped"
+                );
+                return Ok(());
+            }
+            _ = tx.closed() => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(serde_json::json!({"reason": "dispatcher_closed"})),
+                    "Owned voice connect stopped"
+                );
+                anyhow::bail!("owned dispatcher closed");
+            }
+            result = tokio::time::timeout(MEDIA_CONNECT_TIMEOUT, async { connect(stop.clone()).await }) => {
+                match result {
+                    Ok(Ok(provider)) => provider,
+                    Ok(Err(_)) => {
+                        ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(serde_json::json!({"reason": "connector_failed"})),
+                    "Owned voice connect stopped"
+                );
+                        anyhow::bail!("media provider connection failed");
+                    }
+                    Err(_) => {
+                        ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(serde_json::json!({"reason": "connector_timeout"})),
+                    "Owned voice connect stopped"
+                );
+                        anyhow::bail!("media provider connection timed out");
+                    }
+                }
+            }
         };
         {
             let mut active = self.session();
             let current = active
                 .as_mut()
                 .filter(|a| a.id == attachment.id && !stop.is_cancelled() && !tx.is_closed())
-                .ok_or_else(|| anyhow::anyhow!("media admission closed"))?;
+                .ok_or_else(|| anyhow::Error::msg("media admission closed"))?;
             current.sender = Some(ReplySender::Native(provider.control.clone()));
         }
+        // Only bounded static stages, never a provider event/body or ID.
+        let stage = |reason: &'static str| {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(serde_json::json!({"reason": reason})),
+                "Owned voice media stage"
+            );
+        };
+        stage("provider_connected");
         let mut ready = false;
         let mut interrupted = false;
         // Keep exact IDs for this call even after the reply receipt settles.
@@ -983,21 +1052,25 @@ impl SpeechToSpeechChannel {
         loop {
             tokio::select! {
                 biased;
-                _ = attachment.stop.notified() => return Ok(()),
-                _ = stop.cancelled() => return Ok(()),
-                _ = tx.closed() => anyhow::bail!("owned dispatcher closed"),
+                _ = attachment.stop.notified() => { stage("attachment_revoked"); return Ok(()); }
+                _ = stop.cancelled() => { stage("media_revoked"); return Ok(()); }
+                _ = tx.closed() => { stage("dispatcher_closed"); anyhow::bail!("owned dispatcher closed"); }
                 event = provider.events.recv() => {
                     idle = tokio::time::Instant::now() + self.idle_timeout;
                     match event {
-                        Some(OwnedVoiceEvent::Ready) if !ready => ready = true,
+                        Some(OwnedVoiceEvent::Ready) if !ready => {
+                            ready = true;
+                            stage("provider_ready");
+                        }
                         Some(OwnedVoiceEvent::Consult { id, prompt }) if ready => {
+                            flow.inc(7);
                             anyhow::ensure!(!id.is_empty() && id.len() <= 512 && !prompt.trim().is_empty() && prompt.len() <= 16_384, "invalid media delegation");
                             anyhow::ensure!(seen.len() < MAX_DELEGATIONS && seen.insert(id.clone()), "duplicate or excessive media delegation");
                             let msg = self.consult_message(&attachment.id, &prompt);
                             {
                                 let mut active = self.session();
                                 let current = active.as_mut().filter(|a| a.id == attachment.id && !stop.is_cancelled())
-                                    .ok_or_else(|| anyhow::anyhow!("media admission closed"))?;
+                                    .ok_or_else(|| anyhow::Error::msg("media admission closed"))?;
                                 anyhow::ensure!(current.media_receipt.is_none(), "overlapping media delegation");
                                 current.media_receipt = Some(MediaReceipt {
                                     message: msg.clone(), stage: MediaReceiptStage::Offered,
@@ -1008,11 +1081,17 @@ impl SpeechToSpeechChannel {
                                 biased;
                                 _ = stop.cancelled() => return Ok(()),
                                 _ = attachment.stop.notified() => return Ok(()),
-                                sent = tx.send(msg) => sent.map_err(|_| anyhow::anyhow!("owned dispatcher closed"))?,
+                                sent = tx.send(msg) => sent.map_err(|_| anyhow::Error::msg("owned dispatcher closed"))?,
                             }
                         }
                         Some(OwnedVoiceEvent::Audio(samples)) if ready => {
-                            if !interrupted { media.output(&samples)?; }
+                            if !interrupted {
+                                flow.pcm(5, 6, &samples);
+                                media.output(&samples).map_err(|error| {
+                                    stage("playback_queue_rejected");
+                                    error
+                                })?;
+                            }
                         }
                         Some(OwnedVoiceEvent::Interrupted) if ready => {
                             media.interrupt();
@@ -1025,22 +1104,35 @@ impl SpeechToSpeechChannel {
                         Some(OwnedVoiceEvent::TurnCompleteTracked { consumed }) if ready && !interrupted => {
                             media.finish_turn_tracked(consumed)?;
                         }
-                        Some(OwnedVoiceEvent::Closed) | None => anyhow::bail!("media provider closed"),
-                        _ => anyhow::bail!("invalid media provider event"),
+                        Some(OwnedVoiceEvent::Closed) => { stage("provider_closed_event"); anyhow::bail!("media provider closed"); }
+                        None => { stage("provider_events_closed"); anyhow::bail!("media provider closed"); }
+                        _ => { stage("invalid_provider_event"); anyhow::bail!("invalid media provider event"); }
                     }
                 }
-                _ = tokio::time::sleep_until(idle) => anyhow::bail!("media provider idle timeout"),
+                _ = tokio::time::sleep_until(idle) => { stage("idle_timeout"); anyhow::bail!("media provider idle timeout"); }
                 frame = media.capture.recv(), if ready => {
-                    let Some((expires, samples)) = frame else { return Ok(()); };
-                    if std::time::Instant::now() >= expires { continue; }
+                    let Some((expires, samples)) = frame else { stage("capture_closed"); return Ok(()); };
+                    flow.pcm(0, 1, &samples);
+                    if std::time::Instant::now() >= expires {
+                        flow.inc(2);
+                        continue;
+                    }
                     tokio::select! {
                         biased;
-                        _ = stop.cancelled() => return Ok(()),
-                        _ = attachment.stop.notified() => return Ok(()),
-                        result = tokio::time::timeout_at(expires.into(), provider.control.send_pcm(samples, expires)) => {
+                        _ = stop.cancelled() => { stage("capture_media_revoked"); return Ok(()); }
+                        _ = attachment.stop.notified() => { stage("capture_attachment_revoked"); return Ok(()); }
+                        // Default providers retain the old bounded send.
+                        // The GPT RTC driver owns its atomic capture claim and
+                        // exact deadline; an outer timer would drop the waiter
+                        // before it can report a proved unoffered frame.
+                        result = provider.control.send_capture(samples, expires) => {
                             match result {
-                                Ok(result) => result?,
-                                Err(_) => anyhow::bail!("media provider capture write unconfirmed"),
+                                Ok(CaptureWriteOutcome::Written) => flow.inc(3),
+                                Ok(CaptureWriteOutcome::DroppedBeforeWrite) => flow.inc(4),
+                                Err(error) => {
+                                    stage("capture_write_failed");
+                                    return Err(error);
+                                }
                             }
                         }
                     }

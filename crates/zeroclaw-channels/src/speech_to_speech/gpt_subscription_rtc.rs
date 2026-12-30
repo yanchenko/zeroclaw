@@ -11,12 +11,13 @@ use std::{
     future::Future,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, anyhow, ensure};
+use super::owned_provider::CaptureWriteOutcome;
+use anyhow::{Result, ensure};
 use opus::{Application, Channels, Decoder, Encoder};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -40,6 +41,60 @@ const CONTROL: Duration = Duration::from_millis(250);
 const MAX_SDP: usize = 64 * 1024;
 const MAX_EVENT: usize = 64 * 1024;
 const AUDIO_FRAME: Duration = Duration::from_millis(20);
+
+// One queued audio frame, not a new media generation. Only the waiter or
+// actual writer may retire Pending; once Claimed no timeout can prove the
+// write did not happen. The original absolute capture deadline never moves.
+#[derive(Default)]
+struct CaptureAdmission(AtomicU8);
+impl CaptureAdmission {
+    const PENDING: u8 = 0;
+    const CLAIMED: u8 = 1;
+    const DROPPED: u8 = 2;
+
+    fn drop_before_write(&self) -> bool {
+        matches!(
+            self.0.compare_exchange(
+                Self::PENDING,
+                Self::DROPPED,
+                Ordering::AcqRel,
+                Ordering::Acquire
+            ),
+            Ok(_) | Err(Self::DROPPED)
+        )
+    }
+
+    fn claim(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::PENDING,
+                Self::CLAIMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn is_dropped(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::DROPPED
+    }
+}
+
+fn peer_note(stage: &'static str, reason: &'static str) {
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_attrs(serde_json::json!({"stage": stage, "reason": reason})),
+        "GPT subscription RTC stage"
+    );
+}
+
+fn peer_cancel(stop: &CancellationToken, reason: &'static str) {
+    if !stop.is_cancelled() {
+        peer_note("peer_cancel", reason);
+        stop.cancel();
+    }
+}
 
 /// No credentials cross this boundary. The trusted embedding code owns
 /// authorization and maps a refused/unsupported subscription to Err.
@@ -74,8 +129,12 @@ fn opus_codec() -> RTCRtpCodecCapability {
 }
 
 fn enqueue(tx: &mpsc::Sender<PeerEvent>, stop: &CancellationToken, event: PeerEvent) {
+    let overflow = match &event {
+        PeerEvent::Data(_) => "data_queue_unavailable",
+        PeerEvent::Audio { .. } => "audio_queue_unavailable",
+    };
     if !stop.is_cancelled() && tx.try_send(event).is_err() {
-        stop.cancel();
+        peer_cancel(stop, overflow);
     }
 }
 
@@ -99,7 +158,7 @@ async fn receive_audio(
         let (packet, _) = tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
-            result = track.read_rtp() => result.map_err(|_| anyhow!("voice RTP read failed"))?,
+            result = track.read_rtp() => result.map_err(|_| anyhow::Error::msg("voice RTP read failed"))?,
         };
         let seq = packet.header.sequence_number;
         if let Some(last) = previous {
@@ -171,9 +230,9 @@ impl SubscriptionPeer {
         let lifetime = PeerLifetime::new(peer, stop.clone());
         tokio::select! {
             biased;
-            _ = stop.cancelled() => Err(anyhow!("voice owner revoked")),
+            _ = stop.cancelled() => Err(anyhow::Error::msg("voice owner revoked")),
             result = tokio::time::timeout(SETUP, Self::negotiate(lifetime, exchange)) =>
-                result.unwrap_or_else(|_| Err(anyhow!("voice negotiation timed out"))),
+                result.unwrap_or_else(|_| Err(anyhow::Error::msg("voice negotiation timed out"))),
         }
     }
 
@@ -188,13 +247,12 @@ impl SubscriptionPeer {
         peer.on_peer_connection_state_change(Box::new({
             let stop = stop.clone();
             move |state| {
-                if matches!(
-                    state,
-                    RTCPeerConnectionState::Failed
-                        | RTCPeerConnectionState::Disconnected
-                        | RTCPeerConnectionState::Closed
-                ) {
-                    stop.cancel();
+                match state {
+                    RTCPeerConnectionState::Connected => peer_note("connection", "connected"),
+                    RTCPeerConnectionState::Failed => peer_cancel(&stop, "peer_failed"),
+                    RTCPeerConnectionState::Disconnected => peer_cancel(&stop, "peer_disconnected"),
+                    RTCPeerConnectionState::Closed => peer_cancel(&stop, "peer_closed"),
+                    _ => {}
                 }
                 Box::pin(async {})
             }
@@ -209,12 +267,19 @@ impl SubscriptionPeer {
                 let duplicate = seen_track.swap(true, Ordering::AcqRel);
                 Box::pin(async move {
                     if duplicate {
-                        stop.cancel();
+                        peer_cancel(&stop, "duplicate_remote_track");
                     } else {
+                        peer_note("remote_track", "received");
                         // Reading RTP must not block the peer's own callback loop.
-                        tokio::spawn(async move {
-                            if receive_audio(track, tx, stop.clone()).await.is_err() {
-                                stop.cancel();
+                        ::zeroclaw_spawn::spawn!(async move {
+                            if let Err(error) = receive_audio(track, tx, stop.clone()).await {
+                                let reason = match error.to_string().as_str() {
+                                    "invalid voice codec" => "remote_codec_invalid",
+                                    "voice RTP read failed" => "rtp_read_failed",
+                                    "empty voice RTP payload" => "rtp_empty",
+                                    _ => "rtp_decode_failed",
+                                };
+                                peer_cancel(&stop, reason);
                             }
                         });
                     }
@@ -226,7 +291,7 @@ impl SubscriptionPeer {
         peer.on_data_channel(Box::new({
             let stop = stop.clone();
             move |_| {
-                stop.cancel();
+                peer_cancel(&stop, "unexpected_remote_data_channel");
                 Box::pin(async {})
             }
         }));
@@ -238,24 +303,25 @@ impl SubscriptionPeer {
         ));
         let sender = peer.add_track(track.clone()).await?;
         // Drain RTCP so sender state and peer feedback continue to progress.
-        tokio::spawn({
+        {
             let stop = stop.clone();
-            async move {
+            ::zeroclaw_spawn::spawn!(async move {
                 loop {
                     tokio::select! {
                         biased;
                         _ = stop.cancelled() => break,
-                        result = sender.read_rtcp() => if result.is_err() { stop.cancel(); break; }
+                        result = sender.read_rtcp() => if result.is_err() { peer_cancel(&stop, "rtcp_read_failed"); break; }
                     }
                 }
-            }
-        });
+            });
+        }
 
         let data = peer.create_data_channel("oai-events", None).await?;
         let opened = Arc::new(Notify::new());
         data.on_open(Box::new({
             let opened = opened.clone();
             move || {
+                peer_note("data_channel", "open");
                 opened.notify_one();
                 Box::pin(async {})
             }
@@ -263,7 +329,7 @@ impl SubscriptionPeer {
         data.on_close(Box::new({
             let stop = stop.clone();
             move || {
-                stop.cancel();
+                peer_cancel(&stop, "data_channel_closed");
                 Box::pin(async {})
             }
         }));
@@ -276,7 +342,7 @@ impl SubscriptionPeer {
                     {
                         enqueue(&tx, &stop, PeerEvent::Data(body.to_owned()))
                     }
-                    _ => stop.cancel(),
+                    _ => peer_cancel(&stop, "invalid_data_message_type_or_size"),
                 }
                 Box::pin(async {})
             }
@@ -289,24 +355,35 @@ impl SubscriptionPeer {
         let offer = peer
             .local_description()
             .await
-            .ok_or_else(|| anyhow!("voice offer missing"))?
+            .ok_or_else(|| anyhow::Error::msg("voice offer missing"))?
             .sdp;
         ensure!(
             !offer.is_empty() && offer.len() <= MAX_SDP && !stop.is_cancelled(),
             "voice offer unavailable"
         );
-        let answer = exchange(offer)
-            .await
-            .map_err(|_| anyhow!("subscription voice offer refused"))?;
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+            "GPT subscription local offer ready"
+        );
+        let answer = exchange(offer).await;
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(serde_json::json!({"exchange_succeeded": answer.is_ok()})),
+            "GPT subscription exchange completed"
+        );
+        let answer = answer.map_err(|_| anyhow::Error::msg("subscription voice offer refused"))?;
         ensure!(
             !answer.is_empty() && answer.len() <= MAX_SDP && !stop.is_cancelled(),
             "voice answer unavailable"
         );
         let answer = RTCSessionDescription::answer(answer)
-            .map_err(|_| anyhow!("invalid voice SDP answer"))?;
+            .map_err(|_| anyhow::Error::msg("invalid voice SDP answer"))?;
         peer.set_remote_description(answer)
             .await
-            .map_err(|_| anyhow!("voice SDP answer rejected"))?;
+            .map_err(|_| anyhow::Error::msg("voice SDP answer rejected"))?;
+        peer_note("remote_description", "accepted");
         if data.ready_state() != RTCDataChannelState::Open {
             opened.notified().await;
         }
@@ -324,27 +401,49 @@ impl SubscriptionPeer {
         })
     }
 
-    /// Input is the broker's exact 20ms/16kHz frame. Capture expiry is checked
-    /// before encoding and again just before handing it to the peer.
+    /// Input is the broker's exact 20ms/16kHz frame. The public raw
+    /// transport keeps its original Written-only result contract.
     pub async fn send_pcm(&mut self, pcm: [i16; 320], deadline: Instant) -> Result<()> {
-        ensure!(
-            !self.stop.is_cancelled() && Instant::now() < deadline,
-            "stale voice capture"
-        );
+        let admission = CaptureAdmission::default();
+        match self.send_capture(pcm, deadline, &admission).await? {
+            CaptureWriteOutcome::Written => Ok(()),
+            CaptureWriteOutcome::DroppedBeforeWrite => anyhow::bail!("stale voice capture"),
+        }
+    }
+
+    async fn send_capture(
+        &mut self,
+        pcm: [i16; 320],
+        deadline: Instant,
+        admission: &CaptureAdmission,
+    ) -> Result<CaptureWriteOutcome> {
+        ensure!(!self.stop.is_cancelled(), "voice owner revoked");
+        if Instant::now() >= deadline || admission.is_dropped() {
+            ensure!(admission.drop_before_write(), "voice capture write unknown");
+            return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
+        }
         let mut payload = [0u8; 1275];
         let len = self.encoder.encode(&pcm, &mut payload)?;
-        ensure!(
-            !self.stop.is_cancelled() && Instant::now() < deadline,
-            "stale voice capture"
-        );
+        ensure!(!self.stop.is_cancelled(), "voice owner revoked");
         let sample = Sample {
             data: payload[..len].to_vec().into(),
             duration: AUDIO_FRAME,
             ..Default::default()
         };
-        guarded_write(&self.stop, deadline, self.track.write_sample(&sample))
-            .await
-            .map(|_| ())
+        // This is the actual RTP writer claim, after all preparation. A
+        // competing expiry may retire Pending; no later packet can use it.
+        if Instant::now() >= deadline || admission.is_dropped() {
+            ensure!(admission.drop_before_write(), "voice capture write unknown");
+            self.encoder.reset_state()?;
+            return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
+        }
+        if !admission.claim() {
+            ensure!(admission.is_dropped(), "voice capture write unknown");
+            self.encoder.reset_state()?;
+            return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
+        }
+        guarded_write(&self.stop, deadline, self.track.write_sample(&sample)).await?;
+        Ok(CaptureWriteOutcome::Written)
     }
 
     /// Ordered control delivery is only a local SCTP write, not provider
@@ -372,7 +471,7 @@ impl SubscriptionPeer {
         if self.stop.is_cancelled()
             || matches!(&event, PeerEvent::Audio { received_at, .. } if received_at.elapsed() >= CONTROL)
         {
-            self.stop.cancel();
+            peer_cancel(&self.stop, "decoded_event_stale");
             return None;
         }
         Some(event)
@@ -399,12 +498,19 @@ async fn guarded_write<T, E>(
     let guard = stop.clone().drop_guard();
     let result = tokio::select! {
         biased;
-        _ = stop.cancelled() => Err(anyhow!("voice owner revoked")),
+        _ = stop.cancelled() => Err(anyhow::Error::msg("voice owner revoked")),
         result = tokio::time::timeout_at(deadline.into(), write) =>
-            result.map_err(|_| anyhow!("voice write expired")).and_then(|r| r.map_err(|_| anyhow!("voice write failed"))),
+            result.map_err(|_| anyhow::Error::msg("voice write expired")).and_then(|r| r.map_err(|_| anyhow::Error::msg("voice write failed"))),
     };
     if result.is_ok() {
         guard.disarm();
+    } else {
+        let reason = match result.as_ref().err().map(ToString::to_string).as_deref() {
+            Some("voice owner revoked") => "write_owner_revoked",
+            Some("voice write expired") => "write_expired",
+            _ => "write_failed",
+        };
+        peer_note("guarded_write", reason);
     }
     result
 }
@@ -421,14 +527,14 @@ impl PeerLifetime {
         // This sole close task is installed before the offer exchange. Owner
         // revocation closes the underlying peer even with a retained handle,
         // and Drop never needs a runtime context or races another close.
-        tokio::spawn({
+        {
             let peer = peer.clone();
             let stop = stop.clone();
-            async move {
+            ::zeroclaw_spawn::spawn!(async move {
                 stop.cancelled().await;
                 let _ = done.send(peer.close().await.is_ok());
-            }
-        });
+            });
+        }
         Self { peer, stop, closed }
     }
 
@@ -449,39 +555,41 @@ impl Drop for PeerLifetime {
 }
 
 #[cfg(test)]
+fn local_settings() -> SettingEngine {
+    let mut settings = SettingEngine::default();
+    settings.set_include_loopback_candidate(true);
+    settings.set_ip_filter(Box::new(|ip| ip.is_loopback()));
+    settings
+}
+
+#[cfg(test)]
+async fn answer_peer() -> Arc<RTCPeerConnection> {
+    let mut engine = MediaEngine::default();
+    engine
+        .register_codec(
+            RTCRtpCodecParameters {
+                capability: opus_codec(),
+                payload_type: 111,
+                ..Default::default()
+            },
+            RTPCodecType::Audio,
+        )
+        .unwrap();
+    Arc::new(
+        APIBuilder::new()
+            .with_media_engine(engine)
+            .with_setting_engine(local_settings())
+            .build()
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap(),
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-
-    fn local_settings() -> SettingEngine {
-        let mut settings = SettingEngine::default();
-        settings.set_include_loopback_candidate(true);
-        settings.set_ip_filter(Box::new(|ip| ip.is_loopback()));
-        settings
-    }
-
-    async fn answer_peer() -> Arc<RTCPeerConnection> {
-        let mut engine = MediaEngine::default();
-        engine
-            .register_codec(
-                RTCRtpCodecParameters {
-                    capability: opus_codec(),
-                    payload_type: 111,
-                    ..Default::default()
-                },
-                RTPCodecType::Audio,
-            )
-            .unwrap();
-        Arc::new(
-            APIBuilder::new()
-                .with_media_engine(engine)
-                .with_setting_engine(local_settings())
-                .build()
-                .new_peer_connection(RTCConfiguration::default())
-                .await
-                .unwrap(),
-        )
-    }
 
     #[tokio::test]
     async fn gpt_subscription_rtc_actual_loopback_opus_and_control() {
@@ -497,7 +605,7 @@ mod tests {
         remote.on_track(Box::new(move |track, _, _| {
             let received_audio = received_audio.clone();
             Box::pin(async move {
-                tokio::spawn(async move {
+                ::zeroclaw_spawn::spawn!(async move {
                     let (packet, _) = track.read_rtp().await.unwrap();
                     let mut decoder = Decoder::new(16_000, Channels::Mono).unwrap();
                     let mut pcm = [0; 320];
@@ -604,7 +712,8 @@ mod tests {
 
     #[tokio::test]
     async fn gpt_subscription_frameless_driver_real_data_channel_delegation() {
-        use crate::speech_to_speech::owned_provider::OwnedVoiceEvent;
+        use crate::speech_to_speech::{SpeechToSpeechChannel, media};
+        use zeroclaw_api::channel::{Channel, SendMessage};
         let owner = CancellationToken::new();
         let remote = answer_peer().await;
         let (sent, mut received) = mpsc::channel(4);
@@ -626,46 +735,71 @@ mod tests {
             }));
             Box::pin(async {})
         }));
-        let peer = SubscriptionPeer::connect_with_settings(
-            &owner,
-            |offer| {
-                let remote = remote.clone();
-                async move {
-                    remote
-                        .set_remote_description(RTCSessionDescription::offer(offer)?)
-                        .await?;
-                    let answer = remote.create_answer(None).await?;
-                    let mut gathered = remote.gathering_complete_promise().await;
-                    remote.set_local_description(answer).await?;
-                    let _ = gathered.recv().await;
-                    Ok(remote.local_description().await.unwrap().sdp)
-                }
-            },
-            local_settings(),
-        )
+        // Real loopback exchange through the same owned broker connector
+        // used by the native Telegram media factory, not a direct test reply.
+        let broker = Arc::new(SpeechToSpeechChannel::new_owned("desk", "owner").unwrap());
+        let (tx, mut ingress) = mpsc::channel(1);
+        let listener = {
+            let broker = broker.clone();
+            ::zeroclaw_spawn::spawn!(async move { broker.listen(tx).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !broker.registered_media_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
         .await
         .unwrap();
-        let mut provider = driver::start(peer, owner.clone());
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(3), provider.events.recv())
-                .await
-                .unwrap(),
-            Some(OwnedVoiceEvent::Ready)
-        ));
+        let (endpoint, media) = media::admitted_call_media("desk", &owner).unwrap();
+        let remote_for_exchange = remote.clone();
+        let exchanges = Arc::new(AtomicUsize::new(0));
+        let driver_task = {
+            let broker = broker.clone();
+            let exchanges = exchanges.clone();
+            ::zeroclaw_spawn::spawn!(async move {
+                broker
+                    .run_registered_owned_provider(media, move |stop| async move {
+                        let peer = SubscriptionPeer::connect_with_settings(
+                            &stop,
+                            |offer| async move {
+                                exchanges.fetch_add(1, Ordering::SeqCst);
+                                remote_for_exchange
+                                    .set_remote_description(RTCSessionDescription::offer(offer)?)
+                                    .await?;
+                                let answer = remote_for_exchange.create_answer(None).await?;
+                                let mut gathered =
+                                    remote_for_exchange.gathering_complete_promise().await;
+                                remote_for_exchange.set_local_description(answer).await?;
+                                let _ = gathered.recv().await;
+                                Ok(remote_for_exchange.local_description().await.unwrap().sdp)
+                            },
+                            local_settings(),
+                        )
+                        .await?;
+                        Ok(driver::start(peer, stop))
+                    })
+                    .await
+            })
+        };
+        let message = tokio::time::timeout(Duration::from_secs(5), ingress.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
-            matches!(tokio::time::timeout(Duration::from_secs(3), provider.events.recv()).await.unwrap(),
-            Some(OwnedVoiceEvent::Consult { id, prompt }) if id == "d1" && prompt.contains("actual request") && !prompt.contains("not authority"))
+            message.content.contains("actual request")
+                && !message.content.contains("not authority")
         );
-        provider
-            .control
-            .send_reply(
-                "d1",
-                "correct answer",
-                Instant::now() + Duration::from_secs(2),
-                None,
-            )
+        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+        assert!(broker.admit_inbound(&message).await.unwrap());
+        let history = crate::orchestrator::conversation_history_key(&message);
+        broker
+            .inbound_runtime_bound(&message, "owner", &history)
             .await
             .unwrap();
+        let mut reply = SendMessage::new("correct answer", &message.reply_target);
+        reply.in_reply_to = Some(message.id.clone());
+        broker.send_final(&reply).await.unwrap();
+        assert!(broker.send_final(&reply).await.is_err());
         let raw = tokio::time::timeout(Duration::from_secs(3), received.recv())
             .await
             .unwrap()
@@ -675,7 +809,13 @@ mod tests {
         assert_eq!(event["delegation_item_id"], "d1");
         assert_eq!(event["content"][0]["text"], "correct answer");
         owner.cancel();
-        drop(provider);
+        assert!(endpoint.is_closed());
+        tokio::time::timeout(Duration::from_secs(2), driver_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        listener.abort();
         remote.close().await.unwrap();
     }
 
@@ -720,7 +860,7 @@ mod tests {
             &owner,
             |_| {
                 calls.fetch_add(1, Ordering::Relaxed);
-                async { Err(anyhow!("subscription refused")) }
+                async { Err(anyhow::Error::msg("subscription refused")) }
             },
             local_settings(),
         )
@@ -732,7 +872,7 @@ mod tests {
             &owner,
             |_| {
                 calls.fetch_add(1, Ordering::Relaxed);
-                async { Err(anyhow!("must not execute")) }
+                async { Err(anyhow::Error::msg("must not execute")) }
             },
             local_settings(),
         )

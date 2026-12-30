@@ -92,6 +92,17 @@ pub struct NativePlayback48k {
     consumption: Option<PlaybackConsumption>,
 }
 impl NativePlayback48k {
+    /// Only an actual provider half (including all-zero PCM), or an exact
+    /// consumption fence, needs a native enqueue. Guardless idle silence
+    /// is supplied by the native recorder on underrun and needs no receipt.
+    pub fn needs_native_enqueue(&self) -> bool {
+        self.offer.is_some() || self.consumption.is_some()
+    }
+
+    pub fn has_consumption_fence(&self) -> bool {
+        self.consumption.is_some()
+    }
+
     /// Called only after native enqueue returns its exact accepted sequence.
     /// Merely rendering or taking the frame does not prove enqueue.
     pub fn mark_enqueued(mut self, sequence: NonZeroU64) -> Option<PlaybackConsumption> {
@@ -169,7 +180,9 @@ impl Pcm48kBridge {
         self.endpoint.close();
     }
 
-    fn reset_capture(&mut self) {
+    /// Drop an incomplete or stale capture pair without resetting unrelated
+    /// outgoing playback, whose tracked fence must keep its own revision.
+    pub fn reset_capture(&mut self) {
         self.down = Fir::default();
         self.pending_capture = None;
     }
@@ -248,7 +261,7 @@ impl Pcm48kBridge {
             self.reset_capture();
         }
         let mut half = [0; 160];
-        for (output, group) in half.iter_mut().zip(samples.chunks_exact(3)) {
+        for (output, group) in half.iter_mut().zip(samples.as_chunks::<3>().0) {
             for sample in group {
                 self.down.push(*sample);
             }
@@ -326,7 +339,7 @@ impl Pcm48kBridge {
         }
         self.rendered_epoch = Some(frame.epoch);
         let mut output = [0; 960];
-        for (pair, sample) in output.chunks_exact_mut(2).zip(frame.samples) {
+        for (pair, sample) in output.as_chunks_mut::<2>().0.iter_mut().zip(frame.samples) {
             self.up.push(sample);
             pair[0] = self.up.get(&UP);
             self.up.push(0);
@@ -680,6 +693,59 @@ mod consumption_tests {
             .take_current_tracked(frame)
             .unwrap()
             .mark_enqueued(NonZeroU64::new(tick).unwrap())
+    }
+
+    #[test]
+    fn tracked_idle_does_not_require_native_enqueue_but_provider_zeroes_and_fence_do() {
+        let (mut bridge, driver, _) = bridge();
+        // Exceed the ABI3 native queue of 32 ten-millisecond frames even if
+        // its recorder drains nothing. Guardless silence needs no enqueue.
+        for slot in 1..=128 {
+            let frame = bridge.playback_local(slot);
+            let native = bridge.take_current_tracked(frame).unwrap();
+            assert!(!native.needs_native_enqueue());
+            assert!(!native.has_consumption_fence());
+        }
+
+        // Identical all-zero PCM can be actual provider content. Preserve
+        // its provenance rather than testing whether the samples are zero.
+        driver.output(&[0; 480]).unwrap();
+        for (slot, accepted) in [(129, 1), (130, 2)] {
+            let frame = bridge.playback_local(slot);
+            let native = bridge.take_current_tracked(frame).unwrap();
+            assert!(native.needs_native_enqueue());
+            assert!(!native.has_consumption_fence());
+            assert!(
+                native
+                    .mark_enqueued(NonZeroU64::new(accepted).unwrap())
+                    .is_none()
+            );
+        }
+
+        let (consumed, mut receipt) = oneshot::channel();
+        driver.finish_turn_tracked(consumed).unwrap();
+        let first = bridge.playback_local(131);
+        let first = bridge.take_current_tracked(first).unwrap();
+        assert!(first.needs_native_enqueue() && !first.has_consumption_fence());
+        assert!(first.mark_enqueued(NonZeroU64::new(3).unwrap()).is_none());
+        let last = bridge.playback_local(132);
+        let last = bridge.take_current_tracked(last).unwrap();
+        assert!(last.needs_native_enqueue() && last.has_consumption_fence());
+        let fence = last.mark_enqueued(NonZeroU64::new(4).unwrap()).unwrap();
+
+        // Idle slots cannot fabricate acceptance or consumption of the
+        // outstanding fence, even with a slow/stopped recorder.
+        for slot in 133..=260 {
+            let frame = bridge.playback_local(slot);
+            let native = bridge.take_current_tracked(frame).unwrap();
+            assert!(!native.needs_native_enqueue());
+            assert!(matches!(
+                receipt.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        assert!(bridge.confirm_consumed(fence, 4));
+        assert_eq!(receipt.try_recv(), Ok(()));
     }
 
     #[test]

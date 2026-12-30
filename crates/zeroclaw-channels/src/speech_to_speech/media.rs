@@ -14,6 +14,95 @@ use tokio_util::sync::CancellationToken;
 
 pub mod pcm48k;
 
+/// A coarse signal-presence boolean, not speech detection. Never retain or
+/// report samples, levels, timing per frame, transcript contents or IDs.
+pub fn pcm_signal_present(samples: &[i16]) -> bool {
+    let required = (samples.len() / 16).max(1);
+    samples
+        .iter()
+        .filter(|sample| sample.unsigned_abs() >= 256)
+        .take(required)
+        .count()
+        == required
+}
+
+/// Small per-call diagnostic counters. Fixed labels at each owning boundary;
+/// no per-frame logging or allocation. Only the final owner-drop aggregate
+/// is logged, after media cancellation/cleanup; never call the potentially
+/// blocking log writer while pacing a real-time audio loop.
+pub struct VoiceFlowMeter<const N: usize> {
+    stage: &'static str,
+    names: [&'static str; N],
+    values: [u64; N],
+}
+impl<const N: usize> VoiceFlowMeter<N> {
+    pub fn new(stage: &'static str, names: [&'static str; N]) -> Self {
+        Self {
+            stage,
+            names,
+            values: [0; N],
+        }
+    }
+
+    pub fn inc(&mut self, index: usize) {
+        self.values[index] = self.values[index].saturating_add(1);
+    }
+
+    pub fn set(&mut self, index: usize, value: u64) {
+        self.values[index] = value;
+    }
+
+    pub fn pcm(&mut self, frames: usize, signal: usize, samples: &[i16]) {
+        self.inc(frames);
+        if pcm_signal_present(samples) {
+            self.inc(signal);
+        }
+    }
+
+    fn report(&self, final_snapshot: bool) {
+        let counts: serde_json::Map<String, serde_json::Value> = self
+            .names
+            .iter()
+            .zip(self.values)
+            .map(|(name, value)| ((*name).into(), value.into()))
+            .collect();
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                serde_json::json!({"stage": self.stage, "final": final_snapshot, "counts": counts})
+            ),
+            "Voice media flow"
+        );
+    }
+}
+impl<const N: usize> Drop for VoiceFlowMeter<N> {
+    fn drop(&mut self) {
+        self.report(true);
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn voice_signal_presence_distinguishes_silence_low_noise_and_synthetic_activity() {
+        assert!(!pcm_signal_present(&[0; 480]));
+        assert!(!pcm_signal_present(&[31; 480]));
+        let mut click = [0; 480];
+        click[0] = i16::MIN;
+        assert!(!pcm_signal_present(&click));
+        let signal = std::array::from_fn::<_, 480, _>(|i| {
+            ((std::f64::consts::TAU * 400.0 * i as f64 / 48_000.0).sin() * 3000.0) as i16
+        });
+        assert!(pcm_signal_present(&signal));
+        let mut meter = VoiceFlowMeter::new("fixture", ["frames", "signal_frames"]);
+        meter.pcm(0, 1, &[0; 480]);
+        meter.pcm(0, 1, &signal);
+        assert_eq!(meter.values, [2, 1]);
+    }
+}
+
 const CAPTURE_AGE: Duration = Duration::from_millis(100);
 // Bound buffered *future playout*, not total response or call duration.
 // Models can generate speech faster than realtime. A stalled consumer, not
@@ -277,7 +366,7 @@ impl AdmittedCallMedia {
         let mut queue = self
             .playback
             .lock()
-            .map_err(|_| anyhow::anyhow!("media queue unavailable"))?;
+            .map_err(|_| anyhow::Error::msg("media queue unavailable"))?;
         if queue.discard_expired() {
             self.lost_since_turn.store(true, Ordering::Release);
         }
@@ -296,7 +385,7 @@ impl AdmittedCallMedia {
         let mut queue = self
             .playback
             .lock()
-            .map_err(|_| anyhow::anyhow!("media queue unavailable"))?;
+            .map_err(|_| anyhow::Error::msg("media queue unavailable"))?;
         ensure!(
             queue.tracked_turns != Some(true),
             "tracked playback requires a consumption fence"
@@ -320,7 +409,7 @@ impl AdmittedCallMedia {
         let mut queue = self
             .playback
             .lock()
-            .map_err(|_| anyhow::anyhow!("media queue unavailable"))?;
+            .map_err(|_| anyhow::Error::msg("media queue unavailable"))?;
         if queue.discard_expired() {
             self.lost_since_turn.store(true, Ordering::Release);
         }
