@@ -13,7 +13,7 @@ struct AccountFixture {
     channel: Arc<TelegramAccountChannel>,
     sends: Arc<StdMutex<Vec<String>>>,
     epoch: NativeIdentityEpoch,
-    registration: ChannelMessage,
+    registration: NativeAccountRegistration,
     incoming: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<ChannelMessage>>,
 }
 impl std::ops::Deref for AccountFixture {
@@ -47,7 +47,7 @@ impl AccountFixture {
         )
         .await
         .unwrap();
-        let registration = channel.claim_native_registration().await.unwrap();
+
         let ticket = channel.begin_authorization().await.unwrap();
         let epoch = channel
             .verify_native_identity(
@@ -62,6 +62,9 @@ impl AccountFixture {
             .await
             .unwrap();
         let channel = Arc::new(channel);
+        let registration = NativeAccountRegistration::new(channel.clone(), "test-agent".into())
+            .await
+            .unwrap();
         let weak = Arc::downgrade(&channel);
         let sends = Arc::new(StdMutex::new(Vec::new()));
         let sink = sends.clone();
@@ -178,16 +181,23 @@ async fn context_with_provider(
     // Actual exact composite registration in the dispatcher fixture. The
     // private route guard rejects misses/fallbacks; no production factory yet.
     let key = format!("{KIND}.{ALIAS}");
+    let mut configured = Vec::new();
+    f.registration.append(&mut configured).unwrap();
     Arc::get_mut(&mut ctx).unwrap().channels_by_name =
-        Arc::new(HashMap::from([(key.clone(), channel.clone())]));
+        Arc::new(configured_channel_map(&configured));
     assert!(Arc::ptr_eq(
         ctx.channels_by_name.get(&key).unwrap(),
         &channel
     ));
-    let history = runtime_conversation_history_key(&ctx, &f.registration);
-    f.bind_owner_route(ctx.agent_alias.to_string(), history)
+    let mut owners = HashMap::new();
+    f.registration
+        .bind(
+            &HashMap::from([(ctx.agent_alias.to_string(), ctx.clone())]),
+            &mut owners,
+        )
         .await
         .unwrap();
+    assert_eq!(owners.get(&key), Some(ctx.agent_alias.as_ref()));
     ctx
 }
 
@@ -505,7 +515,7 @@ async fn telegram_account_exact_final_receipt_rejects_generic_and_duplicate_send
     let dir = crate::telegram_account::private_test_dir();
     let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
     let ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
-    let history = runtime_conversation_history_key(&ctx, &f.registration);
+    let history = runtime_conversation_history_key(&ctx, &f.registration.projection);
     let a = f.candidate(20, "first").await.unwrap();
     assert!(f.admit_inbound(&a).await.unwrap());
     let a_receipt = IngressReceipt::new(f.channel.clone(), &a);
@@ -542,4 +552,46 @@ async fn telegram_account_exact_final_receipt_rejects_generic_and_duplicate_send
     );
     f.inbound_returned(&b_receipt.message).await.unwrap();
     assert_eq!(f.sent_count(), 1);
+}
+
+#[tokio::test]
+async fn telegram_account_native_registration_rejects_conflicting_owner_and_duplicate_channel() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let config = Config::default();
+    assert!(
+        f.registration
+            .validate(&config, &["wrong-agent".into()])
+            .is_err()
+    );
+    f.registration
+        .validate(&config, &["test-agent".into()])
+        .unwrap();
+    let mut conflicting = config;
+    let route = format!("{KIND}.{ALIAS}");
+    for agent in ["aaa-conflict", "test-agent"] {
+        let cfg = zeroclaw_config::schema::AliasedAgentConfig {
+            channels: vec![route.clone().into()],
+            ..Default::default()
+        };
+        conflicting.agents.insert(agent.into(), cfg);
+    }
+    assert!(
+        f.registration
+            .validate(&conflicting, &["aaa-conflict".into(), "test-agent".into()])
+            .is_err()
+    );
+    assert!(
+        NativeAccountRegistration::new(f.channel.clone(), "test-agent".into())
+            .await
+            .is_err()
+    );
+    let mut configured = Vec::new();
+    f.registration.append(&mut configured).unwrap();
+    assert!(f.registration.append(&mut configured).is_err());
+    let registry = configured_channel_map(&configured);
+    let exact: Arc<dyn Channel> = f.channel.clone();
+    assert!(Arc::ptr_eq(registry.get(&route).unwrap(), &exact));
+    assert!(!registry.contains_key(KIND));
+    f.close().await.unwrap();
 }

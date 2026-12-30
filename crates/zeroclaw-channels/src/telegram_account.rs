@@ -19,7 +19,7 @@ use zeroclaw_api::{
 };
 const KIND: &str = "telegram_account";
 const CAPACITY: usize = 8;
-const MAX_TEXT: usize = MAX_TEXT_BYTES;
+pub const MAX_ACCOUNT_TEXT_BYTES: usize = MAX_TEXT_BYTES;
 const TTL: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -834,7 +834,7 @@ impl TelegramAccountChannel {
             "account selective receipt mismatch"
         );
         ensure!(
-            update.body.len() <= MAX_TEXT && !update.body.trim().is_empty(),
+            update.body.len() <= MAX_ACCOUNT_TEXT_BYTES && !update.body.trim().is_empty(),
             "account body denied"
         );
         // Move the receipt into the same actor transaction as prepare;
@@ -858,7 +858,7 @@ impl TelegramAccountChannel {
                     .check_text_meta(captured, &meta, now_secs)
                     .map_err(|_| anyhow::Error::msg("account metadata denied"))?;
                 ensure!(
-                    update.body.len() <= MAX_TEXT && !update.body.trim().is_empty(),
+                    update.body.len() <= MAX_ACCOUNT_TEXT_BYTES && !update.body.trim().is_empty(),
                     "account body denied"
                 );
                 let deadline = received
@@ -1042,7 +1042,7 @@ impl TelegramAccountChannel {
                 && !message.error_notice
                 && !message.force_voice
                 && !message.content.is_empty()
-                && message.content.len() <= MAX_TEXT,
+                && message.content.len() <= MAX_ACCOUNT_TEXT_BYTES,
             "account send denied"
         );
         let id = message
@@ -1515,7 +1515,7 @@ mod tests {
     async fn account_oversized_typed_update_refused_before_actor_queue() {
         let dir = private_test_dir();
         let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
-        let (receipt, update) = capture(&channel, epoch, "x".repeat(MAX_TEXT + 1));
+        let (receipt, update) = capture(&channel, epoch, "x".repeat(MAX_ACCOUNT_TEXT_BYTES + 1));
         let release = saturate_worker(&channel).await;
         let error = channel
             .submit_selective_text(receipt, update)
