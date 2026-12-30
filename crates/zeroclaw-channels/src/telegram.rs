@@ -19268,8 +19268,20 @@ mod tests {
         let mut retry = None;
         ch.voice_chats.lock().unwrap().insert("42".into());
         for (id, animated, video, emoji, expected) in [
-            (1, false, false, Some("😀"), "[Static sticker; associated emoji: 😀]"),
-            (2, true, false, Some("❤️"), "[Animated sticker (TGS); associated emoji: ❤️]"),
+            (
+                1,
+                false,
+                false,
+                Some("😀"),
+                "[Static sticker; associated emoji: 😀]",
+            ),
+            (
+                2,
+                true,
+                false,
+                Some("❤️"),
+                "[Animated sticker (TGS); associated emoji: ❤️]",
+            ),
             (3, false, true, None, "[Video sticker (WebM)]"),
         ] {
             let mut update = serde_json::json!({
@@ -19293,7 +19305,9 @@ mod tests {
                 ch.process_update(&update, &tx, &mut retry).await,
                 UpdateOutcome::Advanced
             ));
-            let message = rx.try_recv().expect("sticker must dispatch as channel content");
+            let message = rx
+                .try_recv()
+                .expect("sticker must dispatch as channel content");
             assert_eq!(message.content, expected);
             assert_eq!(message.reply_target, "42");
             assert!(message.attachments.is_empty());
@@ -19327,9 +19341,17 @@ mod tests {
         ));
         assert_eq!(rx.try_recv().unwrap().content, "back to typing");
         assert!(!ch.voice_chats.lock().unwrap().contains("42"));
-        assert!(server.received_requests().await.unwrap().iter().all(|request| {
-            !request.url.path().contains("getFile") && !request.url.path().starts_with("/file/")
-        }));
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| {
+                    !request.url.path().contains("getFile")
+                        && !request.url.path().starts_with("/file/")
+                })
+        );
     }
 
     #[test]
