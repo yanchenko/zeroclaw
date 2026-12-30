@@ -239,7 +239,7 @@ enum SendPhase {
         epoch: NativeIdentityEpoch,
         task: OwnerTask<Result<Option<PreparedSend>>>,
     },
-    Native(NativeSend),
+    Native(Box<NativeSend>),
     Completing(OwnerTask<Result<SubmissionOutcome>>),
 }
 
@@ -269,7 +269,7 @@ const LIVE_OUTCOME_CAPACITY: usize = 16;
 #[cfg(feature = "native-calls")]
 enum LiveOutcome {
     Provider(oneshot::Receiver<LiveTextDelivery>),
-    Notice(LiveInputNotice),
+    Notice(Box<LiveInputNotice>),
 }
 
 #[cfg(feature = "native-calls")]
@@ -332,7 +332,7 @@ async fn drive_live_outcomes(
                                         None
                                     }
                                 },
-                                LiveOutcome::Notice(notice) => Some(notice),
+                                LiveOutcome::Notice(notice) => Some(*notice),
                             };
                             if let Some(notice) = notice
                                 && channel.send_live_input_notice(notice).await.is_err()
@@ -578,7 +578,7 @@ impl NativeOwner {
     fn retire_send_on_shutdown(&mut self) {
         match self.send.take() {
             Some(SendPhase::Native(send)) => {
-                let (submission, epoch) = self.retire_send(send, true);
+                let (submission, epoch) = self.retire_send(*send, true);
                 let verdict = self
                     .runtime
                     .block_on(submission.complete_native(&self.channel, epoch));
@@ -658,7 +658,7 @@ impl NativeOwner {
                 match self.native.send(self.client, &request) {
                     Ok(pending) => {
                         send.pending = Some(pending);
-                        self.send = Some(SendPhase::Native(send));
+                        self.send = Some(SendPhase::Native(Box::new(send)));
                     }
                     Err(_) => self.begin_completion(send, true),
                 }
@@ -762,7 +762,7 @@ impl NativeOwner {
             let Some(SendPhase::Native(send)) = self.send.take() else {
                 anyhow::bail!("native send absent");
             };
-            self.begin_completion(send, true);
+            self.begin_completion(*send, true);
         }
         if self
             .verification
@@ -963,12 +963,20 @@ impl NativeOwner {
                 } else {
                     // Never retarget the old call's receipt to the ordinary
                     // agent or another provider generation.
-                    drop(slot.send(LiveOutcome::Notice(LiveInputNotice::not_offered(receipt))));
+                    drop(
+                        slot.send(LiveOutcome::Notice(Box::new(LiveInputNotice::not_offered(
+                            receipt,
+                        )))),
+                    );
                 }
             }
             #[cfg(feature = "native-calls")]
             Decision::LiveNotice(slot, receipt) => {
-                drop(slot.send(LiveOutcome::Notice(LiveInputNotice::unsupported(receipt))));
+                drop(
+                    slot.send(LiveOutcome::Notice(Box::new(LiveInputNotice::unsupported(
+                        receipt,
+                    )))),
+                );
             }
             Decision::Voice(event) => {
                 if let Some(voice) = self.voice.as_mut() {
@@ -984,7 +992,7 @@ impl NativeOwner {
             let Some(SendPhase::Native(send)) = self.send.take() else {
                 anyhow::bail!("native send absent");
             };
-            self.begin_completion(send, false);
+            self.begin_completion(*send, false);
         }
         if let Some(outcome) = self.poll_completion()? {
             return Ok(outcome);
@@ -1206,7 +1214,11 @@ mod scheduling_tests {
         let (_pending, receipt) = oneshot::channel();
         let lane = LiveOutcomeLane::new(&Handle::current(), actor.channel.clone());
         drop(lane.reserve().unwrap().send(LiveOutcome::Provider(receipt)));
-        drop(lane.reserve().unwrap().send(LiveOutcome::Notice(notice)));
+        drop(
+            lane.reserve()
+                .unwrap()
+                .send(LiveOutcome::Notice(Box::new(notice))),
+        );
         let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
             .await
             .unwrap()
