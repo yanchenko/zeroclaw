@@ -1497,6 +1497,146 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use zeroclaw_config::schema::AliasedAgentConfig;
 
+    #[cfg(feature = "gpt-subscription-rtc")]
+    #[tokio::test]
+    async fn paired_voice_consent_is_restart_scoped_and_account_bound() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use zeroclaw_config::providers::GptLiveSpeechProviderConfig;
+        use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
+
+        let (_dir, mut config) = fixture();
+        let reference = SpeechToSpeechProviderRef::new("gpt_live.fixture");
+        config
+            .channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .voice_provider = Some(reference);
+        config.providers.speech_to_speech.gpt_live.insert(
+            "fixture".into(),
+            GptLiveSpeechProviderConfig {
+                auth_profile: Some("openai-codex:fixture".into()),
+                model: Some(GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()),
+                voice: Some("sol".into()),
+            },
+        );
+        let (mut draft, _tx) = draft(&config);
+        let mut record = draft.record.take().unwrap();
+        let scope = record.scope.clone();
+        let vault = Vault::open(
+            config_dir(&config).unwrap(),
+            &scope.state_directory,
+            &scope.alias,
+        )
+        .unwrap();
+        vault.remember(&mut record).unwrap();
+        let config = committed_config(&config, &scope);
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let auth = AuthService::from_config(&config);
+        let store = |account: &str| {
+            let claim = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&serde_json::json!({
+                    "chatgpt_account_id":account, "exp":4070908800_u64
+                }))
+                .unwrap(),
+            );
+            let token: TokenSet = serde_json::from_value(serde_json::json!({
+                "access_token":format!("fixture.{claim}.fixture"),
+                "expires_at":"2099-01-01T00:00:00Z", "token_type":"Bearer"
+            }))
+            .unwrap();
+            let auth = auth.clone();
+            let account = account.to_owned();
+            async move {
+                auth.store_openai_tokens("fixture", token, Some(account), false)
+                    .await
+                    .unwrap();
+            }
+        };
+        store("account-a").await;
+
+        let verify = |channel: Arc<zeroclaw_channels::telegram_account::TelegramAccountChannel>| async move {
+            channel
+                .bind_owner_route("agent".into(), "history".into())
+                .await
+                .unwrap();
+            let ticket = channel.begin_authorization().await.unwrap();
+            channel
+                .verify_native_identity(
+                    ticket,
+                    zeroclaw_channels::telegram_account::VerifiedIdentity {
+                        self_id: 11,
+                        owner_id: 42,
+                        owner_chat_id: 42,
+                        ordinary_private: true,
+                    },
+                )
+                .await
+                .unwrap()
+        };
+        let first = WebAccountController::default();
+        let mut managed = first
+            .claim(&config, CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            managed
+                .prepare_voice(&config, &live.handle())
+                .await
+                .is_none()
+        );
+        let channel = managed.host.test_channel();
+        let epoch = verify(channel.clone()).await;
+        first.restore_consent(&live.handle()).await.unwrap();
+        assert!(
+            first
+                .set_voice(&config, "other-operator", true)
+                .await
+                .is_err()
+        );
+        assert!(channel.begin_native_call_observation(epoch).await.is_err());
+        first
+            .set_voice(&config, "shared-operator", true)
+            .await
+            .unwrap();
+        let status = first.status(&live.handle(), "shared-operator").await;
+        assert!(status.chat_allowed && status.voice_restart_required && !status.voice_allowed);
+        assert!(channel.begin_native_call_observation(epoch).await.is_err());
+        assert!(vault.remembered_voice(&vault.read().unwrap()).is_some());
+        drop(managed);
+        channel.close().await.unwrap();
+
+        let fresh = WebAccountController::default();
+        let mut managed = fresh
+            .claim(&config, CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        let factory = managed
+            .prepare_voice(&config, &live.handle())
+            .await
+            .unwrap();
+        let channel = managed.host.test_channel();
+        let epoch = verify(channel.clone()).await;
+        fresh.restore_consent(&live.handle()).await.unwrap();
+        let status = fresh.status(&live.handle(), "shared-operator").await;
+        assert!(status.chat_allowed && status.voice_allowed && status.voice_available);
+        assert!(!status.voice_restart_required);
+        assert!(channel.begin_native_call_observation(epoch).await.is_ok());
+
+        // The selected profile can change independent of the Config revision.
+        store("account-b").await;
+        assert!(fresh.operator_current(&live.handle()).await);
+        let status = fresh.status(&live.handle(), "shared-operator").await;
+        assert!(status.chat_allowed && !status.voice_allowed && !status.voice_restart_required);
+        assert!(channel.begin_native_call_observation(epoch).await.is_err());
+        assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
+        drop(factory);
+        drop(managed);
+        channel.close().await.unwrap();
+    }
+
     fn fixture() -> (tempfile::TempDir, Config) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();

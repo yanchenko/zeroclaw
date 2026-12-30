@@ -515,6 +515,8 @@ mod tests {
                     Body::from(
                         r#"{"setup_id":"invalid-fixture","allow_chat":true,"voice_profile":"stale"}"#,
                     )
+                } else if suffix == "voice-consent" {
+                    Body::from(r#"{"allow_voice":true}"#)
                 } else {
                     Body::from(r#"{"setup_id":"invalid-fixture"}"#)
                 }
@@ -662,5 +664,20 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let response = send(
+            &paired,
+            "127.0.0.1:1234",
+            "POST",
+            "voice-consent",
+            true,
+            Some("http://localhost:42617"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
     }
 }
