@@ -272,7 +272,7 @@ const LIVE_OUTCOME_CAPACITY: usize = 16;
 #[cfg(feature = "native-calls")]
 enum LiveOutcome {
     Provider(oneshot::Receiver<LiveTextDelivery>),
-    Notice(LiveInputNotice),
+    Notice(Box<LiveInputNotice>),
 }
 
 #[cfg(feature = "native-calls")]
@@ -335,7 +335,7 @@ async fn drive_live_outcomes(
                                         None
                                     }
                                 },
-                                LiveOutcome::Notice(notice) => Some(notice),
+                                LiveOutcome::Notice(notice) => Some(*notice),
                             };
                             if let Some(notice) = notice
                                 && channel.send_live_input_notice(notice).await.is_err()
@@ -962,12 +962,16 @@ impl NativeOwner {
                 } else {
                     // Never retarget the old call's receipt to the ordinary
                     // agent or another provider generation.
-                    drop(slot.send(LiveOutcome::Notice(LiveInputNotice::not_offered(receipt))));
+                    drop(
+                        slot.send(LiveOutcome::Notice(Box::new(LiveInputNotice::not_offered(
+                            receipt,
+                        )))),
+                    );
                 }
             }
             #[cfg(feature = "native-calls")]
             Decision::LiveNotice(slot, notice) => {
-                drop(slot.send(LiveOutcome::Notice(notice)));
+                drop(slot.send(LiveOutcome::Notice(Box::new(notice))));
             }
             Decision::Voice(event) => {
                 if let Some(voice) = self.voice.as_mut() {
@@ -1205,7 +1209,11 @@ mod scheduling_tests {
         let (_pending, receipt) = oneshot::channel();
         let lane = LiveOutcomeLane::new(&Handle::current(), actor.channel.clone());
         drop(lane.reserve().unwrap().send(LiveOutcome::Provider(receipt)));
-        drop(lane.reserve().unwrap().send(LiveOutcome::Notice(notice)));
+        drop(
+            lane.reserve()
+                .unwrap()
+                .send(LiveOutcome::Notice(Box::new(notice))),
+        );
         let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
             .await
             .unwrap()
