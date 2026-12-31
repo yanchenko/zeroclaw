@@ -3,7 +3,8 @@
 //! The transport owns the peer, not user login or a provider endpoint. The
 //! embedding owner must supply an eligible, one-shot, subscription-only SDP
 //! exchange. No API key, account-session discovery, endpoint, or fallback is
-//! provided here. This transport is not yet a registered provider route.
+//! provided here. The driver submodule connects this peer to the explicit owned broker.
+//! No automatic provider registration or account access is implied.
 
 use std::{
     future::Future,
@@ -13,6 +14,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+pub mod driver;
 
 use super::owned_provider::CaptureWriteOutcome;
 use anyhow::{Result, ensure};
@@ -542,7 +545,31 @@ fn local_settings() -> SettingEngine {
 }
 
 #[cfg(test)]
-async fn answer_peer() -> Arc<RTCPeerConnection> {
+pub(crate) struct LoopbackAnswerPeer {
+    pub peer: Arc<RTCPeerConnection>,
+    reply_track: Arc<TrackLocalStaticSample>,
+    pub capture: mpsc::Receiver<(usize, [i16; 320])>,
+}
+
+#[cfg(test)]
+impl LoopbackAnswerPeer {
+    pub async fn send_audio(&self) {
+        let mut encoder = Encoder::new(24_000, Channels::Mono, Application::Voip).unwrap();
+        let pcm = std::array::from_fn::<_, 480, _>(|i| if i % 48 < 24 { 5_000 } else { -5_000 });
+        let encoded = encoder.encode_vec(&pcm, 1275).unwrap();
+        self.reply_track
+            .write_sample(&Sample {
+                data: encoded.into(),
+                duration: AUDIO_FRAME,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn answer_peer() -> LoopbackAnswerPeer {
     let mut engine = MediaEngine::default();
     engine
         .register_codec(
@@ -554,7 +581,7 @@ async fn answer_peer() -> Arc<RTCPeerConnection> {
             RTPCodecType::Audio,
         )
         .unwrap();
-    Arc::new(
+    let peer = Arc::new(
         APIBuilder::new()
             .with_media_engine(engine)
             .with_setting_engine(local_settings())
@@ -562,7 +589,31 @@ async fn answer_peer() -> Arc<RTCPeerConnection> {
             .new_peer_connection(RTCConfiguration::default())
             .await
             .unwrap(),
-    )
+    );
+    let reply_track = Arc::new(TrackLocalStaticSample::new(
+        opus_codec(),
+        "reply".into(),
+        "test".into(),
+    ));
+    peer.add_track(reply_track.clone()).await.unwrap();
+    let (send_capture, capture) = mpsc::channel(1);
+    peer.on_track(Box::new(move |track, _, _| {
+        let send_capture = send_capture.clone();
+        Box::pin(async move {
+            ::zeroclaw_spawn::spawn!(async move {
+                let (packet, _) = track.read_rtp().await.unwrap();
+                let mut decoder = Decoder::new(16_000, Channels::Mono).unwrap();
+                let mut pcm = [0; 320];
+                let n = decoder.decode(&packet.payload, &mut pcm, false).unwrap();
+                send_capture.send((n, pcm)).await.unwrap();
+            });
+        })
+    }));
+    LoopbackAnswerPeer {
+        peer,
+        reply_track,
+        capture,
+    }
 }
 
 #[cfg(test)]
@@ -573,26 +624,8 @@ mod tests {
     #[tokio::test]
     async fn gpt_subscription_rtc_actual_loopback_opus_and_control() {
         let owner = CancellationToken::new();
-        let remote = answer_peer().await;
-        let remote_track = Arc::new(TrackLocalStaticSample::new(
-            opus_codec(),
-            "reply".into(),
-            "test".into(),
-        ));
-        remote.add_track(remote_track.clone()).await.unwrap();
-        let (received_audio, mut audio) = mpsc::channel(1);
-        remote.on_track(Box::new(move |track, _, _| {
-            let received_audio = received_audio.clone();
-            Box::pin(async move {
-                ::zeroclaw_spawn::spawn!(async move {
-                    let (packet, _) = track.read_rtp().await.unwrap();
-                    let mut decoder = Decoder::new(16_000, Channels::Mono).unwrap();
-                    let mut pcm = [0; 320];
-                    let n = decoder.decode(&packet.payload, &mut pcm, false).unwrap();
-                    received_audio.send((n, pcm)).await.unwrap();
-                });
-            })
-        }));
+        let mut answer = answer_peer().await;
+        let remote = answer.peer.clone();
         remote.on_data_channel(Box::new(move |channel| {
             assert_eq!(channel.label(), "oai-events");
             let answer_channel = channel.clone();
@@ -654,24 +687,14 @@ mod tests {
         peer.send_pcm(pcm, Instant::now() + Duration::from_secs(2))
             .await
             .unwrap();
-        let (n, pcm) = tokio::time::timeout(Duration::from_secs(3), audio.recv())
+        let (n, pcm) = tokio::time::timeout(Duration::from_secs(3), answer.capture.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(n, 320);
         assert!(pcm.iter().any(|&sample| sample != 0));
 
-        let mut encoder = Encoder::new(24_000, Channels::Mono, Application::Voip).unwrap();
-        let pcm = std::array::from_fn::<_, 480, _>(|i| if i % 48 < 24 { 5_000 } else { -5_000 });
-        let encoded = encoder.encode_vec(&pcm, 1275).unwrap();
-        remote_track
-            .write_sample(&Sample {
-                data: encoded.into(),
-                duration: AUDIO_FRAME,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        answer.send_audio().await;
         let event = tokio::time::timeout(Duration::from_secs(3), peer.receive())
             .await
             .unwrap();
