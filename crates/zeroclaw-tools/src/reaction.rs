@@ -173,7 +173,9 @@ impl Tool for ReactionTool {
         };
 
         let result = if action == "add" {
-            channel.add_reaction(channel_id, message_id, emoji).await
+            channel
+                .add_explicit_reaction(channel_id, message_id, emoji)
+                .await
         } else {
             channel.remove_reaction(channel_id, message_id, emoji).await
         };
@@ -213,6 +215,7 @@ mod tests {
         reaction_removed: AtomicBool,
         last_channel_id: parking_lot::Mutex<Option<String>>,
         fail_on_add: bool,
+        explicit_only: bool,
     }
 
     impl MockChannel {
@@ -222,6 +225,7 @@ mod tests {
                 reaction_removed: AtomicBool::new(false),
                 last_channel_id: parking_lot::Mutex::new(None),
                 fail_on_add: false,
+                explicit_only: false,
             }
         }
 
@@ -231,6 +235,7 @@ mod tests {
                 reaction_removed: AtomicBool::new(false),
                 last_channel_id: parking_lot::Mutex::new(None),
                 fail_on_add: true,
+                explicit_only: false,
             }
         }
     }
@@ -269,12 +274,25 @@ mod tests {
             _message_id: &str,
             _emoji: &str,
         ) -> anyhow::Result<()> {
-            if self.fail_on_add {
+            if self.fail_on_add || self.explicit_only {
                 return Err(anyhow::Error::msg("API error: rate limited"));
             }
             *self.last_channel_id.lock() = Some(channel_id.to_string());
             self.reaction_added.store(true, Ordering::SeqCst);
             Ok(())
+        }
+
+        async fn add_explicit_reaction(
+            &self,
+            channel_id: &str,
+            message_id: &str,
+            emoji: &str,
+        ) -> anyhow::Result<()> {
+            if self.explicit_only {
+                self.reaction_added.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            self.add_reaction(channel_id, message_id, emoji).await
         }
 
         async fn remove_reaction(
@@ -342,6 +360,24 @@ mod tests {
         assert!(result.success);
         assert!(result.output.contains("added"));
         assert!(result.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn explicit_tool_reaction_is_distinct_from_automatic_ack() {
+        let mut shared = MockChannel::new();
+        shared.explicit_only = true;
+        let shared = Arc::new(shared);
+        assert!(shared.add_reaction("room", "receipt", "👍").await.is_err());
+        let tool = make_tool_with_channels(vec![("account.private", shared.clone())]);
+        let result = tool
+            .execute(json!({
+                "channel": "account.private", "channel_id": "room",
+                "message_id": "receipt", "emoji": "👍"
+            }))
+            .await
+            .unwrap();
+        assert!(result.success);
+        assert!(shared.reaction_added.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

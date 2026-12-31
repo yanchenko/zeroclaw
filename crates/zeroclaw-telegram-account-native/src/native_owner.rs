@@ -18,15 +18,17 @@ use std::{
 };
 use tdlib_native::{
     api::{
-        functions::{Close, GetChat, GetMe, GetUser, SendChatAction},
-        types::{Chat, ChatAction, Message, Ok as TdOk, User},
+        functions::{
+            AddMessageReaction, Close, GetChat, GetMe, GetMessage, GetUser, SendChatAction,
+        },
+        types::{Chat, ChatAction, Message, Ok as TdOk, ReactionType, User},
     },
-    native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply},
+    native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply, ProjectedUpdate},
 };
 use tokio::{runtime::Handle, sync::mpsc};
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, IdentityTicket, NativeIdentityEpoch, OutboundText, SelectiveTextReceipt,
-    SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
+    AccountEnrollment, IdentityTicket, NativeIdentityEpoch, NativeReactionOffer, OutboundText,
+    SelectiveTextReceipt, SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -125,6 +127,133 @@ impl Verification {
         }
         // Unrelated replies do not change any proof.
         Ok(())
+    }
+}
+
+// Read only the metadata necessary for the requested add; message content,
+// reaction types and other users' identities are never materialized.
+#[derive(serde::Deserialize)]
+struct ReactionSelection {
+    id: tdlib_native::Int53,
+    chat_id: tdlib_native::Int53,
+    sender_id: ReactionSender,
+    is_outgoing: bool,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    interaction_info: Option<ReactionInteraction>,
+}
+#[derive(serde::Deserialize)]
+struct ReactionSender {
+    #[serde(rename = "@type")]
+    kind: String,
+    user_id: tdlib_native::Int53,
+}
+#[derive(serde::Deserialize)]
+struct ReactionInteraction {
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    reactions: Option<ReactionList>,
+}
+#[derive(serde::Deserialize)]
+struct ReactionList {
+    are_tags: bool,
+    reactions: Vec<ChosenReaction>,
+}
+#[derive(serde::Deserialize)]
+struct ChosenReaction {
+    is_chosen: bool,
+}
+impl ReactionSelection {
+    fn permits_add(&self, enrollment: AccountEnrollment, native_message_id: u64) -> bool {
+        u64::try_from(self.id.get()).ok() == Some(native_message_id)
+            && u64::try_from(self.chat_id.get()).ok() == Some(enrollment.owner_chat_id)
+            && self.sender_id.kind == "messageSenderUser"
+            && u64::try_from(self.sender_id.user_id.get()).ok() == Some(enrollment.owner_id)
+            && !self.is_outgoing
+            && self
+                .interaction_info
+                .as_ref()
+                .and_then(|info| info.reactions.as_ref())
+                .is_none_or(|list| !list.are_tags && !list.reactions.iter().any(|r| r.is_chosen))
+    }
+}
+fn explicit_reaction_request(
+    chat_id: u64,
+    message_id: u64,
+    emoji: &str,
+) -> Result<AddMessageReaction> {
+    Ok(AddMessageReaction {
+        chat_id: id(chat_id)?,
+        message_id: id(message_id)?,
+        reaction_type: Some(Box::new(ReactionType::ReactionTypeEmoji {
+            emoji: emoji.to_owned(),
+        })),
+        is_big: false,
+        update_recent_reactions: false,
+    })
+}
+
+enum ReactionStage {
+    Reading(Pending<Message>),
+    Ready,
+    Writing(Pending<TdOk>),
+    Finished(bool),
+}
+#[derive(serde::Deserialize)]
+struct ReactionInteractionUpdate {
+    chat_id: tdlib_native::Int53,
+    message_id: tdlib_native::Int53,
+}
+impl ReactionInteractionUpdate {
+    fn matches(&self, target: (u64, u64)) -> bool {
+        u64::try_from(self.chat_id.get()).ok() == Some(target.0)
+            && u64::try_from(self.message_id.get()).ok() == Some(target.1)
+    }
+}
+struct NativeReaction {
+    offer: NativeReactionOffer,
+    epoch: NativeIdentityEpoch,
+    stage: ReactionStage,
+    selection_invalidated: bool,
+}
+impl NativeReaction {
+    fn observe_update(&mut self, update: &ProjectedUpdate<'_>) {
+        if matches!(self.stage, ReactionStage::Reading(_) | ReactionStage::Ready)
+            && update.kind() == "updateMessageInteractionInfo"
+            && update
+                .project::<ReactionInteractionUpdate>()
+                .map_or(true, |meta| meta.matches(self.offer.target()))
+        {
+            // An observed intervening interaction invalidates the pre-state.
+            // Do not retry; concurrent manual clients cannot be CAS-protected.
+            self.selection_invalidated = true;
+        }
+    }
+    fn matches(&self, reply: &ProjectedReply<'_>) -> bool {
+        match &self.stage {
+            ReactionStage::Reading(pending) => reply.matches(pending),
+            ReactionStage::Writing(pending) => reply.matches(pending),
+            _ => false,
+        }
+    }
+    fn reply(&mut self, reply: ProjectedReply<'_>, enrolled: AccountEnrollment) {
+        if !self.matches(&reply) {
+            return;
+        }
+        self.stage = match std::mem::replace(&mut self.stage, ReactionStage::Finished(false)) {
+            ReactionStage::Reading(pending) if reply.kind() == "message" => {
+                if reply
+                    .project::<_, ReactionSelection>(&pending)
+                    .is_ok_and(|selection| selection.permits_add(enrolled, self.offer.target().1))
+                {
+                    ReactionStage::Ready
+                } else {
+                    ReactionStage::Finished(false)
+                }
+            }
+            ReactionStage::Writing(pending) if reply.kind() == "ok" => {
+                ReactionStage::Finished(matches!(reply.decode(&pending), Ok(TdOk::Ok)))
+            }
+            _ => ReactionStage::Finished(false),
+        };
     }
 }
 
@@ -227,6 +356,8 @@ pub(super) struct NativeOwner {
     closed: bool,
     outbound: mpsc::Receiver<OutboundText>,
     send: Option<NativeSend>,
+    reactions: mpsc::Receiver<NativeReactionOffer>,
+    reaction: Option<NativeReaction>,
     next_sending_id: i32,
     retired_temp: BTreeSet<i64>,
 }
@@ -256,6 +387,14 @@ impl NativeOwner {
             let _ = close_exact_native(&mut native, client);
             return Err(error);
         }
+        let reactions = match runtime.block_on(channel.take_native_reaction_receiver()) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                channel.seal_native_transport();
+                let _ = close_exact_native(&mut native, client);
+                return Err(error);
+            }
+        };
         let mut owner = Self {
             native,
             client,
@@ -267,6 +406,8 @@ impl NativeOwner {
             closed: false,
             outbound,
             send: None,
+            reactions,
+            reaction: None,
             next_sending_id: 0,
             retired_temp: BTreeSet::new(),
         };
@@ -383,6 +524,7 @@ impl NativeOwner {
         if self.send.is_some() {
             let _ = self.finish_send(true);
         }
+        self.finish_reaction(false);
         result
     }
 
@@ -390,7 +532,94 @@ impl NativeOwner {
         if let Some(outcome) = self.start_next_send()? {
             return Ok(Some(outcome));
         }
+        if self.progress_reaction()? {
+            return Ok(Some(PollOutcome::Progress));
+        }
         self.send_pending_typing()
+    }
+
+    fn finish_reaction(&mut self, delivered: bool) {
+        if let Some(reaction) = self.reaction.take() {
+            match reaction.stage {
+                ReactionStage::Reading(pending) => self.native.retire(pending),
+                ReactionStage::Writing(pending) => self.native.retire(pending),
+                _ => {}
+            }
+            self.runtime.block_on(self.channel.complete_native_reaction(
+                reaction.epoch,
+                reaction.offer,
+                delivered,
+            ));
+        }
+    }
+
+    /// One requested reaction at a time, using the existing idle receive
+    /// boundary. Both the metadata read and the irreversible add use the same
+    /// receipt, deadline, identity and consent, with no retry or removal.
+    fn progress_reaction(&mut self) -> Result<bool> {
+        if let Some(reaction) = self.reaction.as_mut() {
+            match reaction.stage {
+                ReactionStage::Ready => {
+                    if reaction.selection_invalidated
+                        || self
+                            .runtime
+                            .block_on(
+                                self.channel
+                                    .authorize_native_reaction(reaction.epoch, &mut reaction.offer),
+                            )
+                            .is_err()
+                    {
+                        self.finish_reaction(false);
+                    } else {
+                        let (chat, message) = reaction.offer.target();
+                        let request =
+                            explicit_reaction_request(chat, message, reaction.offer.emoji())?;
+                        if !reaction.offer.cancelled_or_expired()
+                            && let Ok(pending) = self.native.send(self.client, &request)
+                        {
+                            reaction.stage = ReactionStage::Writing(pending);
+                        } else {
+                            self.finish_reaction(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                ReactionStage::Finished(delivered) => {
+                    self.finish_reaction(delivered);
+                    return Ok(true);
+                }
+                _ => return Ok(false),
+            }
+        }
+        let Some(epoch) = self.verified else {
+            return Ok(false);
+        };
+        let Ok(offer) = self.reactions.try_recv() else {
+            return Ok(false);
+        };
+        if self
+            .runtime
+            .block_on(self.channel.validate_native_reaction(epoch, &offer))
+            .is_err()
+        {
+            return Ok(true);
+        }
+        let (chat_id, message_id) = offer.target();
+        let request = GetMessage {
+            chat_id: id(chat_id)?,
+            message_id: id(message_id)?,
+        };
+        if !offer.cancelled_or_expired()
+            && let Ok(pending) = self.native.send(self.client, &request)
+        {
+            self.reaction = Some(NativeReaction {
+                offer,
+                epoch,
+                stage: ReactionStage::Reading(pending),
+                selection_invalidated: false,
+            });
+        }
+        Ok(true)
     }
 
     fn send_pending_typing(&mut self) -> Result<Option<PollOutcome>> {
@@ -485,6 +714,13 @@ impl NativeOwner {
         if self.closed {
             return Ok(PollOutcome::Closed);
         }
+        if self
+            .reaction
+            .as_ref()
+            .is_some_and(|reaction| reaction.offer.cancelled_or_expired())
+        {
+            self.finish_reaction(false);
+        }
         ensure!(
             !self.channel.native_transport_is_sealed(),
             "native account actor sealed"
@@ -517,6 +753,7 @@ impl NativeOwner {
         let channel = &self.channel;
         let verification = &mut self.verification;
         let active_send = &mut self.send;
+        let reaction = &mut self.reaction;
         let retired = &self.retired_temp;
         let event = self.native.receive_projected(RECEIVE_TIMEOUT_MS, |event| {
             match event {
@@ -544,6 +781,9 @@ impl NativeOwner {
                             )
                         }
                         IdentityEvent::Other => {
+                            if let Some(reaction) = reaction.as_mut() {
+                                reaction.observe_update(&update);
+                            }
                             if let Some(send) = active_send.as_mut() {
                                 send.update(&update, retired)?;
                             }
@@ -552,7 +792,9 @@ impl NativeOwner {
                     }
                 }
                 ProjectedEvent::Reply(reply) => {
-                    if let Some(send) = active_send.as_mut() {
+                    if let Some(reaction) = reaction.as_mut().filter(|r| r.matches(&reply)) {
+                        reaction.reply(reply, enrolled);
+                    } else if let Some(send) = active_send.as_mut() {
                         send.reply(reply, retired);
                     } else if let Some(batch) = verification.as_mut() {
                         batch.reply(reply, enrolled)?;
@@ -588,6 +830,9 @@ impl NativeOwner {
             Decision::Noop | Decision::TextDenied => {}
         }
         self.progress_verification()?;
+        if let Some(ReactionStage::Finished(delivered)) = self.reaction.as_ref().map(|r| &r.stage) {
+            self.finish_reaction(*delivered);
+        }
         if self
             .send
             .as_ref()
@@ -673,6 +918,64 @@ pub(super) fn close_exact_native(native: &mut Native, client_id: ClientId) -> Sh
         ShutdownStatus::Unknown
     }
 }
+#[cfg(test)]
+#[test]
+fn explicit_reaction_projects_selection_and_never_claims_manual_emoji() {
+    let enrollment = AccountEnrollment {
+        account_generation: 1,
+        self_id: 11,
+        owner_id: 42,
+        owner_chat_id: 42,
+    };
+    let mut message = serde_json::json!({
+        "@type": "message",
+        "id": 7,
+        "chat_id": 42,
+        "sender_id": { "@type": "messageSenderUser", "user_id": 42 },
+        "is_outgoing": false,
+        "interaction_info": null,
+        "content": {"@type": "messageText", "text": {"text": "ignored"}}
+    });
+    let permits = |value: &serde_json::Value| {
+        serde_json::from_value::<ReactionSelection>(value.clone())
+            .is_ok_and(|selection| selection.permits_add(enrollment, 7))
+    };
+    assert!(permits(&message));
+    message["interaction_info"] = serde_json::json!({
+        "reactions": {"are_tags": false, "reactions": [
+            {"is_chosen": false, "type": {"@type": "reactionTypeEmoji", "emoji": "👍"}}
+        ]}
+    });
+    // Another user's existing reaction is not owned by the logged-in user.
+    assert!(permits(&message));
+    message["interaction_info"]["reactions"]["reactions"][0]["is_chosen"] = serde_json::json!(true);
+    assert!(!permits(&message));
+    message["interaction_info"] = serde_json::Value::Null;
+    message["id"] = serde_json::json!(8);
+    assert!(!permits(&message));
+    message["id"] = serde_json::json!(7);
+    message.as_object_mut().unwrap().remove("interaction_info");
+    assert!(!permits(&message));
+
+    let update: ReactionInteractionUpdate = serde_json::from_value(serde_json::json!({
+        "@type":"updateMessageInteractionInfo", "chat_id":42, "message_id":7,
+        "interaction_info":{"reactions":null}
+    }))
+    .unwrap();
+    assert!(update.matches((42, 7)));
+    assert!(!update.matches((42, 8)));
+
+    let wire = serde_json::to_value(explicit_reaction_request(42, 7, "👍").unwrap()).unwrap();
+    assert_eq!(
+        wire,
+        serde_json::json!({
+            "@type": "addMessageReaction", "chat_id": 42, "message_id": 7,
+            "reaction_type": {"@type": "reactionTypeEmoji", "emoji": "👍"},
+            "is_big": false, "update_recent_reactions": false
+        })
+    );
+}
+
 #[cfg(test)]
 #[test]
 fn typing_request_uses_only_enrolled_chat_and_typed_activity() {
