@@ -2937,12 +2937,14 @@ mod tests {
     use zeroclaw_config::schema::{AliasedAgentConfig, TelegramAccountConfig};
 
     #[cfg(feature = "gpt-subscription-rtc")]
-    #[tokio::test]
-    async fn paired_voice_consent_is_restart_scoped_and_account_bound() {
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    fn paired_gpt_fixture() -> (
+        tempfile::TempDir,
+        Box<Config>,
+        EnrollmentScope,
+        Vault,
+        SpeechToSpeechProviderRef,
+    ) {
         use zeroclaw_config::providers::GptLiveSpeechProviderConfig;
-        use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
-
         let (_dir, mut config) = fixture();
         // The actual named voice factory validates its owning main agent route.
         config.agents.get_mut("agent").unwrap().model_provider =
@@ -2980,158 +2982,134 @@ mod tests {
         )
         .unwrap();
         vault.remember(&mut record).unwrap();
-        let mut config = committed_config(&config, &scope);
-        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
-        let auth = AuthService::from_config(&config);
-        let store = |account: &str| {
-            let claim = URL_SAFE_NO_PAD.encode(
-                serde_json::to_vec(&serde_json::json!({
-                    "chatgpt_account_id":account, "exp":4070908800_u64
-                }))
-                .unwrap(),
-            );
-            let token: TokenSet = serde_json::from_value(serde_json::json!({
-                "access_token":format!("fixture.{claim}.fixture"),
-                "expires_at":"2099-01-01T00:00:00Z", "token_type":"Bearer"
-            }))
-            .unwrap();
-            let auth = auth.clone();
-            let account = account.to_owned();
-            async move {
-                auth.store_openai_tokens("fixture", token, Some(account), false)
-                    .await
-                    .unwrap();
-            }
-        };
-        store("account-a").await;
+        let config = Box::new(committed_config(&config, &scope));
+        (_dir, config, scope, vault, reference)
+    }
 
-        let verify = |channel: Arc<zeroclaw_channels::telegram_account::TelegramAccountChannel>| async move {
-            channel
-                .bind_owner_route("agent".into(), "history".into())
-                .await
-                .unwrap();
-            let ticket = channel.begin_authorization().await.unwrap();
-            channel
-                .verify_native_identity(
-                    ticket,
-                    zeroclaw_channels::telegram_account::VerifiedIdentity {
-                        self_id: 11,
-                        owner_id: 42,
-                        owner_chat_id: 42,
-                        ordinary_private: true,
-                    },
-                )
-                .await
-                .unwrap()
+    #[cfg(feature = "gpt-subscription-rtc")]
+    async fn store_gpt_account(config: &Config, account: &str, expired: bool) {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
+        let (exp, expires_at) = if expired {
+            (946684800_u64, "2000-01-01T00:00:00Z")
+        } else {
+            (4070908800_u64, "2099-01-01T00:00:00Z")
         };
-        let first = WebAccountController::default();
-        let mut managed = first
-            .claim(&config, live.handle(), CancellationToken::new())
+        let claim = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&serde_json::json!({
+                "chatgpt_account_id": account, "exp": exp
+            }))
+            .unwrap(),
+        );
+        let token: TokenSet = serde_json::from_value(serde_json::json!({
+            "access_token": format!("fixture.{claim}.fixture"),
+            "expires_at": expires_at, "token_type": "Bearer"
+        }))
+        .unwrap();
+        AuthService::from_config(config)
+            .store_openai_tokens("fixture", token, Some(account.to_owned()), false)
             .await
-            .unwrap()
             .unwrap();
-        assert!(
-            managed
-                .prepare_voice(&config, &live.handle())
-                .await
-                .is_none()
-        );
-        let channel = managed.host.test_channel();
-        let epoch = verify(channel.clone()).await;
-        first.restore_consent(&live.handle()).await.unwrap();
-        let old = first
-            .status(&live.handle(), "shared-operator")
+    }
+
+    #[cfg(feature = "gpt-subscription-rtc")]
+    async fn verify_gpt_owner(
+        channel: Arc<zeroclaw_channels::telegram_account::TelegramAccountChannel>,
+    ) -> zeroclaw_channels::telegram_account::NativeIdentityEpoch {
+        channel
+            .bind_owner_route("agent".into(), "history".into())
             .await
-            .voice_confirmation
             .unwrap();
-        assert!(
-            first
-                .set_voice_for_provider(
-                    &live.handle(),
-                    "other-operator",
-                    true,
-                    Some(&reference),
-                    Some(&old),
-                    false
-                )
-                .await
-                .is_err()
-        );
-        assert!(
-            first
-                .set_voice_for_provider(
-                    &live.handle(),
-                    "shared-operator",
-                    true,
-                    Some(&reference),
-                    Some("foreign-nonce"),
-                    false
-                )
-                .await
-                .is_err()
-        );
-        live.publish(live.next_revision().unwrap(), config.clone())
-            .unwrap();
-        assert!(
-            first
-                .set_voice_for_provider(
-                    &live.handle(),
-                    "shared-operator",
-                    true,
-                    Some(&reference),
-                    Some(&old),
-                    false
-                )
-                .await
-                .is_err()
-        );
-        let current = first
-            .status(&live.handle(), "shared-operator")
-            .await
-            .voice_confirmation
-            .unwrap();
-        assert_ne!(old, current);
-        assert!(channel.begin_native_call_observation(epoch).await.is_err());
-        first
-            .set_voice_for_provider(
-                &live.handle(),
-                "shared-operator",
-                true,
-                Some(&reference),
-                Some(&current),
-                false,
+        let ticket = channel.begin_authorization().await.unwrap();
+        channel
+            .verify_native_identity(
+                ticket,
+                zeroclaw_channels::telegram_account::VerifiedIdentity {
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    ordinary_private: true,
+                },
             )
             .await
-            .unwrap();
-        assert!(
-            first
-                .set_voice_for_provider(
-                    &live.handle(),
-                    "shared-operator",
-                    true,
-                    Some(&reference),
-                    Some(&current),
-                    false
-                )
-                .await
-                .is_err()
-        );
-        let status = first.status(&live.handle(), "shared-operator").await;
-        assert!(status.chat_allowed && status.voice_restart_required && !status.voice_allowed);
-        assert!(channel.begin_native_call_observation(epoch).await.is_err());
-        assert!(vault.remembered_voice(&vault.read().unwrap()).is_some());
+            .unwrap()
+    }
 
-        // Status on an unchanged live revision observes the running host,
-        // not a newly loaded file. A fresh explicit grant must still verify
-        // the on-disk native library before promising a later activation.
-        std::fs::write(&scope.native_library, b"different native bytes").unwrap();
-        assert!(
-            first
+    #[cfg(feature = "gpt-subscription-rtc")]
+    #[tokio::test]
+    async fn paired_voice_consent_is_restart_scoped_and_account_bound() {
+        let (_dir, config, scope, vault, reference) = paired_gpt_fixture();
+        let live = zeroclaw_config::live::LiveConfig::new((*config).clone());
+        store_gpt_account(&config, "account-a", false).await;
+        Box::pin(async {
+            let first = WebAccountController::default();
+            let mut managed = first
+                .claim(&config, live.handle(), CancellationToken::new())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                managed
+                    .prepare_voice(&config, &live.handle())
+                    .await
+                    .is_none()
+            );
+            let channel = managed.host.test_channel();
+            let epoch = verify_gpt_owner(channel.clone()).await;
+            first.restore_consent(&live.handle()).await.unwrap();
+            let old = first
                 .status(&live.handle(), "shared-operator")
                 .await
-                .voice_restart_required
-        );
-        assert!(
+                .voice_confirmation
+                .unwrap();
+            assert!(
+                first
+                    .set_voice_for_provider(
+                        &live.handle(),
+                        "other-operator",
+                        true,
+                        Some(&reference),
+                        Some(&old),
+                        false
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                first
+                    .set_voice_for_provider(
+                        &live.handle(),
+                        "shared-operator",
+                        true,
+                        Some(&reference),
+                        Some("foreign-nonce"),
+                        false
+                    )
+                    .await
+                    .is_err()
+            );
+            live.publish(live.next_revision().unwrap(), (*config).clone())
+                .unwrap();
+            assert!(
+                first
+                    .set_voice_for_provider(
+                        &live.handle(),
+                        "shared-operator",
+                        true,
+                        Some(&reference),
+                        Some(&old),
+                        false
+                    )
+                    .await
+                    .is_err()
+            );
+            let current = first
+                .status(&live.handle(), "shared-operator")
+                .await
+                .voice_confirmation
+                .unwrap();
+            assert_ne!(old, current);
+            assert!(channel.begin_native_call_observation(epoch).await.is_err());
             first
                 .set_voice_for_provider(
                     &live.handle(),
@@ -3139,74 +3117,421 @@ mod tests {
                     true,
                     Some(&reference),
                     Some(&current),
-                    false
+                    false,
                 )
                 .await
-                .is_err()
-        );
-        assert!(scope_matches(&config, &scope).is_err());
-        std::fs::write(&scope.native_library, b"fixture native bytes").unwrap();
-        drop(managed);
-        channel.close().await.unwrap();
+                .unwrap();
+            assert!(
+                first
+                    .set_voice_for_provider(
+                        &live.handle(),
+                        "shared-operator",
+                        true,
+                        Some(&reference),
+                        Some(&current),
+                        false
+                    )
+                    .await
+                    .is_err()
+            );
+            let status = first.status(&live.handle(), "shared-operator").await;
+            assert!(status.chat_allowed && status.voice_restart_required && !status.voice_allowed);
+            assert!(channel.begin_native_call_observation(epoch).await.is_err());
+            assert!(vault.remembered_voice(&vault.read().unwrap()).is_some());
 
-        let fresh = WebAccountController::default();
-        let mut managed = fresh
-            .claim(&config, live.handle(), CancellationToken::new())
-            .await
-            .unwrap()
-            .unwrap();
-        let factory = managed
-            .prepare_voice(&config, &live.handle())
-            .await
-            .unwrap();
-        let channel = managed.host.test_channel();
-        let epoch = verify(channel.clone()).await;
-        fresh.restore_consent(&live.handle()).await.unwrap();
-        let status = fresh.status(&live.handle(), "shared-operator").await;
-        assert!(status.chat_allowed && status.voice_allowed && status.voice_available);
-        assert!(!status.voice_restart_required);
-        assert!(
-            fresh
-                .set_voice_transcript(&config, "other-operator", true)
+            // Status on an unchanged live revision observes the running host,
+            // not a newly loaded file. A fresh explicit grant must still verify
+            // the on-disk native library before promising a later activation.
+            std::fs::write(&scope.native_library, b"different native bytes").unwrap();
+            assert!(
+                first
+                    .status(&live.handle(), "shared-operator")
+                    .await
+                    .voice_restart_required
+            );
+            assert!(
+                first
+                    .set_voice_for_provider(
+                        &live.handle(),
+                        "shared-operator",
+                        true,
+                        Some(&reference),
+                        Some(&current),
+                        false
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(scope_matches(&config, &scope).is_err());
+            std::fs::write(&scope.native_library, b"fixture native bytes").unwrap();
+            drop(managed);
+            channel.close().await.unwrap();
+        })
+        .await;
+        Box::pin(async {
+            let fresh = WebAccountController::default();
+            let mut managed = fresh
+                .claim(&config, live.handle(), CancellationToken::new())
                 .await
-                .is_err()
-        );
-        assert!(
-            fresh
-                .voice_transcript(&config, "other-operator")
+                .unwrap()
+                .unwrap();
+            let factory = managed
+                .prepare_voice(&config, &live.handle())
                 .await
-                .is_err()
-        );
-        assert_eq!(
+                .unwrap();
+            let channel = managed.host.test_channel();
+            let epoch = verify_gpt_owner(channel.clone()).await;
+            fresh.restore_consent(&live.handle()).await.unwrap();
+            let status = fresh.status(&live.handle(), "shared-operator").await;
+            assert!(status.chat_allowed && status.voice_allowed && status.voice_available);
+            assert!(!status.voice_restart_required);
+            assert!(
+                fresh
+                    .set_voice_transcript(&config, "other-operator", true)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                fresh
+                    .voice_transcript(&config, "other-operator")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                fresh
+                    .voice_transcript(&config, "shared-operator")
+                    .await
+                    .unwrap()["enabled"],
+                false
+            );
             fresh
+                .set_voice_transcript(&config, "shared-operator", true)
+                .await
+                .unwrap();
+            let transcript = fresh
                 .voice_transcript(&config, "shared-operator")
                 .await
-                .unwrap()["enabled"],
-            false
-        );
-        fresh
-            .set_voice_transcript(&config, "shared-operator", true)
-            .await
-            .unwrap();
-        let transcript = fresh
-            .voice_transcript(&config, "shared-operator")
-            .await
-            .unwrap();
-        assert_eq!(transcript["enabled"], true);
-        assert!(transcript["last"].is_null());
-        assert!(transcript["summary_route"].is_null()); // no fallback to configured main model
-        assert!(
+                .unwrap();
+            assert_eq!(transcript["enabled"], true);
+            assert!(transcript["last"].is_null());
+            assert!(transcript["summary_route"].is_null()); // no fallback to configured main model
+            assert!(
+                fresh
+                    .prepare_voice_summary(
+                        &config,
+                        "shared-operator",
+                        "unseen".into(),
+                        "openai.fixture".into(),
+                        "fixture-model".into()
+                    )
+                    .await
+                    .is_err()
+            );
+            let transport = super::super::voice_call::VoiceTransport::new(factory);
+            assert!(transport.managed_answer_current());
+            // Same selected alias, changed profile: a status refresh validates scope
+            // but must not mark an obsolete Voice grant current for automatic acceptance.
+            let mut changed = (*config).clone();
+            changed
+                .providers
+                .speech_to_speech
+                .gpt_live
+                .get_mut("fixture")
+                .unwrap()
+                .voice = Some("juniper".into());
+            live.publish(live.next_revision().unwrap(), changed)
+                .unwrap();
+            assert!(
+                !fresh
+                    .status(&live.handle(), "shared-operator")
+                    .await
+                    .voice_allowed
+            );
+            assert!(!transport.managed_answer_current());
+            live.publish(live.next_revision().unwrap(), (*config).clone())
+                .unwrap();
+            assert!(
+                fresh
+                    .status(&live.handle(), "shared-operator")
+                    .await
+                    .voice_allowed
+            );
+            assert!(transport.managed_answer_current());
+            let observed = channel.begin_native_call_observation(epoch).await.unwrap();
+            assert!(
+                transport
+                    .record_incoming_offer(&channel, observed, 43, 21, -31)
+                    .await
+                    .is_err()
+            );
+            let observed = channel.begin_native_call_observation(epoch).await.unwrap();
+            assert!(
+                transport
+                    .record_incoming_offer(&channel, observed, 42, 21, -31)
+                    .await
+                    .unwrap()
+            );
+            let observed = channel.begin_native_call_observation(epoch).await.unwrap();
+            assert!(
+                !transport
+                    .record_incoming_offer(&channel, observed, 42, 21, -31)
+                    .await
+                    .unwrap()
+            );
+            let observed = channel.begin_native_call_observation(epoch).await.unwrap();
+            assert!(
+                transport
+                    .record_incoming_offer(&channel, observed, 42, 22, -32)
+                    .await
+                    .is_err()
+            );
+            let automatic = channel
+                .take_native_incoming_call(epoch)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((automatic.call_id(), automatic.unique_id()), (21, -31));
+            // The web status/monitor may hold the controller while awaiting I/O.
+            // The already verified exact Voice grant still admits this native lease.
+            let controller_busy = fresh.0.lock().await;
+            assert!(transport.managed_answer_current());
+            assert!(automatic.check_current(epoch).is_ok());
+            drop(controller_busy);
+            assert!(
+                channel
+                    .take_native_incoming_call(epoch)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            // A supported config save can unlink the positive marker before the actor
+            // observes revocation. Exercise that exact native pre-accept boundary.
+            let marker = scope.state_directory.join("voice-grant");
+            let saved_marker = scope.state_directory.join("test-saved-voice-grant");
+            std::fs::rename(&marker, &saved_marker).unwrap();
+            assert!(!automatic.cancellation().is_cancelled());
+            assert!(!transport.managed_answer_current());
+            // Restore the fixture for the independent explicit-offer/credential tests below.
+            std::fs::rename(&saved_marker, &marker).unwrap();
+            channel
+                .stop_native_call(automatic.authority())
+                .await
+                .unwrap();
+            let observed = channel.begin_native_call_observation(epoch).await.unwrap();
+            assert!(
+                channel
+                    .record_native_incoming_call(observed, 42, 7, -9)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                fresh
+                    .review_incoming(&config, "other-operator")
+                    .await
+                    .is_err()
+            );
+            let old = fresh
+                .review_incoming(&config, "shared-operator")
+                .await
+                .unwrap()
+                .unwrap();
+            let current = fresh
+                .review_incoming(&config, "shared-operator")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(old, current);
+            assert!(
+                fresh
+                    .decide_incoming(&config, "shared-operator", &old, true)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                channel
+                    .take_native_incoming_call(epoch)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             fresh
-                .prepare_voice_summary(
-                    &config,
+                .decide_incoming(&config, "shared-operator", &current, false)
+                .await
+                .unwrap();
+            assert!(
+                fresh
+                    .decide_incoming(&config, "shared-operator", &current, true)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                channel
+                    .take_native_incoming_call(epoch)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            let observed = channel.begin_native_call_observation(epoch).await.unwrap();
+            assert!(
+                channel
+                    .record_native_incoming_call(observed, 42, 8, -10)
+                    .await
+                    .unwrap()
+            );
+            let withdrawn = fresh
+                .review_incoming(&config, "shared-operator")
+                .await
+                .unwrap()
+                .unwrap();
+            channel
+                .withdraw_native_incoming_call(epoch, 8, -10)
+                .await
+                .unwrap();
+            let observed = channel.begin_native_call_observation(epoch).await.unwrap();
+            assert!(
+                channel
+                    .record_native_incoming_call(observed, 42, 9, -11)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                fresh
+                    .decide_incoming(&config, "shared-operator", &withdrawn, true)
+                    .await
+                    .is_err()
+            );
+            let exact = fresh
+                .review_incoming(&config, "shared-operator")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                fresh
+                    .decide_incoming(&config, "other-operator", &exact, true)
+                    .await
+                    .is_err()
+            );
+            fresh
+                .decide_incoming(&config, "shared-operator", &exact, true)
+                .await
+                .unwrap();
+            assert!(
+                fresh
+                    .decide_incoming(&config, "shared-operator", &exact, true)
+                    .await
+                    .is_err()
+            );
+            let lease = channel
+                .take_native_incoming_call(epoch)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(lease.unique_id(), -11);
+            assert!(
+                channel
+                    .take_native_incoming_call(epoch)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            // The selected profile can change independent of the Config revision.
+            store_gpt_account(&config, "account-b", false).await;
+            assert!(
+                fresh
+                    .voice_transcript(&config, "shared-operator")
+                    .await
+                    .is_err()
+            );
+            assert!(fresh.operator_current(&live.handle()).await);
+            assert!(lease.cancellation().is_cancelled());
+            assert!(
+                fresh
+                    .review_incoming(&config, "shared-operator")
+                    .await
+                    .is_err()
+            );
+            let status = fresh.status(&live.handle(), "shared-operator").await;
+            assert!(status.chat_allowed && !status.voice_allowed && !status.voice_restart_required);
+            assert!(channel.begin_native_call_observation(epoch).await.is_err());
+            assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
+            // Explicitly enable the now-selected account once, then distinguish
+            // parent generation shutdown from genuine live identity loss.
+            fresh
+                .set_voice_for_provider(
+                    &live.handle(),
                     "shared-operator",
-                    "unseen".into(),
-                    "openai.fixture".into(),
-                    "fixture-model".into()
+                    true,
+                    Some(&reference),
+                    status.voice_confirmation.as_deref(),
+                    false,
                 )
                 .await
-                .is_err()
-        );
+                .unwrap();
+            assert!(vault.remembered_voice(&vault.read().unwrap()).is_some());
+            drop(transport);
+            drop(managed);
+            channel.close().await.unwrap();
+        })
+        .await;
+        Box::pin(async {
+            for shutdown in [true, false] {
+                let fresh = WebAccountController::default();
+                let generation = CancellationToken::new();
+                let mut managed = fresh
+                    .claim(&config, live.handle(), generation.clone())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let factory = managed
+                    .prepare_voice(&config, &live.handle())
+                    .await
+                    .unwrap();
+                let channel = managed.host.test_channel();
+                verify_gpt_owner(channel.clone()).await;
+                fresh.restore_consent(&live.handle()).await.unwrap();
+                let status = fresh.status(&live.handle(), "shared-operator").await;
+                assert!(status.chat_allowed && status.voice_allowed && status.voice_available);
+                let transport = super::super::voice_call::VoiceTransport::new(factory);
+                assert!(transport.managed_answer_current());
+                if shutdown {
+                    // Exercise the monitor's identity-only post-await revoke seam
+                    // while the actual parent generation is now cancelled.
+                    generation.cancel();
+                    assert!(!managed.control.identity_available().await);
+                    assert!(!transport.managed_answer_current());
+                    {
+                        let mut state = fresh.0.lock().await;
+                        let active = state.active.as_mut().unwrap();
+                        assert!(
+                            !WebAccountController::revoke_voice_after_validation(active, false)
+                                .await
+                                .unwrap()
+                        );
+                    }
+                    assert!(!fresh.operator_current(&live.handle()).await);
+                    assert!(vault.remembered_voice(&vault.read().unwrap()).is_some());
+                    assert!(vault.remembered(&vault.read().unwrap()));
+                } else {
+                    channel.begin_authorization().await.unwrap();
+                    assert!(!generation.is_cancelled());
+                    assert!(!managed.control.identity_available().await);
+                    let _ = fresh.operator_current(&live.handle()).await;
+                    assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
+                }
+                drop(transport);
+                drop(managed);
+                channel.close().await.unwrap();
+            }
+        })
+        .await;
+    }
+
+    #[cfg(feature = "gpt-subscription-rtc")]
+    #[tokio::test]
+    async fn paired_summary_consent_survives_restart_and_suspends_on_expiry() {
+        let (_dir, mut config, scope, vault, reference) = paired_gpt_fixture();
         // Summary Provider is independent of the text agent and viewer.
         config.agents.get_mut("agent").unwrap().summary_provider =
             zeroclaw_config::providers::ModelProviderRef::new("openai.recap");
@@ -3219,10 +3544,57 @@ mod tests {
             .base;
         recap.requires_openai_auth = true;
         recap.model = Some("recap-model".into());
-        live.publish(live.next_revision().unwrap(), config.clone())
-            .unwrap();
+        let live = zeroclaw_config::live::LiveConfig::new((*config).clone());
         let generation_id = scope.account_generation.to_string();
+        store_gpt_account(&config, "account-a", false).await;
         Box::pin(async {
+            let controller = WebAccountController::default();
+            let managed = controller
+                .claim(&config, live.handle(), CancellationToken::new())
+                .await
+                .unwrap()
+                .unwrap();
+            let channel = managed.host.test_channel();
+            verify_gpt_owner(channel.clone()).await;
+            controller.restore_consent(&live.handle()).await.unwrap();
+            let confirmation = controller
+                .status(&live.handle(), "shared-operator")
+                .await
+                .voice_confirmation
+                .unwrap();
+            controller
+                .set_voice_for_provider(
+                    &live.handle(),
+                    "shared-operator",
+                    true,
+                    Some(&reference),
+                    Some(&confirmation),
+                    false,
+                )
+                .await
+                .unwrap();
+            drop(managed);
+            channel.close().await.unwrap();
+        })
+        .await;
+        Box::pin(async {
+            let fresh = WebAccountController::default();
+            let mut managed = fresh
+                .claim(&config, live.handle(), CancellationToken::new())
+                .await
+                .unwrap()
+                .unwrap();
+            let _factory = managed
+                .prepare_voice(&config, &live.handle())
+                .await
+                .unwrap();
+            let channel = managed.host.test_channel();
+            verify_gpt_owner(channel.clone()).await;
+            fresh.restore_consent(&live.handle()).await.unwrap();
+            fresh
+                .set_voice_transcript(&config, "shared-operator", true)
+                .await
+                .unwrap();
             let presented = fresh
                 .status(&live.handle(), "shared-operator")
                 .await
@@ -3254,20 +3626,7 @@ mod tests {
             assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
             // The same profile/account can temporarily expire without changing
             // durable opt-in or exposing new captured text to a provider.
-            let expired_claim = URL_SAFE_NO_PAD.encode(
-                serde_json::to_vec(&serde_json::json!({
-                    "chatgpt_account_id": "account-a", "exp": 946684800_u64
-                }))
-                .unwrap(),
-            );
-            let expired: TokenSet = serde_json::from_value(serde_json::json!({
-                "access_token": format!("fixture.{expired_claim}.fixture"),
-                "expires_at": "2000-01-01T00:00:00Z", "token_type": "Bearer"
-            }))
-            .unwrap();
-            auth.store_openai_tokens("fixture", expired, Some("account-a".into()), false)
-                .await
-                .unwrap();
+            store_gpt_account(&config, "account-a", true).await;
             let suspended = fresh
                 .status(&live.handle(), "shared-operator")
                 .await
@@ -3275,7 +3634,7 @@ mod tests {
                 .unwrap();
             assert!(suspended.enabled && !suspended.available);
             assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
-            store("account-a").await;
+            store_gpt_account(&config, "account-a", false).await;
             assert!(fresh.operator_current(&live.handle()).await);
             let restored = fresh
                 .status(&live.handle(), "shared-operator")
@@ -3301,346 +3660,101 @@ mod tests {
                     .unwrap()["enabled"],
                 true
             );
-        })
-        .await;
-        let transport = super::super::voice_call::VoiceTransport::new(factory);
-        assert!(transport.managed_answer_current());
-        // Same selected alias, changed profile: a status refresh validates scope
-        // but must not mark an obsolete Voice grant current for automatic acceptance.
-        let mut changed = config.clone();
-        changed
-            .providers
-            .speech_to_speech
-            .gpt_live
-            .get_mut("fixture")
-            .unwrap()
-            .voice = Some("juniper".into());
-        live.publish(live.next_revision().unwrap(), changed)
-            .unwrap();
-        assert!(
-            !fresh
-                .status(&live.handle(), "shared-operator")
-                .await
-                .voice_allowed
-        );
-        assert!(!transport.managed_answer_current());
-        live.publish(live.next_revision().unwrap(), config.clone())
-            .unwrap();
-        assert!(
-            fresh
-                .status(&live.handle(), "shared-operator")
-                .await
-                .voice_allowed
-        );
-        assert!(transport.managed_answer_current());
-        let observed = channel.begin_native_call_observation(epoch).await.unwrap();
-        assert!(
-            transport
-                .record_incoming_offer(&channel, observed, 43, 21, -31)
-                .await
-                .is_err()
-        );
-        let observed = channel.begin_native_call_observation(epoch).await.unwrap();
-        assert!(
-            transport
-                .record_incoming_offer(&channel, observed, 42, 21, -31)
-                .await
-                .unwrap()
-        );
-        let observed = channel.begin_native_call_observation(epoch).await.unwrap();
-        assert!(
-            !transport
-                .record_incoming_offer(&channel, observed, 42, 21, -31)
-                .await
-                .unwrap()
-        );
-        let observed = channel.begin_native_call_observation(epoch).await.unwrap();
-        assert!(
-            transport
-                .record_incoming_offer(&channel, observed, 42, 22, -32)
-                .await
-                .is_err()
-        );
-        let automatic = channel
-            .take_native_incoming_call(epoch)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!((automatic.call_id(), automatic.unique_id()), (21, -31));
-        // The web status/monitor may hold the controller while awaiting I/O.
-        // The already verified exact Voice grant still admits this native lease.
-        let controller_busy = fresh.0.lock().await;
-        assert!(transport.managed_answer_current());
-        assert!(automatic.check_current(epoch).is_ok());
-        drop(controller_busy);
-        assert!(
-            channel
-                .take_native_incoming_call(epoch)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        // A supported config save can unlink the positive marker before the actor
-        // observes revocation. Exercise that exact native pre-accept boundary.
-        let marker = scope.state_directory.join("voice-grant");
-        let saved_marker = scope.state_directory.join("test-saved-voice-grant");
-        std::fs::rename(&marker, &saved_marker).unwrap();
-        assert!(!automatic.cancellation().is_cancelled());
-        assert!(!transport.managed_answer_current());
-        // Restore the fixture for the independent explicit-offer/credential tests below.
-        std::fs::rename(&saved_marker, &marker).unwrap();
-        channel
-            .stop_native_call(automatic.authority())
-            .await
-            .unwrap();
-        let observed = channel.begin_native_call_observation(epoch).await.unwrap();
-        assert!(
-            channel
-                .record_native_incoming_call(observed, 42, 7, -9)
-                .await
-                .unwrap()
-        );
-        assert!(
-            fresh
-                .review_incoming(&config, "other-operator")
-                .await
-                .is_err()
-        );
-        let old = fresh
-            .review_incoming(&config, "shared-operator")
-            .await
-            .unwrap()
-            .unwrap();
-        let current = fresh
-            .review_incoming(&config, "shared-operator")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_ne!(old, current);
-        assert!(
-            fresh
-                .decide_incoming(&config, "shared-operator", &old, true)
-                .await
-                .is_err()
-        );
-        assert!(
-            channel
-                .take_native_incoming_call(epoch)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        fresh
-            .decide_incoming(&config, "shared-operator", &current, false)
-            .await
-            .unwrap();
-        assert!(
-            fresh
-                .decide_incoming(&config, "shared-operator", &current, true)
-                .await
-                .is_err()
-        );
-        assert!(
-            channel
-                .take_native_incoming_call(epoch)
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        let observed = channel.begin_native_call_observation(epoch).await.unwrap();
-        assert!(
-            channel
-                .record_native_incoming_call(observed, 42, 8, -10)
-                .await
-                .unwrap()
-        );
-        let withdrawn = fresh
-            .review_incoming(&config, "shared-operator")
-            .await
-            .unwrap()
-            .unwrap();
-        channel
-            .withdraw_native_incoming_call(epoch, 8, -10)
-            .await
-            .unwrap();
-        let observed = channel.begin_native_call_observation(epoch).await.unwrap();
-        assert!(
-            channel
-                .record_native_incoming_call(observed, 42, 9, -11)
-                .await
-                .unwrap()
-        );
-        assert!(
-            fresh
-                .decide_incoming(&config, "shared-operator", &withdrawn, true)
-                .await
-                .is_err()
-        );
-        let exact = fresh
-            .review_incoming(&config, "shared-operator")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            fresh
-                .decide_incoming(&config, "other-operator", &exact, true)
-                .await
-                .is_err()
-        );
-        fresh
-            .decide_incoming(&config, "shared-operator", &exact, true)
-            .await
-            .unwrap();
-        assert!(
-            fresh
-                .decide_incoming(&config, "shared-operator", &exact, true)
-                .await
-                .is_err()
-        );
-        let lease = channel
-            .take_native_incoming_call(epoch)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(lease.unique_id(), -11);
-        assert!(
-            channel
-                .take_native_incoming_call(epoch)
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        // The selected profile can change independent of the Config revision.
-        store("account-b").await;
-        assert!(
-            fresh
-                .voice_transcript(&config, "shared-operator")
-                .await
-                .is_err()
-        );
-        assert!(fresh.operator_current(&live.handle()).await);
-        assert!(lease.cancellation().is_cancelled());
-        assert!(
-            fresh
-                .review_incoming(&config, "shared-operator")
-                .await
-                .is_err()
-        );
-        let status = fresh.status(&live.handle(), "shared-operator").await;
-        assert!(status.chat_allowed && !status.voice_allowed && !status.voice_restart_required);
-        assert!(channel.begin_native_call_observation(epoch).await.is_err());
-        assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
-        // Explicitly enable the now-selected account once, then distinguish
-        // parent generation shutdown from genuine live identity loss.
-        fresh
-            .set_voice_for_provider(
-                &live.handle(),
-                "shared-operator",
-                true,
-                Some(&reference),
-                status.voice_confirmation.as_deref(),
-                false,
-            )
-            .await
-            .unwrap();
-        assert!(vault.remembered_voice(&vault.read().unwrap()).is_some());
-        drop(transport);
-        drop(managed);
-        channel.close().await.unwrap();
-
-        for shutdown in [true, false] {
-            let fresh = WebAccountController::default();
-            let generation = CancellationToken::new();
-            let mut managed = fresh
-                .claim(&config, live.handle(), generation.clone())
-                .await
-                .unwrap()
-                .unwrap();
-            let factory = managed
-                .prepare_voice(&config, &live.handle())
-                .await
-                .unwrap();
-            let channel = managed.host.test_channel();
-            verify(channel.clone()).await;
-            fresh.restore_consent(&live.handle()).await.unwrap();
-            let status = fresh.status(&live.handle(), "shared-operator").await;
-            assert!(status.chat_allowed && status.voice_allowed && status.voice_available);
-            let transport = super::super::voice_call::VoiceTransport::new(factory);
-            assert!(transport.managed_answer_current());
-            if shutdown {
-                let presented = status.summary.unwrap();
-                assert!(!presented.enabled);
-                Box::pin(fresh.set_summary_consent(
-                    &live.handle(),
-                    "shared-operator",
-                    &generation_id,
-                    true,
-                    presented.confirmation.as_deref(),
-                ))
-                .await
-                .unwrap();
-                assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
-                // Exercise the monitor's identity-only post-await revoke seam
-                // while the actual parent generation is now cancelled.
-                generation.cancel();
-                assert!(!managed.control.identity_available().await);
-                assert!(!transport.managed_answer_current());
-                {
-                    let mut state = fresh.0.lock().await;
-                    let active = state.active.as_mut().unwrap();
-                    assert!(
-                        !WebAccountController::revoke_voice_after_validation(active, false)
-                            .await
-                            .unwrap()
-                    );
-                }
-                assert!(!fresh.operator_current(&live.handle()).await);
-                assert!(vault.remembered_voice(&vault.read().unwrap()).is_some());
-                assert!(vault.remembered(&vault.read().unwrap()));
-                assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
-            } else {
-                // A normal restart restores durable recap, but a new
-                // ungranted presentation cannot authorize a lost identity.
-                assert!(status.summary.unwrap().enabled);
-                Box::pin(fresh.set_summary_consent(
-                    &live.handle(),
-                    "shared-operator",
-                    &generation_id,
-                    false,
-                    None,
-                ))
-                .await
-                .unwrap();
-                let presentation = fresh
-                    .status(&live.handle(), "shared-operator")
-                    .await
-                    .summary
-                    .unwrap();
-                channel.begin_authorization().await.unwrap();
-                assert!(
-                    fresh
-                        .set_summary_consent(
-                            &live.handle(),
-                            "shared-operator",
-                            &generation_id,
-                            true,
-                            presentation.confirmation.as_deref(),
-                        )
-                        .await
-                        .is_err()
-                );
-                assert!(vault.remembered_summary(&vault.read().unwrap()).is_none());
-                assert!(!generation.is_cancelled());
-                assert!(!managed.control.identity_available().await);
-                let _ = fresh.operator_current(&live.handle()).await;
-                assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
-            }
-            drop(transport);
             drop(managed);
             channel.close().await.unwrap();
-        }
+        })
+        .await;
+        Box::pin(async {
+            for shutdown in [true, false] {
+                let fresh = WebAccountController::default();
+                let generation = CancellationToken::new();
+                let mut managed = fresh
+                    .claim(&config, live.handle(), generation.clone())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let factory = managed
+                    .prepare_voice(&config, &live.handle())
+                    .await
+                    .unwrap();
+                let channel = managed.host.test_channel();
+                verify_gpt_owner(channel.clone()).await;
+                fresh.restore_consent(&live.handle()).await.unwrap();
+                let status = fresh.status(&live.handle(), "shared-operator").await;
+                assert!(status.chat_allowed && status.voice_allowed && status.voice_available);
+                let _factory = factory;
+                if shutdown {
+                    let presented = status.summary.unwrap();
+                    assert!(!presented.enabled);
+                    Box::pin(fresh.set_summary_consent(
+                        &live.handle(),
+                        "shared-operator",
+                        &generation_id,
+                        true,
+                        presented.confirmation.as_deref(),
+                    ))
+                    .await
+                    .unwrap();
+                    assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
+                    // Exercise the monitor's identity-only post-await revoke seam
+                    // while the actual parent generation is now cancelled.
+                    generation.cancel();
+                    assert!(!managed.control.identity_available().await);
+                    {
+                        let mut state = fresh.0.lock().await;
+                        let active = state.active.as_mut().unwrap();
+                        assert!(
+                            !WebAccountController::revoke_voice_after_validation(active, false)
+                                .await
+                                .unwrap()
+                        );
+                    }
+                    assert!(!fresh.operator_current(&live.handle()).await);
+                    assert!(vault.remembered_voice(&vault.read().unwrap()).is_some());
+                    assert!(vault.remembered(&vault.read().unwrap()));
+                    assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
+                } else {
+                    // A normal restart restores durable recap, but a new
+                    // ungranted presentation cannot authorize a lost identity.
+                    assert!(status.summary.unwrap().enabled);
+                    Box::pin(fresh.set_summary_consent(
+                        &live.handle(),
+                        "shared-operator",
+                        &generation_id,
+                        false,
+                        None,
+                    ))
+                    .await
+                    .unwrap();
+                    let presentation = fresh
+                        .status(&live.handle(), "shared-operator")
+                        .await
+                        .summary
+                        .unwrap();
+                    channel.begin_authorization().await.unwrap();
+                    assert!(
+                        fresh
+                            .set_summary_consent(
+                                &live.handle(),
+                                "shared-operator",
+                                &generation_id,
+                                true,
+                                presentation.confirmation.as_deref(),
+                            )
+                            .await
+                            .is_err()
+                    );
+                    assert!(vault.remembered_summary(&vault.read().unwrap()).is_none());
+                    assert!(!generation.is_cancelled());
+                    assert!(!managed.control.identity_available().await);
+                    let _ = fresh.operator_current(&live.handle()).await;
+                    assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
+                }
+                drop(managed);
+                channel.close().await.unwrap();
+            }
+        })
+        .await;
     }
 
     #[cfg(feature = "grok-subscription-ws")]
