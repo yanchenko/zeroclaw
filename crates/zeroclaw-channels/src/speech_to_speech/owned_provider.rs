@@ -85,3 +85,46 @@ impl Drop for OwnedVoiceSession {
         self.stop.cancel();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn capture_admission_preserves_only_proved_unoffered_expiration() {
+        let now = Instant::now();
+        let stop = CancellationToken::new();
+        let packet = Arc::new(CapturePacket::new([1; 320]));
+        let waiter = CaptureWaiter::new(packet.clone(), stop.clone(), now);
+        drop(waiter);
+        assert!(!stop.is_cancelled());
+        assert!(packet.admission.is_expired());
+        assert!(!packet.admission.expire());
+        assert!(!packet.admission.claim());
+        assert!(packet.admission.expire_unwritten());
+
+        let stop = CancellationToken::new();
+        let packet = Arc::new(CapturePacket::new([1; 320]));
+        let waiter = CaptureWaiter::new(packet.clone(), stop.clone(), now);
+        assert!(packet.admission.claim());
+        drop(waiter);
+        assert!(stop.is_cancelled());
+        assert!(!packet.admission.expire_unwritten());
+
+        let stop = CancellationToken::new();
+        let packet = Arc::new(CapturePacket::new([1; 320]));
+        let waiter =
+            CaptureWaiter::new(packet.clone(), stop.clone(), now + Duration::from_secs(60));
+        drop(waiter);
+        assert!(stop.is_cancelled());
+
+        let stop = CancellationToken::new();
+        let packet = Arc::new(CapturePacket::new([1; 320]));
+        let mut waiter = CaptureWaiter::new(packet.clone(), stop.clone(), now);
+        assert!(packet.admission.claim());
+        waiter.disarm();
+        drop(waiter);
+        assert!(!stop.is_cancelled());
+    }
+}
