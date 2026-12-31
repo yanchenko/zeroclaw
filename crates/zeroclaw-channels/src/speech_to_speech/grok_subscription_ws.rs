@@ -44,8 +44,7 @@ enum GrokFault {
 type Result<T> = std::result::Result<T, GrokFault>;
 
 fn bearer(token: &str) -> Result<HeaderValue> {
-    if token.is_empty() || token.len() > 4096 || token.bytes().any(|b| !(0x21..=0x7e).contains(&b))
-    {
+    if !AuthService::xai_voice_bearer_valid(token) {
         return Err(GrokFault::GrantRejected);
     }
     let mut header =

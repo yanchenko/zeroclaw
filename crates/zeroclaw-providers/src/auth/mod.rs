@@ -149,6 +149,13 @@ impl AuthService {
         )
     }
 
+    /// Shared local shape check for the fixed Grok Voice bearer credential.
+    pub fn xai_voice_bearer_valid(token: &str) -> bool {
+        !token.is_empty()
+            && token.len() <= 4096
+            && token.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    }
+
     /// Bind the exact selected local xAI OAuth credential without refreshing it.
     /// An xAI profile name or decoded JWT claim does not prove immutable
     /// account identity. Bind the exact access credential and require fresh
@@ -208,7 +215,7 @@ impl AuthService {
                 .scope
                 .as_deref()
                 .is_some_and(|scope| scope.split_whitespace().any(|item| item == "api:access"))
-            || tokens.access_token.is_empty()
+            || !Self::xai_voice_bearer_valid(&tokens.access_token)
         {
             return Ok(None);
         }
@@ -2609,7 +2616,12 @@ mod tests {
         );
         store("opaque-fixture-three".into(), None, None).await;
         assert!(auth.xai_voice_binding("xai:voice").await.unwrap().is_none());
-        store("malformed fixture token".into(), None, Some("api:access".into())).await;
+        store(
+            "malformed fixture token".into(),
+            None,
+            Some("api:access".into()),
+        )
+        .await;
         assert!(auth.xai_voice_binding("xai:voice").await.unwrap().is_none());
     }
 

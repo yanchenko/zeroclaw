@@ -1985,7 +1985,9 @@ impl ManagedAccount {
             return Some(factory);
         }
         #[cfg(not(feature = "gpt-subscription-rtc"))]
-        return None;
+        {
+            None
+        }
         #[cfg(feature = "gpt-subscription-rtc")]
         {
             use zeroclaw_providers::auth::{
