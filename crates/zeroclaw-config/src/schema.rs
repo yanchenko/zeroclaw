@@ -34925,7 +34925,8 @@ pub struct SopConfig {
     #[serde(default = "default_sop_max_concurrent_total")]
     pub max_concurrent_total: usize,
 
-    /// Maximum durable queued webhook invocations. Zero preserves legacy admission.
+    /// Maximum number of webhook runs that can wait in the durable queue. Set to 0 to disable
+    /// durable queueing.
     #[serde(default)]
     pub max_queued_runs: usize,
 
