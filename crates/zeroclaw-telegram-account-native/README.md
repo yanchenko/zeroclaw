@@ -131,9 +131,10 @@ prove request construction/receipt behavior, not a live Telegram upload.
 
 ## Experimental outbound voice note
 
-The trusted native host selects only the exact owning agent's configured,
-enabled TTS provider from its immutable daemon configuration. This is not a
-new live voice provider or Voice-call consent. Ordinary text and document
+For each explicit voice reply, the trusted native host resolves only the exact
+owning agent's currently configured, enabled TTS provider from the daemon's
+live configuration. The reply is bound to that configuration revision. This is
+not a new live voice provider or Voice-call consent. Ordinary text and document
 delivery are unchanged. The existing bound reply must explicitly request
 voice-only modality, not an attachment, error notice, generic send, or another
 recipient. No alternate provider or text fallback is attempted.
@@ -144,7 +145,8 @@ Native permission requires both the exact private chat's
 denied; an optional correlated full-info query after text identity verification
 never blocks text readiness. Later scoped metadata supersedes the query.
 Reserve the one exact bound reply before synthesis, and cancel on expired
-receipt, turn/host cancellation or lost voice permission. A request already
+receipt, turn/host cancellation, lost voice permission or a changed configuration
+revision. A request already
 handed to the configured TTS provider may incur its own charges.
 
 The existing TTS synthesis/Opus conversion is reused. Only bounded, nonempty
