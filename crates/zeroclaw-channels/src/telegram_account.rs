@@ -5061,6 +5061,130 @@ mod tests {
         release_tx
     }
 
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn account_ordinary_dispatcher_timeout_preserves_active_voice_lease() {
+        use ConversationCapabilityReadiness as R;
+        let dir = private_test_dir();
+        let (channel, mut outbound, epoch) = enrolled_with_options(
+            dir.path().join("receipts.sqlite"),
+            AccountChannelOptions {
+                photos: true,
+                outbound_documents: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        // Grant Voice before capturing the ordinary receipt: changing a
+        // grant revision correctly invalidates all previously captured work.
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        let cutoff = unix_now().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while unix_now().unwrap() <= cutoff {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (tx, mut inbound) = async_mpsc::channel(1);
+        let worker = channel.clone();
+        let listener = ::zeroclaw_spawn::spawn!(async move { worker.listen(tx).await });
+        let mut offers = channel.take_native_media_receiver().await.unwrap();
+        let now = unix_now().unwrap();
+        let worker = channel.clone();
+        let receipt = std::thread::spawn(move || {
+            let window = worker.begin_selective_receive_for(epoch)?;
+            worker.capture_selective_media(window, 7, now, DeferredMediaKind::Photo)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        let data = crate::util::jpeg_test_header(0xc0, 16, 16, false);
+        let descriptor =
+            DeferredMediaDescriptor::photo(17, data.len() as i64, data.len() as i64, 16, 16)
+                .unwrap();
+        channel
+            .submit_selective_media(receipt, descriptor, "caption".into())
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(COMMAND_TIMEOUT, inbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(channel.admit_inbound(&msg).await.unwrap());
+        assert!(channel.inbound_authority_current(&msg).await.unwrap());
+        channel
+            .update_native_document_permission(epoch, Some(true))
+            .await
+            .unwrap();
+        let observation = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(
+            channel
+                .record_native_incoming_call(observation, 42, 19, -31)
+                .await
+                .unwrap()
+        );
+        let offer = channel
+            .prepare_native_incoming_call()
+            .await
+            .unwrap()
+            .unwrap();
+        channel.accept_native_incoming_call(offer).await.unwrap();
+        let lease = channel
+            .take_native_incoming_call(epoch)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The exact ordinary receipt was admitted before call occupancy;
+        // a parked pre-hook recheck does not own or close that voice lease.
+        let release = park_worker_for_timeout(&channel).await;
+        let current = channel.inbound_authority_current(&msg).await;
+        release.send(()).unwrap();
+        assert!(current.is_err());
+        assert!(lease.check_current(epoch).is_ok());
+        assert!(!channel.native_transport_is_sealed());
+        channel
+            .inbound_runtime_bound(&msg, "agent", "history")
+            .await
+            .unwrap();
+        assert_eq!(
+            channel.inbound_media_status(&msg).await,
+            DeferredMediaStatus::Ready(DeferredMediaKind::Photo)
+        );
+        assert_eq!(
+            channel
+                .final_reply_attachment_readiness("42", &msg.id)
+                .await,
+            R::Available
+        );
+
+        // The other three actual dispatcher boundaries see the same
+        // still-authorized bound ordinary receipt. No physical media is
+        // offered until the actor acknowledges the local reservation.
+        let release = park_worker_for_timeout(&channel).await;
+        let (status, readiness, materialized) = tokio::join!(
+            channel.inbound_media_status(&msg),
+            channel.final_reply_attachment_readiness("42", &msg.id),
+            channel.materialize_inbound_media(&msg, CancellationToken::new()),
+        );
+        release.send(()).unwrap();
+        assert_eq!(status, DeferredMediaStatus::Blocked);
+        assert_eq!(readiness, R::Unknown);
+        assert!(materialized.is_err());
+        assert!(lease.check_current(epoch).is_ok());
+        assert!(!channel.native_transport_is_sealed());
+        // Serialized barrier proves the timed-out reservation cannot enqueue
+        // a late offer when the parked actor resumes.
+        channel.prepare_native_chat_consent().await.unwrap();
+        assert!(offers.try_recv().is_err());
+        assert!(outbound.try_recv().is_err());
+        channel.stop_native_call(lease.authority()).await.unwrap();
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn account_initial_outbound_enqueue_timeout_retires_without_sealing() {
         let dir = private_test_dir();
