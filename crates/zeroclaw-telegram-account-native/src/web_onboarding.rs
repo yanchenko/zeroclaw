@@ -1021,7 +1021,8 @@ impl WebAccountController {
                     }
                     if result.chat_allowed {
                         result.summary =
-                            Self::summary_status(active, config, live, revision, true).await;
+                            Box::pin(Self::summary_status(active, config, live, revision, true))
+                                .await;
                     }
                 }
                 if !active.voice_allowed
@@ -2457,7 +2458,7 @@ impl WebAccountController {
         let verified_revision = active.voice_allowed.then_some(revision);
         verified.send_replace(verified_revision);
         #[cfg(feature = "native-calls")]
-        let _ = Self::summary_status(active, &config, live, revision, false).await;
+        let _ = Box::pin(Self::summary_status(active, &config, live, revision, false)).await;
         state.phase = phase;
         Ok(())
     }
@@ -2582,7 +2583,7 @@ impl WebAccountController {
         }
         #[cfg(feature = "native-calls")]
         if summary_needs_sync && let Some(active) = state.active.as_mut() {
-            let _ = Self::summary_status(active, &config, live, revision, false).await;
+            let _ = Box::pin(Self::summary_status(active, &config, live, revision, false)).await;
         }
         true
     }
@@ -2979,7 +2980,7 @@ mod tests {
         )
         .unwrap();
         vault.remember(&mut record).unwrap();
-        let config = committed_config(&config, &scope);
+        let mut config = committed_config(&config, &scope);
         let live = zeroclaw_config::live::LiveConfig::new(config.clone());
         let auth = AuthService::from_config(&config);
         let store = |account: &str| {
@@ -3207,13 +3208,9 @@ mod tests {
                 .is_err()
         );
         // Summary Provider is independent of the text agent and viewer.
-        let mut recap_config = config.clone();
-        recap_config
-            .agents
-            .get_mut("agent")
-            .unwrap()
-            .summary_provider = zeroclaw_config::providers::ModelProviderRef::new("openai.recap");
-        let recap = &mut recap_config
+        config.agents.get_mut("agent").unwrap().summary_provider =
+            zeroclaw_config::providers::ModelProviderRef::new("openai.recap");
+        let recap = &mut config
             .providers
             .models
             .openai
@@ -3222,88 +3219,90 @@ mod tests {
             .base;
         recap.requires_openai_auth = true;
         recap.model = Some("recap-model".into());
-        live.publish(live.next_revision().unwrap(), recap_config.clone())
+        live.publish(live.next_revision().unwrap(), config.clone())
             .unwrap();
-        let config = recap_config;
         let generation_id = scope.account_generation.to_string();
-        let presented = fresh
-            .status(&live.handle(), "shared-operator")
-            .await
-            .summary
-            .unwrap();
-        assert!(!presented.enabled);
-        assert_eq!(presented.provider_ref, "openai.recap");
-        // The production monitor runs between rendering the button and clicking
-        // it; the ungranted presentation must remain usable.
-        assert!(fresh.operator_current(&live.handle()).await);
-        fresh
-            .set_summary_consent(
-                &live.handle(),
-                "shared-operator",
-                &generation_id,
-                true,
-                presented.confirmation.as_deref(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            fresh
+        Box::pin(async {
+            let presented = fresh
                 .status(&live.handle(), "shared-operator")
                 .await
                 .summary
-                .unwrap()
-                .enabled
-        );
-        assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
-        // The same profile/account can temporarily expire without changing
-        // durable opt-in or exposing new captured text to a provider.
-        let expired_claim = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&serde_json::json!({
-                "chatgpt_account_id": "account-a", "exp": 946684800_u64
-            }))
-            .unwrap(),
-        );
-        let expired: TokenSet = serde_json::from_value(serde_json::json!({
-            "access_token": format!("fixture.{expired_claim}.fixture"),
-            "expires_at": "2000-01-01T00:00:00Z", "token_type": "Bearer"
-        }))
-        .unwrap();
-        auth.store_openai_tokens("fixture", expired, Some("account-a".into()), false)
-            .await
-            .unwrap();
-        let suspended = fresh
-            .status(&live.handle(), "shared-operator")
-            .await
-            .summary
-            .unwrap();
-        assert!(suspended.enabled && !suspended.available);
-        assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
-        store("account-a").await;
-        assert!(fresh.operator_current(&live.handle()).await);
-        let restored = fresh
-            .status(&live.handle(), "shared-operator")
-            .await
-            .summary
-            .unwrap();
-        assert!(restored.enabled && restored.available);
-        fresh
-            .set_summary_consent(
-                &live.handle(),
-                "shared-operator",
-                &generation_id,
-                false,
-                None,
-            )
-            .await
-            .unwrap();
-        assert!(vault.remembered_summary(&vault.read().unwrap()).is_none());
-        assert_eq!(
+                .unwrap();
+            assert!(!presented.enabled);
+            assert_eq!(presented.provider_ref, "openai.recap");
+            // The production monitor runs between rendering the button and clicking
+            // it; the ungranted presentation must remain usable.
+            assert!(fresh.operator_current(&live.handle()).await);
             fresh
-                .voice_transcript(&config, "shared-operator")
+                .set_summary_consent(
+                    &live.handle(),
+                    "shared-operator",
+                    &generation_id,
+                    true,
+                    presented.confirmation.as_deref(),
+                )
                 .await
-                .unwrap()["enabled"],
-            true
-        );
+                .unwrap();
+            assert!(
+                fresh
+                    .status(&live.handle(), "shared-operator")
+                    .await
+                    .summary
+                    .unwrap()
+                    .enabled
+            );
+            assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
+            // The same profile/account can temporarily expire without changing
+            // durable opt-in or exposing new captured text to a provider.
+            let expired_claim = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&serde_json::json!({
+                    "chatgpt_account_id": "account-a", "exp": 946684800_u64
+                }))
+                .unwrap(),
+            );
+            let expired: TokenSet = serde_json::from_value(serde_json::json!({
+                "access_token": format!("fixture.{expired_claim}.fixture"),
+                "expires_at": "2000-01-01T00:00:00Z", "token_type": "Bearer"
+            }))
+            .unwrap();
+            auth.store_openai_tokens("fixture", expired, Some("account-a".into()), false)
+                .await
+                .unwrap();
+            let suspended = fresh
+                .status(&live.handle(), "shared-operator")
+                .await
+                .summary
+                .unwrap();
+            assert!(suspended.enabled && !suspended.available);
+            assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
+            store("account-a").await;
+            assert!(fresh.operator_current(&live.handle()).await);
+            let restored = fresh
+                .status(&live.handle(), "shared-operator")
+                .await
+                .summary
+                .unwrap();
+            assert!(restored.enabled && restored.available);
+            fresh
+                .set_summary_consent(
+                    &live.handle(),
+                    "shared-operator",
+                    &generation_id,
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(vault.remembered_summary(&vault.read().unwrap()).is_none());
+            assert_eq!(
+                fresh
+                    .voice_transcript(&config, "shared-operator")
+                    .await
+                    .unwrap()["enabled"],
+                true
+            );
+        })
+        .await;
         let transport = super::super::voice_call::VoiceTransport::new(factory);
         assert!(transport.managed_answer_current());
         // Same selected alias, changed profile: a status refresh validates scope
@@ -3573,16 +3572,15 @@ mod tests {
             if shutdown {
                 let presented = status.summary.unwrap();
                 assert!(!presented.enabled);
-                fresh
-                    .set_summary_consent(
-                        &live.handle(),
-                        "shared-operator",
-                        &generation_id,
-                        true,
-                        presented.confirmation.as_deref(),
-                    )
-                    .await
-                    .unwrap();
+                Box::pin(fresh.set_summary_consent(
+                    &live.handle(),
+                    "shared-operator",
+                    &generation_id,
+                    true,
+                    presented.confirmation.as_deref(),
+                ))
+                .await
+                .unwrap();
                 assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
                 // Exercise the monitor's identity-only post-await revoke seam
                 // while the actual parent generation is now cancelled.
@@ -3606,16 +3604,15 @@ mod tests {
                 // A normal restart restores durable recap, but a new
                 // ungranted presentation cannot authorize a lost identity.
                 assert!(status.summary.unwrap().enabled);
-                fresh
-                    .set_summary_consent(
-                        &live.handle(),
-                        "shared-operator",
-                        &generation_id,
-                        false,
-                        None,
-                    )
-                    .await
-                    .unwrap();
+                Box::pin(fresh.set_summary_consent(
+                    &live.handle(),
+                    "shared-operator",
+                    &generation_id,
+                    false,
+                    None,
+                ))
+                .await
+                .unwrap();
                 let presentation = fresh
                     .status(&live.handle(), "shared-operator")
                     .await
