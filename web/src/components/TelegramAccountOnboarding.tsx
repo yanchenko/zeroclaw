@@ -21,6 +21,7 @@ interface Candidate {
   self_id: number;
   owner_id: number;
   owner_chat_id: number;
+  account_generation?: number;
   voice_provider?: string | null;
 }
 interface Status {
@@ -51,6 +52,24 @@ function validCandidate(candidate: Candidate | null): candidate is Candidate {
     [candidate.self_id, candidate.owner_id, candidate.owner_chat_id].every(id => Number.isSafeInteger(id) && id > 0);
 }
 
+interface ReviewedIncomingOffer {
+  offerId: string;
+  scope: string;
+}
+function namedGptProvider(candidate: Candidate): boolean {
+  return typeof candidate.voice_provider === 'string' && /^gpt_live\.[a-z0-9][a-z0-9_-]{0,62}$/.test(candidate.voice_provider);
+}
+function incomingVoiceScope(status: Status): string | null {
+  const candidate = status.candidate;
+  if (!['connected', 'needs_consent'].includes(status.phase) || !validCandidate(candidate) ||
+      !namedGptProvider(candidate) || status.voice_allowed !== true || status.voice_available !== true ||
+      status.voice_restart_required !== false) return null;
+  // Only a UI snapshot key. The opaque offer ID and server actor still
+  // authorize the actual generation, owner, provider and native call.
+  return JSON.stringify([candidate.alias, candidate.agent, candidate.account_generation,
+    candidate.self_id, candidate.owner_id, candidate.owner_chat_id, candidate.voice_provider]);
+}
+
 /** Local paired-dashboard wizard. Only the server can authorize a setup ID,
  * prompt, exact enrollment, or Chat/Voice grant. Credentials are write-only React
  * state, cleared at submission or authorization loss; no local persistence. */
@@ -78,11 +97,23 @@ export function TelegramAccountOnboarding() {
   const busyRef = useRef(false);
   const freshRef = useRef(false);
   const statusSnapshot = useRef<Status | null>(null);
+  const incomingScopeRef = useRef<string | null>(null);
+  const incomingOfferRef = useRef<ReviewedIncomingOffer | null>(null);
+  const [incomingOffer, setIncomingOffer] = useState<ReviewedIncomingOffer | null>(null);
+  const [incomingNotice, setIncomingNotice] = useState<'none' | 'accepted' | 'declined' | null>(null);
+
+  const clearIncoming = useCallback(() => {
+    incomingScopeRef.current = null;
+    incomingOfferRef.current = null;
+    setIncomingOffer(null);
+    setIncomingNotice(null);
+  }, []);
 
   const clearInputs = useCallback(() => {
     setPreview(null); setApiId(''); setApiHash(''); setDbKey('');
     setPromptValue(''); setTrust(false); setAllowChat(false); setUsername(''); setLoginMethod('qr');
-  }, []);
+    clearIncoming();
+  }, [clearIncoming]);
   const invalidate = useCallback(() => {
     authorityGeneration.current++;
     setAuthVersion(authorityGeneration.current);
@@ -114,6 +145,7 @@ export function TelegramAccountOnboarding() {
         clearInputs();
         setStatus({phase:'unavailable',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,verified_username:null});
       } else {
+        if (incomingScopeRef.current !== null && incomingScopeRef.current !== incomingVoiceScope(next)) clearIncoming();
         statusSnapshot.current = next;
         setStatus(next);
       }
@@ -138,7 +170,7 @@ export function TelegramAccountOnboarding() {
     } finally {
       if (statusRequest.current === controller) statusRequest.current = null;
     }
-  }, [clearInputs, invalidate]);
+  }, [clearIncoming, clearInputs, invalidate]);
   useEffect(() => {
     void refresh();
     const lost = () => invalidate();
@@ -156,6 +188,7 @@ export function TelegramAccountOnboarding() {
     return () => {
       authorityGeneration.current++; refreshSequence.current++; statusRequest.current?.abort();
       freshRef.current = false; statusSnapshot.current = null;
+      incomingScopeRef.current = null; incomingOfferRef.current = null;
       window.removeEventListener(AUTH_EVENTS.unauthorized, lost);
       window.removeEventListener(AUTH_EVENTS.reauth, lost);
       window.removeEventListener(AUTH_EVENTS.accessLost, lost);
@@ -222,7 +255,7 @@ export function TelegramAccountOnboarding() {
     typeof status.voice_available === 'boolean' && typeof status.voice_restart_required === 'boolean';
   const voiceAllowed = voiceStatusKnown && status.voice_allowed && status.voice_available && !status.voice_restart_required;
   const voicePending = voiceStatusKnown && status.voice_restart_required && !status.voice_allowed && !status.voice_available;
-  const namedGpt = typeof candidate?.voice_provider === 'string' && /^gpt_live\.[a-z0-9][a-z0-9_-]{0,62}$/.test(candidate.voice_provider);
+  const namedGpt = candidate !== null && namedGptProvider(candidate);
   const canRevokeVoice = voiceStatusKnown && (status.voice_allowed || status.voice_restart_required);
   const canAllowVoice = voiceStatusKnown && namedGpt && !status.voice_allowed && !status.voice_available && !status.voice_restart_required;
   const changeVoiceConsent = (allow: boolean) => {
@@ -230,7 +263,40 @@ export function TelegramAccountOnboarding() {
     // not act on the new active scope. The gateway still checks authority.
     if (statusSnapshot.current !== status || !freshRef.current || busyRef.current ||
         (allow ? !canAllowVoice : !canRevokeVoice)) return;
+    clearIncoming();
     void action(() => post('/voice-consent', { allow_voice: allow }));
+  };
+  const incomingScope = active ? incomingVoiceScope(status) : null;
+  const reviewedOffer = incomingOffer && incomingOffer.scope === incomingScope ? incomingOffer : null;
+  const reviewIncoming = () => {
+    if (!incomingScope || statusSnapshot.current !== status || !freshRef.current || busyRef.current) return;
+    // Explicit review retires the previous presentation, never polls offers.
+    clearIncoming();
+    incomingScopeRef.current = incomingScope;
+    void action(() => post<{offer_id: string | null}>('/incoming-review', undefined), result => {
+      if (incomingScopeRef.current !== incomingScope) return;
+      if (result?.offer_id === null) {
+        setIncomingNotice('none');
+      } else if (typeof result?.offer_id === 'string' && result.offer_id.length > 0 && result.offer_id.length <= 128) {
+        const reviewed = {offerId: result.offer_id, scope: incomingScope};
+        incomingOfferRef.current = reviewed;
+        setIncomingOffer(reviewed);
+      } else {
+        throw new Error('invalid incoming offer response');
+      }
+    });
+  };
+  const decideIncoming = (offer: ReviewedIncomingOffer, accept: boolean) => {
+    if (!incomingScope || offer.scope !== incomingScope || incomingOfferRef.current !== offer ||
+        statusSnapshot.current !== status || !freshRef.current || busyRef.current) return;
+    // Consume the local presentation before any network await, including
+    // unknown/rejected decisions. Never reuse or automatically retry a nonce.
+    incomingOfferRef.current = null;
+    setIncomingOffer(null);
+    setIncomingNotice(null);
+    void action(() => post('/incoming-decision', { offer_id: offer.offerId, accept }), () => {
+      if (incomingScopeRef.current === incomingScope) setIncomingNotice(accept ? 'accepted' : 'declined');
+    });
   };
   return (
     <Card className="p-5 space-y-4 max-w-3xl">
@@ -346,6 +412,18 @@ export function TelegramAccountOnboarding() {
             {canAllowVoice && <p className="text-xs text-pc-text-muted">{t('telegram_account.voice.request_help')}</p>}
             {canAllowVoice && <Button disabled={busy} onClick={() => changeVoiceConsent(true)}>{t('telegram_account.voice.allow')}</Button>}
             {canRevokeVoice && <Button variant="ghost" disabled={busy} onClick={() => changeVoiceConsent(false)}>{t('telegram_account.voice.revoke')}</Button>}
+            {incomingScope && <div className="space-y-2">
+              <Button variant="ghost" disabled={busy} onClick={reviewIncoming}>{t('telegram_account.incoming.review')}</Button>
+              {incomingNotice && <p aria-live="polite">{t('telegram_account.incoming.' + incomingNotice)}</p>}
+              {reviewedOffer && <div className="space-y-2">
+                <p>{t('telegram_account.incoming.waiting')}</p>
+                <div className="flex flex-wrap gap-2">
+                  <Button disabled={busy} onClick={() => decideIncoming(reviewedOffer, true)}>{t('telegram_account.incoming.accept')}</Button>
+                  <Button variant="ghost" disabled={busy} onClick={() => decideIncoming(reviewedOffer, false)}>{t('telegram_account.incoming.decline')}</Button>
+                </div>
+                <p className="text-xs text-pc-text-muted">{t('telegram_account.incoming.decline_help')}</p>
+              </div>}
+            </div>}
           </div> : <p className="text-xs text-pc-text-muted">{t('telegram_account.voice_later')}</p>}
         </div>
       )}
