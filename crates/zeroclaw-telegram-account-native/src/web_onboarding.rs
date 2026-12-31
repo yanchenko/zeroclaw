@@ -1585,21 +1585,20 @@ impl WebAccountController {
         } else {
             (false, None)
         };
-        if active.voice_allowed || has_voice_marker {
-            if current.is_none()
+        if (active.voice_allowed || has_voice_marker)
+            && (current.is_none()
                 || (active.voice_allowed && current != active.installed_voice_grant)
                 || live.revision() != revision
-                || (active.voice_allowed && !active.control.identity_available().await)
-            {
-                let revoked = active.control.revoke_voice_consent().await;
-                let durable = revoke_remembered_voice(&active.config_dir, &active.scope);
-                active.voice_allowed = false;
-                active.voice_offer = None;
-                if revoked.is_err() || durable.is_err() {
-                    active.control.stop();
-                    state.phase = "restart_required";
-                    return false;
-                }
+                || (active.voice_allowed && !active.control.identity_available().await))
+        {
+            let revoked = active.control.revoke_voice_consent().await;
+            let durable = revoke_remembered_voice(&active.config_dir, &active.scope);
+            active.voice_allowed = false;
+            active.voice_offer = None;
+            if revoked.is_err() || durable.is_err() {
+                active.control.stop();
+                state.phase = "restart_required";
+                return false;
             }
         }
         if active.chat_allowed {
