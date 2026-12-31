@@ -1225,6 +1225,54 @@ mod tests {
         assert!(unrelated.exists());
     }
 
+    #[test]
+    fn pruned_run_keeps_archive_index_while_detached_open_is_pending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("runs.db");
+        let store = SqliteRunStore::open(&db_path).unwrap();
+        let dir = store.archive_dir.clone().unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let id = "run-late";
+        let active = run(id, SopRunStatus::Running, "2025-01-01T00:00:00Z");
+        store.save_run(&active).unwrap();
+        let pending = store.register_diagnostic_archive(id).unwrap().unwrap();
+        let file = dir.join("run-late.jsonl");
+        let late_file = file.clone();
+        let (go, blocked) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            blocked.recv().unwrap();
+            let route =
+                zeroclaw_log::archive::ArchiveRoute::open(&late_file, 128 * 1024, |value| {
+                    Some(value.clone())
+                })
+                .unwrap();
+            drop(pending);
+            assert!(route.finish(false).wait(std::time::Duration::from_secs(5)));
+        });
+        // A driver aborted at a reload deadline can settle before its
+        // blocking archive open returns. The next generation prunes.
+        let mut terminal = run(id, SopRunStatus::Completed, "2025-01-01T00:00:00Z");
+        terminal.revision = 1;
+        store.finish_run(id, &terminal).unwrap();
+        let reloaded = SqliteRunStore::open(&db_path).unwrap();
+        let retention = RetentionPolicy {
+            max_terminal: 0,
+            keep_secs: Some(1),
+        };
+        assert_eq!(reloaded.prune(&retention).unwrap(), 1);
+        assert!(!file.exists());
+        go.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(file.exists());
+        reloaded.prune(&retention).unwrap();
+        assert!(!file.exists());
+    }
+
     fn ev(run_id: &str, kind: &str) -> SopEventRecord {
         SopEventRecord {
             run_id: run_id.to_string(),
