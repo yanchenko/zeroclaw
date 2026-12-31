@@ -1920,7 +1920,7 @@ mod tests {
             .telegram_account
             .get_mut("private")
             .unwrap()
-            .voice_provider = Some(reference);
+            .voice_provider = Some(reference.clone());
         config.providers.speech_to_speech.gpt_live.insert(
             "fixture".into(),
             GptLiveSpeechProviderConfig {
@@ -1998,17 +1998,16 @@ mod tests {
         let channel = managed.host.test_channel();
         let epoch = verify(channel.clone()).await;
         first.restore_consent(&live.handle()).await.unwrap();
-        assert!(
-            first
-                .set_voice(&config, "other-operator", true)
-                .await
-                .is_err()
-        );
+        let old = first.status(&live.handle(), "shared-operator").await.voice_confirmation.unwrap();
+        assert!(first.set_voice_for_provider(&live.handle(), "other-operator", true, Some(&reference), Some(&old), false).await.is_err());
+        assert!(first.set_voice_for_provider(&live.handle(), "shared-operator", true, Some(&reference), Some("foreign-nonce"), false).await.is_err());
+        live.publish(live.next_revision().unwrap(), config.clone()).unwrap();
+        assert!(first.set_voice_for_provider(&live.handle(), "shared-operator", true, Some(&reference), Some(&old), false).await.is_err());
+        let current = first.status(&live.handle(), "shared-operator").await.voice_confirmation.unwrap();
+        assert_ne!(old, current);
         assert!(channel.begin_native_call_observation(epoch).await.is_err());
-        first
-            .set_voice(&config, "shared-operator", true)
-            .await
-            .unwrap();
+        first.set_voice_for_provider(&live.handle(), "shared-operator", true, Some(&reference), Some(&current), false).await.unwrap();
+        assert!(first.set_voice_for_provider(&live.handle(), "shared-operator", true, Some(&reference), Some(&current), false).await.is_err());
         let status = first.status(&live.handle(), "shared-operator").await;
         assert!(status.chat_allowed && status.voice_restart_required && !status.voice_allowed);
         assert!(channel.begin_native_call_observation(epoch).await.is_err());
@@ -2026,10 +2025,11 @@ mod tests {
         );
         assert!(
             first
-                .set_voice(&config, "shared-operator", true)
+                .set_voice_for_provider(&live.handle(), "shared-operator", true, Some(&reference), Some(&current), false)
                 .await
                 .is_err()
         );
+        assert!(scope_matches(&config, &scope).is_err());
         std::fs::write(&scope.native_library, b"fixture native bytes").unwrap();
         drop(managed);
         channel.close().await.unwrap();
@@ -2255,13 +2255,15 @@ mod tests {
             let channel = managed.host.test_channel();
             let epoch = verify(channel.clone()).await;
             first.restore_consent(&live.handle()).await.unwrap();
-            assert!(first.status(&live.handle(), "shared-operator").await.voice_eligible);
+            let presentation = first.status(&live.handle(), "shared-operator").await;
+            assert!(presentation.voice_eligible);
+            let confirmation = presentation.voice_confirmation.unwrap();
             assert!(managed.prepare_voice(&config, &live.handle()).await.is_none());
-            assert!(first.set_voice_for_provider(&config, "shared-operator", true, Some(&reference), false).await.is_err());
-            assert!(first.set_voice_for_provider(&config, "other-operator", true, Some(&reference), true).await.is_err());
-            assert!(first.set_voice_for_provider(&config, "shared-operator", true, Some(&SpeechToSpeechProviderRef::new("gemini_live.other")), true).await.is_err());
+            assert!(first.set_voice_for_provider(&live.handle(), "shared-operator", true, Some(&reference), Some(&confirmation), false).await.is_err());
+            assert!(first.set_voice_for_provider(&live.handle(), "other-operator", true, Some(&reference), Some(&confirmation), true).await.is_err());
+            assert!(first.set_voice_for_provider(&live.handle(), "shared-operator", true, Some(&SpeechToSpeechProviderRef::new("gemini_live.other")), Some(&confirmation), true).await.is_err());
             assert!(channel.begin_native_call_observation(epoch).await.is_err());
-            first.set_voice_for_provider(&config, "shared-operator", true, Some(&reference), true).await.unwrap();
+            first.set_voice_for_provider(&live.handle(), "shared-operator", true, Some(&reference), Some(&confirmation), true).await.unwrap();
             let status = first.status(&live.handle(), "shared-operator").await;
             assert!(status.chat_allowed && status.voice_restart_required && !status.voice_allowed);
             assert!(channel.begin_native_call_observation(epoch).await.is_err());
@@ -2289,7 +2291,7 @@ mod tests {
                 replaced.providers.speech_to_speech.gemini_live.get_mut("fixture").unwrap().api_key =
                     Some("replacement-key".into());
                 assert!(current_voice_grant(&replaced, &scope, config_dir(&config).unwrap()).await.is_none());
-                fresh.set_voice_for_provider(&config, "shared-operator", false, None, false).await.unwrap();
+                fresh.set_voice_for_provider(&live.handle(), "shared-operator", false, None, None, false).await.unwrap();
             }
             assert!(channel.begin_native_call_observation(epoch).await.is_err());
             assert!(fresh.status(&live.handle(), "shared-operator").await.chat_allowed);
