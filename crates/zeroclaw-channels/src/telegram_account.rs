@@ -4,7 +4,7 @@
 
 #[cfg(feature = "channel-speech-to-speech")]
 use crate::speech_to_speech::voice_transcript::{
-    TranscriptPermit, TranscriptSlot, VoiceTranscriptStatus,
+    TranscriptPermit, TranscriptSlot, VoiceSummaryClaim, VoiceTranscriptStatus,
 };
 #[cfg(feature = "channel-speech-to-speech")]
 use crate::telegram_owner_gate::valid_id;
@@ -2131,6 +2131,29 @@ impl TelegramAccountChannel {
             status.last = None;
             status.expires_in_secs = 0;
         }
+        Ok(status)
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub async fn claim_voice_summary(&self, call_id: String, provider_ref: String, model: String) -> Result<VoiceSummaryClaim> {
+        let claim = self.worker.call_before_native_handoff(move |s| {
+            ensure!(s.transcript_current(), "account Voice transcript authority denied");
+            s.transcript.claim_summary(&call_id, provider_ref, model)
+                .ok_or_else(|| anyhow::Error::msg("account transcript summary unavailable"))
+        }).await?;
+        ensure!(!claim.cancellation().is_cancelled() && self.worker.transcript.still_current(&claim.snapshot().call_id), "account transcript summary stale");
+        Ok(claim)
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub async fn complete_voice_summary(&self, claim: VoiceSummaryClaim, text: String) -> Result<VoiceTranscriptStatus> {
+        let call_id = claim.snapshot().call_id.clone();
+        self.worker.call_before_native_handoff(move |s| {
+            ensure!(s.transcript_current() && s.transcript.complete_summary(claim, text), "account transcript summary stale");
+            Ok(())
+        }).await?;
+        let status = self.voice_transcript_status().await?;
+        ensure!(status.last.as_ref().is_some_and(|last| last.call_id == call_id), "account transcript summary stale");
         Ok(status)
     }
 

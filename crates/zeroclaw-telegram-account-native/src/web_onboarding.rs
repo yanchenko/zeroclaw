@@ -411,6 +411,52 @@ struct Draft {
     candidate: Option<DiscoveredEnrollment>,
     record: Option<VaultRecord>,
 }
+#[cfg(feature = "native-calls")]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+struct VoiceSummaryRoute {
+    provider_ref: String,
+    model: String,
+}
+
+#[cfg(feature = "native-calls")]
+fn voice_summary_route(config: &Config, agent: &str) -> Option<VoiceSummaryRoute> {
+    let reference = config.effective_summary_provider(agent)?;
+    let provider_ref = reference.trim();
+    let entry = config
+        .providers
+        .models
+        .find_exact_auxiliary_model(provider_ref)?;
+    let model = entry.model.as_deref()?.trim();
+    Some(VoiceSummaryRoute {
+        provider_ref: provider_ref.to_owned(),
+        model: model.to_owned(),
+    })
+}
+
+/// Exact one-shot actor custody passed only to the paired local gateway.
+pub struct PreparedVoiceSummary {
+    pub agent_alias: String,
+    pub provider_ref: String,
+    pub model: String,
+    pub cancellation: CancellationToken,
+    pub deadline: std::time::Instant,
+    #[cfg(feature = "native-calls")]
+    claim: zeroclaw_channels::speech_to_speech::voice_transcript::VoiceSummaryClaim,
+}
+
+impl PreparedVoiceSummary {
+    pub fn transcript(&self) -> Result<serde_json::Value> {
+        #[cfg(feature = "native-calls")]
+        {
+            Ok(serde_json::to_value(self.claim.snapshot())?)
+        }
+        #[cfg(not(feature = "native-calls"))]
+        {
+            anyhow::bail!("native Voice unavailable")
+        }
+    }
+}
+
 struct Active {
     control: NativeHostControl,
     scope: EnrollmentScope,
@@ -1495,7 +1541,14 @@ impl WebAccountController {
             })?;
         Self::check_current_voice(active, config).await?;
         let status = active.control.voice_transcript_status().await?;
-        Ok(serde_json::to_value(status)?)
+        let route = status
+            .last
+            .as_ref()
+            .filter(|last| !last.turns.is_empty())
+            .and_then(|_| voice_summary_route(config, &active.scope.agent));
+        let mut result = serde_json::to_value(status)?;
+        result["summary_route"] = serde_json::to_value(route)?;
+        Ok(result)
     }
 
     #[cfg(not(feature = "native-calls"))]
@@ -1503,6 +1556,99 @@ impl WebAccountController {
         &self,
         _config: &Config,
         _operator: &str,
+    ) -> Result<serde_json::Value> {
+        anyhow::bail!("native Voice unavailable")
+    }
+
+    #[cfg(feature = "native-calls")]
+    pub async fn prepare_voice_summary(
+        &self,
+        config: &Config,
+        operator: &str,
+        call_id: String,
+        provider_ref: String,
+        model: String,
+    ) -> Result<PreparedVoiceSummary> {
+        let mut state = self.0.lock().await;
+        let active = state
+            .active
+            .as_mut()
+            .filter(|active| active.scope.operator == operator)
+            .ok_or_else(|| {
+                anyhow::Error::msg("Telegram managed account absent or operator mismatch")
+            })?;
+        Self::check_current_voice(active, config).await?;
+        ensure!(call_id.len() <= 128 && voice_summary_route(config, &active.scope.agent).as_ref().is_some_and(|route| route.provider_ref == provider_ref && route.model == model),
+            "Telegram Voice summary route changed");
+        let claim = active
+            .control
+            .claim_voice_summary(call_id, provider_ref.clone(), model.clone())
+            .await?;
+        Ok(PreparedVoiceSummary {
+            agent_alias: active.scope.agent.clone(),
+            provider_ref,
+            model,
+            cancellation: claim.cancellation(),
+            deadline: claim.deadline(),
+            claim,
+        })
+    }
+
+    #[cfg(not(feature = "native-calls"))]
+    pub async fn prepare_voice_summary(
+        &self,
+        _config: &Config,
+        _operator: &str,
+        _call_id: String,
+        _provider_ref: String,
+        _model: String,
+    ) -> Result<PreparedVoiceSummary> {
+        anyhow::bail!("native Voice unavailable")
+    }
+
+    #[cfg(feature = "native-calls")]
+    pub async fn complete_voice_summary(
+        &self,
+        config: &Config,
+        operator: &str,
+        prepared: PreparedVoiceSummary,
+        text: String,
+    ) -> Result<serde_json::Value> {
+        let mut state = self.0.lock().await;
+        let active = state
+            .active
+            .as_mut()
+            .filter(|active| {
+                active.scope.operator == operator && active.scope.agent == prepared.agent_alias
+            })
+            .ok_or_else(|| {
+                anyhow::Error::msg("Telegram managed account absent or operator mismatch")
+            })?;
+        Self::check_current_voice(active, config).await?;
+        let route = voice_summary_route(config, &active.scope.agent);
+        ensure!(
+            route
+                .as_ref()
+                .is_some_and(|route| route.provider_ref == prepared.provider_ref
+                    && route.model == prepared.model),
+            "Telegram Voice summary route changed"
+        );
+        let status = active
+            .control
+            .complete_voice_summary(prepared.claim, text)
+            .await?;
+        let mut result = serde_json::to_value(status)?;
+        result["summary_route"] = serde_json::to_value(route)?;
+        Ok(result)
+    }
+
+    #[cfg(not(feature = "native-calls"))]
+    pub async fn complete_voice_summary(
+        &self,
+        _config: &Config,
+        _operator: &str,
+        _prepared: PreparedVoiceSummary,
+        _text: String,
     ) -> Result<serde_json::Value> {
         anyhow::bail!("native Voice unavailable")
     }

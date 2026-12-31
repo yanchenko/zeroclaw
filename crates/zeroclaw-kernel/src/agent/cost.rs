@@ -736,6 +736,72 @@ pub fn check_tool_loop_budget() -> Option<BudgetCheck> {
         })
 }
 
+/// One explicitly selected, model-only auxiliary request. Reuse the normal
+/// budget and physical-attempt settlement without creating an agent turn,
+/// history, context-window fill, tools, or a resilient fallback route.
+pub async fn accounted_auxiliary_chat(
+    config: &Config,
+    agent_alias: &str,
+    tracker: Option<Arc<CostTracker>>,
+    provider_ref: &str,
+    model: &str,
+    messages: &[zeroclaw_api::model_provider::ChatMessage],
+) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+    use zeroclaw_api::model_provider::{ChatRequest, GenerationAttemptBudget, ToolRoundPolicy};
+    use zeroclaw_providers::dispatch::{AccountedChatScope, with_exact_dispatch_route};
+    use zeroclaw_providers::{ProviderDispatch, create_model_provider_from_ref_with_model};
+
+    let entry = config
+        .providers
+        .models
+        .find_exact_auxiliary_model(provider_ref)
+        .ok_or_else(|| anyhow::Error::msg("auxiliary model unavailable"))?;
+    anyhow::ensure!(
+        !model.is_empty() && entry.model.as_deref().map(str::trim) == Some(model),
+        "auxiliary model changed"
+    );
+    anyhow::ensure!(
+        !config.cost.enabled || tracker.is_some(),
+        "auxiliary cost tracker unavailable"
+    );
+    let context = tracker
+        .map(|tracker| tool_loop_cost_tracking_context_from_tracker(config, agent_alias, tracker))
+        .unwrap_or_else(ToolLoopCostTrackingContext::usage_only);
+    TOOL_LOOP_TURN_USAGE
+        .scope(
+            None,
+            TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(context), async {
+                crate::agent::turn::provider_call::enforce_tool_loop_budget()?;
+                let selected = create_model_provider_from_ref_with_model(config, provider_ref)?;
+                anyhow::ensure!(
+                    selected.model.as_deref() == Some(model),
+                    "auxiliary model changed"
+                );
+                let dispatch = ProviderDispatch::from_ref(selected.provider.as_ref());
+                let scope = AccountedChatScope::new();
+                let mut unsettled = SettleIfDropped::new(&scope);
+                let budget = GenerationAttemptBudget::new(1);
+                let result = scope
+                    .scope(with_exact_dispatch_route(
+                        provider_ref.to_owned(),
+                        model.to_owned(),
+                        dispatch.chat_with_attempt_budget(
+                            ChatRequest::new(messages),
+                            model,
+                            entry.temperature,
+                            ToolRoundPolicy::Batch,
+                            &budget,
+                        ),
+                    ))
+                    .await;
+                unsettled.disarm();
+                settle_provider_attempts(scope.take().attempts(), None);
+                result
+            }),
+        )
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -487,6 +487,25 @@ impl RequestAuth {
 /// or published then.
 pub type RequestPrincipal = Option<axum::Extension<RequestAuth>>;
 
+/// Wait for the dashboard credential that admitted a long local request to end.
+/// Bearer credentials are revalidated under the existing config operator gate;
+/// live publication is separately observed by that request.
+#[cfg(feature = "channel-telegram-account-web")]
+pub(crate) async fn request_session_ended(request: &RequestPrincipal) {
+    if let Some(session) = request.as_ref().and_then(|auth| auth.0.session.as_ref()) {
+        if session.ended_now().is_some() {
+            return;
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        tokio::select! {
+            _ = session.ended.cancelled() => {},
+            _ = tokio::time::sleep(std::time::Duration::from_secs(session.expires_at.saturating_sub(now))) => {},
+        }
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 pub(crate) fn request_principal_id(request: &RequestPrincipal) -> Option<&str> {
     request
         .as_ref()?
