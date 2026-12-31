@@ -6173,6 +6173,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn passive_voice_consent_presentation_timeout_preserves_admitted_chat() {
+        let dir = private_test_dir();
+        let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let (msg, listener) = bound_text(&channel, epoch).await;
+        let presentation = channel.prepare_native_voice_consent().await.unwrap();
+        // Dashboard status prepares and validates read-only presentations.
+        // A genuine occupied actor must not seal its unrelated Chat transport.
+        let release = park_worker_for_timeout(&channel).await;
+        let (prepared, checked) = tokio::join!(
+            channel.prepare_native_voice_consent(),
+            channel.native_voice_consent_ticket_current(&presentation),
+        );
+        release.send(()).unwrap();
+        assert!(prepared.is_err());
+        assert!(checked.is_err());
+        assert!(!channel.native_transport_is_sealed());
+        assert!(channel.inbound_authority_current(&msg).await.unwrap());
+        channel.native_voice_consent_ticket_current(&presentation).await.unwrap();
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn account_initial_outbound_enqueue_timeout_retires_without_sealing() {
         let dir = private_test_dir();
         let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
