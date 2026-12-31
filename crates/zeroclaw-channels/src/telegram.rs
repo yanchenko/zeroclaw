@@ -12128,6 +12128,9 @@ impl Channel for TelegramChannel {
         selection: StickerSelection,
         policy_current: FinalStickerPolicy,
     ) -> anyhow::Result<()> {
+        let pack = selection
+            .pack()
+            .context("Telegram Bot requires a named sticker pack")?;
         let receipt = message
             .in_reply_to
             .as_deref()
@@ -12149,16 +12152,13 @@ impl Channel for TelegramChannel {
         };
         anyhow::ensure!(current(), "Telegram sticker reply changed or cancelled");
         let set = self
-            .bot_api_result(
-                "getStickerSet",
-                serde_json::json!({"name":selection.pack()}),
-            )
+            .bot_api_result("getStickerSet", serde_json::json!({"name":pack}))
             .await
             .context("Telegram sticker set unavailable")?;
         anyhow::ensure!(
             set.get("name")
                 .and_then(|v| v.as_str())
-                .is_some_and(|name| name.eq_ignore_ascii_case(selection.pack()))
+                .is_some_and(|name| name.eq_ignore_ascii_case(pack))
                 && set.get("sticker_type").and_then(|v| v.as_str()) == Some("regular"),
             "Telegram regular sticker set unavailable"
         );
@@ -13786,6 +13786,20 @@ mod tests {
                     == ConversationCapabilityReadiness::Available,
                 mode != "wrong_receipt"
             );
+            // The public search selector is not a Bot API operation, even in
+            // an otherwise eligible private chat. No request may be issued.
+            assert!(!channel.supports_final_sticker_search());
+            assert!(
+                channel
+                    .send_final_sticker(
+                        &message,
+                        StickerSelection::search("👍").unwrap(),
+                        policy_current.clone()
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(server.received_requests().await.unwrap().is_empty());
             assert_eq!(
                 channel
                     .send_final_sticker(

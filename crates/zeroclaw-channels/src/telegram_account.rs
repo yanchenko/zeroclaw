@@ -6277,6 +6277,10 @@ impl Channel for TelegramAccountChannel {
         }
     }
 
+    fn supports_final_sticker_search(&self) -> bool {
+        true
+    }
+
     async fn final_reply_sticker_readiness(
         &self,
         recipient: &str,

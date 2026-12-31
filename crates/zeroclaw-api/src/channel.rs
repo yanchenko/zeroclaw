@@ -100,12 +100,12 @@ impl NativePollNotSent {
     }
 }
 
-/// A regular Telegram sticker selected from a named set by associated emoji.
+/// A regular sticker selected by associated emoji, optionally from a named set.
 /// The transport resolves its own server-owned file reference; callers never
 /// provide raw file IDs, paths, URLs or another account's reference.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StickerSelection {
-    pack: String,
+    pack: Option<String>,
     emoji: String,
 }
 impl StickerSelection {
@@ -118,12 +118,20 @@ impl StickerSelection {
             return None;
         }
         Some(Self {
-            pack: pack.to_owned(),
+            pack: Some(pack.to_owned()),
             emoji: emoji.to_owned(),
         })
     }
-    pub fn pack(&self) -> &str {
-        &self.pack
+    /// Search by emoji without naming a set. Only a channel that explicitly
+    /// supports public sticker search may execute this selection.
+    pub fn search(emoji: &str) -> Option<Self> {
+        is_bounded_sticker_emoji(emoji).then(|| Self {
+            pack: None,
+            emoji: emoji.to_owned(),
+        })
+    }
+    pub fn pack(&self) -> Option<&str> {
+        self.pack.as_deref()
     }
     pub fn emoji(&self) -> &str {
         &self.emoji
@@ -1630,6 +1638,12 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         _receipt: &str,
     ) -> ConversationCapabilityReadiness {
         ConversationCapabilityReadiness::Unsupported
+    }
+
+    /// Whether this transport can resolve a selected regular emoji without
+    /// requiring an explicit sticker set. Recipient readiness still applies.
+    fn supports_final_sticker_search(&self) -> bool {
+        false
     }
 
     /// Recipient- and ingress-receipt-scoped readiness for a selected final sticker.
