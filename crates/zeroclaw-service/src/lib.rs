@@ -2795,6 +2795,8 @@ fn render_macos_launch_agent_plist(
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
 {environment_section}{working_dir_section}
 </dict>
 </plist>
@@ -3761,6 +3763,7 @@ mod macos_plist_tests {
         assert!(plist.contains("<string>service</string>"));
         assert!(plist.contains("<string>run-launchd-daemon</string>"));
         assert!(plist.contains("<key>KeepAlive</key>"));
+        assert!(plist.contains("<key>ProcessType</key>\n  <string>Interactive</string>"));
         assert!(!plist.contains("<key>StandardOutPath</key>"));
         assert!(!plist.contains("<key>StandardErrorPath</key>"));
     }
