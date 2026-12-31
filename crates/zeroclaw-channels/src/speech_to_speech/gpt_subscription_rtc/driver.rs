@@ -626,16 +626,31 @@ async fn drive(
                         "type": "session.context.append",
                         "content": [{"type":"input_text", "text":packet.text}],
                     }).to_string();
+                    if (stop.is_cancelled()
+                        || command.written.is_closed()
+                        || Instant::now() >= command.deadline)
+                        && packet.admission.expire_unwritten()
+                    {
+                        let _ = command.written.send(Ok(CaptureWriteOutcome::DroppedBeforeWrite));
+                        continue;
+                    }
                     if !packet.admission.claim() {
                         ensure!(packet.admission.is_expired(), "voice command write unconfirmed");
                         let _ = command.written.send(Ok(CaptureWriteOutcome::DroppedBeforeWrite));
                         continue;
                     }
-                    let result = tokio::time::timeout_at(command.deadline.into(), peer.send_control(frame))
-                        .await
-                        .map_err(|_| anyhow::Error::msg("voice command write unconfirmed"))
-                        .and_then(|r| r)
-                        .map(|()| CaptureWriteOutcome::Written);
+                    // Once claimed, loss of freshness is conservative
+                    // Unknown. The peer must use the same absolute deadline.
+                    let result = async {
+                        ensure!(
+                            !stop.is_cancelled()
+                                && !command.written.is_closed()
+                                && Instant::now() < command.deadline,
+                            "voice command write unconfirmed"
+                        );
+                        peer.send_control_at(frame, command.deadline).await?;
+                        Ok(CaptureWriteOutcome::Written)
+                    }.await;
                     let success = result.is_ok();
                     let _ = command.written.send(result);
                     ensure!(success, "voice write unconfirmed");
@@ -748,6 +763,34 @@ mod tests {
         let (result, ()) = tokio::join!(next, respond);
         assert_eq!(result.unwrap(), CaptureWriteOutcome::Written);
         assert!(!stop.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn gpt_context_expiry_after_physical_claim_seals_unknown_generation() {
+        let stop = CancellationToken::new();
+        let (commands, mut input) = mpsc::channel(1);
+        let control = Control {
+            commands,
+            stop: stop.clone(),
+        };
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let waiting = control.send_user_context("claimed context", deadline);
+        let claim = async {
+            let cmd = input.recv().await.unwrap();
+            let Payload::UserContext(packet) = cmd.payload else {
+                panic!("wrong payload");
+            };
+            assert!(packet.admission.claim());
+            tokio::time::sleep_until(deadline.into()).await;
+            // The physical writer owns the state, so expiry cannot
+            // truthfully report a known unoffered context.
+            assert!(!packet.admission.expire_unwritten());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            drop(cmd.written);
+        };
+        let (result, ()) = tokio::join!(waiting, claim);
+        assert!(result.is_err());
+        assert!(stop.is_cancelled());
     }
 
     #[tokio::test]

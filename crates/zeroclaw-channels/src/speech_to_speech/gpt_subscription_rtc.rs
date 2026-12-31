@@ -413,13 +413,18 @@ impl SubscriptionPeer {
     /// Ordered control delivery is only a local SCTP write, not provider
     /// acceptance. The caller must correlate provider acknowledgement.
     pub async fn send_control(&mut self, body: String) -> Result<()> {
+        self.send_control_at(body, Instant::now() + CONTROL).await
+    }
+
+    /// A queued caller command cannot acquire a fresh transport budget.
+    pub(super) async fn send_control_at(&mut self, body: String, deadline: Instant) -> Result<()> {
         ensure!(
             !body.is_empty() && body.len() <= MAX_EVENT && !self.stop.is_cancelled(),
             "voice control denied"
         );
         guarded_write(
             &self.stop,
-            Instant::now() + CONTROL,
+            deadline.min(Instant::now() + CONTROL),
             self.data.send_text(body),
         )
         .await
@@ -663,6 +668,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(
+            peer.send_control_at(
+                r#"{"type":"expired.control"}"#.into(),
+                Instant::now() - Duration::from_millis(1),
+            )
+            .await
+            .is_err()
+        );
         peer.send_control(r#"{"type":"test.control"}"#.into())
             .await
             .unwrap();
