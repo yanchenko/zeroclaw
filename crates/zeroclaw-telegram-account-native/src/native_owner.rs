@@ -952,7 +952,7 @@ impl NativeOwner {
             }
             #[cfg(feature = "native-calls")]
             Decision::LiveText(slot, receipt, text) => {
-                if let Some(NativeInputRoute::Gemini(ingress)) =
+                if let Some(NativeInputRoute::Text(ingress)) =
                     self.voice.as_ref().and_then(VoiceTransport::input_route)
                 {
                     match ingress.offer(receipt, text) {

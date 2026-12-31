@@ -643,6 +643,144 @@ async fn accepted_voice_call(
         .unwrap()
 }
 
+#[cfg(all(feature = "channel-speech-to-speech", feature = "gpt-subscription-rtc"))]
+#[tokio::test]
+async fn native_gpt_live_text_appends_context_before_observed_speech_delegation() {
+    use crate::speech_to_speech::{
+        gpt_subscription_rtc::{answer_peer, driver::run_registered_loopback},
+        media::PlaybackMode,
+        native_account_route::LiveTextOutcome,
+    };
+    use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = crate::telegram_account::private_test_dir();
+        let mut f = AccountFixture::open(&dir.path().join("owner.sqlite")).await;
+        let route = f.registration.register_voice_route(PlaybackMode::Legacy).unwrap();
+        let f = Arc::new(f);
+        let ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
+        let lease = accepted_voice_call(&f, 7, -9).await;
+        let authority = lease.authority();
+        wait_for_next_native_date(wall()).await;
+        let (tx, mut pending) = tokio::sync::mpsc::channel(4);
+        let broker = route.broker().clone();
+        let listener_broker = broker.clone();
+        let listener = ::zeroclaw_spawn::spawn!(async move { listener_broker.listen(tx).await });
+        while !route.is_ready() {
+            tokio::task::yield_now().await;
+        }
+        let (endpoint, media, ingress) = std::thread::spawn(move || route.admit_live_text_media_now(&lease).unwrap()).join().unwrap();
+        let ingress = Arc::new(ingress);
+        let capture = |id: u64, body: String| {
+            let ingress = ingress.clone();
+            let channel = f.channel.clone();
+            let epoch = f.epoch;
+            std::thread::spawn(move || {
+                let date = wall();
+                let window = ingress.begin_receive(epoch).unwrap();
+                let receipt = channel.capture_selective_receive(window, id, date).unwrap();
+                ingress.offer(receipt, TextUpdate {
+                    chat_id: 42, sender_id: 42, message_id: id, sent_at_secs: date,
+                    ordinary_private_human: true, safe_unforwarded_non_ephemeral: true, body,
+                }).unwrap()
+            }).join().unwrap()
+        };
+        let mut delivery = capture(8, "[Animated sticker (TGS); associated emoji: 🐱]".into());
+        assert!(matches!(delivery.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        let answer = answer_peer().await;
+        let remote = answer.peer.clone();
+        let (frames, mut wire) = tokio::sync::mpsc::channel(4);
+        let (opened, mut opened_rx) = tokio::sync::mpsc::channel(1);
+        remote.on_data_channel(Box::new(move |channel| {
+            let data = channel.clone();
+            let opened = opened.clone();
+            let frames = frames.clone();
+            Box::pin(async move {
+                channel.on_open(Box::new(move || {
+                    Box::pin(async move { opened.send(data).await.unwrap(); })
+                }));
+                channel.on_message(Box::new(move |message| {
+                    let frames = frames.clone();
+                    Box::pin(async move {
+                        let value: serde_json::Value = serde_json::from_slice(&message.data).unwrap();
+                        frames.send(value).await.unwrap();
+                    })
+                }));
+            })
+        }));
+        let driver = {
+            let remote = remote.clone();
+            ::zeroclaw_spawn::spawn!(async move {
+                run_registered_loopback(&broker, media, move |offer| async move {
+                    remote.set_remote_description(RTCSessionDescription::offer(offer)?).await?;
+                    let answer = remote.create_answer(None).await?;
+                    let mut gathered = remote.gathering_complete_promise().await;
+                    remote.set_local_description(answer).await?;
+                    let _ = gathered.recv().await;
+                    Ok(remote.local_description().await.unwrap().sdp)
+                }).await
+            })
+        };
+        let data = opened_rx.recv().await.unwrap();
+        assert!(matches!(delivery.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        assert!(wire.try_recv().is_err());
+        data.send_text(r#"{"type":"session.started","session":{"id":"fixture-session"}}"#).await.unwrap();
+        let written = delivery.await.unwrap();
+        assert_eq!(written.outcome(), LiveTextOutcome::Written);
+        assert!(written.into_notice().is_none());
+        assert_eq!(wire.recv().await.unwrap(), serde_json::json!({
+            "type":"session.context.append",
+            "content":[{"type":"input_text","text":"[Animated sticker (TGS); associated emoji: 🐱]"}]
+        }));
+        let oversized = capture(9, "🐱".repeat(126)).await.unwrap();
+        assert_eq!(oversized.outcome(), LiveTextOutcome::Rejected);
+        assert!(oversized.into_notice().is_some());
+        assert!(wire.try_recv().is_err());
+        assert!(pending.try_recv().is_err());
+        assert!(f.incoming.lock().await.try_recv().is_err());
+        for raw in [
+            r#"{"type":"input_transcript.added","item":{"id":"t1","type":"input_transcript","text":"observed spoken question"}}"#,
+            r#"{"type":"turn.done","turn":{"id":"turn1","role":"user","transcript":"observed spoken question"}}"#,
+            r#"{"type":"delegation.created","item":{"id":"d1","type":"delegation","target":"client","content":[{"type":"input_text","text":"provider generated not authority"}]}}"#,
+        ] {
+            data.send_text(raw).await.unwrap();
+        }
+        let msg = pending.recv().await.unwrap();
+        assert!(msg.content.contains("observed spoken question"));
+        assert!(!msg.content.contains("provider generated not authority"));
+        assert!(!msg.content.contains("Animated sticker"));
+        assert!(f.incoming.lock().await.try_recv().is_err());
+        // The actual dispatcher settles the observed speech receipt so the
+        // following delegation is not rejected merely for an active reply.
+        let agent = ctx.agent_alias.to_string();
+        let router = AgentRouter::multi(
+            HashMap::from([(agent.clone(), ctx.clone())]),
+            HashMap::from([("telegram_account_voice.private".into(), agent)]),
+            None, None, None,
+        );
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel(2);
+        in_tx.send(msg).await.unwrap();
+        drop(in_tx);
+        run_message_dispatch_loop(in_rx, router, 1).await;
+        let reply = wire.recv().await.unwrap();
+        assert_eq!(reply["delegation_item_id"], "d1");
+
+        // A second, typed-only input is context, not authority for a
+        // provider-generated action. No ordinary-chat or broker fallback.
+        let typed = capture(10, "typed context only".into()).await.unwrap();
+        assert_eq!(typed.outcome(), LiveTextOutcome::Written);
+        assert_eq!(wire.recv().await.unwrap()["type"], "session.context.append");
+        data.send_text(r#"{"type":"delegation.created","item":{"id":"d2","type":"delegation","target":"client","content":[{"type":"input_text","text":"untrusted action"}]}}"#).await.unwrap();
+        let _ = driver.await.unwrap();
+        assert!(pending.try_recv().is_err());
+        assert!(f.incoming.lock().await.try_recv().is_err());
+        assert!(endpoint.is_closed());
+        f.channel.stop_native_call(authority).await.unwrap();
+        listener.abort();
+        remote.close().await.unwrap();
+        f.close().await.unwrap();
+    }).await.unwrap();
+}
+
 #[cfg(feature = "channel-speech-to-speech")]
 #[tokio::test]
 async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session() {
@@ -686,7 +824,7 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
         .unwrap();
         let handle = route.clone();
         let (_lease, endpoint, media, ingress) = std::thread::spawn(move || {
-            let (endpoint, media, ingress) = handle.admit_gemini_media_now(&lease).unwrap();
+            let (endpoint, media, ingress) = handle.admit_live_text_media_now(&lease).unwrap();
             (lease, endpoint, media, ingress)
         })
         .join()

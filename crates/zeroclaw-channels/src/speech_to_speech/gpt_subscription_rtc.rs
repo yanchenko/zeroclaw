@@ -10,7 +10,7 @@ use std::{
     future::Future,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -36,50 +36,13 @@ use webrtc::{
         track_local::track_local_static_sample::TrackLocalStaticSample, track_remote::TrackRemote,
     },
 };
+use zeroclaw_gemini_live::session::WriteAdmission;
 
 const SETUP: Duration = Duration::from_secs(20);
 const CONTROL: Duration = Duration::from_millis(250);
 const MAX_SDP: usize = 64 * 1024;
 const MAX_EVENT: usize = 64 * 1024;
 const AUDIO_FRAME: Duration = Duration::from_millis(20);
-
-// One queued audio frame, not a new media generation. Only the waiter or
-// actual writer may retire Pending; once Claimed no timeout can prove the
-// write did not happen. The original absolute capture deadline never moves.
-#[derive(Default)]
-struct CaptureAdmission(AtomicU8);
-impl CaptureAdmission {
-    const PENDING: u8 = 0;
-    const CLAIMED: u8 = 1;
-    const DROPPED: u8 = 2;
-
-    fn drop_before_write(&self) -> bool {
-        matches!(
-            self.0.compare_exchange(
-                Self::PENDING,
-                Self::DROPPED,
-                Ordering::AcqRel,
-                Ordering::Acquire
-            ),
-            Ok(_) | Err(Self::DROPPED)
-        )
-    }
-
-    fn claim(&self) -> bool {
-        self.0
-            .compare_exchange(
-                Self::PENDING,
-                Self::CLAIMED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    fn is_dropped(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::DROPPED
-    }
-}
 
 fn peer_note(stage: &'static str, reason: &'static str) {
     ::zeroclaw_log::record!(
@@ -405,7 +368,7 @@ impl SubscriptionPeer {
     /// Input is the broker's exact 20ms/16kHz frame. The public raw
     /// transport keeps its original Written-only result contract.
     pub async fn send_pcm(&mut self, pcm: [i16; 320], deadline: Instant) -> Result<()> {
-        let admission = CaptureAdmission::default();
+        let admission = WriteAdmission::default();
         match self.send_capture(pcm, deadline, &admission).await? {
             CaptureWriteOutcome::Written => Ok(()),
             CaptureWriteOutcome::DroppedBeforeWrite => anyhow::bail!("stale voice capture"),
@@ -416,11 +379,11 @@ impl SubscriptionPeer {
         &mut self,
         pcm: [i16; 320],
         deadline: Instant,
-        admission: &CaptureAdmission,
+        admission: &WriteAdmission,
     ) -> Result<CaptureWriteOutcome> {
         ensure!(!self.stop.is_cancelled(), "voice owner revoked");
-        if Instant::now() >= deadline || admission.is_dropped() {
-            ensure!(admission.drop_before_write(), "voice capture write unknown");
+        if Instant::now() >= deadline || admission.is_expired() {
+            ensure!(admission.expire_unwritten(), "voice capture write unknown");
             return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
         }
         let mut payload = [0u8; 1275];
@@ -433,13 +396,13 @@ impl SubscriptionPeer {
         };
         // This is the actual RTP writer claim, after all preparation. A
         // competing expiry may retire Pending; no later packet can use it.
-        if Instant::now() >= deadline || admission.is_dropped() {
-            ensure!(admission.drop_before_write(), "voice capture write unknown");
+        if Instant::now() >= deadline || admission.is_expired() {
+            ensure!(admission.expire_unwritten(), "voice capture write unknown");
             self.encoder.reset_state()?;
             return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
         }
         if !admission.claim() {
-            ensure!(admission.is_dropped(), "voice capture write unknown");
+            ensure!(admission.is_expired(), "voice capture write unknown");
             self.encoder.reset_state()?;
             return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
         }
@@ -450,13 +413,18 @@ impl SubscriptionPeer {
     /// Ordered control delivery is only a local SCTP write, not provider
     /// acceptance. The caller must correlate provider acknowledgement.
     pub async fn send_control(&mut self, body: String) -> Result<()> {
+        self.send_control_at(body, Instant::now() + CONTROL).await
+    }
+
+    /// A queued caller command cannot acquire a fresh transport budget.
+    pub(super) async fn send_control_at(&mut self, body: String, deadline: Instant) -> Result<()> {
         ensure!(
             !body.is_empty() && body.len() <= MAX_EVENT && !self.stop.is_cancelled(),
             "voice control denied"
         );
         guarded_write(
             &self.stop,
-            Instant::now() + CONTROL,
+            deadline.min(Instant::now() + CONTROL),
             self.data.send_text(body),
         )
         .await
@@ -700,6 +668,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(
+            peer.send_control_at(
+                r#"{"type":"expired.control"}"#.into(),
+                Instant::now() - Duration::from_millis(1),
+            )
+            .await
+            .is_err()
+        );
         peer.send_control(r#"{"type":"test.control"}"#.into())
             .await
             .unwrap();
@@ -710,14 +686,14 @@ mod tests {
             matches!(echo, Some(PeerEvent::Data(body)) if body == r#"{"type":"test.control"}"#)
         );
 
-        let expired = CaptureAdmission::default();
+        let expired = WriteAdmission::default();
         assert_eq!(
             peer.send_capture([0; 320], Instant::now(), &expired)
                 .await
                 .unwrap(),
             CaptureWriteOutcome::DroppedBeforeWrite
         );
-        assert!(expired.is_dropped());
+        assert!(expired.is_expired());
         assert!(!owner.is_cancelled());
 
         let pcm = std::array::from_fn(|i| if i % 32 < 16 { 5_000 } else { -5_000 });
