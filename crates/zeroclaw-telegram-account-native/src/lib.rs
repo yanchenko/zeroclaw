@@ -61,8 +61,8 @@ mod test_support {
     use zeroclaw_channels::{
         orchestrator::NativeAccountRegistration,
         telegram_account::{
-            AccountChannelOptions, AccountEnrollment, NativeIdentityEpoch, OutboundText,
-            TelegramAccountChannel, VerifiedIdentity,
+            AccountEnrollment, NativeIdentityEpoch, OutboundText, TelegramAccountChannel,
+            VerifiedIdentity,
         },
     };
 
@@ -86,63 +86,71 @@ mod test_support {
         pub epoch: NativeIdentityEpoch,
         pub outbound: mpsc::Receiver<OutboundText>,
         _registration: NativeAccountRegistration,
+        pub live_tts: Option<zeroclaw_config::live::LiveConfig>,
         _dir: tempfile::TempDir,
     }
     impl Actor {
         pub async fn open() -> Self {
-            Self::open_with_options(AccountChannelOptions::default()).await
+            Self::open_with_media(None, None, zeroclaw_config::schema::StreamMode::Off).await
         }
-        pub async fn open_with_photos(photos: bool) -> Self {
-            Self::open_with_options(AccountChannelOptions {
-                photos,
-                ..Default::default()
-            })
-            .await
-        }
-        pub async fn open_with_options(options: AccountChannelOptions) -> Self {
-            Self::open_with_media(options, None, None).await
-        }
-        pub async fn open_with_documents(enabled: bool, permission: Option<bool>) -> Self {
-            Self::open_with_media(
-                AccountChannelOptions {
-                    outbound_documents: enabled,
-                    ..Default::default()
-                },
-                permission,
-                None,
-            )
-            .await
+        pub async fn open_with_documents(permission: Option<bool>) -> Self {
+            Self::open_with_media(permission, None, zeroclaw_config::schema::StreamMode::Off).await
         }
         pub async fn open_with_voice_config(config: &zeroclaw_config::schema::Config) -> Self {
-            Self::open_with_media(
-                AccountChannelOptions {
-                    outbound_voice_notes: true,
-                    ..Default::default()
-                },
-                None,
-                Some(config),
-            )
-            .await
+            Self::open_with_media(None, Some(config), zeroclaw_config::schema::StreamMode::Off)
+                .await
+        }
+        pub async fn open_with_stream_mode(
+            stream_mode: zeroclaw_config::schema::StreamMode,
+        ) -> Self {
+            Self::open_with_media(None, None, stream_mode).await
         }
         async fn open_with_media(
-            options: AccountChannelOptions,
             permission: Option<bool>,
             voice_config: Option<&zeroclaw_config::schema::Config>,
+            stream_mode: zeroclaw_config::schema::StreamMode,
         ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-            let (channel, outbound) = TelegramAccountChannel::open_with_options(
+            let live_tts = voice_config.map(|config| {
+                let mut config = config.clone();
+                config
+                    .agents
+                    .get_mut("agent")
+                    .unwrap()
+                    .channels
+                    .push("telegram_account.private".into());
+                config.channels.telegram_account.insert(
+                    "private".into(),
+                    zeroclaw_config::schema::TelegramAccountConfig {
+                        enabled: true,
+                        account_generation: ENROLLMENT.account_generation,
+                        self_id: ENROLLMENT.self_id,
+                        owner_id: ENROLLMENT.owner_id,
+                        owner_chat_id: ENROLLMENT.owner_chat_id,
+                        api_id: 1,
+                        native_library: dir
+                            .path()
+                            .join("native-fixture")
+                            .to_string_lossy()
+                            .into_owned(),
+                        state_directory: dir.path().to_string_lossy().into_owned(),
+                        web_vault: Some(
+                            zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT.into(),
+                        ),
+                        ..Default::default()
+                    },
+                );
+                zeroclaw_config::live::LiveConfig::new(config)
+            });
+            let (channel, outbound) = TelegramAccountChannel::open_with_tts_and_stream_mode(
                 "private".into(),
                 ENROLLMENT,
                 dir.path().join("receipts.sqlite"),
-                options,
-                voice_config.and_then(|config| {
-                    zeroclaw_channels::telegram_account::configured_voice_tts(
-                        config,
-                        "agent",
-                        options.outbound_voice_notes,
-                    )
-                }),
+                live_tts
+                    .as_ref()
+                    .map(|live| ("agent".to_owned(), live.handle())),
+                stream_mode,
             )
             .await
             .unwrap();
@@ -186,6 +194,7 @@ mod test_support {
                 epoch,
                 outbound,
                 _registration: registration,
+                live_tts,
                 _dir: dir,
             }
         }

@@ -633,12 +633,8 @@ mod tests {
 
     #[tokio::test]
     async fn native_draft_mutations_require_confirmed_server_id_and_current_properties() {
-        use zeroclaw_channels::telegram_account::AccountChannelOptions;
-        let mut actor = Actor::open_with_options(AccountChannelOptions {
-            partial_streaming: true,
-            ..Default::default()
-        })
-        .await;
+        let mut actor =
+            Actor::open_with_stream_mode(zeroclaw_config::schema::StreamMode::Partial).await;
         let (msg, listener) = actor.bound_text().await;
         let channel = actor.channel.clone();
         let epoch = actor.epoch;
@@ -1064,7 +1060,7 @@ mod tests {
     #[tokio::test]
     async fn owner_document_requires_current_permission_and_uses_one_owned_snapshot() {
         use zeroclaw_api::{
-            channel::ConversationCapabilityReadiness::{Available, Blocked, Unknown, Unsupported},
+            channel::ConversationCapabilityReadiness::{Available, Blocked, Unknown},
             media::MediaAttachment,
         };
         let document = MediaAttachment {
@@ -1073,14 +1069,13 @@ mod tests {
             mime_type: Some("application/pdf".into()),
             marker: None,
         };
-        for (deliver, enabled, permission, expected) in [
-            (false, false, Some(true), Unsupported),
-            (false, true, None, Unknown),
-            (false, true, Some(false), Blocked),
-            (false, true, Some(true), Available),
-            (true, true, Some(true), Available),
+        for (deliver, permission, expected) in [
+            (false, None, Unknown),
+            (false, Some(false), Blocked),
+            (false, Some(true), Available),
+            (true, Some(true), Available),
         ] {
-            let mut actor = Actor::open_with_documents(enabled, permission).await;
+            let mut actor = Actor::open_with_documents(permission).await;
             let (msg, listener) = actor.bound_text().await;
             assert_eq!(
                 actor
@@ -1215,7 +1210,7 @@ mod tests {
     #[tokio::test]
     async fn revoked_document_permission_before_handoff_rejects_without_sealing_text_host() {
         use zeroclaw_api::media::MediaAttachment;
-        let mut actor = Actor::open_with_documents(true, Some(true)).await;
+        let mut actor = Actor::open_with_documents(Some(true)).await;
         let (msg, listener) = actor.bound_text().await;
         let response = ChannelSend::reply_to(&msg, "report")
             .with_attachments(vec![MediaAttachment {
@@ -1280,7 +1275,7 @@ mod tests {
     #[tokio::test]
     async fn document_permission_loss_after_handoff_cannot_be_reauthorized() {
         use zeroclaw_api::media::MediaAttachment;
-        let mut actor = Actor::open_with_documents(true, Some(true)).await;
+        let mut actor = Actor::open_with_documents(Some(true)).await;
         let (msg, listener) = actor.bound_text().await;
         let response = ChannelSend::reply_to(&msg, "report")
             .with_attachments(vec![MediaAttachment {
@@ -1395,15 +1390,16 @@ mod tests {
                     },
                 },
             );
+            let mut disabled = config.clone();
+            disabled.tts.enabled = false;
             assert!(
-                zeroclaw_channels::telegram_account::configured_voice_tts(&config, "agent", false)
+                zeroclaw_channels::telegram_account::configured_voice_tts(&disabled, "agent")
                     .is_none()
             );
             assert!(
                 zeroclaw_channels::telegram_account::configured_voice_tts(
                     &config,
-                    "different-agent",
-                    true
+                    "different-agent"
                 )
                 .is_none()
             );
@@ -1518,6 +1514,190 @@ mod tests {
             }
             assert!(actor.channel.send_final(&reply).await.is_err());
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            actor.channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_voice_uses_current_owner_tts_and_retires_stale_native_handoff() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, OpenAITtsProviderConfig, TtsProviderConfig,
+        };
+        const AUDIO: &[u8] = include_bytes!("../../zeroclaw-channels/src/testdata/voice_note.ogg");
+        const SPEECH: &str =
+            "This verified owner reply is long enough for the configured speech provider.";
+        for mode in ["disabled", "rebind", "during_synthesis", "before_native"] {
+            let server = MockServer::start().await;
+            for provider in ["old", "new"] {
+                let mut response = ResponseTemplate::new(200).set_body_bytes(AUDIO.to_vec());
+                if provider == "old" && mode == "during_synthesis" {
+                    response = response.set_delay(Duration::from_secs(4));
+                }
+                Mock::given(method("POST"))
+                    .and(path(format!("/{provider}")))
+                    .respond_with(response)
+                    .mount(&server)
+                    .await;
+            }
+            let mut config = Config::default();
+            config.tts.enabled = true;
+            config.agents.insert(
+                "agent".into(),
+                AliasedAgentConfig {
+                    tts_provider: "openai.old".into(),
+                    ..Default::default()
+                },
+            );
+            for provider in ["old", "new"] {
+                config.providers.tts.openai.insert(
+                    provider.into(),
+                    OpenAITtsProviderConfig {
+                        base: TtsProviderConfig {
+                            api_key: Some("fixture-key".into()),
+                            model: Some("fixture-model".into()),
+                            uri: Some(format!("{}/{provider}", server.uri())),
+                            response_format: Some("opus".into()),
+                            ..Default::default()
+                        },
+                    },
+                );
+            }
+            let mut actor = Actor::open_with_voice_config(&config).await;
+            let (msg, listener) = actor.bound_text().await;
+            actor
+                .channel
+                .update_native_voice_permissions(actor.epoch, Some(true), Some(false))
+                .await
+                .unwrap();
+            let live = actor.live_tts.as_ref().unwrap();
+            let changed = |disable: bool| {
+                let mut next = live.handle().snapshot();
+                if disable {
+                    next.tts.enabled = false;
+                } else {
+                    next.agents.get_mut("agent").unwrap().tts_provider = "openai.new".into();
+                }
+                live.publish(live.next_revision().unwrap(), next).unwrap();
+            };
+            if mode == "disabled" || mode == "rebind" {
+                changed(mode == "disabled");
+            }
+            let channel = actor.channel.clone();
+            let reply = ChannelSend::reply_to(&msg, SPEECH).force_voice();
+            let task = tokio::spawn(async move { channel.send_final(&reply).await });
+            if mode == "disabled" {
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(2), task)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .is_err()
+                );
+                assert!(server.received_requests().await.unwrap().is_empty());
+                // No TTS request/reservation was made, so ordinary text on
+                // the original exact receipt remains possible.
+                let text = ChannelSend::reply_to(&msg, "ordinary");
+                let (sent, ()) = tokio::join!(actor.channel.send_final(&text), async {
+                    let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let claim = actor
+                        .channel
+                        .claim_outbound_for(actor.epoch, offer)
+                        .await
+                        .unwrap();
+                    assert!(claim.media_kind().is_none());
+                    actor
+                        .channel
+                        .validate_native_claim(actor.epoch, &claim)
+                        .await
+                        .unwrap();
+                    claim.begin_native_handoff().unwrap();
+                    actor
+                        .channel
+                        .complete_native_claim(actor.epoch, claim, SubmissionOutcome::Delivered)
+                        .await
+                        .unwrap();
+                });
+                sent.unwrap();
+            } else if mode == "during_synthesis" {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while server.received_requests().await.unwrap().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                changed(false);
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(2), task)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .is_err()
+                );
+                assert!(actor.outbound.try_recv().is_err());
+            } else {
+                let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let claim = actor
+                    .channel
+                    .claim_outbound_for(actor.epoch, offer)
+                    .await
+                    .unwrap();
+                assert_eq!(claim.media_kind(), Some(OutboundMediaKind::VoiceNote));
+                actor
+                    .channel
+                    .validate_native_claim(actor.epoch, &claim)
+                    .await
+                    .unwrap();
+                if mode == "before_native" {
+                    changed(true);
+                    assert!(claim.begin_native_handoff().is_err());
+                    assert_eq!(
+                        actor
+                            .channel
+                            .complete_native_claim(actor.epoch, claim, SubmissionOutcome::Rejected)
+                            .await
+                            .unwrap(),
+                        SubmissionOutcome::Rejected
+                    );
+                    assert!(task.await.unwrap().is_err());
+                    assert!(!actor.channel.native_transport_is_sealed());
+                } else {
+                    claim.begin_native_handoff().unwrap();
+                    actor
+                        .channel
+                        .complete_native_claim(actor.epoch, claim, SubmissionOutcome::Delivered)
+                        .await
+                        .unwrap();
+                    task.await.unwrap().unwrap();
+                }
+            }
+            let paths: Vec<_> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .map(|request| request.url.path().to_owned())
+                .collect();
+            assert_eq!(
+                paths,
+                match mode {
+                    "disabled" => vec![],
+                    "rebind" => vec!["/new".to_string()],
+                    _ => vec!["/old".to_string()],
+                }
+            );
+            assert!(actor.outbound.try_recv().is_err());
             actor.channel.close().await.unwrap();
             listener.await.unwrap().unwrap();
         }

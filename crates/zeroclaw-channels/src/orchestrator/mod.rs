@@ -17653,7 +17653,7 @@ pub struct NativeAccountRegistration {
 struct NativeAccountRegistration;
 
 #[cfg(any(test, feature = "channel-telegram-account"))]
-fn validate_native_account_owner(
+pub(crate) fn validate_native_account_owner(
     config: &Config,
     enabled: &[String],
     key: &str,
@@ -20611,7 +20611,7 @@ pub async fn doctor_channels(config: Config) -> Result<()> {
     Ok(())
 }
 
-fn enabled_agent_aliases(config: &Config) -> Vec<String> {
+pub(crate) fn enabled_agent_aliases(config: &Config) -> Vec<String> {
     let mut aliases: Vec<String> = config
         .agents
         .iter()

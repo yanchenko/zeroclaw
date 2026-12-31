@@ -1217,7 +1217,7 @@ mod tests {
 
     #[tokio::test]
     async fn photo_projection_captures_only_enrolled_owner_and_bounded_static_variant() {
-        let actor = Actor::open_with_photos(true).await;
+        let actor = Actor::open().await;
         let channel = actor.channel.clone();
         let epoch = actor.epoch;
         let (receipt,descriptor,caption)=std::thread::spawn(move || {
@@ -1266,13 +1266,7 @@ mod tests {
     #[tokio::test]
     async fn audio_projection_only_captures_ordinary_owner_voice_or_audio_metadata() {
         use zeroclaw_api::channel::Channel;
-        use zeroclaw_channels::telegram_account::AccountChannelOptions;
-        let actor = Actor::open_with_options(AccountChannelOptions {
-            voice_notes: true,
-            audio_files: true,
-            ..Default::default()
-        })
-        .await;
+        let actor = Actor::open().await;
         let channel = actor.channel.clone();
         let epoch = actor.epoch;
         std::thread::spawn(move || {
@@ -1328,12 +1322,7 @@ mod tests {
     #[tokio::test]
     async fn document_projection_checks_owner_before_body_and_never_uses_filename() {
         use zeroclaw_api::channel::Channel;
-        use zeroclaw_channels::telegram_account::AccountChannelOptions;
-        let actor = Actor::open_with_options(AccountChannelOptions {
-            documents: true,
-            ..Default::default()
-        })
-        .await;
+        let actor = Actor::open().await;
         let channel = actor.channel.clone();
         let epoch = actor.epoch;
         let (receipt, descriptor, caption) = std::thread::spawn(move || {

@@ -875,7 +875,7 @@ impl NativeOwner {
             );
             self.voice_permission = batch.voice_permission;
             // Optional evidence is never a basic text startup dependency.
-            if self.channel.outbound_voice_notes_enabled()
+            if self.channel.tracks_voice_note_permission()
                 && let Some(deadline) = Instant::now().checked_add(IDENTITY_TIMEOUT)
                 && let Ok(pending) = self.native.send(
                     self.client,

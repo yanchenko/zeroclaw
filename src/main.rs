@@ -11852,9 +11852,9 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                             #[cfg(feature = "channel-telegram-account-web")]
                             if managed_channel_candidate {
                                 let config = authority.snapshot_config();
-                                match telegram_onboarding.claim(&config, cancel.clone()).await {
+                                let live = authority.live_handle();
+                                match telegram_onboarding.claim(&config, live.clone(), cancel.clone()).await {
                                     Ok(Some(managed)) => {
-                                        let live = authority.live_handle();
                                         // Keep generation cancellation distinct
                                         // from the native child token. A failed
                                         // native transport must not stop other
