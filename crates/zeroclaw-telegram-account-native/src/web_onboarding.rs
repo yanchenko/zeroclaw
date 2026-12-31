@@ -618,7 +618,7 @@ fn voice_summary_route(config: &Config, agent: &str) -> Option<VoiceSummaryRoute
 }
 
 #[cfg(feature = "native-calls")]
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct SummaryConsentStatus {
     enabled: bool,
     available: bool,
