@@ -1005,6 +1005,13 @@ function isDirectChannelSetting(path: string): boolean {
   return rest.length > 0 && !rest.includes(".");
 }
 
+/** The enrollment flow manages Telegram account identity; Connection exposes setup paths. */
+function configFormEntries(entries: ListResponseEntry[], prefix: string): ListResponseEntry[] {
+  if (!prefix.startsWith("channels.telegram_account.")) return entries;
+  const connectionPaths = new Set(["native_library", "state_directory", "web_vault"].map((field) => `${prefix}.${field}`));
+  return entries.filter((entry) => entry.tab !== "Connection" || connectionPaths.has(entry.path));
+}
+
 /**
  * Build `SectionTabSpec[]` from the `tab` field on wire entries.
  *
@@ -1093,7 +1100,7 @@ function WireTabForm({
   if (!entries) return null; // loading
 
   const ctx = { reloadKey, title, onSaved, drifted: drift };
-  const tabs = wireTabSpecs(entries, prefix, ctx);
+  const tabs = wireTabSpecs(configFormEntries(entries, prefix), prefix, ctx);
 
   if (tabs || extraTabs) {
     const all = [...(tabs ?? []), ...(extraTabs ?? [])];

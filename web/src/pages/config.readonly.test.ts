@@ -43,8 +43,9 @@ function section(key: string, shape: "typed_family_map" | "one_tier_alias_map") 
 }
 
 const MAP_KEYS: Record<string, string[]> = {
-  channels: ["telegram"],
+  channels: ["telegram", "telegram_account"],
   "channels.telegram": ["main"],
+  "channels.telegram_account": ["personal"],
   agents: ["default"],
 };
 
@@ -70,7 +71,10 @@ function respond(path: string, method: string): Response {
       return json(200, {
         section: "channels",
         help: "",
-        items: [{ key: "telegram", label: "Telegram", badge: "configured" }],
+        items: [
+          { key: "telegram", label: "Telegram", badge: "configured" },
+          { key: "telegram_account", label: "Telegram Account", badge: "configured" },
+        ],
       });
     case "/api/config/sections/agents":
       return json(200, {
@@ -82,8 +86,28 @@ function respond(path: string, method: string): Response {
       const mapPath = url.searchParams.get("path") ?? "";
       return json(200, { path: mapPath, keys: MAP_KEYS[mapPath] ?? [] });
     }
-    case "/api/config/list":
+    case "/api/config/list": {
+      const prefix = url.searchParams.get("prefix");
+      if (prefix === "channels.telegram_account.personal") {
+        return json(200, {
+          entries: [
+            ...Object.entries({
+              account_generation: "1820981033123", api_id: "98765", owner_chat_id: "42", owner_id: "42", self_id: "11",
+            }).map(([name, value]) => ({
+              path: `${prefix}.${name}`, category: "channels", kind: "integer",
+              type_hint: name === "api_id" ? "i32" : "u64", value, populated: true, is_secret: false, tab: "Connection",
+            })),
+            ...Object.entries({
+              native_library: "/trusted/libtdjson.dylib", state_directory: "/private/telegram", web_vault: "local",
+            }).map(([name, value]) => ({
+              path: `${prefix}.${name}`, category: "channels", kind: "string",
+              type_hint: name === "web_vault" ? "Option<String>" : "String", value, populated: true, is_secret: false, tab: "Connection",
+            })),
+          ],
+        });
+      }
       return json(200, { entries: [] });
+    }
     case "/api/config/drift":
       return json(200, { drifted: [] });
     default:
@@ -100,6 +124,7 @@ globalThis.fetch = async (input, init) => {
 
 const auth = await import("../lib/auth.ts");
 const { default: Config } = await import("./Config.tsx");
+const { ConfigDraftProvider } = await import("../lib/draftStore.tsx");
 const { MemoryRouter, Route, Routes, useLocation } = await import("react-router-dom");
 
 let here = "";
@@ -126,11 +151,15 @@ async function mountAt(path: string): Promise<ReactTestInstance> {
         { initialEntries: [path] },
         createElement(Where),
         createElement(
-          Routes,
+          ConfigDraftProvider,
           null,
-          createElement(Route, { path: "/config/:section", element: createElement(Config) }),
-          createElement(Route, { path: "/config/:section/:type", element: createElement(Config) }),
-          createElement(Route, { path: "/config/:section/:type/:alias", element: createElement(Config) }),
+          createElement(
+            Routes,
+            null,
+            createElement(Route, { path: "/config/:section", element: createElement(Config) }),
+            createElement(Route, { path: "/config/:section/:type", element: createElement(Config) }),
+            createElement(Route, { path: "/config/:section/:type/:alias", element: createElement(Config) }),
+          ),
         ),
       ),
     );
@@ -177,7 +206,7 @@ async function addAlias(root: ReactTestInstance, alias: string): Promise<void> {
   await settle();
 }
 
-const writes = () => sent.filter((request) => request.method !== "GET");
+const writes = () => sent.filter((request) => request.method !== "GET" && request.method !== "OPTIONS");
 
 beforeEach(() => {
   sent = [];
@@ -215,6 +244,15 @@ test("a read-only account opens an existing channel from the overview without a 
   assert.deepEqual(writes(), []);
   assert.equal(textOf(renderer!.root).includes(REFUSAL), false);
   assert.equal(here, "/config/channels/telegram/main");
+});
+
+test("Telegram Account Connection offers its configuration paths", async () => {
+  const prefix = "channels.telegram_account.personal";
+  const root = await mountAt("/config/channels/telegram_account/personal?tab=connection");
+  const panel = root.findByProps({ role: "tabpanel" });
+  const fields = panel.findAllByType("label").map((label) => label.props.htmlFor).filter((path) => typeof path === "string" && path.startsWith(`${prefix}.`));
+  assert.deepEqual(fields.sort(), ["native_library", "state_directory", "web_vault"].map((field) => `${prefix}.${field}`));
+  assert.deepEqual(writes(), []);
 });
 
 test("a read-only account opens an existing agent (one-tier alias) without a write", async () => {
