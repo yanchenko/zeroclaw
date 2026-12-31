@@ -2710,6 +2710,90 @@ mod tests {
     }
 
     #[test]
+    fn scoped_archive_reuses_plain_and_rich_normalized_events_without_ephemerals() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        install_writer(tmp.path(), 100);
+        let path = tmp.path().join("selected.jsonl");
+        let route =
+            crate::archive::ArchiveRoute::open(&path, 128 * 1024, |value| Some(value.clone()))
+                .unwrap();
+        let mut plain = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        plain.attributes = serde_json::json!({"archive_route_id":route.id(),"data":"plain"});
+        plain.ephemeral_attributes = serde_json::json!({"pair_code":"never-retain-ephemeral"});
+        let plain_id = plain.id.clone();
+        record_event(plain);
+        let mut rich = LogEvent::new(Severity::Info, "test", EventCategory::Tool);
+        rich.attributes = serde_json::json!({"archive_route_id":route.id()});
+        let rich_id = rich.id.clone();
+        let payload = ToolLogPayload::capture(
+            "example",
+            "example",
+            || serde_json::json!({"input":"normalized-rich"}),
+        );
+        record_tool_event(rich, payload);
+        let mut huge = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        huge.attributes =
+            serde_json::json!({"archive_route_id":route.id(),"data":"x".repeat(20 * 1024)});
+        let huge_id = huge.id.clone();
+        record_event(huge);
+        let unrelated = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        let unrelated_id = unrelated.id.clone();
+        record_event(unrelated);
+        let retired = route.id().to_owned();
+        let drain = route.finish(false);
+        assert!(drain.wait(Duration::from_secs(5)));
+        let mut late = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        late.attributes = serde_json::json!({"archive_route_id":retired});
+        let late_id = late.id.clone();
+        record_event(late);
+
+        let reopened =
+            crate::archive::ArchiveRoute::open(&path, 128 * 1024, |value| Some(value.clone()))
+                .unwrap();
+        let mut next = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        next.attributes = serde_json::json!({"archive_route_id":reopened.id()});
+        let next_id = next.id.clone();
+        record_event(next);
+        assert!(reopened.finish(true).wait(Duration::from_secs(5)));
+        flush_for_test().unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        let rows: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let ids: Vec<_> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        assert_eq!(ids, [plain_id.as_str(), rich_id.as_str(), next_id.as_str()]);
+        assert!(
+            !ids.contains(&unrelated_id.as_str())
+                && !ids.contains(&late_id.as_str())
+                && !ids.contains(&huge_id.as_str())
+        );
+        assert!(!text.contains("never-retain-ephemeral"));
+        assert_eq!(
+            rows.iter().find(|row| row["id"] == rich_id).unwrap()["attributes"]["input"],
+            "normalized-rich"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row["archive_status"] == "segment_closed"
+                    && row["dropped"].as_u64().unwrap_or(0) >= 1)
+        );
+        assert!(rows.iter().any(
+            |row| row["archive_status"] == "segment_closed" && row["terminal_observed"] == true
+        ));
+        let global: Vec<Value> = fs::read_to_string(tmp.path().join("state").join(LOG_FILE))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for id in [plain_id, rich_id, huge_id, unrelated_id, late_id, next_id] {
+            assert_eq!(global.iter().filter(|row| row["id"] == id).count(), 1);
+        }
+    }
+
+    #[test]
     fn flush_without_writer_is_noop() {
         let _guard = WRITER_TEST_LOCK.lock();
         shutdown_current_writer(SHUTDOWN_WARN_AFTER);

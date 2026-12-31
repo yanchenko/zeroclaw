@@ -23643,6 +23643,8 @@ mod tests {
             path: "/sop/deploy".into(),
         }];
         harness.config.sop.max_queued_runs = 2;
+        harness.config.sop.retained_trace_sops = vec!["cron-sop".into()];
+        zeroclaw_log::try_install_capture_subscriber();
         harness.config.gateway.require_pairing = false;
         harness.config.gateway.webhook_secret = Some("test-secret".into());
         let binding = zeroclaw_runtime::sop::queue::webhook_authority_hash("test-secret");
@@ -23694,6 +23696,45 @@ mod tests {
             .unwrap();
         assert_eq!(audited.status, SopRunStatus::Completed);
         assert_eq!(audited.step_results.len(), 1);
+        let path = harness
+            ._tmp
+            .path()
+            .join("trace")
+            .join(format!("{}.jsonl", receipt.run_id));
+        let archived = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&path)
+                    && text.contains("segment_closed")
+                {
+                    break text;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("real headless step archive closes");
+        let rows: Vec<serde_json::Value> = archived
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let request = rows
+            .iter()
+            .find(|row| row["message"] == "llm_request")
+            .expect("real provider call is retained");
+        assert_eq!(request["zeroclaw"]["sop_run_id"], receipt.run_id);
+        assert_eq!(request["attributes"]["sop_step"], "1");
+        let attempt = request["attributes"]["sop_attempt_id"].as_str().unwrap();
+        assert!(!attempt.is_empty());
+        let reply = rows
+            .iter()
+            .find(|row| row["message"] == "llm_response")
+            .expect("real provider result is retained");
+        assert_eq!(reply["attributes"]["sop_attempt_id"], attempt);
+        assert!(reply["attributes"].get("raw_response").is_none());
+        assert!(request["attributes"].get("request_messages").is_none());
+        assert!(rows.iter().any(
+            |row| row["archive_status"] == "segment_closed" && row["terminal_observed"] == true
+        ));
         run_sop_maintenance_tick(
             &harness.config,
             &harness.engine,

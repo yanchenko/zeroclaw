@@ -1067,6 +1067,55 @@ mod tests {
         PersistedRun::new(r, last_progress.to_string(), SopTriggerSource::Manual)
     }
 
+    #[test]
+    fn trace_archive_retention_follows_actual_durable_run_pruning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteRunStore::open(&tmp.path().join("runs.db")).unwrap();
+        let dir = store.diagnostic_archive_dir().unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for (id, time) in [
+            ("run-old", "2026-01-01T00:00:00Z"),
+            ("run-new", "2026-02-01T00:00:00Z"),
+        ] {
+            let active = run(id, SopRunStatus::Running, time);
+            store.save_run(&active).unwrap();
+            let mut terminal = run(id, SopRunStatus::Completed, time);
+            terminal.revision = 1;
+            store.finish_run(id, &terminal).unwrap();
+            let file = dir.join(format!("{id}.jsonl"));
+            let route = zeroclaw_log::archive::ArchiveRoute::open(&file, 128 * 1024, |value| {
+                Some(value.clone())
+            })
+            .unwrap();
+            assert!(route.finish(true).wait(std::time::Duration::from_secs(5)));
+        }
+        let active = run("run-active", SopRunStatus::Running, "2026-03-01T00:00:00Z");
+        store.save_run(&active).unwrap();
+        let active_file = dir.join("run-active.jsonl");
+        let route = zeroclaw_log::archive::ArchiveRoute::open(&active_file, 128 * 1024, |value| {
+            Some(value.clone())
+        })
+        .unwrap();
+        assert!(route.finish(false).wait(std::time::Duration::from_secs(5)));
+        assert_eq!(
+            store
+                .prune(&RetentionPolicy {
+                    max_terminal: 1,
+                    keep_secs: None
+                })
+                .unwrap(),
+            1
+        );
+        assert!(!dir.join("run-old.jsonl").exists());
+        assert!(dir.join("run-new.jsonl").exists());
+        assert!(active_file.exists());
+    }
+
     fn ev(run_id: &str, kind: &str) -> SopEventRecord {
         SopEventRecord {
             run_id: run_id.to_string(),
