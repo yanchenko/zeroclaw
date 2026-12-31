@@ -487,7 +487,7 @@ impl LiveNoticeKind {
     fn text(self) -> String {
         let key = match self {
             Self::Unsupported => "channel-telegram-account-live-input-unsupported",
-            Self::UnsupportedMedia => return "Your attachment was not sent to the live model: this voice session does not support that attachment.".to_owned(),
+            Self::UnsupportedMedia => "channel-telegram-account-live-input-unsupported-media",
             Self::NotOffered => "channel-telegram-account-live-input-not-offered",
             Self::Unknown => "channel-telegram-account-live-input-delivery-unknown",
         };
