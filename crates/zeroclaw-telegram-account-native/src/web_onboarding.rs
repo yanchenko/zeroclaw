@@ -2196,6 +2196,91 @@ mod tests {
         channel.close().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn managed_native_host_derives_selected_tts_and_stays_chat_gated() {
+        use zeroclaw_api::channel::Channel;
+        use zeroclaw_config::schema::{OpenAITtsProviderConfig, TtsProviderConfig};
+        let (_dir, mut config) = fixture();
+        config.tts.enabled = true;
+        config.providers.tts.openai.insert(
+            "fixture".into(),
+            OpenAITtsProviderConfig {
+                base: TtsProviderConfig {
+                    api_key: Some("fixture-key".into()),
+                    model: Some("fixture-model".into()),
+                    uri: Some("http://127.0.0.1:1/v1/audio/speech".into()),
+                    response_format: Some("opus".into()),
+                    ..Default::default()
+                },
+            },
+        );
+        config.agents.get_mut("agent").unwrap().tts_provider = "openai.fixture".into();
+        let (mut draft, _tx) = draft(&config);
+        let record = draft.record.take().unwrap();
+        let scope = record.scope.clone();
+        let vault = Vault::open(
+            config_dir(&config).unwrap(),
+            &scope.state_directory,
+            &scope.alias,
+        )
+        .unwrap();
+        vault.write(&record).unwrap();
+        let config = committed_config(&config, &scope);
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let controller = WebAccountController::default();
+        let managed = controller
+            .claim(&config, CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        let channel = managed.host.test_channel();
+        assert!(channel.outbound_voice_notes_enabled());
+        assert_eq!(
+            channel.final_reply_attachment_max_bytes(),
+            Some(2 * 1024 * 1024)
+        );
+        channel
+            .bind_owner_route(scope.agent.clone(), "history".into())
+            .await
+            .unwrap();
+        let ticket = channel.begin_authorization().await.unwrap();
+        let epoch = channel
+            .verify_native_identity(
+                ticket,
+                zeroclaw_channels::telegram_account::VerifiedIdentity {
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    ordinary_private: true,
+                },
+            )
+            .await
+            .unwrap();
+        controller.restore_consent(&live.handle()).await.unwrap();
+        let worker = channel.clone();
+        assert!(
+            std::thread::spawn(move || worker.begin_selective_receive_for(epoch).map(|_| ()))
+                .join()
+                .unwrap()
+                .is_err()
+        );
+        assert!(channel.begin_native_call_observation(epoch).await.is_err());
+        controller
+            .set_chat(&config, "shared-operator", true)
+            .await
+            .unwrap();
+        let worker = channel.clone();
+        assert!(
+            std::thread::spawn(move || worker.begin_selective_receive_for(epoch).map(|_| ()))
+                .join()
+                .unwrap()
+                .is_ok()
+        );
+        assert!(channel.begin_native_call_observation(epoch).await.is_err());
+        drop(managed);
+        channel.close().await.unwrap();
+    }
+
     fn fixture() -> (tempfile::TempDir, Config) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();

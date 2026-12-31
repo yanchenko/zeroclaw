@@ -763,6 +763,25 @@ mod tests {
                 .voice_grant
                 .is_none()
         );
+        // Old development Chat markers never authorize the expanded
+        // supported-private-content consent, with or without capability fields.
+        for has_flags in [false, true] {
+            let mut old = serde_json::to_value(&record).unwrap();
+            old["chat_allowed"] = true.into();
+            old["grant_nonce"] = "0123456789abcdef0123456789abcdef".into();
+            if has_flags {
+                old["scope"]["capabilities"] = serde_json::json!({"photos":false});
+            } else {
+                old["scope"].as_object_mut().unwrap().remove("capabilities");
+            }
+            vault
+                .write_bytes(&serde_json::to_vec(&old).unwrap())
+                .unwrap();
+            atomic_private_write(&root, "chat-grant", b"0123456789abcdef0123456789abcdef").unwrap();
+            let old_record = vault.read().unwrap();
+            assert_eq!(old_record.database_key.as_slice(), key.as_slice());
+            assert!(!vault.remembered(&old_record));
+        }
         vault.remember(&mut record).unwrap();
         let encrypted = fs::read_to_string(root.join("web-vault.enc")).unwrap();
         assert!(encrypted.starts_with("enc2:"));
