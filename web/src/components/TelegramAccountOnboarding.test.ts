@@ -219,3 +219,95 @@ test('credential change discards typed secrets and ignores an older status reply
   assert.equal(tree.root.findAllByType('button').some(n=>n.children.includes('Finish setup')),false);
   await act(async()=>tree.unmount());
 });
+
+test('paired Voice consent distinguishes a saved grant from an active provider and revokes independently of Chat', async () => {
+  const root='/api/telegram-account/onboarding';
+  const json=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+  const calls: Array<{path:string;body:Record<string,unknown>}>=[];
+  let voiceAllowed=false;
+  let pending=false;
+  let provider='gpt_live.personal';
+  globalThis.fetch=async(input,init)=>{
+    const path=new URL(String(input),'http://localhost:42617').pathname;
+    if(path==='/api/agents/available') return json({agents:[{alias:'agent',enabled:true}]});
+    if(path===root+'/status') return json({
+      phase:'needs_consent',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
+      candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,voice_provider:provider},
+      verified_username:null,chat_allowed:false,voice_allowed:voiceAllowed,voice_available:voiceAllowed,voice_restart_required:pending,
+    });
+    assert.equal(path,root+'/voice-consent');
+    assert.equal(init?.method,'POST');
+    assert.equal(init?.cache,'no-store');
+    const body=JSON.parse(String(init.body)) as Record<string,unknown>;
+    calls.push({path,body});
+    if(body.allow_voice===true) pending=true;
+    else {pending=false;voiceAllowed=false;}
+    return new Response(null,{status:204});
+  };
+  const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
+  let tree!:ReactTestRenderer;
+  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
+  const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label));
+  const click=async(label:string)=>act(async()=>{button(label)!.props.onClick();await flush();});
+  const rendered=()=>JSON.stringify(tree.toJSON());
+  assert.ok(button('Allow voice calls'));
+  assert.equal(calls.length,0,'no automatic consent');
+  assert.equal(tree.root.findByType('input').props.checked,false,'Chat remains independent');
+  await click('Allow voice calls');
+  assert.deepEqual(calls,[{path:root+'/voice-consent',body:{allow_voice:true}}]);
+  assert.ok(rendered().includes('Voice consent saved. A restart is required before calls are available.'));
+  assert.equal(button('Allow voice calls'),undefined);
+  assert.ok(button('Revoke Voice consent'));
+  await click('Revoke Voice consent');
+  assert.deepEqual(calls.at(-1)?.body,{allow_voice:false});
+  assert.equal(tree.root.findByType('input').props.checked,false);
+  await click('Allow voice calls');
+  // The backend, not the button click, reports a currently installed provider.
+  pending=false;voiceAllowed=true;
+  await act(async()=>{intervalCallback?.();await flush();});
+  assert.ok(rendered().includes('Voice calls are enabled for this verified peer.'));
+  // Explicit revocation remains available even if the reported provider is no longer selectable.
+  provider='grok_live.other';
+  await act(async()=>{intervalCallback?.();await flush();});
+  await click('Revoke Voice consent');
+  assert.deepEqual(calls.map(c=>c.body),[{allow_voice:true},{allow_voice:false},{allow_voice:true},{allow_voice:false}]);
+  assert.equal(button('Allow voice calls'),undefined);
+  assert.equal(tree.root.findByType('input').props.checked,false);
+  await act(async()=>tree.unmount());
+});
+
+test('Voice enable refuses an obsolete rendered scope after status or paired authority changes', async () => {
+  const root='/api/telegram-account/onboarding';
+  const json=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+  let owner=42;
+  let provider='gpt_live.personal';
+  let posts=0;
+  globalThis.fetch=async(input,init)=>{
+    const path=new URL(String(input),'http://localhost:42617').pathname;
+    if(path==='/api/agents/available') return json({agents:[{alias:'agent',enabled:true}]});
+    if(path===root+'/status') return json({
+      phase:'connected',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
+      candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:owner,owner_chat_id:owner,voice_provider:provider},
+      verified_username:null,chat_allowed:true,voice_allowed:false,voice_available:false,voice_restart_required:false,
+    });
+    if(init?.method==='POST') {posts++;return new Response(null,{status:204});}
+    throw new Error('unexpected local route');
+  };
+  const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
+  let tree!:ReactTestRenderer;
+  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
+  const enable=()=>tree.root.findAllByType('button').find(n=>n.children.includes('Allow voice calls'));
+  const old=enable()!.props.onClick;
+  owner=43;provider='gemini_live.personal';
+  await act(async()=>{intervalCallback?.();await flush();});
+  assert.equal(enable(),undefined,'unsupported provider must not offer Voice');
+  await act(async()=>{old();await flush();});
+  assert.equal(posts,0);
+  provider='gpt_live.personal';
+  await act(async()=>{intervalCallback?.();await flush();});
+  const stale=enable()!.props.onClick;
+  await act(async()=>{fakeWindow.dispatchEvent(new Event('zeroclaw-credentials-changed'));await flush();});
+  await act(async()=>{stale();await flush();});
+  assert.equal(posts,0,'an obsolete paired authority cannot use a prior status button');
+  await act(async()=>tree.unmount());
+});
