@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zeroclaw_api::channel::{
-    Channel, ChannelMessage, ChannelModelPickerRequest, ListenerHealth, ProgressEvent, SendMessage,
+    Channel, ChannelMessage, ChannelModelPickerRequest, ConversationCapabilityReadiness,
+    ListenerHealth, PollRequest, PollVoteReply, ProgressEvent, SendMessage,
 };
 use zeroclaw_config::schema::{
     Config, DEFAULT_MULTI_MESSAGE_DELAY_MS, StreamMode, TELEGRAM_OFFICIAL_API_BASE_URL,
@@ -6321,6 +6322,147 @@ impl TelegramChannel {
         }
     }
 
+    /// No raw API errors or identifiers are exposed in capability results.
+    async fn poll_probe(&self, method: &str, args: serde_json::Value) -> Option<serde_json::Value> {
+        let response = self
+            .http_client()
+            .post(self.api_url(method))
+            .json(&args)
+            .timeout(Duration::from_secs(2))
+            .send_without_url()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let data: serde_json::Value = response.json_without_token(&self.bot_token).await.ok()?;
+        (data.get("ok").and_then(|v| v.as_bool()) == Some(true))
+            .then(|| data.get("result").cloned())
+            .flatten()
+    }
+
+    fn poll_destination(recipient: &str) -> Option<(i64, Option<i64>)> {
+        let (chat, thread) = recipient
+            .split_once(':')
+            .map_or((recipient, None), |(chat, thread)| (chat, Some(thread)));
+        let chat = chat.parse::<i64>().ok().filter(|id| *id != 0)?;
+        let thread = match thread {
+            Some(value) => Some(value.parse::<i64>().ok().filter(|id| *id > 0)?),
+            None => None,
+        };
+        Some((chat, thread))
+    }
+
+    async fn probe_native_poll(&self, recipient: &str) -> ConversationCapabilityReadiness {
+        use ConversationCapabilityReadiness::*;
+        let Some((chat_id, thread_id)) = Self::poll_destination(recipient) else {
+            return Blocked;
+        };
+        if self.is_topic_only_excluded(chat_id, thread_id)
+            || (chat_id < 0 && !self.is_trusted_group_scope(chat_id, thread_id))
+        {
+            // Negative IDs identify group/channel scopes; do not send an
+            // arbitrary untrusted destination to the provider for discovery.
+            // Positive private IDs may require a username lookup.
+            return Blocked;
+        }
+        let Some(bot) = self.poll_probe("getMe", serde_json::json!({})).await else {
+            return Unknown;
+        };
+        if bot.get("is_bot").and_then(|v| v.as_bool()) != Some(true) {
+            return Unknown;
+        }
+        let Some(bot_id) = bot.get("id").and_then(|v| v.as_i64()).filter(|id| *id > 0) else {
+            return Unknown;
+        };
+        let Some(chat) = self
+            .poll_probe("getChat", serde_json::json!({"chat_id":chat_id}))
+            .await
+        else {
+            return Unknown;
+        };
+        if chat.get("id").and_then(|v| v.as_i64()) != Some(chat_id) {
+            return Unknown;
+        }
+        let kind = chat.get("type").and_then(|v| v.as_str());
+        if chat.get("is_direct_messages").and_then(|v| v.as_bool()) == Some(true) {
+            return Blocked;
+        }
+        // Topic existence/open-state has no safe read-only Bot API probe.
+        // Do not claim readiness for a topic we cannot independently verify.
+        if thread_id.is_some() {
+            return Unknown;
+        }
+        if kind == Some("private") {
+            let id = chat_id.to_string();
+            let username = chat
+                .get("username")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let peers = self.normalized_peer_set();
+            let username = Self::normalize_identity(username);
+            let identities = [id.as_str(), username.as_str()];
+            if crate::allowlist::is_identity_denied_by(&peers, &identities, |entry, user| {
+                entry == user
+            }) {
+                return Blocked;
+            }
+            return if crate::allowlist::is_identity_allowed(
+                &peers,
+                &identities,
+                crate::allowlist::Match::Sensitive,
+            ) || self.is_trusted_dm_user_id(chat_id)
+            {
+                Available
+            } else {
+                Blocked
+            };
+        }
+        if !matches!(kind, Some("group" | "supergroup" | "channel")) {
+            return Unknown;
+        }
+        if !self.is_trusted_group_scope(chat_id, thread_id) {
+            return Blocked;
+        }
+        let Some(member) = self
+            .poll_probe(
+                "getChatMember",
+                serde_json::json!({"chat_id": chat_id, "user_id": bot_id}),
+            )
+            .await
+        else {
+            return Unknown;
+        };
+        if member.pointer("/user/id").and_then(|v| v.as_i64()) != Some(bot_id) {
+            return Unknown;
+        }
+        // The remote membership probe awaited I/O. Recheck current local
+        // authorization after it, not only before sending it.
+        if !self.is_trusted_group_scope(chat_id, thread_id) {
+            return Blocked;
+        }
+        let status = member.get("status").and_then(|v| v.as_str());
+        let allowed = |v: Option<&serde_json::Value>| match v.and_then(|v| v.as_bool()) {
+            Some(true) => Available,
+            Some(false) => Blocked,
+            None => Unknown,
+        };
+        match (kind, status) {
+            (_, Some("creator")) => Available,
+            (Some("channel"), Some("administrator")) => allowed(member.get("can_post_messages")),
+            (Some("channel"), Some(_)) => Blocked,
+            (_, Some("administrator")) => Available,
+            (_, Some("member")) => allowed(chat.pointer("/permissions/can_send_polls")),
+            (_, Some("restricted"))
+                if member.get("is_member").and_then(|v| v.as_bool()) == Some(true) =>
+            {
+                allowed(member.get("can_send_polls"))
+            }
+            (_, Some("restricted" | "left" | "kicked")) => Blocked,
+            _ => Unknown,
+        }
+    }
+
     async fn fetch_bot_username(&self) -> anyhow::Result<String> {
         let resp = self
             .http_client()
@@ -11471,6 +11613,103 @@ impl Channel for TelegramChannel {
         Ok(())
     }
 
+    fn supports_native_polls(&self) -> bool {
+        true
+    }
+
+    async fn native_poll_readiness(
+        &self,
+        recipient: &str,
+    ) -> Option<ConversationCapabilityReadiness> {
+        Some(
+            tokio::time::timeout(Duration::from_secs(5), self.probe_native_poll(recipient))
+                .await
+                .unwrap_or(ConversationCapabilityReadiness::Unknown),
+        )
+    }
+
+    async fn send_poll(&self, poll: &PollRequest) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            poll.vote_reply == PollVoteReply::Ignore,
+            telegram_cli_string("channel-telegram-poll-vote-reply-unsupported")
+        );
+        anyhow::ensure!(
+            !poll.question.trim().is_empty() && poll.question.encode_utf16().count() <= 300,
+            telegram_cli_string("channel-telegram-poll-invalid-question")
+        );
+        anyhow::ensure!(
+            (2..=10).contains(&poll.options.len()),
+            telegram_cli_string("channel-telegram-poll-invalid-option-count")
+        );
+        let mut seen = std::collections::HashSet::new();
+        anyhow::ensure!(
+            poll.options.iter().all(|option| !option.trim().is_empty()
+                && option.encode_utf16().count() <= 100
+                && seen.insert(option.trim())),
+            telegram_cli_string("channel-telegram-poll-invalid-option")
+        );
+        anyhow::ensure!(
+            poll.selectable_count == 1 || poll.selectable_count as usize == poll.options.len(),
+            telegram_cli_string("channel-telegram-poll-invalid-selection")
+        );
+        anyhow::ensure!(
+            self.native_poll_readiness(&poll.recipient).await
+                == Some(ConversationCapabilityReadiness::Available),
+            telegram_cli_string("channel-telegram-poll-readiness-unavailable")
+        );
+        let (chat_id, _) = Self::poll_destination(&poll.recipient).context(telegram_cli_string(
+            "channel-telegram-poll-invalid-recipient",
+        ))?;
+        let args = serde_json::json!({
+            "chat_id": chat_id,
+            "question": poll.question,
+            "options": poll.options.iter().map(|text|serde_json::json!({"text":text})).collect::<Vec<_>>(),
+            "allows_multiple_answers": poll.selectable_count > 1,
+            "is_anonymous": true
+        });
+        // No timeout/error replay after ambiguous delivery. Check the native
+        // result envelope (HTTP success alone is not proof of a native poll).
+        let response = self
+            .http_client()
+            .post(self.api_url("sendPoll"))
+            .json(&args)
+            .timeout(self.inline_api_timeout)
+            .send_without_url()
+            .await
+            .map_err(|_| {
+                anyhow::Error::msg(telegram_cli_string(
+                    "channel-telegram-poll-delivery-unconfirmed",
+                ))
+            })?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            telegram_cli_string("channel-telegram-poll-delivery-rejected")
+        );
+        let data: serde_json::Value =
+            response
+                .json_without_token(&self.bot_token)
+                .await
+                .map_err(|_| {
+                    anyhow::Error::msg(telegram_cli_string(
+                        "channel-telegram-poll-response-invalid",
+                    ))
+                })?;
+        anyhow::ensure!(
+            data.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                && data.pointer("/result/chat/id").and_then(|v| v.as_i64()) == Some(chat_id)
+                && data
+                    .pointer("/result/message_id")
+                    .and_then(|v| v.as_i64())
+                    .is_some_and(|id| id > 0)
+                && data
+                    .pointer("/result/poll/id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| !id.is_empty()),
+            telegram_cli_string("channel-telegram-poll-result-unconfirmed")
+        );
+        Ok(())
+    }
+
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
         // Strip tool_call tags before processing to prevent Markdown parsing failures
         let content = strip_tool_call_tags(&message.content);
@@ -12624,6 +12863,364 @@ mod tests {
             },
         );
         LiveConfigAuthority::new(config)
+    }
+
+    #[tokio::test]
+    async fn telegram_native_poll_untrusted_negative_group_is_blocked_before_network() {
+        use wiremock::MockServer;
+        let server = MockServer::start().await;
+        let channel = multi_message_test_channel("default", 0)
+            .with_api_base(server.uri())
+            .with_trusted_group_resolver(Arc::new(|| vec!["-100123".into()]));
+        for recipient in ["-100999", "-100999:42"] {
+            let readiness = channel.native_poll_readiness(recipient).await;
+            let request_count = server.received_requests().await.unwrap().len();
+            assert_eq!(
+                (readiness, request_count),
+                (Some(ConversationCapabilityReadiness::Blocked), 0),
+                "untrusted negative group must be rejected locally"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_native_poll_positive_private_username_can_be_discovered() {
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getMe$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/getChat$"))
+            .and(body_json(serde_json::json!({"chat_id":123})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok":true,"result":{"id":123,"type":"private","username":"alice"}})))
+            .expect(1).mount(&server).await;
+        let channel = TelegramChannel::new(
+            "fixture-token".into(),
+            "fixture",
+            Arc::new(|| vec!["alice".into()]),
+            false,
+        )
+        .with_api_base(server.uri())
+        .with_trusted_dm_user_resolver(Arc::new(Vec::new));
+        assert_eq!(
+            channel.native_poll_readiness("123").await,
+            Some(ConversationCapabilityReadiness::Available)
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn telegram_native_poll_private_peer_policy_uses_one_snapshot_and_rechecks_denial() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getMe$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getChat$"))
+            .and(body_json(serde_json::json!({"chat_id":123})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok":true,"result":{"id":123,"type":"private","username":"alice"}}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendPoll$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let peer_reads = reads.clone();
+        let channel = TelegramChannel::new(
+            "fixture-token".into(),
+            "fixture",
+            Arc::new(move || {
+                if peer_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    vec!["*".into()]
+                } else {
+                    vec!["*".into(), "!alice".into()]
+                }
+            }),
+            false,
+        )
+        .with_api_base(server.uri())
+        .with_trusted_dm_user_resolver(Arc::new(|| vec!["123".into()]));
+        // Construction consults peers to decide whether pairing is needed.
+        reads.store(0, Ordering::SeqCst);
+        assert_eq!(
+            channel.native_poll_readiness("123").await,
+            Some(ConversationCapabilityReadiness::Available)
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "one peer policy per probe");
+        let poll = PollRequest::new("123", "Choose", vec!["A".into(), "B".into()]);
+        assert!(channel.send_poll(&poll).await.is_err());
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "send rechecks the new deny"
+        );
+    }
+
+    #[tokio::test]
+    async fn telegram_native_poll_rechecks_group_permission_and_requires_native_result() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let allowed = Arc::new(AtomicBool::new(true));
+        let permission = allowed.clone();
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getMe$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/getChat$"))
+            .and(body_json(serde_json::json!({"chat_id":-100123})))
+            .respond_with(move |_: &wiremock::Request| {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":{"id":-100123,"type":"supergroup","permissions":{"can_send_polls":permission.load(Ordering::SeqCst)}}}))
+            }).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getChatMember$"))
+            .and(body_json(
+                serde_json::json!({"chat_id":-100123,"user_id":99}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok":true,"result":{"status":"member","user":{"id":99}}}),
+            ))
+            .mount(&server)
+            .await;
+        let receipt_variant = Arc::new(AtomicUsize::new(0));
+        let variant = receipt_variant.clone();
+        Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/sendPoll$"))
+            .and(body_json(serde_json::json!({"chat_id":-100123,"question":"Choose","options":[{"text":"A"},{"text":"B"}],"allows_multiple_answers":false,"is_anonymous":true})))
+            .respond_with(move |_: &wiremock::Request| {
+                let result = match variant.load(Ordering::SeqCst) {
+                    0 => serde_json::json!({"message_id":101,"chat":{"id":-100123},"poll":{"id":"fixture-poll"}}),
+                    1 => serde_json::json!({"message_id":101,"chat":{"id":-100123},"poll":{"id":""}}),
+                    2 => serde_json::json!({"message_id":101,"chat":{"id":-100123},"poll":{}}),
+                    3 => serde_json::json!({"message_id":101,"chat":{"id":-100124},"poll":{"id":"fixture-poll"}}),
+                    4 => serde_json::json!({"chat":{"id":-100123},"poll":{"id":"fixture-poll"}}),
+                    _ => serde_json::json!({"message_id":0,"chat":{"id":-100123},"poll":{"id":"fixture-poll"}}),
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":result}))
+            })
+            .expect(6).mount(&server).await;
+        let channel = multi_message_test_channel("default", 0)
+            .with_api_base(server.uri())
+            .with_trusted_group_resolver(Arc::new(|| vec!["-100123".into()]));
+        let poll = PollRequest::new("-100123", "Choose", vec!["A".into(), "B".into()]);
+        assert_eq!(
+            channel.native_poll_readiness("-100123").await,
+            Some(ConversationCapabilityReadiness::Available)
+        );
+        allowed.store(false, Ordering::SeqCst);
+        assert!(channel.send_poll(&poll).await.is_err());
+        allowed.store(true, Ordering::SeqCst);
+        channel.send_poll(&poll).await.unwrap();
+        for variant in 1..=5 {
+            receipt_variant.store(variant, Ordering::SeqCst);
+            assert!(
+                channel.send_poll(&poll).await.is_err(),
+                "invalid receipt {variant}"
+            );
+        }
+        assert!(
+            channel
+                .send_poll(&PollRequest::new(
+                    "-100123",
+                    "Choose",
+                    vec!["A".into(), "A".into()]
+                ))
+                .await
+                .is_err()
+        );
+        assert!(
+            channel
+                .send_poll(&poll.with_vote_reply(PollVoteReply::InChat))
+                .await
+                .is_err()
+        );
+        for (question, first_option, count) in [
+            ("🙂".repeat(149) + "x", "🙂".repeat(49) + "x", 2),
+            ("🙂".repeat(150), "🙂".repeat(50), 10),
+        ] {
+            let mut options = vec![first_option];
+            options.extend((1..count).map(|i| format!("Option {i}")));
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/sendPoll$"))
+                .and(body_json(serde_json::json!({
+                    "chat_id": -100123,
+                    "question": question,
+                    "options": options.iter().map(|text| serde_json::json!({"text":text})).collect::<Vec<_>>(),
+                    "allows_multiple_answers": false,
+                    "is_anonymous": true,
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok":true,"result":{"message_id":102,"chat":{"id":-100123},"poll":{"id":"boundary-poll"}}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            channel
+                .send_poll(&PollRequest::new("-100123", question, options))
+                .await
+                .unwrap();
+        }
+        let requests_before = server.received_requests().await.unwrap().len();
+        for invalid in [
+            PollRequest::new(
+                "-100123",
+                "🙂".repeat(150) + "x",
+                vec!["A".into(), "B".into()],
+            ),
+            PollRequest::new("-100123", "Choose", vec!["🙂".repeat(50) + "x", "B".into()]),
+            PollRequest::new("-100123", "Choose", vec!["A".into()]),
+            PollRequest::new(
+                "-100123",
+                "Choose",
+                (0..11).map(|i| format!("Option {i}")).collect(),
+            ),
+        ] {
+            assert!(channel.send_poll(&invalid).await.is_err());
+        }
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            requests_before
+        );
+    }
+
+    #[tokio::test]
+    async fn telegram_native_poll_unknown_remote_readiness_never_sends() {
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getMe$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getChat$"))
+            .and(body_json(serde_json::json!({"chat_id":123})))
+            // A response for a different chat is not evidence for this peer.
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok":true,"result":{"id":124,"type":"private","username":"alice"}}),
+            ))
+            .expect(2)
+            .mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendPoll$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let channel = TelegramChannel::new(
+            "fixture-token".into(),
+            "fixture",
+            Arc::new(|| vec!["alice".into()]),
+            false,
+        )
+        .with_api_base(server.uri());
+        assert_eq!(
+            channel.native_poll_readiness("123").await,
+            Some(ConversationCapabilityReadiness::Unknown)
+        );
+        assert!(
+            channel
+                .send_poll(&PollRequest::new(
+                    "123",
+                    "Choose",
+                    vec!["A".into(), "B".into()]
+                ))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn telegram_native_poll_rechecks_local_group_after_member_probe() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let trusted = Arc::new(AtomicBool::new(true));
+        let revoked = trusted.clone();
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getMe$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getChat$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok":true,"result":{"id":-100123,"type":"supergroup","permissions":{"can_send_polls":true}}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getChatMember$"))
+            .respond_with(move |_: &wiremock::Request| {
+                // A real policy change while the remote read is in flight.
+                revoked.store(false, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok":true,"result":{"status":"member","user":{"id":99}}}),
+                )
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendPoll$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let channel = multi_message_test_channel("default", 0)
+            .with_api_base(server.uri())
+            .with_trusted_group_resolver(Arc::new(move || {
+                if trusted.load(Ordering::SeqCst) {
+                    vec!["-100123".into()]
+                } else {
+                    Vec::new()
+                }
+            }));
+        assert!(
+            channel
+                .send_poll(&PollRequest::new(
+                    "-100123",
+                    "Choose",
+                    vec!["A".into(), "B".into()]
+                ))
+                .await
+                .is_err()
+        );
     }
 
     fn multi_message_test_channel(alias: &str, multi_message_delay_ms: u64) -> TelegramChannel {

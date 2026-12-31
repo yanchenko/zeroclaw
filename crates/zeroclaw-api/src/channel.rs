@@ -1383,6 +1383,16 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         false
     }
 
+    /// Optional exact-recipient evidence. None means the adapter has not
+    /// implemented this probe; existing legacy send_poll behavior remains.
+    /// Some(Unknown) is not a legacy capability and must not send or fall back.
+    async fn native_poll_readiness(
+        &self,
+        _recipient: &str,
+    ) -> Option<ConversationCapabilityReadiness> {
+        None
+    }
+
     /// Whether `send` actually delivers a message OUTBOUND on this channel. Default
     /// `true`. An INBOUND-ONLY transport (e.g. an AMQP trigger source whose `send` is a
     /// deliberate no-op that returns `Ok`) overrides this to `false`, so a surface that

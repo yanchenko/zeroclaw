@@ -2152,6 +2152,36 @@ pub(crate) fn link_provenance_for_turn(
     (!off).then(|| zeroclaw_tools::helpers::link_provenance::store_for_turn(conversation))
 }
 
+fn telegram_poll_origin_for_turn(
+    channel_name: &str,
+    reply_target: Option<&str>,
+    ingress: &IngressContext,
+) -> Option<zeroclaw_api::tool::TelegramPollOrigin> {
+    use zeroclaw_api::tool::{TelegramPollOrigin, current_telegram_poll_origin};
+    let unavailable = || TelegramPollOrigin::Unavailable("turn-poll-route-unavailable");
+    match &ingress.transport {
+        Transport::Channel { kind, alias }
+            if matches!(kind.as_str(), "telegram" | "telegram_account") =>
+        {
+            if ingress.origin == zeroclaw_api::ingress::TurnOrigin::Channel
+                && channel_name == kind.as_str()
+            {
+                delivery_defaults::telegram_poll_origin(kind, Some(alias), reply_target)
+            } else if ingress.origin == zeroclaw_api::ingress::TurnOrigin::SubTurn {
+                Some(
+                    current_telegram_poll_origin()
+                        .filter(|origin| origin.matches_instance(kind, alias))
+                        .unwrap_or_else(unavailable),
+                )
+            } else {
+                Some(unavailable())
+            }
+        }
+        _ if matches!(channel_name, "telegram" | "telegram_account") => Some(unavailable()),
+        _ => None,
+    }
+}
+
 /// Scope the conversation's link provenance store over the loop. A nested
 /// loop, or one round of an Agent turn, keeps the store already scoped. Each
 /// input is recorded where it is admitted: the opening message and loop-drained
@@ -2168,20 +2198,25 @@ async fn run_tool_call_loop_impl<'a>(
     let policy = p.exec.security.cloned().map(Arc::new);
     let store = link_provenance_for_turn(p.exec.config, None);
     let ingress = p.ingress.clone();
-    zeroclaw_api::TOOL_LOOP_INGRESS
+    let poll_origin =
+        telegram_poll_origin_for_turn(p.channel_name, p.channel_reply_target, &ingress);
+    zeroclaw_api::tool::TOOL_LOOP_TELEGRAM_POLL_ORIGIN
         .scope(
-            Some(ingress),
-            zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE.scope(
-                store,
-                zeroclaw_providers::with_video_read_policy(
-                    policy,
-                    Box::pin(run_tool_call_loop_scoped(
-                        p,
-                        initial_ingress,
-                        seed_reported_usage,
-                        repetition_guard,
-                        bridge_profile_effort,
-                    )),
+            poll_origin,
+            zeroclaw_api::TOOL_LOOP_INGRESS.scope(
+                Some(ingress),
+                zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE.scope(
+                    store,
+                    zeroclaw_providers::with_video_read_policy(
+                        policy,
+                        Box::pin(run_tool_call_loop_scoped(
+                            p,
+                            initial_ingress,
+                            seed_reported_usage,
+                            repetition_guard,
+                            bridge_profile_effort,
+                        )),
+                    ),
                 ),
             ),
         )

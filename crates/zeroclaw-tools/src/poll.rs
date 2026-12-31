@@ -2,8 +2,10 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::Arc;
-use zeroclaw_api::channel::{Channel, PollRequest, PollVoteReply, SendMessage};
+use std::sync::{Arc, OnceLock};
+use zeroclaw_api::channel::{
+    Channel, ConversationCapabilityReadiness, PollRequest, PollVoteReply, SendMessage,
+};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::policy::ToolOperation;
@@ -139,8 +141,10 @@ impl Tool for PollTool {
     }
 
     fn description(&self) -> &str {
-        "Create a poll in a messaging channel. Channels that support native polls get a native poll card; the rest get a numbered text message with emoji reactions for voting. \
-On ACP channels that advertise elicitation.form, the tool blocks until the user picks and returns a JSON-encoded result string with keys `question`, `answer` (or `answers` for multi-select), and `channel`; otherwise it returns a human-readable confirmation string."
+        static DESCRIPTION: OnceLock<String> = OnceLock::new();
+        DESCRIPTION
+            .get_or_init(|| crate::i18n::get_required_tool_string("tool-poll-description"))
+            .as_str()
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -185,7 +189,21 @@ On ACP channels that advertise elicitation.form, the tool blocks until the user 
         })
     }
 
-    async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+    async fn execute(&self, mut args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        // Wrappers and pipelines may merge arguments after preflight approval.
+        // Enforce the trusted origin before any action budget, lookup or probe.
+        if let Some(context) = zeroclaw_api::tool::ToolExecutionContext::current()
+            && let Some(origin) = context.telegram_poll_origin()
+            && origin.bind(&mut args).is_err()
+        {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_tool_string(
+                    "tool-poll-current-conversation-refused",
+                )),
+            });
+        }
         // Security gate: Act operation
         if let Err(e) = self
             .security
@@ -353,7 +371,19 @@ On ACP channels that advertise elicitation.form, the tool blocks until the user 
             }
         }
 
-        if channel.supports_native_polls() {
+        use ConversationCapabilityReadiness::{Available, Blocked, Unknown};
+        let readiness = channel.native_poll_readiness(&recipient_id).await;
+        if matches!(readiness, Some(Blocked | Unknown)) {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_tool_string(
+                    "tool-poll-readiness-unavailable",
+                )),
+            });
+        }
+        if readiness == Some(Available) || (readiness.is_none() && channel.supports_native_polls())
+        {
             let selectable_count = if multi_select {
                 u32::try_from(options.len()).unwrap_or(1)
             } else {
@@ -677,6 +707,7 @@ mod tests {
         name: String,
         polls: Arc<RwLock<Vec<PollRequest>>>,
         sent: Arc<RwLock<Vec<String>>>,
+        readiness: RwLock<Option<ConversationCapabilityReadiness>>,
         fail: bool,
     }
 
@@ -686,6 +717,7 @@ mod tests {
                 name: name.to_string(),
                 polls: Arc::new(RwLock::new(Vec::new())),
                 sent: Arc::new(RwLock::new(Vec::new())),
+                readiness: RwLock::new(None),
                 fail,
             }
         }
@@ -712,6 +744,13 @@ mod tests {
             true
         }
 
+        async fn native_poll_readiness(
+            &self,
+            _recipient: &str,
+        ) -> Option<ConversationCapabilityReadiness> {
+            *self.readiness.read()
+        }
+
         async fn send_poll(&self, poll: &PollRequest) -> anyhow::Result<()> {
             if self.fail {
                 anyhow::bail!("poll rejected by the platform");
@@ -731,6 +770,88 @@ mod tests {
         ) -> anyhow::Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn telegram_poll_context_binds_exact_origin_and_preserves_headless_delivery() {
+        use zeroclaw_api::tool::{TelegramPollOrigin, ToolExecutionContext};
+        let origin = Arc::new(NativePollChannel::new("telegram.origin", false));
+        let other = Arc::new(NativePollChannel::new("telegram.other", false));
+        let tool = PollTool::new(
+            Arc::new(SecurityPolicy::default()),
+            make_channel_map(vec![origin.clone(), other.clone()]),
+        );
+        let context = ToolExecutionContext::default().with_telegram_poll_origin(Some(
+            TelegramPollOrigin::exact("telegram", "origin", "123:456"),
+        ));
+        let base = json!({"question":"Choose","options":["A","B"]});
+        for (channel, recipient) in [
+            ("telegram.other", "123:456"),
+            ("telegram.origin", "123:789"),
+        ] {
+            let mut args = base.clone();
+            args["channel"] = json!(channel);
+            args["recipient"] = json!(recipient);
+            assert!(
+                !tool
+                    .execute_with_context(args, &context)
+                    .await
+                    .unwrap()
+                    .success
+            );
+        }
+        let unavailable = ToolExecutionContext::default().with_telegram_poll_origin(Some(
+            TelegramPollOrigin::Unavailable("turn-poll-route-unavailable"),
+        ));
+        assert!(
+            !tool
+                .execute_with_context(base.clone(), &unavailable)
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(origin.polls.read().is_empty());
+        assert!(other.polls.read().is_empty());
+        assert!(origin.sent.read().is_empty());
+        assert!(other.sent.read().is_empty());
+        assert!(
+            tool.execute_with_context(base.clone(), &context)
+                .await
+                .unwrap()
+                .success
+        );
+        assert_eq!(origin.polls.read()[0].recipient, "123:456");
+        let mut explicit = base;
+        explicit["channel"] = json!("telegram.other");
+        explicit["recipient"] = json!("987");
+        assert!(tool.execute(explicit).await.unwrap().success);
+        assert_eq!(other.polls.read()[0].recipient, "987");
+    }
+
+    #[tokio::test]
+    async fn explicit_poll_readiness_distinguishes_block_unknown_and_fallback() {
+        use ConversationCapabilityReadiness::{Available, Blocked, Unknown, Unsupported};
+        let channel = Arc::new(NativePollChannel::new("poll-fixture", false));
+        let tool = PollTool::new(
+            Arc::new(SecurityPolicy::default()),
+            make_channel_map(vec![channel.clone()]),
+        );
+        let args = || json!({"question":"Choose", "options":["A","B"], "channel":"poll-fixture","recipient":"peer"});
+        for readiness in [Blocked, Unknown] {
+            *channel.readiness.write() = Some(readiness);
+            assert!(!tool.execute(args()).await.unwrap().success);
+            assert!(channel.polls.read().is_empty());
+            assert!(channel.sent.read().is_empty());
+        }
+        *channel.readiness.write() = Some(Unsupported);
+        assert!(tool.execute(args()).await.unwrap().success);
+        assert!(channel.polls.read().is_empty());
+        assert_eq!(channel.sent.read().len(), 1);
+        *channel.readiness.write() = Some(Available);
+        assert!(tool.execute(args()).await.unwrap().success);
+        assert_eq!(channel.polls.read().len(), 1);
+        assert_eq!(channel.sent.read().len(), 1);
+        // Existing legacy WhatsApp test below covers None -> native implementation.
     }
 
     #[tokio::test]

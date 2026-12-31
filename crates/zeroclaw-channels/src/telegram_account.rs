@@ -3561,6 +3561,30 @@ impl Channel for TelegramAccountChannel {
     fn requires_individual_ingress(&self) -> bool {
         true
     }
+
+    /// TDLib permits native polls in private chats only with bots or Saved
+    /// Messages; this adapter verifies a distinct ordinary private human.
+    async fn native_poll_readiness(
+        &self,
+        recipient: &str,
+    ) -> Option<ConversationCapabilityReadiness> {
+        use ConversationCapabilityReadiness::{Blocked, Unknown};
+        if recipient != self.owner_chat_id.to_string() {
+            return Some(Blocked);
+        }
+        Some(
+            self.worker
+                .call(|state| {
+                    Ok(if state.gate.capture().is_ok() {
+                        Blocked
+                    } else {
+                        Unknown
+                    })
+                })
+                .await
+                .unwrap_or(Unknown),
+        )
+    }
     fn uses_cancel_token(&self) -> bool {
         true
     }
@@ -4736,6 +4760,38 @@ mod tests {
             channel.close().await.unwrap();
             listener.await.unwrap().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_account_poll_readiness_is_exact_known_block_or_unknown() {
+        use zeroclaw_api::channel::{
+            ConversationCapabilityReadiness::{Blocked, Unknown},
+            PollRequest,
+        };
+        let dir = private_test_dir();
+        let (channel, mut outbound, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        assert_eq!(channel.native_poll_readiness("42").await, Some(Blocked));
+        assert_eq!(channel.native_poll_readiness("99").await, Some(Blocked));
+        assert!(
+            channel
+                .send_poll(&PollRequest::new(
+                    "42",
+                    "Question?",
+                    vec!["A".into(), "B".into()]
+                ))
+                .await
+                .is_err()
+        );
+        assert!(outbound.try_recv().is_err());
+        // Revoked Chat is still known ineligible; stale native identity is
+        // different evidence. No other recipient becomes available.
+        channel.revoke_native_chat_consent().await.unwrap();
+        assert_eq!(channel.native_poll_readiness("42").await, Some(Blocked));
+        channel.invalidate_identity().await.unwrap();
+        assert_eq!(channel.native_poll_readiness("42").await, Some(Unknown));
+        assert_eq!(channel.native_poll_readiness("99").await, Some(Blocked));
+        assert!(outbound.try_recv().is_err());
+        channel.close().await.unwrap();
     }
 
     #[tokio::test]
