@@ -3329,7 +3329,8 @@ fn parse_runtime_command(model_switch: bool, content: &str) -> Option<ChannelRun
     // Catalog aliases may belong to another surface. Retain the established
     // canonical channel tokens (including the optional @bot suffix).
     if spec.execution != CommandExecution::RuntimeCommand
-        || !command_token[1..]
+        || !command_token
+            .strip_prefix('/')?
             .split('@')
             .next()
             .is_some_and(|token| token.eq_ignore_ascii_case(spec.name))
