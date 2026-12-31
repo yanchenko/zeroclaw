@@ -23,6 +23,8 @@ mod grok_live_contract;
 #[cfg(test)]
 pub(crate) mod grok_subscription_ws;
 pub mod media;
+#[cfg(any(test, feature = "channel-telegram-account"))]
+pub mod native_account_route;
 pub mod owned_provider;
 #[cfg(test)]
 mod voice_wire_json;
@@ -411,6 +413,7 @@ pub struct SpeechToSpeechChannel {
     alias: String,
     /// Exact dispatcher owner; legacy aliases remain parked.
     owned_agent: Option<String>,
+    native_route: Option<Arc<()>>,
     owned_listener: Mutex<Option<OwnedListener>>,
     /// The text-send handle for whichever session is currently live on this
     /// alias, if any. Populated by [`Self::attach_session`] (called by
@@ -440,6 +443,7 @@ impl SpeechToSpeechChannel {
         Self {
             alias,
             owned_agent: None,
+            native_route: None,
             owned_listener: Mutex::new(None),
             active_session: Arc::new(Mutex::new(None)),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
@@ -457,6 +461,13 @@ impl SpeechToSpeechChannel {
             "missing media route owner"
         );
         channel.owned_agent = Some(owner_agent);
+        Ok(channel)
+    }
+
+    #[cfg(any(test, feature = "channel-telegram-account"))]
+    fn new_native_owned(alias: String, owner_agent: String, route: Arc<()>) -> Result<Self> {
+        let mut channel = Self::new_owned(alias, owner_agent)?;
+        channel.native_route = Some(route);
         Ok(channel)
     }
 
@@ -739,15 +750,13 @@ impl SpeechToSpeechChannel {
         id: impl Into<String>,
         content: impl Into<String>,
     ) -> ChannelMessage {
+        let kind = self.name();
         let (sender, reply_target) = match session {
             Some(sid) => (
-                format!("speech_to_speech:{}:{sid}", self.alias),
+                format!("{kind}:{}:{sid}", self.alias),
                 self.reply_target_for(sid),
             ),
-            None => (
-                format!("speech_to_speech:{}", self.alias),
-                self.alias.clone(),
-            ),
+            None => (format!("{kind}:{}", self.alias), self.alias.clone()),
         };
         ChannelMessage {
             channel_alias: Some(self.alias.clone()),
@@ -758,7 +767,7 @@ impl SpeechToSpeechChannel {
                 sender,
                 reply_target,
                 content,
-                "speech_to_speech",
+                kind,
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -902,6 +911,14 @@ impl SpeechToSpeechChannel {
         anyhow::ensure!(
             self.owned_agent.is_some() && media.alias == self.alias && !media.stop.is_cancelled(),
             "media admission or alias mismatch"
+        );
+        anyhow::ensure!(
+            match (&self.native_route, &media.native_route) {
+                (None, None) => true,
+                (Some(registered), Some(admitted)) => Arc::ptr_eq(registered, admitted),
+                _ => false,
+            },
+            "media registration mismatch"
         );
         let (tx, attachment) = {
             let listener = self.owned_listener();
@@ -1620,9 +1637,11 @@ async fn capture_frame(
 
 impl ::zeroclaw_api::attribution::Attributable for SpeechToSpeechChannel {
     fn role(&self) -> ::zeroclaw_api::attribution::Role {
-        ::zeroclaw_api::attribution::Role::Channel(
-            ::zeroclaw_api::attribution::ChannelKind::SpeechToSpeech,
-        )
+        ::zeroclaw_api::attribution::Role::Channel(if self.native_route.is_some() {
+            ::zeroclaw_api::attribution::ChannelKind::TelegramAccount
+        } else {
+            ::zeroclaw_api::attribution::ChannelKind::SpeechToSpeech
+        })
     }
     fn alias(&self) -> &str {
         &self.alias
@@ -1638,7 +1657,11 @@ impl Channel for SpeechToSpeechChannel {
     /// `name()` itself must stay alias-free, since `append_configured_plugin_channels`
     /// and other callers rely on `name()` identifying the channel *type*.
     fn name(&self) -> &str {
-        "speech_to_speech"
+        if self.native_route.is_some() {
+            crate::orchestrator::TELEGRAM_ACCOUNT_VOICE_KIND
+        } else {
+            "speech_to_speech"
+        }
     }
 
     fn requires_individual_ingress(&self) -> bool {

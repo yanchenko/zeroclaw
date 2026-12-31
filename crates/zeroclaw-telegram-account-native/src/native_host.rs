@@ -149,6 +149,16 @@ impl NativeAccountHost {
             cancel: CancellationToken::new(),
         })
     }
+    /// Attach the one internal voice route before building the trusted local
+    /// provider factory. The selected PCM mode is immutable for this host.
+    #[cfg(feature = "native-calls")]
+    pub fn register_voice_route(
+        &mut self,
+        mode: zeroclaw_channels::speech_to_speech::media::PlaybackMode,
+    ) -> Result<zeroclaw_channels::speech_to_speech::native_account_route::NativeVoiceRoute> {
+        self.registration.register_voice_route(mode)
+    }
+
     pub fn control(&self) -> NativeHostControl {
         NativeHostControl {
             channel: Arc::downgrade(&self.channel),
@@ -203,6 +213,11 @@ impl NativeAccountHost {
     ) -> Result<ShutdownStatus> {
         ensure!(!self.cancel.is_cancelled(), "native host stopped");
         self.registration.validate_config(&config)?;
+        #[cfg(feature = "native-calls")]
+        ensure!(
+            !self.registration.has_voice_route() || factory.is_some(),
+            "registered native voice route requires a trusted factory"
+        );
         let Self {
             channel,
             outbound,

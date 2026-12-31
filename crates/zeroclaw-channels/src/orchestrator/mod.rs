@@ -1637,7 +1637,7 @@ async fn route_inbound_slot(
             }
             return;
         }
-        let private = is_telegram_account_namespace(&turn.msg.channel);
+        let private = is_private_account_namespace(&turn.msg.channel);
         if private && turn.ingress_receipt.is_none() {
             return;
         }
@@ -9611,6 +9611,35 @@ impl Channel for ApprovalTypingChannel {
 }
 
 const TELEGRAM_ACCOUNT_KIND: &str = "telegram_account";
+pub(crate) const TELEGRAM_ACCOUNT_VOICE_KIND: &str = "telegram_account_voice";
+
+/// Runtime-only native-account voice namespace: not a configured channel kind.
+fn is_native_account_voice_namespace(kind: &str) -> bool {
+    kind == TELEGRAM_ACCOUNT_VOICE_KIND
+        || kind.starts_with("telegram_account_voice:")
+        || kind.starts_with("telegram_account_voice.")
+}
+
+fn is_private_account_namespace(kind: &str) -> bool {
+    is_telegram_account_namespace(kind) || is_native_account_voice_namespace(kind)
+}
+
+fn private_account_message(msg: &ChannelMessage) -> bool {
+    if is_native_account_voice_namespace(&msg.channel) {
+        msg.channel == TELEGRAM_ACCOUNT_VOICE_KIND
+            && msg
+                .channel_alias
+                .as_deref()
+                .is_some_and(|alias| !alias.is_empty())
+            && !msg.id.is_empty()
+            && !msg.sender.is_empty()
+            && !msg.reply_target.is_empty()
+            && msg.content.len() <= 16_384
+            && strict_speech_message_shape(msg)
+    } else {
+        telegram_account_plain_message(msg)
+    }
+}
 
 /// Reserve the exact namespace as well as malformed qualified forms; neither
 /// may fall back to a bare channel or another adapter. No listener is registered
@@ -9699,8 +9728,8 @@ async fn run_inbound_message_hook(
         return Some(msg);
     };
 
-    let private = is_telegram_account_namespace(&msg.channel);
-    let envelope = private.then(|| TelegramAccountEnvelope::capture(&msg));
+    let private = is_private_account_namespace(&msg.channel);
+    let envelope = private.then(|| (msg.channel.clone(), TelegramAccountEnvelope::capture(&msg)));
     match hooks.run_on_message_received(msg).await {
         zeroclaw_runtime::hooks::HookResult::Cancel(reason) => {
             ::zeroclaw_log::record!(
@@ -9712,13 +9741,14 @@ async fn run_inbound_message_hook(
             None
         }
         zeroclaw_runtime::hooks::HookResult::Continue(modified) => {
-            if let Some(original) = envelope {
-                if !telegram_account_plain_message(&modified)
+            if let Some((kind, original)) = envelope {
+                if !private_account_message(&modified)
+                    || modified.channel != kind
                     || TelegramAccountEnvelope::capture(&modified) != original
                 {
                     return None;
                 }
-            } else if is_telegram_account_namespace(&modified.channel) {
+            } else if is_private_account_namespace(&modified.channel) {
                 return None;
             }
             Some(modified)
@@ -9741,7 +9771,11 @@ pub(super) fn channel_ingress_context(
     ingress.sender = (!sender.is_empty()).then(|| sender.to_owned());
     ingress.source_class = SourceClass::External;
     ingress.transport = Transport::Channel {
-        kind: msg.channel.clone(),
+        kind: if msg.channel == TELEGRAM_ACCOUNT_VOICE_KIND {
+            TELEGRAM_ACCOUNT_KIND.to_string()
+        } else {
+            msg.channel.clone()
+        },
         // Absence must not invent a configured alias (such as "default").
         alias: msg.channel_alias.clone().unwrap_or_default(),
     };
@@ -9846,6 +9880,11 @@ fn speech_ingress_matches(
     {
         return false;
     }
+    strict_speech_message_shape(message)
+}
+
+/// Both owned broker variants share the same narrow derived-message shape.
+fn strict_speech_message_shape(message: &ChannelMessage) -> bool {
     // Per-delegation adapters authorize a plain, sender-scoped broker task,
     // not an early dispatcher control or a hook-manufactured platform event.
     message.explicitly_addressed
@@ -9910,11 +9949,11 @@ async fn process_channel_message_with_ingress(
     if cancellation_token.is_cancelled() {
         return;
     }
-    if is_telegram_account_namespace(&msg.channel) {
+    if is_private_account_namespace(&msg.channel) {
         let Some(admitted) = &receipt else {
             return;
         };
-        if !telegram_account_plain_message(&msg)
+        if !private_account_message(&msg)
             || !find_channel_for_message(&ctx.channels_by_name, &msg)
                 .is_some_and(|channel| Arc::ptr_eq(channel, &admitted.channel))
         {
@@ -11197,7 +11236,7 @@ async fn process_channel_message_body(
                 "message_id": msg.id,
                 "reply_target": msg.reply_target,
                 "thread_ts": msg.thread_ts,
-                "content": if is_telegram_account_namespace(&msg.channel) { "[private account content]" } else { &msg.content },
+                "content": if is_private_account_namespace(&msg.channel) { "[private account content]" } else { &msg.content },
                 "attachments_count": msg.attachments.len(),
                 "passive_context": msg.passive_context,
             })
@@ -13956,7 +13995,7 @@ async fn register_inbound_turn(
     task_sequence: &Arc<AtomicU64>,
     generation_cancel: &CancellationToken,
 ) -> Option<TurnRegistration> {
-    if msg.channel == "cli" || msg.passive_context || is_telegram_account_namespace(&msg.channel) {
+    if msg.channel == "cli" || msg.passive_context || is_private_account_namespace(&msg.channel) {
         return None;
     }
 
@@ -14860,7 +14899,7 @@ async fn run_message_dispatch_loop_until_cancelled(
             .as_ref()
             .cloned()
             .or_else(|| router.by_agent.values().next().cloned());
-        let private = is_telegram_account_namespace(&msg.channel);
+        let private = is_private_account_namespace(&msg.channel);
         let mut ingress_receipt = None;
         let resolved_owner = router.resolve(&msg);
         if private || is_speech_broker_channel(&msg.channel) {
@@ -14870,7 +14909,7 @@ async fn run_message_dispatch_loop_until_cancelled(
             let Some(channel) = find_channel_for_message(&ctx.channels_by_name, &msg) else {
                 continue;
             };
-            if (private && !telegram_account_plain_message(&msg))
+            if (private && !private_account_message(&msg))
                 || ((private || channel.requires_individual_ingress())
                     && (router
                         .owner_by_channel_key
@@ -16934,6 +16973,8 @@ pub struct NativeAccountRegistration {
     channel: Arc<crate::telegram_account::TelegramAccountChannel>,
     projection: ChannelMessage,
     agent: String,
+    #[cfg(feature = "channel-speech-to-speech")]
+    voice: Option<crate::speech_to_speech::native_account_route::NativeVoiceRoute>,
 }
 #[cfg(not(any(test, feature = "channel-telegram-account")))]
 struct NativeAccountRegistration;
@@ -16950,7 +16991,34 @@ impl NativeAccountRegistration {
             channel,
             projection,
             agent,
+            #[cfg(feature = "channel-speech-to-speech")]
+            voice: None,
         })
+    }
+
+    /// One trusted local voice route, derived exclusively from this exact
+    /// account actor and owner. This is not a configured standalone channel.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub fn register_voice_route(
+        &mut self,
+        mode: crate::speech_to_speech::media::PlaybackMode,
+    ) -> Result<crate::speech_to_speech::native_account_route::NativeVoiceRoute> {
+        anyhow::ensure!(
+            self.voice.is_none(),
+            "native voice route already registered"
+        );
+        let route = crate::speech_to_speech::native_account_route::NativeVoiceRoute::new(
+            self.channel.clone(),
+            self.agent.clone(),
+            mode,
+        )?;
+        self.voice = Some(route.clone());
+        Ok(route)
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub fn has_voice_route(&self) -> bool {
+        self.voice.is_some()
     }
 
     fn key(&self) -> String {
@@ -16983,6 +17051,13 @@ impl NativeAccountRegistration {
             "native account owner agent not enabled"
         );
         let key = self.key();
+        anyhow::ensure!(
+            !config.agents.values().any(|agent| agent
+                .channels
+                .iter()
+                .any(|route| is_native_account_voice_namespace(route.as_str()))),
+            "native voice route cannot be configured"
+        );
         // Validate declarations before the generic last-writer-wins map can
         // collapse conflicting ownership. The explicit host supplies the agent.
         for owner in enabled {
@@ -17005,7 +17080,7 @@ impl NativeAccountRegistration {
         anyhow::ensure!(
             !channels
                 .iter()
-                .any(|cc| is_telegram_account_namespace(cc.channel.name())),
+                .any(|cc| is_private_account_namespace(cc.channel.name())),
             "native account registration collision"
         );
         channels.push(ConfiguredChannel {
@@ -17015,6 +17090,17 @@ impl NativeAccountRegistration {
             ),
             channel: self.channel.clone(),
         });
+        #[cfg(feature = "channel-speech-to-speech")]
+        if let Some(voice) = &self.voice {
+            channels.push(ConfiguredChannel {
+                display_name: "Telegram account internal voice",
+                alias: Some(
+                    zeroclaw_api::attribution::Attributable::alias(self.channel.as_ref())
+                        .to_owned(),
+                ),
+                channel: voice.broker().clone(),
+            });
+        }
         Ok(())
     }
 
@@ -17035,12 +17121,33 @@ impl NativeAccountRegistration {
                 && !ctx.channels_by_name.contains_key(TELEGRAM_ACCOUNT_KIND),
             "native account registry mismatch"
         );
+        #[cfg(feature = "channel-speech-to-speech")]
+        let voice_key = if let Some(voice) = &self.voice {
+            let exact_voice: Arc<dyn Channel> = voice.broker().clone();
+            let key = composite_channel_key(TELEGRAM_ACCOUNT_VOICE_KIND, Some(exact_voice.alias()));
+            anyhow::ensure!(
+                ctx.channels_by_name
+                    .get(&key)
+                    .is_some_and(|channel| Arc::ptr_eq(channel, &exact_voice))
+                    && !ctx
+                        .channels_by_name
+                        .contains_key(TELEGRAM_ACCOUNT_VOICE_KIND),
+                "native voice registry mismatch"
+            );
+            Some(key)
+        } else {
+            None
+        };
         let history = runtime_conversation_history_key(ctx, &self.projection);
         self.channel
             .bind_owner_route(self.agent.clone(), history)
             .await?;
-        owners.retain(|route, _| !is_telegram_account_namespace(route));
+        owners.retain(|route, _| !is_private_account_namespace(route));
         owners.insert(key, self.agent.clone());
+        #[cfg(feature = "channel-speech-to-speech")]
+        if let Some(key) = voice_key {
+            owners.insert(key, self.agent.clone());
+        }
         Ok(())
     }
 }
@@ -17102,13 +17209,13 @@ fn configured_channel_map(configured: &[ConfiguredChannel]) -> HashMap<String, A
     for cc in configured {
         let name = cc.channel.name();
         let composite = composite_channel_key(name, cc.alias.as_deref());
-        if !is_telegram_account_namespace(name)
-            || (name == TELEGRAM_ACCOUNT_KIND
+        if !is_private_account_namespace(name)
+            || (matches!(name, TELEGRAM_ACCOUNT_KIND | TELEGRAM_ACCOUNT_VOICE_KIND)
                 && cc.alias.as_deref().is_some_and(|alias| !alias.is_empty()))
         {
             map.insert(composite, Arc::clone(&cc.channel));
         }
-        if !is_telegram_account_namespace(name)
+        if !is_private_account_namespace(name)
             && name_counts.get(name).copied().unwrap_or(0) == 1
             && !(is_speech_broker_channel(name) && cc.channel.requires_individual_ingress())
         {
@@ -17122,7 +17229,9 @@ fn configured_channel_map(configured: &[ConfiguredChannel]) -> HashMap<String, A
 fn publish_cron_channel_registry(
     configured: &[ConfiguredChannel],
 ) -> (CronChannelRegistry, CronChannelRegistryLease) {
-    let registry = Arc::new(configured_channel_map(configured));
+    let mut channels = configured_channel_map(configured);
+    channels.retain(|key, _| !is_native_account_voice_namespace(key));
+    let registry = Arc::new(channels);
     *CRON_CHANNEL_REGISTRY
         .write()
         .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&registry));
@@ -17138,6 +17247,7 @@ fn is_speech_broker_channel(channel: &str) -> bool {
     channel == "speech_to_speech"
         || channel.starts_with("speech_to_speech:")
         || channel.starts_with("speech_to_speech.")
+        || is_native_account_voice_namespace(channel)
 }
 
 fn find_channel_for_message<'a>(
@@ -17152,6 +17262,25 @@ fn find_channel_for_message<'a>(
         let key = format!("{TELEGRAM_ACCOUNT_KIND}.{alias}");
         return channels.get(&key).filter(|channel| {
             channel.name() == TELEGRAM_ACCOUNT_KIND
+                && channel.alias() == alias
+                && channel.requires_individual_ingress()
+                && channel.role()
+                    == zeroclaw_api::attribution::Role::Channel(
+                        zeroclaw_api::attribution::ChannelKind::TelegramAccount,
+                    )
+        });
+    }
+    if is_native_account_voice_namespace(&msg.channel) {
+        if msg.channel != TELEGRAM_ACCOUNT_VOICE_KIND {
+            return None;
+        }
+        let alias = msg
+            .channel_alias
+            .as_deref()
+            .filter(|alias| !alias.is_empty())?;
+        let key = format!("{TELEGRAM_ACCOUNT_VOICE_KIND}.{alias}");
+        return channels.get(&key).filter(|channel| {
+            channel.name() == TELEGRAM_ACCOUNT_VOICE_KIND
                 && channel.alias() == alias
                 && channel.requires_individual_ingress()
                 && channel.role()
@@ -19792,6 +19921,9 @@ fn explicit_owner_by_channel_key(
         };
         for ch in &agent_cfg.channels {
             let ch_str: &str = ch.as_ref();
+            if is_native_account_voice_namespace(ch_str) {
+                continue;
+            }
             owner_by_channel_key.insert(ch_str.to_string(), alias_str.clone());
             if let Some((bare, _)) = ch_str.split_once('.') {
                 owner_by_channel_key
@@ -19842,7 +19974,7 @@ fn build_owner_by_channel_key(
 
         if let Some(owner_alias) = fallback_owner {
             for channel_key in collected_channel_keys {
-                if is_telegram_account_namespace(channel_key) {
+                if is_private_account_namespace(channel_key) {
                     continue;
                 }
                 owner_by_channel_key.insert(channel_key.clone(), owner_alias.clone());
@@ -20958,6 +21090,7 @@ async fn start_channels_with_registration(
             );
             let channel_labels: Vec<String> = configured_channels
                 .iter()
+                .filter(|cc| !is_native_account_voice_namespace(cc.channel.name()))
                 .map(|cc| composite_channel_key(cc.channel.name(), cc.alias.as_deref()))
                 .collect();
             collected_channel_keys = channel_labels.clone();
@@ -20984,31 +21117,41 @@ async fn start_channels_with_registration(
         {
             let mut map = reaction_handle_ch.write();
             for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
+                if !is_native_account_voice_namespace(name) {
+                    map.insert(name.clone(), Arc::clone(ch));
+                }
             }
         }
         if let Some(ref handle) = ask_user_handle_ch {
             let mut map = handle.write();
             for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
+                if !is_native_account_voice_namespace(name) {
+                    map.insert(name.clone(), Arc::clone(ch));
+                }
             }
         }
         if let Some(ref handle) = channel_room_handle_ch {
             let mut map = handle.write();
             for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
+                if !is_native_account_voice_namespace(name) {
+                    map.insert(name.clone(), Arc::clone(ch));
+                }
             }
         }
         if let Some(ref handle) = poll_handle_ch {
             let mut map = handle.write();
             for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
+                if !is_native_account_voice_namespace(name) {
+                    map.insert(name.clone(), Arc::clone(ch));
+                }
             }
         }
         if let Some(ref handle) = escalate_handle_ch {
             let mut map = handle.write();
             for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
+                if !is_native_account_voice_namespace(name) {
+                    map.insert(name.clone(), Arc::clone(ch));
+                }
             }
         }
 

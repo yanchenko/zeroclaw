@@ -37,9 +37,11 @@ struct Playback {
 
 /// One immutable playback mode selected when the admitted pair is created.
 /// It is not possible to convert an already used legacy endpoint to tracked.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PlaybackMode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaybackMode {
+    /// Provider completes turns without an exact native consumption fence.
     Legacy,
+    /// Provider completion is tied to exact native playback consumption.
     Tracked,
 }
 
@@ -117,6 +119,7 @@ pub struct AdmittedCallMedia {
     pub(super) capture: mpsc::Receiver<Capture>,
     playback: Arc<PlaybackState>,
     pub(super) stop: CancellationToken,
+    pub(super) native_route: Option<Arc<()>>,
 }
 
 /// Called only by an already admitted transport owner, with its current
@@ -137,6 +140,18 @@ pub fn admitted_tracked_call_media(
     owner_revocation: &CancellationToken,
 ) -> Result<(MediaEndpoint, AdmittedCallMedia)> {
     admitted_media(alias, owner_revocation, PlaybackMode::Tracked)
+}
+
+#[cfg(any(test, feature = "channel-telegram-account"))]
+pub(super) fn admitted_native_call_media(
+    alias: &str,
+    owner_revocation: &CancellationToken,
+    mode: PlaybackMode,
+    route: Arc<()>,
+) -> Result<(MediaEndpoint, AdmittedCallMedia)> {
+    let (endpoint, mut media) = admitted_media(alias, owner_revocation, mode)?;
+    media.native_route = Some(route);
+    Ok((endpoint, media))
 }
 
 fn admitted_media(
@@ -167,6 +182,7 @@ fn admitted_media(
             capture: input,
             playback,
             stop,
+            native_route: None,
         },
     ))
 }
