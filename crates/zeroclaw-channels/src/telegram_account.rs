@@ -2145,7 +2145,7 @@ impl TelegramAccountChannel {
     /// Present the one pending exact offer to trusted local acceptance UI.
     pub async fn prepare_native_incoming_call(&self) -> Result<Option<NativeIncomingCallOffer>> {
         self.worker
-            .call(|s| {
+            .call_before_native_handoff(|s| {
                 s.expire(Instant::now());
                 match s.pending_native_call {
                     Some(offer) if s.gate.check_voice(offer.authority).is_ok() => {
