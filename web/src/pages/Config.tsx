@@ -321,7 +321,7 @@ export default function Config() {
       }
       if (
         activeSection.key === "channels" &&
-        ["telegram", "wechat", "line"].includes(typeParam)
+        ["telegram", "telegram_account", "wechat", "line"].includes(typeParam)
       ) {
         channelExtraTabs.push({
           key: "bind",

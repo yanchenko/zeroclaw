@@ -823,6 +823,16 @@ async fn persist_and_swap_prepared(
                 "device refresh fence could not be cleared after a failed config save; affected refresh stays unavailable"
             );
         }
+        if e.downcast_ref::<zeroclaw_config::telegram_account::BindingRevocationError>()
+            .is_some()
+        {
+            // The consent fence runs before the atomic write. A refusal must
+            // preserve the exact disk state that the fence observed.
+            return Err(error_response(ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                e.to_string(),
+            )));
+        }
         if let Some(expected) = &credential_check {
             if let Some(conflict) = e.downcast_ref::<ConfigApiError>()
                 && conflict.code == ConfigApiCode::ConfigChangedExternally
@@ -935,7 +945,7 @@ pub struct ChannelBindBody {
 /// (`channel`, `external_peers` and the rest), authorized as a creation; a
 /// bind into an existing group writes only its peer list, classified by its
 /// effect.
-fn channel_bind_write(group: &str, creates_group: bool) -> (String, Option<Verb>) {
+pub(crate) fn channel_bind_write(group: &str, creates_group: bool) -> (String, Option<Verb>) {
     if creates_group {
         (format!("peer_groups.{group}"), Some(Verb::Create))
     } else {

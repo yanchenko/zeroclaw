@@ -13,6 +13,9 @@ use zeroclaw_config::{providers::SpeechToSpeechProviderRef, schema::Config, secr
 use zeroize::{Zeroize, Zeroizing};
 
 pub(super) use zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT as VAULT_FORMAT;
+pub(super) use zeroclaw_config::telegram_account::private_dir;
+#[cfg(feature = "web-onboarding")]
+pub(super) use zeroclaw_config::telegram_account::{clear_grant_marker, clear_voice_grant_marker};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentScope {
@@ -45,12 +48,28 @@ impl EnrollmentScope {
     /// separate authorization decisions, not granted by this lookup.
     pub fn validate_config(&self, config: &Config) -> Result<()> {
         let profile = config.telegram_account_web_profile(&self.alias, &self.agent)?;
+        self.validate_profile(profile)?;
+        ensure!(
+            config.telegram_account_bound_peer(&self.alias)? == Some(self.owner_id),
+            "Telegram verified peer is not bound"
+        );
+        Ok(())
+    }
+
+    /// The trusted record also identifies a saved enrollment when its public
+    /// peer permission is revoked. Repair may verify that enrollment again,
+    /// but cannot restore consent without explicit confirmation.
+    pub(super) fn validate_profile(
+        &self,
+        profile: &zeroclaw_config::schema::TelegramAccountConfig,
+    ) -> Result<()> {
         ensure!(
             !self.operator.is_empty()
                 && profile.account_generation == self.account_generation
                 && profile.self_id == self.self_id
-                && profile.owner_id == self.owner_id
-                && profile.owner_chat_id == self.owner_chat_id
+                && self.owner_id == self.owner_chat_id
+                && self.owner_id != self.self_id
+                && (1..=(1u64 << 53) - 1).contains(&self.owner_id)
                 && profile.api_id == self.api_id
                 && profile.voice_provider == self.voice_provider
                 && Path::new(&profile.state_directory).canonicalize()? == self.state_directory
@@ -120,36 +139,6 @@ pub(super) fn new_database_key() -> Result<Zeroizing<Vec<u8>>> {
     Ok(key)
 }
 
-pub(super) fn private_dir(path: &Path, create: bool) -> Result<PathBuf> {
-    ensure!(
-        path.is_absolute(),
-        "Telegram private directory must be absolute"
-    );
-    if create && !path.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(path)?;
-        }
-        #[cfg(not(unix))]
-        anyhow::bail!("Telegram web vault platform unsupported");
-    }
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        meta.is_dir() && !meta.file_type().is_symlink(),
-        "Telegram private directory invalid"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            meta.permissions().mode() & 0o077 == 0,
-            "Telegram private directory permissions invalid"
-        );
-    }
-    Ok(path.canonicalize()?)
-}
-
 #[cfg(feature = "web-onboarding")]
 fn atomic_private_write(root: &Path, name: &str, data: &[u8]) -> Result<()> {
     let mut suffix = [0u8; 16];
@@ -179,27 +168,6 @@ fn atomic_private_write(root: &Path, name: &str, data: &[u8]) -> Result<()> {
         let _ = fs::remove_file(path);
     }
     result
-}
-
-#[cfg(feature = "web-onboarding")]
-pub(super) fn clear_grant_marker(root: &Path) -> Result<()> {
-    clear_named_grant_marker(root, "chat-grant")
-}
-#[cfg(feature = "web-onboarding")]
-pub(super) fn clear_voice_grant_marker(root: &Path) -> Result<()> {
-    clear_named_grant_marker(root, "voice-grant")
-}
-#[cfg(feature = "web-onboarding")]
-fn clear_named_grant_marker(root: &Path, name: &str) -> Result<()> {
-    let root = private_dir(root, false)?;
-    match fs::remove_file(root.join(name)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    #[cfg(unix)]
-    fs::File::open(root)?.sync_all()?;
-    Ok(())
 }
 
 pub(super) struct Vault {
@@ -303,32 +271,11 @@ impl Vault {
         Ok(record)
     }
     fn read_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let path = self.root.join(self.filename());
-        let meta = fs::symlink_metadata(&path)?;
-        ensure!(
-            meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= 65536,
-            "Telegram vault file invalid"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            ensure!(
-                meta.permissions().mode() & 0o077 == 0,
-                "Telegram vault permissions invalid"
-            );
-        }
-        let encrypted = fs::read_to_string(path)?;
-        ensure!(
-            encrypted.starts_with("enc2:"),
-            "Telegram vault encryption absent"
-        );
-        let bytes = Zeroizing::new(
-            SecretStore::new(&self.config_dir, true)
-                .decrypt(&encrypted)?
-                .into_bytes(),
-        );
-        ensure!(bytes.len() <= 32768, "Telegram vault record too large");
-        Ok(bytes)
+        zeroclaw_config::telegram_account::read_vault_bytes(
+            &self.config_dir,
+            &self.root,
+            self.pending,
+        )
     }
     #[cfg(feature = "web-onboarding")]
     pub fn write(&self, record: &VaultRecord) -> Result<()> {
@@ -654,8 +601,6 @@ mod tests {
                 enabled: true,
                 account_generation: 1,
                 self_id: 11,
-                owner_id: 42,
-                owner_chat_id: 42,
                 api_id: 1,
                 native_library: library.to_str().unwrap().into(),
                 state_directory: root.to_str().unwrap().into(),
@@ -664,7 +609,41 @@ mod tests {
                 web_vault: Some(VAULT_FORMAT.into()),
             },
         );
+        assert!(
+            scope.validate_config(&cfg).is_err(),
+            "an enrolled account without a bound peer must not activate"
+        );
+        cfg.peer_groups.insert(
+            "custom".into(),
+            zeroclaw_config::multi_agent::PeerGroupConfig {
+                channel: "telegram_account.private".into(),
+                external_peers: vec!["42".into()],
+                ..Default::default()
+            },
+        );
         assert!(scope.validate_config(&cfg).is_ok());
+        let mut other_alias = cfg.clone();
+        other_alias.peer_groups.get_mut("custom").unwrap().channel =
+            "telegram_account.other".into();
+        assert!(scope.validate_config(&other_alias).is_err());
+        let mut multiple = cfg.clone();
+        multiple
+            .peer_groups
+            .get_mut("custom")
+            .unwrap()
+            .external_peers
+            .push("43".into());
+        assert!(scope.validate_config(&multiple).is_err());
+        let mut denied = cfg.clone();
+        denied.peer_groups.insert(
+            "deny".into(),
+            zeroclaw_config::multi_agent::PeerGroupConfig {
+                channel: "telegram_account".into(),
+                ignore: vec!["*".into()],
+                ..Default::default()
+            },
+        );
+        assert!(scope.validate_config(&denied).is_err());
         cfg.channels
             .telegram_account
             .get_mut("private")

@@ -20399,7 +20399,7 @@ pub const TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT: &str = "encrypted_file";
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "channels.telegram_account"]
 pub struct TelegramAccountConfig {
-    /// Activates only through the trusted native host after vault validation.
+    /// Enable the verified Telegram account connection.
     #[serde(default)]
     #[tab(Behavior)]
     pub enabled: bool,
@@ -20410,12 +20410,6 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Connection)]
     pub self_id: u64,
-    #[serde(default)]
-    #[tab(Connection)]
-    pub owner_id: u64,
-    #[serde(default)]
-    #[tab(Connection)]
-    pub owner_chat_id: u64,
     /// TDLib application ID, not its encrypted API hash.
     #[serde(default)]
     #[tab(Connection)]
@@ -20428,8 +20422,7 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Connection)]
     pub state_directory: String,
-    /// Exact named speech-to-speech provider profile. Selecting it does not authorize calls or
-    /// establish provider entitlement.
+    /// Voice provider for this account. Enable calls separately in Integrations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[tab(Behavior)]
     pub voice_provider: Option<crate::providers::SpeechToSpeechProviderRef>,
@@ -20463,9 +20456,6 @@ impl TelegramAccountConfig {
         anyhow::ensure!(
             self.account_generation != 0
                 && (1..=MAX_INT53).contains(&self.self_id)
-                && (1..=MAX_INT53).contains(&self.owner_id)
-                && (1..=MAX_INT53).contains(&self.owner_chat_id)
-                && self.self_id != self.owner_id
                 && self.api_id > 0
                 && Path::new(&self.native_library).is_absolute()
                 && Path::new(&self.state_directory).is_absolute(),
@@ -20505,6 +20495,43 @@ impl Config {
             "Telegram managed profile owner mismatch"
         );
         Ok(profile)
+    }
+
+    /// Exact configured peer for a private account. Generic routing may
+    /// accept an alias-wide grant or wildcard; neither identifies an enrolled
+    /// human peer. Keep the existing peer-policy deny precedence.
+    pub fn telegram_account_bound_peer(&self, alias: &str) -> Result<Option<u64>> {
+        let channel = format!("telegram_account.{alias}");
+        let mut selected = None;
+        for group in self.peer_groups.values() {
+            if group.channel.as_str() == "telegram_account" {
+                anyhow::ensure!(
+                    group.external_peers.is_empty(),
+                    "Telegram account binding requires an exact channel alias"
+                );
+            } else if group.channel.as_str() == channel {
+                for peer in &group.external_peers {
+                    let identity = peer.as_str();
+                    let id: u64 = identity.parse()?;
+                    anyhow::ensure!(
+                        (1..=(1u64 << 53) - 1).contains(&id) && id.to_string() == identity,
+                        "Telegram account binding requires a canonical numeric peer"
+                    );
+                    anyhow::ensure!(
+                        selected.is_none_or(|old| old == id),
+                        "Telegram account binding has multiple peers"
+                    );
+                    selected = Some(id);
+                }
+            }
+        }
+        Ok(selected.filter(|id| {
+            peer_policy_admits(
+                &self.channel_external_peers("telegram_account", alias),
+                &[&id.to_string()],
+                |entry, identity| entry == identity,
+            )
+        }))
     }
 
     fn telegram_account_owner(&self, alias: &str) -> Result<&str> {
@@ -33141,6 +33168,11 @@ impl Config {
         let toml_str = ensure_blank_line_before_sections(&doc.to_string());
 
         validate(target_exists.then_some(existing.as_str()), &toml_str)?;
+        crate::telegram_account::revoke_removed_bindings(
+            &config_path,
+            target_exists.then_some(existing.as_str()),
+            &toml_str,
+        )?;
         write_config_atomically(&config_path, &toml_str).await?;
         log_retirements_saved(&retired);
         // Report the path actually written so `save_dirty`'s create
@@ -33356,6 +33388,11 @@ impl Config {
         let toml_str = ensure_blank_line_before_sections(&doc.to_string());
 
         validate(Some(original.as_deref().unwrap_or(&existing)), &toml_str)?;
+        crate::telegram_account::revoke_removed_bindings(
+            &config_path,
+            Some(original.as_deref().unwrap_or(&existing)),
+            &toml_str,
+        )?;
         write_config_atomically(&config_path, &toml_str).await?;
         log_migration_saved(&migrated);
         log_retirements_saved(&retired);
@@ -47149,8 +47186,6 @@ access_token = "tok"
                 enabled: true,
                 account_generation: 1,
                 self_id: 11,
-                owner_id: 42,
-                owner_chat_id: 42,
                 api_id: 1,
                 native_library: "/trusted/libtdjson.so".into(),
                 state_directory: "/private/account".into(),

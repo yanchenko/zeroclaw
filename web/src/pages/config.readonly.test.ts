@@ -92,7 +92,7 @@ function respond(path: string, method: string): Response {
         return json(200, {
           entries: [
             ...Object.entries({
-              account_generation: "1820981033123", api_id: "98765", owner_chat_id: "42", owner_id: "42", self_id: "11",
+              account_generation: "1820981033123", api_id: "98765", self_id: "11",
             }).map(([name, value]) => ({
               path: `${prefix}.${name}`, category: "channels", kind: "integer",
               type_hint: name === "api_id" ? "i32" : "u64", value, populated: true, is_secret: false, tab: "Connection",
