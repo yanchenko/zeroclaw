@@ -7178,7 +7178,7 @@ impl SopEngine {
             .nonblocking()?
             .register_diagnostic_archive(run_id)?
             .ok_or_else(|| {
-                anyhow::anyhow!("SOP diagnostic archive requires a durable run store")
+                anyhow::Error::msg("SOP diagnostic archive requires a durable run store")
             })?;
         Ok(Some(super::trace_archive::TraceTarget {
             path,

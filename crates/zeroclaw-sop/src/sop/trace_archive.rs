@@ -60,10 +60,10 @@ fn selected_fields(value: &Value, keys: &[&str]) -> Value {
 
 /// Metadata-only first slice. No raw prompt, response, tool body, reasoning,
 /// arbitrary event message, error chain or ephemeral payload is retained.
-fn project(value: &Value, run_id: &str, step: u32, attempt: &str) -> Option<Value> {
+fn project(value: &Value, run_id: &str, step: &str, attempt: &str) -> Option<Value> {
     let attrs = value.get("attributes")?;
     if value["zeroclaw"]["sop_run_id"] != run_id
-        || attrs["sop_step"] != step.to_string()
+        || attrs["sop_step"] != step
         || attrs["sop_attempt_id"] != attempt
     {
         return None;
@@ -149,6 +149,7 @@ pub(super) fn open(
         live,
     } = target;
     prepare_dir(path.path())?;
+    let step = step.to_string();
     zeroclaw_log::archive::ArchiveRoute::open(path.path(), MAX_ARCHIVE_BYTES, move |value| {
         if live.as_ref().is_some_and(|handle| {
             !handle.try_read().is_some_and(|config| {
@@ -161,7 +162,7 @@ pub(super) fn open(
         }) {
             return None;
         }
-        project(value, &run_id, step, &attempt)
+        project(value, &run_id, &step, &attempt)
     })
 }
 
