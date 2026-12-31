@@ -1253,6 +1253,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'sops.run_state.completed': 'done',
     'sops.run_state.failed': 'failed',
     'sops.run_state.skipped': 'skipped',
+    'sops.run_status.queued': 'queued',
     'sops.run_status.pending': 'pending',
     'sops.run_status.running': 'running',
     'sops.run_status.cancel_requested': 'stopping',
