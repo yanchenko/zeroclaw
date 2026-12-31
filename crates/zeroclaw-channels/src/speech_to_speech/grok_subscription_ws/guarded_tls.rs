@@ -1,6 +1,6 @@
 //! Actual Grok WebSocket handshake over verified in-memory TLS 1.3.
 //! Uses synthetic certificates, credentials and frames on in-memory pipes.
-use super::{GrokFault, GrokSession, HOST, bearer};
+use super::{GrokFault, GrokSession, GrokVoiceAccess, HOST, bearer};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use rustls::{
@@ -22,6 +22,7 @@ use tokio_rustls::{
 };
 use tokio_util::sync::CancellationToken;
 use tokio_websockets::{Message, ServerBuilder};
+use zeroclaw_config::providers::GrokLiveSpeechProviderConfig;
 
 const TOKEN: &str = "synthetic-grok-tls-grant-f7b4";
 const SYNTHETIC_AUTH: &str = "Bearer synthetic-grok-tls-grant-f7b4";
@@ -94,13 +95,17 @@ async fn verify_transport() {
     let deadline = Instant::now() + Duration::from_secs(4);
     let (consumed, observed) = tokio::sync::oneshot::channel();
     let client_task = async {
-        let session = GrokSession::handshake(
-            client,
-            bearer(TOKEN).unwrap(),
+        let session = GrokSession::connect_with(
+            GrokVoiceAccess::ApiKey {
+                key: TOKEN,
+                voice: "ara",
+                authorize: || async { Ok(()) },
+            },
             1,
             "synthetic broker",
             CancellationToken::new(),
             deadline,
+            async { Ok(client) },
         )
         .await
         .unwrap();
@@ -146,6 +151,7 @@ async fn verify_transport() {
             .unwrap();
         let update: Value =
             serde_json::from_str(socket.next().await.unwrap().unwrap().as_text().unwrap()).unwrap();
+        assert_eq!(update["session"]["voice"], "ara");
         let mut session = update["session"].clone();
         session["id"] = json!("s");
         socket
@@ -174,6 +180,25 @@ async fn verify_transport() {
     };
     tokio::join!(client_task, server_task);
 
+    let (client, server) = local_tls(HOST, true).await;
+    let mut server = server.unwrap();
+    let rejected = GrokSession::connect_with(
+        GrokVoiceAccess::ApiKey {
+            key: TOKEN,
+            voice: "ara",
+            authorize: || async { anyhow::bail!("fixture grant withdrawn") },
+        },
+        1,
+        "synthetic broker",
+        CancellationToken::new(),
+        Instant::now() + Duration::from_secs(4),
+        async { Ok(client.unwrap()) },
+    )
+    .await;
+    assert!(matches!(rejected, Err(GrokFault::Closed)));
+    let read = tokio::time::timeout(Duration::from_secs(1), server.read_u8()).await;
+    assert!(!matches!(read, Ok(Ok(_))), "revoked key reached the wire");
+
     // A trusted TLS peer can still refuse the WebSocket upgrade. Raw
     // response headers must not enter the surfaced error or either logger.
     let (client, server) = local_tls(HOST, true).await;
@@ -183,6 +208,7 @@ async fn verify_transport() {
         GrokSession::handshake(
             client.unwrap(),
             bearer(TOKEN).unwrap(),
+            GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE,
             1,
             "synthetic broker",
             CancellationToken::new(),

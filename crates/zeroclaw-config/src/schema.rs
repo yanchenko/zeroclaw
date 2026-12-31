@@ -29911,6 +29911,19 @@ impl Config {
             }
         }
 
+        for (alias, profile) in &self.providers.speech_to_speech.grok_live {
+            if !profile
+                .auth_mode
+                .accepts_credentials(profile.auth_profile.as_deref(), profile.api_key.as_deref())
+            {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("providers.speech_to_speech.grok_live.{alias}.auth_mode"),
+                    "Grok voice authentication requires credentials for the selected mode"
+                );
+            }
+        }
+
         if self.channels.session_prompts_enabled && self.channels.session_backend != "sqlite" {
             anyhow::bail!(
                 "channels.session_prompts_enabled requires channels.session_backend = \"sqlite\""

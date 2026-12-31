@@ -558,6 +558,16 @@ function resolveMcpTransport(
   return entry ? defaultInputValue(entry) : null;
 }
 
+function voiceAuthPrefix(path: string): string | undefined {
+  return path.match(/^(providers\.speech_to_speech\.[^.]+\.[^.]+)\.[^.]+$/)?.[1];
+}
+
+function voiceAuthMode(path: string, draft: Record<string, string>): string | undefined {
+  const prefix = voiceAuthPrefix(path);
+  if (!prefix || draft[`${prefix}.auth_mode`] === undefined) return undefined;
+  return draft[`${prefix}.auth_mode`] || "subscription";
+}
+
 // Display-only, pre-save validation derived entirely from the entry's own
 // metadata (`kind` + `type_hint`). Returns a short message to show under the
 // input (red), or null when the current draft value looks fine. This NEVER
@@ -1171,6 +1181,26 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     // between a field edited via its own row and one edited via the grid.
     const applyFieldValue = (f: ListResponseEntry, v: string, badNumberInput = false) => {
       const baseline = defaultInputValue(f);
+      const voicePrefix = voiceAuthPrefix(f.path);
+      if (voicePrefix && f.path === `${voicePrefix}.auth_mode`) {
+        v = v || "subscription";
+        const active = v === "api_key" ? "api_key" : "auth_profile";
+        const inactive = v === "api_key" ? "auth_profile" : "api_key";
+        configDraft.unstageTombstone(`${voicePrefix}.${active}`);
+        const previous = entries.find((entry) => entry.path === `${voicePrefix}.${inactive}`);
+        if (previous?.populated) configDraft.stageTombstone(previous.path);
+        else if (previous) configDraft.clearDraft(previous.path);
+        for (const entry of entries) {
+          if (voiceAuthPrefix(entry.path) !== voicePrefix) continue;
+          const options = entry.enum_variants_by_auth_mode?.[v];
+          const current = draft[entry.path];
+          if (options && current && !options.includes(current)) {
+            const next = options[0] ?? "";
+            if (next === defaultInputValue(entry)) configDraft.clearDraft(entry.path);
+            else configDraft.setDraft(entry.path, next, next);
+          }
+        }
+      }
       if (isOptionalNumber(f)) {
         setSavedAt(null);
         if (badNumberInput) {
@@ -1337,7 +1367,11 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
         enabledEntry
           ? sortedEntries.filter((e) => e.path !== enabledEntry.path)
           : sortedEntries
-      ).filter((e) => !groupedPaths.has(e.path));
+      ).filter((e) => {
+        if (groupedPaths.has(e.path)) return false;
+        const mode = voiceAuthMode(e.path, draft);
+        return !mode || (mode === "api_key" ? !e.path.endsWith(".auth_profile") : !e.path.endsWith(".api_key"));
+      });
       const filtered = includePath
         ? base.filter((e) => includePath(e.path))
         : base;
@@ -1347,7 +1381,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
         filter,
         (e) => `${fieldShortLabel(e)} ${e.path}`,
       );
-    }, [sortedEntries, filter, includePath, enabledEntry, groupedPaths]);
+    }, [sortedEntries, filter, includePath, enabledEntry, groupedPaths, draft]);
 
     // Count of fields with a staged edit in this form's scope.
     // Drives the unsaved-changes counter in the sticky save bar. Must be
@@ -1419,7 +1453,9 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     const renderFieldRow = (f: ListResponseEntry, alwaysDeletable = false) => (
       <FieldRow
         key={f.path}
-        entry={f}
+        entry={f.enum_variants_by_auth_mode
+          ? { ...f, enum_variants: f.enum_variants_by_auth_mode[voiceAuthMode(f.path, draft) ?? "subscription"] }
+          : f}
         toolAgent={toolAgent}
         mcpTransport={resolveMcpTransport(f.path, entries, draft)}
         requiredByTransport={requiredByTransport}
@@ -2210,10 +2246,12 @@ function FieldRow({
             aria-label={fieldShortLabel(entry)}
             placeholder={value || undefined}
             options={[
-              { value: "", label: "—" },
+              ...(voiceAuthPrefix(entry.path) && entry.path.endsWith(".auth_mode") ? [] : [{ value: "", label: "—" }]),
               ...(entry.enum_variants ?? []).map((v) => ({
                 value: v,
-                label: v,
+                label: voiceAuthPrefix(entry.path) && entry.path.endsWith(".auth_mode")
+                  ? t(v === "api_key" ? "fieldform.voice_api_key" : "fieldform.voice_subscription")
+                  : v,
               })),
             ]}
           />

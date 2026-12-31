@@ -1,4 +1,4 @@
-//! Fixed-host Grok subscription transport; explicit existing local OAuth only.
+//! Fixed-host Grok voice transport for explicitly selected credentials.
 //! No automatic fallback or retry. Requires actual tracked media ownership.
 #[cfg(test)]
 mod guarded_tls;
@@ -28,7 +28,7 @@ const MINT: &str = "https://api.grok.com/v1/realtime/client_secrets";
 const MAX_GRANT: usize = 8192;
 const MAX_WIRE: usize = 256 * 1024;
 
-fn subscription_ws_url() -> String {
+fn voice_ws_url() -> String {
     format!(
         "wss://api.grok.com/v1/realtime?model={}",
         GrokLiveSpeechProviderConfig::SUBSCRIPTION_MODEL
@@ -108,8 +108,8 @@ pub fn supports_subscription_profile(
 }
 
 /// No proxy support in this fixed direct TLS connector.
-pub fn direct_subscription_available() -> bool {
-    let ws = subscription_ws_url();
+pub fn direct_voice_available() -> bool {
+    let ws = voice_ws_url();
     !zeroclaw_config::schema::websocket_requires_proxy("channel.speech_to_speech", &ws)
         && !zeroclaw_config::schema::websocket_requires_proxy("model_provider.xai", &ws)
 }
@@ -159,7 +159,7 @@ where
     // The same credential snapshot will be used for mint, but the current
     // owner/grant may have changed while its local lookup was pending.
     authorize().await.map_err(|_| GrokFault::Closed)?;
-    if !direct_subscription_available() {
+    if !direct_voice_available() {
         return Err(GrokFault::ProxyRequired);
     }
     if Instant::now() >= deadline || token.is_expiring_within(Duration::from_secs(30)) {
@@ -238,12 +238,8 @@ enum GrokEvent {
 }
 
 impl GrokSession<TlsStream<TcpStream>> {
-    /// Deliberate subscription-only connection. Current provider docs describe
-    /// API-key-backed mint; existing Hermes demonstrates an OAuth path, but
-    /// this profile's entitlement and billing have not been verified live.
-    /// The trusted transport owner must explicitly select this capability.
-    async fn connect_subscription<F, Fut>(
-        access: GrokSubscriptionAccess<'_, F>,
+    async fn connect<F, Fut>(
+        access: GrokVoiceAccess<'_, F>,
         generation: u64,
         instructions: &str,
         stop: CancellationToken,
@@ -253,28 +249,29 @@ impl GrokSession<TlsStream<TcpStream>> {
         F: FnOnce() -> Fut + Send,
         Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
     {
-        if generation == 0 || stop.is_cancelled() || Instant::now() >= deadline {
-            return Err(GrokFault::Closed);
-        }
-        if !direct_subscription_available() {
-            return Err(GrokFault::ProxyRequired);
-        }
-        tokio::select! {
-            biased;
-            _ = stop.cancelled() => Err(GrokFault::Closed),
-            result = timeout_at(deadline, async {
-                let authorization = mint_subscription(access, deadline).await?;
-                let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                    .with_safe_default_protocol_versions().map_err(|_| GrokFault::Transport)?
-                    .with_root_certificates(roots).with_no_client_auth();
-                let tcp = TcpStream::connect((HOST, 443)).await.map_err(|_| GrokFault::Transport)?;
-                let tls = TlsConnector::from(Arc::new(config)).connect(
-                    rustls::pki_types::ServerName::try_from(HOST).map_err(|_| GrokFault::Transport)?, tcp
-                ).await.map_err(|_| GrokFault::Transport)?;
-                Self::handshake(tls, authorization, generation, instructions, stop.clone(), deadline).await
-            }) => result.map_err(|_| GrokFault::Timeout)?,
-        }
+        Self::connect_with(access, generation, instructions, stop, deadline, async {
+            let roots =
+                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| GrokFault::Transport)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            let tcp = TcpStream::connect((HOST, 443))
+                .await
+                .map_err(|_| GrokFault::Transport)?;
+            TlsConnector::from(Arc::new(config))
+                .connect(
+                    rustls::pki_types::ServerName::try_from(HOST)
+                        .map_err(|_| GrokFault::Transport)?,
+                    tcp,
+                )
+                .await
+                .map_err(|_| GrokFault::Transport)
+        })
+        .await
     }
 }
 
@@ -288,9 +285,57 @@ fn protocol_fault(fault: Fault) -> GrokFault {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
+    async fn connect_with<F, Fut>(
+        access: GrokVoiceAccess<'_, F>,
+        generation: u64,
+        instructions: &str,
+        stop: CancellationToken,
+        deadline: Instant,
+        dial: impl std::future::Future<Output = Result<S>> + Send,
+    ) -> Result<Self>
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
+    {
+        if generation == 0 || stop.is_cancelled() || Instant::now() >= deadline {
+            return Err(GrokFault::Closed);
+        }
+        if !direct_voice_available() {
+            return Err(GrokFault::ProxyRequired);
+        }
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err(GrokFault::Closed),
+            result = timeout_at(deadline, async {
+                let (authorization, voice, authorize_key) = match access {
+                    GrokVoiceAccess::Subscription(access) => (
+                        mint_subscription(access, deadline).await?,
+                        GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE,
+                        None,
+                    ),
+                    GrokVoiceAccess::ApiKey { key, voice, authorize } => {
+                        if !GrokLiveSpeechProviderConfig::API_VOICES.contains(&voice) {
+                            return Err(GrokFault::Protocol);
+                        }
+                        (bearer(key)?, voice, Some(authorize))
+                    }
+                };
+                let io = dial.await?;
+                if let Some(authorize) = authorize_key {
+                    authorize().await.map_err(|_| GrokFault::Closed)?;
+                    if !direct_voice_available() {
+                        return Err(GrokFault::ProxyRequired);
+                    }
+                }
+                Self::handshake(io, authorization, voice, generation, instructions, stop.clone(), deadline).await
+            }) => result.map_err(|_| GrokFault::Timeout)?,
+        }
+    }
+
     async fn handshake(
         io: S,
         authorization: HeaderValue,
+        voice: &str,
         generation: u64,
         instructions: &str,
         stop: CancellationToken,
@@ -300,7 +345,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
             return Err(GrokFault::Closed);
         }
         let builder = ClientBuilder::new()
-            .uri(&subscription_ws_url())
+            .uri(&voice_ws_url())
             .map_err(|_| GrokFault::Transport)?
             .add_header(AUTHORIZATION, authorization)
             .map_err(|_| GrokFault::Transport)?
@@ -326,7 +371,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
         }
         let setup = session
             .protocol
-            .setup(instructions)
+            .setup(instructions, voice)
             .map_err(protocol_fault)?;
         session.send_wire(setup, deadline).await?;
         if session.receive_wire(deadline).await? != Event::Ready {
@@ -828,6 +873,7 @@ pub(crate) async fn registered_grok_loopback(
             GrokSession::handshake(
                 io,
                 HeaderValue::from_static("Bearer synthetic"),
+                GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE,
                 1,
                 "Delegate to the agent",
                 stop,
@@ -890,6 +936,39 @@ where
     F: FnOnce() -> Fut + Send,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
 {
+    run_registered_voice_checked(
+        broker,
+        media,
+        GrokVoiceAccess::Subscription(access),
+        generation,
+        instructions,
+        deadline,
+    )
+    .await
+}
+
+pub enum GrokVoiceAccess<'a, F> {
+    Subscription(GrokSubscriptionAccess<'a, F>),
+    ApiKey {
+        key: &'a str,
+        voice: &'a str,
+        authorize: F,
+    },
+}
+
+/// Connect the selected credential mode after media admission.
+pub async fn run_registered_voice_checked<F, Fut>(
+    broker: &crate::speech_to_speech::SpeechToSpeechChannel,
+    media: crate::speech_to_speech::media::AdmittedCallMedia,
+    access: GrokVoiceAccess<'_, F>,
+    generation: u64,
+    instructions: &str,
+    deadline: std::time::Instant,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
+{
     anyhow::ensure!(media.is_tracked(), "Grok requires tracked playback");
     anyhow::ensure!(
         generation != 0
@@ -900,19 +979,14 @@ where
     );
     broker
         .run_registered_owned_provider(media, move |stop| async move {
-            let session = GrokSession::connect_subscription(
-                access,
-                generation,
-                instructions,
-                stop,
-                deadline.into(),
-            )
-            .await
-            .map_err(|e| {
-                anyhow::Error::msg(format!("Grok subscription connection unavailable: {e:?}"))
-            })?;
+            let session =
+                GrokSession::connect(access, generation, instructions, stop, deadline.into())
+                    .await
+                    .map_err(|e| {
+                        anyhow::Error::msg(format!("Grok voice connection unavailable: {e:?}"))
+                    })?;
             session.into_owned(deadline).map_err(|e| {
-                anyhow::Error::msg(format!("Grok subscription attachment unavailable: {e:?}"))
+                anyhow::Error::msg(format!("Grok voice attachment unavailable: {e:?}"))
             })
         })
         .await
@@ -1101,6 +1175,7 @@ mod tests {
             let client = GrokSession::handshake(
                 client,
                 HeaderValue::from_static("Bearer synthetic"),
+                GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE,
                 1,
                 "synthetic broker",
                 CancellationToken::new(),
@@ -1145,6 +1220,7 @@ mod tests {
         let client = GrokSession::handshake(
             client,
             HeaderValue::from_static("Bearer synthetic"),
+            GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE,
             1,
             "synthetic broker",
             CancellationToken::new(),
@@ -1263,6 +1339,7 @@ mod tests {
         let session = GrokSession::handshake(
             client,
             HeaderValue::from_static("Bearer synthetic"),
+            GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE,
             1,
             "Delegate to the agent",
             CancellationToken::new(),
@@ -1326,6 +1403,7 @@ mod tests {
         let client = GrokSession::handshake(
             client,
             HeaderValue::from_static("Bearer synthetic"),
+            GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE,
             1,
             "synthetic broker",
             CancellationToken::new(),

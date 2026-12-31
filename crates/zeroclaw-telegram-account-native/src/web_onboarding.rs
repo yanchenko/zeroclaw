@@ -212,38 +212,62 @@ async fn voice_binding(config: &Config, scope: &EnrollmentScope) -> Result<Voice
         #[cfg(feature = "grok-subscription-ws")]
         Some(SpeechToSpeechProviderEntry::GrokLive(profile)) => {
             use zeroclaw_channels::speech_to_speech::grok_subscription_ws::{
-                direct_subscription_available, supports_subscription_profile,
+                direct_voice_available, supports_subscription_profile,
             };
             use zeroclaw_providers::auth::AuthService;
             ensure!(
-                direct_subscription_available(),
-                "Telegram Grok subscription proxy unsupported"
+                direct_voice_available(),
+                "Telegram Grok voice proxy unsupported"
             );
-            let name = profile
-                .auth_profile
-                .as_deref()
-                .filter(|name| {
-                    supports_subscription_profile(
-                        profile.model.as_deref(),
-                        profile.voice.as_deref(),
-                        name,
+            use zeroclaw_config::providers::VoiceAuthMode;
+            match profile.auth_mode {
+                VoiceAuthMode::Subscription => {
+                    let name = profile
+                        .subscription_profile()
+                        .filter(|name| {
+                            supports_subscription_profile(
+                                profile.model.as_deref(),
+                                profile.voice.as_deref(),
+                                name,
+                            )
+                        })
+                        .ok_or_else(|| {
+                            anyhow::Error::msg("Telegram Grok subscription profile unavailable")
+                        })?;
+                    let binding = AuthService::from_config(config)
+                        .xai_voice_binding(name)
+                        .await?
+                        .ok_or_else(|| {
+                            anyhow::Error::msg("Telegram Grok subscription credential unavailable")
+                        })?;
+                    (
+                        name.to_owned(),
+                        Sha256::digest(serde_json::to_vec(&(selected, profile))?).into(),
+                        binding,
+                        Some(VoiceCredentialKind::GrokOAuth),
                     )
-                })
-                .ok_or_else(|| {
-                    anyhow::Error::msg("Telegram Grok subscription profile unavailable")
-                })?;
-            let binding = AuthService::from_config(config)
-                .xai_voice_binding(name)
-                .await?
-                .ok_or_else(|| {
-                    anyhow::Error::msg("Telegram Grok subscription credential unavailable")
-                })?;
-            (
-                name.to_owned(),
-                Sha256::digest(serde_json::to_vec(&(selected, profile))?).into(),
-                binding,
-                Some(VoiceCredentialKind::GrokOAuth),
-            )
+                }
+                VoiceAuthMode::ApiKey => {
+                    let key = profile
+                        .api_key()
+                        .ok_or_else(|| anyhow::Error::msg("Telegram Grok API key unavailable"))?;
+                    let mut credential = Sha256::new();
+                    credential.update(b"zeroclaw:grok-voice-api-key/v1\0");
+                    credential.update(key.as_bytes());
+                    (
+                        selected.as_str().to_owned(),
+                        Sha256::digest(serde_json::to_vec(&(
+                            selected,
+                            profile.auth_mode,
+                            &profile.model,
+                            &profile.voice,
+                        ))?)
+                        .into(),
+                        credential.finalize().into(),
+                        Some(VoiceCredentialKind::GrokApiKey),
+                    )
+                }
+            }
         }
         _ => anyhow::bail!("Telegram selected voice provider unavailable"),
     };
@@ -552,6 +576,7 @@ pub struct SetupStatus {
     pub voice_available: bool,
     pub voice_eligible: bool,
     pub voice_confirmation: Option<String>,
+    pub voice_uses_api_key: bool,
     pub voice_restart_required: bool,
 }
 
@@ -800,6 +825,7 @@ impl WebAccountController {
                 voice_available: false,
                 voice_eligible: false,
                 voice_confirmation: None,
+                voice_uses_api_key: false,
                 voice_restart_required: false,
             };
         }
@@ -912,6 +938,14 @@ impl WebAccountController {
                         result.voice_confirmation =
                             active.voice_presentation.as_ref().map(|p| p.id.clone());
                         result.voice_eligible = result.voice_confirmation.is_some();
+                        result.voice_uses_api_key =
+                            active
+                                .voice_presentation
+                                .as_ref()
+                                .is_some_and(|presentation| {
+                                    presentation.grant.credential_kind
+                                        == Some(super::web_vault::VoiceCredentialKind::GrokApiKey)
+                                });
                     }
                 }
             } else {
@@ -2045,6 +2079,7 @@ fn empty_status(phase: &'static str) -> SetupStatus {
         voice_available: false,
         voice_eligible: false,
         voice_confirmation: None,
+        voice_uses_api_key: false,
         voice_restart_required: false,
     }
 }
@@ -2149,7 +2184,7 @@ impl ManagedAccount {
                 })
             });
             let expected_grok = match kind {
-                VoiceCredentialKind::GeminiApiKey => None,
+                VoiceCredentialKind::GeminiApiKey | VoiceCredentialKind::GrokApiKey => None,
                 VoiceCredentialKind::GrokOAuth => Some(grant.account_binding?),
             };
             let factory = self
@@ -2846,11 +2881,15 @@ mod tests {
     #[tokio::test]
     async fn paired_gemini_and_grok_voice_use_exact_provider_consent_and_restart() {
         use zeroclaw_config::providers::{
-            GeminiLiveSpeechProviderConfig, GrokLiveSpeechProviderConfig,
+            GeminiLiveSpeechProviderConfig, GrokLiveSpeechProviderConfig, VoiceAuthMode,
         };
         use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
 
-        for family in ["gemini_live", "grok_live"] {
+        for (family, paid) in [
+            ("gemini_live", false),
+            ("grok_live", false),
+            ("grok_live", true),
+        ] {
             let (_dir, mut config) = fixture();
             config.agents.get_mut("agent").unwrap().model_provider =
                 zeroclaw_config::providers::ModelProviderRef::new("openai.fixture");
@@ -2880,7 +2919,13 @@ mod tests {
             config.providers.speech_to_speech.grok_live.insert(
                 "fixture".into(),
                 GrokLiveSpeechProviderConfig {
-                    auth_profile: Some("xai:fixture".into()),
+                    auth_mode: if paid {
+                        VoiceAuthMode::ApiKey
+                    } else {
+                        VoiceAuthMode::Subscription
+                    },
+                    auth_profile: (!paid).then(|| "xai:fixture".into()),
+                    api_key: paid.then(|| "fixture-grok-api-key".into()),
                     model: None,
                     voice: None,
                 },
@@ -2911,7 +2956,7 @@ mod tests {
                         .unwrap();
                 }
             };
-            if family == "grok_live" {
+            if family == "grok_live" && !paid {
                 store("fixture-access-one").await;
             }
             let verify = |channel: Arc<
@@ -2946,6 +2991,7 @@ mod tests {
             first.restore_consent(&live.handle()).await.unwrap();
             let presentation = first.status(&live.handle(), "shared-operator").await;
             assert!(presentation.voice_eligible);
+            assert_eq!(presentation.voice_uses_api_key, paid);
             let confirmation = presentation.voice_confirmation.unwrap();
             assert!(
                 managed
@@ -3039,7 +3085,27 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            if family == "grok_live" {
+            if paid {
+                let mut replaced = config.clone();
+                replaced
+                    .providers
+                    .speech_to_speech
+                    .grok_live
+                    .get_mut("fixture")
+                    .unwrap()
+                    .api_key = Some("replacement-key".into());
+                live.publish(live.next_revision().unwrap(), replaced.clone())
+                    .unwrap();
+                assert!(!transport.managed_answer_current());
+                assert!(fresh.operator_current(&live.handle()).await);
+                assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
+                assert!(
+                    fresh
+                        .decide_incoming(&replaced, "shared-operator", &offer, true)
+                        .await
+                        .is_err()
+                );
+            } else if family == "grok_live" {
                 store("fixture-access-two").await;
                 assert!(fresh.operator_current(&live.handle()).await);
                 assert!(

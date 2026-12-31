@@ -94,6 +94,7 @@ impl EnrollmentScope {
 pub(super) enum VoiceCredentialKind {
     GeminiApiKey,
     GrokOAuth,
+    GrokApiKey,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -524,7 +525,8 @@ impl Vault {
         };
         match (family, grant.credential_kind) {
             ("gpt_live", None) => qualified("openai-codex:"),
-            ("gemini_live", Some(VoiceCredentialKind::GeminiApiKey)) => {
+            ("gemini_live", Some(VoiceCredentialKind::GeminiApiKey))
+            | ("grok_live", Some(VoiceCredentialKind::GrokApiKey)) => {
                 grant.profile == provider.as_str()
             }
             ("grok_live", Some(VoiceCredentialKind::GrokOAuth)) => qualified("xai:"),

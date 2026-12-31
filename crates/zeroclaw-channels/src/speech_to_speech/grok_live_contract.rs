@@ -121,7 +121,7 @@ impl GrokContract {
             _ => Err(Fault::NotReady),
         }
     }
-    pub(super) fn setup(&mut self, instructions: &str) -> Result<Value> {
+    pub(super) fn setup(&mut self, instructions: &str, voice: &str) -> Result<Value> {
         if self.phase != Phase::New
             || self.session_id.is_none()
             || self.conversation_id.is_none()
@@ -132,13 +132,14 @@ impl GrokContract {
         if instructions.trim().is_empty()
             || instructions.len() > MAX_ARGS
             || instructions.contains('\0')
+            || !GrokLiveSpeechProviderConfig::API_VOICES.contains(&voice)
         {
             return Err(Fault::Invalid);
         }
         let tools=super::broker_functions().into_iter().map(|decl|json!({
             "type":"function","name":decl.name,"description":decl.description,"parameters":decl.parameters
         })).collect::<Vec<_>>();
-        let session = json!({"instructions":instructions,"voice":GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE,"turn_detection":{"type":"server_vad"},
+        let session = json!({"instructions":instructions,"voice":voice,"turn_detection":{"type":"server_vad"},
             "resumption":{"enabled":false},"audio":{"input":{"format":{"type":"audio/pcm","rate":16000},"transport":"json"},
             "output":{"format":{"type":"audio/pcm","rate":24000},"transport":"json"}},"tools":tools});
         self.requested = Some(session.clone());
@@ -426,7 +427,11 @@ mod tests {
     }
     fn configure(s: &mut GrokContract) -> Value {
         created(s);
-        s.setup("Delegate to the existing agent").unwrap()
+        s.setup(
+            "Delegate to the existing agent",
+            GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE,
+        )
+        .unwrap()
     }
     fn ready(s: &mut GrokContract) -> Value {
         let setup = configure(s);

@@ -287,7 +287,7 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
 test('one explicit provider-specific Voice confirmation for Gemini and Grok', async () => {
   const root = '/api/telegram-account/onboarding';
   const json = (value: unknown) => new Response(JSON.stringify(value), {headers:{'Content-Type':'application/json'}});
-  for (const provider of ['gemini_live.personal','grok_live.personal']) {
+  for (const [provider, paid] of [['gemini_live.personal',false],['grok_live.personal',false],['grok_live.personal',true]] as const) {
     let pending = false;
     const calls: Record<string,unknown>[] = [];
     globalThis.fetch = async (input,init) => {
@@ -297,7 +297,7 @@ test('one explicit provider-specific Voice confirmation for Gemini and Grok', as
         phase:'connected',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
         candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,voice_provider:provider},
         verified_identity:null,chat_consent_after_binding:false,chat_allowed:true,voice_allowed:false,voice_available:false,
-        voice_restart_required:pending,voice_eligible:!pending,voice_confirmation:pending?null:'provider-fixture',
+        voice_restart_required:pending,voice_eligible:!pending,voice_confirmation:pending?null:'provider-fixture',voice_uses_api_key:paid,
       });
       assert.equal(path,root+'/voice-consent');
       calls.push(JSON.parse(String(init?.body)));
@@ -309,7 +309,7 @@ test('one explicit provider-specific Voice confirmation for Gemini and Grok', as
     await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
     const rendered = JSON.stringify(tree.toJSON());
     assert.ok(rendered.includes(provider));
-    assert.ok(rendered.includes(provider.startsWith('gemini') ? 'may incur charges' : 'includes voice access'));
+    assert.ok(rendered.includes(provider.startsWith('gemini') ? 'may incur charges' : paid ? 'billed to your API key' : 'includes voice access'));
     assert.equal(calls.length,0);
     const button = tree.root.findAllByType('button').find(n=>n.props['aria-label']==='Enable voice calls');
     assert.ok(button);

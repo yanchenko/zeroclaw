@@ -1,6 +1,6 @@
 //! Per-section field visibility helpers.
 
-use crate::providers::{GptLiveSpeechProviderConfig, GrokLiveSpeechProviderConfig};
+use crate::providers::{GptLiveSpeechProviderConfig, GrokLiveSpeechProviderConfig, VoiceAuthMode};
 use crate::schema::Config;
 use crate::traits::{PropFieldInfo, PropKind};
 
@@ -38,9 +38,9 @@ pub fn excluded_paths(cfg: &Config, prefix: &str) -> Vec<String> {
     Vec::new()
 }
 
-/// Use the subscription model and voice catalogs for named voice profiles.
-pub fn describe_named_speech_field(mut field: PropFieldInfo) -> PropFieldInfo {
-    let Some((family, (_, leaf))) = field
+/// Describe the model and voice catalogs for the selected named profile mode.
+pub fn describe_named_speech_field(config: &Config, mut field: PropFieldInfo) -> PropFieldInfo {
+    let Some((family, (alias, leaf))) = field
         .name
         .strip_prefix("providers.speech_to_speech.")
         .and_then(|rest| rest.split_once('.'))
@@ -60,6 +60,21 @@ pub fn describe_named_speech_field(mut field: PropFieldInfo) -> PropFieldInfo {
         }),
         ("grok_live", "model") => {
             Some(|| vec![GrokLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()])
+        }
+        ("grok_live", "voice")
+            if config
+                .providers
+                .speech_to_speech
+                .grok_live
+                .get(alias)
+                .is_some_and(|profile| profile.auth_mode == VoiceAuthMode::ApiKey) =>
+        {
+            Some(|| {
+                GrokLiveSpeechProviderConfig::API_VOICES
+                    .iter()
+                    .map(|voice| (*voice).into())
+                    .collect()
+            })
         }
         ("grok_live", "voice") => {
             Some(|| vec![GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE.into()])

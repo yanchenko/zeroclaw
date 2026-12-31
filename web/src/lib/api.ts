@@ -582,6 +582,8 @@ export interface ListResponseEntry {
   is_secret: boolean;
   /** Variants for `kind === 'enum'` fields (drives <select> options). */
   enum_variants?: string[];
+  /** Voice provider options by the current authentication mode. */
+  enum_variants_by_auth_mode?: Record<string, string[]>;
   /**
    * Alias namespace for `kind === 'alias-ref'` fields (drives the resolved
    * picker). Optional on the wire: when it is absent, FieldForm derives the
