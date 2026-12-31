@@ -2232,3 +2232,9 @@ service-control-active-turn-refused = Service stop, restart, or uninstall was no
 # Durable transcript recovery record only; hydration does not send a message or
 # automatically replay tools. The preceding durable user row owns the request.
 channel-runtime-interrupted-request = [Request interrupted before a final result was recorded. Your preceding request is preserved. Some actions may already have completed; their outcomes are unverified here. Ask to continue from that request, first checking current state and operation receipts before repeating any external action. No automatic retry was started.]
+
+channel-telegram-account-live-input-unsupported = Your message was not sent to the live model: this voice session does not support typed input.
+channel-telegram-account-live-input-not-offered = Your message was not sent to the live model. Please resend it if needed.
+channel-telegram-account-live-input-delivery-unknown = Delivery to the live model could not be confirmed. It will not be resent automatically.
+
+channel-telegram-account-live-input-unsupported-media = Your attachment was not sent to the live model: this voice session does not support that attachment.

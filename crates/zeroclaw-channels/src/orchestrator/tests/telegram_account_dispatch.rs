@@ -898,6 +898,12 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
                 .unwrap();
             assert!(sent.lock().unwrap().is_empty());
             assert_eq!(f.sent_count(), 1);
+            assert_eq!(
+                f.sends.lock().unwrap().as_slice(),
+                &[zeroclaw_i18n::get_required_cli_string(
+                    "channel-telegram-account-live-input-not-offered"
+                )]
+            );
             assert!(pending.try_recv().is_err());
             assert!(f.incoming.lock().await.try_recv().is_err());
             listener.abort();
@@ -946,6 +952,12 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
             assert!(pending.try_recv().is_err());
             assert!(f.incoming.lock().await.try_recv().is_err());
             assert_eq!(f.sent_count(), 1);
+            assert_eq!(
+                f.sends.lock().unwrap().as_slice(),
+                &[zeroclaw_i18n::get_required_cli_string(
+                    "channel-telegram-account-live-input-delivery-unknown"
+                )]
+            );
             let _ = call.await.unwrap();
             listener.abort();
             f.close().await.unwrap();
