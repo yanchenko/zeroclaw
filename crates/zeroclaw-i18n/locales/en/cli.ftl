@@ -2249,3 +2249,9 @@ turn-poll-route-unavailable = Current Telegram conversation route is unavailable
 turn-poll-account-unavailable = Current Telegram conversation account is unavailable.
 turn-poll-invalid-arguments = Invalid Telegram poll arguments.
 turn-poll-cross-route-refused = Telegram poll must target the exact current conversation.
+
+channel-telegram-account-live-input-unsupported = Your message was not sent to the live model: this voice session does not support typed input.
+channel-telegram-account-live-input-not-offered = Your message was not sent to the live model. Please resend it if needed.
+channel-telegram-account-live-input-delivery-unknown = Delivery to the live model could not be confirmed. It will not be resent automatically.
+
+channel-telegram-account-live-input-unsupported-media = Your attachment was not sent to the live model: this voice session does not support that attachment.
