@@ -128,11 +128,10 @@ impl ActiveCapture {
         if matches!(
             update,
             TranscriptUpdate::FinalFragment | TranscriptUpdate::FinalSnapshot
-        ) {
-            if let Some(mut completed) = self.pending[index].take() {
-                completed.finalized = true;
-                self.turns.push(completed);
-            }
+        ) && let Some(mut completed) = self.pending[index].take()
+        {
+            completed.finalized = true;
+            self.turns.push(completed);
         }
     }
 
@@ -599,19 +598,17 @@ impl TranscriptPermit {
                 .active
                 .as_ref()
                 .is_some_and(|active| Arc::ptr_eq(&active.key, &self.key))
+            && let Some(active) = state.active.take()
+            && self.key.ready.load(Ordering::Acquire)
+            && !self.slot.stop.is_cancelled()
+            && !self.key.enabled.is_cancelled()
         {
-            if let Some(active) = state.active.take()
-                && self.key.ready.load(Ordering::Acquire)
-                && !self.slot.stop.is_cancelled()
-                && !self.key.enabled.is_cancelled()
-            {
-                state.last = Some(RetainedTranscript {
-                    ended: Instant::now(),
-                    snapshot: active.finish(),
-                    cancel: self.slot.stop.child_token(),
-                    summary: None,
-                });
-            }
+            state.last = Some(RetainedTranscript {
+                ended: Instant::now(),
+                snapshot: active.finish(),
+                cancel: self.slot.stop.child_token(),
+                summary: None,
+            });
         }
     }
 }
