@@ -244,8 +244,9 @@ impl StagedFinalAttachment {
     }
 }
 
-const TEXT_ONLY_DRAFT_REASON: &str =
-    "the originating draft can only be finalized as text on its existing receipt";
+fn text_only_draft_reason() -> String {
+    crate::i18n::get_required_tool_string("tool-send-via-error-text-only-draft")
+}
 
 fn text_only_draft_owns(target: Option<&str>) -> bool {
     TURN_ROUTING
@@ -265,7 +266,7 @@ fn text_only_draft_owns(target: Option<&str>) -> bool {
 fn reject_text_only_draft() -> ToolResult {
     ToolResult {
         success: false,
-        output: ToolOutput::json(json!({"status":"rejected", "reason":TEXT_ONLY_DRAFT_REASON})),
+        output: ToolOutput::json(json!({"status":"rejected", "reason":text_only_draft_reason()})),
         error: None,
     }
 }
@@ -1377,7 +1378,7 @@ impl Tool for SendViaTool {
                 output: ToolOutput::json(json!({
                     "target": resolved_channel.as_deref().unwrap_or("<originating>"),
                     "status": if has_turn_routing() { "rejected" } else { "ignored" },
-                    "reason": if text_only_rejected { TEXT_ONLY_DRAFT_REASON.to_string() }
+                    "reason": if text_only_rejected { text_only_draft_reason() }
                         else if has_turn_routing() { crate::i18n::get_required_tool_string("tool-send-via-final-attachment-error-staged-route") }
                         else { "routing is only available while handling a channel turn".to_string() }
                 })),
@@ -1860,8 +1861,9 @@ mod tests {
             let result = tool.execute(args).await.unwrap();
             assert!(!result.success);
             let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-            assert!(
-                out["reason"].as_str().unwrap().contains("existing receipt"),
+            assert_eq!(
+                out["reason"].as_str().unwrap(),
+                crate::i18n::get_required_tool_string("tool-send-via-error-text-only-draft"),
                 "{out}"
             );
             assert!(routing.lock().unwrap().is_empty());
