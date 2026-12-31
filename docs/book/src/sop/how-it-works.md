@@ -177,8 +177,9 @@ responses, tool bodies, reasoning, errors or pairing credentials. Global
 trace persistence and payload policies are unchanged. Treat files as private.
 
 Each file is bounded to 8 MiB and each retained row to 16 KiB, with a bounded
-nonblocking 128-row handoff. Overflow, whole rows omitted by the archive budget and
-interrupted routes are reported in segment footers where possible; an absent
+nonblocking 128-row handoff. Overflow and interrupted routes are reported in segment footers where possible.
+At the byte cap, a permanent `archive_saturated` footer marks all subsequent
+attempts as unrecorded; the file is never reopened for further append. An absent
 footer or partial tail after termination is incomplete, not a successful run.
 The diagnostic archive can be unavailable without changing execution or
 repeating effects. Terminal deletion follows the actual existing run-store

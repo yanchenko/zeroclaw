@@ -108,7 +108,6 @@ fn project(value: &Value, run_id: &str, step: u32, attempt: &str) -> Option<Valu
             "tool_call_count",
             "native_tool_calls",
             "parsed_tool_calls",
-            "tool_call_id",
             "status",
             "effective_agent",
             "success",

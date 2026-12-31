@@ -39,7 +39,8 @@ struct Completion {
 }
 
 struct Target {
-    tx: SyncSender<Vec<u8>>,
+    tx: Mutex<Option<SyncSender<Vec<u8>>>>,
+    key: PathBuf,
     max_bytes: u64,
     counters: Arc<Counters>,
     completion: Arc<Completion>,
@@ -88,17 +89,21 @@ impl ArchiveRoute {
         let target = {
             let mut registry = targets().lock();
             registry.retain(|_, target| target.strong_count() > 0);
-            if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
+            let target = if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
                 ensure!(
                     existing.max_bytes == max_bytes,
                     "archive limit differs from the active writer"
                 );
                 existing
             } else {
-                let file = open_file(&dir, &name, true)?;
+                let mut file = open_file(&dir, &name, true)?;
                 crate::temp_guard::try_lock_file(&file).map_err(|error| {
                     anyhow::anyhow!("archive file already owned or lock unavailable: {error}")
                 })?;
+                ensure!(
+                    !archive_saturated(&mut file)?,
+                    "diagnostic archive byte limit reached"
+                );
                 let (tx, rx) = mpsc::sync_channel(QUEUE_ROWS);
                 let counters = Arc::new(Counters::default());
                 let completion = Arc::new(Completion::default());
@@ -112,7 +117,8 @@ impl ArchiveRoute {
                         worker_completion.changed.notify_all();
                     })?;
                 let target = Arc::new(Target {
-                    tx,
+                    tx: Mutex::new(Some(tx)),
+                    key: key.clone(),
                     max_bytes,
                     counters,
                     completion,
@@ -120,9 +126,10 @@ impl ArchiveRoute {
                 });
                 registry.insert(key, Arc::downgrade(&target));
                 target
-            }
+            };
+            target.routes.fetch_add(1, Ordering::AcqRel);
+            target
         };
-        target.routes.fetch_add(1, Ordering::AcqRel);
         let id = uuid::Uuid::new_v4().to_string();
         let state = Arc::new(RouteState {
             target,
@@ -162,7 +169,13 @@ impl ArchiveRoute {
         if interrupted {
             target.counters.interrupted.fetch_add(1, Ordering::Relaxed);
         }
-        target.routes.fetch_sub(1, Ordering::AcqRel) == 1
+        let mut registry = targets().lock();
+        let last = target.routes.fetch_sub(1, Ordering::AcqRel) == 1;
+        if last {
+            registry.remove(&target.key);
+            target.tx.lock().take();
+        }
+        last
     }
 }
 
@@ -236,7 +249,13 @@ pub(crate) fn offer(value: &Value) {
         return;
     }
     let active = route.active.lock();
-    if *active && target.tx.try_send(row.0).is_err() {
+    if *active
+        && target
+            .tx
+            .lock()
+            .as_ref()
+            .is_none_or(|tx| tx.try_send(row.0).is_err())
+    {
         target.counters.dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -257,12 +276,13 @@ fn private_parent(path: &Path) -> Result<(Dir, PathBuf, PathBuf)> {
             "archive parent is not private"
         );
     }
+    let parent = parent.canonicalize()?;
     let top = Dir::open_ambient_dir(
         parent.parent().context("archive parent root missing")?,
         ambient_authority(),
     )?;
     let dir = top.open_dir_nofollow(parent.file_name().context("archive parent name missing")?)?;
-    Ok((dir, PathBuf::from(name), parent.canonicalize()?.join(name)))
+    Ok((dir, PathBuf::from(name), parent.join(name)))
 }
 
 fn open_file(dir: &Dir, name: &Path, create: bool) -> Result<File> {
@@ -344,6 +364,28 @@ fn marker(file: &mut File, length: &mut u64, limit: u64, value: Value) -> Result
     append(file, length, limit, &row)
 }
 
+// The terminal saturation marker reserves space permanently, so later
+// attempts cannot turn a complete earlier footer into a misleading archive.
+fn archive_saturated(file: &mut File) -> Result<bool> {
+    let length = file.metadata()?.len();
+    if length == 0 {
+        return Ok(false);
+    }
+    let count = usize::try_from(length.min(FOOTER_BYTES))?;
+    file.seek(SeekFrom::End(-i64::try_from(count)?))?;
+    let mut tail = vec![0; count];
+    file.read_exact(&mut tail)?;
+    let Some(tail) = tail.strip_suffix(b"\n") else {
+        return Ok(false);
+    };
+    let row = tail
+        .rsplit(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    Ok(serde_json::from_slice::<Value>(row)
+        .is_ok_and(|value| value["archive_status"] == "archive_saturated"))
+}
+
 fn write_archive(mut file: File, rx: mpsc::Receiver<Vec<u8>>, max_bytes: u64, counters: &Counters) {
     if let Err(error) = write_archive_inner(&mut file, rx, max_bytes, counters) {
         // Do not emit through the capture layer: the archive may be the
@@ -359,7 +401,8 @@ fn write_archive_inner(
     counters: &Counters,
 ) -> Result<()> {
     let mut length = file.metadata()?.len();
-    let data_limit = max_bytes.saturating_sub(FOOTER_BYTES);
+    let normal_footer_limit = max_bytes.saturating_sub(FOOTER_BYTES);
+    let data_limit = normal_footer_limit.saturating_sub(FOOTER_BYTES);
     let mut partial_tail = false;
     if length > 0 {
         file.seek(SeekFrom::End(-1))?;
@@ -368,7 +411,7 @@ fn write_archive_inner(
         if last != *b"\n" {
             partial_tail = true;
             ensure!(
-                append(file, &mut length, data_limit, b"\n")?,
+                append(file, &mut length, normal_footer_limit, b"\n")?,
                 "archive partial tail reaches cap"
             );
         }
@@ -382,24 +425,35 @@ fn write_archive_inner(
             "archive_status":"segment_started","segment_id":segment_id,"previous_partial_tail":partial_tail,
         }),
     )?;
+    let mut saturated = !started;
     for row in rx {
-        if !started || !append(file, &mut length, data_limit, &row)? {
+        if saturated || !append(file, &mut length, data_limit, &row)? {
+            saturated = true;
             counters.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
     let dropped = counters.dropped.load(Ordering::Acquire);
     let interrupted = counters.interrupted.load(Ordering::Acquire);
-    marker(
-        file,
-        &mut length,
-        max_bytes,
-        json!({
-            "archive_status":"segment_closed","segment_id":segment_id,"dropped":dropped,
-            "interrupted_routes":interrupted,
-            "terminal_observed":counters.terminal.load(Ordering::Acquire),
-            "complete":started && !partial_tail && dropped == 0 && interrupted == 0,
-        }),
-    )?;
+    let footer = json!({
+        "archive_status":if saturated { "archive_saturated" } else { "segment_closed" },
+        "segment_id":segment_id,"dropped":dropped,
+        "interrupted_routes":interrupted,
+        "terminal_observed":counters.terminal.load(Ordering::Acquire),
+        "complete":!saturated && !partial_tail && dropped == 0 && interrupted == 0,
+    });
+    ensure!(
+        marker(
+            file,
+            &mut length,
+            if saturated {
+                max_bytes
+            } else {
+                normal_footer_limit
+            },
+            footer
+        )?,
+        "archive footer exceeds reserved space"
+    );
     file.sync_all()?;
     Ok(())
 }
