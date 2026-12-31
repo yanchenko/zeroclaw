@@ -13219,6 +13219,152 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn telegram_paced_poll_cancellation_respects_actual_http_offer_boundary() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_api::tool::Tool;
+        use zeroclaw_config::policy::SecurityPolicy;
+        use zeroclaw_tools::poll::PollTool;
+
+        for offered in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/getMe$"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}}),
+                    ),
+                )
+                .expect(2)
+                .mount(&server)
+                .await;
+            let chat = || {
+                ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok":true,"result":{"id":123,"type":"private","username":"alice"}}),
+            )
+            };
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/getChat$"))
+                .respond_with(if offered {
+                    chat()
+                } else {
+                    chat().set_delay(Duration::from_millis(750))
+                })
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/getChat$"))
+                .respond_with(chat())
+                .expect(1)
+                .mount(&server)
+                .await;
+            let receipt = || {
+                ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok":true,"result":{"message_id":101,"chat":{"id":123},"poll":{"id":"fixture-poll"}}}),
+            )
+            };
+            if offered {
+                Mock::given(method("POST"))
+                    .and(path_regex(r"/bot[^/]+/sendPoll$"))
+                    .respond_with(receipt().set_delay(Duration::from_millis(750)))
+                    .up_to_n_times(1)
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/sendPoll$"))
+                .respond_with(receipt())
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/sendMessage$"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let inner: Arc<dyn Channel> = Arc::new(
+                TelegramChannel::new(
+                    "fixture-token".into(),
+                    "fixture",
+                    Arc::new(|| vec!["alice".into()]),
+                    false,
+                )
+                .with_api_base(server.uri())
+                .with_trusted_dm_user_resolver(Arc::new(Vec::new)),
+            );
+            let channel = crate::paced_channel::PacedChannel::wrap(
+                inner,
+                &TelegramConfig {
+                    reply_min_interval_secs: 1,
+                    reply_queue_depth_max: 4,
+                    ..TelegramConfig::default()
+                },
+            );
+            let tool = PollTool::new(
+                Arc::new(SecurityPolicy::default()),
+                Arc::new(parking_lot::RwLock::new(HashMap::from([(
+                    "telegram.fixture".to_owned(),
+                    channel,
+                )]))),
+            );
+            let request = |question: &str| {
+                serde_json::json!({
+                    "channel":"telegram.fixture","recipient":"123","question":question,"options":["A","B"]
+                })
+            };
+            let mut first = Box::pin(tool.execute(request("Cancelled")));
+            let endpoint = if offered { "sendPoll" } else { "getChat" };
+            tokio::time::timeout(TELEGRAM_MOCK_TEST_TIMEOUT, async {
+                tokio::select! {
+                    result = &mut first => panic!("poll finished before cancellation: {}", result.unwrap().success),
+                    _ = async {
+                        loop {
+                            if server.received_requests().await.unwrap().iter().any(|r| r.url.path().ends_with(endpoint)) { break; }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    } => {}
+                }
+            }).await.unwrap();
+            drop(first);
+            // A second real operation on the same recipient runs after the
+            // first worker slot terminates, including an already offered send.
+            let second = tokio::time::timeout(
+                TELEGRAM_MOCK_TEST_TIMEOUT,
+                tool.execute(request("Follow-up")),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(second.success);
+            let questions = server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.url.path().ends_with("sendPoll"))
+                .map(|r| {
+                    serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["question"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                questions,
+                if offered {
+                    vec!["Cancelled", "Follow-up"]
+                } else {
+                    vec!["Follow-up"]
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn telegram_native_poll_untrusted_negative_group_is_blocked_before_network() {
         use wiremock::MockServer;
         let server = MockServer::start().await;
