@@ -160,7 +160,7 @@ impl Protocol {
                 };
                 if let (Ok(id), Some(text)) = (checked_id(&turn["id"]), turn["transcript"].as_str())
                 {
-                    transcript.observe_final(role, id, text);
+                    transcript.observe_final_extending_prefix(role, id, text);
                 } else {
                     transcript.mark_gap();
                 }

@@ -398,6 +398,23 @@ impl TranscriptPermit {
     /// Provider-correlated complete transcript; duplicates are not another
     /// observed utterance. IDs never leave the collector.
     pub fn observe_final(&self, role: TranscriptRole, id: &str, text: &str) {
+        self.observe_final_with_policy(role, id, text, false);
+    }
+
+    /// Frameless GPT deltas carry item IDs, while turn.done carries a turn
+    /// ID; the protocol does not correlate them. A delayed final from the
+    /// previous utterance must never replace a newer pending fragment.
+    pub fn observe_final_extending_prefix(&self, role: TranscriptRole, id: &str, text: &str) {
+        self.observe_final_with_policy(role, id, text, true);
+    }
+
+    fn observe_final_with_policy(
+        &self,
+        role: TranscriptRole,
+        id: &str,
+        text: &str,
+        require_prefix: bool,
+    ) {
         self.with_active(|active| {
             if id.is_empty() || id.len() > 512 || id.chars().any(char::is_control) {
                 active.key.gap.store(true, Ordering::Release);
@@ -412,6 +429,14 @@ impl TranscriptPermit {
                 return;
             }
             active.seen_finals.insert(key);
+            if require_prefix
+                && active.pending[usize::from(role == TranscriptRole::Assistant)]
+                    .as_ref()
+                    .is_some_and(|pending| !text.starts_with(&pending.text))
+            {
+                active.key.gap.store(true, Ordering::Release);
+                return;
+            }
             active.observe(role, text, TranscriptUpdate::FinalSnapshot);
         });
     }
