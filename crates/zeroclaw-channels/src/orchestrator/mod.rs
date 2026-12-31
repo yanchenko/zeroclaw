@@ -1468,7 +1468,7 @@ impl ConversationLaneRegistry {
         // in a conversation-local queue must never consume the global
         // in-flight budget.
         let native_registration = (turn.msg.channel == TELEGRAM_ACCOUNT_KIND)
-            .then(|| turn.registration.as_ref())
+            .then_some(turn.registration.as_ref())
             .flatten();
         let permit_cancel =
             native_registration.map_or(&turn_cancel, |registration| &registration.cancellation);
