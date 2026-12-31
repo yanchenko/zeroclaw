@@ -1,4 +1,4 @@
-//! Metadata-before-body projection for ordinary private text.
+//! Metadata-before-body projection for ordinary private text and sticker semantics.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, de::IgnoredAny};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,6 +10,10 @@ use zeroclaw_channels::telegram_account::{
     AccountEnrollment, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES, SelectiveReceiveWindow,
     SelectiveTextReceipt, TelegramAccountChannel, TextUpdate,
 };
+use zeroclaw_channels::telegram_checklist::{
+    ChecklistTask, bounded_task_count, describe as describe_checklist,
+};
+use zeroclaw_channels::telegram_sticker::{StickerFormat, is_bounded_emoji};
 /// Required scalar facts have no serde defaults. Unknown/forbidden object
 /// fields are skipped instead of materialized. Do not use internally tagged
 /// enums for this projection: their buffering can retain ignored content.
@@ -75,11 +79,61 @@ struct ContentMeta {
     animated_emoji: Option<AnimatedEmojiMeta>,
     emoji: Option<IgnoredAny>,
     caption: Option<FormattedMeta>,
-    voice_note: Option<IgnoredAny>,
-    audio: Option<IgnoredAny>,
-    photo: Option<IgnoredAny>,
+    voice_note: Option<KindMeta>,
+    audio: Option<KindMeta>,
+    photo: Option<PhotoHeaderMeta>,
+    document: Option<KindMeta>,
+    video: Option<IgnoredAny>,
+    has_spoiler: Option<bool>,
+    is_secret: Option<bool>,
+    sticker: Option<StickerMeta>,
+    list: Option<IgnoredAny>,
+    is_premium: Option<bool>,
     link_preview: Option<IgnoredAny>,
     link_preview_options: Option<IgnoredAny>,
+}
+#[derive(Deserialize)]
+struct PhotoHeaderMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    has_stickers: bool,
+    #[serde(rename = "sizes")]
+    _sizes_presence: IgnoredAny,
+}
+#[derive(Deserialize)]
+struct StickerMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    width: i32,
+    height: i32,
+    format: KindMeta,
+    full_type: KindMeta,
+    #[serde(rename = "emoji")]
+    _emoji_presence: IgnoredAny,
+    #[serde(rename = "sticker")]
+    _file_presence: IgnoredAny,
+}
+#[derive(Deserialize)]
+struct KindMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+}
+impl StickerMeta {
+    fn format(&self) -> Result<StickerFormat> {
+        ensure!(
+            self.kind == "sticker"
+                && self.full_type.kind == "stickerFullTypeRegular"
+                && self.width > 0
+                && self.height > 0,
+            "account sticker metadata denied"
+        );
+        match self.format.kind.as_str() {
+            "stickerFormatWebp" => Ok(StickerFormat::Static),
+            "stickerFormatTgs" => Ok(StickerFormat::Animated),
+            "stickerFormatWebm" => Ok(StickerFormat::Video),
+            _ => anyhow::bail!("account sticker format denied"),
+        }
+    }
 }
 #[derive(Deserialize)]
 struct AnimatedEmojiMeta {
@@ -98,10 +152,35 @@ struct FormattedMeta {
     entities: Vec<IgnoredAny>,
 }
 
+/// The native envelope proves an attachment arrived, but not that this
+/// live provider can read its contents. Only this fixed typed fact is sent
+/// as a user-role semantic message, never a caption, filename or payload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveAttachmentKind {
+    Photo,
+    Document,
+    Audio,
+    VoiceNote,
+}
+impl LiveAttachmentKind {
+    #[cfg(feature = "native-calls")]
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Photo => "[Photo received; contents unavailable in this live session]",
+            Self::Document => "[Document received; contents unavailable in this live session]",
+            Self::Audio => "[Audio file received; contents unavailable in this live session]",
+            Self::VoiceNote => "[Voice note received; contents unavailable in this live session]",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TextKind {
     Plain,
     RegularEmoji,
+    Sticker(StickerFormat),
+    Checklist,
+    LiveAttachment(LiveAttachmentKind),
 }
 #[derive(Clone, Copy)]
 struct MessageHeader {
@@ -110,7 +189,12 @@ struct MessageHeader {
     kind: TextKind,
 }
 impl Envelope {
-    fn validate(self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
+    fn validate(
+        self,
+        enrolled: AccountEnrollment,
+        now_secs: u64,
+        allow_live_attachments: bool,
+    ) -> Result<MessageHeader> {
         let m = self.message;
         ensure!(
             self.kind == "updateNewMessage"
@@ -215,50 +299,180 @@ impl Envelope {
             m.reply_markup.is_none(),
             "account message predicate reply_markup"
         );
-        let kind = match m.content.kind.as_str() {
-            "messageText" => {
-                let text = m.content.text.as_ref().ok_or_else(|| {
-                    anyhow::Error::msg("account message predicate formatted_kind")
-                })?;
-                ensure!(
-                    text.kind == "formattedText",
-                    "account message predicate formatted_kind"
-                );
-                ensure!(
-                    text.entities.is_empty(),
-                    "account message predicate entities"
-                );
-                ensure!(
-                    m.content.animated_emoji.is_none()
-                        && m.content.emoji.is_none()
-                        && m.content.caption.is_none()
-                        && m.content.voice_note.is_none()
-                        && m.content.photo.is_none()
-                        && m.content.audio.is_none(),
-                    "account message predicate content_kind"
-                );
-                TextKind::Plain
-            }
-            "messageAnimatedEmoji" => {
-                let animation =
-                    m.content.animated_emoji.as_ref().ok_or_else(|| {
+        let kind =
+            match m.content.kind.as_str() {
+                "messageText" => {
+                    let text = m.content.text.as_ref().ok_or_else(|| {
+                        anyhow::Error::msg("account message predicate formatted_kind")
+                    })?;
+                    ensure!(
+                        text.kind == "formattedText",
+                        "account message predicate formatted_kind"
+                    );
+                    ensure!(
+                        text.entities.is_empty(),
+                        "account message predicate entities"
+                    );
+                    ensure!(
+                        m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.document.is_none()
+                            && m.content.video.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.list.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account message predicate content_kind"
+                    );
+                    TextKind::Plain
+                }
+                "messageAnimatedEmoji" => {
+                    let animation = m.content.animated_emoji.as_ref().ok_or_else(|| {
                         anyhow::Error::msg("account message predicate regular_emoji")
                     })?;
-                ensure!(
-                    animation.kind == "animatedEmoji"
-                        && animation.is_regular_emoji
-                        && m.content.emoji.is_some()
-                        && m.content.text.is_none()
-                        && m.content.caption.is_none()
-                        && m.content.voice_note.is_none()
-                        && m.content.photo.is_none()
-                        && m.content.audio.is_none(),
-                    "account message predicate regular_emoji"
-                );
-                TextKind::RegularEmoji
-            }
-            _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
-        };
+                    ensure!(
+                        animation.kind == "animatedEmoji"
+                            && animation.is_regular_emoji
+                            && m.content.emoji.is_some()
+                            && m.content.text.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.document.is_none()
+                            && m.content.video.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.list.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account message predicate regular_emoji"
+                    );
+                    TextKind::RegularEmoji
+                }
+                "messageSticker" => {
+                    ensure!(
+                        m.content.is_premium.is_some()
+                            && m.content.text.is_none()
+                            && m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.document.is_none()
+                            && m.content.video.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.list.is_none(),
+                        "account message predicate content_kind"
+                    );
+                    let sticker =
+                        m.content.sticker.as_ref().ok_or_else(|| {
+                            anyhow::Error::msg("account sticker metadata missing")
+                        })?;
+                    TextKind::Sticker(sticker.format()?)
+                }
+                "messageChecklist" => {
+                    // Presence only: the native body and task text must wait
+                    // until the exact owner/Chat receipt has been captured.
+                    ensure!(
+                        m.content.list.is_some()
+                            && m.content.text.is_none()
+                            && m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.document.is_none()
+                            && m.content.video.is_none()
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account checklist metadata denied"
+                    );
+                    TextKind::Checklist
+                }
+                "messagePhoto" | "messageDocument" | "messageAudio" | "messageVoiceNote"
+                    if allow_live_attachments =>
+                {
+                    // Use the same private ordinary-message envelope and
+                    // content-kind constraints, but never decode a caption,
+                    // file, thumbnail, audio or other attachment payload.
+                    let caption =
+                        m.content.caption.as_ref().ok_or_else(|| {
+                            anyhow::Error::msg("account attachment caption missing")
+                        })?;
+                    ensure!(
+                        caption.kind == "formattedText"
+                            && caption.entities.is_empty()
+                            && m.content.text.is_none()
+                            && m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.list.is_none()
+                            && m.content.is_premium.is_none()
+                            && m.content.video.is_none(),
+                        "account live attachment metadata denied"
+                    );
+                    let (attachment, eligible) =
+                        match m.content.kind.as_str() {
+                            "messagePhoto" => (LiveAttachmentKind::Photo, {
+                                m.content.photo.as_ref().is_some_and(|photo| {
+                                    photo.kind == "photo" && !photo.has_stickers
+                                }) && m.content.document.is_none()
+                                    && m.content.audio.is_none()
+                                    && m.content.voice_note.is_none()
+                                    && m.content.has_spoiler == Some(false)
+                                    && m.content.is_secret == Some(false)
+                            }),
+                            "messageDocument" => (LiveAttachmentKind::Document, {
+                                m.content
+                                    .document
+                                    .as_ref()
+                                    .is_some_and(|document| document.kind == "document")
+                                    && m.content.photo.is_none()
+                                    && m.content.audio.is_none()
+                                    && m.content.voice_note.is_none()
+                                    && m.content.has_spoiler.is_none()
+                                    && m.content.is_secret.is_none()
+                            }),
+                            "messageAudio" => (LiveAttachmentKind::Audio, {
+                                m.content
+                                    .audio
+                                    .as_ref()
+                                    .is_some_and(|audio| audio.kind == "audio")
+                                    && m.content.photo.is_none()
+                                    && m.content.document.is_none()
+                                    && m.content.voice_note.is_none()
+                                    && m.content.has_spoiler.is_none()
+                                    && m.content.is_secret.is_none()
+                            }),
+                            "messageVoiceNote" => (LiveAttachmentKind::VoiceNote, {
+                                m.content
+                                    .voice_note
+                                    .as_ref()
+                                    .is_some_and(|note| note.kind == "voiceNote")
+                                    && m.content.photo.is_none()
+                                    && m.content.document.is_none()
+                                    && m.content.audio.is_none()
+                                    && m.content.has_spoiler.is_none()
+                                    && m.content.is_secret.is_none()
+                            }),
+                            _ => anyhow::bail!("account live attachment metadata denied"),
+                        };
+                    ensure!(eligible, "account live attachment metadata denied");
+                    TextKind::LiveAttachment(attachment)
+                }
+                _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
+            };
         ensure!(
             m.content.link_preview.is_none(),
             "account message predicate link_preview"
@@ -289,22 +503,38 @@ impl MessageHeader {
     }
     fn into_text(self, enrolled: AccountEnrollment, body: String) -> Result<TextUpdate> {
         ensure!(
-            body.len() <= MAX_ACCOUNT_TEXT_BYTES && !body.trim().is_empty(),
-            "account plain text denied"
+            !matches!(self.kind, TextKind::LiveAttachment(_)),
+            "account live attachment body denied"
         );
+        let body = if let TextKind::Sticker(format) = self.kind {
+            format
+                .describe(Some(&body))
+                .ok_or_else(|| anyhow::Error::msg("account sticker emoji denied"))?
+        } else {
+            body
+        };
         if self.kind == TextKind::RegularEmoji {
             // The pinned TDLib schema identifies a regular emoji (not custom)
             // and supplies its corresponding Unicode string. Keep only that
             // small text representation; no sticker, sound, or file fetch.
-            ensure!(
-                body.len() <= 64
-                    && !body.is_ascii()
-                    && !body.chars().any(|ch| ch.is_control()
-                        || ch.is_whitespace()
-                        || (ch.is_ascii() && !ch.is_ascii_digit() && ch != '#' && ch != '*')),
-                "account regular emoji text denied"
-            );
+            ensure!(is_bounded_emoji(&body), "account regular emoji text denied");
         }
+        self.into_update(enrolled, body)
+    }
+
+    #[cfg(feature = "native-calls")]
+    fn into_attachment_metadata(self, enrolled: AccountEnrollment) -> Result<TextUpdate> {
+        let TextKind::LiveAttachment(kind) = self.kind else {
+            anyhow::bail!("account live attachment metadata absent");
+        };
+        self.into_update(enrolled, kind.describe().into())
+    }
+
+    fn into_update(self, enrolled: AccountEnrollment, body: String) -> Result<TextUpdate> {
+        ensure!(
+            body.len() <= MAX_ACCOUNT_TEXT_BYTES && !body.trim().is_empty(),
+            "account plain text denied"
+        );
         Ok(TextUpdate {
             chat_id: enrolled.owner_chat_id,
             sender_id: enrolled.owner_id,
@@ -346,8 +576,97 @@ struct EmojiContent {
     emoji: String,
 }
 
+#[derive(Deserialize)]
+struct StickerEnvelope {
+    message: StickerMessage,
+}
+#[derive(Deserialize)]
+struct StickerMessage {
+    content: StickerContent,
+}
+#[derive(Deserialize)]
+struct StickerContent {
+    sticker: StickerBody,
+}
+#[derive(Deserialize)]
+struct StickerBody {
+    emoji: String,
+}
+
+#[derive(Deserialize)]
+struct ChecklistEnvelope {
+    message: ChecklistMessage,
+}
+#[derive(Deserialize)]
+struct ChecklistMessage {
+    content: ChecklistContent,
+}
+#[derive(Deserialize)]
+struct ChecklistContent {
+    #[serde(rename = "@type")]
+    kind: String,
+    list: ChecklistBody,
+}
+#[derive(Deserialize)]
+struct ChecklistBody {
+    #[serde(rename = "@type")]
+    kind: String,
+    title: ChecklistText,
+    tasks: Vec<ChecklistBodyTask>,
+}
+#[derive(Deserialize)]
+struct ChecklistText {
+    #[serde(rename = "@type")]
+    kind: String,
+    text: String,
+    entities: Vec<IgnoredAny>,
+}
+#[derive(Deserialize)]
+struct ChecklistBodyTask {
+    #[serde(rename = "@type")]
+    kind: String,
+    id: i32,
+    text: ChecklistText,
+    completion_date: i32,
+}
+impl ChecklistContent {
+    fn describe(self) -> Result<String> {
+        ensure!(
+            self.kind == "messageChecklist"
+                && self.list.kind == "checklist"
+                && self.list.title.kind == "formattedText"
+                && self.list.title.entities.is_empty()
+                && bounded_task_count(self.list.tasks.len()),
+            "account checklist title denied"
+        );
+        let tasks = self
+            .list
+            .tasks
+            .into_iter()
+            .map(|task| {
+                ensure!(
+                    task.kind == "checklistTask"
+                        && task.text.kind == "formattedText"
+                        && task.text.entities.is_empty()
+                        && task.completion_date >= 0,
+                    "account checklist task denied"
+                );
+                ChecklistTask::new(task.id, &task.text.text, task.completion_date != 0)
+                    .ok_or_else(|| anyhow::Error::msg("account checklist task denied"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        describe_checklist(&self.list.title.text, &tasks)
+            .ok_or_else(|| anyhow::Error::msg("account checklist snapshot denied"))
+    }
+}
+
 trait ProjectionSource {
-    fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader>;
+    fn header(
+        &self,
+        enrolled: AccountEnrollment,
+        now_secs: u64,
+        allow_live_attachments: bool,
+    ) -> Result<MessageHeader>;
     fn body(&self, kind: TextKind) -> Result<String>;
 }
 fn capture_actor_header<S: ProjectionSource>(
@@ -355,9 +674,10 @@ fn capture_actor_header<S: ProjectionSource>(
     channel: &TelegramAccountChannel,
     window: SelectiveReceiveWindow,
     now_secs: u64,
+    allow_live_attachments: bool,
 ) -> Result<(MessageHeader, AccountEnrollment, SelectiveTextReceipt)> {
     let enrolled = window.enrollment();
-    let header = source.header(enrolled, now_secs)?;
+    let header = source.header(enrolled, now_secs, allow_live_attachments)?;
     let receipt =
         channel.capture_selective_receive(window, header.message_id, header.sent_at_secs)?;
     receipt.check_projection_deadline()?;
@@ -365,14 +685,41 @@ fn capture_actor_header<S: ProjectionSource>(
 }
 
 #[cfg(feature = "native-calls")]
-fn capture_actor_metadata<S: ProjectionSource>(
+pub(super) enum LiveProjectedInput {
+    Text(SelectiveTextReceipt, TextUpdate),
+    Notice(zeroclaw_channels::telegram_account::LiveInputNotice),
+}
+
+#[cfg(feature = "native-calls")]
+fn capture_actor_live_input<S: ProjectionSource>(
     source: &S,
     channel: &TelegramAccountChannel,
     window: SelectiveReceiveWindow,
     now_secs: u64,
-) -> Result<SelectiveTextReceipt> {
-    let (_, _, receipt) = capture_actor_header(source, channel, window, now_secs)?;
-    Ok(receipt)
+    supports_text: bool,
+) -> Result<LiveProjectedInput> {
+    use zeroclaw_channels::telegram_account::LiveInputNotice;
+    let (header, enrolled, receipt) =
+        capture_actor_header(source, channel, window, now_secs, true)?;
+    if matches!(header.kind, TextKind::LiveAttachment(_)) {
+        return if supports_text {
+            Ok(LiveProjectedInput::Text(
+                receipt,
+                header.into_attachment_metadata(enrolled)?,
+            ))
+        } else {
+            Ok(LiveProjectedInput::Notice(
+                LiveInputNotice::unsupported_media(receipt),
+            ))
+        };
+    }
+    if !supports_text {
+        return Ok(LiveProjectedInput::Notice(LiveInputNotice::unsupported(
+            receipt,
+        )));
+    }
+    let text = header.into_text(enrolled, source.body(header.kind)?)?;
+    Ok(LiveProjectedInput::Text(receipt, text))
 }
 
 fn capture_actor_text<S: ProjectionSource>(
@@ -381,15 +728,21 @@ fn capture_actor_text<S: ProjectionSource>(
     window: SelectiveReceiveWindow,
     now_secs: u64,
 ) -> Result<(SelectiveTextReceipt, TextUpdate)> {
-    let (header, enrolled, receipt) = capture_actor_header(source, channel, window, now_secs)?;
+    let (header, enrolled, receipt) =
+        capture_actor_header(source, channel, window, now_secs, false)?;
     let text = header.into_text(enrolled, source.body(header.kind)?)?;
     Ok((receipt, text))
 }
 impl ProjectionSource for ProjectedUpdate<'_> {
-    fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
+    fn header(
+        &self,
+        enrolled: AccountEnrollment,
+        now_secs: u64,
+        allow_live_attachments: bool,
+    ) -> Result<MessageHeader> {
         self.project::<Envelope>()
             .map_err(|_| anyhow::Error::msg("account native metadata malformed"))?
-            .validate(enrolled, now_secs)
+            .validate(enrolled, now_secs, allow_live_attachments)
     }
     fn body(&self, kind: TextKind) -> Result<String> {
         match kind {
@@ -399,6 +752,18 @@ impl ProjectionSource for ProjectedUpdate<'_> {
             TextKind::RegularEmoji => self
                 .project::<EmojiEnvelope>()
                 .map(|body| body.message.content.emoji),
+            TextKind::Sticker(_) => self
+                .project::<StickerEnvelope>()
+                .map(|body| body.message.content.sticker.emoji),
+            TextKind::LiveAttachment(_) => anyhow::bail!("account live attachment body denied"),
+            TextKind::Checklist => {
+                return self
+                    .project::<ChecklistEnvelope>()
+                    .map_err(|_| anyhow::Error::msg("account checklist body malformed"))?
+                    .message
+                    .content
+                    .describe();
+            }
         }
         .map_err(|_| anyhow::Error::msg("account native body malformed"))
     }
@@ -423,22 +788,24 @@ pub(super) fn capture_projected_text(
     capture_actor_text(update, channel, window, now_secs)
 }
 
-/// Exact private owner metadata only, for a provider without a verified
-/// typed-input capability. Never calls the body projection.
+/// Capture one exact current live input. Unsupported capabilities get a
+/// metadata-only local notice; supported semantic text uses the same decoder
+/// as ordinary chat. Neither route can fall back to the ordinary agent.
 #[cfg(feature = "native-calls")]
-pub(super) fn capture_projected_metadata(
+pub(super) fn capture_projected_live_input(
     channel: &TelegramAccountChannel,
     window: SelectiveReceiveWindow,
     expected_client: ClientId,
     actual_client: ClientId,
     update: &ProjectedUpdate<'_>,
-) -> Result<SelectiveTextReceipt> {
+    supports_text: bool,
+) -> Result<LiveProjectedInput> {
     ensure!(
         actual_client == expected_client && update.kind() == "updateNewMessage",
         "account native receive client/update denied"
     );
     let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    capture_actor_metadata(update, channel, window, now_secs)
+    capture_actor_live_input(update, channel, window, now_secs, supports_text)
 }
 
 #[cfg(all(test, unix))]
@@ -466,10 +833,15 @@ struct RawFixture<'a> {
 }
 #[cfg(all(test, unix))]
 impl ProjectionSource for RawFixture<'_> {
-    fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
+    fn header(
+        &self,
+        enrolled: AccountEnrollment,
+        now_secs: u64,
+        allow_live_attachments: bool,
+    ) -> Result<MessageHeader> {
         serde_json::from_str::<Envelope>(self.wire)
             .map_err(|_| anyhow::Error::msg("fixture metadata malformed"))?
-            .validate(enrolled, now_secs)
+            .validate(enrolled, now_secs, allow_live_attachments)
     }
     fn body(&self, kind: TextKind) -> Result<String> {
         self.body_calls.set(self.body_calls.get() + 1);
@@ -478,6 +850,16 @@ impl ProjectionSource for RawFixture<'_> {
                 .map(|body| body.message.content.text.text),
             TextKind::RegularEmoji => serde_json::from_str::<EmojiEnvelope>(self.wire)
                 .map(|body| body.message.content.emoji),
+            TextKind::Sticker(_) => serde_json::from_str::<StickerEnvelope>(self.wire)
+                .map(|body| body.message.content.sticker.emoji),
+            TextKind::LiveAttachment(_) => anyhow::bail!("account live attachment body denied"),
+            TextKind::Checklist => {
+                return serde_json::from_str::<ChecklistEnvelope>(self.wire)
+                    .map_err(|_| anyhow::Error::msg("fixture checklist body malformed"))?
+                    .message
+                    .content
+                    .describe();
+            }
         }
         .map_err(|_| anyhow::Error::msg("fixture body malformed"))
     }
@@ -502,6 +884,144 @@ mod tests {
     use super::*;
     use crate::test_support::{Actor, ENROLLMENT, now};
     use std::cell::Cell;
+
+    #[tokio::test]
+    async fn owner_stickers_dispatch_metadata_without_projecting_file_or_bypassing_grant() {
+        use zeroclaw_api::channel::Channel;
+        let actor = Actor::open().await;
+        let channel = actor.channel.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listener = ::zeroclaw_spawn::spawn!(async move { channel.listen(tx).await });
+        for (id, format, emoji, expected) in [
+            (
+                7,
+                "stickerFormatWebp",
+                "😀",
+                "[Static sticker; associated emoji: 😀]",
+            ),
+            (
+                8,
+                "stickerFormatTgs",
+                "❤️",
+                "[Animated sticker (TGS); associated emoji: ❤️]",
+            ),
+            (9, "stickerFormatWebm", "", "[Video sticker (WebM)]"),
+        ] {
+            let channel = actor.channel.clone();
+            let epoch = actor.epoch;
+            let (receipt, update) = std::thread::spawn(move || {
+                let raw = raw_sticker_fixture(now(), id, format, emoji);
+                // Wrong peer and custom emoji never reach the body projection.
+                for (path, replacement) in [
+                    ("/message/chat_id", serde_json::json!(43)),
+                    (
+                        "/message/content/sticker/full_type",
+                        serde_json::json!({"@type": "stickerFullTypeCustomEmoji"}),
+                    ),
+                ] {
+                    let mut invalid = raw.clone();
+                    *invalid.pointer_mut(path).unwrap() = replacement;
+                    let wire = invalid.to_string();
+                    let source = RawFixture {
+                        wire: &wire,
+                        body_calls: Cell::new(0),
+                    };
+                    let window = channel.begin_selective_receive_for(epoch).unwrap();
+                    assert!(capture_actor_text(&source, &channel, window, now()).is_err());
+                    assert_eq!(source.body_calls.get(), 0);
+                }
+                let wire = raw.to_string();
+                let source = RawFixture {
+                    wire: &wire,
+                    body_calls: Cell::new(0),
+                };
+                let window = channel.begin_selective_receive_for(epoch).unwrap();
+                let captured = capture_actor_text(&source, &channel, window, now()).unwrap();
+                assert_eq!(source.body_calls.get(), 1);
+                captured
+            })
+            .join()
+            .unwrap();
+            actor
+                .channel
+                .submit_selective_text(receipt, update)
+                .await
+                .unwrap();
+            let message = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(message.content, expected);
+            assert_eq!(message.reply_target, "42");
+            assert!(message.attachments.is_empty());
+            assert!(actor.channel.admit_inbound(&message).await.unwrap());
+        }
+        actor.channel.close().await.unwrap();
+        listener.abort();
+    }
+
+    #[tokio::test]
+    async fn owner_checklist_snapshot_uses_exact_receipt_and_discards_completion_identity() {
+        use zeroclaw_api::channel::Channel;
+        let actor = Actor::open().await;
+        let channel = actor.channel.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listener_channel = channel.clone();
+        let listener = ::zeroclaw_spawn::spawn!(async move { listener_channel.listen(tx).await });
+        let epoch = actor.epoch;
+        let (receipt, update) = std::thread::spawn(move || {
+            let raw = raw_checklist_fixture(now(), 7);
+            let mut wrong = raw.clone();
+            wrong["message"]["chat_id"] = 43.into();
+            let wire = wrong.to_string();
+            let source = RawFixture {
+                wire: &wire,
+                body_calls: Cell::new(0),
+            };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            assert!(capture_actor_text(&source, &channel, window, now()).is_err());
+            assert_eq!(source.body_calls.get(), 0);
+            let mut malformed = raw.clone();
+            malformed["message"]["content"]["list"]["tasks"][1]["id"] = 1.into();
+            let wire = malformed.to_string();
+            let source = RawFixture {
+                wire: &wire,
+                body_calls: Cell::new(0),
+            };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            assert!(capture_actor_text(&source, &channel, window, now()).is_err());
+            assert_eq!(source.body_calls.get(), 1);
+            let wire = raw.to_string();
+            let source = RawFixture {
+                wire: &wire,
+                body_calls: Cell::new(0),
+            };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            let captured = capture_actor_text(&source, &channel, window, now()).unwrap();
+            assert_eq!(source.body_calls.get(), 1);
+            captured
+        })
+        .join()
+        .unwrap();
+        actor
+            .channel
+            .submit_selective_text(receipt, update)
+            .await
+            .unwrap();
+        let message = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            message.content,
+            r#"[Checklist] {"title":"Packing","tasks":[{"id":1,"text":"Passport","done":false},{"id":2,"text":"Tickets","done":true}]}"#
+        );
+        assert_eq!(message.reply_target, "42");
+        assert!(message.attachments.is_empty());
+        assert!(actor.channel.admit_inbound(&message).await.unwrap());
+        actor.channel.close().await.unwrap();
+        listener.abort();
+    }
 
     #[tokio::test]
     async fn actual_actor_capture_precedes_body_and_revoked_window_never_decodes() {
@@ -607,7 +1127,7 @@ mod tests {
             plain["message"]["has_timestamped_media"]=true.into();
             let wire=plain.to_string();
             let source=RawFixture{wire:&wire,body_calls:Cell::new(0)};
-            assert!(source.header(ENROLLMENT,now()).is_ok());
+            assert!(source.header(ENROLLMENT,now(),false).is_ok());
         }).join().unwrap();
         actor.channel.close().await.unwrap();
     }
@@ -627,14 +1147,23 @@ async fn live_unsupported_input_captures_exact_metadata_without_projecting_body(
         let (_endpoint, _media, permit) = route.admit_unsupported_media_now(&lease).unwrap();
         let permit = permit.unwrap();
         let date = now();
-        let wire = raw_fixture(date).to_string();
-        let fixture = RawFixture {
-            wire: &wire,
-            body_calls: std::cell::Cell::new(0),
-        };
-        let window = permit.begin_receive(epoch).unwrap();
-        capture_actor_metadata(&fixture, &channel, window, date).unwrap();
-        assert_eq!(fixture.body_calls.get(), 0);
+        for raw in [
+            raw_fixture(date),
+            raw_sticker_fixture(date, 19, "stickerFormatTgs", "🐱"),
+            raw_checklist_fixture(date, 20),
+        ] {
+            let wire = raw.to_string();
+            let fixture = RawFixture {
+                wire: &wire,
+                body_calls: std::cell::Cell::new(0),
+            };
+            let window = permit.begin_receive(epoch).unwrap();
+            assert!(matches!(
+                capture_actor_live_input(&fixture, &channel, window, date, false).unwrap(),
+                LiveProjectedInput::Notice(_)
+            ));
+            assert_eq!(fixture.body_calls.get(), 0);
+        }
         let mut wrong = raw_fixture(date);
         wrong["message"]["sender_id"]["user_id"] = serde_json::json!(43);
         let wire = wrong.to_string();
@@ -643,12 +1172,385 @@ async fn live_unsupported_input_captures_exact_metadata_without_projecting_body(
             body_calls: std::cell::Cell::new(0),
         };
         let window = permit.begin_receive(epoch).unwrap();
-        assert!(capture_actor_metadata(&fixture, &channel, window, date).is_err());
+        assert!(capture_actor_live_input(&fixture, &channel, window, date, false).is_err());
         assert_eq!(fixture.body_calls.get(), 0);
     })
     .join()
     .unwrap();
     actor.channel.stop_native_call(authority).await.unwrap();
+    actor.channel.close().await.unwrap();
+    listener.abort();
+}
+
+#[cfg(all(test, unix))]
+fn raw_sticker_fixture(date: u64, id: u64, format: &str, emoji: &str) -> serde_json::Value {
+    let mut raw = raw_fixture(date);
+    raw["message"]["id"] = id.into();
+    raw["message"]["content"] = serde_json::json!({
+        "@type": "messageSticker", "is_premium": false,
+        "sticker": {
+            "@type": "sticker", "id": "100", "set_id": "200",
+            "width": 512, "height": 512, "emoji": emoji,
+            "format": {"@type": format},
+            "full_type": {"@type": "stickerFullTypeRegular"},
+            "sticker": {"@type": "file", "id": 11, "local": {"path": "/ignored"}}
+        }
+    });
+    raw
+}
+
+#[cfg(all(test, unix))]
+fn raw_checklist_fixture(date: u64, id: u64) -> serde_json::Value {
+    let mut raw = raw_fixture(date);
+    raw["message"]["id"] = id.into();
+    raw["message"]["content"] = serde_json::json!({
+        "@type":"messageChecklist",
+        "list":{"@type":"checklist",
+            "title":{"@type":"formattedText","text":"Packing","entities":[]},
+            "tasks":[
+                {"@type":"checklistTask","id":1,"text":{"@type":"formattedText","text":"Passport","entities":[]},"completed_by":null,"completion_date":0},
+                {"@type":"checklistTask","id":2,"text":{"@type":"formattedText","text":"Tickets","entities":[]},"completed_by":{"@type":"messageSenderUser","user_id":991},"completion_date":1730000001}
+            ],
+            "others_can_add_tasks":false,"can_add_tasks":false,"others_can_mark_tasks_as_done":true,"can_mark_tasks_as_done":false
+        }
+    });
+    raw
+}
+
+#[cfg(all(test, unix, feature = "native-calls"))]
+fn raw_live_attachment_fixtures(date: u64) -> Vec<(i32, serde_json::Value, &'static str)> {
+    let caption =
+        serde_json::json!({"@type":"formattedText","text":"private caption","entities":[]});
+    [
+        (30, serde_json::json!({
+            "@type":"messagePhoto","photo":{"@type":"photo","has_stickers":false,"sizes":[{"@type":"photoSize","photo":{"@type":"file","id":7,"local":{"path":"/private"}}}]},
+            "video":null,"caption":caption.clone(),"has_spoiler":false,"is_secret":false
+        }), "[Photo received; contents unavailable in this live session]"),
+        (31, serde_json::json!({
+            "@type":"messageDocument","document":{"@type":"document","file_name":"private.txt","document":{"@type":"file","id":9}},
+            "caption":caption.clone()
+        }), "[Document received; contents unavailable in this live session]"),
+        (32, serde_json::json!({
+            "@type":"messageAudio","audio":{"@type":"audio","title":"private audio","audio":{"@type":"file","id":10}},
+            "caption":caption.clone()
+        }), "[Audio file received; contents unavailable in this live session]"),
+        (33, serde_json::json!({
+            "@type":"messageVoiceNote","voice_note":{"@type":"voiceNote","voice":{"@type":"file","id":11}},
+            "caption":caption
+        }), "[Voice note received; contents unavailable in this live session]"),
+    ].into_iter().map(|(id, content, expected)| {
+        let mut raw = raw_fixture(date);
+        raw["message"]["id"] = id.into();
+        raw["message"]["content"] = content;
+        (id, raw, expected)
+    }).collect()
+}
+
+#[cfg(all(test, unix, feature = "native-calls"))]
+#[tokio::test]
+async fn active_native_sticker_and_checklist_reach_one_registered_gemini_session_only() {
+    use crate::test_support::{Actor, now};
+    use zeroclaw_api::channel::Channel;
+    use zeroclaw_channels::speech_to_speech::{
+        build_broker_setup, media::PlaybackMode, native_account_route::LiveTextOutcome,
+    };
+    use zeroclaw_gemini_live::{
+        session::{ClientConfig, Session},
+        transport::FakeTransport,
+        wire,
+    };
+
+    let mut actor = Actor::open().await;
+    let (route, lease, broker_listener, mut broker_rx) =
+        actor.accepted_voice_route(PlaybackMode::Legacy).await;
+    let authority = lease.authority();
+    let (ordinary_tx, mut ordinary_rx) = tokio::sync::mpsc::channel(4);
+    let listener_channel = actor.channel.clone();
+    let ordinary_listener =
+        ::zeroclaw_spawn::spawn!(async move { listener_channel.listen(ordinary_tx).await });
+    let channel = actor.channel.clone();
+    let epoch = actor.epoch;
+    let admitted_route = route.clone();
+    let sticker = "[Animated sticker (TGS); associated emoji: 🐱]";
+    let checklist = r#"[Checklist] {"title":"Packing","tasks":[{"id":1,"text":"Passport","done":false},{"id":2,"text":"Tickets","done":true}]}"#;
+    let (_lease, endpoint, media, ingress) = std::thread::spawn(move || {
+        let (endpoint, media, ingress) = admitted_route.admit_gemini_media_now(&lease).unwrap();
+        (lease, endpoint, media, ingress)
+    })
+    .join()
+    .unwrap();
+
+    let mut fake = FakeTransport::new(true);
+    fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+    let sent = fake.sent.clone();
+    let profile = zeroclaw_config::schema::SpeechToSpeechConfig::default();
+    let setup = build_broker_setup(&profile, "fixture voice");
+    let client = ClientConfig {
+        model: setup.model,
+        setup,
+        api_key: "fixture".into(),
+        proxy: None,
+        max_reconnect_attempts: Some(0),
+    };
+    let broker = route.broker().clone();
+    let call = ::zeroclaw_spawn::spawn!(async move {
+        broker
+            .run_registered_media_session(media, || {
+                Session::connect_once_with_transport(client, fake)
+            })
+            .await
+    });
+    // A real nonzero PCM frame before metadata proves the registered
+    // provider session is already active, not merely an unopened inbox.
+    async fn observe_audio(
+        endpoint: &zeroclaw_channels::speech_to_speech::media::MediaEndpoint,
+        sent: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        sample: i16,
+    ) {
+        let expected = wire::build_realtime_input(&[sample; 320]);
+        let mut pace = tokio::time::interval(std::time::Duration::from_millis(20));
+        pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                pace.tick().await;
+                if sent.lock().unwrap().iter().any(|frame| frame == &expected) {
+                    break;
+                }
+                assert!(!endpoint.is_closed());
+                // A fresh capture each audio slot, never re-offer a stale frame.
+                let _ = endpoint.capture([sample; 320]);
+            }
+        })
+        .await
+        .unwrap();
+    }
+    observe_audio(&endpoint, &sent, 9).await;
+    let (_ingress, deliveries, forbidden_ordinary) = std::thread::spawn(move || {
+        let date = now();
+        let capture = |raw: serde_json::Value, expected: &str, body_calls: usize| {
+            let wire = raw.to_string();
+            let source = RawFixture {
+                wire: &wire,
+                body_calls: std::cell::Cell::new(0),
+            };
+            let window = ingress.begin_receive(epoch).unwrap();
+            let LiveProjectedInput::Text(receipt, update) =
+                capture_actor_live_input(&source, &channel, window, date, true).unwrap()
+            else {
+                panic!("supported metadata was not routed to live text")
+            };
+            assert_eq!(source.body_calls.get(), body_calls);
+            assert_eq!(update.body, expected);
+            (receipt, update)
+        };
+        let mut deliveries = Vec::new();
+        for (raw, expected) in [
+            (
+                raw_sticker_fixture(date, 19, "stickerFormatTgs", "🐱"),
+                sticker,
+            ),
+            (raw_checklist_fixture(date, 20), checklist),
+        ] {
+            let (receipt, update) = capture(raw, expected, 1);
+            deliveries.push(ingress.offer(receipt, update).unwrap());
+        }
+        // Unsupported binary contents still truthfully report attachment
+        // arrival as a fixed metadata user turn on the capable live model.
+        for (_, raw, expected) in raw_live_attachment_fixtures(date) {
+            let (receipt, update) = capture(raw, expected, 0);
+            deliveries.push(ingress.offer(receipt, update).unwrap());
+        }
+        let forbidden_ordinary = capture(
+            raw_sticker_fixture(date, 21, "stickerFormatTgs", "🐱"),
+            sticker,
+            1,
+        );
+        (ingress, deliveries, forbidden_ordinary)
+    })
+    .join()
+    .unwrap();
+    assert!(
+        actor
+            .channel
+            .submit_selective_text(forbidden_ordinary.0, forbidden_ordinary.1)
+            .await
+            .is_err()
+    );
+    for delivery in deliveries {
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), delivery)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.outcome(), LiveTextOutcome::Written);
+        assert!(result.into_notice().is_none());
+    }
+    // The exact same connection continues carrying audio after both inputs.
+    observe_audio(&endpoint, &sent, 10).await;
+    {
+        let frames = sent.lock().unwrap();
+        for expected in [sticker, checklist].into_iter().chain(
+            raw_live_attachment_fixtures(0)
+                .into_iter()
+                .map(|(_, _, text)| text),
+        ) {
+            let expected = wire::build_client_content(expected);
+            assert_eq!(frames.iter().filter(|frame| **frame == expected).count(), 1);
+        }
+        // Exactly these six user-role controls; no duplicate text turn or
+        // other provider frame exposing artwork, caption or identity metadata.
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| {
+                    serde_json::from_str::<serde_json::Value>(frame)
+                        .is_ok_and(|value| value.get("client_content").is_some())
+                })
+                .count(),
+            6
+        );
+    }
+    assert!(matches!(
+        ordinary_rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        broker_rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    actor.channel.stop_native_call(authority).await.unwrap();
+    assert!(endpoint.is_closed());
+    tokio::time::timeout(std::time::Duration::from_secs(3), call)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    actor.channel.close().await.unwrap();
+    ordinary_listener.abort();
+    broker_listener.abort();
+}
+
+#[cfg(all(test, unix, feature = "native-calls"))]
+#[tokio::test]
+async fn live_attachments_are_local_metadata_refusals_never_body_or_ordinary_dispatch() {
+    use crate::test_support::{Actor, ENROLLMENT, now};
+    use std::{future::Future, task::Poll, time::Duration};
+    use zeroclaw_channels::{
+        speech_to_speech::media::PlaybackMode, telegram_account::SubmissionOutcome,
+    };
+
+    let mut actor = Actor::open().await;
+    let (route, lease, listener, _rx) = actor.accepted_voice_route(PlaybackMode::Legacy).await;
+    let authority = lease.authority();
+    let epoch = actor.epoch;
+    let channel = actor.channel.clone();
+    let notices = std::thread::spawn(move || {
+        let (_endpoint, _media, permit) = route.admit_unsupported_media_now(&lease).unwrap();
+        let permit = permit.unwrap();
+        let date = now();
+        let caption =
+            serde_json::json!({"@type":"formattedText","text":"private caption","entities":[]});
+        let mut notices = Vec::new();
+        for (id, mut raw, _) in raw_live_attachment_fixtures(date) {
+            let wire = raw.to_string();
+            let source = RawFixture {
+                wire: &wire,
+                body_calls: std::cell::Cell::new(0),
+            };
+            // Existing ordinary parsing remains strict; no new attachment
+            // body/download capability is implied by live metadata refusal.
+            assert!(source.header(ENROLLMENT, date, false).is_err());
+            let window = permit.begin_receive(epoch).unwrap();
+            let LiveProjectedInput::Notice(notice) =
+                capture_actor_live_input(&source, &channel, window, date, false).unwrap()
+            else {
+                panic!("attachment unexpectedly became live text")
+            };
+            assert_eq!(source.body_calls.get(), 0);
+            notices.push((id, notice));
+
+            raw["message"]["sender_id"]["user_id"] = 43.into();
+            let wire = raw.to_string();
+            let source = RawFixture {
+                wire: &wire,
+                body_calls: std::cell::Cell::new(0),
+            };
+            let window = permit.begin_receive(epoch).unwrap();
+            assert!(capture_actor_live_input(&source, &channel, window, date, false).is_err());
+            assert_eq!(source.body_calls.get(), 0);
+        }
+        let mut malformed = raw_fixture(date);
+        malformed["message"]["id"] = 35.into();
+        malformed["message"]["content"] = serde_json::json!({
+            "@type":"messageDocument", "document":{"@type":"photo"},
+            "caption":caption.clone()
+        });
+        let wire = malformed.to_string();
+        let source = RawFixture {
+            wire: &wire,
+            body_calls: std::cell::Cell::new(0),
+        };
+        let window = permit.begin_receive(epoch).unwrap();
+        assert!(capture_actor_live_input(&source, &channel, window, date, false).is_err());
+        assert_eq!(source.body_calls.get(), 0);
+        // Protected/secret media must not even create a local refusal.
+        let mut secret = raw_fixture(date);
+        secret["message"]["id"] = 34.into();
+        secret["message"]["content"] = serde_json::json!({
+            "@type":"messagePhoto","photo":{"@type":"photo","has_stickers":false,"sizes":[]},
+            "video":null,"caption":caption,"has_spoiler":false,"is_secret":true
+        });
+        let wire = secret.to_string();
+        let source = RawFixture {
+            wire: &wire,
+            body_calls: std::cell::Cell::new(0),
+        };
+        let window = permit.begin_receive(epoch).unwrap();
+        assert!(capture_actor_live_input(&source, &channel, window, date, false).is_err());
+        assert_eq!(source.body_calls.get(), 0);
+        notices
+    })
+    .join()
+    .unwrap();
+    actor.channel.stop_native_call(authority).await.unwrap();
+
+    for (id, notice) in notices {
+        let mut waiter = Box::pin(actor.channel.send_live_input_notice(notice));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut submission = crate::native_owner::prepare_send(
+            actor.channel.clone(),
+            ENROLLMENT,
+            actor.epoch,
+            offer,
+            id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+        assert_eq!(wire["chat_id"], 42);
+        assert_eq!(wire["reply_to"]["message_id"], id);
+        let text = wire["input_message_content"]["text"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("attachment was not sent"));
+        assert!(!text.contains("private"));
+        assert_eq!(
+            submission
+                .complete_native(&actor.channel, actor.epoch)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Rejected
+        );
+        assert!(waiter.await.is_err());
+        assert!(!actor.channel.native_transport_is_sealed());
+    }
     actor.channel.close().await.unwrap();
     listener.abort();
 }

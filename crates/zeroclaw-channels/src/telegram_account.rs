@@ -478,6 +478,7 @@ pub(crate) struct LiveNoticeTicket {
 #[cfg(feature = "channel-speech-to-speech")]
 pub(crate) enum LiveNoticeKind {
     Unsupported,
+    UnsupportedMedia,
     NotOffered,
     Unknown,
 }
@@ -486,6 +487,7 @@ impl LiveNoticeKind {
     fn text(self) -> String {
         let key = match self {
             Self::Unsupported => "channel-telegram-account-live-input-unsupported",
+            Self::UnsupportedMedia => "channel-telegram-account-live-input-unsupported-media",
             Self::NotOffered => "channel-telegram-account-live-input-not-offered",
             Self::Unknown => "channel-telegram-account-live-input-delivery-unknown",
         };
@@ -500,6 +502,15 @@ impl LiveInputNotice {
         Self {
             source: LiveNoticeSource::Unclaimed(receipt),
             kind: LiveNoticeKind::Unsupported,
+        }
+    }
+
+    /// Exact metadata-only local refusal. No attachment body or file is
+    /// projected, and no ordinary-agent fallback is authorized.
+    pub fn unsupported_media(receipt: SelectiveTextReceipt) -> Self {
+        Self {
+            source: LiveNoticeSource::Unclaimed(receipt),
+            kind: LiveNoticeKind::UnsupportedMedia,
         }
     }
 
@@ -3321,7 +3332,7 @@ mod tests {
         .await
         .unwrap();
         let worker = channel.clone();
-        let (unsupported, duplicate, claimed_receipt, claimed_update) =
+        let (unsupported, unsupported_media, duplicate, claimed_receipt, claimed_update) =
             std::thread::spawn(move || {
                 let date = unix_now().unwrap();
                 let capture = |id| {
@@ -3329,6 +3340,7 @@ mod tests {
                     worker.capture_selective_receive(window, id, date).unwrap()
                 };
                 let unsupported = capture(19);
+                let unsupported_media = capture(21);
                 let duplicate = capture(19);
                 let claimed = capture(20);
                 let update = TextUpdate {
@@ -3340,7 +3352,7 @@ mod tests {
                     safe_unforwarded_non_ephemeral: true,
                     body: "user text must not become a notice".into(),
                 };
-                (unsupported, duplicate, claimed, update)
+                (unsupported, unsupported_media, duplicate, claimed, update)
             })
             .join()
             .unwrap();
@@ -3364,6 +3376,11 @@ mod tests {
                 LiveInputNotice::claimed(claimed.notice, LiveNoticeKind::Unknown),
                 20,
                 "channel-telegram-account-live-input-delivery-unknown",
+            ),
+            (
+                LiveInputNotice::unsupported_media(unsupported_media),
+                21,
+                "channel-telegram-account-live-input-unsupported-media",
             ),
         ];
         for (notice, original_id, expected_key) in notices {

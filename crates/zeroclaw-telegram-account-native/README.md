@@ -30,10 +30,14 @@ discovery, or retry.
 The local caller must separately present the exact enrollment for consent and
 use a fresh move-only Chat consent ticket. Native receipt capture precedes
 body projection; grant, timestamp, metadata, deadline, durable admission and
-canonical runtime binding are reapplied by the actor. Only plain ordinary
-private text and the Unicode representation of regular emoji are supported.
-No file, sticker, sound, attachment, group, voice, media, draft, QR, credential
-persistence, or arbitrary RPC is provided.
+canonical runtime binding are reapplied by the actor. The host accepts plain
+ordinary private text, the Unicode representation of regular emoji, and
+metadata-only regular stickers (static, TGS animation, or WebM video).
+The sticker's format and associated emoji reach the agent; artwork, file
+identifiers, sticker-set names, and premium animation bytes do not. It does
+not download or visually interpret stickers. No outbound sticker, file,
+sound, attachment, group, voice, media, draft, QR, credential persistence,
+or arbitrary RPC is provided.
 
 One final reply can claim one exact actor receipt. Outbound text is a literal
 typed SendMessage with link previews disabled. The native owner starts

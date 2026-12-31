@@ -36,7 +36,10 @@ use zeroclaw_channels::telegram_account::{
 };
 
 #[cfg(feature = "native-calls")]
-use super::{selective::capture_projected_metadata, voice_call::NativeInputRoute};
+use super::{
+    selective::{LiveProjectedInput, capture_projected_live_input},
+    voice_call::NativeInputRoute,
+};
 #[cfg(feature = "native-calls")]
 use zeroclaw_channels::{
     speech_to_speech::native_account_route::LiveTextDelivery, telegram_account::LiveInputNotice,
@@ -362,7 +365,7 @@ enum Decision {
         TextUpdate,
     ),
     #[cfg(feature = "native-calls")]
-    LiveNotice(mpsc::OwnedPermit<LiveOutcome>, SelectiveTextReceipt),
+    LiveNotice(mpsc::OwnedPermit<LiveOutcome>, LiveInputNotice),
     Voice(CallEvent),
 }
 
@@ -874,23 +877,19 @@ impl NativeOwner {
                                     return Ok(Decision::TextDenied);
                                 };
                                 *saturated = false;
-                                return Ok(if supported {
-                                    match capture_projected_text(
-                                        channel, window, client, actual, &update,
+                                return Ok(
+                                    match capture_projected_live_input(
+                                        channel, window, client, actual, &update, supported,
                                     ) {
-                                        Ok((receipt, text)) => {
+                                        Ok(LiveProjectedInput::Text(receipt, text)) => {
                                             Decision::LiveText(slot, receipt, text)
                                         }
+                                        Ok(LiveProjectedInput::Notice(notice)) => {
+                                            Decision::LiveNotice(slot, notice)
+                                        }
                                         Err(_) => Decision::TextDenied,
-                                    }
-                                } else {
-                                    match capture_projected_metadata(
-                                        channel, window, client, actual, &update,
-                                    ) {
-                                        Ok(receipt) => Decision::LiveNotice(slot, receipt),
-                                        Err(_) => Decision::TextDenied,
-                                    }
-                                });
+                                    },
+                                );
                             }
                             Ok(
                                 match capture_projected_text(
@@ -971,12 +970,8 @@ impl NativeOwner {
                 }
             }
             #[cfg(feature = "native-calls")]
-            Decision::LiveNotice(slot, receipt) => {
-                drop(
-                    slot.send(LiveOutcome::Notice(Box::new(LiveInputNotice::unsupported(
-                        receipt,
-                    )))),
-                );
+            Decision::LiveNotice(slot, notice) => {
+                drop(slot.send(LiveOutcome::Notice(Box::new(notice))));
             }
             Decision::Voice(event) => {
                 if let Some(voice) = self.voice.as_mut() {

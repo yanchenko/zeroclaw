@@ -91,8 +91,12 @@ pub mod speech_to_speech;
 pub mod telegram;
 #[cfg(any(test, feature = "channel-telegram-account"))]
 pub mod telegram_account;
+#[cfg(any(feature = "channel-telegram", feature = "channel-telegram-account"))]
+pub mod telegram_checklist;
 #[cfg(any(test, feature = "channel-telegram-account"))]
 mod telegram_owner_gate;
+#[cfg(any(feature = "channel-telegram", feature = "channel-telegram-account"))]
+pub mod telegram_sticker;
 #[cfg(feature = "channel-twitter")]
 pub mod twitter;
 #[cfg(feature = "channel-voice-call")]

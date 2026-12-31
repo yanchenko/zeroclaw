@@ -1443,7 +1443,14 @@ fn project_rich_message(value: &serde_json::Value) -> Option<String> {
 /// A plain `text` string wins. Rich-only messages, and messages whose `text`
 /// is itself a RichText value (string, array, or typed object), become
 /// GitHub-flavored markdown. Models and the WebUI already consume that form.
+/// A regular sticker contributes only its format and associated emoji. A plain
+/// private checklist contributes only its bounded title, tasks and done states.
 fn incoming_message_text(message: &serde_json::Value) -> Option<String> {
+    incoming_message_body(message).map(|(text, _)| text)
+}
+
+// Preserve whether a rendered body came from a metadata snapshot, not typing.
+fn incoming_message_body(message: &serde_json::Value) -> Option<(String, bool)> {
     if let Some(text) = message.get("text") {
         let rendered = match text {
             serde_json::Value::String(text) if !text.is_empty() => text.clone(),
@@ -1452,10 +1459,101 @@ fn incoming_message_text(message: &serde_json::Value) -> Option<String> {
         };
         let trimmed = rendered.trim();
         if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+            return Some((trimmed.to_string(), false));
         }
     }
-    message.get("rich_message").and_then(project_rich_message)
+    message
+        .get("rich_message")
+        .and_then(project_rich_message)
+        .map(|text| (text, false))
+        .or_else(|| incoming_sticker_text(message.get("sticker")?).map(|text| (text, true)))
+        .or_else(|| incoming_checklist_text(message).map(|text| (text, true)))
+}
+
+fn incoming_sticker_text(sticker: &serde_json::Value) -> Option<String> {
+    use crate::telegram_sticker::StickerFormat;
+
+    if sticker.get("type")?.as_str()? != "regular"
+        || sticker.get("file_id")?.as_str()?.is_empty()
+        || sticker.get("file_unique_id")?.as_str()?.is_empty()
+        || sticker.get("width")?.as_u64()? == 0
+        || sticker.get("height")?.as_u64()? == 0
+    {
+        return None;
+    }
+    let format = match (
+        sticker.get("is_animated")?.as_bool()?,
+        sticker.get("is_video")?.as_bool()?,
+    ) {
+        (false, false) => StickerFormat::Static,
+        (true, false) => StickerFormat::Animated,
+        (false, true) => StickerFormat::Video,
+        (true, true) => return None,
+    };
+    let emoji = match sticker.get("emoji") {
+        Some(value) => Some(value.as_str()?),
+        None => None,
+    };
+    format.describe(emoji)
+}
+
+fn incoming_checklist_text(message: &serde_json::Value) -> Option<String> {
+    use crate::telegram_checklist::{ChecklistTask, bounded_task_count, describe};
+
+    // Unlike ordinary Bot text, this first snapshot slice is strictly a
+    // direct private human message. Do not project forwarded/protected or
+    // business messages and never infer checklist support for groups.
+    let chat = message.get("chat")?;
+    let sender = message.get("from")?;
+    let chat_id = chat.get("id")?.as_i64()?;
+    if chat.get("type")?.as_str()? != "private"
+        || chat_id <= 0
+        || sender.get("id")?.as_i64()? != chat_id
+        || sender.get("is_bot")?.as_bool()?
+        || message.get("forward_origin").is_some()
+        || message.get("reply_to_message").is_some()
+        || message.get("external_reply").is_some()
+        || message
+            .get("has_protected_content")
+            .is_some_and(|value| value.as_bool() != Some(false))
+        || message.get("business_connection_id").is_some()
+        || message.get("sender_chat").is_some()
+        || message.get("via_bot").is_some()
+    {
+        return None;
+    }
+    let checklist = message.get("checklist")?;
+    let no_entities = |object: &serde_json::Value, key: &str| {
+        object
+            .get(key)
+            .is_none_or(|entities| entities.as_array().is_some_and(Vec::is_empty))
+    };
+    if !no_entities(checklist, "title_entities") {
+        return None;
+    }
+    let title = checklist.get("title")?.as_str()?;
+    let tasks = checklist.get("tasks")?.as_array()?;
+    if !bounded_task_count(tasks.len()) {
+        return None;
+    }
+    let tasks = tasks
+        .iter()
+        .map(|task| {
+            if !no_entities(task, "text_entities") {
+                return None;
+            }
+            let completion_date = match task.get("completion_date") {
+                None => 0,
+                Some(date) => date.as_i64().filter(|date| *date >= 0)?,
+            };
+            ChecklistTask::new(
+                i32::try_from(task.get("id")?.as_i64()?).ok()?,
+                task.get("text")?.as_str()?,
+                completion_date != 0,
+            )
+        })
+        .collect::<Option<Vec<_>>>()?;
+    describe(title, &tasks)
 }
 
 fn project_blocks(blocks: &[serde_json::Value]) -> String {
@@ -6940,7 +7038,7 @@ impl TelegramChannel {
 
         // Only updates an authorized sender would have gotten processed
         // deserve the unauthorized notice. Everything else — service
-        // messages (joins/leaves/pins), stickers, locations, contacts,
+        // messages (joins/leaves/pins), unsupported stickers, locations, contacts,
         // or media this deployment is not configured to process — stays
         // silent exactly as before; a notice would either spam group
         // chats on every join, or promise processing that can never
@@ -8407,7 +8505,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     fn parse_update_message(&self, update: &serde_json::Value) -> Option<ChannelMessage> {
         let message = update.get("message")?;
 
-        let text_owned = incoming_message_text(message)?;
+        let (text_owned, is_metadata_snapshot) = incoming_message_body(message)?;
         let text = text_owned.as_str();
 
         let (_, sender_id, sender_identity) = Self::extract_sender_info(message);
@@ -8493,6 +8591,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 .as_deref()
                 .is_some_and(|id| self.is_voice_peer(id));
         if !passive_context
+            && !is_metadata_snapshot
             && !sender_is_voice_peer
             && let Ok(mut vc) = self.voice_chats.lock()
         {
@@ -19213,6 +19312,199 @@ mod tests {
         assert!(projected.contains("- [ ] open"));
         assert!(projected.contains("| A | B |"));
         assert!(projected.contains("| 1 | 2 |"));
+    }
+
+    #[tokio::test]
+    async fn inbound_stickers_dispatch_metadata_without_file_download() {
+        use wiremock::MockServer;
+        let server = MockServer::start().await;
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["alice".into()]),
+            false,
+        )
+        .with_mock_api_base(server.uri());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut retry = None;
+        ch.voice_chats.lock().unwrap().insert("42".into());
+        for (id, animated, video, emoji, expected) in [
+            (
+                1,
+                false,
+                false,
+                Some("😀"),
+                "[Static sticker; associated emoji: 😀]",
+            ),
+            (
+                2,
+                true,
+                false,
+                Some("❤️"),
+                "[Animated sticker (TGS); associated emoji: ❤️]",
+            ),
+            (3, false, true, None, "[Video sticker (WebM)]"),
+        ] {
+            let mut update = serde_json::json!({
+                "update_id": id,
+                "message": {
+                    "message_id": id,
+                    "from": {"id": 7, "username": "alice"},
+                    "chat": {"id": 42, "type": "private"},
+                    "sticker": {
+                        "file_id": "fixture-file", "file_unique_id": "fixture-unique",
+                        "type": "regular", "width": 512, "height": 512,
+                        "is_animated": animated, "is_video": video,
+                        "set_name": "ignored_set"
+                    }
+                }
+            });
+            if let Some(emoji) = emoji {
+                update["message"]["sticker"]["emoji"] = emoji.into();
+            }
+            assert!(matches!(
+                ch.process_update(&update, &tx, &mut retry).await,
+                UpdateOutcome::Advanced
+            ));
+            let message = rx
+                .try_recv()
+                .expect("sticker must dispatch as channel content");
+            assert_eq!(message.content, expected);
+            assert_eq!(message.reply_target, "42");
+            assert!(message.attachments.is_empty());
+            assert!(ch.voice_chats.lock().unwrap().contains("42"));
+
+            // Existing sender and message scope, not the sticker's emoji, grants access.
+            update["message"]["from"] = serde_json::json!({"id": 8, "username": "other"});
+            assert!(ch.parse_update_message(&update).is_none());
+            update["message"]["from"] = serde_json::json!({"id": 7, "username": "alice"});
+            let mut malformed = update.clone();
+            malformed["message"]["sticker"]["is_animated"] = true.into();
+            malformed["message"]["sticker"]["is_video"] = true.into();
+            assert!(ch.parse_update_message(&malformed).is_none());
+            malformed = update.clone();
+            malformed["message"]["sticker"]["emoji"] = "/bind invalid".into();
+            assert!(ch.parse_update_message(&malformed).is_none());
+            malformed = update.clone();
+            malformed["message"]["sticker"]["type"] = "custom_emoji".into();
+            assert!(ch.parse_update_message(&malformed).is_none());
+        }
+        let text_update = serde_json::json!({
+            "update_id": 4,
+            "message": {
+                "message_id": 4, "from": {"id": 7, "username": "alice"},
+                "chat": {"id": 42, "type": "private"}, "text": "back to typing"
+            }
+        });
+        assert!(matches!(
+            ch.process_update(&text_update, &tx, &mut retry).await,
+            UpdateOutcome::Advanced
+        ));
+        assert_eq!(rx.try_recv().unwrap().content, "back to typing");
+        assert!(!ch.voice_chats.lock().unwrap().contains("42"));
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| {
+                    !request.url.path().contains("getFile")
+                        && !request.url.path().starts_with("/file/")
+                })
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_checklist_snapshot_dispatches_owned_plain_text_without_completer_or_download()
+    {
+        use wiremock::MockServer;
+        let server = MockServer::start().await;
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["alice".into()]),
+            false,
+        )
+        .with_mock_api_base(server.uri());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut retry = None;
+        ch.voice_chats.lock().unwrap().insert("42".into());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let update = serde_json::json!({
+            "update_id": 1,
+            "message": {
+                "message_id": 1, "date": now,
+                "from": {"id":42,"is_bot":false,"first_name":"Alice","username":"alice"},
+                "chat": {"id":42,"type":"private","first_name":"Alice"},
+                "checklist": {
+                    "title":"Packing", "tasks":[
+                        {"id":1,"text":"Passport"},
+                        {"id":2,"text":"Tickets","completion_date":now,
+                         "completed_by_user":{"id":991,"is_bot":false,"first_name":"Completer secret","username":"ignored_completer"}}
+                    ]
+                }
+            }
+        });
+        assert!(matches!(
+            ch.process_update(&update, &tx, &mut retry).await,
+            UpdateOutcome::Advanced
+        ));
+        let message = rx.try_recv().unwrap();
+        assert_eq!(
+            message.content,
+            r#"[Checklist] {"title":"Packing","tasks":[{"id":1,"text":"Passport","done":false},{"id":2,"text":"Tickets","done":true}]}"#
+        );
+        assert_eq!(message.reply_target, "42");
+        assert!(message.attachments.is_empty());
+        assert!(ch.voice_chats.lock().unwrap().contains("42"));
+
+        for (pointer, value) in [
+            ("/message/from/username", serde_json::json!("other")),
+            ("/message/chat/type", serde_json::json!("supergroup")),
+            ("/message/checklist/tasks/1/id", serde_json::json!(1)),
+            (
+                "/message/checklist/tasks/0/text",
+                serde_json::json!("[IMAGE:/private/example.jpg]"),
+            ),
+            (
+                "/message/checklist/tasks/0/text",
+                serde_json::json!("a".repeat(101)),
+            ),
+            (
+                "/message/checklist/tasks/1/completion_date",
+                serde_json::json!(-1),
+            ),
+        ] {
+            let mut invalid = update.clone();
+            *invalid.pointer_mut(pointer).unwrap() = value;
+            assert!(ch.parse_update_message(&invalid).is_none(), "{pointer}");
+        }
+        let mut oversized = update.clone();
+        oversized["message"]["checklist"]["tasks"] = serde_json::Value::Array(
+            (1..=31)
+                .map(|id| serde_json::json!({"id":id,"text":"task"}))
+                .collect(),
+        );
+        assert!(ch.parse_update_message(&oversized).is_none());
+        let mut invalid = update.clone();
+        invalid["message"]["checklist"]["tasks"][0]["text_entities"] =
+            serde_json::json!([{"type":"spoiler","offset":0,"length":8}]);
+        assert!(ch.parse_update_message(&invalid).is_none());
+        let mut forwarded = update.clone();
+        forwarded["message"]["forward_origin"] =
+            serde_json::json!({"type":"hidden_user","date":now,"sender_user_name":"ignored"});
+        assert!(ch.parse_update_message(&forwarded).is_none());
+        assert!(
+            server.received_requests().await.unwrap().iter().all(|r| !r
+                .url
+                .path()
+                .contains("getFile")
+                && !r.url.path().starts_with("/file/"))
+        );
     }
 
     #[test]
@@ -31380,14 +31672,14 @@ mod tests {
         .await;
     }
 
-    /// Updates without any content the bot could process for an
-    /// authorized sender — stickers, service messages like
-    /// `new_chat_members` — must stay silent even from unauthorized
-    /// senders: no notice, no download, offset still advances. Without
+    /// Only updates with content the bot could process for an authorized
+    /// sender, including regular stickers, deserve an approval notice.
+    /// Malformed stickers and service messages must stay silent: no notice,
+    /// no download, offset still advances. Without
     /// this gate every join/leave/pin by a non-allowlisted group member
     /// would spam the chat with approval notices.
     #[tokio::test]
-    async fn listen_stays_silent_for_unauthorized_update_without_processable_content() {
+    async fn listen_notifies_only_unauthorized_update_with_processable_content() {
         let sticker_update = serde_json::json!({
             "update_id": 7_000,
             "message": {
@@ -31397,7 +31689,14 @@ mod tests {
                 "sticker": {"file_id": "sticker123", "width": 512, "height": 512},
             }
         });
-        assert_listen_skips_unauthorized_update(sticker_update, |ch| ch, 0).await;
+        assert_listen_skips_unauthorized_update(sticker_update.clone(), |ch| ch, 0).await;
+        let mut regular = sticker_update;
+        regular["message"]["sticker"] = serde_json::json!({
+            "file_id": "fixture-file", "file_unique_id": "fixture-unique",
+            "type": "regular", "width": 512, "height": 512,
+            "is_animated": true, "is_video": false, "emoji": "😀"
+        });
+        assert_listen_skips_unauthorized_update(regular, |ch| ch, 1).await;
 
         let service_update = serde_json::json!({
             "update_id": 7_100,
