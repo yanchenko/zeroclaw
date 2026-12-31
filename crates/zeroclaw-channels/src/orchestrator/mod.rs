@@ -9890,7 +9890,7 @@ async fn process_channel_message_with_ingress(
         use zeroclaw_api::channel::{DeferredMediaKind, DeferredMediaStatus};
         match receipt.channel.inbound_media_status(&receipt.message).await {
             DeferredMediaStatus::None => {}
-            DeferredMediaStatus::Ready { kind, .. } => {
+            status @ DeferredMediaStatus::Ready { kind, .. } => {
                 // The existing hook saw caption text only. Do not route bytes
                 // around an installed content filter or a non-vision provider.
                 if ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
@@ -9902,7 +9902,7 @@ async fn process_channel_message_with_ingress(
                     receipt.control_returned("deferred_media_unavailable").await;
                     return;
                 }
-                deferred_media = Some((receipt.clone(), kind));
+                deferred_media = Some((receipt.clone(), status));
             }
             DeferredMediaStatus::Blocked => {
                 receipt.control_returned("deferred_media_denied").await;
@@ -9926,7 +9926,7 @@ async fn process_channel_message_with_ingress(
         delivery_message_id,
         inbound_content,
         turn_lease,
-        deferred_media.map(|(receipt, kind)| (receipt, kind, lifetime_tx)),
+        deferred_media.map(|(receipt, status)| (receipt, status, lifetime_tx)),
     );
     tokio::pin!(inner);
     if has_deferred_media {
@@ -10000,7 +10000,7 @@ fn document_file_read_authorized(
 async fn transcribe_deferred_account_audio(
     ctx: &ChannelRuntimeContext,
     receipt: &IngressReceipt,
-    kind: zeroclaw_api::channel::DeferredMediaKind,
+    status: zeroclaw_api::channel::DeferredMediaStatus,
     lifetime_tx: tokio::sync::oneshot::Sender<CancellationToken>,
     cancel: &CancellationToken,
 ) -> Option<String> {
@@ -10037,18 +10037,18 @@ async fn transcribe_deferred_account_audio(
     {
         return None;
     }
-    let status = receipt.channel.inbound_media_status(&receipt.message).await;
     let DeferredMediaStatus::Ready {
-        kind: current_kind,
         duration_secs: Some(duration_secs),
+        ..
     } = status
     else {
         return None;
     };
     // Use the same configured limit as other transcription ingress. The
-    // receipt's metadata is checked before asking TDLib to download bytes.
-    if current_kind != kind
-        || duration_secs == 0
+    // receipt's immutable metadata was obtained at admission. Materialization
+    // atomically rechecks current authority and claims this exact media before
+    // asking TDLib to download bytes.
+    if duration_secs == 0
         || duration_secs > config.transcription.max_duration_secs
         || cancel.is_cancelled()
         || ctx.live_config.revision() != revision
@@ -10171,7 +10171,7 @@ async fn process_channel_message_with_delivery_id_inner(
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
     deferred_media: Option<(
         IngressReceipt,
-        zeroclaw_api::channel::DeferredMediaKind,
+        zeroclaw_api::channel::DeferredMediaStatus,
         tokio::sync::oneshot::Sender<CancellationToken>,
     )>,
 ) {
@@ -11383,7 +11383,7 @@ async fn process_channel_message_body(
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
     deferred_media: Option<(
         IngressReceipt,
-        zeroclaw_api::channel::DeferredMediaKind,
+        zeroclaw_api::channel::DeferredMediaStatus,
         tokio::sync::oneshot::Sender<CancellationToken>,
     )>,
 ) {
@@ -11408,30 +11408,30 @@ async fn process_channel_message_body(
     // conversation lane that serializes this turn has to be selected from the
     // same final identity this path reads and writes.
     let mut msg = msg;
-    let private_audio = deferred_media.as_ref().is_some_and(|(_, kind, _)| {
+    use zeroclaw_api::channel::{DeferredMediaKind, DeferredMediaStatus};
+    let private_audio = deferred_media.as_ref().is_some_and(|(_, status, _)| {
         matches!(
-            kind,
-            zeroclaw_api::channel::DeferredMediaKind::VoiceNote
-                | zeroclaw_api::channel::DeferredMediaKind::AudioFile
+            status,
+            DeferredMediaStatus::Ready {
+                kind: DeferredMediaKind::VoiceNote | DeferredMediaKind::AudioFile,
+                ..
+            }
         )
     });
     // A voice note is spoken user input. A recording uploaded as an audio
     // file is quoted context, never an implicit channel-control command.
     #[cfg(any(test, feature = "channel-telegram-account"))]
     let (inbound_content, deferred_media) = {
-        use zeroclaw_api::channel::DeferredMediaKind;
         let mut deferred_media = deferred_media;
         let mut inbound_content = inbound_content;
-        if let Some((receipt, kind, lifetime_tx)) = deferred_media.take_if(|(_, kind, _)| {
-            matches!(
-                kind,
-                DeferredMediaKind::VoiceNote | DeferredMediaKind::AudioFile
-            )
-        }) {
+        if private_audio
+            && let Some((receipt, status @ DeferredMediaStatus::Ready { kind, .. }, lifetime_tx)) =
+                deferred_media.take()
+        {
             let Some(transcript) = transcribe_deferred_account_audio(
                 ctx.as_ref(),
                 &receipt,
-                kind,
+                status,
                 lifetime_tx,
                 &cancellation_token,
             )
@@ -11855,8 +11855,7 @@ async fn process_channel_message_body(
         }
     };
     let mut document_reference = None;
-    if let Some((receipt, kind, lifetime_tx)) = deferred_media {
-        use zeroclaw_api::channel::{DeferredMediaKind, DeferredMediaStatus};
+    if let Some((receipt, DeferredMediaStatus::Ready { kind, .. }, lifetime_tx)) = deferred_media {
         let expected_status = DeferredMediaStatus::Ready {
             kind,
             duration_secs: None,
