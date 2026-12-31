@@ -9,6 +9,7 @@ use super::{
     selective::capture_projected_text,
     send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
     submission::PreparedSend,
+    voice_call::{CallEvent, VoiceEngineFactory, VoiceTransport},
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -187,6 +188,7 @@ enum Decision {
     Revoke,
     TextDenied,
     Text(SelectiveTextReceipt, TextUpdate),
+    Voice(CallEvent),
 }
 
 /// One outbound handoff can begin only after an actual idle receive, not
@@ -220,6 +222,7 @@ pub(super) struct NativeOwner {
     send: Option<NativeSend>,
     next_sending_id: i32,
     retired_temp: BTreeSet<i64>,
+    voice: Option<VoiceTransport>,
 }
 impl NativeOwner {
     pub(super) fn from_authenticated(
@@ -260,12 +263,18 @@ impl NativeOwner {
             send: None,
             next_sending_id: 0,
             retired_temp: BTreeSet::new(),
+            voice: None,
         };
         if let Err(error) = owner.begin_verification() {
             owner.shutdown();
             return Err(error);
         }
         Ok(owner)
+    }
+
+    pub(super) fn with_voice_factory(mut self, factory: VoiceEngineFactory) -> Self {
+        self.voice = Some(VoiceTransport::new(factory));
+        self
     }
 
     fn begin_verification(&mut self) -> Result<()> {
@@ -374,7 +383,12 @@ impl NativeOwner {
         if self.send.is_some() {
             let _ = self.finish_send(true);
         }
-        result
+        let voice_result = if let Some(voice) = self.voice.as_mut() {
+            voice.stop(&mut self.native, &self.channel, &self.runtime, self.closed)
+        } else {
+            Ok(())
+        };
+        result.and(voice_result)
     }
 
     fn start_next_send(&mut self) -> Result<Option<PollOutcome>> {
@@ -440,6 +454,38 @@ impl NativeOwner {
         }
     }
 
+    fn on_idle(&mut self) -> Result<Option<PollOutcome>> {
+        if let Some(voice) = self.voice.as_mut() {
+            voice.progress(
+                &mut self.native,
+                self.client,
+                self.verified,
+                &self.channel,
+                &self.runtime,
+                true,
+            )?;
+            if voice.occupied() {
+                return Ok(Some(PollOutcome::Progress));
+            }
+        }
+        self.start_next_send()
+    }
+    fn progress_active_voice(&mut self) -> Result<()> {
+        if let Some(voice) = self.voice.as_mut()
+            && voice.occupied()
+        {
+            voice.progress(
+                &mut self.native,
+                self.client,
+                self.verified,
+                &self.channel,
+                &self.runtime,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn poll_once(&mut self) -> Result<PollOutcome> {
         ensure!(
             Handle::try_current().is_err(),
@@ -452,6 +498,9 @@ impl NativeOwner {
             !self.channel.native_transport_is_sealed(),
             "native account actor sealed"
         );
+        if let Some(voice) = self.voice.as_mut() {
+            voice.check_lifecycle(&mut self.native, &self.channel, &self.runtime)?;
+        }
         if self
             .send
             .as_ref()
@@ -468,9 +517,22 @@ impl NativeOwner {
         }
         // Capture before every native poll, never after seeing a buffered text.
         // Even with no grant, keep receiving identity/authorization metadata.
-        let window = self
-            .verified
-            .and_then(|epoch| self.channel.begin_selective_receive_for(epoch).ok());
+        let voice_occupied = self.voice.as_ref().is_some_and(VoiceTransport::occupied);
+        let window = if voice_occupied {
+            None
+        } else {
+            self.verified
+                .and_then(|epoch| self.channel.begin_selective_receive_for(epoch).ok())
+        };
+        let observed_call = if self.voice.as_ref().is_some_and(VoiceTransport::wants_offer) {
+            self.verified.and_then(|epoch| {
+                self.runtime
+                    .block_on(self.channel.begin_native_call_observation(epoch))
+                    .ok()
+            })
+        } else {
+            None
+        };
         ensure!(
             !self.channel.native_transport_is_sealed(),
             "native account actor sealed"
@@ -478,15 +540,39 @@ impl NativeOwner {
         let client = self.client;
         let enrolled = self.enrolled;
         let channel = &self.channel;
+        let identity = self.verified;
+        let timeout = self
+            .voice
+            .as_ref()
+            .map_or(RECEIVE_TIMEOUT_MS, VoiceTransport::poll_interval_ms);
+        let voice = &mut self.voice;
         let verification = &mut self.verification;
         let active_send = &mut self.send;
         let retired = &self.retired_temp;
-        let event = self.native.receive_projected(RECEIVE_TIMEOUT_MS, |event| {
+        let event = self.native.receive_projected(timeout, |event| {
             match event {
                 ProjectedEvent::Update {
                     client: actual,
                     update,
                 } if actual == client => {
+                    if let Some(voice) = voice.as_mut()
+                        && matches!(update.kind(), "updateCall" | "updateNewCallSignalingData")
+                    {
+                        return Ok(
+                            match voice.update(
+                                actual,
+                                client,
+                                &update,
+                                enrolled,
+                                identity,
+                                observed_call,
+                                channel,
+                            )? {
+                                Some(event) => Decision::Voice(event),
+                                None => Decision::Noop,
+                            },
+                        );
+                    }
                     match classify(&update, enrolled)? {
                         // AuthenticatedNative already consumed exact Ready. A
                         // redundant Ready does not recreate authorization/consent.
@@ -515,6 +601,14 @@ impl NativeOwner {
                     }
                 }
                 ProjectedEvent::Reply(reply) => {
+                    if let Some(voice) = voice.as_mut()
+                        && voice.matches_reply(&reply)
+                    {
+                        return Ok(match voice.reply(reply) {
+                            Some(event) => Decision::Voice(event),
+                            None => Decision::Noop,
+                        });
+                    }
                     if let Some(send) = active_send.as_mut() {
                         send.reply(reply, retired);
                     } else if let Some(batch) = verification.as_mut() {
@@ -527,7 +621,7 @@ impl NativeOwner {
         })?;
         // Complete an observed send only under fresh actor authority. A
         // structural parse failure from the wrapper is never a policy denial.
-        let decision = match after_receive(event, || self.start_next_send())? {
+        let decision = match after_receive(event, || self.on_idle())? {
             AfterReceive::Outcome(outcome) => return Ok(outcome),
             AfterReceive::Event(decision) => decision,
         };
@@ -548,8 +642,14 @@ impl NativeOwner {
                     .runtime
                     .block_on(self.channel.submit_selective_text(receipt, text));
             }
+            Decision::Voice(event) => {
+                if let Some(voice) = self.voice.as_mut() {
+                    voice.handle(event, &mut self.native, &self.channel, &self.runtime)?;
+                }
+            }
             Decision::Noop | Decision::TextDenied => {}
         }
+        self.progress_active_voice()?;
         self.progress_verification()?;
         if self
             .send
@@ -568,6 +668,9 @@ impl NativeOwner {
 
     pub(super) fn shutdown(mut self) -> ShutdownStatus {
         let _ = self.lose_authority();
+        if let Some(voice) = self.voice.as_mut() {
+            voice.shutdown(&mut self.native, &self.channel, &self.runtime);
+        }
         self.channel.seal_native_transport();
         if self.closed {
             ShutdownStatus::AlreadyClosed
