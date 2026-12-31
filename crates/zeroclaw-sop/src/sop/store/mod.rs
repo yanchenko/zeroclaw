@@ -7,7 +7,7 @@ pub mod testing;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::sop::types::SopRunStatus;
 use zeroclaw_config::schema::{SopConfig, SopRunStoreBackend};
@@ -18,7 +18,62 @@ pub use model::{
 };
 pub use sqlite::SqliteRunStore;
 
+/// A process-local lease protecting an indexed archive from pruning until
+/// its potentially detached blocking open resolves. After process restart
+/// no such open remains, so missing files may be reconciled normally.
+pub struct DiagnosticArchiveReservation {
+    path: PathBuf,
+    _pending: Arc<()>,
+}
+
+fn pending_archive_opens() -> &'static Mutex<HashMap<PathBuf, Weak<()>>> {
+    static PENDING: OnceLock<Mutex<HashMap<PathBuf, Weak<()>>>> = OnceLock::new();
+    PENDING.get_or_init(Mutex::default)
+}
+
+impl DiagnosticArchiveReservation {
+    fn new(path: PathBuf) -> Self {
+        let mut pending = pending_archive_opens()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.retain(|_, lease| lease.strong_count() != 0);
+        let lease = pending
+            .get(&path)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let lease = Arc::new(());
+                pending.insert(path.clone(), Arc::downgrade(&lease));
+                lease
+            });
+        Self {
+            path,
+            _pending: lease,
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn opening(path: &Path) -> bool {
+        pending_archive_opens()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+            .is_some_and(|lease| lease.strong_count() != 0)
+    }
+}
+
 pub trait SopRunStore: Send + Sync {
+    /// Record archive ownership only for an existing durable run. A volatile
+    /// store cannot promise retention cleanup across restart.
+    fn register_diagnostic_archive(
+        &self,
+        _run_id: &str,
+    ) -> Result<Option<DiagnosticArchiveReservation>, StoreError> {
+        Ok(None)
+    }
+
     /// A view sharing this store's data that refuses lock/writer contention.
     /// Used only while an RPC holds current authority through a synchronous
     /// effect. Unknown backends fail closed instead of silently waiting.

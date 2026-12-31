@@ -152,3 +152,42 @@ the guarantee is the filesystem's to keep rather than something ZeroClaw can
 force.
 
 For trigger routing and auth details, see [SOP Fan-In](./fan-in/overview.md).
+
+
+## Retain scoped headless diagnostics (JSONL)
+
+To retain the existing structured diagnostic events for selected headless SOPs,
+opt in by exact SOP name (default empty):
+
+```toml
+[sop]
+retained_trace_sops = ["my-procedure"]
+```
+
+With the persistent SQLite SOP store, each run has one owner-private JSONL file
+in the sibling directory of its actual database (normally
+`data/sop/runs.trace/<run-id>.jsonl`). Attempts append to the same file across
+steps, retries and approval resumes. Consecutive agent steps share one active
+writer, with a separate observation scope for each attempt. The active writer
+closes at a terminal or parked boundary; individual diagnostics are not
+synchronously flushed before advancing a step. The same normalized event IDs as
+the ordinary runtime trace identify the provider requests, responses and tool
+activity; step and attempt identifiers distinguish repeated execution. This
+initial slice retains headless agent steps only (not nested in-turn SOP steps).
+It uses an allowlist of diagnostic metadata: model/tool names, timings, tokens,
+iteration, outcome and the existing step-result status, not raw prompts,
+responses, tool bodies, reasoning, errors or pairing credentials. Global
+trace persistence and payload policies are unchanged. Treat files as private.
+
+Each file is bounded to 8 MiB and each retained row to 16 KiB, with a bounded
+nonblocking 128-row handoff. Overflow and interrupted routes are reported in segment footers where possible.
+At the byte cap, a permanent `archive_saturated` footer marks all subsequent
+attempts as unrecorded; the file is never reopened for further append. An absent
+footer or partial tail after termination is incomplete, not a successful run.
+The diagnostic archive can be unavailable without changing execution or
+repeating effects. Terminal deletion follows the actual existing run-store
+prune, with indexed cleanup retried if a writer still owns the file. A normal
+parked approval does not prune or truncate the archive.
+
+This is observation, not reliable agent recovery. It is not a second source of
+run state or the canonical SessionEvent journal accepted in #10526.

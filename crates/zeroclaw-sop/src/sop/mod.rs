@@ -21,6 +21,7 @@ pub mod scope;
 pub mod step_contract;
 pub mod store;
 pub mod tools;
+mod trace_archive;
 pub mod trigger_registry;
 pub mod trigger_source;
 pub mod types;

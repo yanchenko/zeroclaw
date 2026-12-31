@@ -1,6 +1,6 @@
 //! Durable SQLite-backed [`SopRunStore`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::{Duration, Utc};
@@ -10,7 +10,10 @@ use super::model::{
     ClaimToken, PersistedRun, ProposalRecord, ProposalStatus, RetentionPolicy, SopEventRecord,
     WebhookQueueAdmission, WebhookReceipt,
 };
-use super::{RETAINED_TERMINAL_ROLLBACK_HOLDER, SopRunStore, StoreError, pending_capacity_member};
+use super::{
+    DiagnosticArchiveReservation, RETAINED_TERMINAL_ROLLBACK_HOLDER, SopRunStore, StoreError,
+    pending_capacity_member,
+};
 
 /// Default claim lease. The concurrency tick renews via `heartbeat_claim`;
 /// the reaper reclaims claims past this without a heartbeat.
@@ -56,6 +59,9 @@ CREATE TABLE IF NOT EXISTS sop_webhook_receipts (
     key_hash TEXT NOT NULL UNIQUE,
     run_id TEXT NOT NULL UNIQUE,
     json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sop_trace_archives (
+    run_id TEXT PRIMARY KEY
 );
 CREATE TABLE IF NOT EXISTS sop_proposals (
     id     TEXT PRIMARY KEY,
@@ -188,28 +194,87 @@ pub struct SqliteRunStore {
     conn: Arc<Mutex<Connection>>,
     nonblocking: bool,
     durable: bool,
+    archive_dir: Option<PathBuf>,
 }
 
 impl SqliteRunStore {
     /// Open (creating if absent) a database at `path`.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open(path).map_err(sql_err)?;
-        Self::init(conn, true)
+        // Canonical physical database identity also shares opening leases
+        // across replacement store generations and path aliases.
+        let archive_dir = path
+            .canonicalize()
+            .ok()
+            .map(|path| path.with_extension("trace"));
+        Self::init(conn, true, archive_dir)
     }
 
     /// In-memory database (tests + the no-durability fallback).
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory().map_err(sql_err)?;
-        Self::init(conn, false)
+        Self::init(conn, false, None)
     }
 
-    fn init(conn: Connection, durable: bool) -> Result<Self, StoreError> {
+    fn init(
+        conn: Connection,
+        durable: bool,
+        archive_dir: Option<PathBuf>,
+    ) -> Result<Self, StoreError> {
         conn.execute_batch(SCHEMA).map_err(sql_err)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             nonblocking: false,
             durable,
+            archive_dir,
         })
+    }
+
+    /// Reconcile only archives registered to actual durable run rows. An
+    /// index entry survives the run prune until the private file is removed.
+    fn prune_diagnostic_archives(&self) -> Result<(), StoreError> {
+        let Some(dir) = &self.archive_dir else {
+            return Ok(());
+        };
+        let pending = {
+            let db = self.lock()?;
+            let mut statement = db
+                .prepare(
+                    "SELECT run_id FROM sop_trace_archives a WHERE NOT EXISTS
+                 (SELECT 1 FROM sop_runs r WHERE r.run_id=a.run_id) LIMIT 128",
+                )
+                .map_err(sql_err)?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(sql_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
+        };
+        for run_id in pending {
+            if !crate::sop::trace_archive::valid_run_id(&run_id) {
+                continue;
+            }
+            let path = dir.join(format!("{run_id}.jsonl"));
+            if DiagnosticArchiveReservation::opening(&path) {
+                continue;
+            }
+            let removed = match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                    zeroclaw_log::archive::remove_if_closed(&path).unwrap_or(false)
+                }
+                _ => false,
+            };
+            if removed {
+                self.lock()?
+                    .execute(
+                        "DELETE FROM sop_trace_archives WHERE run_id=?1 AND NOT EXISTS
+                     (SELECT 1 FROM sop_runs WHERE run_id=?1)",
+                        params![run_id],
+                    )
+                    .map_err(sql_err)?;
+            }
+        }
+        Ok(())
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
@@ -235,6 +300,36 @@ impl SqliteRunStore {
 }
 
 impl SopRunStore for SqliteRunStore {
+    fn register_diagnostic_archive(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<DiagnosticArchiveReservation>, StoreError> {
+        let Some(dir) = &self.archive_dir else {
+            return Ok(None);
+        };
+        if !crate::sop::trace_archive::valid_run_id(run_id) {
+            return Ok(None);
+        }
+        // Reserve before registration, including across independent SQLite
+        // connections owned by a replacement runtime generation.
+        let reservation = DiagnosticArchiveReservation::new(dir.join(format!("{run_id}.jsonl")));
+        let db = self.lock()?;
+        db.execute(
+            "INSERT OR IGNORE INTO sop_trace_archives(run_id)
+             SELECT run_id FROM sop_runs WHERE run_id=?1",
+            params![run_id],
+        )
+        .map_err(sql_err)?;
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sop_runs WHERE run_id=?1)",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .map_err(sql_err)?;
+        Ok(exists.then_some(reservation))
+    }
+
     fn is_webhook_queue_run(&self, run_id: &str) -> Result<bool, StoreError> {
         let db = self.lock()?;
         db.query_row(
@@ -399,6 +494,7 @@ impl SopRunStore for SqliteRunStore {
             conn: Arc::clone(&self.conn),
             nonblocking: true,
             durable: self.durable,
+            archive_dir: self.archive_dir.clone(),
         }))
     }
 
@@ -1016,6 +1112,16 @@ impl SopRunStore for SqliteRunStore {
                 )
                 .map_err(sql_err)?;
         }
+        drop(g);
+        if let Err(error) = self.prune_diagnostic_archives() {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(serde_json::json!({"error":error.to_string()})),
+                "SOP diagnostic archive cleanup deferred"
+            );
+        }
         Ok(dropped)
     }
 
@@ -1065,6 +1171,124 @@ mod tests {
             decisions: std::collections::BTreeMap::new(),
         };
         PersistedRun::new(r, last_progress.to_string(), SopTriggerSource::Manual)
+    }
+
+    #[test]
+    fn trace_archive_retention_follows_actual_durable_run_pruning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteRunStore::open(&tmp.path().join("runs.db")).unwrap();
+        let dir = store.archive_dir.clone().unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for (id, time) in [
+            ("run-old", "2026-01-01T00:00:00Z"),
+            ("run-new", "2026-02-01T00:00:00Z"),
+        ] {
+            let active = run(id, SopRunStatus::Running, time);
+            store.save_run(&active).unwrap();
+            assert!(store.register_diagnostic_archive(id).unwrap().is_some());
+            let mut terminal = run(id, SopRunStatus::Completed, time);
+            terminal.revision = 1;
+            store.finish_run(id, &terminal).unwrap();
+            let file = dir.join(format!("{id}.jsonl"));
+            let route = zeroclaw_log::archive::ArchiveRoute::open(&file, 128 * 1024, |value| {
+                Some(value.clone())
+            })
+            .unwrap();
+            assert!(route.finish(true).wait(std::time::Duration::from_secs(5)));
+        }
+        let active = run("run-active", SopRunStatus::Running, "2026-03-01T00:00:00Z");
+        store.save_run(&active).unwrap();
+        assert!(
+            store
+                .register_diagnostic_archive("run-active")
+                .unwrap()
+                .is_some()
+        );
+        let active_file = dir.join("run-active.jsonl");
+        let route = zeroclaw_log::archive::ArchiveRoute::open(&active_file, 128 * 1024, |value| {
+            Some(value.clone())
+        })
+        .unwrap();
+        assert!(route.finish(false).wait(std::time::Duration::from_secs(5)));
+        assert_eq!(
+            store
+                .prune(&RetentionPolicy {
+                    max_terminal: 1,
+                    keep_secs: None
+                })
+                .unwrap(),
+            1
+        );
+        assert!(!dir.join("run-old.jsonl").exists());
+        assert!(dir.join("run-new.jsonl").exists());
+        assert!(active_file.exists());
+        // An unindexed lookalike was never owned by this run store.
+        let unrelated = dir.join("run-unindexed.jsonl");
+        let route = zeroclaw_log::archive::ArchiveRoute::open(&unrelated, 128 * 1024, |value| {
+            Some(value.clone())
+        })
+        .unwrap();
+        assert!(route.finish(false).wait(std::time::Duration::from_secs(5)));
+        store
+            .prune(&RetentionPolicy {
+                max_terminal: 1,
+                keep_secs: None,
+            })
+            .unwrap();
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn pruned_run_keeps_archive_index_while_detached_open_is_pending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("runs.db");
+        let store = SqliteRunStore::open(&db_path).unwrap();
+        let dir = store.archive_dir.clone().unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let id = "run-late";
+        let active = run(id, SopRunStatus::Running, "2025-01-01T00:00:00Z");
+        store.save_run(&active).unwrap();
+        let pending = store.register_diagnostic_archive(id).unwrap().unwrap();
+        let file = dir.join("run-late.jsonl");
+        let late_file = file.clone();
+        let (go, blocked) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            blocked.recv().unwrap();
+            let route =
+                zeroclaw_log::archive::ArchiveRoute::open(&late_file, 128 * 1024, |value| {
+                    Some(value.clone())
+                })
+                .unwrap();
+            drop(pending);
+            assert!(route.finish(false).wait(std::time::Duration::from_secs(5)));
+        });
+        // A driver aborted at a reload deadline can settle before its
+        // blocking archive open returns. The next generation prunes.
+        let mut terminal = run(id, SopRunStatus::Completed, "2025-01-01T00:00:00Z");
+        terminal.revision = 1;
+        store.finish_run(id, &terminal).unwrap();
+        let reloaded = SqliteRunStore::open(&db_path).unwrap();
+        let retention = RetentionPolicy {
+            max_terminal: 0,
+            keep_secs: Some(1),
+        };
+        assert_eq!(reloaded.prune(&retention).unwrap(), 1);
+        assert!(!file.exists());
+        go.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(file.exists());
+        reloaded.prune(&retention).unwrap();
+        assert!(!file.exists());
     }
 
     fn ev(run_id: &str, kind: &str) -> SopEventRecord {
