@@ -1,4 +1,4 @@
-//! Metadata-before-body projection for ordinary private text.
+//! Metadata-before-body projection for ordinary private text and sticker semantics.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, de::IgnoredAny};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,6 +10,7 @@ use zeroclaw_channels::telegram_account::{
     AccountEnrollment, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES, SelectiveReceiveWindow,
     SelectiveTextReceipt, TelegramAccountChannel, TextUpdate,
 };
+use zeroclaw_channels::telegram_sticker::{StickerFormat, is_bounded_emoji};
 /// Required scalar facts have no serde defaults. Unknown/forbidden object
 /// fields are skipped instead of materialized. Do not use internally tagged
 /// enums for this projection: their buffering can retain ignored content.
@@ -78,8 +79,45 @@ struct ContentMeta {
     voice_note: Option<IgnoredAny>,
     audio: Option<IgnoredAny>,
     photo: Option<IgnoredAny>,
+    sticker: Option<StickerMeta>,
+    is_premium: Option<bool>,
     link_preview: Option<IgnoredAny>,
     link_preview_options: Option<IgnoredAny>,
+}
+#[derive(Deserialize)]
+struct StickerMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    width: i32,
+    height: i32,
+    format: KindMeta,
+    full_type: KindMeta,
+    #[serde(rename = "emoji")]
+    _emoji_presence: IgnoredAny,
+    #[serde(rename = "sticker")]
+    _file_presence: IgnoredAny,
+}
+#[derive(Deserialize)]
+struct KindMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+}
+impl StickerMeta {
+    fn format(&self) -> Result<StickerFormat> {
+        ensure!(
+            self.kind == "sticker"
+                && self.full_type.kind == "stickerFullTypeRegular"
+                && self.width > 0
+                && self.height > 0,
+            "account sticker metadata denied"
+        );
+        match self.format.kind.as_str() {
+            "stickerFormatWebp" => Ok(StickerFormat::Static),
+            "stickerFormatTgs" => Ok(StickerFormat::Animated),
+            "stickerFormatWebm" => Ok(StickerFormat::Video),
+            _ => anyhow::bail!("account sticker format denied"),
+        }
+    }
 }
 #[derive(Deserialize)]
 struct AnimatedEmojiMeta {
@@ -102,6 +140,7 @@ struct FormattedMeta {
 enum TextKind {
     Plain,
     RegularEmoji,
+    Sticker(StickerFormat),
 }
 #[derive(Clone, Copy)]
 struct MessageHeader {
@@ -215,50 +254,72 @@ impl Envelope {
             m.reply_markup.is_none(),
             "account message predicate reply_markup"
         );
-        let kind = match m.content.kind.as_str() {
-            "messageText" => {
-                let text = m.content.text.as_ref().ok_or_else(|| {
-                    anyhow::Error::msg("account message predicate formatted_kind")
-                })?;
-                ensure!(
-                    text.kind == "formattedText",
-                    "account message predicate formatted_kind"
-                );
-                ensure!(
-                    text.entities.is_empty(),
-                    "account message predicate entities"
-                );
-                ensure!(
-                    m.content.animated_emoji.is_none()
-                        && m.content.emoji.is_none()
-                        && m.content.caption.is_none()
-                        && m.content.voice_note.is_none()
-                        && m.content.photo.is_none()
-                        && m.content.audio.is_none(),
-                    "account message predicate content_kind"
-                );
-                TextKind::Plain
-            }
-            "messageAnimatedEmoji" => {
-                let animation =
-                    m.content.animated_emoji.as_ref().ok_or_else(|| {
+        let kind =
+            match m.content.kind.as_str() {
+                "messageText" => {
+                    let text = m.content.text.as_ref().ok_or_else(|| {
+                        anyhow::Error::msg("account message predicate formatted_kind")
+                    })?;
+                    ensure!(
+                        text.kind == "formattedText",
+                        "account message predicate formatted_kind"
+                    );
+                    ensure!(
+                        text.entities.is_empty(),
+                        "account message predicate entities"
+                    );
+                    ensure!(
+                        m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account message predicate content_kind"
+                    );
+                    TextKind::Plain
+                }
+                "messageAnimatedEmoji" => {
+                    let animation = m.content.animated_emoji.as_ref().ok_or_else(|| {
                         anyhow::Error::msg("account message predicate regular_emoji")
                     })?;
-                ensure!(
-                    animation.kind == "animatedEmoji"
-                        && animation.is_regular_emoji
-                        && m.content.emoji.is_some()
-                        && m.content.text.is_none()
-                        && m.content.caption.is_none()
-                        && m.content.voice_note.is_none()
-                        && m.content.photo.is_none()
-                        && m.content.audio.is_none(),
-                    "account message predicate regular_emoji"
-                );
-                TextKind::RegularEmoji
-            }
-            _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
-        };
+                    ensure!(
+                        animation.kind == "animatedEmoji"
+                            && animation.is_regular_emoji
+                            && m.content.emoji.is_some()
+                            && m.content.text.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account message predicate regular_emoji"
+                    );
+                    TextKind::RegularEmoji
+                }
+                "messageSticker" => {
+                    ensure!(
+                        m.content.is_premium.is_some()
+                            && m.content.text.is_none()
+                            && m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.audio.is_none(),
+                        "account message predicate content_kind"
+                    );
+                    let sticker =
+                        m.content.sticker.as_ref().ok_or_else(|| {
+                            anyhow::Error::msg("account sticker metadata missing")
+                        })?;
+                    TextKind::Sticker(sticker.format()?)
+                }
+                _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
+            };
         ensure!(
             m.content.link_preview.is_none(),
             "account message predicate link_preview"
@@ -288,6 +349,13 @@ impl MessageHeader {
         Ok(())
     }
     fn into_text(self, enrolled: AccountEnrollment, body: String) -> Result<TextUpdate> {
+        let body = if let TextKind::Sticker(format) = self.kind {
+            format
+                .describe(Some(&body))
+                .ok_or_else(|| anyhow::Error::msg("account sticker emoji denied"))?
+        } else {
+            body
+        };
         ensure!(
             body.len() <= MAX_ACCOUNT_TEXT_BYTES && !body.trim().is_empty(),
             "account plain text denied"
@@ -296,14 +364,7 @@ impl MessageHeader {
             // The pinned TDLib schema identifies a regular emoji (not custom)
             // and supplies its corresponding Unicode string. Keep only that
             // small text representation; no sticker, sound, or file fetch.
-            ensure!(
-                body.len() <= 64
-                    && !body.is_ascii()
-                    && !body.chars().any(|ch| ch.is_control()
-                        || ch.is_whitespace()
-                        || (ch.is_ascii() && !ch.is_ascii_digit() && ch != '#' && ch != '*')),
-                "account regular emoji text denied"
-            );
+            ensure!(is_bounded_emoji(&body), "account regular emoji text denied");
         }
         Ok(TextUpdate {
             chat_id: enrolled.owner_chat_id,
@@ -346,6 +407,23 @@ struct EmojiContent {
     emoji: String,
 }
 
+#[derive(Deserialize)]
+struct StickerEnvelope {
+    message: StickerMessage,
+}
+#[derive(Deserialize)]
+struct StickerMessage {
+    content: StickerContent,
+}
+#[derive(Deserialize)]
+struct StickerContent {
+    sticker: StickerBody,
+}
+#[derive(Deserialize)]
+struct StickerBody {
+    emoji: String,
+}
+
 trait ProjectionSource {
     fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader>;
     fn body(&self, kind: TextKind) -> Result<String>;
@@ -381,6 +459,9 @@ impl ProjectionSource for ProjectedUpdate<'_> {
             TextKind::RegularEmoji => self
                 .project::<EmojiEnvelope>()
                 .map(|body| body.message.content.emoji),
+            TextKind::Sticker(_) => self
+                .project::<StickerEnvelope>()
+                .map(|body| body.message.content.sticker.emoji),
         }
         .map_err(|_| anyhow::Error::msg("account native body malformed"))
     }
@@ -442,6 +523,8 @@ impl ProjectionSource for RawFixture<'_> {
                 .map(|body| body.message.content.text.text),
             TextKind::RegularEmoji => serde_json::from_str::<EmojiEnvelope>(self.wire)
                 .map(|body| body.message.content.emoji),
+            TextKind::Sticker(_) => serde_json::from_str::<StickerEnvelope>(self.wire)
+                .map(|body| body.message.content.sticker.emoji),
         }
         .map_err(|_| anyhow::Error::msg("fixture body malformed"))
     }
@@ -466,6 +549,92 @@ mod tests {
     use super::*;
     use crate::test_support::{Actor, ENROLLMENT, now};
     use std::cell::Cell;
+
+    #[tokio::test]
+    async fn owner_stickers_dispatch_metadata_without_projecting_file_or_bypassing_grant() {
+        use zeroclaw_api::channel::Channel;
+        let actor = Actor::open().await;
+        let channel = actor.channel.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listener = ::zeroclaw_spawn::spawn!(async move { channel.listen(tx).await });
+        for (id, format, emoji, expected) in [
+            (
+                7,
+                "stickerFormatWebp",
+                "😀",
+                "[Static sticker; associated emoji: 😀]",
+            ),
+            (
+                8,
+                "stickerFormatTgs",
+                "❤️",
+                "[Animated sticker (TGS); associated emoji: ❤️]",
+            ),
+            (9, "stickerFormatWebm", "", "[Video sticker (WebM)]"),
+        ] {
+            let channel = actor.channel.clone();
+            let epoch = actor.epoch;
+            let (receipt, update) = std::thread::spawn(move || {
+                let mut raw = raw_fixture(now());
+                raw["message"]["id"] = id.into();
+                raw["message"]["content"] = serde_json::json!({
+                    "@type": "messageSticker", "is_premium": false,
+                    "sticker": {
+                        "@type": "sticker", "id": "100", "set_id": "200",
+                        "width": 512, "height": 512, "emoji": emoji,
+                        "format": {"@type": format},
+                        "full_type": {"@type": "stickerFullTypeRegular"},
+                        "sticker": {"@type": "file", "id": 11, "local": {"path": "/ignored"}}
+                    }
+                });
+                // Wrong peer and custom emoji never reach the body projection.
+                for (path, replacement) in [
+                    ("/message/chat_id", serde_json::json!(43)),
+                    (
+                        "/message/content/sticker/full_type",
+                        serde_json::json!({"@type": "stickerFullTypeCustomEmoji"}),
+                    ),
+                ] {
+                    let mut invalid = raw.clone();
+                    *invalid.pointer_mut(path).unwrap() = replacement;
+                    let wire = invalid.to_string();
+                    let source = RawFixture {
+                        wire: &wire,
+                        body_calls: Cell::new(0),
+                    };
+                    let window = channel.begin_selective_receive_for(epoch).unwrap();
+                    assert!(capture_actor_text(&source, &channel, window, now()).is_err());
+                    assert_eq!(source.body_calls.get(), 0);
+                }
+                let wire = raw.to_string();
+                let source = RawFixture {
+                    wire: &wire,
+                    body_calls: Cell::new(0),
+                };
+                let window = channel.begin_selective_receive_for(epoch).unwrap();
+                let captured = capture_actor_text(&source, &channel, window, now()).unwrap();
+                assert_eq!(source.body_calls.get(), 1);
+                captured
+            })
+            .join()
+            .unwrap();
+            actor
+                .channel
+                .submit_selective_text(receipt, update)
+                .await
+                .unwrap();
+            let message = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(message.content, expected);
+            assert_eq!(message.reply_target, "42");
+            assert!(message.attachments.is_empty());
+            assert!(actor.channel.admit_inbound(&message).await.unwrap());
+        }
+        actor.channel.close().await.unwrap();
+        listener.abort();
+    }
 
     #[tokio::test]
     async fn actual_actor_capture_precedes_body_and_revoked_window_never_decodes() {
