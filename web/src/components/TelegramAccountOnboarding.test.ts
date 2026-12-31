@@ -587,6 +587,7 @@ test('last-call summary is one explicit bounded attempt and stale responses stay
   let attempted=false;
   let pending=false;
   let failed=false;
+  let cleared=0;
   let resolveSummary:((response:Response)=>void)|undefined;
   let summarySignal:AbortSignal|null|undefined;
   const snapshot=()=>json({enabled:true,summary_route:route,last:{
@@ -604,6 +605,11 @@ test('last-call summary is one explicit bounded attempt and stale responses stay
     });
     assert.equal(init?.cache,'no-store');
     if(path===root+'/transcript'){reads++;return snapshot();}
+    if(path===root+'/transcript-consent'){
+      assert.deepEqual(JSON.parse(String(init?.body)),{allow_transcript:false});
+      cleared++;
+      return new Response(null,{status:204});
+    }
     assert.equal(path,root+'/transcript-summary');
     assert.equal(init?.method,'POST');
     assert.deepEqual(JSON.parse(String(init?.body)),{call_id:'summary-call',...route});
@@ -666,6 +672,19 @@ test('last-call summary is one explicit bounded attempt and stale responses stay
     await click('View last call transcript');
     assert.ok(rendered().includes('No summary result was confirmed.'));
     assert.equal(writes,3,'rereading a failed attempt does not retry it');
+    generation++;attempted=false;failed=false;
+    await act(async()=>{intervalCallback?.();await flush();});
+    await click('View last call transcript');
+    await act(async()=>{button('Generate summary')!.props.onClick();await flush();});
+    assert.equal(writes,4);
+    assert.ok(button('Disable and clear transcript'),'pending model request must not block revocation');
+    await click('Disable and clear transcript');
+    assert.equal(cleared,1);
+    assert.equal(summarySignal?.aborted,true);
+    pending=false;
+    await act(async()=>{resolveSummary!(snapshot());await flush();});
+    assert.ok(!rendered().includes('private cached summary'),'late model result cannot resurrect cleared view');
+    assert.equal(writes,4);
   } finally {
     await act(async()=>tree.unmount());
   }
