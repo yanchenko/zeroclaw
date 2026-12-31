@@ -2820,13 +2820,18 @@ mod tests {
         // still permits the exact local input outcome to be reported.
         channel.stop_native_call(lease.authority()).await.unwrap();
         let notices = [
-            (LiveInputNotice::unsupported(unsupported), 19),
+            (
+                LiveInputNotice::unsupported(unsupported),
+                19,
+                "channel-telegram-account-live-input-unsupported",
+            ),
             (
                 LiveInputNotice::claimed(claimed.notice, LiveNoticeKind::Unknown),
                 20,
+                "channel-telegram-account-live-input-delivery-unknown",
             ),
         ];
-        for (notice, original_id) in notices {
+        for (notice, original_id, expected_key) in notices {
             let mut waiter = Box::pin(channel.send_live_input_notice(notice));
             assert!(matches!(
                 std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
@@ -2839,6 +2844,10 @@ mod tests {
             let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
             assert_eq!(claim.chat_id(), 42);
             assert_eq!(claim.notice_reply_to(), Some(original_id));
+            assert_eq!(
+                claim.text(),
+                zeroclaw_i18n::get_required_cli_string(expected_key)
+            );
             assert!(!claim.text().contains("user text must not become a notice"));
             channel.validate_native_claim(epoch, &claim).await.unwrap();
             assert!(channel.validate_native_claim(epoch, &claim).await.is_err());
