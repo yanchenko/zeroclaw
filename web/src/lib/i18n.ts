@@ -486,7 +486,7 @@ const translations: Record<Locale, Record<string, string>> = {
     "telegram_account.transcript.assistant": "Assistant (generated, not necessarily heard)",
     "telegram_account.transcript.partial": "Partial",
     "telegram_account.transcript.summary.title": "Call summary",
-    "telegram_account.transcript.summary.help": "On your request, the scrubbed observed transcript is sent to the displayed configured provider and model. This may incur charges. This request includes no tools or other memory. Coverage may be incomplete. One attempt per retained call.",
+    "telegram_account.transcript.summary.help": "The request sends only the cleaned transcript to the displayed provider and model. This may incur charges. The transcript may be incomplete. One summary request per retained call.",
     "telegram_account.transcript.summary.generate": "Generate summary",
     "telegram_account.transcript.summary.pending": "Summary requested. View the last call transcript again later to check the result.",
     "telegram_account.transcript.summary.attempted": "No summary result was confirmed. View the last call transcript again to check; this request will not be retried automatically.",
