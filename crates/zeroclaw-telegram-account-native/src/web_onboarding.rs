@@ -2188,6 +2188,117 @@ mod tests {
         channel.close().await.unwrap();
     }
 
+    #[cfg(feature = "grok-subscription-ws")]
+    #[tokio::test]
+    async fn paired_gemini_and_grok_voice_use_exact_provider_consent_and_restart() {
+        use zeroclaw_config::providers::{
+            GeminiLiveSpeechProviderConfig, GrokLiveSpeechProviderConfig,
+        };
+        use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
+
+        for family in ["gemini_live", "grok_live"] {
+            let (_dir, mut config) = fixture();
+            config.agents.get_mut("agent").unwrap().model_provider =
+                zeroclaw_config::providers::ModelProviderRef::new("openai.fixture");
+            config.providers.models.openai.entry("fixture".into()).or_default().base.model =
+                Some("fixture-model".into());
+            let reference = SpeechToSpeechProviderRef::new(format!("{family}.fixture"));
+            config.channels.telegram_account.get_mut("private").unwrap().voice_provider =
+                Some(reference.clone());
+            config.providers.speech_to_speech.gemini_live.insert(
+                "fixture".into(),
+                GeminiLiveSpeechProviderConfig {
+                    api_key: Some("fixture-api-key".into()),
+                    model: None,
+                    voice: None,
+                },
+            );
+            config.providers.speech_to_speech.grok_live.insert(
+                "fixture".into(),
+                GrokLiveSpeechProviderConfig {
+                    auth_profile: Some("xai:fixture".into()),
+                    model: None,
+                    voice: None,
+                },
+            );
+            let (mut draft, _tx) = draft(&config);
+            let mut record = draft.record.take().unwrap();
+            let scope = record.scope.clone();
+            let vault = Vault::open(config_dir(&config).unwrap(), &scope.state_directory, &scope.alias).unwrap();
+            vault.remember(&mut record).unwrap();
+            let config = committed_config(&config, &scope);
+            let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+            let auth = AuthService::from_config(&config);
+            let store = |key: &str| {
+                let token: TokenSet = serde_json::from_value(serde_json::json!({
+                    "access_token":key, "expires_at":"2099-01-01T00:00:00Z",
+                    "token_type":"Bearer", "scope":"api:access"
+                })).unwrap();
+                let auth = auth.clone();
+                async move {
+                    auth.store_xai_tokens("fixture", token, None, false).await.unwrap();
+                }
+            };
+            if family == "grok_live" {
+                store("fixture-access-one").await;
+            }
+            let verify = |channel: Arc<zeroclaw_channels::telegram_account::TelegramAccountChannel>| async move {
+                channel.bind_owner_route("agent".into(), "history".into()).await.unwrap();
+                let ticket = channel.begin_authorization().await.unwrap();
+                channel.verify_native_identity(ticket,
+                    zeroclaw_channels::telegram_account::VerifiedIdentity {
+                        self_id: 11, owner_id: 42, owner_chat_id: 42, ordinary_private: true,
+                    }).await.unwrap()
+            };
+            let first = WebAccountController::default();
+            let mut managed = first.claim(&config, live.handle(), CancellationToken::new()).await.unwrap().unwrap();
+            let channel = managed.host.test_channel();
+            let epoch = verify(channel.clone()).await;
+            first.restore_consent(&live.handle()).await.unwrap();
+            assert!(first.status(&live.handle(), "shared-operator").await.voice_eligible);
+            assert!(managed.prepare_voice(&config, &live.handle()).await.is_none());
+            assert!(first.set_voice_for_provider(&config, "shared-operator", true, Some(&reference), false).await.is_err());
+            assert!(first.set_voice_for_provider(&config, "other-operator", true, Some(&reference), true).await.is_err());
+            assert!(first.set_voice_for_provider(&config, "shared-operator", true, Some(&SpeechToSpeechProviderRef::new("gemini_live.other")), true).await.is_err());
+            assert!(channel.begin_native_call_observation(epoch).await.is_err());
+            first.set_voice_for_provider(&config, "shared-operator", true, Some(&reference), true).await.unwrap();
+            let status = first.status(&live.handle(), "shared-operator").await;
+            assert!(status.chat_allowed && status.voice_restart_required && !status.voice_allowed);
+            assert!(channel.begin_native_call_observation(epoch).await.is_err());
+            drop(managed);
+            channel.close().await.unwrap();
+
+            let fresh = WebAccountController::default();
+            let mut managed = fresh.claim(&config, live.handle(), CancellationToken::new()).await.unwrap().unwrap();
+            let factory = managed.prepare_voice(&config, &live.handle()).await.unwrap();
+            let channel = managed.host.test_channel();
+            let epoch = verify(channel.clone()).await;
+            fresh.restore_consent(&live.handle()).await.unwrap();
+            let status = fresh.status(&live.handle(), "shared-operator").await;
+            assert!(status.chat_allowed && status.voice_allowed && status.voice_available);
+            let observed = channel.begin_native_call_observation(epoch).await.unwrap();
+            assert!(channel.record_native_incoming_call(observed, 42, 8, -9).await.unwrap());
+            let offer = fresh.review_incoming(&config, "shared-operator").await.unwrap().unwrap();
+            if family == "grok_live" {
+                store("fixture-access-two").await;
+                assert!(fresh.operator_current(&live.handle()).await);
+                assert!(fresh.decide_incoming(&config, "shared-operator", &offer, true).await.is_err());
+                assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
+            } else {
+                let mut replaced = config.clone();
+                replaced.providers.speech_to_speech.gemini_live.get_mut("fixture").unwrap().api_key =
+                    Some("replacement-key".into());
+                assert!(current_voice_grant(&replaced, &scope, config_dir(&config).unwrap()).await.is_none());
+                fresh.set_voice_for_provider(&config, "shared-operator", false, None, false).await.unwrap();
+            }
+            assert!(channel.begin_native_call_observation(epoch).await.is_err());
+            assert!(fresh.status(&live.handle(), "shared-operator").await.chat_allowed);
+            drop(factory);
+            drop(managed);
+            channel.close().await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn managed_native_host_derives_selected_tts_and_stays_chat_gated() {
         use zeroclaw_api::channel::Channel;

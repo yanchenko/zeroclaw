@@ -233,7 +233,7 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
     if(path===root+'/status') return json({
       phase:'needs_consent',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
       candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,voice_provider:provider},
-      verified_username:null,chat_allowed:false,voice_allowed:voiceAllowed,voice_available:voiceAllowed,voice_restart_required:pending,
+      verified_username:null,chat_allowed:false,voice_allowed:voiceAllowed,voice_available:voiceAllowed,voice_restart_required:pending,voice_eligible:provider==='gpt_live.personal',
     });
     assert.equal(path,root+'/voice-consent');
     assert.equal(init?.method,'POST');
@@ -254,7 +254,7 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   assert.equal(calls.length,0,'no automatic consent');
   assert.equal(tree.root.findByType('input').props.checked,false,'Chat remains independent');
   await click('Allow voice calls');
-  assert.deepEqual(calls,[{path:root+'/voice-consent',body:{allow_voice:true}}]);
+  assert.deepEqual(calls,[{path:root+'/voice-consent',body:{allow_voice:true,provider:'gpt_live.personal',confirm_provider:false}}]);
   assert.ok(rendered().includes('Voice consent saved. A restart is required before calls are available.'));
   assert.equal(button('Allow voice calls'),undefined);
   assert.ok(button('Revoke Voice consent'));
@@ -270,7 +270,7 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   provider='grok_live.other';
   await act(async()=>{intervalCallback?.();await flush();});
   await click('Revoke Voice consent');
-  assert.deepEqual(calls.map(c=>c.body),[{allow_voice:true},{allow_voice:false},{allow_voice:true},{allow_voice:false}]);
+  assert.deepEqual(calls.map(c=>c.body),[{allow_voice:true,provider:'gpt_live.personal',confirm_provider:false},{allow_voice:false},{allow_voice:true,provider:'gpt_live.personal',confirm_provider:false},{allow_voice:false}]);
   assert.equal(button('Allow voice calls'),undefined);
   assert.equal(tree.root.findByType('input').props.checked,false);
   await act(async()=>tree.unmount());
@@ -288,7 +288,7 @@ test('Voice enable refuses an obsolete rendered scope after status or paired aut
     if(path===root+'/status') return json({
       phase:'connected',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
       candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:owner,owner_chat_id:owner,voice_provider:provider},
-      verified_username:null,chat_allowed:true,voice_allowed:false,voice_available:false,voice_restart_required:false,
+      verified_username:null,chat_allowed:true,voice_allowed:false,voice_available:false,voice_restart_required:false,voice_eligible:provider==='gpt_live.personal',
     });
     if(init?.method==='POST') {posts++;return new Response(null,{status:204});}
     throw new Error('unexpected local route');
