@@ -60,6 +60,12 @@ pub struct VoiceSummaryAttempt {
     pub result: Option<String>,
 }
 
+#[derive(Clone, Default, serde::Serialize)]
+pub struct VoiceTranscriptCaptureStatus {
+    pub enabled: bool,
+    pub last_call_id: Option<String>,
+}
+
 #[derive(serde::Serialize)]
 pub struct VoiceTranscriptStatus {
     pub enabled: bool,
@@ -426,6 +432,27 @@ impl TranscriptSlot {
     #[cfg(test)]
     pub(crate) fn last(&self) -> Option<VoiceTranscriptSnapshot> {
         self.status().last
+    }
+
+    #[cfg(feature = "channel-telegram-account")]
+    pub(crate) fn capture_status(&self) -> VoiceTranscriptCaptureStatus {
+        self.prune_expired();
+        if !self.stop.is_cancelled()
+            && let Ok(state) = self.state.lock()
+            && state
+                .enabled
+                .as_ref()
+                .is_some_and(|key| !key.is_cancelled())
+        {
+            return VoiceTranscriptCaptureStatus {
+                enabled: true,
+                last_call_id: state.last.as_ref().and_then(|last| {
+                    (RETENTION.saturating_sub(last.ended.elapsed()).as_secs() > 0)
+                        .then(|| last.snapshot.call_id.clone())
+                }),
+            };
+        }
+        VoiceTranscriptCaptureStatus::default()
     }
 
     #[cfg(feature = "channel-telegram-account")]

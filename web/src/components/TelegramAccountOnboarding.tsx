@@ -35,6 +35,7 @@ interface Status {
   voice_allowed?: boolean;
   voice_available?: boolean;
   voice_restart_required?: boolean;
+  transcript?: { enabled: boolean; last_call_id: string | null } | null;
   verified_username: string | null;
 }
 const phases = new Set(['idle', 'needs_setup', 'connecting', 'login', 'qr', 'confirm_owner',
@@ -105,16 +106,19 @@ interface TranscriptStatus {
 }
 interface TranscriptDisplay {
   scope: string;
-  enabled: boolean;
-  // Undefined marks a consent change; null means a read with no retained transcript.
-  last?: TranscriptSnapshot | null;
+  last: TranscriptSnapshot | null;
   summaryRoute?: SummaryRoute | null;
   expiresAt?: number;
 }
 function transcriptScope(status: Status | null): string | null {
   const generation = status?.candidate?.account_generation;
-  return status && typeof generation === 'number' && Number.isSafeInteger(generation) && generation > 0
-    ? incomingVoiceScope(status) : null;
+  const voiceScope = status && incomingVoiceScope(status);
+  const capture = status?.transcript;
+  if (!voiceScope || typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation <= 0 ||
+      !capture || typeof capture.enabled !== 'boolean' ||
+      (capture.last_call_id !== null && (!capture.enabled || typeof capture.last_call_id !== 'string' ||
+        !capture.last_call_id || capture.last_call_id.length > 128))) return null;
+  return JSON.stringify([voiceScope, capture.enabled, capture.last_call_id]);
 }
 function validSummaryModel(value: unknown): value is SummaryModel {
   if (!value || typeof value !== 'object') return false;
@@ -383,22 +387,19 @@ export function TelegramAccountOnboarding() {
     void action(() => post('/voice-consent', { allow_voice: allow }));
   };
   const currentTranscriptScope = active ? transcriptScope(status) : null;
+  const captureStatus = currentTranscriptScope ? status.transcript : null;
   const visibleTranscript = transcriptDisplay?.scope === currentTranscriptScope ? transcriptDisplay : null;
   const localSummaryPending = transcriptRequest.current !== null && visibleTranscript?.last?.summary_attempt?.in_flight === true;
   const canUseTranscript = () => !!currentTranscriptScope && statusSnapshot.current === status && freshRef.current && !busyRef.current;
   const changeTranscriptConsent = (allow: boolean) => {
-    if (!canUseTranscript() || !currentTranscriptScope || (allow && transcriptRequest.current !== null)) return;
-    const scope = currentTranscriptScope;
+    if (!canUseTranscript() || !captureStatus || captureStatus.enabled === allow ||
+        (allow && transcriptRequest.current !== null)) return;
     clearTranscript();
-    transcriptScopeRef.current = scope;
-    void action(() => post('/transcript-consent', {allow_transcript: allow}), undefined, () => {
-      if (transcriptScopeRef.current === scope && transcriptScope(statusSnapshot.current) === scope) {
-        setTranscriptDisplay({scope, enabled: allow});
-      }
-    });
+    void action(() => post('/transcript-consent', {allow_transcript: allow}));
   };
   const readTranscript = () => {
-    if (!canUseTranscript() || !currentTranscriptScope || transcriptRequest.current !== null) return;
+    if (!canUseTranscript() || !currentTranscriptScope || !captureStatus?.last_call_id ||
+        transcriptRequest.current !== null) return;
     const scope = currentTranscriptScope;
     clearTranscript();
     transcriptScopeRef.current = scope;
@@ -413,10 +414,11 @@ export function TelegramAccountOnboarding() {
       if (transcriptRequest.current !== controller || controller.signal.aborted ||
           transcriptScopeRef.current !== scope || transcriptScope(statusSnapshot.current) !== scope) return;
       transcriptRequest.current = null;
+      if (result.last?.call_id !== captureStatus.last_call_id) return;
       const expiresAt = started + result.expires_in_secs * 1000;
       const remaining = expiresAt - performance.now();
       const last = remaining > 0 ? result.last : null;
-      setTranscriptDisplay({scope, enabled: result.enabled, last, expiresAt, summaryRoute: result.summary_route});
+      setTranscriptDisplay({scope, last, expiresAt, summaryRoute: result.summary_route});
       if (last) transcriptTimer.current = window.setTimeout(clearTranscript, remaining);
     });
   };
@@ -454,7 +456,7 @@ export function TelegramAccountOnboarding() {
         const remaining = nextExpiry - performance.now();
         if (remaining <= 0) { clearTranscript(); return; }
         if (transcriptTimer.current !== null) window.clearTimeout(transcriptTimer.current);
-        setTranscriptDisplay({scope, enabled: result.enabled, last: result.last, expiresAt: nextExpiry, summaryRoute: result.summary_route});
+        setTranscriptDisplay({scope, last: result.last, expiresAt: nextExpiry, summaryRoute: result.summary_route});
         transcriptTimer.current = window.setTimeout(clearTranscript, remaining);
       } catch (error) {
         if (!current()) return;
@@ -624,15 +626,18 @@ export function TelegramAccountOnboarding() {
                 <p className="text-xs text-pc-text-muted">{t('telegram_account.incoming.decline_help')}</p>
               </div>}
             </div>}
-            {currentTranscriptScope && <div className="space-y-2 border-t border-pc-border pt-3">
+            {captureStatus && <div className="space-y-2 border-t border-pc-border pt-3">
               <p className="font-medium">{t('telegram_account.transcript.title')}</p>
               <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.help')}</p>
+              <p aria-live="polite">{t(captureStatus.enabled ? 'telegram_account.transcript.enabled' : 'telegram_account.transcript.disabled')}</p>
               <div className="flex flex-wrap gap-2">
-                <Button variant="ghost" disabled={busy || localSummaryPending} onClick={() => changeTranscriptConsent(true)}>{t('telegram_account.transcript.enable')}</Button>
-                <Button variant="ghost" disabled={busy} onClick={() => changeTranscriptConsent(false)}>{t('telegram_account.transcript.clear')}</Button>
-                <Button variant="ghost" disabled={busy || localSummaryPending} onClick={readTranscript}>{t('telegram_account.transcript.view')}</Button>
+                <Button variant={captureStatus.enabled ? 'ghost' : 'primary'} disabled={busy}
+                  aria-label={t(captureStatus.enabled ? 'telegram_account.transcript.clear' : 'telegram_account.transcript.enable')}
+                  onClick={() => changeTranscriptConsent(!captureStatus.enabled)}>
+                  {t(captureStatus.enabled ? 'entity_toggle.disable' : 'entity_toggle.enable')}
+                </Button>
+                {captureStatus.last_call_id && <Button variant="ghost" disabled={busy || localSummaryPending} onClick={readTranscript}>{t('telegram_account.transcript.view')}</Button>}
               </div>
-              {visibleTranscript && <p aria-live="polite">{t(visibleTranscript.enabled ? 'telegram_account.transcript.enabled' : 'telegram_account.transcript.disabled')}</p>}
               {visibleTranscript?.last === null && <p>{t('telegram_account.transcript.none')}</p>}
               {visibleTranscript?.last && <div className="space-y-2">
                 <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.coverage')}</p>

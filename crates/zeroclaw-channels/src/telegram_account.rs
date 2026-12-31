@@ -4,7 +4,8 @@
 
 #[cfg(feature = "channel-speech-to-speech")]
 use crate::speech_to_speech::voice_transcript::{
-    TranscriptPermit, TranscriptSlot, VoiceSummaryClaim, VoiceTranscriptStatus,
+    TranscriptPermit, TranscriptSlot, VoiceSummaryClaim, VoiceTranscriptCaptureStatus,
+    VoiceTranscriptStatus,
 };
 #[cfg(feature = "channel-speech-to-speech")]
 use crate::telegram_owner_gate::valid_id;
@@ -2118,6 +2119,31 @@ impl TelegramAccountChannel {
             guard.disarm();
         }
         result
+    }
+
+    /// Read capture and retention metadata without copying transcript contents.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub async fn voice_transcript_capture_status(&self) -> Result<VoiceTranscriptCaptureStatus> {
+        let mut status = self
+            .worker
+            .call_before_native_handoff(|s| {
+                if !s.transcript_current() {
+                    s.clear_voice_transcript();
+                }
+                Ok(s.transcript.capture_status())
+            })
+            .await?;
+        if !self.worker.transcript.is_enabled() {
+            return Ok(VoiceTranscriptCaptureStatus::default());
+        }
+        if status
+            .last_call_id
+            .as_ref()
+            .is_some_and(|id| !self.worker.transcript.still_current(id))
+        {
+            status.last_call_id = None;
+        }
+        Ok(status)
     }
 
     /// Read the last sealed snapshot only under current actor authority.
@@ -6774,7 +6800,13 @@ mod tests {
         assert!(!lease.cancellation().is_cancelled());
         release.send(()).unwrap();
         assert!(!channel.voice_transcript_status().await.unwrap().enabled);
+        let capture_status = channel.voice_transcript_capture_status().await.unwrap();
+        assert!(!capture_status.enabled);
+        assert!(capture_status.last_call_id.is_none());
         channel.set_voice_transcript_enabled(true).await.unwrap();
+        let capture_status = channel.voice_transcript_capture_status().await.unwrap();
+        assert!(capture_status.enabled);
+        assert!(capture_status.last_call_id.is_none());
         let authority = lease.authority();
         let worker = channel.clone();
         let capture = std::thread::spawn(move || {
@@ -6799,6 +6831,9 @@ mod tests {
             TranscriptUpdate::FinalSnapshot,
         );
         capture.finish();
+        let capture_status = channel.voice_transcript_capture_status().await.unwrap();
+        assert!(capture_status.enabled);
+        assert_eq!(capture_status.last_call_id.as_deref(), Some("first-call"));
         assert_eq!(
             channel
                 .voice_transcript_status()
@@ -6853,6 +6888,9 @@ mod tests {
         );
         let voice = channel.prepare_native_voice_consent().await.unwrap();
         channel.grant_native_voice_consent(voice).await.unwrap();
+        let capture_status = channel.voice_transcript_capture_status().await.unwrap();
+        assert!(!capture_status.enabled);
+        assert!(capture_status.last_call_id.is_none());
         assert!(
             channel
                 .voice_transcript_status()
