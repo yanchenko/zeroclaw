@@ -1265,7 +1265,6 @@ mod tests {
 
     #[tokio::test]
     async fn audio_projection_only_captures_ordinary_owner_voice_or_audio_metadata() {
-        use zeroclaw_api::channel::Channel;
         let actor = Actor::open().await;
         let channel = actor.channel.clone();
         let epoch = actor.epoch;
