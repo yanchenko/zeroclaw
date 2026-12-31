@@ -26375,6 +26375,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn telegram_send_via_delivers_explicit_document_bytes_to_topic() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_api::tool::Tool;
+        use zeroclaw_config::multi_agent::{OutputModality, PeerGroupConfig, PeerUsername};
+        use zeroclaw_config::policy::SecurityPolicy;
+        use zeroclaw_tools::send_via::{PerToolChannelHandle, SendViaTool};
+
+        let server = MockServer::start().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let first = b"\x00first exact bytes\xff";
+        let second = b"second exact bytes";
+        std::fs::write(workspace.path().join("first.bin"), first).unwrap();
+        std::fs::write(workspace.path().join("second.txt"), second).unwrap();
+        let channel: Arc<dyn Channel> = Arc::new(
+            TelegramChannel::new(
+                "fake-token".into(),
+                "telegram_test_alias",
+                Arc::new(Vec::new),
+                false,
+            )
+            .with_mock_api_base(server.uri()),
+        );
+        let channels: PerToolChannelHandle = Arc::new(parking_lot::RwLock::new(
+            std::collections::HashMap::from([("telegram.default".into(), channel)]),
+        ));
+        let tool = SendViaTool::new(
+            Arc::new(SecurityPolicy {
+                workspace_dir: workspace.path().canonicalize().unwrap(),
+                ..SecurityPolicy::default()
+            }),
+            channels,
+            Arc::new(|| {
+                std::collections::HashMap::from([(
+                    "topic".into(),
+                    PeerGroupConfig {
+                        channel: "telegram.default".into(),
+                        external_peers: vec![PeerUsername::new("-100123456:42")],
+                        output_modality: OutputModality::Text,
+                        attachments_enabled: true,
+                        ..Default::default()
+                    },
+                )])
+            }),
+        );
+        let args = serde_json::json!({
+            "target": "topic", "body": "See attached",
+            "attachments": ["first.bin", "second.txt"]
+        });
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendDocument$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "result": {"message_id": 1}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let result = tool.execute(args.clone()).await.unwrap();
+        assert!(result.success, "{result:?}");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for (request, (name, bytes)) in requests.iter().zip([
+            ("first.bin", first.as_slice()),
+            ("second.txt", second.as_slice()),
+        ]) {
+            let form = String::from_utf8_lossy(&request.body);
+            assert!(form.contains("name=\"chat_id\"\r\n\r\n-100123456"));
+            assert!(form.contains("name=\"message_thread_id\"\r\n\r\n42"));
+            assert!(form.contains(&format!("filename=\"{name}\"")));
+            assert!(request.body.windows(bytes.len()).any(|window| window == bytes));
+        }
+        let first_form = String::from_utf8_lossy(&requests[0].body);
+        let second_form = String::from_utf8_lossy(&requests[1].body);
+        assert!(first_form.contains("See attached"));
+        assert!(!second_form.contains("name=\"caption\""));
+
+        // A request that cannot deliver its selected output modality must not
+        // queue a voice reply or report success while dropping the attachments.
+        let mut voice = args;
+        voice["modality"] = serde_json::json!("voice");
+        assert!(!tool.execute(voice).await.unwrap().success);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn telegram_send_photo_bytes_builds_correct_form() {
         use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
