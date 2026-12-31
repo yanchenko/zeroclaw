@@ -945,6 +945,38 @@ mod tests {
         assert!(grant_payload(&vec![0; MAX_GRANT + 1], 100).is_err());
     }
     #[tokio::test]
+    async fn grok_managed_mint_checks_current_grant_after_the_exact_local_access_snapshot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zeroclaw_providers::auth::profiles::TokenSet;
+        let directory = tempfile::tempdir().unwrap();
+        let auth = AuthService::new(directory.path(), false);
+        let calls = AtomicUsize::new(0);
+        let rejected = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("fixture Voice grant revoked")
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let missing = mint_subscription(GrokSubscriptionAccess {
+            auth: &auth, profile: "xai:owner", expected_binding: Some([1; 32]),
+            authorize: rejected,
+        }, deadline).await;
+        assert!(matches!(missing, Err(GrokFault::MissingSubscriptionProfile)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let token: TokenSet = serde_json::from_value(serde_json::json!({
+            "access_token":"fixture-only", "expires_at":"2099-01-01T00:00:00Z",
+            "token_type":"Bearer", "scope":"api:access"
+        })).unwrap();
+        auth.store_xai_tokens("owner", token, None, false).await.unwrap();
+        let binding = auth.xai_voice_binding("xai:owner").await.unwrap().unwrap();
+        let revoked = mint_subscription(GrokSubscriptionAccess {
+            auth: &auth, profile: "xai:owner", expected_binding: Some(binding),
+            authorize: rejected,
+        }, deadline).await;
+        assert!(matches!(revoked, Err(GrokFault::Closed)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn grok_subscription_profile_is_exact_local_oauth_no_fallback() {
         use zeroclaw_providers::auth::profiles::TokenSet;
         let temporary = tempfile::tempdir().unwrap();
