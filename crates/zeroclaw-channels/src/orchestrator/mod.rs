@@ -1436,6 +1436,9 @@ impl ConversationLaneRegistry {
                 .is_some_and(|registration| registration.cancellation.is_cancelled())
         {
             if !self.cancel.is_cancelled()
+                && !(turn.msg.channel == TELEGRAM_ACCOUNT_KIND
+                    && turn.registration.is_some()
+                    && turn_cancel.is_cancelled())
                 && let Some(receipt) = &turn.ingress_receipt
             {
                 receipt.control_returned("queued_cancelled").await;
@@ -1464,9 +1467,21 @@ impl ConversationLaneRegistry {
         // The execution permit is taken here and nowhere earlier: waiting
         // in a conversation-local queue must never consume the global
         // in-flight budget.
+        let native_registration = (turn.msg.channel == TELEGRAM_ACCOUNT_KIND)
+            .then(|| turn.registration.as_ref())
+            .flatten();
+        let permit_cancel =
+            native_registration.map_or(&turn_cancel, |registration| &registration.cancellation);
         let permit = match tokio::select! {
             biased;
-            () = turn_cancel.cancelled() => return,
+            () = permit_cancel.cancelled() => {
+                if native_registration.is_some() && !turn_cancel.is_cancelled() && !self.cancel.is_cancelled()
+                    && let Some(receipt) = &turn.ingress_receipt
+                {
+                    receipt.control_returned("queued_cancelled").await;
+                }
+                return;
+            },
             permit = Arc::clone(&self.semaphore).acquire_owned() => permit,
         } {
             Ok(permit) => permit,
@@ -1634,6 +1649,15 @@ async fn route_inbound_slot(
     };
 
     let scoped_native_cancel = lanes.native_turn_cancel(&turn).cloned();
+    let native_account_turn =
+        turn.msg.channel == TELEGRAM_ACCOUNT_KIND && turn.registration.is_some();
+    let hook_cancel = if native_account_turn {
+        turn.registration
+            .as_ref()
+            .map(|registration| registration.cancellation.clone())
+    } else {
+        scoped_native_cancel.clone()
+    };
     if scoped_native_cancel
         .as_ref()
         .is_some_and(CancellationToken::is_cancelled)
@@ -1643,6 +1667,10 @@ async fn route_inbound_slot(
             .is_some_and(|registration| registration.cancellation.is_cancelled())
     {
         if !lanes.cancel.is_cancelled()
+            && !(native_account_turn
+                && scoped_native_cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled))
             && let Some(receipt) = &turn.ingress_receipt
         {
             receipt.control_returned("queued_cancelled").await;
@@ -1689,7 +1717,7 @@ async fn route_inbound_slot(
         // A native transport can be revoked while a modifying hook is
         // already awaiting work. Do not let that private hook outlive its
         // receipt authority; ordinary hooks retain their existing lifecycle.
-        if let Some(cancel) = scoped_native_cancel.as_ref() {
+        if let Some(cancel) = hook_cancel.as_ref() {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => None,
@@ -1700,7 +1728,13 @@ async fn route_inbound_slot(
         }
     };
     let Some(hooked) = hooked else {
-        if let Some(receipt) = &turn.ingress_receipt {
+        if !(native_account_turn
+            && (lanes.cancel.is_cancelled()
+                || scoped_native_cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)))
+            && let Some(receipt) = &turn.ingress_receipt
+        {
             receipt.control_returned("hook_cancelled").await;
         }
         return;
@@ -1726,6 +1760,10 @@ async fn route_inbound_slot(
         LaneAdmission::Enqueued => {}
         LaneAdmission::Refused(refused) => {
             if !lanes.cancel.is_cancelled()
+                && !(native_account_turn
+                    && scoped_native_cancel
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled))
                 && let Some(receipt) = &refused.ingress_receipt
             {
                 receipt.control_returned("lane_refused").await;
@@ -1742,6 +1780,10 @@ async fn route_inbound_slot(
         // completion for any waiting successor) and its admission permit.
         LaneAdmission::Canceled(canceled) => {
             if !lanes.cancel.is_cancelled()
+                && !(native_account_turn
+                    && scoped_native_cancel
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled))
                 && let Some(receipt) = &canceled.ingress_receipt
             {
                 receipt.control_returned("queued_cancelled").await;
@@ -1870,6 +1912,9 @@ fn spawn_debounce_forwarder(
 struct InFlightSenderTaskState {
     task_id: u64,
     cancellation: CancellationToken,
+    /// The admitted native adapter, so a replaced account instance cannot
+    /// cancel a different generation's turn through the same route key.
+    native_account: Option<Arc<dyn Channel>>,
     completion: Arc<InFlightTaskCompletion>,
     /// The debounce bucket this turn's payload is retained in for as long as
     /// its window is open. A turn killed before its window fires leaves that
@@ -2279,6 +2324,30 @@ fn is_stop_command(content: &str) -> bool {
 fn stop_reply_message(msg: &ChannelMessage, reply: impl Into<String>) -> SendMessage {
     // Operational /stop acks are system text, not conversational replies.
     SendMessage::reply_to(msg, reply).suppress_voice()
+}
+
+async fn send_native_stop_reply(
+    receipt: IngressReceipt,
+    mut reply: SendMessage,
+    generation: CancellationToken,
+) {
+    if generation.is_cancelled() {
+        return;
+    }
+    reply.cancellation_token = Some(generation.clone());
+    // The native final-reply lane owns the deadline and terminal receipt.
+    if let Err(error) = receipt.channel.send_final(&reply).await {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(serde_json::json!({"error":error.to_string()})),
+            "Account stop acknowledgment failed"
+        );
+    }
+    if !generation.is_cancelled() {
+        receipt.returned().await;
+    }
 }
 
 /// Every XML-ish element name that opens a tool-CALL envelope, longest first so
@@ -9741,8 +9810,8 @@ fn is_telegram_account_namespace(kind: &str) -> bool {
         || kind.starts_with("telegram_account.")
 }
 
-/// Initial private-account surface is plain text only. Control messages are
-/// not offered to the existing early SOP/stop handlers for this route.
+/// Private-account ingress accepts bounded text and its runtime controls.
+/// SOP gate answers remain outside this route.
 fn telegram_account_plain_message(msg: &ChannelMessage) -> bool {
     if msg.channel != TELEGRAM_ACCOUNT_KIND
         || msg.channel_alias.as_deref().is_none_or(|a| a.is_empty())
@@ -9767,6 +9836,7 @@ fn telegram_account_plain_message(msg: &ChannelMessage) -> bool {
         || msg.content.trim().is_empty()
         || msg.content.len() > 16 * 1024
         || (msg.content.trim_start().starts_with('/')
+            && !is_stop_command(&msg.content)
             && parse_runtime_command(true, &msg.content).is_none())
     {
         return false;
@@ -9929,6 +9999,19 @@ impl IngressReceipt {
             );
         }
     }
+    async fn returned(&self) {
+        if let Err(error) = self.channel.inbound_returned(&self.message).await {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(
+                        serde_json::json!({"stage":"inbound_returned","error":error.to_string()})
+                    ),
+                "Channel ingress return receipt failed"
+            );
+        }
+    }
     fn new(channel: Arc<dyn Channel>, msg: &ChannelMessage) -> Self {
         let mut message = ChannelMessage::new(
             &msg.id,
@@ -10034,6 +10117,7 @@ async fn process_channel_message_with_delivery_id(
         inbound_content,
         turn_lease,
         receipt,
+        None,
     )
     .await;
 }
@@ -10045,10 +10129,21 @@ async fn process_channel_message_with_ingress(
     mut inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
     receipt: Option<IngressReceipt>,
+    native_generation: Option<CancellationToken>,
 ) {
     if cancellation_token.is_cancelled() {
+        if native_generation
+            .as_ref()
+            .is_some_and(|generation| !generation.is_cancelled())
+            && let Some(receipt) = &receipt
+        {
+            receipt.control_returned("queued_cancelled").await;
+        }
         return;
     }
+    let native_turn_cancel = native_generation
+        .as_ref()
+        .map(|_| cancellation_token.clone());
     let account_command =
         is_telegram_account_namespace(&msg.channel) && msg.content.trim_start().starts_with('/');
     if is_private_account_namespace(&msg.channel) {
@@ -10169,19 +10264,19 @@ async fn process_channel_message_with_ingress(
     } else {
         inner.await;
     }
-    if !cancelled.is_cancelled()
-        && let Some(receipt) = receipt
-        && let Err(error) = receipt.channel.inbound_returned(&receipt.message).await
+    if native_turn_cancel
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+        && native_generation
+            .as_ref()
+            .is_some_and(|generation| !generation.is_cancelled())
+        && let Some(receipt) = &receipt
     {
-        ::zeroclaw_log::record!(
-            ERROR,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                .with_attrs(
-                    serde_json::json!({"stage":"inbound_returned","error":error.to_string()})
-                ),
-            "Channel ingress return receipt failed"
-        );
+        receipt.control_returned("stop").await;
+    } else if !cancelled.is_cancelled()
+        && let Some(receipt) = receipt
+    {
+        receipt.returned().await;
     }
 }
 
@@ -14744,12 +14839,30 @@ async fn register_inbound_turn(
     in_flight: &Arc<Mutex<HashMap<String, Vec<InFlightSenderTaskState>>>>,
     task_sequence: &Arc<AtomicU64>,
     generation_cancel: &CancellationToken,
+    ingress_receipt: Option<&IngressReceipt>,
 ) -> Option<TurnRegistration> {
-    if msg.channel == "cli" || msg.passive_context || is_private_account_namespace(&msg.channel) {
+    if msg.channel == "cli"
+        || msg.passive_context
+        || is_native_account_voice_namespace(&msg.channel)
+    {
         return None;
     }
-
-    let interrupt_enabled = interrupt_on_new_message_enabled(ctx, msg);
+    let native_account = if is_telegram_account_namespace(&msg.channel) {
+        let receipt = ingress_receipt?;
+        if receipt.channel.name() != TELEGRAM_ACCOUNT_KIND
+            || receipt.message.id != msg.id
+            || !find_channel_for_message(&ctx.channels_by_name, msg)
+                .is_some_and(|channel| Arc::ptr_eq(channel, &receipt.channel))
+        {
+            return None;
+        }
+        Some(receipt.channel.clone())
+    } else {
+        None
+    };
+    // Ordinary Account deliberately does not acquire an implicit interrupt
+    // setting; /stop can cancel its registered work explicitly.
+    let interrupt_enabled = native_account.is_none() && interrupt_on_new_message_enabled(ctx, msg);
     let scope_key = runtime_interruption_scope_key(ctx.as_ref(), msg);
     // The payload this turn is waiting with lives in its debounce bucket until
     // the window fires. Recording the key here is what lets `/stop` reach that
@@ -14791,6 +14904,7 @@ async fn register_inbound_turn(
         states.push(InFlightSenderTaskState {
             task_id,
             cancellation: cancellation.clone(),
+            native_account,
             completion: Arc::clone(&completion),
             debounce_key,
             superseded_completions,
@@ -14886,6 +15000,7 @@ async fn run_conversation_turn(
             inbound_content,
             Some(Arc::clone(&turn_lease)),
             ingress_receipt,
+            None,
         )
         .await;
         dispatch_ownership.release();
@@ -14911,6 +15026,8 @@ async fn run_conversation_turn(
         return;
     }
 
+    let native_generation =
+        (msg.channel == TELEGRAM_ACCOUNT_KIND).then(|| generation_cancel.clone());
     process_channel_message_with_ingress(
         ctx,
         msg,
@@ -14919,6 +15036,7 @@ async fn run_conversation_turn(
         inbound_content,
         Some(Arc::clone(&turn_lease)),
         ingress_receipt,
+        native_generation,
     )
     .await;
     drop(registration);
@@ -15776,18 +15894,68 @@ async fn run_message_dispatch_loop_until_cancelled(
         // each cancelled turn removes its own entry when it releases.
         // A passive observation carries no turn of its own and must not cancel
         // the sender's live turns or answer in the room.
-        if !private
+        let native_stop = msg.channel == TELEGRAM_ACCOUNT_KIND;
+        if (!private || native_stop)
             && !strict_voice
             && msg.channel != "cli"
             && !msg.passive_context
             && is_stop_command(&msg.content)
         {
+            let bound_native_stop = if native_stop {
+                let Some(receipt) = &ingress_receipt else {
+                    continue;
+                };
+                let generation = lanes.native_cancel.as_ref().unwrap_or(&cancel).clone();
+                // This is an original admitted text control, not a hook or
+                // media-derived command. Acquire its own reply receipt before
+                // changing the exact owning conversation's cancellation state.
+                let history = runtime_conversation_history_key(ctx.as_ref(), &msg);
+                if cancel.is_cancelled()
+                    || generation.is_cancelled()
+                    || !matches!(
+                        receipt
+                            .channel
+                            .inbound_authority_current(&receipt.message)
+                            .await,
+                        Ok(true)
+                    )
+                    || receipt
+                        .channel
+                        .inbound_runtime_bound(&receipt.message, ctx.agent_alias.as_str(), &history)
+                        .await
+                        .is_err()
+                    || receipt.channel.inbound_media_status(&receipt.message).await
+                        != zeroclaw_api::channel::DeferredMediaStatus::None
+                    || cancel.is_cancelled()
+                    || generation.is_cancelled()
+                {
+                    if !cancel.is_cancelled() && !generation.is_cancelled() {
+                        receipt.control_returned("stop_denied").await;
+                    }
+                    continue;
+                }
+                Some((receipt.clone(), generation))
+            } else {
+                None
+            };
             let scope_key = runtime_interruption_scope_key(ctx.as_ref(), &msg);
             let states = {
                 let active = in_flight_by_sender
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                active.get(&scope_key).cloned()
+                active.get(&scope_key).map(|states| {
+                    states
+                        .iter()
+                        .filter(|state| match &bound_native_stop {
+                            Some((receipt, _)) => state
+                                .native_account
+                                .as_ref()
+                                .is_some_and(|channel| Arc::ptr_eq(channel, &receipt.channel)),
+                            None => state.native_account.is_none(),
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
             };
             let had_registered_turn = states.as_ref().is_some_and(|states| !states.is_empty());
             // A cancelled turn may be sitting inside an open debounce window:
@@ -15803,6 +15971,7 @@ async fn run_message_dispatch_loop_until_cancelled(
             // interruption scopes can have the same key open for a live turn.
             let debounce_keys: Vec<(String, u64)> = states
                 .as_ref()
+                .filter(|_| bound_native_stop.is_none())
                 .map(|states| {
                     states
                         .iter()
@@ -15828,43 +15997,45 @@ async fn run_message_dispatch_loop_until_cancelled(
             // another interruption scope — retiring the bucket blindly would
             // erase a payload this stop never cancelled. The buckets of the
             // cancelled turns follow, each one only if that turn still owns it.
-            let own_debounce_key =
-                message_debounce_key(runtime_conversation_history_key(ctx.as_ref(), &msg), &msg);
-            let mut cancelled_bucket = false;
-            if !debounce_bucket_owners.contains_key(&own_debounce_key) {
-                cancelled_bucket = ctx.debouncer.cancel(&own_debounce_key).await;
-                debounce_buckets.remove(&own_debounce_key);
-            }
-
-            for (debounce_key, owner) in &debounce_keys {
-                cancelled_bucket |= retire_owned_bucket(
-                    ctx.as_ref(),
-                    &mut debounce_buckets,
-                    &mut debounce_bucket_owners,
-                    debounce_key,
-                    *owner,
-                )
-                .await;
-            }
-
-            // A `/stop` keyed to a bucket that only a live turn of *another*
-            // interruption scope owns has nothing to cancel here: its text was
-            // folded into that turn while the turn was still debouncing.
-            // Answering "no in-flight task" would hide that the payload is on
-            // its way, so the folded case gets its own wording.
-            let stop_scope_key = runtime_interruption_scope_key(ctx.as_ref(), &msg);
-            let folded_into_another_scope = !had_registered_turn
-                && debounce_bucket_owners
-                    .get(&own_debounce_key)
-                    .is_some_and(|owner| {
-                        let active = in_flight_by_sender
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        active.iter().any(|(scope_key, states)| {
-                            scope_key != &stop_scope_key
-                                && states.iter().any(|state| state.task_id == *owner)
-                        })
-                    });
+            let (cancelled_bucket, folded_into_another_scope) = if bound_native_stop.is_some() {
+                // Exact Account ingress never enters a debounce bucket.
+                (false, false)
+            } else {
+                let own_debounce_key = message_debounce_key(
+                    runtime_conversation_history_key(ctx.as_ref(), &msg),
+                    &msg,
+                );
+                let mut cancelled_bucket = false;
+                if !debounce_bucket_owners.contains_key(&own_debounce_key) {
+                    cancelled_bucket = ctx.debouncer.cancel(&own_debounce_key).await;
+                    debounce_buckets.remove(&own_debounce_key);
+                }
+                for (debounce_key, owner) in &debounce_keys {
+                    cancelled_bucket |= retire_owned_bucket(
+                        ctx.as_ref(),
+                        &mut debounce_buckets,
+                        &mut debounce_bucket_owners,
+                        debounce_key,
+                        *owner,
+                    )
+                    .await;
+                }
+                // An open bucket owned by another interruption scope is
+                // folded into that turn and must not be retired here.
+                let folded_into_another_scope = !had_registered_turn
+                    && debounce_bucket_owners
+                        .get(&own_debounce_key)
+                        .is_some_and(|owner| {
+                            let active = in_flight_by_sender
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            active.iter().any(|(other, states)| {
+                                other != &scope_key
+                                    && states.iter().any(|state| state.task_id == *owner)
+                            })
+                        });
+                (cancelled_bucket, folded_into_another_scope)
+            };
 
             let reply = if had_registered_turn || cancelled_bucket {
                 zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-stop-sent")
@@ -15875,6 +16046,7 @@ async fn run_message_dispatch_loop_until_cancelled(
             } else {
                 zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-stop-no-task")
             };
+            let mut notice_owns_receipt = false;
             let channel = find_channel_for_message(&ctx.channels_by_name, &msg).cloned();
             if let Some(channel) = channel {
                 // `/stop` bypasses every admission budget so cancellation
@@ -15886,10 +16058,18 @@ async fn run_message_dispatch_loop_until_cancelled(
                 match Arc::clone(&stop_reply_budget).try_acquire_owned() {
                     Ok(reply_permit) => {
                         let send_msg = stop_reply_message(&msg, reply);
-                        notice_tasks.spawn(async move {
-                            let _reply_permit = reply_permit;
-                            send_notice_with_timeout(channel, send_msg, "stop_ack").await;
-                        });
+                        if let Some((receipt, generation)) = bound_native_stop.clone() {
+                            notice_owns_receipt = true;
+                            notice_tasks.spawn(async move {
+                                let _reply_permit = reply_permit;
+                                send_native_stop_reply(receipt, send_msg, generation).await;
+                            });
+                        } else {
+                            notice_tasks.spawn(async move {
+                                let _reply_permit = reply_permit;
+                                send_notice_with_timeout(channel, send_msg, "stop_ack").await;
+                            });
+                        }
                     }
                     Err(_) => {
                         ::zeroclaw_log::record!(
@@ -15912,7 +16092,12 @@ async fn run_message_dispatch_loop_until_cancelled(
                     "stop command: no registered channel found for reply"
                 );
             }
-            if let Some(receipt) = &ingress_receipt {
+            if !notice_owns_receipt
+                && bound_native_stop
+                    .as_ref()
+                    .is_none_or(|(_, generation)| !generation.is_cancelled())
+                && let Some(receipt) = &ingress_receipt
+            {
                 receipt.control_returned("stop").await;
             }
             continue;
@@ -16037,6 +16222,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                         &in_flight_by_sender,
                         &task_sequence,
                         &cancel,
+                        None,
                     )
                     .await;
                     // This turn owns the bucket it just opened: the reserved
@@ -16108,8 +16294,20 @@ async fn run_message_dispatch_loop_until_cancelled(
 
         // Hook execution and final routing are detached and globally bounded,
         // so the loop remains free to receive `/stop` and interruptions.
-        let registration =
-            register_inbound_turn(&ctx, &msg, &in_flight_by_sender, &task_sequence, &cancel).await;
+        let registration_parent = if is_telegram_account_namespace(&msg.channel) {
+            lanes.native_cancel.as_ref().unwrap_or(&cancel)
+        } else {
+            &cancel
+        };
+        let registration = register_inbound_turn(
+            &ctx,
+            &msg,
+            &in_flight_by_sender,
+            &task_sequence,
+            registration_parent,
+            ingress_receipt.as_ref(),
+        )
+        .await;
         // Registering with interruption enabled cancels the turn this one
         // supersedes. A message that bypasses debounce (a runtime command such
         // as `/new`, or a channel with no window) can supersede a turn that is
@@ -58825,6 +59023,7 @@ api_key = "other-key"
             superseded: Some(InFlightSenderTaskState {
                 task_id: 0,
                 cancellation: previous_token.clone(),
+                native_account: None,
                 completion: Arc::clone(&previous_completion),
                 // No debounce window is open for this hand-built predecessor.
                 debounce_key: String::new(),
