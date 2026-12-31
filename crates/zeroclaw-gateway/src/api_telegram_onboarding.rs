@@ -454,7 +454,22 @@ mod tests {
             Some(zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT)
         );
         let mut before = Config::default();
-        before.agents.insert("owner".into(), Default::default());
+        before
+            .risk_profiles
+            .insert("default".into(), Default::default());
+        before
+            .providers
+            .models
+            .anthropic
+            .insert("default".into(), Default::default());
+        before.agents.insert(
+            "owner".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                model_provider: "anthropic.default".into(),
+                risk_profile: "default".into(),
+                ..Default::default()
+            },
+        );
         before
             .channels
             .telegram_account

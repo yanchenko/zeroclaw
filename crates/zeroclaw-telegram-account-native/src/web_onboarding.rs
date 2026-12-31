@@ -1599,11 +1599,11 @@ mod tests {
                 web_vault: Some(VAULT_FORMAT.into()),
             },
         );
-        cfg.agents
-            .get_mut(&scope.agent)
-            .unwrap()
-            .channels
-            .push(format!("telegram_account.{}", scope.alias).into());
+        let route = format!("telegram_account.{}", scope.alias);
+        let channels = &mut cfg.agents.get_mut(&scope.agent).unwrap().channels;
+        if !channels.iter().any(|channel| channel.as_str() == route) {
+            channels.push(route.into());
+        }
         zeroclaw_channels::orchestrator::bind_verified_telegram_account_peer(
             &mut cfg,
             &scope.alias,
