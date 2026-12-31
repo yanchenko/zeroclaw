@@ -93,7 +93,7 @@ interface TranscriptStatus {
 interface TranscriptDisplay {
   scope: string;
   enabled: boolean;
-  // Undefined means consent was changed, not that the last call was read.
+  // Undefined marks a consent change; null means a read with no retained transcript.
   last?: TranscriptSnapshot | null;
 }
 function transcriptScope(status: Status | null): string | null {

@@ -410,7 +410,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
   en: {
     "telegram_account.title": "Telegram account",
-    "telegram_account.description": "Connect an ordinary Telegram account to one verified private human peer. No terminal setup.",
+    "telegram_account.description": "Connect an ordinary Telegram account to one verified human peer in a private chat using your browser.",
     "telegram_account.phase.idle": "Not connected",
     "telegram_account.phase.needs_setup": "Setup or native trust needs attention",
     "telegram_account.phase.connecting": "Connecting to Telegram…",
@@ -453,7 +453,7 @@ const translations: Record<Locale, Record<string, string>> = {
     "telegram_account.finish": "Finish setup",
     "telegram_account.cancel": "Cancel setup",
     "telegram_account.phase.unavailable": "Setup status is currently unavailable for this operator.",
-    "telegram_account.stream_mode_help": "Off sends the final reply, including eligible attachments or voice. Partial edits one text message. An initially selected voice reply remains final-only; once a text preview is visible, late attachments or voice cannot replace it. A restart may be required.",
+    "telegram_account.stream_mode_help": "Off sends the final reply, including eligible attachments or voice. Partial updates one text message. Replies initially selected as voice stay final-only; a visible text preview can finish only as text. A restart may be required.",
     "telegram_account.voice.title": "Voice calls",
     "telegram_account.voice.profile": "Selected GPT Live profile",
     "telegram_account.voice.allowed": "Voice calls are enabled for this verified peer.",
@@ -468,7 +468,7 @@ const translations: Record<Locale, Record<string, string>> = {
     "telegram_account.incoming.waiting": "An incoming call from your verified peer is waiting for a decision.",
     "telegram_account.incoming.accept": "Accept incoming call",
     "telegram_account.incoming.decline": "Decline locally",
-    "telegram_account.incoming.decline_help": "Local decline prevents acceptance; it does not promise to stop remote ringing.",
+    "telegram_account.incoming.decline_help": "Declining here prevents acceptance. Ringing on the caller's side may continue.",
     "telegram_account.incoming.accepted": "Acceptance requested. Call connection is not confirmed.",
     "telegram_account.incoming.declined": "Offer declined locally. Remote ringing may continue.",
     "telegram_account.transcript.title": "Last call transcript",
@@ -9033,7 +9033,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
   ru: {
     "telegram_account.title": "Аккаунт Telegram",
-    "telegram_account.description": "Подключите обычный Telegram-аккаунт к одному проверенному личному чату. Без терминала.",
+    "telegram_account.description": "Подключите обычный аккаунт Telegram к одному проверенному человеку в личном чате через браузер.",
     "telegram_account.phase.idle": "Не подключён",
     "telegram_account.phase.needs_setup": "Требуется настройка или подтверждение библиотеки",
     "telegram_account.phase.connecting": "Подключение к Telegram…",
@@ -9076,7 +9076,7 @@ const translations: Record<Locale, Record<string, string>> = {
     "telegram_account.finish": "Завершить настройку",
     "telegram_account.cancel": "Отменить настройку",
     "telegram_account.phase.unavailable": "Настройка сейчас недоступна для этого оператора.",
-    "telegram_account.stream_mode_help": "Off отправляет готовый ответ, включая разрешённые вложения или голосовое сообщение. Partial обновляет одно текстовое сообщение. Изначально выбранный голосовой ответ отправляется целиком; после появления текстового черновика нельзя заменить его вложением или голосом. Может потребоваться перезапуск.",
+    "telegram_account.stream_mode_help": "Off отправляет готовый ответ, включая разрешённые вложения или голосовое сообщение. Partial обновляет одно текстовое сообщение. Выбранный изначально голосовой ответ отправляется целиком; видимый текстовый черновик завершается только текстом. Может потребоваться перезапуск.",
     "telegram_account.voice.title": "Голосовые звонки",
     "telegram_account.voice.profile": "Выбранный профиль GPT Live",
     "telegram_account.voice.allowed": "Голосовые звонки разрешены для этого проверенного собеседника.",
@@ -9091,7 +9091,7 @@ const translations: Record<Locale, Record<string, string>> = {
     "telegram_account.incoming.waiting": "Входящий звонок от проверенного собеседника ожидает решения.",
     "telegram_account.incoming.accept": "Принять входящий звонок",
     "telegram_account.incoming.decline": "Отклонить локально",
-    "telegram_account.incoming.decline_help": "Локальный отказ предотвращает приём звонка, но не гарантирует прекращение звонка у собеседника.",
+    "telegram_account.incoming.decline_help": "Отказ здесь предотвращает приём звонка. У собеседника звонок может продолжаться.",
     "telegram_account.incoming.accepted": "Запрошен приём звонка. Соединение ещё не подтверждено.",
     "telegram_account.incoming.declined": "Предложение звонка отклонено локально. У собеседника звонок может продолжаться.",
     "telegram_account.transcript.title": "Транскрипт последнего звонка",
