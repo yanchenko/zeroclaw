@@ -4783,6 +4783,15 @@ mod tests {
                 .is_err()
         );
         assert!(outbound.try_recv().is_err());
+        // A read-only readiness probe must fail Unknown without sealing
+        // the native actor when it cannot acquire the serialized state.
+        let release = park_worker_for_timeout(&channel).await;
+        let readiness = channel.native_poll_readiness("42").await;
+        release.send(()).unwrap();
+        assert_eq!(readiness, Some(Unknown));
+        assert!(!channel.native_transport_is_sealed());
+        assert_eq!(channel.native_poll_readiness("42").await, Some(Blocked));
+        assert!(outbound.try_recv().is_err());
         // Revoked Chat is still known ineligible; stale native identity is
         // different evidence. No other recipient becomes available.
         channel.revoke_native_chat_consent().await.unwrap();
