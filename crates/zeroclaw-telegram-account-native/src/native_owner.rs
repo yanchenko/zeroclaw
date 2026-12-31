@@ -66,6 +66,8 @@ struct Verification {
     owner: Option<Pending<User>>,
     chat: Option<Pending<Chat>>,
     chat_requested: bool,
+    document_permission: Option<bool>,
+    permission_changed_while_reading: bool,
 }
 impl Verification {
     fn retire(self, native: &mut Native) {
@@ -129,6 +131,11 @@ impl Verification {
             }
             let meta = reply.project::<_, ChatMeta>(&pending)?;
             meta.check(enrolled).map_err(|_| Error::InvalidResponse)?;
+            self.document_permission = if self.permission_changed_while_reading {
+                None
+            } else {
+                meta.document_permission()
+            };
         }
         // Unrelated replies do not change any proof.
         Ok(())
@@ -153,6 +160,12 @@ impl NativeSend {
             return;
         };
         if reply.kind() != "message" {
+            if reply.kind() == "error"
+                && matches!(reply.decode(&pending), Err(Error::Server { .. }))
+                && self.submission.reject_initial_document()
+            {
+                return;
+            }
             self.submission.unknown();
             return;
         }
@@ -192,6 +205,7 @@ enum Decision {
     Noop,
     Closed,
     Revoke,
+    DocumentPermission(Option<bool>),
     TextDenied,
     Text(SelectiveTextReceipt, TextUpdate),
 }
@@ -225,6 +239,7 @@ pub(super) struct NativeOwner {
     closed: bool,
     outbound: mpsc::Receiver<OutboundText>,
     send: Option<NativeSend>,
+    unresolved_upload: Option<tempfile::TempDir>,
     next_sending_id: i32,
     retired_temp: BTreeSet<i64>,
 }
@@ -265,6 +280,7 @@ impl NativeOwner {
             closed: false,
             outbound,
             send: None,
+            unresolved_upload: None,
             next_sending_id: 0,
             retired_temp: BTreeSet::new(),
         };
@@ -287,6 +303,8 @@ impl NativeOwner {
             owner: None,
             chat: None,
             chat_requested: false,
+            document_permission: None,
+            permission_changed_while_reading: false,
         });
         let batch = self
             .verification
@@ -324,15 +342,21 @@ impl NativeOwner {
                 .verification
                 .take()
                 .ok_or_else(|| anyhow::Error::msg("account verification absent"))?;
-            self.verified = Some(self.runtime.block_on(self.channel.verify_native_identity(
-                batch.ticket,
-                VerifiedIdentity {
-                    self_id: self.enrolled.self_id,
-                    owner_id: self.enrolled.owner_id,
-                    owner_chat_id: self.enrolled.owner_chat_id,
-                    ordinary_private: true,
-                },
-            ))?);
+            self.verified = Some(
+                self.runtime.block_on(
+                    self.channel
+                        .verify_native_identity_with_document_permission(
+                            batch.ticket,
+                            VerifiedIdentity {
+                                self_id: self.enrolled.self_id,
+                                owner_id: self.enrolled.owner_id,
+                                owner_chat_id: self.enrolled.owner_chat_id,
+                                ordinary_private: true,
+                            },
+                            batch.document_permission,
+                        ),
+                )?,
+            );
         }
         Ok(())
     }
@@ -342,6 +366,9 @@ impl NativeOwner {
             .send
             .take()
             .ok_or_else(|| anyhow::Error::msg("native send absent"))?;
+        // Park before any native or actor operation can unwind. Only the
+        // owner's verified terminal or closure can release an in-flight file.
+        self.unresolved_upload = send.submission.take_upload_dir();
         if let Some(pending) = send.pending.take() {
             self.native.retire(pending);
         }
@@ -356,10 +383,13 @@ impl NativeOwner {
         let verdict = self
             .runtime
             .block_on(send.submission.complete_native(&self.channel, send.epoch));
-        if !matches!(
+        if matches!(
             &verdict,
             Ok(SubmissionOutcome::Delivered | SubmissionOutcome::Rejected)
         ) {
+            self.unresolved_upload.take();
+        } else {
+            // Unknown or unwind may still be reading until verified close.
             self.channel.seal_native_transport();
         }
         verdict
@@ -415,6 +445,15 @@ impl NativeOwner {
             .checked_add(1)
             .ok_or_else(|| anyhow::Error::msg("native sending ID exhausted"))?;
         let mut submission = PreparedSend::new(self.enrolled, claim, self.next_sending_id)?;
+        if submission.is_document() && submission.outcome() == Some(SubmissionOutcome::Rejected) {
+            let verdict = self
+                .runtime
+                .block_on(submission.reject_before_handoff(&self.channel, epoch))?;
+            if verdict != SubmissionOutcome::Rejected {
+                self.channel.seal_native_transport();
+            }
+            return Ok(Some(PollOutcome::SendFinished(verdict)));
+        }
         let request = submission
             .take_request()
             .ok_or_else(|| anyhow::Error::msg("native send request absent"))?;
@@ -433,7 +472,21 @@ impl NativeOwner {
             .runtime
             .block_on(send.submission.authorize_handoff(&self.channel, epoch))
             .is_err()
+            || send.submission.cancelled_or_expired()
         {
+            if send.submission.is_document() {
+                let send = self
+                    .send
+                    .take()
+                    .ok_or_else(|| anyhow::Error::msg("native send absent"))?;
+                let verdict = self
+                    .runtime
+                    .block_on(send.submission.reject_before_handoff(&self.channel, epoch))?;
+                if verdict != SubmissionOutcome::Rejected {
+                    self.channel.seal_native_transport();
+                }
+                return Ok(Some(PollOutcome::SendFinished(verdict)));
+            }
             return Ok(Some(PollOutcome::SendFinished(self.finish_send(true)?)));
         }
         match self.native.send(self.client, &request) {
@@ -497,6 +550,9 @@ impl NativeOwner {
                         // redundant Ready does not recreate authorization/consent.
                         IdentityEvent::Ready | IdentityEvent::Unchanged => Ok(Decision::Noop),
                         IdentityEvent::Closed => Ok(Decision::Closed),
+                        IdentityEvent::DocumentPermission(permission) => {
+                            Ok(Decision::DocumentPermission(permission))
+                        }
                         IdentityEvent::AuthLost | IdentityEvent::Revoke => Ok(Decision::Revoke),
                         IdentityEvent::Other if update.kind() == "updateNewMessage" => {
                             let Some(window) = window else {
@@ -546,6 +602,33 @@ impl NativeOwner {
                 self.lose_authority()?;
                 anyhow::bail!("native account identity or authorization lost");
             }
+            Decision::DocumentPermission(permission) => {
+                if let Some(batch) = self.verification.as_mut()
+                    && batch.chat_requested
+                {
+                    // No version orders an overlapping GetChat snapshot
+                    // against an intervening permission update. Deny
+                    // documents until a fresh post-verification update.
+                    batch.permission_changed_while_reading = true;
+                    batch.document_permission = None;
+                }
+                if let Some(epoch) = self.verified {
+                    self.runtime.block_on(
+                        self.channel
+                            .update_native_document_permission(epoch, permission),
+                    )?;
+                    if permission != Some(true)
+                        && self
+                            .send
+                            .as_ref()
+                            .is_some_and(|send| send.submission.is_document())
+                    {
+                        // This exact handoff may already mutate native state.
+                        // Do not wait for re-enable or a later success receipt.
+                        return Ok(PollOutcome::SendFinished(self.finish_send(true)?));
+                    }
+                }
+            }
             Decision::Text(receipt, text) => {
                 // A current actor grant and exact capture are rechecked again.
                 // Ordinary rejection is not a transport retry.
@@ -574,17 +657,34 @@ impl NativeOwner {
     pub(super) fn shutdown(mut self) -> ShutdownStatus {
         let _ = self.lose_authority();
         self.channel.seal_native_transport();
-        if self.closed {
+        let status = if self.closed {
             ShutdownStatus::AlreadyClosed
         } else {
             close_exact_native(&mut self.native, self.client)
+        };
+        if status != ShutdownStatus::Unknown {
+            // TDLib has stopped, so a previously ambiguous private local
+            // snapshot can now safely be removed.
+            self.unresolved_upload.take();
         }
+        status
     }
 }
 
 impl Drop for NativeOwner {
     fn drop(&mut self) {
         self.channel.seal_native_transport();
+        // The pinned library stays loaded and dropping Native is not a
+        // verified TDLib Close. Preserve an unresolved 0700 snapshot rather
+        // than deleting a file that a still-running SDK may be reading.
+        if let Some(directory) = self.unresolved_upload.take() {
+            let _ = directory.keep();
+        }
+        if let Some(send) = self.send.as_mut()
+            && let Some(directory) = send.submission.take_upload_dir()
+        {
+            let _ = directory.keep();
+        }
     }
 }
 

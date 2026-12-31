@@ -9,12 +9,15 @@ use tdlib_native::{
     Int53, Int64,
     api::{
         functions::SendMessage,
-        types::{FormattedText, InputMessageContent, LinkPreviewOptions, MessageSendOptions},
+        types::{
+            FormattedText, InputDocument, InputFile, InputMessageContent, LinkPreviewOptions,
+            MessageSendOptions,
+        },
     },
 };
 use zeroclaw_channels::telegram_account::{
     AccountEnrollment, ClaimedOutboundText, MAX_ACCOUNT_TEXT_BYTES, NativeIdentityEpoch,
-    SubmissionOutcome, TelegramAccountChannel,
+    SubmissionOutcome, TelegramAccountChannel, valid_outbound_document,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,15 +41,71 @@ pub(super) struct PreparedSend {
     owner: AccountEnrollment,
     claim: ClaimedOutboundText,
     request: Option<SendMessage>,
+    upload_dir: Option<tempfile::TempDir>,
     sending_id: i32,
     temp_id: Option<i64>,
     early: BTreeMap<i64, Terminal>,
     outcome: Option<SubmissionOutcome>,
 }
+fn owner_document_content(
+    document: zeroclaw_api::media::MediaAttachment,
+    caption: &str,
+) -> Result<(InputMessageContent, tempfile::TempDir)> {
+    use std::io::Write;
+    ensure!(
+        valid_outbound_document(&document),
+        "account document denied"
+    );
+    let caption = zeroclaw_channels::util::media_caption(caption)
+        .ok_or_else(|| anyhow::Error::msg("account document caption denied"))?;
+    let mut directory = tempfile::Builder::new();
+    directory.prefix("zeroclaw-telegram-upload-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        directory.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let directory = directory
+        .tempdir()
+        .map_err(|_| anyhow::Error::msg("account upload directory unavailable"))?;
+    let path = directory.path().join(&document.file_name);
+    let native_path = path
+        .to_str()
+        .ok_or_else(|| anyhow::Error::msg("account upload path unsupported"))?
+        .to_owned();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|_| anyhow::Error::msg("account upload snapshot unavailable"))?;
+    file.write_all(&document.data)
+        .map_err(|_| anyhow::Error::msg("account upload snapshot failed"))?;
+    drop(file);
+    Ok((
+        InputMessageContent::InputMessageDocument {
+            document: Some(Box::new(InputDocument::InputDocument {
+                document: Some(Box::new(InputFile::InputFileLocal { path: native_path })),
+                thumbnail: None,
+                disable_content_type_detection: true,
+            })),
+            caption: Some(Box::new(FormattedText::FormattedText {
+                text: caption.to_owned(),
+                entities: vec![],
+            })),
+        },
+        directory,
+    ))
+}
+
 impl PreparedSend {
     pub(super) fn new(
         owner: AccountEnrollment,
-        claim: ClaimedOutboundText,
+        mut claim: ClaimedOutboundText,
         sending_id: i32,
     ) -> Result<Self> {
         ensure!(
@@ -57,6 +116,41 @@ impl PreparedSend {
             "account claimed send denied"
         );
         let zero = Int53::new(0).ok_or_else(|| anyhow::Error::msg("invalid zero TDLib ID"))?;
+        let (content, upload_dir) = if let Some(document) = claim.take_document() {
+            match owner_document_content(document, claim.text()) {
+                Ok((content, dir)) => (content, Some(dir)),
+                Err(_) => {
+                    return Ok(Self {
+                        owner,
+                        claim,
+                        request: None,
+                        upload_dir: None,
+                        sending_id,
+                        temp_id: None,
+                        early: BTreeMap::new(),
+                        outcome: Some(SubmissionOutcome::Rejected),
+                    });
+                }
+            }
+        } else {
+            (
+                InputMessageContent::InputMessageText {
+                    text: Some(Box::new(FormattedText::FormattedText {
+                        text: claim.text().to_owned(),
+                        entities: vec![],
+                    })),
+                    link_preview_options: Some(Box::new(LinkPreviewOptions::LinkPreviewOptions {
+                        is_disabled: true,
+                        url: String::new(),
+                        force_small_media: false,
+                        force_large_media: false,
+                        show_above_text: false,
+                    })),
+                    clear_draft: false,
+                },
+                None,
+            )
+        };
         let request = SendMessage {
             chat_id: id(owner.owner_chat_id)?,
             topic_id: None,
@@ -75,30 +169,45 @@ impl PreparedSend {
                 only_preview: false,
             })),
             reply_markup: None,
-            input_message_content: Some(Box::new(InputMessageContent::InputMessageText {
-                text: Some(Box::new(FormattedText::FormattedText {
-                    text: claim.text().to_owned(),
-                    entities: vec![],
-                })),
-                link_preview_options: Some(Box::new(LinkPreviewOptions::LinkPreviewOptions {
-                    is_disabled: true,
-                    url: String::new(),
-                    force_small_media: false,
-                    force_large_media: false,
-                    show_above_text: false,
-                })),
-                clear_draft: false,
-            })),
+            input_message_content: Some(Box::new(content)),
         };
         Ok(Self {
             owner,
             claim,
             request: Some(request),
+            upload_dir,
             sending_id,
             temp_id: None,
             early: BTreeMap::new(),
             outcome: None,
         })
+    }
+    pub(super) fn is_document(&self) -> bool {
+        self.claim.is_document()
+    }
+    pub(super) fn take_upload_dir(&mut self) -> Option<tempfile::TempDir> {
+        self.upload_dir.take()
+    }
+    /// Exact typed direct SendMessage rejection before any local/early receipt.
+    pub(super) fn reject_initial_document(&mut self) -> bool {
+        if self.is_document()
+            && self.request.is_none()
+            && self.temp_id.is_none()
+            && self.early.is_empty()
+            && self.outcome.is_none()
+        {
+            self.outcome = Some(SubmissionOutcome::Rejected);
+            true
+        } else {
+            false
+        }
+    }
+    pub(super) async fn reject_before_handoff(
+        self,
+        channel: &TelegramAccountChannel,
+        epoch: NativeIdentityEpoch,
+    ) -> Result<SubmissionOutcome> {
+        channel.reject_unsubmitted_document(epoch, self.claim).await
     }
     pub(super) fn take_request(&mut self) -> Option<SendMessage> {
         if self.outcome.is_some() {
@@ -377,6 +486,275 @@ mod tests {
             // A correlated failure is not an ambiguous send or host seal.
             assert!(!actor.channel.native_transport_is_sealed());
         }
+        actor.channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_document_requires_current_permission_and_uses_one_owned_snapshot() {
+        use zeroclaw_api::{
+            channel::ConversationCapabilityReadiness::{Available, Blocked, Unknown, Unsupported},
+            media::MediaAttachment,
+        };
+        let document = MediaAttachment {
+            file_name: "report.pdf".into(),
+            data: b"fixture document".to_vec(),
+            mime_type: Some("application/pdf".into()),
+            marker: None,
+        };
+        for (deliver, enabled, permission, expected) in [
+            (false, false, Some(true), Unsupported),
+            (false, true, None, Unknown),
+            (false, true, Some(false), Blocked),
+            (false, true, Some(true), Available),
+            (true, true, Some(true), Available),
+        ] {
+            let mut actor = Actor::open_with_documents(enabled, permission).await;
+            let (msg, listener) = actor.bound_text().await;
+            assert_eq!(
+                actor
+                    .channel
+                    .final_reply_attachment_readiness("42", &msg.id)
+                    .await,
+                expected
+            );
+            let response = ChannelSend::reply_to(&msg, "report")
+                .with_attachments(vec![document.clone()])
+                .with_inline_attachments(false)
+                .suppress_voice();
+            if expected != Available {
+                assert!(actor.channel.send_final(&response).await.is_err());
+                assert!(actor.outbound.try_recv().is_err());
+            } else {
+                assert_eq!(
+                    actor.channel.final_reply_attachment_max_bytes(),
+                    Some(2 * 1024 * 1024)
+                );
+                assert_eq!(
+                    actor.channel.final_reply_attachment_caption_limit(),
+                    Some(1024)
+                );
+                assert!(actor.channel.final_reply_attachment_valid(&document));
+                for invalid in [
+                    MediaAttachment {
+                        data: Vec::new(),
+                        ..document.clone()
+                    },
+                    MediaAttachment {
+                        data: vec![0; 2 * 1024 * 1024 + 1],
+                        ..document.clone()
+                    },
+                    MediaAttachment {
+                        file_name: "bad!.pdf".into(),
+                        ..document.clone()
+                    },
+                ] {
+                    assert!(!actor.channel.final_reply_attachment_valid(&invalid));
+                    let invalid_response = response.clone().with_attachments(vec![invalid]);
+                    assert!(actor.channel.send_final(&invalid_response).await.is_err());
+                    assert!(actor.outbound.try_recv().is_err());
+                }
+                let too_long = ChannelSend::reply_to(&msg, "😀".repeat(513))
+                    .with_attachments(vec![document.clone()])
+                    .with_inline_attachments(false)
+                    .suppress_voice();
+                assert!(
+                    actor
+                        .channel
+                        .send_final(&too_long)
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("caption")
+                );
+                assert!(actor.outbound.try_recv().is_err());
+                let mut waiter = Box::pin(actor.channel.send_final(&response));
+                assert!(matches!(
+                    std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+                    Poll::Pending
+                ));
+                let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let claim = actor
+                    .channel
+                    .claim_outbound_for(actor.epoch, offer)
+                    .await
+                    .unwrap();
+                let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+                let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+                let media = &wire["input_message_content"];
+                assert_eq!(media["@type"], "inputMessageDocument");
+                assert_eq!(media["document"]["document"]["@type"], "inputFileLocal");
+                let path = std::path::PathBuf::from(
+                    media["document"]["document"]["path"].as_str().unwrap(),
+                );
+                assert_eq!(path.file_name().unwrap(), "report.pdf");
+                assert_eq!(std::fs::read(&path).unwrap(), document.data);
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                assert_eq!(
+                    std::fs::metadata(path.parent().unwrap())
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o700
+                );
+                assert!(submission.take_request().is_none());
+                submission
+                    .authorize_handoff(&actor.channel, actor.epoch)
+                    .await
+                    .unwrap();
+                submission.bind_local_meta(local(1)).unwrap();
+                let expected_verdict = if deliver {
+                    submission.observe_terminal_meta(success(456));
+                    SubmissionOutcome::Delivered
+                } else {
+                    submission.observe_terminal_meta(failed());
+                    SubmissionOutcome::Rejected
+                };
+                assert_eq!(
+                    submission
+                        .complete_native(&actor.channel, actor.epoch)
+                        .await
+                        .unwrap(),
+                    expected_verdict
+                );
+                assert_eq!(waiter.await.is_ok(), deliver);
+                assert!(!path.exists());
+                assert!(!actor.channel.native_transport_is_sealed());
+                assert!(actor.channel.send_final(&response).await.is_err());
+            }
+            actor.channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_document_permission_before_handoff_rejects_without_sealing_text_host() {
+        use zeroclaw_api::media::MediaAttachment;
+        let mut actor = Actor::open_with_documents(true, Some(true)).await;
+        let (msg, listener) = actor.bound_text().await;
+        let response = ChannelSend::reply_to(&msg, "report")
+            .with_attachments(vec![MediaAttachment {
+                file_name: "report.pdf".into(),
+                data: b"fixture".to_vec(),
+                mime_type: None,
+                marker: None,
+            }])
+            .with_inline_attachments(false)
+            .suppress_voice();
+        let mut waiter = Box::pin(actor.channel.send_final(&response));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = actor
+            .channel
+            .claim_outbound_for(actor.epoch, offer)
+            .await
+            .unwrap();
+        let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+        let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+        let path = std::path::PathBuf::from(
+            wire["input_message_content"]["document"]["document"]["path"]
+                .as_str()
+                .unwrap(),
+        );
+        actor
+            .channel
+            .update_native_document_permission(actor.epoch, Some(false))
+            .await
+            .unwrap();
+        actor
+            .channel
+            .update_native_document_permission(actor.epoch, Some(true))
+            .await
+            .unwrap();
+        assert!(
+            submission
+                .authorize_handoff(&actor.channel, actor.epoch)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            submission
+                .reject_before_handoff(&actor.channel, actor.epoch)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Rejected
+        );
+        assert!(waiter.await.is_err());
+        assert!(!path.exists());
+        assert!(!actor.channel.native_transport_is_sealed());
+        actor.channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn document_permission_loss_after_handoff_cannot_be_reauthorized() {
+        use zeroclaw_api::media::MediaAttachment;
+        let mut actor = Actor::open_with_documents(true, Some(true)).await;
+        let (msg, listener) = actor.bound_text().await;
+        let response = ChannelSend::reply_to(&msg, "report")
+            .with_attachments(vec![MediaAttachment {
+                file_name: "report.pdf".into(),
+                data: b"fixture".to_vec(),
+                mime_type: None,
+                marker: None,
+            }])
+            .with_inline_attachments(false)
+            .suppress_voice();
+        let mut waiter = Box::pin(actor.channel.send_final(&response));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = actor
+            .channel
+            .claim_outbound_for(actor.epoch, offer)
+            .await
+            .unwrap();
+        let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+        submission.take_request().unwrap();
+        submission
+            .authorize_handoff(&actor.channel, actor.epoch)
+            .await
+            .unwrap();
+        actor
+            .channel
+            .update_native_document_permission(actor.epoch, None)
+            .await
+            .unwrap();
+        actor
+            .channel
+            .update_native_document_permission(actor.epoch, Some(true))
+            .await
+            .unwrap();
+        submission.bind_local_meta(local(1)).unwrap();
+        submission.observe_terminal_meta(success(456));
+        assert_eq!(
+            submission
+                .complete_native(&actor.channel, actor.epoch)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Unknown
+        );
+        assert!(waiter.await.is_err());
+        assert!(actor.channel.native_transport_is_sealed());
         actor.channel.close().await.unwrap();
         listener.await.unwrap().unwrap();
     }
