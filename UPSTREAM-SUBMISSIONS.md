@@ -2,6 +2,92 @@
 
 This document applies only to the `yanchenko/zeroclaw` fork. It is maintained on `tracking/upstream-submissions`; never merge this tracking branch into product or upstream branches.
 
+## Mandatory pre-submission description check
+
+Run this check for **every** new upstream PR and substantive upstream title/body
+update, including submissions through the GitHub connector. It supplements
+upstream's live [PR template](https://github.com/zeroclaw-labs/zeroclaw/blob/master/.github/pull_request_template.md),
+[PR author workflow](https://github.com/zeroclaw-labs/zeroclaw/blob/master/.agents/skills/github-pr/SKILL.md)
+and [review protocol](https://github.com/zeroclaw-labs/zeroclaw/blob/master/docs/book/src/contributing/pr-review-protocol.md).
+It is an agent-enforced submission procedure, **not** a GitHub branch protection
+or CI check. No new build or CI run is needed merely to review the body.
+
+1. Fetch the current upstream master SHA and live PR template, the exact fork
+   submission head, intended Draft and risk disposition, actual diff, linked
+   issues/PRs, required CI status and relevant run receipts. For fork CI, verify
+   the resolver's *target* head/base and fast/full tier, not the trusted
+   workflow's own checkout SHA. For upstream CI on a test merge, verify the
+   exact parents. Read the actual run conclusion, not the author's old prose.
+   Re-read mutable PR/branch heads and base after capturing metadata; discard
+   and repeat a mixed snapshot. Do not treat a pending/skipped/missing run as a
+   pass. Prior evidence may remain explicit historical evidence when relevant;
+   describe current gaps honestly. Never claim fork fast CI is upstream/full CI.
+2. Draft a concise English body against the current template. Independently
+   review it against the actual diff and evidence: explain **why**, meaningful
+   scope and unchanged behavior, genuinely useful A/B instructions, coverage
+   and remaining gaps, security/compatibility/rollback, and correct linking
+   verbs. Remove repeated explanations, unnecessary command dumps, and internal
+   workflow/checkout problems that do not explain a real remaining evidence
+   gap. Keep material failure, privacy and limitation disclosures. There is no
+   fixed word limit. Confirm screenshots or final-interface evidence when the
+   upstream contract requires them. This editorial/source review cannot be
+   delegated to a mechanical parser.
+3. Run the read-only standard-library checker from this tracking branch. The
+   working draft, live template and metadata are temporary local files, not
+   committed or published. The template snapshot under `preflight/fixtures/`
+   is **test-only**, not an authoring template. Supply the current validated
+   metadata as JSON containing:
+   - `head`, `base`, `draft`, `template_ref` (the upstream SHA from which
+     the template was read), `template_sha256` (SHA-256 of its exact bytes);
+   - `runs`: each referenced run's `repo`, `run_id`, resolved full `head`
+     and `base`, `tier` (`fast`, `full`, `upstream`), and actual
+     `state` (`success`, `failure`, `pending`, `skipped`, `unavailable`).
+     If a link names a specific job, also include its `job_id` and use that
+     job's conclusion, not the aggregate run state. Omit unused runs; explicitly describe unavailable evidence. The
+     checker trusts this independently retrieved snapshot; arbitrary JSON is
+     not evidence. Use the connector or authenticated read-only GitHub CLI,
+     whichever is available. Do not copy raw logs, credentials or private data.
+   - `stacked_parent` only where the direct upstream prerequisite remains in
+     the actual comparison: `number`, exact `head`, `state` (`open` or
+     `merged`) and `compare` with `base`, `head`, actual GitHub comparison
+     `status` and `merge_base`. The Draft body must identify the dependency
+     and link its immutable incremental range. Refresh onto master after the
+     parent merges rather than claiming the combined diff is independent.
+
+   Example (omit `--draft` for a non-Draft submission):
+
+   ```sh
+   python3 preflight/pr_preflight.py \
+     --body "$BODY_FILE" --template "$LIVE_TEMPLATE_FILE" \
+     --metadata "$LIVE_METADATA_FILE" --head "$HEAD_SHA" --base "$BASE_SHA" \
+     --template-ref "$TEMPLATE_SHA" --risk low --draft \
+     --editorial-approved > "$RECEIPT_FILE"
+   ```
+
+   Resolve blockers; consider advisory warnings, not rigid length targets.
+   `--editorial-approved` attests that step 2 was completed for these exact
+   inputs. A successful receipt binds the exact body bytes, head/base,
+   template revision/hash, metadata digest, Draft and risk. It does not make
+   local files or arbitrary metadata intrinsically trustworthy.
+4. Immediately before the already authorized create/edit, re-fetch the live
+   head/base/template and actual evidence metadata, and rerun the same command
+   with `--verify "$RECEIPT_FILE"` instead of editorial approval. If any input
+   differs, re-review the affected facts/body and issue a fresh receipt. Keep
+   the same metadata serialization if the snapshot is unchanged. Submit only
+   the reviewed body bytes, and read back the actual upstream PR body, head,
+   base and Draft disposition. The captured base may move on GitHub between
+   calls; reconcile or re-review instead of assuming an atomic write. No
+   receipt or internal preflight history belongs in the public description.
+   The receipt binds the body, not the title: separately review the exact title
+   and apply the existing upstream title convention before sending it.
+5. After submission, continue the existing tracking procedure below. Use the
+   same gate for public description changes once new CI evidence arrives.
+
+To test the fork-only checker itself:
+`(cd preflight && python3 -m unittest -v test_pr_preflight.py)`.
+The fixtures preserve public typing PR descriptions and historical GitHub
+resolver evidence; they are not fresh CI claims.
+
 ## Track submissions in GitHub
 
 - Keep the existing fork PR as the review record. When opening its upstream PR, add **`Upstream: https://github.com/zeroclaw-labs/zeroclaw/pull/<number>`** to the fork PR description. If submission uses a separate clean branch, also record **`Upstream branch: <fork ref>`**. Keep the fork review head, upstream submission branch and necessary dependency refs available.

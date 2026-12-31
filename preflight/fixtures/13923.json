@@ -1,0 +1,28 @@
+{
+  "head": "524534eb3ecd7bcd2a38d4695e69a18f87415e65",
+  "base": "db1b7513a2eccb3c4999750781be02cb9cd0e615",
+  "draft": true,
+  "runs": [
+    {
+      "repo": "yanchenko/zeroclaw",
+      "run_id": 52949827472,
+      "head": "e93412ddac4d245c6a48ab74368a7be95b282a6c",
+      "base": "acb0c10dcb53a2c1396b47bbea23130f741c0ecf",
+      "tier": "fast",
+      "state": "success"
+    }
+  ],
+  "stacked_parent": {
+    "number": 13922,
+    "head": "380cf21e77e4c9e3f644f1419366030b15428462",
+    "state": "open",
+    "compare": {
+      "base": "380cf21e77e4c9e3f644f1419366030b15428462",
+      "head": "524534eb3ecd7bcd2a38d4695e69a18f87415e65",
+      "status": "ahead",
+      "merge_base": "380cf21e77e4c9e3f644f1419366030b15428462"
+    }
+  },
+  "template_ref": "db1b7513a2eccb3c4999750781be02cb9cd0e615",
+  "template_sha256": "79d9b592b55bef3a8ede68ea5b11c417f0ff48950dc514c1d7f5557ed5253167"
+}
