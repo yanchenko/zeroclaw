@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zeroclaw_api::channel::{
     Channel, ChannelMessage, ChannelModelPickerRequest, ConversationCapabilityReadiness,
-    ListenerHealth, PollRequest, PollVoteReply, ProgressEvent, SendMessage,
+    ListenerHealth, NativePollNotSent, PollRequest, PollVoteReply, ProgressEvent, SendMessage,
 };
 use zeroclaw_config::schema::{
     Config, DEFAULT_MULTI_MESSAGE_DELAY_MS, StreamMode, TELEGRAM_OFFICIAL_API_BASE_URL,
@@ -11844,6 +11844,12 @@ impl Channel for TelegramChannel {
         )
     }
 
+    async fn send_poll_checked(&self, poll: &PollRequest) -> anyhow::Result<()> {
+        // send_poll owns both the exact send-time probe and native result
+        // verification; a second caller preflight would be redundant.
+        self.send_poll(poll).await
+    }
+
     async fn send_poll(&self, poll: &PollRequest) -> anyhow::Result<()> {
         anyhow::ensure!(
             poll.vote_reply == PollVoteReply::Ignore,
@@ -11868,11 +11874,15 @@ impl Channel for TelegramChannel {
             poll.selectable_count == 1 || poll.selectable_count as usize == poll.options.len(),
             telegram_cli_string("channel-telegram-poll-invalid-selection")
         );
-        anyhow::ensure!(
-            self.native_poll_readiness(&poll.recipient).await
-                == Some(ConversationCapabilityReadiness::Available),
-            telegram_cli_string("channel-telegram-poll-readiness-unavailable")
-        );
+        let readiness = self
+            .native_poll_readiness(&poll.recipient)
+            .await
+            .unwrap_or(ConversationCapabilityReadiness::Unknown);
+        if let Some(reason) = NativePollNotSent::from_readiness(readiness) {
+            return Err(anyhow::Error::new(reason).context(telegram_cli_string(
+                "channel-telegram-poll-readiness-unavailable",
+            )));
+        }
         let (chat_id, _) = Self::poll_destination(&poll.recipient).context(telegram_cli_string(
             "channel-telegram-poll-invalid-recipient",
         ))?;

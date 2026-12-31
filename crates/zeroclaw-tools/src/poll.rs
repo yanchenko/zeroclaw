@@ -3,9 +3,9 @@ use parking_lot::RwLock;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use zeroclaw_api::channel::{
-    Channel, ConversationCapabilityReadiness, PollRequest, PollVoteReply, SendMessage,
-};
+#[cfg(test)]
+use zeroclaw_api::channel::ConversationCapabilityReadiness;
+use zeroclaw_api::channel::{Channel, NativePollNotSent, PollRequest, PollVoteReply, SendMessage};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::policy::ToolOperation;
@@ -371,34 +371,22 @@ impl Tool for PollTool {
             }
         }
 
-        use ConversationCapabilityReadiness::{Available, Blocked, Unknown};
-        let readiness = channel.native_poll_readiness(&recipient_id).await;
-        if matches!(readiness, Some(Blocked | Unknown)) {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(crate::i18n::get_required_tool_string(
-                    "tool-poll-readiness-unavailable",
-                )),
-            });
-        }
-        if readiness == Some(Available) || (readiness.is_none() && channel.supports_native_polls())
-        {
-            let selectable_count = if multi_select {
-                u32::try_from(options.len()).unwrap_or(1)
-            } else {
-                1
-            };
-            let vote_reply = match args.get("vote_reply").and_then(|v| v.as_str()) {
-                Some("in_chat") => PollVoteReply::InChat,
-                Some("direct") => PollVoteReply::Direct,
-                _ => PollVoteReply::Ignore,
-            };
-            let poll = PollRequest::new(&recipient_id, &question, options.clone())
-                .with_selectable_count(selectable_count)
-                .with_vote_reply(vote_reply);
-            return Ok(match channel.send_poll(&poll).await {
-                Ok(()) => ToolResult {
+        let selectable_count = if multi_select {
+            u32::try_from(options.len()).unwrap_or(1)
+        } else {
+            1
+        };
+        let vote_reply = match args.get("vote_reply").and_then(|v| v.as_str()) {
+            Some("in_chat") => PollVoteReply::InChat,
+            Some("direct") => PollVoteReply::Direct,
+            _ => PollVoteReply::Ignore,
+        };
+        let poll = PollRequest::new(&recipient_id, &question, options.clone())
+            .with_selectable_count(selectable_count)
+            .with_vote_reply(vote_reply);
+        match channel.send_poll_checked(&poll).await {
+            Ok(()) => {
+                return Ok(ToolResult {
                     success: true,
                     output: format!(
                         "Native poll created on '{channel_name}':\n\
@@ -414,18 +402,31 @@ impl Tool for PollTool {
                     )
                     .into(),
                     error: None,
-                },
-                // The channel said it posts native polls, so a failure here is
-                // a real one: reporting it beats a text poll the caller did
-                // not ask for.
-                Err(e) => ToolResult {
-                    success: false,
-                    output: ToolOutput::default(),
-                    error: Some(format!(
-                        "Failed to create native poll on channel '{channel_name}': {e}"
-                    )),
-                },
-            });
+                });
+            }
+            Err(error) => match error.downcast_ref::<NativePollNotSent>() {
+                Some(NativePollNotSent::Unsupported) => {}
+                Some(NativePollNotSent::Blocked | NativePollNotSent::Unknown) => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(crate::i18n::get_required_tool_string(
+                            "tool-poll-readiness-unavailable",
+                        )),
+                    });
+                }
+                None => {
+                    // An actual send failure must never become a second
+                    // text poll after ambiguous or rejected delivery.
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(format!(
+                            "Failed to create native poll on channel '{channel_name}': {error}"
+                        )),
+                    });
+                }
+            },
         }
 
         let poll_text = format_text_poll(&question, &options, duration_minutes, multi_select);
