@@ -6742,8 +6742,14 @@ mod tests {
             "one observed utterance"
         );
 
+        let claim = channel.claim_voice_summary("first-call".into(), "custom.summary".into(), "fixture".into()).await.unwrap();
+        assert!(channel.claim_voice_summary("first-call".into(), "custom.summary".into(), "fixture".into()).await.is_err());
+        let cancelled = claim.cancellation();
+
         // Direct actor revocation is not a web-controller operation.
         channel.revoke_native_voice_consent().await.unwrap();
+        assert!(cancelled.is_cancelled());
+        assert!(channel.complete_voice_summary(claim, "stale summary".into()).await.is_err());
         let voice = channel.prepare_native_voice_consent().await.unwrap();
         channel.grant_native_voice_consent(voice).await.unwrap();
         assert!(

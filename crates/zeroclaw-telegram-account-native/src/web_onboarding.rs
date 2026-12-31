@@ -2138,6 +2138,19 @@ mod tests {
             .unwrap();
         assert_eq!(transcript["enabled"], true);
         assert!(transcript["last"].is_null());
+        assert!(transcript["summary_route"].is_null()); // no fallback to configured main model
+        assert!(
+            fresh
+                .prepare_voice_summary(
+                    &config,
+                    "shared-operator",
+                    "unseen".into(),
+                    "openai.fixture".into(),
+                    "fixture-model".into()
+                )
+                .await
+                .is_err()
+        );
         let observed = channel.begin_native_call_observation(epoch).await.unwrap();
         assert!(
             channel

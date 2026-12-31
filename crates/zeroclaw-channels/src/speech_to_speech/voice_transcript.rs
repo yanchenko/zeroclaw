@@ -474,6 +474,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn summary_attempt_is_once_per_retained_call_and_cancels_on_replacement() {
+        let slot = TranscriptSlot::new(CancellationToken::new());
+        slot.set_enabled(true);
+        let first = slot.permit(CancellationToken::new()).unwrap();
+        first.begin("first");
+        first.ready();
+        first.observe(
+            TranscriptRole::Caller,
+            "hello",
+            TranscriptUpdate::FinalSnapshot,
+        );
+        first.finish();
+        assert!(
+            slot.claim_summary("first", "x".repeat(257), "fixture".into())
+                .is_none()
+        );
+        assert!(
+            slot.claim_summary("first", "custom.summary".into(), String::new())
+                .is_none()
+        );
+        let claim = slot
+            .claim_summary("first", "custom.summary".into(), "fixture".into())
+            .unwrap();
+        assert!(
+            slot.claim_summary("first", "custom.summary".into(), "fixture".into())
+                .is_none()
+        );
+        assert!(slot.last().unwrap().summary_attempt.unwrap().in_flight);
+        let cancel = claim.cancellation();
+        assert!(slot.complete_summary(claim, "short summary".into()));
+        assert_eq!(
+            slot.last()
+                .unwrap()
+                .summary_attempt
+                .unwrap()
+                .result
+                .as_deref(),
+            Some("short summary")
+        );
+        let second = slot.permit(CancellationToken::new()).unwrap();
+        second.begin("second");
+        second.ready();
+        second.observe(
+            TranscriptRole::Caller,
+            "another call",
+            TranscriptUpdate::FinalSnapshot,
+        );
+        second.finish();
+        assert!(cancel.is_cancelled());
+        let claim = slot
+            .claim_summary("second", "custom.summary".into(), "fixture".into())
+            .unwrap();
+        let cancel = claim.cancellation();
+        slot.set_enabled(false);
+        assert!(cancel.is_cancelled());
+        assert!(!slot.complete_summary(claim, "stale".into()));
+        assert!(slot.last().is_none());
+    }
+
+    #[test]
     fn one_current_call_retains_observed_roles_and_retires_stale_authority() {
         let stop = CancellationToken::new();
         let slot = TranscriptSlot::new(stop.clone());

@@ -501,6 +501,125 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn voice_summary_sends_only_scrubbed_observed_text_to_exact_model() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use zeroclaw_config::schema::{
+            Config, ModelProviderConfig, OpenAIModelProviderConfig, WireApi,
+        };
+        let server = MockServer::start().await;
+        let attachment = MockServer::start().await;
+        let workspace = tempfile::TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.cost.enabled = false;
+        config.data_dir = workspace.path().to_path_buf();
+        config.providers.models.openai.insert(
+            "summary".into(),
+            OpenAIModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("fixture-model".into()),
+                    uri: Some(server.uri()),
+                    api_key: Some("fixture-key".into()),
+                    wire_api: Some(WireApi::ChatCompletions),
+                    ..Default::default()
+                },
+            },
+        );
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id":"fixture","object":"chat.completion","created":0,"model":"fixture-model",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"<think>hidden</think>Visible summary"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+        }))).expect(1).mount(&server).await;
+        let source = serde_json::json!({
+            "turns":[
+                {"role":"caller","text":format!("caller [IMAGE:/private/unreadable] [AUDIO:{}/secret] token=secretvalue123", attachment.uri()),"finalized":true},
+                {"role":"assistant","text":"partial answer","finalized":false}
+            ], "gap":true, "interrupted":false, "missing_caller":false, "missing_assistant":false
+        });
+        let messages = voice_summary_messages(&source).unwrap();
+        let response = zeroclaw_runtime::agent::cost::accounted_auxiliary_chat(
+            &config,
+            "owner",
+            None,
+            "openai.summary",
+            "fixture-model",
+            &messages,
+        )
+        .await
+        .unwrap();
+        assert_eq!(clean_voice_summary(response).unwrap(), "Visible summary");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["model"], "fixture-model");
+        let text = body["messages"][1]["content"].as_str().unwrap();
+        assert!(
+            text.contains("caller") && text.contains("partial answer") && text.contains("partial")
+        );
+        assert!(
+            !text.contains("/private/unreadable")
+                && !text.contains("secretvalue123")
+                && !text.contains(&attachment.uri())
+        );
+        assert!(attachment.received_requests().await.unwrap().is_empty());
+        assert!(
+            body.get("tools")
+                .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty))
+        );
+        // Publication or direct snapshot retirement drops the one actual
+        // provider future promptly, not after its delayed response.
+        for change_config in [true, false] {
+            server.reset().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(10)),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+            let handle = live.handle();
+            let revision = handle.revision();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let call = zeroclaw_runtime::agent::cost::accounted_auxiliary_chat(
+                &config,
+                "owner",
+                None,
+                "openai.summary",
+                "fixture-model",
+                &messages,
+            );
+            let result = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                tokio::join!(
+                    await_voice_summary(
+                        &handle,
+                        revision,
+                        &cancel,
+                        tokio::time::Instant::now() + VOICE_SUMMARY_TIMEOUT,
+                        &None,
+                        call
+                    ),
+                    async {
+                        while server.received_requests().await.unwrap().is_empty() {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                        if change_config {
+                            live.publish(live.next_revision().unwrap(), config.clone())
+                                .unwrap();
+                        } else {
+                            cancel.cancel();
+                        }
+                    }
+                )
+                .0
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.unwrap_err(), StatusCode::CONFLICT);
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+
     #[test]
     fn confirmed_profile_projects_exact_non_secret_scope() {
         let scope = zeroclaw_telegram_account_native::EnrollmentScope {
@@ -623,6 +742,10 @@ mod tests {
                     )
                 } else if suffix == "voice-consent" {
                     Body::from(r#"{"allow_voice":true}"#)
+                } else if suffix == "transcript-summary" {
+                    Body::from(
+                        r#"{"call_id":"fixture","provider_ref":"openai.summary","model":"fixture","revision":"fixture"}"#,
+                    )
                 } else if suffix == "transcript-consent" {
                     Body::from(r#"{"allow_transcript":true}"#)
                 } else if suffix == "incoming-decision" {
@@ -801,7 +924,12 @@ mod tests {
                 "no-store"
             );
         }
-        for suffix in ["incoming-review", "incoming-decision", "transcript-consent"] {
+        for suffix in [
+            "incoming-review",
+            "incoming-decision",
+            "transcript-consent",
+            "transcript-summary",
+        ] {
             let refused = send(
                 &paired,
                 "127.0.0.1:1234",
