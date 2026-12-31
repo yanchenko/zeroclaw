@@ -28,9 +28,9 @@ use tdlib_native::{
 };
 use tokio::{runtime::Handle, sync::mpsc};
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, ClaimedDeferredMedia, DeferredMediaOffer, IdentityTicket,
-    NativeIdentityEpoch, OutboundText, PhotoDescriptor, SelectivePhotoReceipt,
-    SelectiveTextReceipt, SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
+    AccountEnrollment, ClaimedDeferredMedia, DeferredMediaDescriptor, DeferredMediaOffer,
+    IdentityTicket, NativeIdentityEpoch, OutboundText, SelectiveMediaReceipt, SelectiveTextReceipt,
+    SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -196,7 +196,7 @@ struct DownloadedLocal {
     is_downloading_completed: bool,
 }
 impl DownloadedFile {
-    fn exact_size(&self, d: PhotoDescriptor) -> Option<usize> {
+    fn exact_size(&self, d: DeferredMediaDescriptor) -> Option<usize> {
         (self.id == d.file_id()
             && self.local.is_downloading_completed
             && self.size.get() > 0
@@ -207,7 +207,7 @@ impl DownloadedFile {
 #[cfg(test)]
 #[test]
 fn photo_download_requires_exact_completed_bounded_file() {
-    let descriptor = PhotoDescriptor::new(7, 128, 128, 1, 1).unwrap();
+    let descriptor = DeferredMediaDescriptor::photo(7, 128, 128, 1, 1).unwrap();
     let mut file = DownloadedFile {
         id: 7,
         size: Int53::new(128).unwrap(),
@@ -261,8 +261,8 @@ enum Decision {
     Revoke,
     TextDenied,
     Text(SelectiveTextReceipt, TextUpdate),
-    Photo(SelectivePhotoReceipt, PhotoDescriptor, String),
-    DeletedPhotos(u64, Vec<u64>),
+    Media(SelectiveMediaReceipt, DeferredMediaDescriptor, String),
+    DeletedMedia(u64, Vec<u64>),
     MediaDownloaded(Option<usize>),
     MediaData(Option<Vec<u8>>),
 }
@@ -688,8 +688,8 @@ impl NativeOwner {
                                     Ok(ProjectedInbound::Text(receipt, text)) => {
                                         Decision::Text(receipt, text)
                                     }
-                                    Ok(ProjectedInbound::Photo(receipt, descriptor, caption)) => {
-                                        Decision::Photo(receipt, descriptor, caption)
+                                    Ok(ProjectedInbound::Media(receipt, descriptor, caption)) => {
+                                        Decision::Media(receipt, descriptor, caption)
                                     }
                                     Err(_) => Decision::TextDenied,
                                 },
@@ -710,7 +710,7 @@ impl NativeOwner {
                                         .into_iter()
                                         .filter_map(|id| u64::try_from(id.get()).ok())
                                         .collect();
-                                    return Ok(Decision::DeletedPhotos(chat_id, ids));
+                                    return Ok(Decision::DeletedMedia(chat_id, ids));
                                 }
                             }
                             Ok(Decision::Noop)
@@ -784,17 +784,17 @@ impl NativeOwner {
                     .runtime
                     .block_on(self.channel.submit_selective_text(receipt, text));
             }
-            Decision::Photo(receipt, descriptor, caption) => {
+            Decision::Media(receipt, descriptor, caption) => {
                 let _ = self.runtime.block_on(
                     self.channel
-                        .submit_selective_photo(receipt, descriptor, caption),
+                        .submit_selective_media(receipt, descriptor, caption),
                 );
             }
-            Decision::DeletedPhotos(chat_id, ids) => {
+            Decision::DeletedMedia(chat_id, ids) => {
                 if let Some(epoch) = self.verified {
                     self.runtime.block_on(
                         self.channel
-                            .retire_deleted_native_photos(epoch, chat_id, ids),
+                            .retire_deleted_native_media(epoch, chat_id, ids),
                     )?;
                 }
             }

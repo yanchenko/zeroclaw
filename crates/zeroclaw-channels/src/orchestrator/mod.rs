@@ -9883,26 +9883,26 @@ async fn process_channel_message_with_ingress(
             return;
         }
     }
-    let mut deferred_photo = None;
+    let mut deferred_media = None;
     if let Some(receipt) = &receipt
         && is_telegram_account_namespace(&msg.channel)
     {
-        use zeroclaw_api::channel::DeferredMediaStatus;
+        use zeroclaw_api::channel::{DeferredMediaKind, DeferredMediaStatus};
         match receipt.channel.inbound_media_status(&receipt.message).await {
             DeferredMediaStatus::None => {}
-            DeferredMediaStatus::PhotoReady => {
+            DeferredMediaStatus::Ready(kind) => {
                 // The existing hook saw caption text only. Do not route bytes
                 // around an installed content filter or a non-vision provider.
                 if ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
                     || ctx.sop_engine.is_some()
                     || ctx.sop_audit.is_some()
-                    || !ctx.media_pipeline.enabled
-                    || !ctx.media_pipeline.describe_images
+                    || (kind == DeferredMediaKind::Photo
+                        && (!ctx.media_pipeline.enabled || !ctx.media_pipeline.describe_images))
                 {
                     receipt.control_returned("deferred_media_unavailable").await;
                     return;
                 }
-                deferred_photo = Some(receipt.clone());
+                deferred_media = Some((receipt.clone(), kind));
             }
             DeferredMediaStatus::Blocked => {
                 receipt.control_returned("deferred_media_denied").await;
@@ -9912,13 +9912,13 @@ async fn process_channel_message_with_ingress(
     }
     // The dispatcher generation can be shared by unrelated turns. Only this
     // receipt's child may be cancelled when its media authority expires.
-    let cancelled = if deferred_photo.is_some() {
+    let cancelled = if deferred_media.is_some() {
         cancellation_token.child_token()
     } else {
         cancellation_token
     };
     let (lifetime_tx, mut lifetime_rx) = tokio::sync::oneshot::channel();
-    let has_photo = deferred_photo.is_some();
+    let has_deferred_media = deferred_media.is_some();
     let inner = process_channel_message_with_delivery_id_inner(
         ctx,
         msg,
@@ -9926,10 +9926,10 @@ async fn process_channel_message_with_ingress(
         delivery_message_id,
         inbound_content,
         turn_lease,
-        deferred_photo.map(|receipt| (receipt, lifetime_tx)),
+        deferred_media.map(|(receipt, kind)| (receipt, kind, lifetime_tx)),
     );
     tokio::pin!(inner);
-    if has_photo {
+    if has_deferred_media {
         tokio::select! {
             biased;
             lifetime = &mut lifetime_rx => {
@@ -9967,6 +9967,92 @@ async fn process_channel_message_with_ingress(
     }
 }
 
+/// Admission must reflect the same scoped registry and policy the actual tool loop uses,
+/// not a transport-level capability or a tool's user-visible name.
+fn document_file_read_authorized(
+    ctx: &ChannelRuntimeContext,
+    msg: &ChannelMessage,
+    native_protocol: bool,
+    cancel: &CancellationToken,
+) -> bool {
+    let restriction = channel_tool_restriction(ctx, msg);
+    let excluded = channel_turn_excluded_tools(ctx, msg, &restriction);
+    let approval = ctx.approval_manager.for_new_turn();
+    native_protocol
+        && ctx
+            .tools_registry
+            .persistent_file_read_available(&excluded, &approval)
+        && ctx.security.is_tool_allowed("file_read")
+        && ctx
+            .security
+            .authorize_tool_operation(
+                zeroclaw_config::policy::ToolOperation::Act,
+                "telegram document storage",
+            )
+            .is_ok()
+        && !cancel.is_cancelled()
+}
+
+/// Store a validated document only under the already existing content-addressed
+/// upload substrate. The path is generated, never sender-controlled. A completed
+/// authorized workspace upload is persistent; receipt revocation stops the turn,
+/// not unrelated consumers of an already-admitted shared workspace blob.
+#[cfg(feature = "channel-telegram-account")]
+fn persist_channel_document(
+    ctx: &ChannelRuntimeContext,
+    attachment: zeroclaw_api::media::MediaAttachment,
+    lifetime: &CancellationToken,
+    cancel: &CancellationToken,
+    authorized: impl FnOnce() -> bool,
+) -> Option<String> {
+    use zeroclaw_tools::embedded_resource::{content_hash_name, persist_content_addressed};
+    let workspace = ctx.workspace_dir.canonicalize().ok()?;
+    if ctx.security.workspace_dir.canonicalize().ok()? != workspace
+        || attachment.mime_type.as_deref() != Some("text/plain")
+        || attachment.file_name != "attachment.txt"
+    {
+        return None;
+    }
+    let name = content_hash_name(&attachment.data, "txt");
+    let relative = format!("uploads/{name}");
+    let target = workspace.join(&relative);
+    if !authorized()
+        || !ctx.security.is_resolved_path_readable(&target)
+        || !ctx.security.is_file_read_pattern_allowed(&target)
+        || !ctx.security.is_resolved_path_allowed(&target)
+        || cancel.is_cancelled()
+        || lifetime.is_cancelled()
+        || ctx
+            .security
+            .enforce_tool_operation(
+                zeroclaw_config::policy::ToolOperation::Act,
+                "telegram document storage",
+            )
+            .is_err()
+    {
+        return None;
+    }
+    if cancel.is_cancelled() || lifetime.is_cancelled() {
+        return None;
+    }
+    let path = persist_content_addressed(&workspace, &attachment.data, "txt").ok()?;
+    if path != target || cancel.is_cancelled() || lifetime.is_cancelled() {
+        return None;
+    }
+    Some(format!("[Document: attachment.txt] {relative}"))
+}
+
+#[cfg(not(feature = "channel-telegram-account"))]
+fn persist_channel_document(
+    _ctx: &ChannelRuntimeContext,
+    _attachment: zeroclaw_api::media::MediaAttachment,
+    _lifetime: &CancellationToken,
+    _cancel: &CancellationToken,
+    _authorized: impl FnOnce() -> bool,
+) -> Option<String> {
+    None
+}
+
 async fn process_channel_message_with_delivery_id_inner(
     ctx: Arc<ChannelRuntimeContext>,
     msg: zeroclaw_api::channel::ChannelMessage,
@@ -9974,8 +10060,9 @@ async fn process_channel_message_with_delivery_id_inner(
     delivery_message_id: String,
     inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
-    deferred_photo: Option<(
+    deferred_media: Option<(
         IngressReceipt,
+        zeroclaw_api::channel::DeferredMediaKind,
         tokio::sync::oneshot::Sender<CancellationToken>,
     )>,
 ) {
@@ -10006,7 +10093,7 @@ async fn process_channel_message_with_delivery_id_inner(
                 delivery_message_id,
                 inbound_content,
                 turn_lease,
-                deferred_photo,
+                deferred_media,
             )
             .await;
         }
@@ -11185,8 +11272,9 @@ async fn process_channel_message_body(
     delivery_message_id: String,
     inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
-    deferred_photo: Option<(
+    deferred_media: Option<(
         IngressReceipt,
+        zeroclaw_api::channel::DeferredMediaKind,
         tokio::sync::oneshot::Sender<CancellationToken>,
     )>,
 ) {
@@ -11592,14 +11680,23 @@ async fn process_channel_message_body(
             return;
         }
     };
-    if let Some((receipt, lifetime_tx)) = deferred_photo {
-        use zeroclaw_api::channel::DeferredMediaStatus;
-        if !active_model_provider
-            .capabilities_for_model(&route.model)
-            .vision
+    let mut document_reference = None;
+    if let Some((receipt, kind, lifetime_tx)) = deferred_media {
+        use zeroclaw_api::channel::{DeferredMediaKind, DeferredMediaStatus};
+        let capabilities = active_model_provider.capabilities_for_model(&route.model);
+        let eligible = match kind {
+            DeferredMediaKind::Photo => capabilities.vision,
+            DeferredMediaKind::Document => document_file_read_authorized(
+                ctx.as_ref(),
+                &msg,
+                capabilities.native_tool_calling,
+                &cancellation_token,
+            ),
+        };
+        if !eligible
             || cancellation_token.is_cancelled()
             || receipt.channel.inbound_media_status(&receipt.message).await
-                != DeferredMediaStatus::PhotoReady
+                != DeferredMediaStatus::Ready(kind)
         {
             return;
         }
@@ -11613,14 +11710,37 @@ async fn process_channel_message_body(
         if cancellation_token.is_cancelled()
             || lifetime.is_cancelled()
             || receipt.channel.inbound_media_status(&receipt.message).await
-                != DeferredMediaStatus::PhotoReady
-            || lifetime_tx.send(lifetime).is_err()
+                != DeferredMediaStatus::Ready(kind)
+            || lifetime_tx.send(lifetime.clone()).is_err()
         {
             return;
         }
-        msg.attachments.push(attachment);
-        let pipeline = media_pipeline::MediaPipeline::new(&ctx.media_pipeline, None, true);
-        msg.content = Box::pin(pipeline.process(&msg.content, &msg.attachments)).await;
+        match kind {
+            DeferredMediaKind::Photo => {
+                msg.attachments.push(attachment);
+                let pipeline = media_pipeline::MediaPipeline::new(&ctx.media_pipeline, None, true);
+                msg.content = Box::pin(pipeline.process(&msg.content, &msg.attachments)).await;
+            }
+            DeferredMediaKind::Document => {
+                let Some(reference) = persist_channel_document(
+                    ctx.as_ref(),
+                    attachment,
+                    &lifetime,
+                    &cancellation_token,
+                    || {
+                        document_file_read_authorized(
+                            ctx.as_ref(),
+                            &msg,
+                            capabilities.native_tool_calling,
+                            &cancellation_token,
+                        )
+                    },
+                ) else {
+                    return;
+                };
+                document_reference = Some(reference);
+            }
+        }
     }
     let history_user_content = msg.content.clone();
     // Autosave must not persist heavy/private inline `data:` image bytes into
@@ -11973,7 +12093,11 @@ async fn process_channel_message_body(
     // The exact enriched content, so the post-loop strip finds this turn's
     // row even when the loop appended user-role rows after it.
     let mut outgoing_user_turn_composed_content: Option<String> = None;
-    let preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref());
+    let mut preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref());
+    if let Some(reference) = document_reference {
+        preamble.push_str(&reference);
+        preamble.push_str("\n\n");
+    }
     if let Some(last_turn) = history.last_mut()
         && last_turn.role == "user"
     {

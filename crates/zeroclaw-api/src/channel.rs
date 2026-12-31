@@ -9,8 +9,13 @@ use crate::media::MediaAttachment;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeferredMediaStatus {
     None,
-    PhotoReady,
+    Ready(DeferredMediaKind),
     Blocked,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredMediaKind {
+    Photo,
+    Document,
 }
 
 /// Reserved `ChannelMessage.subject` prefix the git/forge channel uses to
