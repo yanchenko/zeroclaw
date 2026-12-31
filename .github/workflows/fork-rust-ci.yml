@@ -305,6 +305,10 @@ jobs:
               if 'crates/zeroclaw-channels/src/telegram_text.rs' in files:
                   profiles.add('telegram-text')
               if profile(('postgres',)): profiles.add('postgres')
+              # The native WA poll owner is opt-in, unlike default channels.
+              if (ref.startswith('upstream-prep/whatsapp-native-poll-readiness')
+                      and 'crates/zeroclaw-channels/src/whatsapp_web.rs' in files):
+                  profiles.add('whatsapp-poll')
           # The actual union branch has distinct generic orchestrator tests.
           # Keep the ordinary focused account filter, but select these two
           # receipt contracts only when their owning integration paths changed.
@@ -354,7 +358,7 @@ jobs:
           if 'sop' in profiles:
               pkgs.update(('zeroclaw-config', 'zeroclaw-gateway'))
               special.update(('zeroclaw-config', 'zeroclaw-gateway', 'zeroclaw-runtime', 'zeroclaw-sop'))
-          if profiles & {'voice', 'account', 'typing', 'telegram-bot', 'telegram-text', 'final-document'}:
+          if profiles & {'voice', 'account', 'typing', 'telegram-bot', 'telegram-text', 'final-document', 'whatsapp-poll'}:
               pkgs.add('zeroclaw-channels')
               special.add('zeroclaw-channels')
           if 'postgres' in profiles:
@@ -391,6 +395,8 @@ jobs:
                   tests.add(('zeroclaw-channels', 'lib', 'paced_channel::tests::native_poll'))
           if 'telegram-text' in profiles:
               tests.add(('zeroclaw-channels', 'lib', 'telegram_text::tests::'))
+          if 'whatsapp-poll' in profiles:
+              tests.add(('zeroclaw-channels', 'lib', 'whatsapp_web::tests::native_poll_'))
           if 'account-voice-note' in profiles:
               tests.update({
                   ('zeroclaw-channels', 'lib', 'ogg_opus::tests::'),
@@ -595,6 +601,7 @@ jobs:
               if has_profile account-voice-note; then enabled+=(channel-matrix); fi
               if has_profile typing-wechat; then add_feature channel-wechat; fi
               if has_profile typing-mattermost; then add_feature channel-mattermost; fi
+              if has_profile whatsapp-poll; then add_feature whatsapp-web; fi
             elif [[ "$pkg" == zeroclaw-memory ]] && has_profile postgres; then add_feature memory-postgres
             elif [[ "$pkg" == zeroclaw-telegram-account-native ]]; then
               add_feature native-projection
