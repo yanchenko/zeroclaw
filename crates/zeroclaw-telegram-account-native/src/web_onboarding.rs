@@ -1952,11 +1952,135 @@ mod tests {
         let status = fresh.status(&live.handle(), "shared-operator").await;
         assert!(status.chat_allowed && status.voice_allowed && status.voice_available);
         assert!(!status.voice_restart_required);
-        assert!(channel.begin_native_call_observation(epoch).await.is_ok());
+        let observed = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(
+            channel
+                .record_native_incoming_call(observed, 42, 7, -9)
+                .await
+                .unwrap()
+        );
+        assert!(
+            fresh
+                .review_incoming(&config, "other-operator")
+                .await
+                .is_err()
+        );
+        let old = fresh
+            .review_incoming(&config, "shared-operator")
+            .await
+            .unwrap()
+            .unwrap();
+        let current = fresh
+            .review_incoming(&config, "shared-operator")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(old, current);
+        assert!(
+            fresh
+                .decide_incoming(&config, "shared-operator", &old, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            channel
+                .take_native_incoming_call(epoch)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        fresh
+            .decide_incoming(&config, "shared-operator", &current, false)
+            .await
+            .unwrap();
+        assert!(
+            fresh
+                .decide_incoming(&config, "shared-operator", &current, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            channel
+                .take_native_incoming_call(epoch)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let observed = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(
+            channel
+                .record_native_incoming_call(observed, 42, 8, -10)
+                .await
+                .unwrap()
+        );
+        let withdrawn = fresh
+            .review_incoming(&config, "shared-operator")
+            .await
+            .unwrap()
+            .unwrap();
+        channel
+            .withdraw_native_incoming_call(epoch, 8, -10)
+            .await
+            .unwrap();
+        let observed = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(
+            channel
+                .record_native_incoming_call(observed, 42, 9, -11)
+                .await
+                .unwrap()
+        );
+        assert!(
+            fresh
+                .decide_incoming(&config, "shared-operator", &withdrawn, true)
+                .await
+                .is_err()
+        );
+        let exact = fresh
+            .review_incoming(&config, "shared-operator")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            fresh
+                .decide_incoming(&config, "other-operator", &exact, true)
+                .await
+                .is_err()
+        );
+        fresh
+            .decide_incoming(&config, "shared-operator", &exact, true)
+            .await
+            .unwrap();
+        assert!(
+            fresh
+                .decide_incoming(&config, "shared-operator", &exact, true)
+                .await
+                .is_err()
+        );
+        let lease = channel
+            .take_native_incoming_call(epoch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.unique_id(), -11);
+        assert!(
+            channel
+                .take_native_incoming_call(epoch)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // The selected profile can change independent of the Config revision.
         store("account-b").await;
         assert!(fresh.operator_current(&live.handle()).await);
+        assert!(lease.cancellation().is_cancelled());
+        assert!(
+            fresh
+                .review_incoming(&config, "shared-operator")
+                .await
+                .is_err()
+        );
         let status = fresh.status(&live.handle(), "shared-operator").await;
         assert!(status.chat_allowed && !status.voice_allowed && !status.voice_restart_required);
         assert!(channel.begin_native_call_observation(epoch).await.is_err());

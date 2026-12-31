@@ -542,6 +542,8 @@ mod tests {
                     )
                 } else if suffix == "voice-consent" {
                     Body::from(r#"{"allow_voice":true}"#)
+                } else if suffix == "incoming-decision" {
+                    Body::from(r#"{"offer_id":"fixture","accept":true}"#)
                 } else {
                     Body::from(r#"{"setup_id":"invalid-fixture"}"#)
                 }
@@ -704,5 +706,31 @@ mod tests {
             response.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-store"
         );
+        for suffix in ["incoming-review", "incoming-decision"] {
+            let refused = send(
+                &paired,
+                "127.0.0.1:1234",
+                "POST",
+                suffix,
+                true,
+                Some("http://untrusted.invalid"),
+            )
+            .await;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            let no_offer = send(
+                &paired,
+                "127.0.0.1:1234",
+                "POST",
+                suffix,
+                true,
+                Some("http://localhost:42617"),
+            )
+            .await;
+            assert_eq!(no_offer.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                no_offer.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+        }
     }
 }
