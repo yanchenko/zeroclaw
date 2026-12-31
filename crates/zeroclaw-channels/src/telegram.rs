@@ -7,8 +7,6 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use reqwest::multipart::{Form, Part};
 use std::collections::HashMap;
-#[cfg(test)]
-use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12316,6 +12314,7 @@ impl UpdateDisposition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
     use zeroclaw_config::schema::{Config, TelegramConfig};
     use zeroclaw_runtime::LiveConfigAuthority;
 
