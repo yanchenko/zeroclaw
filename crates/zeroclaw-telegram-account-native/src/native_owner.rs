@@ -8,7 +8,7 @@ use super::{
     },
     selective::{ProjectedInbound, capture_projected_message},
     send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
-    submission::{PreparedSend, StickerSetMeta},
+    submission::{PreparedSend, StickerLookup, StickerSearchMeta, StickerSetMeta},
     voice_call::{CallEvent, VoiceEngineFactory, VoiceTransport},
 };
 use anyhow::{Result, ensure};
@@ -28,7 +28,7 @@ use tdlib_native::{
         },
         types::{
             Chat, ChatAction, Data, File, Message, MessageProperties, Ok as TdOk, ReactionType,
-            StickerSet, User, UserFullInfo,
+            StickerSet, Stickers, User, UserFullInfo,
         },
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply, ProjectedUpdate},
@@ -299,6 +299,7 @@ impl NativeReaction {
 enum NativeSendStage {
     Properties(Pending<MessageProperties>),
     StickerSet(Pending<StickerSet>),
+    StickerSearch(Pending<Stickers>),
     Ready,
     Edit(Pending<Message>),
     Delete(Pending<TdOk>),
@@ -340,6 +341,14 @@ impl NativeSend {
                         .flatten();
                     self.submission
                         .accept_sticker_set(set)
+                        .then_some(NativeSendStage::Ready)
+                }
+                NativeSendStage::StickerSearch(pending) if reply.matches(&pending) => {
+                    let result = (reply.kind() == "stickers")
+                        .then(|| reply.project::<_, StickerSearchMeta>(&pending).ok())
+                        .flatten();
+                    self.submission
+                        .accept_sticker_search(result)
                         .then_some(NativeSendStage::Ready)
                 }
                 NativeSendStage::Edit(pending) if reply.matches(&pending) => {
@@ -406,7 +415,11 @@ impl NativeSend {
                         Some(NativeSendStage::Edit(_)) => self.submission.unknown(),
                         // A successful DeleteMessages commonly produces this
                         // update before its own exact Ok; await that reply.
-                        Some(NativeSendStage::Delete(_) | NativeSendStage::StickerSet(_))
+                        Some(
+                            NativeSendStage::Delete(_)
+                            | NativeSendStage::StickerSet(_)
+                            | NativeSendStage::StickerSearch(_),
+                        )
                         | None => {}
                     }
                 }
@@ -916,6 +929,7 @@ impl NativeOwner {
         match send.stage.take() {
             Some(NativeSendStage::Properties(pending)) => self.native.retire(pending),
             Some(NativeSendStage::StickerSet(pending)) => self.native.retire(pending),
+            Some(NativeSendStage::StickerSearch(pending)) => self.native.retire(pending),
             Some(NativeSendStage::Edit(pending)) => self.native.retire(pending),
             Some(NativeSendStage::Delete(pending)) => self.native.retire(pending),
             Some(NativeSendStage::Ready) | None => {}
@@ -1157,13 +1171,23 @@ impl NativeOwner {
                     if send.submission.cancelled_or_expired() {
                         self.begin_completion(send, true);
                     } else {
-                        match self.native.send(self.client, &request) {
-                            Ok(pending) => {
-                                send.stage = Some(NativeSendStage::StickerSet(pending));
+                        let stage = match request {
+                            StickerLookup::Named(request) => self
+                                .native
+                                .send(self.client, &request)
+                                .map(NativeSendStage::StickerSet),
+                            StickerLookup::Public(request) => self
+                                .native
+                                .send(self.client, &request)
+                                .map(NativeSendStage::StickerSearch),
+                        };
+                        match stage {
+                            Ok(stage) => {
+                                send.stage = Some(stage);
                                 self.send = Some(SendPhase::Native(Box::new(send)));
                             }
                             Err(_) => {
-                                send.submission.accept_sticker_set(None);
+                                send.submission.reject_sticker_lookup();
                                 self.begin_completion(send, false);
                             }
                         }

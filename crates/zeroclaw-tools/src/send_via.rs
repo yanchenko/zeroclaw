@@ -303,21 +303,28 @@ impl StagedFinalContent {
     }
 }
 
-fn has_final_reply_origin(kind: FinalReplyKind) -> bool {
+fn current_final_reply_origin(predicate: impl FnOnce(&FinalReplyOrigin) -> bool) -> bool {
     TURN_ROUTING
         .try_with(|handle| {
             handle.as_ref().is_some_and(|handle| {
                 let state = handle.lock().unwrap_or_else(|e| e.into_inner());
                 !state.closed
-                    && state
-                        .origin
-                        .as_ref()
-                        .is_some_and(|origin| origin.supports(kind))
                     && state.routes.is_empty()
                     && state.staged.is_none()
+                    && state.origin.as_ref().is_some_and(predicate)
             })
         })
         .unwrap_or(false)
+}
+
+fn has_final_reply_origin(kind: FinalReplyKind) -> bool {
+    current_final_reply_origin(|origin| origin.supports(kind))
+}
+
+fn has_final_sticker_search() -> bool {
+    current_final_reply_origin(|origin| {
+        origin.supports(FinalReplyKind::Sticker) && origin.channel.supports_final_sticker_search()
+    })
 }
 
 /// Routing needs a live reply consumer. A registered channel alone is not
@@ -424,14 +431,19 @@ fn project_final_attachment_description(schema: &mut serde_json::Value, eligible
 
 fn project_final_sticker(schema: &mut serde_json::Value) {
     if has_final_reply_origin(FinalReplyKind::Sticker) {
+        let search = has_final_sticker_search();
         schema["properties"]["sticker"] = json!({
             "type": "object",
-            "description": "Select one regular Telegram sticker from a known named set for the current final reply. Omit target, body and attachments; finish with exactly the associated emoji. Available only before any visible streaming draft.",
+            "description": if search {
+                "Select one regular Telegram sticker by associated emoji for the current final reply. Omit pack to search public sticker sets, or provide a known named set. Omit target, body and attachments; finish with exactly the associated emoji. Available only before any visible streaming draft."
+            } else {
+                "Select one regular Telegram sticker from a known named set for the current final reply. Omit target, body and attachments; finish with exactly the associated emoji. Available only before any visible streaming draft."
+            },
             "properties": {
                 "pack": {"type": "string", "description": "Telegram sticker set short name"},
                 "emoji": {"type": "string", "description": "Exact associated emoji"}
             },
-            "required": ["pack", "emoji"], "additionalProperties": false
+            "required": if search { json!(["emoji"]) } else { json!(["pack", "emoji"]) }, "additionalProperties": false
         });
     }
 }
@@ -853,6 +865,9 @@ impl SendViaTool {
 
     async fn stage_final_sticker(&self, selection: StickerSelection) -> Result<(), String> {
         let (handle, origin) = Self::claim_final_origin(FinalReplyKind::Sticker).await?;
+        if selection.pack().is_none() && !origin.channel.supports_final_sticker_search() {
+            return Err("This reply requires a named sticker pack".into());
+        }
         let security = Arc::clone(&self.security);
         let policy_origin = origin.clone();
         let policy_current: FinalStickerPolicy = Arc::new(move || {
@@ -1192,15 +1207,16 @@ impl Tool for SendViaTool {
         };
 
         if let Some(sticker) = args.get("sticker").filter(|value| !value.is_null()) {
-            let selection = sticker
-                .as_object()
-                .filter(|fields| fields.len() == 2)
-                .and_then(|fields| {
-                    StickerSelection::new(
-                        fields.get("pack")?.as_str()?,
-                        fields.get("emoji")?.as_str()?,
-                    )
-                });
+            let selection = sticker.as_object().and_then(|fields| {
+                let emoji = fields.get("emoji")?.as_str()?;
+                match fields.get("pack") {
+                    Some(pack) if fields.len() == 2 => StickerSelection::new(pack.as_str()?, emoji),
+                    None if fields.len() == 1 && has_final_sticker_search() => {
+                        StickerSelection::search(emoji)
+                    }
+                    _ => None,
+                }
+            });
             let staged = match selection {
                 Some(selection)
                     if target.is_none()
@@ -1213,7 +1229,10 @@ impl Tool for SendViaTool {
                     let emoji = selection.emoji().to_owned();
                     self.stage_final_sticker(selection).await.map(|()| emoji)
                 }
-                _ => Err("Select only a named pack and associated emoji for this reply".into()),
+                _ => Err(
+                    "Select an associated emoji and a named pack where required for this reply"
+                        .into(),
+                ),
             };
             return Ok(match staged {
                 Ok(emoji) => ToolResult {

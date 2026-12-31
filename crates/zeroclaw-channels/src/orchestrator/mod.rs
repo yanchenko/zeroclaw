@@ -56849,6 +56849,7 @@ api_key = "other-key"
         finals: tokio::sync::Mutex<Vec<SendMessage>>,
         stickers: tokio::sync::Mutex<Vec<zeroclaw_api::channel::StickerSelection>>,
         supports_stickers: bool,
+        supports_sticker_search: bool,
         drafts: bool,
         non_individual: bool,
     }
@@ -56923,6 +56924,9 @@ api_key = "other-key"
             } else {
                 Blocked
             }
+        }
+        fn supports_final_sticker_search(&self) -> bool {
+            self.supports_sticker_search
         }
         async fn final_reply_sticker_readiness(
             &self,
@@ -57028,18 +57032,39 @@ api_key = "other-key"
             }
             if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 if self.mode.starts_with("sticker_") {
-                    let exposed = request.tools.unwrap_or(&[]).iter().any(|tool| {
-                        tool.name == "send_via"
-                            && tool.parameters["properties"]["sticker"].is_object()
-                    });
-                    assert_eq!(exposed, self.mode != "sticker_draft", "{}", self.mode);
+                    let sticker_schema = request
+                        .tools
+                        .unwrap_or(&[])
+                        .iter()
+                        .find(|tool| tool.name == "send_via")
+                        .and_then(|tool| tool.parameters["properties"].get("sticker"));
+                    assert_eq!(
+                        sticker_schema.is_some_and(|schema| schema.is_object()),
+                        self.mode != "sticker_draft",
+                        "{}",
+                        self.mode
+                    );
+                    if let Some(schema) = sticker_schema {
+                        assert_eq!(
+                            schema["required"],
+                            if self.mode == "sticker_search_success" {
+                                serde_json::json!(["emoji"])
+                            } else {
+                                serde_json::json!(["pack", "emoji"])
+                            },
+                            "{}",
+                            self.mode
+                        );
+                    }
                 }
                 return Ok(zeroclaw_providers::ChatResponse {
                     text: None,
                     tool_calls: vec![zeroclaw_providers::ToolCall {
                         id: "stage-file".into(),
                         name: "send_via".into(),
-                        arguments: if self.mode.starts_with("sticker_") {
+                        arguments: if self.mode.starts_with("sticker_search_") {
+                            r#"{"sticker":{"emoji":"🐱"}}"#
+                        } else if self.mode.starts_with("sticker_") {
                             r#"{"sticker":{"pack":"TestPack","emoji":"👍"}}"#
                         } else {
                             r#"{"target":"mail","attachments":["file.txt"]}"#
@@ -57075,7 +57100,10 @@ api_key = "other-key"
                     match self.mode {
                         "quiet" | "sticker_quiet" => "NO_REPLY",
                         "sticker_success" | "sticker_revoke" | "sticker_cancel" => "👍",
-                        "sticker_prose" | "sticker_draft" => "ordinary prose",
+                        "sticker_search_success" => "🐱",
+                        "sticker_prose" | "sticker_draft" | "sticker_search_blocked" => {
+                            "ordinary prose"
+                        }
                         _ => "final document reply",
                     }
                     .into(),
@@ -57108,6 +57136,8 @@ api_key = "other-key"
                 "sticker_quiet",
                 "sticker_prose",
                 "sticker_draft",
+                "sticker_search_success",
+                "sticker_search_blocked",
             ] {
                 let workspace = tempfile::tempdir().unwrap();
                 let bytes = b"fixture attachment";
@@ -57116,6 +57146,7 @@ api_key = "other-key"
                     drafts: matches!(mode, "draft" | "sticker_draft"),
                     non_individual: mode == "non_individual" || mode.starts_with("sticker_"),
                     supports_stickers: mode.starts_with("sticker_"),
+                    supports_sticker_search: mode == "sticker_search_success",
                     ..Default::default()
                 });
                 let channel: Arc<dyn Channel> = fixture.clone();
@@ -57207,22 +57238,25 @@ api_key = "other-key"
                 if mode.starts_with("sticker_") {
                     assert_eq!(
                         provider.staged.load(Ordering::SeqCst),
-                        mode != "sticker_draft",
+                        !matches!(mode, "sticker_draft" | "sticker_search_blocked"),
                         "{mode}"
                     );
                     let stickers = fixture.stickers.lock().await;
-                    if mode == "sticker_success" {
-                        assert_eq!(
-                            stickers.as_slice(),
-                            &[
-                                zeroclaw_api::channel::StickerSelection::new("TestPack", "👍")
-                                    .unwrap()
-                            ]
-                        );
+                    if matches!(mode, "sticker_success" | "sticker_search_success") {
+                        let selection = if mode == "sticker_search_success" {
+                            zeroclaw_api::channel::StickerSelection::search("🐱")
+                        } else {
+                            zeroclaw_api::channel::StickerSelection::new("TestPack", "👍")
+                        }
+                        .unwrap();
+                        assert_eq!(stickers.as_slice(), &[selection]);
                         assert!(finals.is_empty());
                     } else {
                         assert!(stickers.is_empty(), "{mode}");
-                        if matches!(mode, "sticker_prose" | "sticker_draft") {
+                        if matches!(
+                            mode,
+                            "sticker_prose" | "sticker_draft" | "sticker_search_blocked"
+                        ) {
                             assert_eq!(finals.len(), 1);
                             assert_eq!(finals[0].content, "ordinary prose");
                         } else {

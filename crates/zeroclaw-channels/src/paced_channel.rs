@@ -477,6 +477,10 @@ impl Channel for PacedChannel {
             .await
     }
 
+    fn supports_final_sticker_search(&self) -> bool {
+        self.inner.supports_final_sticker_search()
+    }
+
     async fn final_reply_sticker_readiness(
         &self,
         recipient: &str,
