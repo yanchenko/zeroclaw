@@ -333,6 +333,20 @@ impl AuthProfilesStore {
         Ok(persisted.profiles.into_keys().collect())
     }
 
+    pub async fn list_oauth_profile_ids(&self) -> Result<Vec<String>> {
+        let _lock = self.acquire_lock().await?;
+        let persisted = self.read_persisted_snapshot().await?;
+        Ok(persisted
+            .profiles
+            .into_iter()
+            .filter_map(|(id, profile)| {
+                (profile.kind == "oauth"
+                    && id == profile_id(&profile.model_provider, &profile.profile_name))
+                .then_some(id)
+            })
+            .collect())
+    }
+
     pub async fn upsert_profile(&self, mut profile: AuthProfile, set_active: bool) -> Result<()> {
         let _lock = self.acquire_lock().await?;
         let mut data = self.load_locked().await?;

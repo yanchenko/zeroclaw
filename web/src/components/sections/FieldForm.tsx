@@ -204,9 +204,7 @@ function rendererFor(
     case "float":
       return "number";
     case "enum":
-      return entry.enum_variants && entry.enum_variants.length > 0
-        ? "select"
-        : "text";
+      return entry.enum_variants !== undefined ? "select" : "text";
     case "alias-ref":
       return "alias-ref";
     default:
@@ -2208,6 +2206,7 @@ function FieldRow({
             value={value}
             onChange={onChange}
             aria-label={fieldShortLabel(entry)}
+            placeholder={value || undefined}
             options={[
               { value: "", label: "—" },
               ...(entry.enum_variants ?? []).map((v) => ({

@@ -989,14 +989,14 @@ define_speech_to_speech_providers! {
     }),
     (gpt_live, GptLive, GptLiveSpeechProviderConfig,
         "providers.speech_to_speech.gpt_live", {
-            /// Explicit native authentication profile identifier (not a token).
+            /// Account used for voice calls.
             #[serde(default)]
             #[credential_class = "external_auth_store"]
             pub auth_profile: Option<String>,
     }),
     (grok_live, GrokLive, GrokLiveSpeechProviderConfig,
         "providers.speech_to_speech.grok_live", {
-            /// Explicit native authentication profile identifier (not a token).
+            /// Account used for voice calls.
             #[serde(default)]
             #[credential_class = "external_auth_store"]
             pub auth_profile: Option<String>,

@@ -205,10 +205,10 @@ pub struct ListEntry {
     /// when this is `true`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_env_overridden: bool,
-    /// Variants for `enum`-kind fields — non-empty means the frontend should
-    /// render a `<select>` with these options. Empty for non-enum fields.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub enum_variants: Vec<String>,
+    /// Selectable values for enum fields, including an empty set when no
+    /// values are currently available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enum_variants: Option<Vec<String>>,
     /// Onboard section name derived from the path's first segment via
     /// `Section::from_path`. `None` for paths that aren't part of any wizard
     /// section. The dashboard groups list entries by this for per-section
@@ -2229,7 +2229,7 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
     // sqlite, etc. Keeps the form scoped to relevant inputs only.
     let excluded = field_visibility::excluded_paths(&config, prefix.unwrap_or(""));
 
-    let entries: Vec<ListEntry> = config
+    let mut entries: Vec<ListEntry> = config
         .prop_fields()
         .into_iter()
         .filter(|info| match prefix {
@@ -2246,7 +2246,10 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
                 Some(serde_json::Value::String(info.display_value.clone()))
             };
             let section = section_for_path(&info.name).map(|s| s.as_str());
-            let enum_variants = info.enum_variants.map(|f| f()).unwrap_or_default();
+            let enum_variants = info
+                .enum_variants
+                .map(|f| f())
+                .filter(|values| !values.is_empty());
             let is_env_overridden = config.prop_is_env_overridden(&info.name);
             ListEntry {
                 path: info.name,
@@ -2264,6 +2267,44 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
             }
         })
         .collect();
+
+    let auth_provider = |path: &str| match path
+        .strip_prefix("providers.speech_to_speech.")
+        .map(|rest| rest.split('.').collect::<Vec<_>>())
+        .as_deref()
+    {
+        Some(["gpt_live", _, "auth_profile"]) => Some("openai-codex:"),
+        Some(["grok_live", _, "auth_profile"]) => Some("xai:"),
+        _ => None,
+    };
+    if entries
+        .iter()
+        .any(|entry| auth_provider(&entry.path).is_some())
+    {
+        let profiles = zeroclaw_providers::auth::AuthService::from_config(&config)
+            .list_oauth_profile_ids()
+            .await
+            .unwrap_or_default();
+        for entry in &mut entries {
+            if let Some(provider) = auth_provider(&entry.path) {
+                entry.kind = "enum";
+                entry.enum_variants = Some(
+                    profiles
+                        .iter()
+                        .filter(|id| {
+                            id.strip_prefix(provider).is_some_and(|name| {
+                                !name.is_empty()
+                                    && name.len() <= 128
+                                    && !name.contains(':')
+                                    && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+                            })
+                        })
+                        .cloned()
+                        .collect(),
+                );
+            }
+        }
+    }
 
     let drifted = compute_drift(&config).await;
     axum::Json(ListResponse { entries, drifted }).into_response()
@@ -9021,7 +9062,7 @@ mod tests {
             populated: true,
             is_secret: true,
             is_env_overridden: false,
-            enum_variants: vec![],
+            enum_variants: None,
             section: Some("providers.models"),
             tab: "",
             multiline: false,
@@ -9036,6 +9077,81 @@ mod tests {
         // is_secret marker must be present so the dashboard can render it as locked.
         assert_eq!(obj.get("is_secret"), Some(&serde_json::Value::Bool(true)));
         assert_eq!(obj.get("populated"), Some(&serde_json::Value::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn speech_auth_options_list_only_connected_oauth_profiles_for_each_provider() {
+        use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config
+            .providers
+            .speech_to_speech
+            .gpt_live
+            .insert("call".into(), Default::default());
+        config
+            .providers
+            .speech_to_speech
+            .grok_live
+            .insert("call".into(), Default::default());
+        let auth = AuthService::from_config(&config);
+        let state = test_state(config);
+        let list = || {
+            handle_list(
+                State(state.clone()),
+                Query(ListQuery {
+                    prefix: Some("providers.speech_to_speech".into()),
+                }),
+            )
+        };
+        let assert_options =
+            |json: &serde_json::Value, family: &str, options: serde_json::Value| {
+                let path = format!("providers.speech_to_speech.{family}.call.auth_profile");
+                let entry = json["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry["path"] == path)
+                    .unwrap();
+                assert_eq!(entry["kind"], "enum");
+                assert_eq!(entry["enum_variants"], options);
+            };
+        let (status, json) = response_json(list().await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_options(&json, "gpt_live", serde_json::json!([]));
+        assert_options(&json, "grok_live", serde_json::json!([]));
+
+        let tokens = TokenSet {
+            access_token: "test-oauth-secret".into(),
+            refresh_token: None,
+            id_token: None,
+            expires_at: None,
+            token_type: None,
+            scope: None,
+            dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+        };
+        auth.store_openai_tokens("personal", tokens.clone(), None, false)
+            .await
+            .unwrap();
+        auth.store_xai_tokens("voice", tokens, None, false)
+            .await
+            .unwrap();
+        auth.store_model_provider_token("xai", "api", "test-api-secret", Default::default(), false)
+            .await
+            .unwrap();
+        let (status, json) = response_json(list().await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_options(
+            &json,
+            "gpt_live",
+            serde_json::json!(["openai-codex:personal"]),
+        );
+        assert_options(&json, "grok_live", serde_json::json!(["xai:voice"]));
+        assert!(!json.to_string().contains("test-oauth-secret"));
+        assert!(!json.to_string().contains("test-api-secret"));
     }
 
     #[tokio::test]
