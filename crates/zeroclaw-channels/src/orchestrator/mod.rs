@@ -12806,21 +12806,29 @@ async fn process_channel_message_body(
         return;
     }
 
-    let use_draft_streaming = target_channel
-        .as_ref()
-        .is_some_and(|ch| ch.supports_draft_updates());
+    let sender_voice = sender_prefers_voice(&ctx, &msg);
+    let draft_request =
+        SendMessage::reply_to(&msg, zeroclaw_runtime::agent::loop_::DRAFT_PLACEHOLDER)
+            .with_cancellation(cancellation_token.clone());
+    let use_draft_streaming = if let Some(channel) = target_channel.as_ref() {
+        let readiness_request = if sender_voice == Some(true) && channel.draft_requires_text_only()
+        {
+            draft_request.clone().force_voice()
+        } else {
+            draft_request.clone()
+        };
+        (!channel.draft_previews_require_unhooked_outbound()
+            || !ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty()))
+            && channel.draft_update_readiness(&readiness_request).await
+                == zeroclaw_api::channel::ConversationCapabilityReadiness::Available
+    } else {
+        false
+    };
 
     ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"has_target_channel": target_channel.is_some(), "use_draft_streaming": use_draft_streaming})), "Streaming decision");
 
-    // Partial mode: delta channel for draft updates (progress + text).
-    let (delta_tx, delta_rx) = if use_draft_streaming {
-        let (tx, rx) = tokio::sync::mpsc::channel::<zeroclaw_runtime::agent::loop_::DraftEvent>(64);
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
-
     // Partial mode: send an initial draft message for progressive editing.
+    let mut invisible_text_only_draft = false;
     let draft_message_id = if use_draft_streaming {
         if let Some(channel) = target_channel.as_ref() {
             if matrix_single_message_streaming
@@ -12828,14 +12836,14 @@ async fn process_channel_message_body(
             {
                 stop_matrix_single_message_typing_scope(scope).await;
             }
-            match channel
-                .send_draft(&SendMessage::reply_to(
-                    &msg,
-                    zeroclaw_runtime::agent::loop_::DRAFT_PLACEHOLDER,
-                ))
-                .await
-            {
-                Ok(id) => id,
+            match channel.send_draft(&draft_request).await {
+                Ok(id) => {
+                    // Receipt-bound text-only transports return None only
+                    // when no visible draft was created and ordinary final
+                    // delivery is still allowed. Ambiguous failure is Err.
+                    invisible_text_only_draft = id.is_none() && channel.draft_requires_text_only();
+                    id
+                }
                 Err(e) => {
                     ::zeroclaw_log::record!(
                         DEBUG,
@@ -12853,6 +12861,16 @@ async fn process_channel_message_body(
         None
     };
 
+    let use_draft_streaming = use_draft_streaming && !invisible_text_only_draft;
+    // A proven invisible initial draft restores ordinary final-only streaming
+    // and typing. Existing adapters keep their prior static draft behavior.
+    let (delta_tx, delta_rx) = if use_draft_streaming {
+        let (tx, rx) = tokio::sync::mpsc::channel::<zeroclaw_runtime::agent::loop_::DraftEvent>(64);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+
     // Spawn the appropriate handler for the delta channel.
     // Multi-message channels use the text accumulated by the draft updater to
     // finalize the same cumulative stream they used for paragraph offsets.
@@ -12861,11 +12879,9 @@ async fn process_channel_message_body(
     // Fresh per-turn routing handle, scoped into TURN_ROUTING for the duration of
     // the tool-call loop below. Allocating per turn (rather than clearing a shared
     // handle) keeps concurrent same-agent turns from reading each other's routes.
-    let sender_voice = sender_prefers_voice(&ctx, &msg);
     let routing_state = if let Some(channel) = target_channel.as_ref()
         && channel.requires_individual_ingress()
         && !use_draft_streaming
-        && !channel.supports_draft_updates()
         && !ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
         && sender_voice != Some(true)
         && !msg.id.is_empty()
@@ -12921,6 +12937,12 @@ async fn process_channel_message_body(
                     .any(|excluded| excluded.trim().eq_ignore_ascii_case("send_via"))
             },
         ))
+    } else if draft_message_id.is_some()
+        && target_channel
+            .as_ref()
+            .is_some_and(|ch| ch.draft_requires_text_only())
+    {
+        tools::TurnRoutingState::with_text_only_draft(channel_composite.clone())
     } else {
         tools::TurnRoutingState::default()
     };
@@ -13021,9 +13043,10 @@ async fn process_channel_message_body(
     // Preserve the existing typing task placement and lifecycle for all other
     // modes. Matrix single-message has already completed its short typing
     // scope before its first visible draft delivery.
-    let is_partial_draft = target_channel
-        .as_ref()
-        .is_some_and(|ch| ch.supports_draft_updates() && !ch.supports_multi_message_streaming())
+    let is_partial_draft = (use_draft_streaming
+        && target_channel
+            .as_ref()
+            .is_some_and(|ch| !ch.supports_multi_message_streaming()))
         || matrix_single_message_streaming;
     let typing_controller = if is_partial_draft {
         None
@@ -14111,7 +14134,11 @@ async fn process_channel_message_body(
                 } else if let Some(ref draft_id) = draft_message_id {
                     // Same-channel voice delivery transfers any prepared audio
                     // before releasing draft ownership.
-                    if force_voice_override && !channel.supports_voice_draft_finalization() {
+                    if force_voice_override && channel.draft_requires_text_only() {
+                        Err(anyhow::Error::msg(
+                            "this draft can only be finalized as text",
+                        ))
+                    } else if force_voice_override && !channel.supports_voice_draft_finalization() {
                         // Preserve the legacy path for adapters without prepared
                         // voice support; optional preview cleanup is best-effort.
                         let _ = channel.cancel_draft(&delivery_recipient, draft_id).await;
