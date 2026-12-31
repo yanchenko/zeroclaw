@@ -1903,6 +1903,17 @@ mod tests {
         use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
 
         let (_dir, mut config) = fixture();
+        // The actual named voice factory validates its owning main agent route.
+        config.agents.get_mut("agent").unwrap().model_provider =
+            zeroclaw_config::providers::ModelProviderRef::new("openai.fixture");
+        config
+            .providers
+            .models
+            .openai
+            .entry("fixture".into())
+            .or_default()
+            .base
+            .model = Some("fixture-model".into());
         let reference = SpeechToSpeechProviderRef::new("gpt_live.fixture");
         config
             .channels
