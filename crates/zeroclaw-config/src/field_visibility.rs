@@ -1,6 +1,8 @@
 //! Per-section field visibility helpers.
 
+use crate::providers::GptLiveSpeechProviderConfig;
 use crate::schema::Config;
+use crate::traits::{PropFieldInfo, PropKind};
 
 pub fn memory_backend_excludes(backend: &str) -> Vec<&'static str> {
     let mut out = Vec::new();
@@ -34,6 +36,32 @@ pub fn excluded_paths(cfg: &Config, prefix: &str) -> Vec<String> {
     }
 
     Vec::new()
+}
+
+/// Use the subscription model and voice catalog for named GPT Live profiles.
+pub fn describe_named_speech_field(mut field: PropFieldInfo) -> PropFieldInfo {
+    let Some((_, leaf)) = field
+        .name
+        .strip_prefix("providers.speech_to_speech.gpt_live.")
+        .and_then(|rest| rest.split_once('.'))
+    else {
+        return field;
+    };
+    let variants: Option<fn() -> Vec<String>> = match leaf {
+        "model" => Some(|| vec![GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()]),
+        "voice" => Some(|| {
+            GptLiveSpeechProviderConfig::SUBSCRIPTION_VOICES
+                .iter()
+                .map(|voice| (*voice).into())
+                .collect()
+        }),
+        _ => None,
+    };
+    if let Some(variants) = variants {
+        field.kind = PropKind::Enum;
+        field.enum_variants = Some(variants);
+    }
+    field
 }
 
 /// Test whether `path` is one of the excluded entries returned from

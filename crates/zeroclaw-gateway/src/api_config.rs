@@ -324,6 +324,7 @@ fn lookup_prop_field(
         .prop_fields()
         .into_iter()
         .find(|info| info.name == path)
+        .map(field_visibility::describe_named_speech_field)
         .or_else(|| {
             zeroclaw_config::schema::Config::prop_is_secret(path).then(|| {
                 zeroclaw_config::traits::PropFieldInfo {
@@ -2237,6 +2238,7 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
             None => true,
         })
         .filter(|info| !field_visibility::is_excluded(&info.name, &excluded))
+        .map(field_visibility::describe_named_speech_field)
         .map(|info| {
             let populated = info.display_value != zeroclaw_config::traits::UNSET_DISPLAY;
             let is_sensitive = info.is_secret || info.derived_from_secret;
@@ -8994,6 +8996,53 @@ mod tests {
         assert!(!obj.contains_key("length"));
         assert!(!obj.contains_key("hash"));
         assert!(!obj.contains_key("masked"));
+    }
+
+    #[tokio::test]
+    async fn named_gpt_live_settings_expose_the_subscription_catalog() {
+        use zeroclaw_config::providers::GptLiveSpeechProviderConfig;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config
+            .providers
+            .speech_to_speech
+            .gpt_live
+            .insert("call".into(), Default::default());
+        let state = test_state(config);
+        let prefix = "providers.speech_to_speech.gpt_live.call";
+        let (status, json) = response_json(
+            handle_list(
+                State(state),
+                Query(ListQuery {
+                    prefix: Some(prefix.into()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for (leaf, expected) in [
+            (
+                "model",
+                serde_json::json!([GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL]),
+            ),
+            (
+                "voice",
+                serde_json::json!(GptLiveSpeechProviderConfig::SUBSCRIPTION_VOICES),
+            ),
+        ] {
+            let path = format!("{prefix}.{leaf}");
+            let entry = json["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["path"] == path)
+                .unwrap();
+            assert_eq!(entry["kind"], "enum");
+            assert_eq!(entry["enum_variants"], expected);
+            assert_eq!(entry["populated"], false);
+        }
     }
 
     #[test]
