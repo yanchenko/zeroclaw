@@ -350,6 +350,34 @@ impl Vault {
         self.write_protected(record)
     }
 
+    /// The paired enrollment controller calls this only after explicit
+    /// saved-credential repair and reverified identity. The provider
+    /// selection can change, but not identity, credentials or grants.
+    #[cfg(feature = "web-onboarding")]
+    pub(super) fn rebind_voice_provider_after_repair(&self, record: &VaultRecord) -> Result<()> {
+        let old = self.read()?;
+        let mut expected = old.scope.clone();
+        expected
+            .voice_provider
+            .clone_from(&record.scope.voice_provider);
+        ensure!(
+            expected == record.scope
+                && old.scope.voice_provider != record.scope.voice_provider
+                && old.backend == record.backend
+                && old.api_hash == record.api_hash
+                && old.database_key == record.database_key
+                && !record.chat_allowed
+                && record.grant_nonce.is_none()
+                && record.voice_grant.is_none()
+                && !self.remembered(&old)
+                && self.remembered_voice(&old).is_none(),
+            "Telegram protected scope changed"
+        );
+        clear_grant_marker(&self.root)?;
+        clear_voice_grant_marker(&self.root)?;
+        self.write_protected(record)
+    }
+
     fn write_protected(&self, record: &VaultRecord) -> Result<()> {
         ensure!(self.scope_matches(record), "Telegram vault scope mismatch");
         let bytes = Zeroizing::new(

@@ -346,6 +346,35 @@ fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
     })
 }
 
+/// Read the exact saved identity and retire both old grants before native
+/// repair. The selected supported provider is a new declaration, not an old
+/// Voice grant. Its protected scope is only changed after fresh confirmation.
+fn saved_repair_record(
+    plan: &SetupPlan,
+    form: &BeginEnrollment,
+    existing: AccountEnrollment,
+) -> Result<VaultRecord> {
+    let state = private_dir(&plan.state, false)?;
+    let vault = Vault::open(&plan.config_dir, &state, &form.alias)?;
+    let old = vault.read()?;
+    ensure!(
+        old.scope.enrollment() == existing
+            && old.scope.alias == form.alias
+            && old.scope.agent == form.agent
+            && old.scope.operator == form.operator
+            && old.scope.api_id == form.api_id
+            && old.scope.state_directory == state
+            && old.scope.native_library == plan.library
+            && old.scope.native_digest == plan.digest,
+        "Telegram managed repair scope mismatch"
+    );
+    let chat = revoke_remembered(&plan.config_dir, &old.scope);
+    let voice = revoke_remembered_voice(&plan.config_dir, &old.scope);
+    chat?;
+    voice?;
+    Ok(old)
+}
+
 impl SetupPlan {
     fn same_binding(&self, current: &Self) -> bool {
         self.preview.alias == current.preview.alias
@@ -715,27 +744,9 @@ impl WebAccountController {
                     form.existing_database_key.is_none() && form.api_hash.is_empty(),
                     "Telegram managed repair uses stored credentials"
                 );
-                let state = private_dir(&plan.state, false)?;
-                let vault = Vault::open(config_dir(config)?, &state, &form.alias)?;
-                let old = vault.read()?;
-                ensure!(
-                    old.scope.enrollment() == existing
-                        && old.scope.alias == form.alias
-                        && old.scope.agent == form.agent
-                        && old.scope.operator == form.operator
-                        && old.scope.api_id == form.api_id
-                        && old.scope.state_directory == state
-                        && old.scope.native_library == plan.library
-                        && old.scope.native_digest == plan.digest
-                        && old.scope.voice_provider == plan.voice_provider,
-                    "Telegram managed repair scope mismatch"
-                );
-                let chat = revoke_remembered(config_dir(config)?, &old.scope);
-                let voice = revoke_remembered_voice(config_dir(config)?, &old.scope);
-                chat?;
-                voice?;
+                let old = saved_repair_record(&plan, &form, existing)?;
                 (
-                    state,
+                    old.scope.state_directory.clone(),
                     Zeroizing::new(old.database_key.clone()),
                     existing.account_generation,
                     Zeroizing::new(old.api_hash.clone()),
@@ -1035,13 +1046,19 @@ impl WebAccountController {
             &record.scope.state_directory,
             &record.scope.alias,
         )?;
-        // Existing credentials may be repaired only for the exact reverified
-        // scope. The new Chat marker requires a fresh explicit decision.
-        if vault.record_exists()? {
+        // Only explicit saved-credential repair may change the selected
+        // provider, after the exact enrolled identity is reverified. No
+        // positive grant crosses this protected scope change.
+        if vault.record_exists()? && vault.read()?.scope != record.scope {
             ensure!(
-                vault.read()?.scope == record.scope,
+                draft.plan.preview.saved_credentials
+                    && draft.plan.existing == Some(record.scope.enrollment())
+                    && draft.candidate.as_ref().is_some_and(|candidate| {
+                        candidate.enrollment() == record.scope.enrollment()
+                    }),
                 "Telegram protected scope changed"
             );
+            vault.rebind_voice_provider_after_repair(record)?;
         }
         clear_voice_grant_marker(&record.scope.state_directory)?;
         record.voice_grant = None;
