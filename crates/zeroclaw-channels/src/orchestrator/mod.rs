@@ -1631,6 +1631,21 @@ async fn route_inbound_slot(
             }
             return;
         };
+        if is_telegram_account_namespace(&turn.msg.channel) {
+            let Some(receipt) = &turn.ingress_receipt else {
+                return;
+            };
+            if !matches!(
+                receipt
+                    .channel
+                    .inbound_authority_current(&receipt.message)
+                    .await,
+                Ok(true)
+            ) {
+                receipt.control_returned("authority_revoked").await;
+                return;
+            }
+        }
         run_inbound_message_hook(&ctx, turn.msg).await
     };
     let Some(hooked) = hooked else {
@@ -2125,7 +2140,8 @@ fn scope_override_key(
 }
 
 fn followup_thread_id(msg: &zeroclaw_api::channel::ChannelMessage) -> Option<String> {
-    if is_matrix_channel_name(&msg.channel) {
+    // Private account replies use the admitted receipt, never a synthetic thread.
+    if is_matrix_channel_name(&msg.channel) || is_telegram_account_namespace(&msg.channel) {
         msg.thread_ts.clone()
     } else {
         msg.thread_ts.clone().or_else(|| Some(msg.id.clone()))
@@ -9581,6 +9597,81 @@ impl Channel for ApprovalTypingChannel {
     }
 }
 
+const TELEGRAM_ACCOUNT_KIND: &str = "telegram_account";
+
+/// Reserve the exact namespace as well as malformed qualified forms; neither
+/// may fall back to a bare channel or another adapter. No listener is registered
+/// by this check.
+fn is_telegram_account_namespace(kind: &str) -> bool {
+    kind == TELEGRAM_ACCOUNT_KIND
+        || kind.starts_with("telegram_account:")
+        || kind.starts_with("telegram_account.")
+}
+
+/// Initial private-account surface is plain text only. Control messages are
+/// not offered to the existing early SOP/stop handlers for this route.
+fn telegram_account_plain_message(msg: &ChannelMessage) -> bool {
+    if msg.channel != TELEGRAM_ACCOUNT_KIND
+        || msg.channel_alias.as_deref().is_none_or(|a| a.is_empty())
+        || msg.id.is_empty()
+        || msg.sender.is_empty()
+        || msg.reply_target.is_empty()
+        || msg
+            .platform_sender_id
+            .as_deref()
+            .is_none_or(|id| id.is_empty())
+        || msg.thread_ts.is_some()
+        || msg.interruption_scope_id.is_some()
+        || !msg.attachments.is_empty()
+        || msg.subject.is_some()
+        || msg.internal_sop_event.is_some()
+        || msg.passive_context
+        || msg.explicitly_addressed
+        || msg.conversation_scope != zeroclaw_api::channel::ChannelConversationScope::Sender
+        || !msg.references.is_empty()
+        || !msg.merged_message_ids.is_empty()
+        || msg.voice_origin
+        || msg.content.trim().is_empty()
+        || msg.content.len() > 16 * 1024
+        || msg.content.trim_start().starts_with('/')
+    {
+        return false;
+    }
+    // Gate-answer text is also outside the initial ordinary-text capability.
+    let mut words = msg.content.split_whitespace();
+    !matches!(
+        (words.next(), words.next(), words.next()),
+        (Some(choice), Some(_), None)
+            if zeroclaw_api::channel::GateChoiceKind::from_id(choice)
+                .is_some_and(|kind| !kind.collects_text())
+    )
+}
+
+/// A trusted receipt identity cannot be reassigned by a modifying hook.
+/// Content-only modification is permitted under the same bounded plain-text
+/// constraints; accepted content is still untrusted as runtime input.
+#[derive(PartialEq, Eq)]
+struct TelegramAccountEnvelope {
+    id: String,
+    sender: String,
+    platform_sender_id: Option<String>,
+    reply_target: String,
+    alias: Option<String>,
+    timestamp: u64,
+}
+impl TelegramAccountEnvelope {
+    fn capture(msg: &ChannelMessage) -> Self {
+        Self {
+            id: msg.id.clone(),
+            sender: msg.sender.clone(),
+            platform_sender_id: msg.platform_sender_id.clone(),
+            reply_target: msg.reply_target.clone(),
+            alias: msg.channel_alias.clone(),
+            timestamp: msg.timestamp,
+        }
+    }
+}
+
 /// Run the modifying `on_message_received` hook and return the message the
 /// rest of the pipeline must use, or `None` when a hook cancelled it.
 ///
@@ -9595,6 +9686,8 @@ async fn run_inbound_message_hook(
         return Some(msg);
     };
 
+    let private = is_telegram_account_namespace(&msg.channel);
+    let envelope = private.then(|| TelegramAccountEnvelope::capture(&msg));
     match hooks.run_on_message_received(msg).await {
         zeroclaw_runtime::hooks::HookResult::Cancel(reason) => {
             ::zeroclaw_log::record!(
@@ -9605,7 +9698,18 @@ async fn run_inbound_message_hook(
             );
             None
         }
-        zeroclaw_runtime::hooks::HookResult::Continue(modified) => Some(modified),
+        zeroclaw_runtime::hooks::HookResult::Continue(modified) => {
+            if let Some(original) = envelope {
+                if !telegram_account_plain_message(&modified)
+                    || TelegramAccountEnvelope::capture(&modified) != original
+                {
+                    return None;
+                }
+            } else if is_telegram_account_namespace(&modified.channel) {
+                return None;
+            }
+            Some(modified)
+        }
     }
 }
 
@@ -9722,15 +9826,37 @@ async fn process_channel_message_with_delivery_id(
 }
 async fn process_channel_message_with_ingress(
     ctx: Arc<ChannelRuntimeContext>,
-    msg: zeroclaw_api::channel::ChannelMessage,
+    mut msg: zeroclaw_api::channel::ChannelMessage,
     cancellation_token: CancellationToken,
     delivery_message_id: String,
-    inbound_content: String,
+    mut inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
     receipt: Option<IngressReceipt>,
 ) {
     if cancellation_token.is_cancelled() {
         return;
+    }
+    if is_telegram_account_namespace(&msg.channel) {
+        let Some(admitted) = &receipt else {
+            return;
+        };
+        if !telegram_account_plain_message(&msg)
+            || !find_channel_for_message(&ctx.channels_by_name, &msg)
+                .is_some_and(|channel| Arc::ptr_eq(channel, &admitted.channel))
+        {
+            admitted.control_returned("private_route_changed").await;
+            return;
+        }
+        let sanitize = zeroclaw_providers::multimodal::strip_media_markers;
+        msg.content = sanitize(&msg.content);
+        inbound_content = sanitize(&inbound_content);
+        if !zeroclaw_providers::multimodal::parse_image_markers(&msg.content)
+            .1
+            .is_empty()
+        {
+            admitted.control_returned("private_media_denied").await;
+            return;
+        }
     }
     if let Some(receipt) = &receipt {
         let history_key = runtime_conversation_history_key(ctx.as_ref(), &msg);
@@ -10991,7 +11117,7 @@ async fn process_channel_message_body(
                 "message_id": msg.id,
                 "reply_target": msg.reply_target,
                 "thread_ts": msg.thread_ts,
-                "content": msg.content,
+                "content": if is_telegram_account_namespace(&msg.channel) { "[private account content]" } else { &msg.content },
                 "attachments_count": msg.attachments.len(),
                 "passive_context": msg.passive_context,
             })
@@ -13750,7 +13876,7 @@ async fn register_inbound_turn(
     task_sequence: &Arc<AtomicU64>,
     generation_cancel: &CancellationToken,
 ) -> Option<TurnRegistration> {
-    if msg.channel == "cli" || msg.passive_context {
+    if msg.channel == "cli" || msg.passive_context || is_telegram_account_namespace(&msg.channel) {
         return None;
     }
 
@@ -14654,8 +14780,30 @@ async fn run_message_dispatch_loop_until_cancelled(
             .as_ref()
             .cloned()
             .or_else(|| router.by_agent.values().next().cloned());
+        let private = is_telegram_account_namespace(&msg.channel);
         let mut ingress_receipt = None;
         let resolved_owner = router.resolve(&msg);
+        if private {
+            let Some(ctx) = resolved_owner.as_ref() else {
+                continue;
+            };
+            let Some(channel) = find_channel_for_message(&ctx.channels_by_name, &msg) else {
+                continue;
+            };
+            if !telegram_account_plain_message(&msg)
+                || router
+                    .owner_by_channel_key
+                    .get(&channel_key_for_message(&msg))
+                    .map(String::as_str)
+                    != Some(ctx.agent_alias.as_str())
+                || gate_ctx.as_ref().is_some_and(|global| {
+                    !find_channel_for_message(&global.channels_by_name, &msg)
+                        .is_some_and(|candidate| Arc::ptr_eq(candidate, channel))
+                })
+            {
+                continue;
+            }
+        }
         if is_speech_broker_channel(&msg.channel)
             && !resolved_owner
                 .as_ref()
@@ -14686,7 +14834,8 @@ async fn run_message_dispatch_loop_until_cancelled(
         // this global channel registry and prompt config.
         // Guarded here, not in the worker: these paths answer and cancel before
         // the worker runs. The worker still records the passive turn.
-        if !msg.passive_context
+        if !private
+            && !msg.passive_context
             && let Some(gate_ctx) = gate_ctx
         {
             let gate_channel = find_channel_for_message(&gate_ctx.channels_by_name, &msg).cloned();
@@ -14740,7 +14889,7 @@ async fn run_message_dispatch_loop_until_cancelled(
         // Gate answers were already considered against the global approval
         // channel registry above. The remaining path only dispatches events and
         // ordinary messages to an agent-owned runtime.
-        if !msg.passive_context && dispatch_channel_sop_event(&router, &msg).await {
+        if !private && !msg.passive_context && dispatch_channel_sop_event(&router, &msg).await {
             if let Some(receipt) = &ingress_receipt {
                 receipt.control_returned("event").await;
             }
@@ -14753,7 +14902,8 @@ async fn run_message_dispatch_loop_until_cancelled(
         // each cancelled turn removes its own entry when it releases.
         // A passive observation carries no turn of its own and must not cancel
         // the sender's live turns or answer in the room.
-        if msg.channel != "cli" && !msg.passive_context && is_stop_command(&msg.content) {
+        if !private && msg.channel != "cli" && !msg.passive_context && is_stop_command(&msg.content)
+        {
             let scope_key = runtime_interruption_scope_key(ctx.as_ref(), &msg);
             let states = {
                 let active = in_flight_by_sender
@@ -16691,6 +16841,116 @@ pub(crate) fn wecom_ws_external_peers(config: &Config, alias: &str) -> Vec<Strin
     config.channel_external_peers_for(&["wecom-ws", "wecom_ws"], alias)
 }
 
+/// Move-only registration of the exact account actor. No configuration factory
+/// can create this adapter. Dropping it seals native transport authority.
+#[cfg(any(test, feature = "channel-telegram-account"))]
+pub struct NativeAccountRegistration {
+    channel: Arc<crate::telegram_account::TelegramAccountChannel>,
+    projection: ChannelMessage,
+    agent: String,
+}
+#[cfg(not(any(test, feature = "channel-telegram-account")))]
+struct NativeAccountRegistration;
+
+#[cfg(any(test, feature = "channel-telegram-account"))]
+impl NativeAccountRegistration {
+    pub async fn new(
+        channel: Arc<crate::telegram_account::TelegramAccountChannel>,
+        agent: String,
+    ) -> Result<Self> {
+        anyhow::ensure!(!agent.is_empty(), "native account owner agent absent");
+        let projection = channel.claim_native_registration().await?;
+        Ok(Self {
+            channel,
+            projection,
+            agent,
+        })
+    }
+
+    fn key(&self) -> String {
+        composite_channel_key(
+            self.channel.name(),
+            Some(zeroclaw_api::attribution::Attributable::alias(
+                self.channel.as_ref(),
+            )),
+        )
+    }
+
+    fn validate(&self, config: &Config, enabled: &[String]) -> Result<()> {
+        anyhow::ensure!(
+            enabled.iter().any(|agent| agent == &self.agent),
+            "native account owner agent not enabled"
+        );
+        let key = self.key();
+        // Validate declarations before the generic last-writer-wins map can
+        // collapse conflicting ownership. The explicit host supplies the agent.
+        for owner in enabled {
+            if let Some(agent) = config.agents.get(owner) {
+                for route in &agent.channels {
+                    let route: &str = route.as_ref();
+                    if is_telegram_account_namespace(route) {
+                        anyhow::ensure!(
+                            route == key && owner == &self.agent,
+                            "native account configured owner collision"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn append(&self, channels: &mut Vec<ConfiguredChannel>) -> Result<()> {
+        anyhow::ensure!(
+            !channels
+                .iter()
+                .any(|cc| is_telegram_account_namespace(cc.channel.name())),
+            "native account registration collision"
+        );
+        channels.push(ConfiguredChannel {
+            display_name: "Telegram account",
+            alias: Some(
+                zeroclaw_api::attribution::Attributable::alias(self.channel.as_ref()).to_owned(),
+            ),
+            channel: self.channel.clone(),
+        });
+        Ok(())
+    }
+
+    async fn bind(
+        &self,
+        contexts: &HashMap<String, Arc<ChannelRuntimeContext>>,
+        owners: &mut HashMap<String, String>,
+    ) -> Result<()> {
+        let ctx = contexts
+            .get(&self.agent)
+            .ok_or_else(|| anyhow::Error::msg("native account owner agent absent"))?;
+        let exact: Arc<dyn Channel> = self.channel.clone();
+        let key = self.key();
+        anyhow::ensure!(
+            ctx.channels_by_name
+                .get(&key)
+                .is_some_and(|channel| Arc::ptr_eq(channel, &exact))
+                && !ctx.channels_by_name.contains_key(TELEGRAM_ACCOUNT_KIND),
+            "native account registry mismatch"
+        );
+        let history = runtime_conversation_history_key(ctx, &self.projection);
+        self.channel
+            .bind_owner_route(self.agent.clone(), history)
+            .await?;
+        owners.retain(|route, _| !is_telegram_account_namespace(route));
+        owners.insert(key, self.agent.clone());
+        Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "channel-telegram-account"))]
+impl Drop for NativeAccountRegistration {
+    fn drop(&mut self) {
+        self.channel.seal_native_transport();
+    }
+}
+
 /// Fold constructed channel plugins into the configured-channel set.
 ///
 /// Plugin channels join the ordinary set rather than getting a lifecycle of
@@ -16741,8 +17001,14 @@ fn configured_channel_map(configured: &[ConfiguredChannel]) -> HashMap<String, A
     for cc in configured {
         let name = cc.channel.name();
         let composite = composite_channel_key(name, cc.alias.as_deref());
-        map.insert(composite, Arc::clone(&cc.channel));
-        if name_counts.get(name).copied().unwrap_or(0) == 1 {
+        if !is_telegram_account_namespace(name)
+            || (name == TELEGRAM_ACCOUNT_KIND
+                && cc.alias.as_deref().is_some_and(|alias| !alias.is_empty()))
+        {
+            map.insert(composite, Arc::clone(&cc.channel));
+        }
+        if !is_telegram_account_namespace(name) && name_counts.get(name).copied().unwrap_or(0) == 1
+        {
             map.entry(name.to_string())
                 .or_insert_with(|| Arc::clone(&cc.channel));
         }
@@ -16775,6 +17041,22 @@ fn find_channel_for_message<'a>(
     channels: &'a HashMap<String, Arc<dyn Channel>>,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> Option<&'a Arc<dyn Channel>> {
+    if is_telegram_account_namespace(&msg.channel) {
+        let alias = msg.channel_alias.as_deref().filter(|a| !a.is_empty())?;
+        if msg.channel != TELEGRAM_ACCOUNT_KIND {
+            return None;
+        }
+        let key = format!("{TELEGRAM_ACCOUNT_KIND}.{alias}");
+        return channels.get(&key).filter(|channel| {
+            channel.name() == TELEGRAM_ACCOUNT_KIND
+                && channel.alias() == alias
+                && channel.requires_individual_ingress()
+                && channel.role()
+                    == zeroclaw_api::attribution::Role::Channel(
+                        zeroclaw_api::attribution::ChannelKind::TelegramAccount,
+                    )
+        });
+    }
     if is_speech_broker_channel(&msg.channel) {
         if msg.channel != "speech_to_speech" {
             return None;
@@ -19456,6 +19738,9 @@ fn build_owner_by_channel_key(
 
         if let Some(owner_alias) = fallback_owner {
             for channel_key in collected_channel_keys {
+                if is_telegram_account_namespace(channel_key) {
+                    continue;
+                }
                 owner_by_channel_key.insert(channel_key.clone(), owner_alias.clone());
                 if let Some((bare, _)) = channel_key.split_once('.') {
                     owner_by_channel_key
@@ -19920,6 +20205,53 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
 ) -> Result<()> {
+    Box::pin(start_channels_with_registration(
+        authority,
+        canvas_store,
+        cancel,
+        sop_engine,
+        sop_audit,
+        plugin_webhooks,
+        sop_driver_sink,
+        None,
+    ))
+    .await
+}
+
+/// Trusted programmatic host joins the existing channel supervisor. This
+/// never constructs an account from a generic channel configuration.
+#[cfg(feature = "channel-telegram-account")]
+pub async fn start_channels_with_native_account(
+    config: Config,
+    registration: NativeAccountRegistration,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let authority = zeroclaw_runtime::LiveConfigAuthority::new_owned(config)?;
+    Box::pin(start_channels_with_registration(
+        authority,
+        None,
+        cancel,
+        None,
+        None,
+        None,
+        None,
+        Some(registration),
+    ))
+    .await
+}
+
+async fn start_channels_with_registration(
+    authority: zeroclaw_runtime::LiveConfigAuthority,
+    canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
+    cancel: tokio_util::sync::CancellationToken,
+    sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
+    sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
+    plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
+    sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
+    native_account: Option<NativeAccountRegistration>,
+) -> Result<()> {
+    #[cfg(not(any(test, feature = "channel-telegram-account")))]
+    let _ = native_account;
     zeroclaw_runtime::install_default_ports();
     let plugin_webhook_registry_lease = plugin_webhooks
         .as_ref()
@@ -19932,6 +20264,12 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
         .filter(|(_, a)| a.enabled)
         .any(|(_, a)| runtime_defaults_from_config(&config, a.model_provider.as_str()).is_ok());
     if !any_agent_provider_resolves {
+        #[cfg(any(test, feature = "channel-telegram-account"))]
+        if native_account.is_some() {
+            anyhow::bail!(
+                "native account registration requires a configured enabled agent provider"
+            );
+        }
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -19949,6 +20287,10 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
         anyhow::bail!("start_channels requires at least one enabled [agents.<alias>] entry");
     }
 
+    #[cfg(any(test, feature = "channel-telegram-account"))]
+    if let Some(registration) = native_account.as_ref() {
+        registration.validate(&config, &enabled_agents)?;
+    }
     let observer: Arc<dyn Observer> =
         Arc::from(observability::create_observer(&config.observability));
     let runtime: Arc<dyn platform::RuntimeAdapter> =
@@ -20487,6 +20829,10 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                     channel: Arc::clone(&probe.channel),
                 });
             }
+            #[cfg(any(test, feature = "channel-telegram-account"))]
+            if let Some(registration) = native_account.as_ref() {
+                registration.append(&mut configured_channels)?;
+            }
             let channels_by_name = Arc::new(configured_channel_map(&configured_channels));
             if configured_channels.is_empty() {
                 ::zeroclaw_log::record!(
@@ -20673,6 +21019,14 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
 
     let owner_by_channel_key =
         build_owner_by_channel_key(&config, &enabled_agents, &collected_channel_keys);
+    #[cfg(any(test, feature = "channel-telegram-account"))]
+    let owner_by_channel_key = {
+        let mut owners = owner_by_channel_key;
+        if let Some(registration) = native_account.as_ref() {
+            registration.bind(&agent_ctxs, &mut owners).await?;
+        }
+        owners
+    };
 
     // Hydrate persisted session histories into the owning agent's
     // `conversation_histories` LRU. Sessions whose channel has no enabled
@@ -24234,6 +24588,8 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(unix)]
+    mod telegram_account_dispatch;
     #[test]
     fn turn_delta_boundary_preserves_inbound_equal_to_generated_prompt() {
         let history = vec![

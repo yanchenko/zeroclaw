@@ -89,7 +89,9 @@ pub mod slack;
 pub mod speech_to_speech;
 #[cfg(feature = "channel-telegram")]
 pub mod telegram;
-#[cfg(test)]
+#[cfg(any(test, feature = "channel-telegram-account"))]
+pub mod telegram_account;
+#[cfg(any(test, feature = "channel-telegram-account"))]
 mod telegram_owner_gate;
 #[cfg(feature = "channel-twitter")]
 pub mod twitter;
