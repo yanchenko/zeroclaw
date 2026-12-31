@@ -134,15 +134,21 @@ async fn map_events(
         match event {
             GrokEvent::Audio(samples) => send(OwnedVoiceEvent::Audio(samples))?,
             GrokEvent::Consult {
-                call_id, prompt, ..
-            } => send(OwnedVoiceEvent::Consult {
-                id: call_id,
+                response_id,
+                call_id,
                 prompt,
-            })?,
+            } => {
+                // The wire actor already correlated the exact response ID.
+                drop(response_id);
+                send(OwnedVoiceEvent::Consult {
+                    id: call_id,
+                    prompt,
+                })?;
+            }
             // The canonical broker has no transcript event yet. The consult
             // prompt is its sole delegated caller message; don't duplicate
             // the provider's transcript in another dispatcher or store.
-            GrokEvent::Transcript(_) => {}
+            GrokEvent::Transcript(text) => drop(text),
             GrokEvent::EndSession { call_id } => {
                 // Provider-directed end is the exact local call, not an
                 // agent action. It still requires the final tracked drain.
