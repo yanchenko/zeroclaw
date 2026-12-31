@@ -1801,11 +1801,11 @@ mod tests {
         let groups = HashMap::from([
             (
                 "native".to_string(),
-                pg_with_peers("telegram_account", &["owner"], &["42"]),
+                pg_with_peers("telegram_account.private", &["owner"], &["42"]),
             ),
             (
                 "bot".to_string(),
-                pg_with_peers("telegram", &["owner"], &["other"]),
+                pg_with_peers("telegram.bot", &["owner"], &["other"]),
             ),
         ]);
         let (tool, routing) = make_tool(
@@ -1820,11 +1820,15 @@ mod tests {
         for args in [
             json!({"modality":"voice"}),
             json!({"target":"native", "modality":"voice"}),
+            json!({"target":"native", "modality":"text"}),
         ] {
             let result = tool.execute(args).await.unwrap();
             assert!(!result.success);
             let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-            assert!(out["reason"].as_str().unwrap().contains("existing receipt"));
+            assert!(
+                out["reason"].as_str().unwrap().contains("existing receipt"),
+                "{out}"
+            );
             assert!(routing.lock().unwrap().is_empty());
         }
         assert!(
@@ -1839,7 +1843,12 @@ mod tests {
                 .unwrap()
                 .success
         );
-        assert_eq!(routing.lock().unwrap().len(), 2);
+        let entries = routing.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].channel.is_none());
+        assert!(matches!(entries[0].modality, OutputModality::Text));
+        assert_eq!(entries[1].channel.as_deref(), Some("telegram.bot"));
+        assert!(matches!(entries[1].modality, OutputModality::Voice));
     }
 
     #[tokio::test]
