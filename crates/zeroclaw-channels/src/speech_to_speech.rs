@@ -2183,7 +2183,7 @@ mod tests {
             actual,
             reference.take_current_provider_audio(expected).unwrap()
         );
-        assert!(wait_for_sent(&sent, "\"realtimeInput\"").await);
+        assert!(wait_for_sent(&sent, "\"realtime_input\"").await);
         owner.cancel();
         tokio::time::timeout(Duration::from_secs(2), driver)
             .await
