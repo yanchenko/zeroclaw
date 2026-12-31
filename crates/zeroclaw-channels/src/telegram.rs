@@ -24630,7 +24630,7 @@ mod tests {
             "target": "topic", "body": "See attached",
             "attachments": ["first.bin", "second.txt"]
         });
-        Mock::given(method("POST"))
+        let successful_uploads = Mock::given(method("POST"))
             .and(path_regex(r"/bot[^/]+/sendDocument$"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "ok": true, "result": {
@@ -24638,7 +24638,7 @@ mod tests {
                 }
             })))
             .expect(2)
-            .mount(&server)
+            .mount_as_scoped(&server)
             .await;
         let result = tool.execute(args.clone()).await.unwrap();
         assert!(result.success, "{result:?}");
@@ -24671,13 +24671,15 @@ mod tests {
         assert!(!tool.execute(voice).await.unwrap().success);
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
 
+        // Retire the successfully matched response before the negative case.
+        // Multipart bodies may include invalid UTF-8, so a text-body matcher
+        // cannot reliably distinguish these two requests.
+        drop(successful_uploads);
         Mock::given(method("POST"))
             .and(path_regex(r"/bot[^/]+/sendDocument$"))
-            .and(wiremock::matchers::body_string_contains("Unconfirmed"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "ok": false, "description": "unconfirmed"
             })))
-            .with_priority(1)
             .expect(1)
             .mount(&server)
             .await;
