@@ -12280,19 +12280,21 @@ impl Channel for TelegramChannel {
                         if index == 0 { caption } else { None },
                     )
                     .await?;
-                let receipt: serde_json::Value = response.json_without_token(&self.bot_token).await?;
+                let receipt: serde_json::Value =
+                    response.json_without_token(&self.bot_token).await?;
                 let result = &receipt["result"];
                 anyhow::ensure!(
                     receipt["ok"].as_bool() == Some(true)
                         && result["message_id"].as_i64().is_some_and(|id| id > 0)
                         && match chat_id.parse::<i64>() {
                             Ok(id) => result["chat"]["id"].as_i64() == Some(id),
-                            Err(_) => result["chat"]["username"]
-                                .as_str()
-                                .is_some_and(|name| name.eq_ignore_ascii_case(chat_id.trim_start_matches('@'))),
+                            Err(_) =>
+                                result["chat"]["username"].as_str().is_some_and(|name| name
+                                    .eq_ignore_ascii_case(chat_id.trim_start_matches('@'))),
                         }
                         && thread_id.is_none_or(|id| {
-                            id.parse::<i64>().is_ok_and(|id| result["message_thread_id"].as_i64() == Some(id))
+                            id.parse::<i64>()
+                                .is_ok_and(|id| result["message_thread_id"].as_i64() == Some(id))
                         }),
                     "Telegram did not confirm the document delivery to the requested chat/topic"
                 );
@@ -26473,9 +26475,10 @@ mod tests {
             )
             .with_mock_api_base(server.uri()),
         );
-        let channels: PerToolChannelHandle = Arc::new(parking_lot::RwLock::new(
-            std::collections::HashMap::from([("telegram.default".into(), channel)]),
-        ));
+        let channels: PerToolChannelHandle =
+            Arc::new(parking_lot::RwLock::new(std::collections::HashMap::from([
+                ("telegram.default".into(), channel),
+            ])));
         let tool = SendViaTool::new(
             Arc::new(SecurityPolicy {
                 workspace_dir: workspace.path().canonicalize().unwrap(),
@@ -26546,7 +26549,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "ok": false, "description": "unconfirmed"
             })))
-            .priority(1)
+            .with_priority(1)
             .expect(1)
             .mount(&server)
             .await;
