@@ -592,6 +592,33 @@ async fn drive(
 mod tests {
     use super::*;
 
+    #[test]
+    fn gpt_transcript_observation_replaces_deltas_with_provider_final_without_delegation() {
+        use crate::speech_to_speech::voice_transcript::TranscriptSlot;
+        let slot = TranscriptSlot::new(CancellationToken::new());
+        slot.set_enabled(true);
+        let capture = slot.permit(CancellationToken::new()).unwrap();
+        capture.begin("gpt-fixture");
+        let mut protocol = Protocol { transcript: Some(capture.clone()), ..Default::default() };
+        assert!(matches!(protocol.data(r#"{"type":"session.started","session":{"id":"session"}}"#).unwrap(), Some(OwnedVoiceEvent::Ready)));
+        for raw in [
+            r#"{"type":"input_transcript.added","item":{"id":"i","type":"input_transcript","text":"caller fragment"}}"#,
+            r#"{"type":"turn.done","turn":{"id":"t1","role":"user","transcript":"caller complete"}}"#,
+            r#"{"type":"output_transcript.added","item":{"id":"o","type":"output_transcript","text":"assistant fragment"}}"#,
+            r#"{"type":"turn.done","turn":{"id":"t2","role":"assistant","transcript":"assistant complete"}}"#,
+            r#"{"type":"turn.done","turn":{"id":"t2","role":"assistant","transcript":"assistant complete"}}"#,
+        ] {
+            assert!(protocol.data(raw).unwrap().is_none());
+        }
+        capture.finish();
+        let snapshot = slot.last().unwrap();
+        assert_eq!(snapshot.turns.len(), 2);
+        assert_eq!(snapshot.turns[0].text, "caller complete");
+        assert_eq!(snapshot.turns[1].text, "assistant complete");
+        assert!(snapshot.turns.iter().all(|turn| turn.finalized));
+    }
+
+
     #[tokio::test]
     async fn gpt_capture_expiry_while_driver_stalled_drops_unclaimed_without_closing() {
         let stop = CancellationToken::new();

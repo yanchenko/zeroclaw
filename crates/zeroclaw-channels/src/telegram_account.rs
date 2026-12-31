@@ -6528,6 +6528,62 @@ mod tests {
         channel.close().await.unwrap();
     }
 
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn native_transcript_retention_is_exact_to_actor_consent_revision() {
+        use crate::speech_to_speech::voice_transcript::{TranscriptRole, TranscriptUpdate};
+        let dir = private_test_dir();
+        let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        assert!(channel.set_voice_transcript_enabled(true).await.is_err());
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        let observation = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(channel.record_native_incoming_call(observation, 42, 7, -9).await.unwrap());
+        let offer = channel.prepare_native_incoming_call().await.unwrap().unwrap();
+        channel.accept_native_incoming_call(offer).await.unwrap();
+        let lease = channel.take_native_incoming_call(epoch).await.unwrap().unwrap();
+        let release = park_worker_for_timeout(&channel).await;
+        assert!(channel.set_voice_transcript_enabled(true).await.is_err());
+        assert!(!channel.native_transport_is_sealed());
+        assert!(!lease.cancellation().is_cancelled());
+        release.send(()).unwrap();
+        assert!(!channel.voice_transcript_status().await.unwrap().enabled);
+        channel.set_voice_transcript_enabled(true).await.unwrap();
+        let authority = lease.authority();
+        let worker = channel.clone();
+        let capture = std::thread::spawn(move || worker.claim_native_voice_media_now(&lease).unwrap().unwrap()).join().unwrap();
+        capture.begin("first-call");
+        capture.ready();
+        capture.observe(TranscriptRole::Caller, "one observed utterance", TranscriptUpdate::FinalSnapshot);
+        channel.stop_native_call(authority).await.unwrap();
+        capture.observe(TranscriptRole::Assistant, "late after stop", TranscriptUpdate::FinalSnapshot);
+        capture.finish();
+        assert_eq!(channel.voice_transcript_status().await.unwrap().last.unwrap().turns.len(), 1);
+        assert_eq!(channel.voice_transcript_status().await.unwrap().last.unwrap().turns[0].text, "one observed utterance");
+
+        // Direct actor revocation is not a web-controller operation.
+        channel.revoke_native_voice_consent().await.unwrap();
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        assert!(channel.voice_transcript_status().await.unwrap().last.is_none());
+        channel.set_voice_transcript_enabled(true).await.unwrap();
+        capture.finish();
+        assert!(channel.voice_transcript_status().await.unwrap().last.is_none());
+        // A different verification epoch invalidates the previous opt-in.
+        channel.invalidate_identity().await.unwrap();
+        let ticket = channel.begin_authorization().await.unwrap();
+        channel.verify_native_identity(ticket, VerifiedIdentity {
+            self_id:11, owner_id:42, owner_chat_id:42, ordinary_private:true,
+        }).await.unwrap();
+        grant(&channel).await;
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        assert!(channel.voice_transcript_status().await.unwrap().last.is_none());
+        assert!(channel.worker.transcript.permit(CancellationToken::new()).is_none());
+        channel.close().await.unwrap();
+    }
+
     #[cfg(feature = "channel-speech-to-speech")]
     async fn accepted_live_receive_permit(
         channel: &Arc<TelegramAccountChannel>,

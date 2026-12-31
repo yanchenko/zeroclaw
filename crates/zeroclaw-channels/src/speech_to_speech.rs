@@ -30,6 +30,7 @@ pub mod media;
 #[cfg(any(test, feature = "channel-telegram-account"))]
 pub mod native_account_route;
 pub mod owned_provider;
+pub mod voice_transcript;
 #[cfg(any(
     feature = "gpt-subscription-rtc",
     all(

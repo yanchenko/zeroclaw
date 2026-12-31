@@ -2050,6 +2050,13 @@ mod tests {
         let status = fresh.status(&live.handle(), "shared-operator").await;
         assert!(status.chat_allowed && status.voice_allowed && status.voice_available);
         assert!(!status.voice_restart_required);
+        assert!(fresh.set_voice_transcript(&config, "other-operator", true).await.is_err());
+        assert!(fresh.voice_transcript(&config, "other-operator").await.is_err());
+        assert_eq!(fresh.voice_transcript(&config, "shared-operator").await.unwrap()["enabled"], false);
+        fresh.set_voice_transcript(&config, "shared-operator", true).await.unwrap();
+        let transcript = fresh.voice_transcript(&config, "shared-operator").await.unwrap();
+        assert_eq!(transcript["enabled"], true);
+        assert!(transcript["last"].is_null());
         let observed = channel.begin_native_call_observation(epoch).await.unwrap();
         assert!(
             channel
@@ -2171,6 +2178,7 @@ mod tests {
 
         // The selected profile can change independent of the Config revision.
         store("account-b").await;
+        assert!(fresh.voice_transcript(&config, "shared-operator").await.is_err());
         assert!(fresh.operator_current(&live.handle()).await);
         assert!(lease.cancellation().is_cancelled());
         assert!(

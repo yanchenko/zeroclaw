@@ -579,6 +579,8 @@ mod tests {
                     )
                 } else if suffix == "voice-consent" {
                     Body::from(r#"{"allow_voice":true}"#)
+                } else if suffix == "transcript-consent" {
+                    Body::from(r#"{"allow_transcript":true}"#)
                 } else if suffix == "incoming-decision" {
                     Body::from(r#"{"offer_id":"fixture","accept":true}"#)
                 } else {
@@ -743,7 +745,16 @@ mod tests {
             response.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-store"
         );
-        for suffix in ["incoming-review", "incoming-decision"] {
+        for (peer, paired_token, expected) in [
+            ("127.0.0.1:1234", true, StatusCode::CONFLICT),
+            ("127.0.0.1:1234", false, StatusCode::UNAUTHORIZED),
+            ("192.0.2.7:1234", true, StatusCode::FORBIDDEN),
+        ] {
+            let response = send(&paired, peer, "GET", "transcript", paired_token, None).await;
+            assert_eq!(response.status(), expected);
+            assert_eq!(response.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+        }
+        for suffix in ["incoming-review", "incoming-decision", "transcript-consent"] {
             let refused = send(
                 &paired,
                 "127.0.0.1:1234",

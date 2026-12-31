@@ -411,6 +411,38 @@ impl GrokContract {
 mod tests {
     use super::*;
 
+    #[test]
+    fn grok_optional_transcript_keeps_actual_roles_and_does_not_grant_actions() {
+        use crate::speech_to_speech::voice_transcript::{TranscriptRole, TranscriptSlot};
+        use tokio_util::sync::CancellationToken;
+        for finalized in [false, true] {
+        let slot = TranscriptSlot::new(CancellationToken::new());
+        slot.set_enabled(true);
+        let capture = slot.permit(CancellationToken::new()).unwrap();
+        capture.begin("grok-fixture");
+        let mut s = GrokContract::new(1);
+        ready(&mut s);
+        s.attach_transcript(Some(capture.clone()));
+        assert_eq!(receive(&mut s,json!({"type":"conversation.item.input_audio_transcription.completed","event_id":"u","item_id":"spoken-user","transcript":"observed caller"})).unwrap(), Event::Ignored);
+        response(&mut s, "r", "start");
+        assert_eq!(receive(&mut s,json!({"type":"response.output_audio_transcript.delta","event_id":"delta","response_id":"r","delta":"observed "})).unwrap(), Event::Ignored);
+        if finalized {
+        assert_eq!(receive(&mut s,json!({"type":"response.output_audio_transcript.done","event_id":"a","response_id":"r","transcript":"observed assistant"})).unwrap(),Event::Transcript("observed assistant".into()));
+        }
+        assert_eq!(receive(&mut s,json!({"type":"conversation.item.input_audio_transcription.completed","event_id":"bad","item_id":"invalid"})).unwrap(),Event::Ignored);
+        assert!(!s.is_closed());
+        capture.finish();
+        let snapshot = slot.last().unwrap();
+        assert_eq!(snapshot.turns.len(), 2);
+        assert_eq!(snapshot.turns[0].role, TranscriptRole::Caller);
+        assert_eq!(snapshot.turns[1].role, TranscriptRole::Assistant);
+        assert!(snapshot.gap);
+        assert_eq!(snapshot.turns[1].finalized, finalized);
+        assert_eq!(snapshot.turns[1].text, if finalized { "observed assistant" } else { "observed " });
+        }
+    }
+
+
     fn receive(s: &mut GrokContract, value: Value) -> Result<Event> {
         s.receive(&serde_json::to_vec(&value).unwrap())
     }

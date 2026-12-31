@@ -1454,6 +1454,69 @@ async fn accepted_voice_call(
         .unwrap()
 }
 
+
+#[cfg(feature = "channel-speech-to-speech")]
+#[tokio::test]
+async fn native_voice_transcript_is_observed_on_actual_admitted_broker_and_after_close() {
+    use crate::speech_to_speech::{build_broker_setup, media::PlaybackMode, voice_transcript::TranscriptRole};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use zeroclaw_gemini_live::{session::{ClientConfig, Session}, transport::FakeTransport};
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = crate::telegram_account::private_test_dir();
+        let mut f = AccountFixture::open(&dir.path().join("owner.sqlite")).await;
+        let route = f.registration.register_voice_route(PlaybackMode::Legacy).unwrap();
+        let f = Arc::new(f);
+        let _ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
+        let lease = accepted_voice_call(&f, 7, -9).await;
+        let authority = lease.authority();
+        f.channel.set_voice_transcript_enabled(true).await.unwrap();
+        let (tx, mut pending) = tokio::sync::mpsc::channel(4);
+        let broker = route.broker().clone();
+        let listener = ::zeroclaw_spawn::spawn!(async move { broker.listen(tx).await });
+        while !route.is_ready() {
+            tokio::task::yield_now().await;
+        }
+        let handle = route.clone();
+        let (endpoint, media) = std::thread::spawn(move || handle.admit_media_now(&lease).unwrap()).join().unwrap();
+        let mut fake = FakeTransport::new(true);
+        for frame in [
+            serde_json::json!({"setupComplete":{}}),
+            serde_json::json!({"serverContent":{"inputTranscription":{"text":"observed caller","finished":true}}}),
+            serde_json::json!({"serverContent":{"outputTranscription":{"text":"observed assistant","finished":true}}}),
+            serde_json::json!({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm","data":STANDARD.encode([7u8,0].repeat(480))}}]}}}),
+        ] {
+            fake.push_data(frame.to_string().into_bytes());
+        }
+        let setup = build_broker_setup(&zeroclaw_config::schema::SpeechToSpeechConfig::default(), "fixture voice");
+        let client = ClientConfig {
+            model: setup.model, setup, api_key: "fixture".into(), proxy: None,
+            max_reconnect_attempts: Some(0),
+        };
+        let broker = route.broker().clone();
+        let call = ::zeroclaw_spawn::spawn!(async move {
+            broker.run_registered_media_session(media, || Session::connect_once_with_transport(client,fake)).await
+        });
+        // The real media frame follows both transcript notifications.
+        while endpoint.playback().iter().all(|sample| *sample == 0) {
+            tokio::task::yield_now().await;
+        }
+        assert!(f.channel.voice_transcript_status().await.unwrap().last.is_none());
+        f.channel.stop_native_call(authority).await.unwrap();
+        let _ = call.await.unwrap();
+        let snapshot = f.channel.voice_transcript_status().await.unwrap().last.unwrap();
+        assert_eq!(snapshot.turns.len(), 2);
+        assert_eq!(snapshot.turns[0].role, TranscriptRole::Caller);
+        assert_eq!(snapshot.turns[0].text, "observed caller");
+        assert_eq!(snapshot.turns[1].role, TranscriptRole::Assistant);
+        assert_eq!(snapshot.turns[1].text, "observed assistant");
+        assert!(snapshot.turns.iter().all(|turn| turn.finalized));
+        assert!(pending.try_recv().is_err());
+        assert!(f.incoming.lock().await.try_recv().is_err());
+        listener.abort();
+        f.close().await.unwrap();
+    }).await.unwrap();
+}
+
 #[cfg(feature = "channel-speech-to-speech")]
 #[tokio::test]
 async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session() {
