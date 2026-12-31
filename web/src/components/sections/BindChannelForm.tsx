@@ -11,6 +11,7 @@ import {
   type BindChannelResponse,
 } from "@/lib/api";
 import type { ChannelDetail } from "@/types/api";
+import { TelegramAccountOnboarding } from "@/components/TelegramAccountOnboarding";
 
 // Only these channel types have a one-id-per-peer operator-bind surface.
 const BINDABLE_TYPES = ["telegram", "wechat", "line"];
@@ -21,16 +22,25 @@ type Status =
   | { kind: "ok"; msg: string }
   | { kind: "err"; msg: string };
 
-export default function BindChannelForm({
-  onBound,
-  channelType: fixedType,
-  alias: fixedAlias,
-}: {
+type BindChannelProps = {
   onBound?: () => void;
   /** When both set, the form is pre-scoped to this channel and hides the picker. */
   channelType?: string;
   alias?: string;
-}) {
+};
+
+export default function BindChannelForm(props: BindChannelProps) {
+  if (props.channelType === "telegram_account" && props.alias) {
+    return <TelegramAccountOnboarding channelAlias={props.alias} onBound={props.onBound} />;
+  }
+  return <AllowlistBindForm {...props} />;
+}
+
+function AllowlistBindForm({
+  onBound,
+  channelType: fixedType,
+  alias: fixedAlias,
+}: BindChannelProps) {
   const prescoped = Boolean(fixedType && fixedAlias);
   const [channels, setChannels] = useState<ChannelDetail[]>([]);
   const [selected, setSelected] = useState<string>(

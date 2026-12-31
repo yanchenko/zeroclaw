@@ -205,10 +205,10 @@ pub struct ListEntry {
     /// when this is `true`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_env_overridden: bool,
-    /// Variants for `enum`-kind fields — non-empty means the frontend should
-    /// render a `<select>` with these options. Empty for non-enum fields.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub enum_variants: Vec<String>,
+    /// Selectable values for enum fields, including an empty set when no
+    /// values are currently available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enum_variants: Option<Vec<String>>,
     /// Onboard section name derived from the path's first segment via
     /// `Section::from_path`. `None` for paths that aren't part of any wizard
     /// section. The dashboard groups list entries by this for per-section
@@ -324,6 +324,7 @@ fn lookup_prop_field(
         .prop_fields()
         .into_iter()
         .find(|info| info.name == path)
+        .map(field_visibility::describe_named_speech_field)
         .or_else(|| {
             zeroclaw_config::schema::Config::prop_is_secret(path).then(|| {
                 zeroclaw_config::traits::PropFieldInfo {
@@ -539,9 +540,45 @@ pub(crate) async fn persist_and_swap(
         guard,
         Vec::new(),
         Vec::new(),
-        None,
+        Default::default(),
     )
     .await
+}
+
+/// Successful protected enrollment changes native state even if its public config is identical.
+#[cfg(feature = "channel-telegram-account-web")]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::result_large_err,
+        reason = "the error carries an axum Response so callers can forward its status and body"
+    )
+)]
+pub(crate) async fn persist_and_swap_enrollment(
+    state: &AppState,
+    authorization: ConfigWriteAuthorization,
+    new_config: zeroclaw_config::schema::Config,
+    guard: ConfigWriteGuard,
+) -> Result<RetainedConfigWrite, Response> {
+    persist_and_swap_retaining(
+        state,
+        authorization,
+        new_config,
+        guard,
+        Vec::new(),
+        Vec::new(),
+        ConfigWriteEffects {
+            reload_channel_generation: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+#[derive(Default)]
+struct ConfigWriteEffects {
+    credential_audit: Option<ScopedCredentialAudit>,
+    reload_channel_generation: bool,
 }
 
 #[cfg_attr(
@@ -558,7 +595,7 @@ async fn persist_and_swap_retaining(
     guard: ConfigWriteGuard,
     agent_reservations: Vec<zeroclaw_runtime::live_config_authority::AgentAdmissionReservation>,
     annotations: Vec<(String, String)>,
-    credential_audit: Option<ScopedCredentialAudit>,
+    effects: ConfigWriteEffects,
 ) -> Result<RetainedConfigWrite, Response> {
     let config_path = new_config.config_path.clone();
     let pending_reload = Arc::clone(&state.pending_reload);
@@ -571,10 +608,11 @@ async fn persist_and_swap_retaining(
                 controls,
                 new_config,
                 authorization,
-                credential_audit.is_some(),
+                effects.credential_audit.is_some(),
+                effects.reload_channel_generation,
             )
             .await;
-            if let Some(audit) = credential_audit {
+            if let Some(audit) = effects.credential_audit {
                 audit.record(prepared.is_ok());
             }
             finish_prepared_channel_generation(prepared?, pending_reload).await;
@@ -709,6 +747,7 @@ async fn persist_and_swap_prepared(
     mut new_config: zeroclaw_config::schema::Config,
     authorization: ConfigWriteAuthorization,
     scoped_credential_mutation: bool,
+    reload_channel_generation: bool,
 ) -> Result<
     Option<(
         zeroclaw_runtime::daemon::PreparedChannelGenerationDrain,
@@ -740,7 +779,7 @@ async fn persist_and_swap_prepared(
         let current = commit.current_config();
         channel_generation_projection(&current) != channel_generation_projection(&new_config)
     };
-    let prepared_channel_generation = if channel_generation_changed {
+    let prepared_channel_generation = if channel_generation_changed || reload_channel_generation {
         match reload_controls {
             Some(controls) => Some((
                 controls
@@ -753,6 +792,12 @@ async fn persist_and_swap_prepared(
                     })?,
                 controls,
             )),
+            None if reload_channel_generation => {
+                return Err(error_response(ConfigApiError::new(
+                    ConfigApiCode::ReloadFailed,
+                    "channel generation controls are unavailable for enrollment",
+                )));
+            }
             None => None,
         }
     } else {
@@ -822,6 +867,16 @@ async fn persist_and_swap_prepared(
                     .with_attrs(::serde_json::json!({ "error": format!("{abort_error:#}") })),
                 "device refresh fence could not be cleared after a failed config save; affected refresh stays unavailable"
             );
+        }
+        if e.downcast_ref::<zeroclaw_config::telegram_account::BindingRevocationError>()
+            .is_some()
+        {
+            // The consent fence runs before the atomic write. A refusal must
+            // preserve the exact disk state that the fence observed.
+            return Err(error_response(ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                e.to_string(),
+            )));
         }
         if let Some(expected) = &credential_check {
             if let Some(conflict) = e.downcast_ref::<ConfigApiError>()
@@ -935,7 +990,7 @@ pub struct ChannelBindBody {
 /// (`channel`, `external_peers` and the rest), authorized as a creation; a
 /// bind into an existing group writes only its peer list, classified by its
 /// effect.
-fn channel_bind_write(group: &str, creates_group: bool) -> (String, Option<Verb>) {
+pub(crate) fn channel_bind_write(group: &str, creates_group: bool) -> (String, Option<Verb>) {
     if creates_group {
         (format!("peer_groups.{group}"), Some(Verb::Create))
     } else {
@@ -1974,7 +2029,7 @@ pub async fn mutate_http_credential(
                 guard,
                 Vec::new(),
                 Vec::new(),
-                Some(audit),
+                ConfigWriteEffects { credential_audit: Some(audit), ..Default::default() },
             )
             .await
             {
@@ -2111,7 +2166,7 @@ pub async fn handle_prop_put(
         _cfg_guard,
         agent_config_reservation.into_iter().collect(),
         annotations,
-        None,
+        Default::default(),
     )
     .await
     {
@@ -2197,7 +2252,7 @@ pub async fn handle_prop_delete(
         _cfg_guard,
         agent_config_reservation.into_iter().collect(),
         Vec::new(),
-        None,
+        Default::default(),
     )
     .await
     {
@@ -2229,7 +2284,7 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
     // sqlite, etc. Keeps the form scoped to relevant inputs only.
     let excluded = field_visibility::excluded_paths(&config, prefix.unwrap_or(""));
 
-    let entries: Vec<ListEntry> = config
+    let mut entries: Vec<ListEntry> = config
         .prop_fields()
         .into_iter()
         .filter(|info| match prefix {
@@ -2237,6 +2292,7 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
             None => true,
         })
         .filter(|info| !field_visibility::is_excluded(&info.name, &excluded))
+        .map(field_visibility::describe_named_speech_field)
         .map(|info| {
             let populated = info.display_value != zeroclaw_config::traits::UNSET_DISPLAY;
             let is_sensitive = info.is_secret || info.derived_from_secret;
@@ -2246,7 +2302,10 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
                 Some(serde_json::Value::String(info.display_value.clone()))
             };
             let section = section_for_path(&info.name).map(|s| s.as_str());
-            let enum_variants = info.enum_variants.map(|f| f()).unwrap_or_default();
+            let enum_variants = info
+                .enum_variants
+                .map(|f| f())
+                .filter(|values| !values.is_empty());
             let is_env_overridden = config.prop_is_env_overridden(&info.name);
             ListEntry {
                 path: info.name,
@@ -2264,6 +2323,44 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
             }
         })
         .collect();
+
+    let auth_provider = |path: &str| match path
+        .strip_prefix("providers.speech_to_speech.")
+        .map(|rest| rest.split('.').collect::<Vec<_>>())
+        .as_deref()
+    {
+        Some(["gpt_live", _, "auth_profile"]) => Some("openai-codex:"),
+        Some(["grok_live", _, "auth_profile"]) => Some("xai:"),
+        _ => None,
+    };
+    if entries
+        .iter()
+        .any(|entry| auth_provider(&entry.path).is_some())
+    {
+        let profiles = zeroclaw_providers::auth::AuthService::from_config(&config)
+            .list_oauth_profile_ids()
+            .await
+            .unwrap_or_default();
+        for entry in &mut entries {
+            if let Some(provider) = auth_provider(&entry.path) {
+                entry.kind = "enum";
+                entry.enum_variants = Some(
+                    profiles
+                        .iter()
+                        .filter(|id| {
+                            id.strip_prefix(provider).is_some_and(|name| {
+                                !name.is_empty()
+                                    && name.len() <= 128
+                                    && !name.contains(':')
+                                    && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+                            })
+                        })
+                        .cloned()
+                        .collect(),
+                );
+            }
+        }
+    }
 
     let drifted = compute_drift(&config).await;
     axum::Json(ListResponse { entries, drifted }).into_response()
@@ -2622,6 +2719,7 @@ async fn delete_agent_cascade(
                 working.clone(),
                 authorization,
                 false,
+                false,
             )
             .await?;
             // Committed: advance the alias generation exactly once.
@@ -2835,7 +2933,7 @@ pub async fn handle_map_key(
             _cfg_guard,
             agent_config_reservation.into_iter().collect(),
             Vec::new(),
-            None,
+            Default::default(),
         )
         .await
         {
@@ -3366,6 +3464,7 @@ async fn rename_agent_cascade(
                 working.clone(),
                 authorization.expect("persisting rename was authorized"),
                 false,
+                false,
             )
             .await?
         } else {
@@ -3861,7 +3960,7 @@ pub async fn handle_patch(
         _cfg_guard,
         agent_config_reservations,
         annotations,
-        None,
+        Default::default(),
     )
     .await
     {
@@ -8996,6 +9095,68 @@ mod tests {
         assert!(!obj.contains_key("masked"));
     }
 
+    #[tokio::test]
+    async fn named_voice_settings_expose_subscription_catalogs() {
+        use zeroclaw_config::providers::{
+            GptLiveSpeechProviderConfig, GrokLiveSpeechProviderConfig,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config
+            .providers
+            .speech_to_speech
+            .gpt_live
+            .insert("call".into(), Default::default());
+        config
+            .providers
+            .speech_to_speech
+            .grok_live
+            .insert("call".into(), Default::default());
+        let state = test_state(config);
+        let prefix = "providers.speech_to_speech";
+        let (status, json) = response_json(
+            handle_list(
+                State(state),
+                Query(ListQuery {
+                    prefix: Some(prefix.into()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for (leaf, expected) in [
+            (
+                "gpt_live.call.model",
+                serde_json::json!([GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL]),
+            ),
+            (
+                "gpt_live.call.voice",
+                serde_json::json!(GptLiveSpeechProviderConfig::SUBSCRIPTION_VOICES),
+            ),
+            (
+                "grok_live.call.model",
+                serde_json::json!([GrokLiveSpeechProviderConfig::SUBSCRIPTION_MODEL]),
+            ),
+            (
+                "grok_live.call.voice",
+                serde_json::json!([GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE]),
+            ),
+        ] {
+            let path = format!("{prefix}.{leaf}");
+            let entry = json["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["path"] == path)
+                .unwrap();
+            assert_eq!(entry["kind"], "enum");
+            assert_eq!(entry["enum_variants"], expected);
+            assert_eq!(entry["populated"], false);
+        }
+    }
+
     #[test]
     fn lookup_prop_field_synthesizes_dynamic_http_request_secret_metadata() {
         let cfg = zeroclaw_config::schema::Config::default();
@@ -9021,7 +9182,7 @@ mod tests {
             populated: true,
             is_secret: true,
             is_env_overridden: false,
-            enum_variants: vec![],
+            enum_variants: None,
             section: Some("providers.models"),
             tab: "",
             multiline: false,
@@ -9036,6 +9197,81 @@ mod tests {
         // is_secret marker must be present so the dashboard can render it as locked.
         assert_eq!(obj.get("is_secret"), Some(&serde_json::Value::Bool(true)));
         assert_eq!(obj.get("populated"), Some(&serde_json::Value::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn speech_auth_options_list_only_connected_oauth_profiles_for_each_provider() {
+        use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config
+            .providers
+            .speech_to_speech
+            .gpt_live
+            .insert("call".into(), Default::default());
+        config
+            .providers
+            .speech_to_speech
+            .grok_live
+            .insert("call".into(), Default::default());
+        let auth = AuthService::from_config(&config);
+        let state = test_state(config);
+        let list = || {
+            handle_list(
+                State(state.clone()),
+                Query(ListQuery {
+                    prefix: Some("providers.speech_to_speech".into()),
+                }),
+            )
+        };
+        let assert_options =
+            |json: &serde_json::Value, family: &str, options: serde_json::Value| {
+                let path = format!("providers.speech_to_speech.{family}.call.auth_profile");
+                let entry = json["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry["path"] == path)
+                    .unwrap();
+                assert_eq!(entry["kind"], "enum");
+                assert_eq!(entry["enum_variants"], options);
+            };
+        let (status, json) = response_json(list().await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_options(&json, "gpt_live", serde_json::json!([]));
+        assert_options(&json, "grok_live", serde_json::json!([]));
+
+        let tokens = TokenSet {
+            access_token: "test-oauth-secret".into(),
+            refresh_token: None,
+            id_token: None,
+            expires_at: None,
+            token_type: None,
+            scope: None,
+            dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+        };
+        auth.store_openai_tokens("personal", tokens.clone(), None, false)
+            .await
+            .unwrap();
+        auth.store_xai_tokens("voice", tokens, None, false)
+            .await
+            .unwrap();
+        auth.store_model_provider_token("xai", "api", "test-api-secret", Default::default(), false)
+            .await
+            .unwrap();
+        let (status, json) = response_json(list().await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_options(
+            &json,
+            "gpt_live",
+            serde_json::json!(["openai-codex:personal"]),
+        );
+        assert_options(&json, "grok_live", serde_json::json!(["xai:voice"]));
+        assert!(!json.to_string().contains("test-oauth-secret"));
+        assert!(!json.to_string().contains("test-api-secret"));
     }
 
     #[tokio::test]

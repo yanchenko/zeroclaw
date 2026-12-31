@@ -373,6 +373,23 @@ impl Pcm48kBridge {
         self.endpoint.acknowledge_native_purge(purge.request)
     }
 
+    /// A contiguous slot withheld while the physical FIFO is full.
+    /// Keep the unsubmitted half only in the same ready epoch. No frame is
+    /// dequeued, offered, or consumed here.
+    pub fn pause_native_playback(&mut self, tick: u64, epoch: u64) {
+        if self.last_playback.is_some_and(|previous| tick <= previous) {
+            return;
+        }
+        let contiguous = self
+            .last_playback
+            .is_some_and(|previous| previous.checked_add(1) == Some(tick));
+        self.last_playback = Some(tick);
+        if !contiguous || self.rendered_epoch != Some(epoch) || self.playback_epoch() != Some(epoch)
+        {
+            self.reset_playback();
+        }
+    }
+
     /// Broker playout -> remote transport PCM. Interpolate once, then supply
     /// exactly one 10 ms half at each native tick. Interruption, queue lock
     /// contention and discontinuities drop any unhanded old half.
@@ -544,6 +561,59 @@ mod tests {
     }
 
     #[test]
+    fn native_capacity_pause_preserves_the_unsubmitted_half_in_the_current_epoch() {
+        let (mut delayed, driver, _) = bridge();
+        let (mut reference, reference_driver, _) = bridge();
+        driver.output(&[1700; 480]).unwrap();
+        reference_driver.output(&[1700; 480]).unwrap();
+        let first = delayed.playback_local(1);
+        assert!(delayed.take_current_provider_audio(first).is_some());
+        let reference_first = reference.playback_local(1);
+        assert!(
+            reference
+                .take_current_provider_audio(reference_first)
+                .is_some()
+        );
+        let epoch = delayed.playback_epoch().unwrap();
+        delayed.pause_native_playback(2, epoch);
+        delayed.pause_native_playback(3, epoch);
+        let resumed = delayed.playback_local(4);
+        let second = reference.playback_local(2);
+        assert_eq!(
+            delayed.take_current_provider_audio(resumed).unwrap(),
+            reference.take_current_provider_audio(second).unwrap()
+        );
+    }
+
+    #[test]
+    fn native_capacity_pause_does_not_preserve_split_across_gap_or_revocation() {
+        for mode in 0..3 {
+            let (mut bridge, driver, owner) = bridge();
+            driver.output(&[1700; 480]).unwrap();
+            let first = bridge.playback_local(1);
+            assert!(bridge.take_current_provider_audio(first).is_some());
+            let epoch = bridge.playback_epoch().unwrap();
+            let next = match mode {
+                0 => {
+                    bridge.pause_native_playback(3, epoch);
+                    4
+                }
+                1 => {
+                    bridge.pause_native_playback(2, epoch + 1);
+                    3
+                }
+                _ => {
+                    bridge.pause_native_playback(2, epoch);
+                    owner.cancel();
+                    3
+                }
+            };
+            let frame = bridge.playback_local(next);
+            assert!(bridge.take_current_provider_audio(frame).is_none());
+        }
+    }
+
+    #[test]
     fn native_explicit_purge_retires_old_split_and_rejects_stale_ack() {
         use crate::speech_to_speech::media::{PlaybackMode, admitted_native_call_media};
 
@@ -555,17 +625,18 @@ mod tests {
         driver.output(&[1000; 480]).unwrap();
         let first = native_bridge.playback_local(1);
         assert!(native_bridge.take_current_provider_audio(first).is_some());
+        native_bridge.pause_native_playback(2, 0);
         driver.interrupt_from_provider().unwrap();
         let Some(NativePlaybackState::Purge(request)) = native_bridge.native_playback_state()
         else {
             panic!("native cut absent");
         };
         assert_eq!((request.from_epoch(), request.to_epoch()), (0, 1));
-        let second = native_bridge.playback_local(2);
+        let second = native_bridge.playback_local(3);
         assert!(native_bridge.take_current_provider_audio(second).is_none());
         driver.output(&[-2000; 480]).unwrap();
         assert!(native_bridge.acknowledge_native_purge(&request).unwrap());
-        let actual = native_bridge.playback_local(3);
+        let actual = native_bridge.playback_local(4);
         let actual = native_bridge.take_current_provider_audio(actual).unwrap();
         let (mut reference, reference_driver, _) = bridge();
         reference_driver.output(&[-2000; 480]).unwrap();
@@ -868,6 +939,34 @@ mod consumption_tests {
             .take_current_tracked(frame)
             .unwrap()
             .mark_enqueued(NonZeroU64::new(tick).unwrap())
+    }
+
+    #[test]
+    fn native_capacity_pause_preserves_tracked_fence_until_consumed() {
+        let (mut bridge, driver, _) = bridge();
+        driver.output(&[25; 480]).unwrap();
+        let (consumed, mut receipt) = oneshot::channel();
+        driver.finish_turn_tracked(consumed).unwrap();
+        assert!(tick(&mut bridge, 1).is_none());
+        assert!(tick(&mut bridge, 2).is_none());
+        assert!(tick(&mut bridge, 3).is_none());
+        let epoch = bridge.playback_epoch().unwrap();
+        bridge.pause_native_playback(4, epoch);
+        bridge.pause_native_playback(5, epoch);
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let last = bridge.playback_local(6);
+        let last = bridge.take_current_tracked(last).unwrap();
+        assert!(last.has_consumption_fence());
+        let fence = last.mark_enqueued(NonZeroU64::new(4).unwrap()).unwrap();
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(bridge.confirm_consumed(fence, 4));
+        assert_eq!(receipt.try_recv(), Ok(()));
     }
 
     #[test]

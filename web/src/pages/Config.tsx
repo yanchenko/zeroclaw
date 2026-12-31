@@ -321,7 +321,7 @@ export default function Config() {
       }
       if (
         activeSection.key === "channels" &&
-        ["telegram", "wechat", "line"].includes(typeParam)
+        ["telegram", "telegram_account", "wechat", "line"].includes(typeParam)
       ) {
         channelExtraTabs.push({
           key: "bind",
@@ -1005,6 +1005,12 @@ function isDirectChannelSetting(path: string): boolean {
   return rest.length > 0 && !rest.includes(".");
 }
 
+/** The enrollment flow manages Telegram account state and identity. */
+function configFormEntries(entries: ListResponseEntry[], prefix: string): ListResponseEntry[] {
+  if (!prefix.startsWith("channels.telegram_account.")) return entries;
+  return entries.filter((entry) => entry.tab !== "Connection" || entry.path === `${prefix}.native_library`);
+}
+
 /**
  * Build `SectionTabSpec[]` from the `tab` field on wire entries.
  *
@@ -1093,7 +1099,7 @@ function WireTabForm({
   if (!entries) return null; // loading
 
   const ctx = { reloadKey, title, onSaved, drifted: drift };
-  const tabs = wireTabSpecs(entries, prefix, ctx);
+  const tabs = wireTabSpecs(configFormEntries(entries, prefix), prefix, ctx);
 
   if (tabs || extraTabs) {
     const all = [...(tabs ?? []), ...(extraTabs ?? [])];
