@@ -460,11 +460,11 @@ test('transcript is explicitly enabled, read, expired and cleared without backgr
     reads++;
     // Wall-clock correction during a real GET must not extend the server TTL.
     Date.now=()=>originalNow()-60_000;
-    return json({enabled,last:enabled?{
+    return json({enabled,summary_route:null,last:enabled?{
       call_id:'opaque-call',turns:[
         {role:'caller',sequence:1,text:'fixture-private caller',finalized:true},
         {role:'assistant',sequence:2,text:'<script>fixture-private reply</script>',finalized:false},
-      ],gap:true,interrupted:true,missing_caller:false,missing_assistant:false,coverage_unknown:true,
+      ],gap:true,interrupted:true,missing_caller:false,missing_assistant:false,coverage_unknown:true,summary_attempt:null,
     }:null,expires_in_secs:enabled?1:0});
   };
   const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
@@ -492,6 +492,7 @@ test('transcript is explicitly enabled, read, expired and cleared without backgr
     assert.ok(rendered().includes('Call was interrupted.'));
     assert.ok(!rendered().includes('Assistant transcript missing.'));
     assert.ok(!rendered().includes('opaque-call'));
+    assert.equal(button('Generate summary'),undefined,'no available explicit summary route');
     assert.equal(tree.root.findAllByType('script').length,0);
     assert.equal(tree.root.findAll(n=>n.props.dangerouslySetInnerHTML!==undefined).length,0);
     assert.ok(expireView,'backward wall clock adjustment cannot extend remaining server TTL');
@@ -521,9 +522,9 @@ test('transcript response and controls cannot outlive paired authority or curren
   let consentWrites=0;
   let resolveRead:((r:Response)=>void)|undefined;
   let oldSignal:AbortSignal|null|undefined;
-  const transcript=()=>json({enabled:true,last:{
+  const transcript=()=>json({enabled:true,summary_route:null,last:{
     call_id:'scope-private',turns:[{role:'caller',sequence:1,text:'scope-private transcript',finalized:true}],
-    gap:false,interrupted:false,missing_caller:false,missing_assistant:true,coverage_unknown:true,
+    gap:false,interrupted:false,missing_caller:false,missing_assistant:true,coverage_unknown:true,summary_attempt:null,
   },expires_in_secs:60});
   globalThis.fetch=async(input,init)=>{
     const path=new URL(String(input),'http://localhost:42617').pathname;
@@ -571,6 +572,85 @@ test('transcript response and controls cannot outlive paired authority or curren
     assert.ok(!rendered().includes('scope-private transcript'));
     assert.equal(button('View last call transcript'),undefined);
     assert.equal(reads,3);
+  } finally {
+    await act(async()=>tree.unmount());
+  }
+});
+
+test('last-call summary is one explicit bounded attempt and stale responses stay private', async () => {
+  const root='/api/telegram-account/onboarding';
+  const json=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+  const route={provider_ref:'openai.personal',model:'summary-model',revision:'route-revision'};
+  let generation=1;
+  let reads=0;
+  let writes=0;
+  let attempted=false;
+  let pending=false;
+  let resolveSummary:((response:Response)=>void)|undefined;
+  let summarySignal:AbortSignal|null|undefined;
+  const snapshot=()=>json({enabled:true,summary_route:route,last:{
+    call_id:'summary-call',turns:[{role:'caller',sequence:1,text:'private observed fragment',finalized:false}],
+    gap:true,interrupted:false,missing_caller:false,missing_assistant:true,coverage_unknown:true,
+    summary_attempt:attempted?{provider_ref:route.provider_ref,model:route.model,result:pending?null:'<script>private cached summary</script>',in_flight:pending}:null,
+  },expires_in_secs:60});
+  globalThis.fetch=async(input,init)=>{
+    const path=new URL(String(input),'http://localhost:42617').pathname;
+    if(path==='/api/agents/available') return json({agents:[{alias:'agent',enabled:true}]});
+    if(path===root+'/status') return json({
+      phase:'connected',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
+      candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,account_generation:generation,voice_provider:'gpt_live.personal'},
+      verified_username:null,chat_allowed:true,voice_allowed:true,voice_available:true,voice_restart_required:false,
+    });
+    assert.equal(init?.cache,'no-store');
+    if(path===root+'/transcript'){reads++;return snapshot();}
+    assert.equal(path,root+'/transcript-summary');
+    assert.equal(init?.method,'POST');
+    assert.deepEqual(JSON.parse(String(init?.body)),{call_id:'summary-call',...route});
+    assert.ok(init?.signal);
+    writes++;
+    attempted=true;pending=true;summarySignal=init?.signal;
+    return new Promise<Response>(resolve=>{resolveSummary=resolve;});
+  };
+  const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
+  let tree!:ReactTestRenderer;
+  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
+  try {
+    const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label));
+    const rendered=()=>JSON.stringify(tree.toJSON());
+    const click=async(label:string)=>act(async()=>{button(label)!.props.onClick();await flush();});
+    assert.equal(writes,0);
+    await click('View last call transcript');
+    assert.equal(writes,0);
+    assert.equal(reads,1);
+    assert.ok(rendered().includes('openai.personal'));
+    assert.ok(rendered().includes('summary-model'));
+    assert.ok(rendered().includes('may incur cost'));
+    assert.ok(rendered().includes('Partial'));
+    const submit=button('Generate summary')!.props.onClick;
+    await act(async()=>{submit();submit();await flush();});
+    assert.equal(writes,1,'double-click does not issue a second summary');
+    assert.ok(resolveSummary);
+    pending=false;
+    await act(async()=>{resolveSummary!(snapshot());await flush();});
+    assert.ok(rendered().includes('private cached summary'));
+    assert.equal(tree.root.findAllByType('script').length,0);
+    assert.equal(button('Generate summary'),undefined);
+    await click('View last call transcript');
+    assert.equal(writes,1,'reread only retrieves cached result');
+    assert.ok(rendered().includes('private cached summary'));
+    // New enrolled account with a distinct local authority and fresh snapshot.
+    generation++;attempted=false;
+    await act(async()=>{intervalCallback?.();await flush();});
+    assert.ok(!rendered().includes('private cached summary'));
+    await click('View last call transcript');
+    await act(async()=>{button('Generate summary')!.props.onClick();await flush();});
+    assert.equal(writes,2);
+    await act(async()=>{fakeWindow.dispatchEvent(new Event('zeroclaw-credentials-changed'));await flush();});
+    assert.equal(summarySignal?.aborted,true);
+    pending=false;
+    await act(async()=>{resolveSummary!(snapshot());await flush();});
+    assert.ok(!rendered().includes('private cached summary'),'old response cannot repopulate current scope');
+    assert.equal(writes,2);
   } finally {
     await act(async()=>tree.unmount());
   }
