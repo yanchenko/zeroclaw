@@ -5985,14 +5985,14 @@ impl TelegramChannel {
     /// Includes built-in runtime commands, user-installed skill commands, and
     /// enabled tool commands from the configuration.
     async fn register_bot_commands(&self) {
-        let mut commands: Vec<serde_json::Value> = vec![
-            serde_json::json!({ "command": "new",    "description": telegram_cli_string("channel-telegram-cmd-new-desc") }),
-            serde_json::json!({ "command": "clear",  "description": telegram_cli_string("channel-telegram-cmd-clear-desc") }),
-            serde_json::json!({ "command": "stop",   "description": telegram_cli_string("channel-telegram-cmd-stop-desc") }),
-            serde_json::json!({ "command": "model",  "description": telegram_cli_string("channel-telegram-cmd-model-desc") }),
-            serde_json::json!({ "command": "models", "description": telegram_cli_string("channel-telegram-cmd-models-desc") }),
-            serde_json::json!({ "command": "config", "description": telegram_cli_string("channel-telegram-cmd-config-desc") }),
-        ];
+        let mut commands: Vec<serde_json::Value> = zeroclaw_commands::telegram_bot_menu_commands()
+            .map(|(command, description_key)| {
+                serde_json::json!({
+                    "command": command,
+                    "description": telegram_cli_string(description_key),
+                })
+            })
+            .collect();
 
         // Track registered names to deduplicate across skills and tools.
         let mut used_names: std::collections::HashSet<String> = commands
@@ -36125,10 +36125,9 @@ mod tests {
         assert_eq!(content, "[Forwarded from @bob] [IMAGE:/tmp/photo.jpg]");
     }
 
-    /// The 6 built-in Telegram command entries, resolved through the i18n
-    /// catalog exactly as production's `register_bot_commands` does. Shared
-    /// by every `register_bot_commands_*` test so expectations stay in sync
-    /// with production ordering/content regardless of the active locale.
+    /// Pin the public menu order and localized description keys independently
+    /// of the implementation's catalog projection. Resolve the active locale
+    /// so these wire tests are usable in any test process.
     fn expected_builtin_command_json() -> Vec<serde_json::Value> {
         let entries = [
             ("new", "channel-telegram-cmd-new-desc"),
@@ -36771,6 +36770,14 @@ mod tests {
         )
         .unwrap();
 
+        let colliding_skill = workspace.path().join("skills").join("new");
+        std::fs::create_dir_all(&colliding_skill).unwrap();
+        std::fs::write(
+            colliding_skill.join("SKILL.md"),
+            "---\nname: new\ndescription: A skill colliding with the built-in menu\n---\n# New\n",
+        )
+        .unwrap();
+
         let mock_server = MockServer::start().await;
 
         let mut commands = expected_builtin_command_json();
@@ -36798,7 +36805,14 @@ mod tests {
             mention_only,
         )
         .with_mock_api_base(mock_server.uri())
-        .with_workspace_dir(workspace.path().to_path_buf());
+        .with_workspace_dir(workspace.path().to_path_buf())
+        .with_tool_command_specs(vec![
+            ("weather".into(), "A tool colliding with the skill".into()),
+            (
+                "Model".into(),
+                "A tool colliding with a built-in command".into(),
+            ),
+        ]);
 
         ch.register_bot_commands().await;
     }
