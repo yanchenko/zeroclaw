@@ -2324,7 +2324,7 @@ mod tests {
                 voice_provider: plan.voice_provider.clone(),
             },
             backend: VAULT_FORMAT.into(),
-            api_hash: "synthetic-fixture-secret".into(),
+            api_hash: "0123456789abcdef0123456789abcdef".into(),
             database_key: vec![7; 32],
             chat_allowed: false,
             grant_nonce: None,
@@ -2335,6 +2335,8 @@ mod tests {
     fn draft(cfg: &Config) -> (Draft, mpsc::Sender<LoginPrompt>) {
         let plan = plan(cfg, "private", "agent").unwrap();
         private_dir(&plan.state, true).unwrap();
+        // A persisted enrollment has the same private TDLib child as real setup.
+        private_dir(&plan.state.join("tdlib"), true).unwrap();
         let (tx, prompts) = mpsc::channel(1);
         let record = record(&plan);
         (
@@ -2345,7 +2347,7 @@ mod tests {
                 plan,
                 config_revision: None,
                 api_id: 1,
-                api_hash: Zeroizing::new("synthetic-fixture-secret".into()),
+                api_hash: Zeroizing::new("0123456789abcdef0123456789abcdef".into()),
                 database_key: Zeroizing::new(vec![7; 32]),
                 cancel: CancellationToken::new(),
                 prompts,
