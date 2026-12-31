@@ -14,6 +14,7 @@ struct AccountFixture {
     sends: Arc<StdMutex<Vec<String>>>,
     draft_actions: Arc<StdMutex<Vec<AccountDraftAction>>>,
     preview_delivered: Arc<tokio::sync::Notify>,
+    reject_next_draft_create: Arc<std::sync::atomic::AtomicBool>,
     epoch: NativeIdentityEpoch,
     registration: NativeAccountRegistration,
     incoming: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<ChannelMessage>>,
@@ -108,6 +109,8 @@ impl AccountFixture {
         let actions = draft_actions.clone();
         let preview_delivered = Arc::new(tokio::sync::Notify::new());
         let preview = preview_delivered.clone();
+        let reject_next_draft_create = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reject_create = reject_next_draft_create.clone();
         ::zeroclaw_spawn::spawn!(async move {
             while let Some(offer) = outbound.recv().await {
                 let Some(channel) = weak.upgrade() else {
@@ -115,6 +118,18 @@ impl AccountFixture {
                 };
                 if let Ok(command) = channel.claim_outbound_for(epoch, offer).await {
                     assert_eq!(command.chat_id(), 42);
+                    if command.draft_action() == Some(AccountDraftAction::Create)
+                        && reject_create.swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        assert_eq!(
+                            channel
+                                .complete_native_claim(epoch, command, SubmissionOutcome::Rejected)
+                                .await
+                                .unwrap(),
+                            SubmissionOutcome::Rejected
+                        );
+                        continue;
+                    }
                     if channel.validate_native_claim(epoch, &command).await.is_ok() {
                         command.begin_native_handoff().unwrap();
                         assert!(
@@ -159,6 +174,7 @@ impl AccountFixture {
             sends,
             draft_actions,
             preview_delivered,
+            reject_next_draft_create,
             epoch,
             registration,
             incoming: tokio::sync::Mutex::new(incoming),
@@ -528,6 +544,32 @@ async fn telegram_account_dispatch_streams_one_confirmed_message_then_finalizes_
     assert_eq!(sends.len(), actions.len());
     assert!(sends[1].contains("First visible sentence.") && !sends[1].contains("Final sentence."));
     assert!(sends.last().unwrap().contains("Final sentence."));
+}
+
+#[tokio::test]
+async fn telegram_account_dispatch_known_unoffered_preview_falls_back_to_one_final() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(
+        AccountFixture::open_with_options(
+            &dir.path().join("receipts.sqlite"),
+            AccountChannelOptions {
+                partial_streaming: true,
+                ..Default::default()
+            },
+        )
+        .await,
+    );
+    f.reject_next_draft_create
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
+    let msg = f.candidate(7, "synthetic private question").await.unwrap();
+    dispatch(ctx, vec![msg]).await;
+    assert!(
+        !f.reject_next_draft_create
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+    assert!(f.draft_actions.lock().unwrap().is_empty());
+    assert_eq!(f.sends.lock().unwrap().as_slice(), ["ok"]);
 }
 
 #[tokio::test]

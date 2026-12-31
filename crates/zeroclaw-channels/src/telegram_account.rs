@@ -5489,6 +5489,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_draft_proven_no_visible_create_releases_one_final_only() {
+        use ConversationCapabilityReadiness as R;
+        for (offered, unknown, cancelled) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            let dir = private_test_dir();
+            let (channel, mut outbound, epoch) = enrolled_with_options(
+                dir.path().join("receipts.sqlite"),
+                AccountChannelOptions {
+                    partial_streaming: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let (msg, listener) = bound_text(&channel, epoch).await;
+            let cancel = CancellationToken::new();
+            let placeholder = SendMessage::reply_to(&msg, "...").with_cancellation(cancel.clone());
+            let (draft, ()) = tokio::join!(channel.send_draft(&placeholder), async {
+                let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+                assert_eq!(claim.draft_action(), Some(AccountDraftAction::Create));
+                if offered {
+                    channel.validate_native_claim(epoch, &claim).await.unwrap();
+                    claim.begin_native_handoff().unwrap();
+                }
+                if cancelled {
+                    cancel.cancel();
+                }
+                let outcome = if unknown {
+                    SubmissionOutcome::Unknown
+                } else {
+                    SubmissionOutcome::Rejected
+                };
+                assert_eq!(
+                    channel
+                        .complete_native_claim(epoch, claim, outcome)
+                        .await
+                        .unwrap(),
+                    outcome
+                );
+            });
+            let response = SendMessage::reply_to(&msg, "ordinary final");
+            if unknown || cancelled {
+                assert!(draft.is_err());
+                assert!(channel.send_final(&response).await.is_err());
+                assert_eq!(channel.native_transport_is_sealed(), unknown);
+            } else {
+                assert!(draft.unwrap().is_none());
+                assert!(!channel.native_transport_is_sealed());
+                assert_ne!(
+                    channel.draft_update_readiness(&placeholder).await,
+                    R::Available
+                );
+                assert!(channel.send_draft(&placeholder).await.is_err());
+                let (finalized, ()) = tokio::join!(channel.send_final(&response), async {
+                    let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+                    assert_eq!(claim.draft_action(), None);
+                    channel.validate_native_claim(epoch, &claim).await.unwrap();
+                    claim.begin_native_handoff().unwrap();
+                    channel
+                        .complete_native_claim(epoch, claim, SubmissionOutcome::Delivered)
+                        .await
+                        .unwrap();
+                });
+                finalized.unwrap();
+                assert!(channel.send_final(&response).await.is_err());
+            }
+            assert!(outbound.try_recv().is_err());
+            channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn account_draft_permanent_delete_retires_only_confirmed_target_before_ffi() {
         let dir = private_test_dir();
         let (channel, mut outbound, epoch) = enrolled_with_options(
