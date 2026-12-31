@@ -3692,7 +3692,7 @@ impl Channel for TelegramAccountChannel {
     async fn inbound_authority_current(&self, msg: &ChannelMessage) -> Result<bool> {
         let msg = msg.clone();
         self.worker
-            .call(move |s| {
+            .call_before_native_handoff(move |s| {
                 s.expire(Instant::now());
                 Ok(s.active.get(&msg.id).is_some_and(|a| {
                     !a.bound
@@ -3712,7 +3712,7 @@ impl Channel for TelegramAccountChannel {
         }
         let msg = msg.clone();
         self.worker
-            .call(move |s| {
+            .call_before_native_handoff(move |s| {
                 s.expire(Instant::now());
                 let Some(a) = s.active.get(&msg.id) else {
                     return Ok(DeferredMediaStatus::Blocked);
@@ -3754,7 +3754,7 @@ impl Channel for TelegramAccountChannel {
         let cancel_key = cancel.clone();
         let key = self
             .worker
-            .call(move |s| {
+            .call_before_native_handoff(move |s| {
                 let now = Instant::now();
                 s.expire(now);
                 let a = s
@@ -3787,6 +3787,10 @@ impl Channel for TelegramAccountChannel {
                 })
             })
             .await?;
+        ensure!(
+            !self.worker.stop.is_cancelled() && !key.expired(),
+            "account media reservation revoked"
+        );
         let deadline = key.deadline;
         let lifetime = key.lifetime.clone();
         let (completion, rx) = oneshot::channel();
@@ -4002,7 +4006,7 @@ impl Channel for TelegramAccountChannel {
         }
         let receipt = receipt.to_owned();
         self.worker
-            .call(move |s| {
+            .call_before_native_handoff(move |s| {
                 s.expire(Instant::now());
                 let Some(a) = s.active.get(&receipt) else {
                     return Ok(R::Unknown);
