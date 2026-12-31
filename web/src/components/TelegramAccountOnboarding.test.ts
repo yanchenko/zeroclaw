@@ -434,6 +434,7 @@ test('transcript is explicitly enabled, read, expired and cleared without backgr
   const consents:boolean[]=[];
   let expireView:(()=>void)|undefined;
   const originalTimeout=fakeWindow.setTimeout;
+  const originalNow=Date.now;
   fakeWindow.setTimeout=((callback:()=>void,delay?:number,...args:unknown[])=>{
     if (typeof delay==='number' && delay<=1000 && typeof callback==='function') expireView=callback;
     return originalTimeout(callback,delay,...args);
@@ -457,11 +458,13 @@ test('transcript is explicitly enabled, read, expired and cleared without backgr
     assert.equal(init?.method??'GET','GET');
     assert.ok(init?.signal);
     reads++;
+    // Wall-clock correction during a real GET must not extend the server TTL.
+    Date.now=()=>originalNow()-60_000;
     return json({enabled,last:enabled?{
       call_id:'opaque-call',turns:[
         {role:'caller',sequence:1,text:'fixture-private caller',finalized:true},
         {role:'assistant',sequence:2,text:'<script>fixture-private reply</script>',finalized:false},
-      ],gap:true,interrupted:true,missing_caller:false,missing_assistant:true,coverage_unknown:true,
+      ],gap:true,interrupted:true,missing_caller:false,missing_assistant:false,coverage_unknown:true,
     }:null,expires_in_secs:enabled?1:0});
   };
   const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
@@ -487,11 +490,11 @@ test('transcript is explicitly enabled, read, expired and cleared without backgr
     assert.ok(rendered().includes('Observed transcript may be incomplete.'));
     assert.ok(rendered().includes('Some transcript content was lost.'));
     assert.ok(rendered().includes('Call was interrupted.'));
-    assert.ok(rendered().includes('Assistant transcript missing.'));
+    assert.ok(!rendered().includes('Assistant transcript missing.'));
     assert.ok(!rendered().includes('opaque-call'));
     assert.equal(tree.root.findAllByType('script').length,0);
     assert.equal(tree.root.findAll(n=>n.props.dangerouslySetInnerHTML!==undefined).length,0);
-    assert.ok(expireView);
+    assert.ok(expireView,'backward wall clock adjustment cannot extend remaining server TTL');
     await act(async()=>{expireView!();await flush();});
     assert.ok(!rendered().includes('fixture-private'),'local view expires no later than server TTL');
     await click('View last call transcript');
@@ -502,6 +505,7 @@ test('transcript is explicitly enabled, read, expired and cleared without backgr
     assert.equal(reads,2);
     assert.ok(!JSON.stringify([...stored]).includes('fixture-private'),'no browser persistence');
   } finally {
+    Date.now=originalNow;
     fakeWindow.setTimeout=originalTimeout;
     if(tree) await act(async()=>tree.unmount());
   }
@@ -552,6 +556,7 @@ test('transcript response and controls cannot outlive paired authority or curren
     assert.ok(!rendered().includes('scope-private transcript'));
     await act(async()=>{button('View last call transcript')!.props.onClick();await flush();});
     assert.ok(rendered().includes('scope-private transcript'));
+    assert.ok(rendered().includes('Assistant transcript missing.'));
     const oldDisable=button('Disable and clear transcript')!.props.onClick;
     generation++;
     await act(async()=>{intervalCallback?.();await flush();});
