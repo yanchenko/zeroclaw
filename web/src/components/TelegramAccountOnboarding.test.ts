@@ -86,7 +86,7 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
   assert.deepEqual(bodies.find(b=>b.path===root+'/answer')!.body,{setup_id:'setup1',prompt_id:'prompt1',value:'12345'});
   assert.deepEqual(bodies.find(b=>b.path===root+'/confirm')!.body,{setup_id:'setup1',allow_chat:true});
   assert.deepEqual([...stored.values()],['fixture-paired-device']);
-  await act(async () => { input(p=>p.type==='checkbox').props.onChange({target:{checked:false}}); await flush(); });
+  await act(async () => { tree.root.findAllByType('button').find(node=>node.props['aria-label']==='Disable chat')!.props.onClick(); await flush(); });
   assert.deepEqual(bodies.find(b=>b.path===root+'/consent')!.body,{allow_chat:false});
   assert.equal(allowed,false);
   await act(async () => tree.unmount());
@@ -169,9 +169,9 @@ test('a restored private binding enables Chat only after verification', async ()
   await act(async()=>{tree.root.findAllByType('button').find(n=>n.children.includes('Finish setup'))!.props.onClick();await flush();});
   assert.deepEqual(calls,[{path:root+'/confirm',body:{setup_id:'setup-fixture',allow_chat:false}}]);
   await act(async()=>{intervalCallback?.();await flush();});
-  const consent=tree.root.findByType('input');
-  assert.equal(consent.props.checked,false);
-  await act(async()=>{consent.props.onChange({target:{checked:true}});await flush();});
+  const consent=tree.root.findAllByType('button').find(n=>n.props['aria-label']==='Enable chat')!;
+  assert.equal(consent.props.disabled,false);
+  await act(async()=>{consent.props.onClick();await flush();});
   assert.deepEqual(calls,[{path:root+'/confirm',body:{setup_id:'setup-fixture',allow_chat:false}},{path:root+'/consent',body:{allow_chat:true}}]);
   await act(async()=>tree.unmount());
 });

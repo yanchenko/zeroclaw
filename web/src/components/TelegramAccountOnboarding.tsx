@@ -211,7 +211,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
     <Card className="p-5 space-y-4 max-w-3xl">
       <div>
         <h2 className="text-base font-semibold">{t('telegram_account.title')}</h2>
-        <p className="text-sm text-pc-text-muted">{t('telegram_account.description')}</p>
+        {!active && <p className="text-sm text-pc-text-muted">{t('telegram_account.description')}</p>}
       </div>
       <p className={phase === 'confirm_owner' ? 'sr-only' : 'text-sm font-medium'} aria-live="polite">{t('telegram_account.phase.' + phase)}</p>
       {error && <p role="alert" className="text-sm text-status-error">{t('telegram_account.failed')}</p>}
@@ -307,8 +307,25 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
       )}
       {active && candidate && (
         <div className="space-y-2">
-          <p className="text-sm">{t('telegram_account.alias')}: {candidate.alias} · {t('telegram_account.owner_id')}: {candidate.owner_id} · {t('telegram_account.agent')}: {candidate.agent}</p>
-          <label className="flex gap-2 text-sm"><input type="checkbox" checked={status.chat_allowed} disabled={busy} onChange={e => { const value = e.target.checked; void action(() => post('/consent', { allow_chat: value })); }} />{t('telegram_account.remember_chat')}</label>
+          <details className="text-sm text-pc-text-muted">
+            <summary className="cursor-pointer">{t('telegram_account.identity_details')}</summary>
+            <div className="mt-2 space-y-1">
+              {!channelAlias && <p>{t('telegram_account.alias')}: {candidate.alias}</p>}
+              <p>{t('telegram_account.owner_id')}: {candidate.owner_id}</p>
+              <p>{t('telegram_account.agent')}: {candidate.agent}</p>
+            </div>
+          </details>
+          <div className="space-y-2 border-t border-pc-border pt-3 text-sm">
+            <p className="font-medium">{t('telegram_account.chat.title')}</p>
+            <p aria-live="polite">{t(status.chat_allowed ? 'telegram_account.chat.enabled' : 'telegram_account.chat.disabled')}</p>
+            {!status.chat_allowed && <p className="text-xs text-pc-text-muted">{t('telegram_account.remember_chat')}</p>}
+            <Button
+              variant={status.chat_allowed ? 'ghost' : 'primary'}
+              aria-label={t(status.chat_allowed ? 'telegram_account.chat.disable' : 'telegram_account.chat.enable')}
+              disabled={busy}
+              onClick={() => void action(() => post('/consent', { allow_chat: !status.chat_allowed }))}
+            >{t(status.chat_allowed ? 'entity_toggle.disable' : 'entity_toggle.enable')}</Button>
+          </div>
           <p className="text-xs text-pc-text-muted">{t('telegram_account.voice_later')}</p>
         </div>
       )}
