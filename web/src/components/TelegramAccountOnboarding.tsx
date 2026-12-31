@@ -384,9 +384,10 @@ export function TelegramAccountOnboarding() {
   };
   const currentTranscriptScope = active ? transcriptScope(status) : null;
   const visibleTranscript = transcriptDisplay?.scope === currentTranscriptScope ? transcriptDisplay : null;
+  const localSummaryPending = transcriptRequest.current !== null && visibleTranscript?.last?.summary_attempt?.in_flight === true;
   const canUseTranscript = () => !!currentTranscriptScope && statusSnapshot.current === status && freshRef.current && !busyRef.current;
   const changeTranscriptConsent = (allow: boolean) => {
-    if (!canUseTranscript() || !currentTranscriptScope) return;
+    if (!canUseTranscript() || !currentTranscriptScope || (allow && transcriptRequest.current !== null)) return;
     const scope = currentTranscriptScope;
     clearTranscript();
     transcriptScopeRef.current = scope;
@@ -397,7 +398,7 @@ export function TelegramAccountOnboarding() {
     });
   };
   const readTranscript = () => {
-    if (!canUseTranscript() || !currentTranscriptScope) return;
+    if (!canUseTranscript() || !currentTranscriptScope || transcriptRequest.current !== null) return;
     const scope = currentTranscriptScope;
     clearTranscript();
     transcriptScopeRef.current = scope;
@@ -628,9 +629,9 @@ export function TelegramAccountOnboarding() {
               <p className="font-medium">{t('telegram_account.transcript.title')}</p>
               <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.help')}</p>
               <div className="flex flex-wrap gap-2">
-                <Button variant="ghost" disabled={busy} onClick={() => changeTranscriptConsent(true)}>{t('telegram_account.transcript.enable')}</Button>
+                <Button variant="ghost" disabled={busy || localSummaryPending} onClick={() => changeTranscriptConsent(true)}>{t('telegram_account.transcript.enable')}</Button>
                 <Button variant="ghost" disabled={busy} onClick={() => changeTranscriptConsent(false)}>{t('telegram_account.transcript.clear')}</Button>
-                <Button variant="ghost" disabled={busy} onClick={readTranscript}>{t('telegram_account.transcript.view')}</Button>
+                <Button variant="ghost" disabled={busy || localSummaryPending} onClick={readTranscript}>{t('telegram_account.transcript.view')}</Button>
               </div>
               {visibleTranscript && <p aria-live="polite">{t(visibleTranscript.enabled ? 'telegram_account.transcript.enabled' : 'telegram_account.transcript.disabled')}</p>}
               {visibleTranscript?.last === null && <p>{t('telegram_account.transcript.none')}</p>}
