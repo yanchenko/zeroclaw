@@ -6,8 +6,10 @@ use super::{
     media::{self, AdmittedCallMedia, MediaEndpoint, PlaybackMode},
 };
 use crate::telegram_account::{
+    ClaimedLiveUserText, LiveInputNotice, LiveNoticeKind, LiveNoticeSource, LiveUserTextClaim,
     MAX_ACCOUNT_TEXT_BYTES, NativeCallAuthority, NativeCallLease, NativeIdentityEpoch,
-    SelectiveReceiveWindow, SelectiveTextReceipt, TelegramAccountChannel, TextUpdate,
+    NativeLiveReceivePermit, SelectiveReceiveWindow, SelectiveTextReceipt, TelegramAccountChannel,
+    TextUpdate,
 };
 use anyhow::{Result, ensure};
 use std::sync::Arc;
@@ -68,13 +70,16 @@ impl NativeVoiceRoute {
         let (endpoint, mut media) = self.admit_media_now(lease)?;
         let (tx, rx) = mpsc::channel(8);
         let authority = lease.authority();
+        let permit = self
+            .actor
+            .prepare_live_receive_permit(lease, media.stop.clone())?;
         media.live_text = Some(LiveTextInbox {
             actor: self.actor.clone(),
             authority,
             rx,
         });
         let ingress = NativeLiveTextIngress {
-            actor: self.actor.clone(),
+            permit,
             authority,
             stop: media.stop.clone(),
             tx,
@@ -108,10 +113,26 @@ pub enum LiveTextOutcome {
     Unknown,
 }
 
+/// A status result and its optional move-only local notice authority. Written
+/// controls have no notice; a failure still must pass the actor's Chat gate.
+pub struct LiveTextDelivery {
+    outcome: LiveTextOutcome,
+    notice: Option<LiveInputNotice>,
+}
+impl LiveTextDelivery {
+    pub fn outcome(&self) -> LiveTextOutcome {
+        self.outcome
+    }
+
+    pub fn into_notice(self) -> Option<LiveInputNotice> {
+        self.notice
+    }
+}
+
 /// Exact call-local ingress. It accepts only the opaque capture and body
 /// from this admitted actor. A full queue rejects before a durable claim.
 pub struct NativeLiveTextIngress {
-    actor: Arc<TelegramAccountChannel>,
+    permit: Option<NativeLiveReceivePermit>,
     authority: NativeCallAuthority,
     stop: CancellationToken,
     tx: mpsc::Sender<LiveTextInput>,
@@ -122,8 +143,10 @@ impl NativeLiveTextIngress {
     /// grants and this exact active call before body projection.
     pub fn begin_receive(&self, identity: NativeIdentityEpoch) -> Result<SelectiveReceiveWindow> {
         ensure!(!self.stop.is_cancelled(), "live text input closed");
-        self.actor
-            .begin_selective_receive_for_call(identity, self.authority)
+        self.permit
+            .as_ref()
+            .ok_or_else(|| anyhow::Error::msg("account live Chat grant absent"))?
+            .begin_receive(identity)
     }
 
     /// Never wait for the provider or actor on the native media owner.
@@ -131,33 +154,35 @@ impl NativeLiveTextIngress {
         &self,
         receipt: SelectiveTextReceipt,
         update: TextUpdate,
-    ) -> Result<oneshot::Receiver<LiveTextOutcome>> {
+    ) -> Result<oneshot::Receiver<LiveTextDelivery>> {
         ensure!(
-            !self.stop.is_cancelled()
-                && receipt.matches_live_call(self.authority)
+            receipt.matches_live_call(self.authority)
+                && receipt.matches_update(&update)
                 && !update.body.trim().is_empty()
                 && update.body.len() <= MAX_ACCOUNT_TEXT_BYTES
                 && !update.body.contains('\0'),
             "live text input denied"
         );
-        receipt.check_projection_deadline()?;
         let (completion, outcome) = oneshot::channel();
-        self.tx
-            .try_send(LiveTextInput {
-                receipt,
-                update,
-                completion: LiveTextCompletion {
-                    tx: Some(completion),
-                    unsettled: LiveTextOutcome::Rejected,
-                },
-            })
-            .map_err(|_| anyhow::Error::msg("live text inbox unavailable"))?;
+        let eligible = !self.stop.is_cancelled() && receipt.check_projection_deadline().is_ok();
+        let input = LiveTextInput {
+            update,
+            completion: LiveTextCompletion {
+                tx: Some(completion),
+                source: Some(LiveNoticeSource::Unclaimed(receipt)),
+                unsettled: LiveTextOutcome::Rejected,
+            },
+        };
+        if eligible {
+            // A full or closed queue drops the unoffered input. Its move-only
+            // completion returns the receipt for an explicit local notice.
+            let _ = self.tx.try_send(input);
+        }
         Ok(outcome)
     }
 }
 
 struct LiveTextInput {
-    receipt: SelectiveTextReceipt,
     update: TextUpdate,
     completion: LiveTextCompletion,
 }
@@ -165,7 +190,8 @@ struct LiveTextInput {
 /// A queued input dropped before handing off is known unoffered. Once the
 /// provider control is offered, an abandoned receipt is unknown, not retryable.
 struct LiveTextCompletion {
-    tx: Option<oneshot::Sender<LiveTextOutcome>>,
+    tx: Option<oneshot::Sender<LiveTextDelivery>>,
+    source: Option<LiveNoticeSource>,
     unsettled: LiveTextOutcome,
 }
 impl LiveTextCompletion {
@@ -178,17 +204,34 @@ impl LiveTextCompletion {
         }
     }
 
+    fn report(&mut self, outcome: LiveTextOutcome) {
+        let Some(tx) = self.tx.take() else {
+            return;
+        };
+        let notice = match outcome {
+            LiveTextOutcome::Written => {
+                self.source.take();
+                None
+            }
+            LiveTextOutcome::Rejected => self
+                .source
+                .take()
+                .map(|source| LiveInputNotice::new(source, LiveNoticeKind::NotOffered)),
+            LiveTextOutcome::Unknown => self
+                .source
+                .take()
+                .map(|source| LiveInputNotice::new(source, LiveNoticeKind::Unknown)),
+        };
+        let _ = tx.send(LiveTextDelivery { outcome, notice });
+    }
+
     fn settle(mut self, outcome: LiveTextOutcome) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(outcome);
-        }
+        self.report(outcome);
     }
 }
 impl Drop for LiveTextCompletion {
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(self.unsettled);
-        }
+        self.report(self.unsettled);
     }
 }
 
@@ -209,26 +252,48 @@ impl LiveTextInbox {
                 input = self.rx.recv() => input,
             };
             let Some(LiveTextInput {
-                receipt,
                 update,
                 mut completion,
             }) = input
             else {
                 return;
             };
-            if completion.is_closed() {
+            if completion.is_closed() || stop.is_cancelled() {
                 continue;
             }
-            let claimed = tokio::select! {
-                biased;
-                _ = stop.cancelled() => return,
-                _ = completion.closed() => continue,
-                result = self.actor.claim_live_user_text(self.authority, receipt, update) => result,
-            };
-            let Ok((text, deadline)) = claimed else {
+            let Some(LiveNoticeSource::Unclaimed(receipt)) = completion.source.take() else {
                 completion.settle(LiveTextOutcome::Rejected);
                 continue;
             };
+            // The actor's bounded claim determines whether a durable key was
+            // consumed. Even if media stops during the claim, finish it
+            // before deciding whether to offer any control. This sibling
+            // never blocks the native owner or the provider event loop.
+            let claimed = self
+                .actor
+                .claim_live_user_text(self.authority, receipt, update)
+                .await;
+            let (text, deadline, notice) = match claimed {
+                Ok(LiveUserTextClaim::Claimed(ClaimedLiveUserText {
+                    body,
+                    deadline,
+                    notice,
+                })) => (body, deadline, notice),
+                Ok(LiveUserTextClaim::Unoffered(receipt)) => {
+                    completion.source = Some(LiveNoticeSource::Unclaimed(receipt));
+                    completion.settle(LiveTextOutcome::Rejected);
+                    continue;
+                }
+                Ok(LiveUserTextClaim::Denied) => {
+                    completion.settle(LiveTextOutcome::Rejected);
+                    continue;
+                }
+                Err(_) => {
+                    completion.settle(LiveTextOutcome::Unknown);
+                    continue;
+                }
+            };
+            completion.source = Some(LiveNoticeSource::Claimed(notice));
             if completion.is_closed()
                 || stop.is_cancelled()
                 || std::time::Instant::now() >= deadline
