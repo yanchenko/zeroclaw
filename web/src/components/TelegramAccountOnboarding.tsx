@@ -226,8 +226,8 @@ export function TelegramAccountOnboarding() {
     setBusy(false); setFresh(false); setStatus(null); setError(false);
     setAgents([]); setAgent(''); setAlias('personal'); clearInputs();
   }, [clearInputs]);
-  const refresh = useCallback(async () => {
-    if (busyRef.current || (statusRequest.current && !statusRequest.current.signal.aborted)) return;
+  const refresh = useCallback(async (replacePending = false) => {
+    if (busyRef.current || (!replacePending && statusRequest.current && !statusRequest.current.signal.aborted)) return;
     const sequence = ++refreshSequence.current;
     const generation = authorityGeneration.current;
     statusRequest.current?.abort();
@@ -420,8 +420,8 @@ export function TelegramAccountOnboarding() {
     });
   };
   const summarizeTranscript = () => {
-    if (!canUseTranscript() || !currentTranscriptScope || !visibleTranscript?.last ||
-        !visibleTranscript.summaryRoute || visibleTranscript.last.summary_attempt !== null ||
+    if (!canUseTranscript() || !currentTranscriptScope || transcriptScopeRef.current !== currentTranscriptScope ||
+        transcriptRequest.current !== null || !visibleTranscript?.last || !visibleTranscript.summaryRoute || visibleTranscript.last.summary_attempt !== null ||
         visibleTranscript.expiresAt === undefined || visibleTranscript.expiresAt <= performance.now()) return;
     const scope = currentTranscriptScope;
     const {last, summaryRoute, expiresAt} = visibleTranscript;
@@ -435,32 +435,36 @@ export function TelegramAccountOnboarding() {
     const attempt = {provider_ref: summaryRoute.provider_ref, model: summaryRoute.model, result: null, in_flight: true};
     setTranscriptDisplay({...visibleTranscript, last: {...last, summary_attempt: attempt}});
     const started = performance.now();
-    void action(async () => {
+    // Model latency must not suppress ordinary status polling or prevent
+    // clearing capture/revoking Voice. Only this content request is pending.
+    void (async () => {
       try {
         const result = parseTranscript(await apiFetch<unknown>(root + '/transcript-summary', {
           method: 'POST', cache: 'no-store', signal: controller.signal,
           body: JSON.stringify({call_id: last.call_id, ...summaryRoute}),
         }));
+        if (!current()) return;
         const returned = result.last?.summary_attempt;
         if (result.last?.call_id !== last.call_id || !returned ||
             returned.provider_ref !== attempt.provider_ref || returned.model !== attempt.model ||
             returned.in_flight || returned.result === null) throw new Error('invalid summary response');
-        return result;
+        await refresh(true);
+        if (!current() || !freshRef.current || busyRef.current) return;
+        const nextExpiry = Math.min(expiresAt, started + result.expires_in_secs * 1000);
+        const remaining = nextExpiry - performance.now();
+        if (remaining <= 0) { clearTranscript(); return; }
+        if (transcriptTimer.current !== null) window.clearTimeout(transcriptTimer.current);
+        setTranscriptDisplay({scope, enabled: result.enabled, last: result.last, expiresAt: nextExpiry, summaryRoute: result.summary_route});
+        transcriptTimer.current = window.setTimeout(clearTranscript, remaining);
       } catch (error) {
-        if (current()) setTranscriptDisplay({...visibleTranscript, last: {...last,
-          summary_attempt: {...attempt, in_flight: false}}});
-        throw error;
+        if (!current()) return;
+        if (forbidden(error)) { invalidate(); return; }
+        setTranscriptDisplay({...visibleTranscript, last: {...last, summary_attempt: {...attempt, in_flight: false}}});
+        await refresh(true);
+      } finally {
+        if (transcriptRequest.current === controller) transcriptRequest.current = null;
       }
-    }, undefined, result => {
-      if (!current()) return;
-      transcriptRequest.current = null;
-      const nextExpiry = Math.min(expiresAt, started + result.expires_in_secs * 1000);
-      const remaining = nextExpiry - performance.now();
-      if (remaining <= 0) { clearTranscript(); return; }
-      if (transcriptTimer.current !== null) window.clearTimeout(transcriptTimer.current);
-      setTranscriptDisplay({scope, enabled: result.enabled, last: result.last, expiresAt: nextExpiry, summaryRoute: result.summary_route});
-      transcriptTimer.current = window.setTimeout(clearTranscript, remaining);
-    });
+    })();
   };
   const incomingScope = active ? incomingVoiceScope(status) : null;
   const reviewedOffer = incomingOffer && incomingOffer.scope === incomingScope ? incomingOffer : null;

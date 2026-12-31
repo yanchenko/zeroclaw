@@ -685,7 +685,17 @@ test('last-call summary is one explicit bounded attempt and stale responses stay
     await act(async()=>{resolveSummary!(snapshot());await flush();});
     assert.ok(!rendered().includes('private cached summary'),'late model result cannot resurrect cleared view');
     assert.equal(writes,4);
+    generation++;attempted=false;
+    await act(async()=>{intervalCallback?.();await flush();});
+    await click('View last call transcript');
+    const staleGenerate=button('Generate summary')!.props.onClick;
+    Object.defineProperty(document,'visibilityState',{value:'hidden',configurable:true});
+    await act(async()=>{document.dispatchEvent(new Event('visibilitychange'));await flush();});
+    await act(async()=>{staleGenerate();await flush();});
+    assert.equal(writes,4,'a queued click after the view was retired cannot submit private input');
+    assert.ok(!rendered().includes('private observed fragment'));
   } finally {
+    Object.defineProperty(document,'visibilityState',{value:'visible',configurable:true});
     await act(async()=>tree.unmount());
   }
 });
