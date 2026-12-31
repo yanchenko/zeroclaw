@@ -384,7 +384,9 @@ impl Tool for PollTool {
         let poll = PollRequest::new(&recipient_id, &question, options.clone())
             .with_selectable_count(selectable_count)
             .with_vote_reply(vote_reply);
-        match channel.send_poll_checked(&poll).await {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let _caller = cancellation.clone().drop_guard();
+        match channel.send_poll_checked(&poll, &cancellation).await {
             Ok(()) => {
                 return Ok(ToolResult {
                     success: true,

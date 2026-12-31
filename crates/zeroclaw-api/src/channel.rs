@@ -1770,18 +1770,31 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// Evaluate and attempt one current native poll operation. Adapters
     /// whose send_poll already evaluates exact recipient readiness should
     /// override this to reuse that send-time check, rather than probe twice.
-    /// Direct send_poll callers retain the adapter's authorization checks.
-    async fn send_poll_checked(&self, poll: &PollRequest) -> anyhow::Result<()> {
-        let readiness = self
-            .native_poll_readiness(&poll.recipient)
-            .await
-            .unwrap_or_else(|| {
-                if self.supports_native_polls() {
-                    ConversationCapabilityReadiness::Available
-                } else {
-                    ConversationCapabilityReadiness::Unsupported
-                }
-            });
+    /// Cancellation may withdraw the read-only readiness phase before
+    /// offering the write, but must never cause an already offered write to
+    /// be retried or classified as definitely undelivered. Direct send_poll
+    /// callers retain the adapter's authorization checks.
+    async fn send_poll_checked(
+        &self,
+        poll: &PollRequest,
+        cancellation: &CancellationToken,
+    ) -> anyhow::Result<()> {
+        let readiness = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => anyhow::bail!("native poll cancelled before offer"),
+            readiness = self.native_poll_readiness(&poll.recipient) => readiness,
+        }
+        .unwrap_or_else(|| {
+            if self.supports_native_polls() {
+                ConversationCapabilityReadiness::Available
+            } else {
+                ConversationCapabilityReadiness::Unsupported
+            }
+        });
+        anyhow::ensure!(
+            !cancellation.is_cancelled(),
+            "native poll cancelled before offer"
+        );
         if let Some(reason) = NativePollNotSent::from_readiness(readiness) {
             return Err(reason.into());
         }

@@ -11844,13 +11844,16 @@ impl Channel for TelegramChannel {
         )
     }
 
-    async fn send_poll_checked(&self, poll: &PollRequest) -> anyhow::Result<()> {
-        // send_poll owns both the exact send-time probe and native result
-        // verification; a second caller preflight would be redundant.
-        self.send_poll(poll).await
+    async fn send_poll(&self, poll: &PollRequest) -> anyhow::Result<()> {
+        self.send_poll_checked(poll, &tokio_util::sync::CancellationToken::new())
+            .await
     }
 
-    async fn send_poll(&self, poll: &PollRequest) -> anyhow::Result<()> {
+    async fn send_poll_checked(
+        &self,
+        poll: &PollRequest,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             poll.vote_reply == PollVoteReply::Ignore,
             telegram_cli_string("channel-telegram-poll-vote-reply-unsupported")
@@ -11874,10 +11877,12 @@ impl Channel for TelegramChannel {
             poll.selectable_count == 1 || poll.selectable_count as usize == poll.options.len(),
             telegram_cli_string("channel-telegram-poll-invalid-selection")
         );
-        let readiness = self
-            .native_poll_readiness(&poll.recipient)
-            .await
-            .unwrap_or(ConversationCapabilityReadiness::Unknown);
+        let readiness = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => anyhow::bail!("native poll cancelled before offer"),
+            readiness = self.native_poll_readiness(&poll.recipient) => readiness,
+        }
+        .unwrap_or(ConversationCapabilityReadiness::Unknown);
         if let Some(reason) = NativePollNotSent::from_readiness(readiness) {
             return Err(anyhow::Error::new(reason).context(telegram_cli_string(
                 "channel-telegram-poll-readiness-unavailable",
@@ -11893,6 +11898,12 @@ impl Channel for TelegramChannel {
             "allows_multiple_answers": poll.selectable_count > 1,
             "is_anonymous": true
         });
+        // Cancellation is a read-only withdrawal, never a reason to abort
+        // an offered HTTP write or replay it on another transport.
+        anyhow::ensure!(
+            !cancellation.is_cancelled(),
+            "native poll cancelled before offer"
+        );
         // No timeout/error replay after ambiguous delivery. Check the native
         // result envelope (HTTP success alone is not proof of a native poll).
         let response = self

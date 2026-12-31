@@ -32,7 +32,7 @@ enum PacedOp {
     SendFinal(SendMessage),
     SendPoll {
         poll: PollRequest,
-        checked: bool,
+        cancellation: Option<CancellationToken>,
     },
     /// A terminal draft write. Dispatches to `inner.finalize_draft_with_modality` so the
     /// channel edits the existing draft rather than posting a new message.
@@ -78,11 +78,11 @@ impl PacedOp {
             Self::SendFinal(message) => inner.send_final(&message).await,
             Self::SendPoll {
                 poll,
-                checked: true,
-            } => inner.send_poll_checked(&poll).await,
+                cancellation: Some(cancellation),
+            } => inner.send_poll_checked(&poll, &cancellation).await,
             Self::SendPoll {
                 poll,
-                checked: false,
+                cancellation: None,
             } => inner.send_poll(&poll).await,
             Self::FinalizeDraft {
                 recipient,
@@ -770,19 +770,27 @@ impl Channel for PacedChannel {
         }
         self.paced_dispatch(PacedOp::SendPoll {
             poll: poll.clone(),
-            checked: false,
+            cancellation: None,
         })
         .await
     }
 
-    async fn send_poll_checked(&self, poll: &PollRequest) -> Result<()> {
+    async fn send_poll_checked(
+        &self,
+        poll: &PollRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        // The worker owns delivery after physical offer, but an abandoned
+        // caller may still withdraw the read-only readiness phase. A child
+        // token also observes cancellation from any enclosing wrapper.
+        let cancellation = cancellation.child_token();
+        let _caller = cancellation.clone().drop_guard();
         if !self.inner.supports_native_polls() {
-            return self.inner.send_poll_checked(poll).await;
+            return self.inner.send_poll_checked(poll, &cancellation).await;
         }
-        // Evaluate within the same paced, cancellable physical send slot.
         self.paced_dispatch(PacedOp::SendPoll {
             poll: poll.clone(),
-            checked: true,
+            cancellation: Some(cancellation),
         })
         .await
     }
