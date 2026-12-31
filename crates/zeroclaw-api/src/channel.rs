@@ -9,7 +9,12 @@ use crate::media::MediaAttachment;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeferredMediaStatus {
     None,
-    Ready(DeferredMediaKind),
+    Ready {
+        kind: DeferredMediaKind,
+        /// Positive bounded duration from exact admitted audio metadata.
+        /// Non-audio media has no duration.
+        duration_secs: Option<u64>,
+    },
     Blocked,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

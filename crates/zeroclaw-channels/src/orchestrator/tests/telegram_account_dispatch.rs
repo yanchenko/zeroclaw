@@ -2918,13 +2918,17 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
         .mount(&server)
         .await;
 
-    for (enabled, owner_enabled, collision, binding) in [
-        (false, true, false, "local_whisper.selected"),
-        (true, true, false, "local_whisper.missing"),
-        (true, false, false, "local_whisper.selected"),
-        (true, true, true, "local_whisper.selected"),
-        (true, true, false, "local_whisper.selected"),
-        (true, true, false, "local_whisper.delayed"),
+    for (enabled, owner_enabled, collision, binding, duration, custom_limit) in [
+        (false, true, false, "local_whisper.selected", 1, None),
+        (true, true, false, "local_whisper.missing", 1, None),
+        (true, false, false, "local_whisper.selected", 1, None),
+        (true, true, true, "local_whisper.selected", 1, None),
+        // Default and lower operator-configured limits deny before download.
+        (true, true, false, "local_whisper.selected", 121, None),
+        (true, true, false, "local_whisper.selected", 2, Some(1)),
+        // The configured limit itself remains admissible.
+        (true, true, false, "local_whisper.selected", 1, Some(1)),
+        (true, true, false, "local_whisper.delayed", 1, None),
     ] {
         let delayed = binding == "local_whisper.delayed";
         let dir = crate::telegram_account::private_test_dir();
@@ -2941,6 +2945,11 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
         config.media_pipeline.enabled = enabled;
         config.media_pipeline.transcribe_audio = true;
         config.transcription.enabled = true;
+        if let Some(limit) = custom_limit {
+            config.transcription.max_duration_secs = limit;
+        }
+        let over_duration =
+            u64::try_from(duration).unwrap() > config.transcription.max_duration_secs;
         for alias in ["selected", "unused", "delayed"] {
             config.providers.transcription.local_whisper.insert(
                 alias.into(),
@@ -2985,7 +2994,7 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
                     7,
                     ogg.len() as i64,
                     ogg.len() as i64,
-                    1,
+                    duration,
                     "audio/ogg",
                 )
                 .unwrap(),
@@ -2998,7 +3007,7 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
                     8,
                     mp3.len() as i64,
                     mp3.len() as i64,
-                    1,
+                    duration,
                     "audio/mpeg",
                 )
                 .unwrap(),
@@ -3007,6 +3016,24 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
         ] {
             let msg = f.media_candidate(id, "", descriptor).await.unwrap();
             provider.calls.lock().unwrap().clear();
+            if over_duration {
+                let requests_before = server.received_requests().await.unwrap().len();
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    tokio::select! {
+                        _ = dispatch(ctx.clone(), vec![msg]) => {}
+                        _ = offers.recv() => panic!("over-duration native audio requested a download"),
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(offers.try_recv().is_err());
+                assert!(provider.calls.lock().unwrap().is_empty());
+                assert_eq!(
+                    server.received_requests().await.unwrap().len(),
+                    requests_before
+                );
+                continue;
+            }
             if !enabled || !owner_enabled || collision || binding == "local_whisper.missing" {
                 dispatch(ctx.clone(), vec![msg]).await;
                 assert!(offers.try_recv().is_err());
@@ -3071,7 +3098,12 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
         }
         assert_eq!(
             f.sent_count(),
-            if enabled && owner_enabled && !collision && binding == "local_whisper.selected" {
+            if enabled
+                && owner_enabled
+                && !collision
+                && !over_duration
+                && binding == "local_whisper.selected"
+            {
                 2
             } else {
                 0
