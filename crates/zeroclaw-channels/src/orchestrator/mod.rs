@@ -21866,7 +21866,9 @@ async fn start_channels_with_registration(
             populate_reaction_tool_channels(
                 &mut reaction_handle_ch.write(),
                 channels_by_name.as_ref(),
-                native_account.as_ref(),
+                native_account
+                    .as_ref()
+                    .map(|(registration, _)| registration),
                 agent_alias,
             );
         }
