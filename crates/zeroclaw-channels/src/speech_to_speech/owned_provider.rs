@@ -5,15 +5,22 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use std::{sync::Arc, time::Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub enum OwnedVoiceEvent {
     Ready,
-    Consult { id: String, prompt: String },
+    Consult {
+        id: String,
+        prompt: String,
+    },
     Audio(Vec<i16>),
     Interrupted,
     TurnComplete,
+    /// Exact tracked transport consumption; never provider completion alone.
+    TurnCompleteTracked {
+        consumed: oneshot::Sender<()>,
+    },
     Closed,
 }
 
@@ -110,7 +117,7 @@ pub trait OwnedVoiceControl: Send + Sync {
 /// The connector uses the exact broker-supplied generation for the driver and
 /// this handle, never a replacement token. Producers seal it on overflow,
 /// failure or disconnection. TurnComplete is a provider event, not proof of
-/// playback consumption; providers requiring consumption fences are excluded.
+/// playback consumption; tracked providers must supply an exact one-use fence.
 pub struct OwnedVoiceSession {
     pub(super) events: mpsc::Receiver<OwnedVoiceEvent>,
     pub(super) control: Arc<dyn OwnedVoiceControl>,

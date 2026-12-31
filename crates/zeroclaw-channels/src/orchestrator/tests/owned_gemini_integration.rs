@@ -570,3 +570,70 @@ async fn owned_neutral_provider_call_revocation_seals_inflight_reply() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn owned_grok_real_socket_requires_exact_tracked_consumption() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        use crate::speech_to_speech::{grok_subscription_ws::registered_grok_loopback, media::{admitted_tracked_call_media, pcm48k::{Pcm48kBridge, CaptureDisposition}}};
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{json, Value};
+        use tokio_websockets::{Message, ServerBuilder};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use std::num::NonZeroU64;
+        let call = Arc::new(SpeechToSpeechChannel::new_owned("grok_fixture", "fixture-owner").unwrap());
+        let model = Arc::new(HistoryCaptureModelProvider::default());
+        let channel: Arc<dyn Channel> = call.clone();
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(channel.clone(), model.clone(), zeroclaw_config::schema::Config::default(), zeroclaw_config::schema::AliasedAgentConfig::default(), "test-provider", None);
+        let registry = configured_channel_map(&[ConfiguredChannel {display_name:"Owned Grok fixture",alias:Some("grok_fixture".into()),channel:channel.clone()}]);
+        let key="speech_to_speech.grok_fixture".to_owned();
+        assert!(Arc::ptr_eq(registry.get(&key).unwrap(), &channel));
+        let inner=Arc::get_mut(&mut ctx).unwrap(); inner.agent_alias=Arc::new("fixture-owner".into()); inner.channels_by_name=Arc::new(registry);
+        let router=AgentRouter::multi(HashMap::from([("fixture-owner".into(),ctx)]), HashMap::from([(key,"fixture-owner".into())]),None,None,None);
+        let owner=CancellationToken::new(); let (endpoint,media)=admitted_tracked_call_media("grok_fixture", &owner).unwrap(); let mut bridge=Pcm48kBridge::new(endpoint);
+        let (from_call,mut pending)=mpsc::channel(1); let listener={let call=call.clone(); ::zeroclaw_spawn::spawn!(async move {call.listen(from_call).await})};
+        while !call.registered_media_ready() {tokio::task::yield_now().await;}
+        let (client,server)=tokio::io::duplex(32*1024); let deadline=std::time::Instant::now()+Duration::from_secs(5);
+        let (setup_sent,setup_ready)=tokio::sync::oneshot::channel();
+        let (marker_ready,marker_available)=tokio::sync::oneshot::channel();
+        let (no_early,proof)=tokio::sync::oneshot::channel();
+        let peer=::zeroclaw_spawn::spawn!(async move {
+            let (_,mut ws)=ServerBuilder::new().accept(server).await.unwrap();
+            let wire=|v:Value| Message::text(v.to_string());
+            ws.send(wire(json!({"type":"session.created","event_id":"s","session":{"id":"s"}}))).await.unwrap();
+            ws.send(wire(json!({"type":"conversation.created","event_id":"c","conversation":{"id":"c"}}))).await.unwrap();
+            let update:Value=serde_json::from_str(ws.next().await.unwrap().unwrap().as_text().unwrap()).unwrap();
+            let mut session=update["session"].clone(); session["id"]=json!("s");
+            ws.send(wire(json!({"type":"session.updated","event_id":"ready","session":session}))).await.unwrap(); setup_sent.send(()).unwrap();
+            let input:Value=serde_json::from_str(ws.next().await.unwrap().unwrap().as_text().unwrap()).unwrap(); assert_eq!(input["type"],"input_audio_buffer.append");
+            let bytes=STANDARD.decode(input["audio"].as_str().unwrap()).unwrap(); assert_eq!(bytes.len(),640); assert!(bytes.iter().any(|x|*x!=0));
+            for event in [json!({"type":"response.created","event_id":"r","response":{"id":"r"}}), json!({"type":"response.output_audio.delta","event_id":"a","response_id":"r","delta":STANDARD.encode([7u8,0].repeat(480))}), json!({"type":"response.function_call_arguments.done","event_id":"f","response_id":"r","call_id":"call","name":"consult_agent","arguments":"{\"prompt\":\"grok-owner-fact-932\"}"}), json!({"type":"response.done","event_id":"d","response":{"id":"r","status":"completed"}})] {ws.send(wire(event)).await.unwrap();}
+            let reply:Value=serde_json::from_str(ws.next().await.unwrap().unwrap().as_text().unwrap()).unwrap(); assert_eq!(reply["item"]["call_id"],"call"); assert!(reply["item"]["output"].as_str().unwrap().contains("response-1"));
+            marker_available.await.unwrap(); assert!(tokio::time::timeout(Duration::from_millis(20),ws.next()).await.is_err()); no_early.send(()).unwrap();
+            let next:Value=serde_json::from_str(ws.next().await.unwrap().unwrap().as_text().unwrap()).unwrap(); assert_eq!(next["type"],"response.create");
+        });
+        let driver={let call=call.clone();::zeroclaw_spawn::spawn!(async move {registered_grok_loopback(&call,media,client,deadline).await})};
+        setup_ready.await.unwrap();
+        let capture_deadline=std::time::Instant::now()+Duration::from_millis(100);
+        assert_eq!(bridge.capture_remote(1,[700;480],capture_deadline),CaptureDisposition::Buffered);
+        assert_eq!(bridge.capture_remote(2,[700;480],capture_deadline),CaptureDisposition::Submitted);
+        let msg=pending.recv().await.unwrap();let(tx,rx)=mpsc::channel(1);tx.send(msg).await.unwrap();drop(tx);let dispatcher=::zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx,router,1));dispatcher.await.unwrap();
+        let mut tick=0u64; let mut accepted=0u64;let mut signal=false;
+        let receipt = loop {
+            tick += 1;
+            let frame = bridge.playback_local(tick);
+            if let Some(offer) = bridge.take_current_tracked(frame)
+                && offer.needs_native_enqueue()
+            {
+                signal |= offer.samples.iter().any(|x| *x != 0);
+                accepted += 1;
+                if let Some(receipt) = offer.mark_enqueued(NonZeroU64::new(accepted).unwrap()) {
+                    break receipt;
+                }
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(signal); assert!(accepted>=4);marker_ready.send(()).unwrap();proof.await.unwrap();
+        // Synthetic ordered consumer sequence, not real native playout or remote hearing.
+        assert!(bridge.confirm_consumed(receipt,accepted)); peer.await.unwrap(); owner.cancel(); let _=driver.await.unwrap(); listener.abort(); let _=listener.await; assert!(bridge.is_closed());let calls=model.calls.lock().unwrap();assert_eq!(calls.len(),1);assert!(format!("{:?}",calls[0]).contains("grok-owner-fact-932"));
+    }).await.unwrap();
+}

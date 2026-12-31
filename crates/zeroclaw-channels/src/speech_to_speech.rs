@@ -16,8 +16,18 @@ use async_trait::async_trait;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
+// Private protocol checkpoint: until the native consumption fence is
+// available, compile only its real wire tests, never a registered provider.
+#[cfg(test)]
+mod grok_live_contract;
+#[cfg(test)]
+pub(crate) mod grok_subscription_ws;
 pub mod media;
 pub mod owned_provider;
+#[cfg(test)]
+mod voice_wire_json;
+#[cfg(test)]
+mod websocket_upgrade_guard;
 use owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession};
 
 use zeroclaw_api::channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage};
@@ -71,38 +81,42 @@ pub fn build_broker_setup(cfg: &SpeechToSpeechConfig, persona: &str) -> SetupCon
         language,
         system_instruction: persona.to_string(),
         temperature: cfg.temperature.unwrap_or(0.8),
-        functions: vec![
-            FunctionDecl {
-                name: "consult_agent".into(),
-                description: "Relay the caller's request to the real agent and speak back \
-                              its reply. Call this whenever the caller asks for something \
-                              that requires the agent's knowledge or actions; you cannot \
-                              satisfy it yourself."
-                    .into(),
-                parameters: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "prompt": {
-                            "type": "string",
-                            "description": "The caller's request, restated for the agent."
-                        }
-                    },
-                    "required": ["prompt"]
-                }),
-            },
-            FunctionDecl {
-                name: "end_session".into(),
-                description: "Call this exactly once, when the call is over and it is time \
-                              to hang up."
-                    .into(),
-                parameters: serde_json::json!({ "type": "object", "properties": {} }),
-            },
-        ],
+        functions: broker_functions(),
         // Warm resumption is a later task's concern (the session driver
         // owns the handle across reconnects); a fresh broker setup always
         // starts unresumed.
         resume_handle: None,
     }
+}
+
+fn broker_functions() -> Vec<FunctionDecl> {
+    vec![
+        FunctionDecl {
+            name: "consult_agent".into(),
+            description: "Relay the caller's request to the real agent and speak back \
+                          its reply. Call this whenever the caller asks for something \
+                          that requires the agent's knowledge or actions; you cannot \
+                          satisfy it yourself."
+                .into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "The caller's request, restated for the agent."
+                    }
+                },
+                "required": ["prompt"]
+            }),
+        },
+        FunctionDecl {
+            name: "end_session".into(),
+            description: "Call this exactly once, when the call is over and it is time \
+                          to hang up."
+                .into(),
+            parameters: serde_json::json!({ "type": "object", "properties": {} }),
+        },
+    ]
 }
 
 /// The per-`model_kind` default voice used when `cfg.voice` is unset —
@@ -1010,6 +1024,9 @@ impl SpeechToSpeechChannel {
                         Some(OwnedVoiceEvent::TurnComplete) if ready => {
                             media.finish_turn()?;
                             interrupted = false;
+                        }
+                        Some(OwnedVoiceEvent::TurnCompleteTracked { consumed }) if ready && !interrupted => {
+                            media.finish_turn_tracked(consumed)?;
                         }
                         Some(OwnedVoiceEvent::Closed) | None => anyhow::bail!("media provider closed"),
                         _ => anyhow::bail!("invalid media provider event"),
