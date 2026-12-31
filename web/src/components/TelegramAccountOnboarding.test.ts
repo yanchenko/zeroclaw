@@ -238,7 +238,7 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
     assert.equal(path,root+'/voice-consent');
     assert.equal(init?.method,'POST');
     assert.equal(init?.cache,'no-store');
-    const body=JSON.parse(String(init.body)) as Record<string,unknown>;
+    const body=JSON.parse(String(init?.body)) as Record<string,unknown>;
     calls.push({path,body});
     if(body.allow_voice===true) pending=true;
     else {pending=false;voiceAllowed=false;}
@@ -259,7 +259,7 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   assert.equal(button('Allow voice calls'),undefined);
   assert.ok(button('Revoke Voice consent'));
   await click('Revoke Voice consent');
-  assert.deepEqual(calls.at(-1)?.body,{allow_voice:false});
+  assert.deepEqual(calls[calls.length-1]?.body,{allow_voice:false});
   assert.equal(tree.root.findByType('input').props.checked,false);
   await click('Allow voice calls');
   // The backend, not the button click, reports a currently installed provider.
@@ -333,7 +333,7 @@ test('incoming call review is explicit and a fresh reviewed nonce is decided at 
       return json({offer_id:offers[reviews++]});
     }
     assert.equal(path,root+'/incoming-decision');
-    const body=JSON.parse(String(init.body)) as Record<string,unknown>;
+    const body=JSON.parse(String(init?.body)) as Record<string,unknown>;
     decisions.push(body);
     return new Response(null,{status:body.offer_id==='offer-expired'?409:204});
   };
@@ -363,11 +363,11 @@ test('incoming call review is explicit and a fresh reviewed nonce is decided at 
   assert.equal(button('Accept incoming call'),undefined);
   await click('Review incoming call');
   await click('Accept incoming call');
-  assert.deepEqual(decisions.at(-1),{offer_id:'offer-accept',accept:true});
+  assert.deepEqual(decisions[decisions.length-1],{offer_id:'offer-accept',accept:true});
   assert.ok(rendered().includes('Acceptance requested. Call connection is not confirmed.'));
   await click('Review incoming call');
   await click('Accept incoming call');
-  assert.deepEqual(decisions.at(-1),{offer_id:'offer-expired',accept:true});
+  assert.deepEqual(decisions[decisions.length-1],{offer_id:'offer-expired',accept:true});
   assert.equal(decisions.length,3);
   assert.equal(button('Accept incoming call'),undefined,'failed or uncertain decision retires the nonce locally');
   assert.ok(tree.root.findAll(n=>n.props.role==='alert').length>0);
@@ -391,6 +391,7 @@ test('incoming presentation is retired on paired reauthorization or current Voic
       candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:owner,owner_chat_id:owner,account_generation:1,voice_provider:'gpt_live.personal'},
       verified_username:null,chat_allowed:true,voice_allowed:voiceAllowed,voice_available:voiceAllowed,voice_restart_required:false,
     });
+    assert.equal(init?.method,'POST');
     if(path===root+'/incoming-review'){
       reviews++;
       if(reviews===1) return new Promise<Response>(resolve=>{resolveReview=resolve;});
