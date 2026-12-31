@@ -9589,6 +9589,19 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         file_name: &str,
         caption: Option<&str>,
     ) -> anyhow::Result<()> {
+        self.post_document_bytes(chat_id, thread_id, file_bytes, file_name, caption)
+            .await?;
+        Ok(())
+    }
+
+    async fn post_document_bytes(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        file_bytes: Vec<u8>,
+        file_name: &str,
+        caption: Option<&str>,
+    ) -> anyhow::Result<reqwest::Response> {
         let part = Part::bytes(file_bytes).file_name(file_name.to_string());
 
         let mut form = Form::new()
@@ -9620,9 +9633,9 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_attrs(::serde_json::json!({"chat_id": chat_id, "file_name": file_name})),
-            "document sent to"
+            "document request accepted by HTTP"
         );
-        Ok(())
+        Ok(resp)
     }
 
     /// Send a photo to a Telegram chat
@@ -10792,6 +10805,10 @@ impl Channel for TelegramChannel {
         self.stream_mode != StreamMode::Off
     }
 
+    fn supports_outbound_attachments(&self) -> bool {
+        true
+    }
+
     async fn present_model_picker(
         &self,
         request: &ChannelModelPickerRequest,
@@ -11696,6 +11713,66 @@ impl Channel for TelegramChannel {
             Some((chat, thread)) => (chat, Some(thread)),
             None => (message.recipient.as_str(), None),
         };
+
+        // Explicit files are already validated and loaded by the caller. Do
+        // not turn their bytes into paths or infer attachment kinds from the
+        // text: send the exact snapshots as documents.
+        if !message.attachments.is_empty() {
+            anyhow::ensure!(
+                message.suppress_voice
+                    || (!message.force_voice
+                        && !self.destination_is_voice_peer(&message.recipient)),
+                "Telegram cannot deliver explicit attachments as a voice-only reply"
+            );
+            // Bot API's hosted upload limit applies to each document. Refuse
+            // the entire set before sending anything if an upload is too big.
+            anyhow::ensure!(
+                message
+                    .attachments
+                    .iter()
+                    .all(|file| file.data.len() <= 50 * 1024 * 1024),
+                "Telegram document exceeds the 50 MB upload limit"
+            );
+            let caption = crate::util::media_caption(&content);
+            if caption.is_none() && !content.is_empty() {
+                self.send_text_chunks(&content, chat_id, thread_id, 0)
+                    .await
+                    .map_err(|e| e.source)?;
+            }
+            for (index, file) in message.attachments.iter().enumerate() {
+                let response = self
+                    .post_document_bytes(
+                        chat_id,
+                        thread_id,
+                        file.data.clone(),
+                        &file.file_name,
+                        if index == 0 { caption } else { None },
+                    )
+                    .await?;
+                let receipt: serde_json::Value =
+                    response.json_without_token(&self.bot_token).await?;
+                let result = &receipt["result"];
+                anyhow::ensure!(
+                    receipt["ok"].as_bool() == Some(true)
+                        && result["message_id"].as_i64().is_some_and(|id| id > 0)
+                        && match chat_id.parse::<i64>() {
+                            Ok(id) => result["chat"]["id"].as_i64() == Some(id),
+                            Err(_) =>
+                                result["chat"]["username"].as_str().is_some_and(|name| name
+                                    .eq_ignore_ascii_case(chat_id.trim_start_matches('@'))),
+                        }
+                        && thread_id.is_none_or(|id| {
+                            id.parse::<i64>()
+                                .is_ok_and(|id| result["message_thread_id"].as_i64() == Some(id))
+                        }),
+                    "Telegram did not confirm the document delivery to the requested chat/topic"
+                );
+            }
+            if !message.suppress_voice {
+                self.try_queue_voice_reply(&message.recipient, &content, None, false);
+            }
+            return Ok(());
+        }
 
         // Voice chat mode: queue a voice note. Suppressed messages (errors,
         // system notices) are never voiced.
@@ -24500,6 +24577,116 @@ mod tests {
             err.contains("error") || err.contains("failed") || err.contains("connect"),
             "Expected network error, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn telegram_send_via_delivers_explicit_document_bytes_to_topic() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_api::tool::Tool;
+        use zeroclaw_config::multi_agent::{OutputModality, PeerGroupConfig, PeerUsername};
+        use zeroclaw_config::policy::SecurityPolicy;
+        use zeroclaw_tools::send_via::{PerToolChannelHandle, SendViaTool};
+
+        let server = MockServer::start().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let first = b"\x00first exact bytes\xff";
+        let second = b"second exact bytes";
+        std::fs::write(workspace.path().join("first.bin"), first).unwrap();
+        std::fs::write(workspace.path().join("second.txt"), second).unwrap();
+        let channel: Arc<dyn Channel> = Arc::new(
+            TelegramChannel::new(
+                "fake-token".into(),
+                "default",
+                Arc::new(|| vec!["-100123456:42".into()]),
+                false,
+            )
+            .with_mock_api_base(server.uri()),
+        );
+        let channels: PerToolChannelHandle =
+            Arc::new(parking_lot::RwLock::new(std::collections::HashMap::from([
+                ("telegram.default".into(), channel),
+            ])));
+        let tool = SendViaTool::new(
+            Arc::new(SecurityPolicy {
+                workspace_dir: workspace.path().canonicalize().unwrap(),
+                ..SecurityPolicy::default()
+            }),
+            channels,
+            Arc::new(|| {
+                std::collections::HashMap::from([(
+                    "topic".into(),
+                    PeerGroupConfig {
+                        channel: "telegram.default".into(),
+                        external_peers: vec![PeerUsername::new("-100123456:42")],
+                        output_modality: OutputModality::Text,
+                        attachments_enabled: true,
+                        ..Default::default()
+                    },
+                )])
+            }),
+        );
+        let args = serde_json::json!({
+            "target": "topic", "body": "See attached",
+            "attachments": ["first.bin", "second.txt"]
+        });
+        let successful_uploads = Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendDocument$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "result": {
+                    "message_id": 1, "chat": {"id": -100123456}, "message_thread_id": 42
+                }
+            })))
+            .expect(2)
+            .mount_as_scoped(&server)
+            .await;
+        let result = tool.execute(args.clone()).await.unwrap();
+        assert!(result.success, "{result:?}");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for (request, (name, bytes)) in requests.iter().zip([
+            ("first.bin", first.as_slice()),
+            ("second.txt", second.as_slice()),
+        ]) {
+            let form = String::from_utf8_lossy(&request.body);
+            assert!(form.contains("name=\"chat_id\"\r\n\r\n-100123456"));
+            assert!(form.contains("name=\"message_thread_id\"\r\n\r\n42"));
+            assert!(form.contains(&format!("filename=\"{name}\"")));
+            assert!(
+                request
+                    .body
+                    .windows(bytes.len())
+                    .any(|window| window == bytes)
+            );
+        }
+        let first_form = String::from_utf8_lossy(&requests[0].body);
+        let second_form = String::from_utf8_lossy(&requests[1].body);
+        assert!(first_form.contains("See attached"));
+        assert!(!second_form.contains("name=\"caption\""));
+
+        // A request that cannot deliver its selected output modality must not
+        // queue a voice reply or report success while dropping the attachments.
+        let mut voice = args.clone();
+        voice["modality"] = serde_json::json!("voice");
+        assert!(!tool.execute(voice).await.unwrap().success);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+        // Retire the successfully matched response before the negative case.
+        // Multipart bodies may include invalid UTF-8, so a text-body matcher
+        // cannot reliably distinguish these two requests.
+        drop(successful_uploads);
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendDocument$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": false, "description": "unconfirmed"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut unconfirmed = args;
+        unconfirmed["body"] = serde_json::json!("Unconfirmed");
+        assert!(!tool.execute(unconfirmed).await.unwrap().success);
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
     #[tokio::test]
