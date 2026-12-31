@@ -4,6 +4,7 @@
 mod guarded_tls;
 mod owned;
 use super::grok_live_contract::{Event, Fault, GrokContract};
+use super::owned_provider::{CapturePacket, CaptureWaiter, CaptureWriteOutcome};
 use super::websocket_upgrade_guard::BoundedUpgradeIo;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
@@ -448,17 +449,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
             }
             match work {
                 Work::Command(None) => return Ok(()),
-                Work::Command(Some(Command::Capture(samples, deadline, mut reply))) => {
-                    if reply.is_closed() || Instant::now() >= deadline {
-                        let _ = reply.send(Err(GrokFault::Timeout));
+                Work::Command(Some(Command::Capture(packet, deadline, mut reply))) => {
+                    // Only a frame that has never been claimed by the actual
+                    // writer can expire without revoking the generation.
+                    if Instant::now() >= deadline || packet.admission.is_expired() {
+                        if !packet.admission.expire_unwritten() {
+                            return Err(GrokFault::Closed);
+                        }
+                        let _ = reply.send(Ok(CaptureWriteOutcome::DroppedBeforeWrite));
+                        continue;
+                    }
+                    if !packet.admission.claim() {
+                        if !packet.admission.is_expired() {
+                            return Err(GrokFault::Closed);
+                        }
+                        let _ = reply.send(Ok(CaptureWriteOutcome::DroppedBeforeWrite));
                         continue;
                     }
                     let verdict = tokio::select! {
                         biased;
                         _ = reply.closed() => return Err(GrokFault::Closed),
-                        r = self.capture(*samples, deadline) => r,
+                        r = self.capture(packet.frame, deadline) => r,
                     };
-                    let _ = reply.send(verdict);
+                    let _ = reply.send(verdict.map(|()| CaptureWriteOutcome::Written));
                     match verdict {
                         Ok(()) | Err(GrokFault::Busy) => {}
                         Err(error) => return Err(error),
@@ -592,7 +605,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
 }
 
 enum Command {
-    Capture(Box<[i16; 320]>, Instant, oneshot::Sender<Result<()>>),
+    Capture(
+        Arc<CapturePacket>,
+        Instant,
+        oneshot::Sender<Result<CaptureWriteOutcome>>,
+    ),
     Complete(
         String,
         String,
@@ -612,18 +629,45 @@ struct GrokControl {
 impl GrokControl {
     /// Success means the PCM append was actually written, not merely queued.
     /// A stale capture is discarded, never re-stamped or replayed.
-    async fn send_pcm(&self, samples: [i16; 320], deadline: Instant) -> Result<()> {
-        if self.stop.is_cancelled() || Instant::now() >= deadline {
-            return Err(GrokFault::Timeout);
+    async fn send_capture(
+        &self,
+        samples: [i16; 320],
+        deadline: Instant,
+    ) -> Result<CaptureWriteOutcome> {
+        if self.stop.is_cancelled() {
+            return Err(GrokFault::Closed);
         }
+        if Instant::now() >= deadline {
+            return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
+        }
+        let packet = Arc::new(CapturePacket::new(samples));
+        let mut waiter = CaptureWaiter::new(packet.clone(), self.stop.clone(), deadline.into_std());
         let (tx, rx) = oneshot::channel();
         self.commands
-            .try_send(Command::Capture(Box::new(samples), deadline, tx))
+            .try_send(Command::Capture(packet.clone(), deadline, tx))
             .map_err(|_| GrokFault::Busy)?;
-        timeout_at(deadline, rx)
-            .await
-            .map_err(|_| GrokFault::Timeout)?
-            .map_err(|_| GrokFault::Closed)?
+        let result = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => Err(GrokFault::Closed),
+            received = timeout_at(deadline, rx) => match received {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err(GrokFault::Closed),
+                Err(_) if packet.admission.expire_unwritten() => Ok(CaptureWriteOutcome::DroppedBeforeWrite),
+                Err(_) => Err(GrokFault::Timeout),
+            }
+        };
+        if result.is_ok() {
+            waiter.disarm();
+        }
+        result
+    }
+
+    /// Legacy local capture helper: preserve the existing Result<()> contract.
+    async fn send_pcm(&self, samples: [i16; 320], deadline: Instant) -> Result<()> {
+        match self.send_capture(samples, deadline).await? {
+            CaptureWriteOutcome::Written => Ok(()),
+            CaptureWriteOutcome::DroppedBeforeWrite => Err(GrokFault::Timeout),
+        }
     }
     /// Success is local WebSocket write completion, not provider ACK.
     /// Timeout/closed after enqueue is unknown; revoke the session and never replay.
@@ -1199,6 +1243,105 @@ mod tests {
         .await
         .unwrap();
         (client.unwrap(), server)
+    }
+
+    #[tokio::test]
+    async fn grok_capture_expires_unoffered_while_real_socket_is_busy() {
+        use crate::speech_to_speech::owned_provider::CaptureWriteOutcome;
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let (client, mut server) = ready_pair(128).await;
+        let (handle, task) = client.start();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut first = Box::pin(handle.control.send_capture([7; 320], deadline));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        // The first command has left the queue and its actual masked PCM
+        // frame cannot fit into the pipe until the peer reads it.
+        timeout_at(deadline, async {
+            while handle.control.commands.capacity() != handle.control.commands.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let expired = handle
+            .control
+            .send_capture([8; 320], Instant::now() + Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(expired, CaptureWriteOutcome::DroppedBeforeWrite);
+        assert!(!handle.control.stop.is_cancelled());
+
+        let (written, wire) = timeout_at(deadline, async { tokio::join!(first, server.next()) })
+            .await
+            .unwrap();
+        assert_eq!(written.unwrap(), CaptureWriteOutcome::Written);
+        let input: Value = serde_json::from_str(wire.unwrap().unwrap().as_text().unwrap()).unwrap();
+        assert_eq!(input["type"], "input_audio_buffer.append");
+        assert_eq!(
+            STANDARD.decode(input["audio"].as_str().unwrap()).unwrap(),
+            [7, 0].repeat(320)
+        );
+
+        // The command behind the dropped frame must still be written.
+        let (written, wire) = timeout_at(deadline, async {
+            tokio::join!(
+                handle.control.send_capture([9; 320], deadline),
+                server.next()
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(written.unwrap(), CaptureWriteOutcome::Written);
+        let input: Value = serde_json::from_str(wire.unwrap().unwrap().as_text().unwrap()).unwrap();
+        assert_eq!(input["type"], "input_audio_buffer.append");
+        assert_eq!(
+            STANDARD.decode(input["audio"].as_str().unwrap()).unwrap(),
+            [9, 0].repeat(320)
+        );
+        assert!(!handle.control.stop.is_cancelled());
+        handle.close();
+        let _ = timeout_at(deadline, task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn grok_capture_claimed_by_real_socket_expires_and_seals_generation() {
+        let (client, server) = ready_pair(128).await;
+        let (handle, task) = client.start();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut write = Box::pin(
+            handle
+                .control
+                .send_capture([7; 320], Instant::now() + Duration::from_millis(100)),
+        );
+        assert!(futures_util::poll!(&mut write).is_pending());
+        timeout_at(deadline, async {
+            while handle.control.commands.capacity() != handle.control.commands.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(write.await.is_err());
+        assert!(handle.control.stop.is_cancelled());
+        let _ = timeout_at(deadline, task).await.unwrap().unwrap();
+        let mut raw = server.into_inner();
+        let mut bytes = Vec::new();
+        timeout_at(deadline, raw.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !bytes.is_empty(),
+            "actual socket may have emitted partial frame bytes"
+        );
+        assert!(
+            handle
+                .control
+                .send_capture([9; 320], deadline)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
