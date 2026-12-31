@@ -1,10 +1,12 @@
-# Experimental native Telegram account text host
+# Experimental native Telegram account host
 
 This unpublished, opt-in workspace component consumes the private owner
 account actor and the existing ZeroClaw channel supervisor. Enable
 `channel-telegram-account-native` explicitly in a root build (or the native
-crate's `native-projection` feature). It does not add a configuration factory,
-a default listener, a daemon integration, or a command.
+crate's `native-projection` feature). The separate
+`channel-telegram-account-web` feature uses the existing daemon and paired local
+onboarding. No account activates without exact protected enrollment and
+explicit current consent.
 
 The trusted local caller supplies an explicit enrolled self and owner/private
 chat, a configured enabled owning agent, a private receipt database, an
@@ -35,10 +37,10 @@ ordinary private text, the Unicode representation of regular emoji, and
 metadata-only regular stickers (static, TGS animation, or WebM video).
 The sticker's format and associated emoji reach the agent; artwork, file
 identifiers, sticker-set names, and premium animation bytes do not. It does
-not download or visually interpret stickers. A trusted local caller may
-separately opt in to static photo ingress using
-`NativeAccountHost::open_with_photo_ingress`. The default host remains
-text/sticker-only. Photo media is unavailable unless the exact receipt is
+not download or visually interpret stickers. Explicit regular-emoji reactions
+require a current bound owner message and tool policy; no automatic reaction
+is sent. Supported private attachments use the same Chat receipt, not separate
+per-media enrollment switches. Photo media is unavailable unless the exact receipt is
 admitted and runtime-bound, Chat consent is current, the current media
 pipeline describes images and its selected provider/model supports vision.
 The owner selects a bounded ordinary JPEG variant (at most 2 MiB and
@@ -51,9 +53,8 @@ retry or automatic fallback is added. ZeroClaw does not retain the
 photo's inline bytes in conversation history or memory recall/consolidation. TDLib manages its
 own local cache independently.
 
-A separate `AccountChannelOptions::documents` opt-in passed to
-`NativeAccountHost::open_with_media_ingress` admits bounded ordinary UTF-8
-plain-text/Markdown documents (up to 2 MiB). PDF, archives, arbitrary files,
+Bounded ordinary UTF-8 plain-text/Markdown documents (up to 2 MiB)
+use the same admitted private receipt. PDF, archives, arbitrary files,
 remote names and filesystem paths are not admitted. A document is downloaded
 only after the actual selected model's native tool protocol and the current
 scoped, native persistent file reader are available without prompting. Its
@@ -65,9 +66,8 @@ current turn, not an already authorized shared upload. A normal subsequent
 file-reading tool call and result may be retained according to the agent's normal tool
 and history policy. TDLib may independently retain its cache on disk.
 
-Separate default-off trusted `AccountChannelOptions::voice_notes` and
-`audio_files` opt-ins admit ordinary uncaptioned Ogg/Opus voice notes and
-recognized MP3 audio files (up to 2 MiB, claimed duration 1–300 seconds).
+Ordinary uncaptioned Ogg/Opus voice notes and recognized MP3 audio files
+(up to 2 MiB, claimed duration 1–300 seconds) use the same admitted private receipt.
 Other audio containers and unrecognized MP3 variants are rejected; signature
 recognition is not decoding. The exact owning agent must select an available
 transcription provider with both transcription and audio processing enabled
@@ -81,12 +81,11 @@ echo is created. TDLib can independently retain the native cache. A rejected
 or stale transfer is not dispatched; a static diagnostic records unavailable
 audio without logging the content.
 
-
-canonical runtime binding are reapplied by the actor. Only plain ordinary
-private text and the Unicode representation of regular emoji are supported.
-Beyond the explicit final media extensions below, no file, sticker, sound,
-attachment, group, voice, media, draft, QR, credential persistence, or
-arbitrary RPC is provided.
+Only the verified private conversation is supported. No group, history
+fetch, arbitrary RPC or unsupported live attachment bytes are admitted.
+A previous development text-only Chat marker cannot authorize the current
+supported-content Chat policy: the exact paired operator must grant it again
+after identity verification. Voice-call consent remains independent.
 
 One final reply can claim one exact actor receipt. Outbound text uses the
 shared Telegram Markdown/HTML renderer and the pinned local TDLib parser,
@@ -110,10 +109,9 @@ smoke test. No live feature claim is made by these fixtures.
 
 ## Experimental outbound document
 
-A trusted host may explicitly opt in by calling
-`NativeAccountHost::open_with_outbound_documents`. Ordinary text is unchanged
-and no daemon/configuration factory enables this by default. Fresh exact
-owner-chat verification must report native document permission, and later
+Document delivery is a supported operation only for current explicit
+staging and receipt authorization. Fresh exact owner-chat verification must
+report native document permission, and later
 permission updates can refuse a document without revoking ordinary Chat.
 The runtime's existing `send_via` tool may stage one policy-authorized file from
 the canonical current workspace for this exact bound final reply; it does
@@ -133,10 +131,9 @@ prove request construction/receipt behavior, not a live Telegram upload.
 
 ## Experimental outbound voice note
 
-The explicit trusted-host `NativeAccountHost::open_with_outbound_media`
-constructor accepts an optional configuration from which it selects only the
-exact owning agent's configured, enabled TTS provider. This is not a new live
-voice provider or a daemon/configuration factory. Ordinary text and document
+The trusted native host selects only the exact owning agent's configured,
+enabled TTS provider from its immutable daemon configuration. This is not a
+new live voice provider or Voice-call consent. Ordinary text and document
 delivery are unchanged. The existing bound reply must explicitly request
 voice-only modality, not an attachment, error notice, generic send, or another
 recipient. No alternate provider or text fallback is attempted.

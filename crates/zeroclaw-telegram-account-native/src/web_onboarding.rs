@@ -26,7 +26,7 @@ use zeroclaw_channels::{
 use zeroclaw_config::{
     live::{ConfigRevision, LiveConfigHandle},
     providers::SpeechToSpeechProviderRef,
-    schema::{Config, TelegramAccountCapabilities, TelegramAccountConfig},
+    schema::{Config, TelegramAccountConfig},
 };
 use zeroize::Zeroizing;
 
@@ -244,7 +244,6 @@ struct SetupPlan {
     existing_vault: Option<String>,
     state: PathBuf,
     voice_provider: Option<SpeechToSpeechProviderRef>,
-    capabilities: TelegramAccountCapabilities,
     config_dir: PathBuf,
 }
 fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
@@ -343,7 +342,6 @@ fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
         existing_vault: profile.and_then(|p| p.web_vault.clone()),
         state,
         voice_provider: profile.and_then(|p| p.voice_provider.clone()),
-        capabilities: profile.map_or_else(Default::default, |p| p.capabilities),
         config_dir: config_dir(config)?.canonicalize()?,
     })
 }
@@ -360,7 +358,6 @@ impl SetupPlan {
             && self.state == current.state
             && self.preview.existing_api_id == current.preview.existing_api_id
             && self.voice_provider == current.voice_provider
-            && self.capabilities == current.capabilities
             && self.config_dir == current.config_dir
     }
 }
@@ -730,8 +727,7 @@ impl WebAccountController {
                         && old.scope.state_directory == state
                         && old.scope.native_library == plan.library
                         && old.scope.native_digest == plan.digest
-                        && old.scope.voice_provider == plan.voice_provider
-                        && old.scope.capabilities == plan.capabilities,
+                        && old.scope.voice_provider == plan.voice_provider,
                     "Telegram managed repair scope mismatch"
                 );
                 let chat = revoke_remembered(config_dir(config)?, &old.scope);
@@ -779,7 +775,6 @@ impl WebAccountController {
                         && pending.agent == form.agent
                         && pending.operator == form.operator
                         && pending.voice_provider == plan.voice_provider
-                        && pending.capabilities == plan.capabilities
                         && pending.api_id == form.api_id
                         && pending.library_digest == plan.digest
                         && (form.api_hash.is_empty() || form.api_hash.as_str() == pending.api_hash),
@@ -812,7 +807,6 @@ impl WebAccountController {
                     agent: form.agent.clone(),
                     operator: form.operator.clone(),
                     voice_provider: plan.voice_provider.clone(),
-                    capabilities: plan.capabilities,
                     api_id: form.api_id,
                     generation,
                     library_digest: plan.digest,
@@ -908,7 +902,6 @@ impl WebAccountController {
                             native_digest: draft.plan.digest,
                             state_directory: state_dir,
                             voice_provider: draft.plan.voice_provider.clone(),
-                            capabilities: draft.plan.capabilities,
                         },
                         backend: VAULT_FORMAT.into(),
                         api_hash: draft.api_hash.to_string(),
@@ -1005,7 +998,6 @@ impl WebAccountController {
         operator: &str,
         setup_id: &str,
         allow_chat: bool,
-        capabilities: Option<TelegramAccountCapabilities>,
     ) -> Result<EnrollmentScope> {
         let mut state = self.0.lock().await;
         ensure!(
@@ -1043,29 +1035,13 @@ impl WebAccountController {
             &record.scope.state_directory,
             &record.scope.alias,
         )?;
-        // The existing protected vault deliberately forbids changing scope.
-        // New enrollment may select choices; repair and retry must keep the
-        // exact stored choices. A legacy client omitting choices must not
-        // accidentally reset a previously confirmed enrollment.
+        // Existing credentials may be repaired only for the exact reverified
+        // scope. The new Chat marker requires a fresh explicit decision.
         if vault.record_exists()? {
-            let stored = vault.read()?;
-            // A process may have saved the protected choices on the first
-            // confirmation but stopped before publishing its config entry.
-            // Only a newly reverified, otherwise identical enrollment may
-            // resume that interrupted first publication. Never use this
-            // path to change an existing managed configuration.
-            let mut expected = record.scope.clone();
-            if draft.plan.existing.is_none() {
-                expected.capabilities = stored.scope.capabilities;
-            }
             ensure!(
-                stored.scope == expected
-                    && capabilities.is_none_or(|selected| selected == stored.scope.capabilities),
-                "Telegram protected capability selection changed"
+                vault.read()?.scope == record.scope,
+                "Telegram protected scope changed"
             );
-            record.scope.capabilities = stored.scope.capabilities;
-        } else {
-            record.scope.capabilities = capabilities.unwrap_or_default();
         }
         clear_voice_grant_marker(&record.scope.state_directory)?;
         record.voice_grant = None;
@@ -1218,6 +1194,7 @@ impl WebAccountController {
             record.scope.enrollment(),
             record.scope.state_directory.join("receipts.sqlite"),
             generation,
+            Some(config),
         )
         .await?;
         let control = host.control();
@@ -2341,7 +2318,6 @@ mod tests {
                 native_digest: plan.digest,
                 state_directory: plan.state.clone(),
                 voice_provider: plan.voice_provider.clone(),
-                capabilities: plan.capabilities,
             },
             backend: VAULT_FORMAT.into(),
             api_hash: "synthetic-fixture-secret".into(),
@@ -2397,7 +2373,6 @@ mod tests {
                 native_library: scope.native_library.to_str().unwrap().into(),
                 state_directory: scope.state_directory.to_str().unwrap().into(),
                 voice_provider: scope.voice_provider.clone(),
-                capabilities: scope.capabilities,
                 excluded_tools,
                 web_vault: Some(VAULT_FORMAT.into()),
             },
@@ -2513,7 +2488,7 @@ mod tests {
 
     #[tokio::test]
     async fn published_scope_changes_cancel_pending_qr_without_status_poll() {
-        for change_capabilities in [false, true] {
+        for change_provider in [false, true] {
             let (_dir, cfg) = fixture();
             let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
             let (mut draft, _tx) = draft(&cfg);
@@ -2538,14 +2513,13 @@ mod tests {
             let own = controller.status(&live.handle(), "shared-operator").await;
             assert!(own.qr_matrix.is_some());
             let mut changed = cfg;
-            if change_capabilities {
+            if change_provider {
                 changed
                     .channels
                     .telegram_account
                     .get_mut("private")
                     .unwrap()
-                    .capabilities
-                    .photos = true;
+                    .voice_provider = Some(SpeechToSpeechProviderRef::new("gpt_live.changed"));
             } else {
                 changed.agents.get_mut("agent").unwrap().enabled = false;
             }
@@ -2571,8 +2545,7 @@ mod tests {
             let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
             let (mut draft, _tx) = draft(&cfg);
             let cancel = draft.cancel.clone();
-            let mut scope = draft.record.as_ref().unwrap().scope.clone();
-            scope.capabilities.photos = true;
+            let scope = draft.record.as_ref().unwrap().scope.clone();
             draft.config_revision = Some(live.published_revision());
             if confirmed {
                 draft.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
@@ -2599,13 +2572,7 @@ mod tests {
             let watcher = ::zeroclaw_spawn::spawn!(watch);
             let committed = if confirmed {
                 controller
-                    .confirm(
-                        &cfg,
-                        "shared-operator",
-                        "setup-fixture",
-                        false,
-                        Some(scope.capabilities),
-                    )
+                    .confirm(&cfg, "shared-operator", "setup-fixture", false)
                     .await
                     .unwrap();
                 let vault = Vault::open(
@@ -2615,7 +2582,7 @@ mod tests {
                 )
                 .unwrap();
                 let record = vault.read().unwrap();
-                assert_eq!(record.scope.capabilities, scope.capabilities);
+                assert_eq!(record.scope, scope);
                 assert!(!vault.remembered(&record));
                 assert!(record.voice_grant.is_none());
                 let config = committed_config(&cfg, &scope);
@@ -2650,7 +2617,6 @@ mod tests {
             agent: "agent".into(),
             operator: "other-operator".into(),
             voice_provider: None,
-            capabilities: Default::default(),
             api_id: 1,
             generation: 1,
             library_digest: plan.digest,
@@ -2694,7 +2660,7 @@ mod tests {
         );
         assert!(!controller.0.lock().await.native_claimed);
         pending.voice_provider = None;
-        pending.capabilities.photos = true;
+        pending.library_digest = [9; 32];
         vault.write_pending(&pending).unwrap();
         assert!(
             controller
@@ -2714,13 +2680,7 @@ mod tests {
     async fn confirm_has_no_replay_and_claim_uses_exact_persisted_scope() {
         let (_dir, cfg) = fixture();
         let (mut draft, _tx) = draft(&cfg);
-        let mut scope = draft.record.as_ref().unwrap().scope.clone();
-        let selected = zeroclaw_config::schema::TelegramAccountCapabilities {
-            photos: true,
-            outbound_voice_notes: true,
-            ..Default::default()
-        };
-        scope.capabilities = selected;
+        let scope = draft.record.as_ref().unwrap().scope.clone();
         draft.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
             scope.enrollment(),
         ));
@@ -2733,31 +2693,19 @@ mod tests {
         }
         assert!(
             controller
-                .confirm(
-                    &cfg,
-                    "other-operator",
-                    "setup-fixture",
-                    true,
-                    Some(selected)
-                )
+                .confirm(&cfg, "other-operator", "setup-fixture", true)
                 .await
                 .is_err()
         );
         assert!(
             controller
-                .confirm(&cfg, "shared-operator", "wrong", true, Some(selected))
+                .confirm(&cfg, "shared-operator", "wrong", true)
                 .await
                 .is_err()
         );
         assert_eq!(
             controller
-                .confirm(
-                    &cfg,
-                    "shared-operator",
-                    "setup-fixture",
-                    true,
-                    Some(selected)
-                )
+                .confirm(&cfg, "shared-operator", "setup-fixture", true)
                 .await
                 .unwrap(),
             scope
@@ -2769,18 +2717,12 @@ mod tests {
         )
         .unwrap();
         let persisted = vault.read().unwrap();
-        assert_eq!(persisted.scope.capabilities, selected);
+        assert_eq!(persisted.scope, scope);
         assert!(persisted.voice_grant.is_none());
         assert!(vault.remembered(&persisted));
         assert!(
             controller
-                .confirm(
-                    &cfg,
-                    "shared-operator",
-                    "setup-fixture",
-                    true,
-                    Some(selected)
-                )
+                .confirm(&cfg, "shared-operator", "setup-fixture", true)
                 .await
                 .is_err()
         );
@@ -2798,23 +2740,9 @@ mod tests {
             .confirmation_failed("shared-operator", "setup-fixture")
             .await;
         assert!(!vault.remembered(&vault.read().unwrap()));
-        assert!(
-            controller
-                .confirm(
-                    &cfg,
-                    "shared-operator",
-                    "setup-fixture",
-                    true,
-                    Some(TelegramAccountCapabilities::default()),
-                )
-                .await
-                .is_err()
-        );
-        assert_eq!(vault.read().unwrap().scope.capabilities, selected);
-        assert!(!vault.remembered(&vault.read().unwrap()));
         assert_eq!(
             controller
-                .confirm(&cfg, "shared-operator", "setup-fixture", true, None)
+                .confirm(&cfg, "shared-operator", "setup-fixture", true)
                 .await
                 .unwrap(),
             scope
@@ -2840,8 +2768,7 @@ mod tests {
             .telegram_account
             .get_mut("private")
             .unwrap()
-            .capabilities
-            .documents = true;
+            .voice_provider = Some(SpeechToSpeechProviderRef::new("gpt_live.changed"));
         assert!(!controller.has_claim_candidate(&changed).await);
         assert!(
             controller
@@ -2877,12 +2804,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interrupted_first_publication_preserves_protected_capability_selection() {
+    async fn interrupted_first_publication_preserves_exact_scope_and_requires_new_consent() {
         let (_dir, cfg) = fixture();
-        let selected = TelegramAccountCapabilities {
-            documents: true,
-            ..Default::default()
-        };
         let (mut first, _tx) = draft(&cfg);
         let enrollment = first.record.as_ref().unwrap().scope.enrollment();
         first.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
@@ -2896,13 +2819,7 @@ mod tests {
             state.draft = Some(first);
         }
         let scope = controller
-            .confirm(
-                &cfg,
-                "shared-operator",
-                "setup-fixture",
-                true,
-                Some(selected),
-            )
+            .confirm(&cfg, "shared-operator", "setup-fixture", true)
             .await
             .unwrap();
         // Config was never published. Reopen the controller after dropping
@@ -2925,24 +2842,12 @@ mod tests {
             &scope.alias,
         )
         .unwrap();
-        assert!(
-            resumed_controller
-                .confirm(
-                    &cfg,
-                    "shared-operator",
-                    "setup-fixture",
-                    false,
-                    Some(TelegramAccountCapabilities::default()),
-                )
-                .await
-                .is_err()
-        );
         let unchanged = vault.read().unwrap();
         assert_eq!(unchanged.scope, scope);
         assert!(vault.remembered(&unchanged));
         assert_eq!(
             resumed_controller
-                .confirm(&cfg, "shared-operator", "setup-fixture", false, None,)
+                .confirm(&cfg, "shared-operator", "setup-fixture", false)
                 .await
                 .unwrap(),
             scope

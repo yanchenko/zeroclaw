@@ -39,28 +39,6 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DEFERRED_MEDIA_BYTES: u64 = 2 * 1024 * 1024;
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Opt-in media kinds at the trusted host boundary. Neither enables Chat consent.
-#[derive(Default, Clone, Copy)]
-pub struct AccountChannelOptions {
-    pub explicit_reactions: bool,
-    pub photos: bool,
-    pub documents: bool,
-    pub voice_notes: bool,
-    pub audio_files: bool,
-    pub outbound_documents: bool,
-    pub outbound_voice_notes: bool,
-}
-impl AccountChannelOptions {
-    fn allows(self, kind: DeferredMediaKind) -> bool {
-        match kind {
-            DeferredMediaKind::Photo => self.photos,
-            DeferredMediaKind::Document => self.documents,
-            DeferredMediaKind::VoiceNote => self.voice_notes,
-            DeferredMediaKind::AudioFile => self.audio_files,
-        }
-    }
-}
-
 const MEDIA_SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_OUTBOUND_MEDIA_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -93,9 +71,8 @@ pub fn valid_outbound_document(document: &MediaAttachment) -> bool {
 pub fn configured_voice_tts(
     config: &zeroclaw_config::schema::Config,
     owner: &str,
-    enabled: bool,
 ) -> Option<Arc<TtsManager>> {
-    if !enabled || !config.tts.enabled {
+    if !config.tts.enabled {
         return None;
     }
     TtsManager::from_config_for_agent(config, Some(owner))
@@ -1571,7 +1548,6 @@ pub struct TelegramAccountChannel {
     incoming_tx: async_mpsc::Sender<ChannelMessage>,
     incoming_rx: Mutex<Option<async_mpsc::Receiver<ChannelMessage>>>,
     outgoing_tx: async_mpsc::Sender<OutboundText>,
-    options: AccountChannelOptions,
     media_tx: async_mpsc::Sender<DeferredMediaOffer>,
     media_rx: Mutex<Option<async_mpsc::Receiver<DeferredMediaOffer>>>,
     voice_tts: Option<Arc<TtsManager>>,
@@ -1586,89 +1562,15 @@ impl TelegramAccountChannel {
         enrollment: AccountEnrollment,
         db: PathBuf,
     ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
-        Self::open_with_media_ingress(alias, enrollment, db, AccountChannelOptions::default()).await
+        Self::open_with_tts(alias, enrollment, db, None).await
     }
 
-    /// Explicit local opt-in for a dedicated ordinary account. TDLib has no
-    /// atomic compare-and-set reaction operation across other logged-in clients.
-    pub async fn open_with_explicit_reactions(
+    /// Native capabilities are inherent to the verified private account actor.
+    /// Only the exact owning agent's resolved TTS manager is optional.
+    pub async fn open_with_tts(
         alias: String,
         enrollment: AccountEnrollment,
         db: PathBuf,
-        explicit_reactions: bool,
-    ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
-        Self::open_with_media_ingress(
-            alias,
-            enrollment,
-            db,
-            AccountChannelOptions {
-                explicit_reactions,
-                ..Default::default()
-            },
-        )
-        .await
-    }
-
-    /// Explicit trusted opt-in; not a model tool or an account-wide grant.
-    pub async fn open_with_photo_ingress(
-        alias: String,
-        enrollment: AccountEnrollment,
-        db: PathBuf,
-        photos: bool,
-    ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
-        Self::open_with_media_ingress(
-            alias,
-            enrollment,
-            db,
-            AccountChannelOptions {
-                photos,
-                ..Default::default()
-            },
-        )
-        .await
-    }
-
-    pub async fn open_with_outbound_documents(
-        alias: String,
-        enrollment: AccountEnrollment,
-        db: PathBuf,
-        outbound_documents: bool,
-    ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
-        Self::open_with_outbound_media(alias, enrollment, db, outbound_documents, None).await
-    }
-    pub async fn open_with_outbound_media(
-        alias: String,
-        enrollment: AccountEnrollment,
-        db: PathBuf,
-        outbound_documents: bool,
-        voice_tts: Option<Arc<TtsManager>>,
-    ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
-        Self::open_with_options(
-            alias,
-            enrollment,
-            db,
-            AccountChannelOptions {
-                outbound_documents,
-                outbound_voice_notes: voice_tts.is_some(),
-                ..Default::default()
-            },
-            voice_tts,
-        )
-        .await
-    }
-    pub async fn open_with_media_ingress(
-        alias: String,
-        enrollment: AccountEnrollment,
-        db: PathBuf,
-        options: AccountChannelOptions,
-    ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
-        Self::open_with_options(alias, enrollment, db, options, None).await
-    }
-    pub async fn open_with_options(
-        alias: String,
-        enrollment: AccountEnrollment,
-        db: PathBuf,
-        options: AccountChannelOptions,
         voice_tts: Option<Arc<TtsManager>>,
     ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
         zeroclaw_config::helpers::validate_alias_key(&alias)
@@ -1686,10 +1588,9 @@ impl TelegramAccountChannel {
                 incoming_tx,
                 incoming_rx: Mutex::new(Some(incoming_rx)),
                 outgoing_tx,
-                options,
                 media_tx,
                 media_rx: Mutex::new(Some(media_rx)),
-                voice_tts: voice_tts.filter(|_| options.outbound_voice_notes),
+                voice_tts,
                 listener_cancel: std::sync::Mutex::new(None),
                 typing_pending: AtomicBool::new(false),
                 reaction_tx,
@@ -2812,7 +2713,6 @@ impl TelegramAccountChannel {
         sent_at_secs: u64,
         kind: DeferredMediaKind,
     ) -> Result<SelectiveMediaReceipt> {
-        ensure!(self.options.allows(kind), "account media ingress disabled");
         self.capture_selective_receive(window, message_id, sent_at_secs)
             .map(|receipt| SelectiveMediaReceipt(receipt, kind))
     }
@@ -2823,9 +2723,7 @@ impl TelegramAccountChannel {
         caption: String,
     ) -> Result<()> {
         ensure!(
-            self.options.allows(descriptor.kind())
-                && receipt.1 == descriptor.kind()
-                && caption.len() <= MAX_ACCOUNT_TEXT_BYTES,
+            receipt.1 == descriptor.kind() && caption.len() <= MAX_ACCOUNT_TEXT_BYTES,
             "account media caption denied"
         );
         let receipt = receipt.0;
@@ -3299,8 +3197,7 @@ impl TelegramAccountChannel {
             );
         }
         let document_allowed = message.attachments.is_empty()
-            || (self.options.outbound_documents
-                && !message.inline_attachments
+            || (!message.inline_attachments
                 && message.suppress_voice
                 && matches!(message.attachments.as_slice(), [document] if valid_outbound_document(document)));
         ensure!(
@@ -3703,13 +3600,6 @@ impl Channel for TelegramAccountChannel {
             .await
     }
     async fn inbound_media_status(&self, msg: &ChannelMessage) -> DeferredMediaStatus {
-        if !self.options.photos
-            && !self.options.documents
-            && !self.options.voice_notes
-            && !self.options.audio_files
-        {
-            return DeferredMediaStatus::None;
-        }
         let msg = msg.clone();
         self.worker
             .call_before_native_handoff(move |s| {
@@ -3742,14 +3632,7 @@ impl Channel for TelegramAccountChannel {
         msg: &ChannelMessage,
         cancel: CancellationToken,
     ) -> Result<(MediaAttachment, CancellationToken)> {
-        ensure!(
-            (self.options.photos
-                || self.options.documents
-                || self.options.voice_notes
-                || self.options.audio_files)
-                && !cancel.is_cancelled(),
-            "account media disabled or cancelled"
-        );
+        ensure!(!cancel.is_cancelled(), "account media cancelled");
         let msg = msg.clone();
         let cancel_key = cancel.clone();
         let key = self
@@ -3885,10 +3768,6 @@ impl Channel for TelegramAccountChannel {
         message_id: &str,
         emoji: &str,
     ) -> Result<()> {
-        ensure!(
-            self.options.explicit_reactions,
-            "account explicit reactions disabled"
-        );
         let ingress = zeroclaw_api::current_turn_ingress().ok_or_else(|| {
             anyhow::Error::msg("account reaction requires current channel ingress")
         })?;
@@ -3980,17 +3859,13 @@ impl Channel for TelegramAccountChannel {
         anyhow::bail!("account generic send unsupported")
     }
     fn final_reply_attachment_max_bytes(&self) -> Option<u64> {
-        self.options
-            .outbound_documents
-            .then_some(MAX_OUTBOUND_MEDIA_BYTES)
+        Some(MAX_OUTBOUND_MEDIA_BYTES)
     }
     fn final_reply_attachment_caption_limit(&self) -> Option<usize> {
-        self.options
-            .outbound_documents
-            .then_some(crate::util::MAX_MEDIA_CAPTION_CHARS)
+        Some(crate::util::MAX_MEDIA_CAPTION_CHARS)
     }
     fn final_reply_attachment_valid(&self, attachment: &MediaAttachment) -> bool {
-        self.options.outbound_documents && valid_outbound_document(attachment)
+        valid_outbound_document(attachment)
     }
     async fn final_reply_attachment_readiness(
         &self,
@@ -4000,9 +3875,6 @@ impl Channel for TelegramAccountChannel {
         use ConversationCapabilityReadiness as R;
         if recipient != self.owner_chat_id.to_string() {
             return R::Blocked;
-        }
-        if !self.options.outbound_documents {
-            return R::Unsupported;
         }
         let receipt = receipt.to_owned();
         self.worker
@@ -4162,74 +4034,21 @@ mod tests {
         async_mpsc::Receiver<OutboundText>,
         NativeIdentityEpoch,
     ) {
-        enrolled_with_options(db, AccountChannelOptions::default()).await
+        enrolled_with_tts(db, None).await
     }
 
-    async fn enrolled_with_reactions(
+    async fn enrolled_with_tts(
         db: PathBuf,
-        explicit_reactions: bool,
-    ) -> (
-        Arc<TelegramAccountChannel>,
-        async_mpsc::Receiver<OutboundText>,
-        NativeIdentityEpoch,
-    ) {
-        enrolled_with_options(
-            db,
-            AccountChannelOptions {
-                explicit_reactions,
-                ..Default::default()
-            },
-        )
-        .await
-    }
-
-    async fn enrolled_with_photo_ingress(
-        db: PathBuf,
-        photos: bool,
-    ) -> (
-        Arc<TelegramAccountChannel>,
-        async_mpsc::Receiver<OutboundText>,
-        NativeIdentityEpoch,
-    ) {
-        enrolled_with_options(
-            db,
-            AccountChannelOptions {
-                photos,
-                ..Default::default()
-            },
-        )
-        .await
-    }
-
-    async fn enrolled_with_options(
-        db: PathBuf,
-        options: AccountChannelOptions,
-    ) -> (
-        Arc<TelegramAccountChannel>,
-        async_mpsc::Receiver<OutboundText>,
-        NativeIdentityEpoch,
-    ) {
-        enrolled_with_options_and_tts(db, options, None).await
-    }
-
-    async fn enrolled_with_options_and_tts(
-        db: PathBuf,
-        options: AccountChannelOptions,
         voice_tts: Option<Arc<TtsManager>>,
     ) -> (
         Arc<TelegramAccountChannel>,
         async_mpsc::Receiver<OutboundText>,
         NativeIdentityEpoch,
     ) {
-        let (channel, outbound) = TelegramAccountChannel::open_with_options(
-            "private".into(),
-            ENROLLMENT,
-            db,
-            options,
-            voice_tts,
-        )
-        .await
-        .unwrap();
+        let (channel, outbound) =
+            TelegramAccountChannel::open_with_tts("private".into(), ENROLLMENT, db, voice_tts)
+                .await
+                .unwrap();
         channel.claim_native_registration().await.unwrap();
         channel
             .bind_owner_route("agent".into(), "history".into())
@@ -4380,8 +4199,7 @@ mod tests {
         ] {
             use zeroclaw_api::channel::DeferredMediaStatus;
             let dir = private_test_dir();
-            let (channel, _, epoch) =
-                enrolled_with_photo_ingress(dir.path().join("receipts.sqlite"), true).await;
+            let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
             if call {
                 let voice = channel.prepare_native_voice_consent().await.unwrap();
                 channel.grant_native_voice_consent(voice).await.unwrap();
@@ -4609,8 +4427,7 @@ mod tests {
 
         for revoke in [false, true] {
             let (channel, _, epoch) =
-                enrolled_with_reactions(dir.path().join(format!("enabled-{revoke}.sqlite")), true)
-                    .await;
+                enrolled(dir.path().join(format!("enabled-{revoke}.sqlite"))).await;
             let mut native = channel.take_native_reaction_receiver().await.unwrap();
             let (msg, listener) = bound_text(&channel, epoch).await;
             let ingress = crate::orchestrator::channel_ingress_context(&msg);
@@ -5070,15 +4887,7 @@ mod tests {
     async fn account_ordinary_dispatcher_timeout_preserves_active_voice_lease() {
         use ConversationCapabilityReadiness as R;
         let dir = private_test_dir();
-        let (channel, mut outbound, epoch) = enrolled_with_options(
-            dir.path().join("receipts.sqlite"),
-            AccountChannelOptions {
-                photos: true,
-                outbound_documents: true,
-                ..Default::default()
-            },
-        )
-        .await;
+        let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
         // Grant Voice before capturing the ordinary receipt: changing a
         // grant revision correctly invalidates all previously captured work.
         let voice = channel.prepare_native_voice_consent().await.unwrap();
@@ -5237,17 +5046,10 @@ mod tests {
                 },
             },
         );
-        let manager = configured_voice_tts(&config, "agent", true).unwrap();
+        let manager = configured_voice_tts(&config, "agent").unwrap();
         let dir = private_test_dir();
-        let (channel, mut outbound, epoch) = enrolled_with_options_and_tts(
-            dir.path().join("receipts.sqlite"),
-            AccountChannelOptions {
-                outbound_voice_notes: true,
-                ..Default::default()
-            },
-            Some(manager),
-        )
-        .await;
+        let (channel, mut outbound, epoch) =
+            enrolled_with_tts(dir.path().join("receipts.sqlite"), Some(manager)).await;
         let (msg, listener) = bound_text(&channel, epoch).await;
         channel
             .update_native_voice_permissions(epoch, Some(true), Some(false))

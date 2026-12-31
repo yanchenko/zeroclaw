@@ -16,9 +16,7 @@ use axum::{
 };
 use serde::{Deserialize, Deserializer};
 use std::net::{IpAddr, SocketAddr};
-use zeroclaw_config::schema::{
-    TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT, TelegramAccountCapabilities, TelegramAccountConfig,
-};
+use zeroclaw_config::schema::{TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT, TelegramAccountConfig};
 use zeroclaw_telegram_account_native::{BeginEnrollment, LoginMethod, WebAccountController};
 use zeroize::Zeroizing;
 
@@ -229,8 +227,6 @@ async fn answer(
 struct Confirmation {
     setup_id: String,
     allow_chat: bool,
-    #[serde(default)]
-    capabilities: Option<TelegramAccountCapabilities>,
 }
 /// Project the validated non-secret enrollment scope. Preserve operator
 /// tool restrictions from the exact existing profile; consent and credentials
@@ -249,7 +245,6 @@ fn confirmed_profile(
         native_library: scope.native_library.to_string_lossy().into_owned(),
         state_directory: scope.state_directory.to_string_lossy().into_owned(),
         voice_provider: scope.voice_provider.clone(),
-        capabilities: scope.capabilities,
         excluded_tools: existing.map_or_else(Vec::new, |profile| profile.excluded_tools.clone()),
         web_vault: Some(TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT.into()),
     }
@@ -269,13 +264,7 @@ async fn confirm(
     };
     let before = guard.current_config();
     let scope = match controller
-        .confirm(
-            &before,
-            &id,
-            &form.setup_id,
-            form.allow_chat,
-            form.capabilities,
-        )
+        .confirm(&before, &id, &form.setup_id, form.allow_chat)
         .await
     {
         Ok(value) => value,
@@ -482,16 +471,13 @@ mod tests {
             native_digest: [0; 32],
             state_directory: "/private/account".into(),
             voice_provider: None,
-            capabilities: Default::default(),
         };
-        let mut scope = scope;
-        scope.capabilities.photos = true;
-        let legacy: Confirmation =
+        let confirmation: Confirmation =
             serde_json::from_str(r#"{"setup_id":"fixture","allow_chat":false}"#).unwrap();
-        assert!(legacy.capabilities.is_none());
+        assert!(!confirmation.allow_chat);
         assert!(
             serde_json::from_str::<Confirmation>(
-                r#"{"setup_id":"fixture","allow_chat":false,"capabilities":{"voice":true}}"#
+                r#"{"setup_id":"fixture","allow_chat":false,"capabilities":{"photos":true}}"#
             )
             .is_err()
         );
@@ -502,7 +488,6 @@ mod tests {
         let profile = confirmed_profile(&scope, Some(&existing));
         assert_eq!(profile.excluded_tools, existing.excluded_tools);
         assert!(confirmed_profile(&scope, None).excluded_tools.is_empty());
-        assert_eq!(profile.capabilities, scope.capabilities);
         assert!(profile.enabled);
         assert_eq!(profile.owner_id, scope.owner_id);
         assert_eq!(profile.account_generation, scope.account_generation);

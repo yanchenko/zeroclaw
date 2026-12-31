@@ -1,8 +1,8 @@
 //! Shared dispatcher tests with real listener, SQLite and epoch-bound synthetic native transport.
 use super::*;
 use crate::telegram_account::{
-    AccountChannelOptions, AccountEnrollment, DeferredMediaDescriptor, NativeIdentityEpoch,
-    SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
+    AccountEnrollment, DeferredMediaDescriptor, NativeIdentityEpoch, SubmissionOutcome,
+    TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 use std::sync::Mutex as StdMutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,30 +45,7 @@ async fn wait_for_next_native_date(cutoff: u64) {
 }
 impl AccountFixture {
     async fn open(db: &std::path::Path) -> Self {
-        Self::open_with_photos(db, false).await
-    }
-    async fn open_with_reactions(db: &std::path::Path, explicit_reactions: bool) -> Self {
-        Self::open_with_options(
-            db,
-            AccountChannelOptions {
-                explicit_reactions,
-                ..Default::default()
-            },
-        )
-        .await
-    }
-    async fn open_with_photos(db: &std::path::Path, photos: bool) -> Self {
-        Self::open_with_options(
-            db,
-            AccountChannelOptions {
-                photos,
-                ..Default::default()
-            },
-        )
-        .await
-    }
-    async fn open_with_options(db: &std::path::Path, options: AccountChannelOptions) -> Self {
-        let (channel, mut outbound) = TelegramAccountChannel::open_with_media_ingress(
+        let (channel, mut outbound) = TelegramAccountChannel::open(
             ALIAS.into(),
             AccountEnrollment {
                 account_generation: 1,
@@ -77,7 +54,6 @@ impl AccountFixture {
                 owner_chat_id: 42,
             },
             db.to_owned(),
-            options,
         )
         .await
         .unwrap();
@@ -296,9 +272,7 @@ async fn telegram_account_explicit_reaction_tool_is_owner_and_ingress_scoped() {
 
     for revoke_after_handoff in [false, true] {
         let dir = crate::telegram_account::private_test_dir();
-        let f = Arc::new(
-            AccountFixture::open_with_reactions(&dir.path().join("receipts.sqlite"), true).await,
-        );
+        let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
         let mut native = f.take_native_reaction_receiver().await.unwrap();
         let ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
         let key = f.registration.key();
@@ -1258,8 +1232,7 @@ impl MemoryStrategy for PhotoConsolidation {
 #[tokio::test]
 async fn telegram_account_photo_current_turn_only_and_caption_cannot_load_other_media() {
     let dir = crate::telegram_account::private_test_dir();
-    let f =
-        Arc::new(AccountFixture::open_with_photos(&dir.path().join("receipts.sqlite"), true).await);
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
     let provider = Arc::new(HistoryCaptureModelProvider {
         vision: true,
         ..Default::default()
@@ -1365,8 +1338,7 @@ async fn telegram_account_photo_current_turn_only_and_caption_cannot_load_other_
 #[tokio::test]
 async fn telegram_account_photo_without_vision_does_not_download() {
     let dir = crate::telegram_account::private_test_dir();
-    let f =
-        Arc::new(AccountFixture::open_with_photos(&dir.path().join("receipts.sqlite"), true).await);
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
     let provider = Arc::new(HistoryCaptureModelProvider::default());
     let mut ctx = context_with_provider(
         f.clone(),
@@ -1532,16 +1504,7 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
         let dir = crate::telegram_account::private_test_dir();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
-        let f = Arc::new(
-            AccountFixture::open_with_options(
-                &dir.path().join("receipts.sqlite"),
-                AccountChannelOptions {
-                    documents: true,
-                    ..Default::default()
-                },
-            )
-            .await,
-        );
+        let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
         let data = b"private document fixture bytes".to_vec();
         let name = zeroclaw_tools::embedded_resource::content_hash_name(&data, "txt");
         let reference = format!("uploads/{name}");
@@ -2384,17 +2347,7 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
     ] {
         let delayed = binding == "local_whisper.delayed";
         let dir = crate::telegram_account::private_test_dir();
-        let f = Arc::new(
-            AccountFixture::open_with_options(
-                &dir.path().join("receipts.sqlite"),
-                AccountChannelOptions {
-                    voice_notes: true,
-                    audio_files: true,
-                    ..Default::default()
-                },
-            )
-            .await,
-        );
+        let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
         let provider = Arc::new(HistoryCaptureModelProvider::default());
         let mut ctx = context_with_provider(
             f.clone(),
@@ -2602,9 +2555,7 @@ impl ::zeroclaw_api::attribution::Attributable for BlockingPhotoProvider {
 async fn telegram_account_photo_revoke_or_delete_does_not_cancel_dispatch_generation() {
     for delete in [false, true] {
         let dir = crate::telegram_account::private_test_dir();
-        let f = Arc::new(
-            AccountFixture::open_with_photos(&dir.path().join("receipts.sqlite"), true).await,
-        );
+        let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
         let provider = Arc::new(BlockingPhotoProvider::default());
         let mut ctx = context_with_provider(
             f.clone(),
@@ -2693,8 +2644,7 @@ async fn telegram_account_photo_revoke_or_delete_does_not_cancel_dispatch_genera
 #[tokio::test]
 async fn telegram_account_delete_retires_only_matching_pending_photo() {
     let dir = crate::telegram_account::private_test_dir();
-    let f =
-        Arc::new(AccountFixture::open_with_photos(&dir.path().join("receipts.sqlite"), true).await);
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
     let _ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
     let descriptor = DeferredMediaDescriptor::photo(7, 128, 128, 1, 1).unwrap();
     let deleted = f.photo_candidate(7, "deleted", descriptor).await.unwrap();

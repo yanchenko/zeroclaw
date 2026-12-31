@@ -9,11 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroclaw_channels::telegram_account::AccountEnrollment;
-use zeroclaw_config::{
-    providers::SpeechToSpeechProviderRef,
-    schema::{Config, TelegramAccountCapabilities},
-    secrets::SecretStore,
-};
+use zeroclaw_config::{providers::SpeechToSpeechProviderRef, schema::Config, secrets::SecretStore};
 use zeroize::{Zeroize, Zeroizing};
 
 pub(super) use zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT as VAULT_FORMAT;
@@ -33,8 +29,6 @@ pub struct EnrollmentScope {
     pub state_directory: PathBuf,
     #[serde(default)]
     pub voice_provider: Option<SpeechToSpeechProviderRef>,
-    #[serde(default)]
-    pub capabilities: TelegramAccountCapabilities,
 }
 impl EnrollmentScope {
     pub fn enrollment(&self) -> AccountEnrollment {
@@ -59,7 +53,6 @@ impl EnrollmentScope {
                 && profile.owner_chat_id == self.owner_chat_id
                 && profile.api_id == self.api_id
                 && profile.voice_provider == self.voice_provider
-                && profile.capabilities == self.capabilities
                 && Path::new(&profile.state_directory).canonicalize()? == self.state_directory
                 && Path::new(&profile.native_library).canonicalize()? == self.native_library,
             "Telegram protected enrollment no longer matches configuration"
@@ -189,8 +182,11 @@ fn atomic_private_write(root: &Path, name: &str, data: &[u8]) -> Result<()> {
 }
 
 #[cfg(feature = "web-onboarding")]
+const CHAT_GRANT_MARKER: &str = "chat-grant-supported-content";
+
+#[cfg(feature = "web-onboarding")]
 pub(super) fn clear_grant_marker(root: &Path) -> Result<()> {
-    clear_named_grant_marker(root, "chat-grant")
+    clear_named_grant_marker(root, CHAT_GRANT_MARKER)
 }
 #[cfg(feature = "web-onboarding")]
 pub(super) fn clear_voice_grant_marker(root: &Path) -> Result<()> {
@@ -225,8 +221,6 @@ pub(super) struct PendingCredentials {
     pub operator: String,
     #[serde(default)]
     pub voice_provider: Option<SpeechToSpeechProviderRef>,
-    #[serde(default)]
-    pub capabilities: TelegramAccountCapabilities,
     pub api_id: i32,
     pub generation: u64,
     pub library_digest: [u8; 32],
@@ -386,7 +380,8 @@ impl Vault {
     }
 
     /// Durable opt-in requires BOTH the protected exact record and this
-    /// private positive grant marker. Removal of either is fail-closed.
+    /// private positive supported-content marker. Older text-only markers
+    /// never authorize this Chat policy. Removal of either current half fails closed.
     #[cfg(feature = "web-onboarding")]
     pub fn remembered(&self, record: &VaultRecord) -> bool {
         if !self.scope_matches(record) || !record.chat_allowed {
@@ -399,7 +394,7 @@ impl Vault {
             current.scope == record.scope
                 && current.chat_allowed
                 && current.grant_nonce.as_deref() == Some(nonce)
-        }) && self.marker_matches("chat-grant", nonce)
+        }) && self.marker_matches(CHAT_GRANT_MARKER, nonce)
     }
 
     #[cfg(feature = "web-onboarding")]
@@ -478,7 +473,7 @@ impl Vault {
         record.chat_allowed = true;
         record.grant_nonce = Some(nonce.clone());
         self.write_protected(record)?;
-        if publish(&self.root, "chat-grant", nonce.as_bytes()).is_err() {
+        if publish(&self.root, CHAT_GRANT_MARKER, nonce.as_bytes()).is_err() {
             // A rename may already be visible even when the directory sync
             // reports failure. Retire BOTH halves; either confirmed cleanup
             // denies auto-restore. Never report success on uncertain storage.
@@ -640,7 +635,6 @@ mod tests {
             native_digest: digest_library(&library).unwrap(),
             state_directory: root.clone(),
             voice_provider: Some(provider.clone()),
-            capabilities: Default::default(),
         };
         let mut cfg = Config::default();
         cfg.agents.insert(
@@ -670,29 +664,11 @@ mod tests {
                 native_library: library.to_str().unwrap().into(),
                 state_directory: root.to_str().unwrap().into(),
                 voice_provider: Some(provider.clone()),
-                capabilities: Default::default(),
                 excluded_tools: Vec::new(),
                 web_vault: Some(VAULT_FORMAT.into()),
             },
         );
         assert!(scope.validate_config(&cfg).is_ok());
-        let mut legacy = serde_json::to_value(&scope).unwrap();
-        legacy.as_object_mut().unwrap().remove("capabilities");
-        let old_scope: EnrollmentScope = serde_json::from_value(legacy).unwrap();
-        assert_eq!(old_scope.capabilities, Default::default());
-        cfg.channels
-            .telegram_account
-            .get_mut("private")
-            .unwrap()
-            .capabilities
-            .photos = true;
-        assert!(scope.validate_config(&cfg).is_err());
-        cfg.channels
-            .telegram_account
-            .get_mut("private")
-            .unwrap()
-            .capabilities
-            .photos = false;
         cfg.channels
             .telegram_account
             .get_mut("private")
@@ -745,7 +721,6 @@ mod tests {
                 native_digest: [0; 32],
                 state_directory: root.clone(),
                 voice_provider: Some(SpeechToSpeechProviderRef::new("gpt_live.personal")),
-                capabilities: Default::default(),
             },
             backend: VAULT_FORMAT.into(),
             api_hash: "fixture-secret".into(),
@@ -811,7 +786,7 @@ mod tests {
             ))
         });
         assert!(failed.is_err());
-        assert!(!root.join("chat-grant").exists());
+        assert!(!root.join(CHAT_GRANT_MARKER).exists());
         assert!(!vault.read().unwrap().chat_allowed);
         assert!(!vault.remembered(&vault.read().unwrap()));
         // Voice uses the same two independent positive halves, separate from Chat.

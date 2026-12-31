@@ -753,7 +753,7 @@ mod tests {
     #[tokio::test]
     async fn owner_document_requires_current_permission_and_uses_one_owned_snapshot() {
         use zeroclaw_api::{
-            channel::ConversationCapabilityReadiness::{Available, Blocked, Unknown, Unsupported},
+            channel::ConversationCapabilityReadiness::{Available, Blocked, Unknown},
             media::MediaAttachment,
         };
         let document = MediaAttachment {
@@ -762,14 +762,13 @@ mod tests {
             mime_type: Some("application/pdf".into()),
             marker: None,
         };
-        for (deliver, enabled, permission, expected) in [
-            (false, false, Some(true), Unsupported),
-            (false, true, None, Unknown),
-            (false, true, Some(false), Blocked),
-            (false, true, Some(true), Available),
-            (true, true, Some(true), Available),
+        for (deliver, permission, expected) in [
+            (false, None, Unknown),
+            (false, Some(false), Blocked),
+            (false, Some(true), Available),
+            (true, Some(true), Available),
         ] {
-            let mut actor = Actor::open_with_documents(enabled, permission).await;
+            let mut actor = Actor::open_with_documents(permission).await;
             let (msg, listener) = actor.bound_text().await;
             assert_eq!(
                 actor
@@ -904,7 +903,7 @@ mod tests {
     #[tokio::test]
     async fn revoked_document_permission_before_handoff_rejects_without_sealing_text_host() {
         use zeroclaw_api::media::MediaAttachment;
-        let mut actor = Actor::open_with_documents(true, Some(true)).await;
+        let mut actor = Actor::open_with_documents(Some(true)).await;
         let (msg, listener) = actor.bound_text().await;
         let response = ChannelSend::reply_to(&msg, "report")
             .with_attachments(vec![MediaAttachment {
@@ -969,7 +968,7 @@ mod tests {
     #[tokio::test]
     async fn document_permission_loss_after_handoff_cannot_be_reauthorized() {
         use zeroclaw_api::media::MediaAttachment;
-        let mut actor = Actor::open_with_documents(true, Some(true)).await;
+        let mut actor = Actor::open_with_documents(Some(true)).await;
         let (msg, listener) = actor.bound_text().await;
         let response = ChannelSend::reply_to(&msg, "report")
             .with_attachments(vec![MediaAttachment {
@@ -1084,15 +1083,16 @@ mod tests {
                     },
                 },
             );
+            let mut disabled = config.clone();
+            disabled.tts.enabled = false;
             assert!(
-                zeroclaw_channels::telegram_account::configured_voice_tts(&config, "agent", false)
+                zeroclaw_channels::telegram_account::configured_voice_tts(&disabled, "agent")
                     .is_none()
             );
             assert!(
                 zeroclaw_channels::telegram_account::configured_voice_tts(
                     &config,
-                    "different-agent",
-                    true
+                    "different-agent"
                 )
                 .is_none()
             );

@@ -61,8 +61,8 @@ mod test_support {
     use zeroclaw_channels::{
         orchestrator::NativeAccountRegistration,
         telegram_account::{
-            AccountChannelOptions, AccountEnrollment, NativeIdentityEpoch, OutboundText,
-            TelegramAccountChannel, VerifiedIdentity,
+            AccountEnrollment, NativeIdentityEpoch, OutboundText, TelegramAccountChannel,
+            VerifiedIdentity,
         },
     };
 
@@ -90,58 +90,26 @@ mod test_support {
     }
     impl Actor {
         pub async fn open() -> Self {
-            Self::open_with_options(AccountChannelOptions::default()).await
+            Self::open_with_media(None, None).await
         }
-        pub async fn open_with_photos(photos: bool) -> Self {
-            Self::open_with_options(AccountChannelOptions {
-                photos,
-                ..Default::default()
-            })
-            .await
-        }
-        pub async fn open_with_options(options: AccountChannelOptions) -> Self {
-            Self::open_with_media(options, None, None).await
-        }
-        pub async fn open_with_documents(enabled: bool, permission: Option<bool>) -> Self {
-            Self::open_with_media(
-                AccountChannelOptions {
-                    outbound_documents: enabled,
-                    ..Default::default()
-                },
-                permission,
-                None,
-            )
-            .await
+        pub async fn open_with_documents(permission: Option<bool>) -> Self {
+            Self::open_with_media(permission, None).await
         }
         pub async fn open_with_voice_config(config: &zeroclaw_config::schema::Config) -> Self {
-            Self::open_with_media(
-                AccountChannelOptions {
-                    outbound_voice_notes: true,
-                    ..Default::default()
-                },
-                None,
-                Some(config),
-            )
-            .await
+            Self::open_with_media(None, Some(config)).await
         }
         async fn open_with_media(
-            options: AccountChannelOptions,
             permission: Option<bool>,
             voice_config: Option<&zeroclaw_config::schema::Config>,
         ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-            let (channel, outbound) = TelegramAccountChannel::open_with_options(
+            let (channel, outbound) = TelegramAccountChannel::open_with_tts(
                 "private".into(),
                 ENROLLMENT,
                 dir.path().join("receipts.sqlite"),
-                options,
                 voice_config.and_then(|config| {
-                    zeroclaw_channels::telegram_account::configured_voice_tts(
-                        config,
-                        "agent",
-                        options.outbound_voice_notes,
-                    )
+                    zeroclaw_channels::telegram_account::configured_voice_tts(config, "agent")
                 }),
             )
             .await
