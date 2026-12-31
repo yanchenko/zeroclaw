@@ -1246,6 +1246,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grok_wire_vad_during_tracked_drain_retires_marker_without_continuation() {
+        use crate::speech_to_speech::owned_provider::OwnedVoiceEvent;
+
+        let (client, mut peer) = ready_pair(4096).await;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut session = client.into_owned(deadline.into_std()).unwrap();
+        let send = |value: Value| Message::text(value.to_string());
+        assert!(matches!(
+            session.events.recv().await,
+            Some(OwnedVoiceEvent::Ready)
+        ));
+        peer.send(send(
+            json!({"type":"response.created","event_id":"r","response":{"id":"old"}}),
+        ))
+        .await
+        .unwrap();
+        peer.send(send(json!({"type":"response.done","event_id":"done-old","response":{"id":"old","status":"completed"}}))).await.unwrap();
+        let Some(OwnedVoiceEvent::TurnCompleteTracked { consumed }) =
+            timeout_at(deadline, session.events.recv()).await.unwrap()
+        else {
+            panic!("old response fence missing");
+        };
+        peer.send(send(
+            json!({"type":"input_audio_buffer.speech_started","event_id":"vad"}),
+        ))
+        .await
+        .unwrap();
+        let Some(OwnedVoiceEvent::TrackedInterrupted { purged }) =
+            timeout_at(deadline, session.events.recv()).await.unwrap()
+        else {
+            panic!("VAD hidden behind old physical drain");
+        };
+        // The native hardware may have consumed the old marker before it
+        // observed the cut. The receiver must remain alive until purge ACK.
+        consumed.send(()).unwrap();
+        purged.send(()).unwrap();
+        // A real capture command is a wire barrier; no response.create
+        // preceding it should be emitted by the retired response.
+        let (write, wire) = timeout_at(deadline, async {
+            tokio::join!(
+                session.control.send_pcm([0; 320], deadline.into_std()),
+                peer.next()
+            )
+        })
+        .await
+        .unwrap();
+        write.unwrap();
+        let message: Value =
+            serde_json::from_str(wire.unwrap().unwrap().as_text().unwrap()).unwrap();
+        assert_eq!(message["type"], "input_audio_buffer.append");
+    }
+
+    #[tokio::test]
     async fn grok_capture_expires_unoffered_while_real_socket_is_busy() {
         use crate::speech_to_speech::owned_provider::CaptureWriteOutcome;
         use base64::{Engine as _, engine::general_purpose::STANDARD};

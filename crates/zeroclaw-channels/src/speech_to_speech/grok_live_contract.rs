@@ -462,6 +462,47 @@ mod tests {
     }
 
     #[test]
+    fn grok_interrupted_response_retires_only_after_terminal_and_purge() {
+        for terminal_first in [false, true] {
+            let mut s = GrokContract::new(7);
+            ready(&mut s);
+            response(&mut s, "old", "old-start");
+            if terminal_first {
+                assert_eq!(
+                    receive(&mut s, json!({"type":"response.done","event_id":"cut","response":{"id":"old","status":"cancelled"}})).unwrap(),
+                    Event::Interrupted("old".into())
+                );
+            } else {
+                assert_eq!(
+                    receive(
+                        &mut s,
+                        json!({"type":"input_audio_buffer.speech_started","event_id":"vad"})
+                    )
+                    .unwrap(),
+                    Event::Interrupted("old".into())
+                );
+                assert_eq!(
+                    receive(&mut s, json!({"type":"response.output_audio.delta","event_id":"late-audio","response_id":"old","delta":"AQACAA=="})).unwrap(),
+                    Event::Ignored
+                );
+            }
+            assert!(s.completed_response().is_none());
+            assert!(s.continuation().is_none());
+            s.playback_purged(7, "old").unwrap();
+            if !terminal_first {
+                assert_eq!(
+                    receive(&mut s, json!({"type":"response.done","event_id":"cut","response":{"id":"old","status":"cancelled"}})).unwrap(),
+                    Event::Ignored
+                );
+            }
+            assert!(s.continuation().is_none());
+            response(&mut s, "new", "new-start");
+            done(&mut s, "new");
+            assert_eq!(s.completed_response(), Some("new"));
+        }
+    }
+
+    #[test]
     fn grok_broker_setup_uses_exact_approved_functions() {
         assert_eq!(MODEL, "grok-voice-3.0");
         let mut s = GrokContract::new(1);
