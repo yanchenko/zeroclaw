@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <title>ZeroClaw Icy Crab</title>
+  <desc>Compact vector adaptation of the friendly crystalline blue crab with glasses in the approved README banner.</desc>
+  <defs>
+    <linearGradient id="ice" x1="0%" y1="0%" x2="72%" y2="100%">
+      <stop stop-color="#e3faff"/>
+      <stop offset=".48" stop-color="#67caff"/>
+      <stop offset="1" stop-color="#1479e7"/>
+    </linearGradient>
+    <linearGradient id="shell" x1="0%" y1="0%" x2="65%" y2="100%">
+      <stop stop-color="#c8f4ff"/>
+      <stop offset=".53" stop-color="#45baff"/>
+      <stop offset="1" stop-color="#1262ca"/>
+    </linearGradient>
+  </defs>
+  <!-- Compact outline, bright ice facets and round glasses retain the banner's identity. -->
+  <g stroke="#123c75" stroke-width="3" stroke-linejoin="round" stroke-linecap="round">
+    <!-- Legs and raised claw. -->
+    <path id="legs" fill="#2686db" d="M42 78Q20 74 10 89q-4 8 5 16l13-13 16-1Z M49 88q-17 4-21 18-2 8 3 11 11-4 23-22Z M78 88q19 3 23 18 2 8-3 11-12-4-24-23Z M85 78q24-5 34 11 4 9-6 16l-12-13-17-1Z"/>
+    <path id="raised-arm" fill="url(#ice)" d="M84 66 94 45 99 43 108 49 102 69 93 81Z"/>
+    <path id="raised-claw" fill="url(#ice)" d="M98 49C85 39 90 22 103 16q-2 12 3 17l11-13c8 13 3 28-9 32Z"/>
+    <!-- Ice crown: tall center and asymmetrical faceted edges. -->
+    <path id="crown" fill="url(#ice)" d="m24 62-7-19 16 3-6-23 21 12L57 9l12 24 13-21 9 29 17-6-8 26-7 14H32Z"/>
+    <g stroke="#e1f7ff" stroke-width="1.6" fill="none">
+      <path d="m27 23 18 32-12-9m24-37 3 40 9-16m13-21-5 38 14-9m17-6-15 25"/>
+      <path d="m19 43 22 20m-3-23 10 15"/>
+    </g>
+    <!-- Face and shell. -->
+    <path id="face" fill="url(#shell)" d="M21 69c0-19 18-32 43-32s43 13 43 32c0 23-17 36-43 36S21 92 21 69Z"/>
+    <path fill="#a8ecff" stroke="none" d="M27 64q9-22 37-22t37 22Q77 48 64 49T27 64Z"/>
+    <path fill="none" stroke="#ecfbff" stroke-width="1.5" d="M64 40v10m-4-8 8 6m0-6-8 6"/>
+    <!-- Oversized round glasses; dark wire bridge and highlighted lenses. -->
+    <path fill="none" stroke="#102e64" stroke-width="4" d="M18 68 26 65m24-1q14-10 28 0m24 1 7 3"/>
+    <g fill="#112d60" stroke="#0e315f" stroke-width="3">
+      <circle cx="39" cy="69" r="20"/>
+      <circle cx="89" cy="69" r="20"/>
+    </g>
+    <g fill="#3ecfff" stroke="#b9f5ff" stroke-width="2.5">
+      <circle id="left-lens" cx="39" cy="69" r="16"/>
+      <circle id="right-lens" cx="89" cy="69" r="16"/>
+    </g>
+    <g fill="#0b2e69" stroke="none">
+      <ellipse id="left-pupil" cx="41" cy="66" rx="10" ry="12"/>
+      <ellipse id="right-pupil" cx="91" cy="66" rx="10" ry="12"/>
+    </g>
+    <g fill="#fff" stroke="none">
+      <circle cx="35" cy="60" r="4.2"/>
+      <circle cx="85" cy="60" r="4.2"/>
+      <circle cx="45" cy="74" r="2.3"/>
+      <circle cx="95" cy="74" r="2.3"/>
+    </g>
+    <path id="mouth" fill="#142345" stroke-width="2.5" d="M55 86q9 6 18 0-1 13-9 13T55 86Z"/>
+    <path fill="#ff8392" stroke="none" d="M59 94q5-3 10 0-2 3-5 3t-5-3Z"/>
+    <!-- Foreground claw and crystalline facets. -->
+    <path id="front-claw" fill="url(#ice)" d="M29 108C13 109 6 97 12 84c6-10 19-9 26-3l-14 8 16 9c-1 6-5 10-11 10Z"/>
+    <path fill="none" stroke="#dcf6ff" stroke-width="1.8" d="m13 85 12 4-3 12 10 4m-17-9 7 5"/>
+  </g>
+</svg>
