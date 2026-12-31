@@ -19118,7 +19118,7 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub telegram: HashMap<String, TelegramConfig>,
-    /// Ordinary Telegram accounts, activated only by explicit local foreground command.
+    /// Telegram user accounts activated only by the explicit local foreground command.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub telegram_account: HashMap<String, TelegramAccountConfig>,
@@ -19406,7 +19406,7 @@ impl ChannelsConfig {
                 kind: "telegram_account",
                 config_key: "telegram_account",
                 name: "Telegram account (foreground only)",
-                desc: "explicit local owner account",
+                desc: "enroll a Telegram user account locally",
                 configured: !self.telegram_account.is_empty(),
             },
             ChannelInfo {
@@ -20334,11 +20334,11 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Connection)]
     pub account_generation: u64,
-    /// Exact numeric self account identity.
+    /// Numeric Telegram user ID of the account used by ZeroClaw.
     #[serde(default)]
     #[tab(Connection)]
     pub self_id: u64,
-    /// Exact numeric ordinary human owner identity.
+    /// Numeric Telegram user ID of the enrolled human contact.
     #[serde(default)]
     #[tab(Connection)]
     pub owner_id: u64,
@@ -20346,7 +20346,7 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Connection)]
     pub owner_chat_id: u64,
-    /// Operator's official TDLib application API ID (the hash is prompted).
+    /// Your official TDLib application API ID. The API hash is prompted separately.
     #[serde(default)]
     #[tab(Connection)]
     pub api_id: i32,
@@ -20354,8 +20354,8 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Connection)]
     pub native_library: String,
-    /// Operator-chosen absolute private state directory containing separate
-    /// tdlib database and durable receipt database.
+    /// Absolute path to a private state directory containing separate TDLib and durable receipt
+    /// databases.
     #[serde(default)]
     #[tab(Connection)]
     pub state_directory: String,

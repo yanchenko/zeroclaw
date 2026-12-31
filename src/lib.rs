@@ -274,13 +274,14 @@ pub enum ChannelCommands {
     },
     /// List all configured channels
     List,
-    /// Start one explicitly enrolled ordinary Telegram account in the foreground.
+    /// Start one explicitly enrolled Telegram user account in the foreground.
     #[cfg(all(unix, feature = "channel-telegram-account"))]
     TelegramAccount {
-        /// Exact configured account alias.
+        /// Alias of the configured Telegram account.
         #[arg(long)]
         alias: String,
-        /// Allow deliberate first-time local phone/code/password login.
+        /// Allow first-time local sign-in with a phone number, verification code and password if
+        /// required.
         #[arg(long)]
         login: bool,
         /// Confirm that the configured native library and its dependencies are trusted code.
