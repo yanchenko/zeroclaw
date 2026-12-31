@@ -9,7 +9,12 @@ use crate::media::MediaAttachment;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeferredMediaStatus {
     None,
-    Ready(DeferredMediaKind),
+    Ready {
+        kind: DeferredMediaKind,
+        /// Positive bounded duration from exact admitted audio metadata.
+        /// Non-audio media has no duration.
+        duration_secs: Option<u64>,
+    },
     Blocked,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +38,30 @@ pub enum ConversationCapabilityReadiness {
     Unknown,
     /// The adapter knows the conversation or peer disallows the action.
     Blocked,
+}
+
+/// A checked native poll was not offered to the platform. Only explicit
+/// Unsupported permits a text fallback; Blocked/Unknown and actual send
+/// failures are terminal, never evidence that a different send is safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NativePollNotSent {
+    #[error("channel does not support native polls for this recipient")]
+    Unsupported,
+    #[error("native poll permission denied")]
+    Blocked,
+    #[error("native poll readiness unavailable")]
+    Unknown,
+}
+
+impl NativePollNotSent {
+    pub fn from_readiness(readiness: ConversationCapabilityReadiness) -> Option<Self> {
+        match readiness {
+            ConversationCapabilityReadiness::Available => None,
+            ConversationCapabilityReadiness::Unsupported => Some(Self::Unsupported),
+            ConversationCapabilityReadiness::Blocked => Some(Self::Blocked),
+            ConversationCapabilityReadiness::Unknown => Some(Self::Unknown),
+        }
+    }
 }
 
 /// Reserved `ChannelMessage.subject` prefix the git/forge channel uses to
@@ -1838,6 +1867,40 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// Create a new platform room/conversation when the channel supports it.
     async fn create_room(&self, _options: &RoomCreationOptions) -> anyhow::Result<String> {
         anyhow::bail!("channel does not support room creation")
+    }
+
+    /// Evaluate and attempt one current native poll operation. Adapters
+    /// whose send_poll already evaluates exact recipient readiness should
+    /// override this to reuse that send-time check, rather than probe twice.
+    /// Cancellation may withdraw the read-only readiness phase before
+    /// offering the write, but must never cause an already offered write to
+    /// be retried or classified as definitely undelivered. Direct send_poll
+    /// callers retain the adapter's authorization checks.
+    async fn send_poll_checked(
+        &self,
+        poll: &PollRequest,
+        cancellation: &CancellationToken,
+    ) -> anyhow::Result<()> {
+        let readiness = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => anyhow::bail!("native poll cancelled before offer"),
+            readiness = self.native_poll_readiness(&poll.recipient) => readiness,
+        }
+        .unwrap_or_else(|| {
+            if self.supports_native_polls() {
+                ConversationCapabilityReadiness::Available
+            } else {
+                ConversationCapabilityReadiness::Unsupported
+            }
+        });
+        anyhow::ensure!(
+            !cancellation.is_cancelled(),
+            "native poll cancelled before offer"
+        );
+        if let Some(reason) = NativePollNotSent::from_readiness(readiness) {
+            return Err(reason.into());
+        }
+        self.send_poll(poll).await
     }
 
     /// Post a native poll when the channel supports it.
