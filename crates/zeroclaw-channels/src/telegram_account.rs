@@ -2135,25 +2135,59 @@ impl TelegramAccountChannel {
     }
 
     #[cfg(feature = "channel-speech-to-speech")]
-    pub async fn claim_voice_summary(&self, call_id: String, provider_ref: String, model: String) -> Result<VoiceSummaryClaim> {
-        let claim = self.worker.call_before_native_handoff(move |s| {
-            ensure!(s.transcript_current(), "account Voice transcript authority denied");
-            s.transcript.claim_summary(&call_id, provider_ref, model)
-                .ok_or_else(|| anyhow::Error::msg("account transcript summary unavailable"))
-        }).await?;
-        ensure!(!claim.cancellation().is_cancelled() && self.worker.transcript.still_current(&claim.snapshot().call_id), "account transcript summary stale");
+    pub async fn claim_voice_summary(
+        &self,
+        call_id: String,
+        provider_ref: String,
+        model: String,
+    ) -> Result<VoiceSummaryClaim> {
+        let claim = self
+            .worker
+            .call_before_native_handoff(move |s| {
+                ensure!(
+                    s.transcript_current(),
+                    "account Voice transcript authority denied"
+                );
+                s.transcript
+                    .claim_summary(&call_id, provider_ref, model)
+                    .ok_or_else(|| anyhow::Error::msg("account transcript summary unavailable"))
+            })
+            .await?;
+        ensure!(
+            !claim.cancellation().is_cancelled()
+                && self
+                    .worker
+                    .transcript
+                    .still_current(&claim.snapshot().call_id),
+            "account transcript summary stale"
+        );
         Ok(claim)
     }
 
     #[cfg(feature = "channel-speech-to-speech")]
-    pub async fn complete_voice_summary(&self, claim: VoiceSummaryClaim, text: String) -> Result<VoiceTranscriptStatus> {
+    pub async fn complete_voice_summary(
+        &self,
+        claim: VoiceSummaryClaim,
+        text: String,
+    ) -> Result<VoiceTranscriptStatus> {
         let call_id = claim.snapshot().call_id.clone();
-        self.worker.call_before_native_handoff(move |s| {
-            ensure!(s.transcript_current() && s.transcript.complete_summary(claim, text), "account transcript summary stale");
-            Ok(())
-        }).await?;
+        self.worker
+            .call_before_native_handoff(move |s| {
+                ensure!(
+                    s.transcript_current() && s.transcript.complete_summary(claim, text),
+                    "account transcript summary stale"
+                );
+                Ok(())
+            })
+            .await?;
         let status = self.voice_transcript_status().await?;
-        ensure!(status.last.as_ref().is_some_and(|last| last.call_id == call_id), "account transcript summary stale");
+        ensure!(
+            status
+                .last
+                .as_ref()
+                .is_some_and(|last| last.call_id == call_id),
+            "account transcript summary stale"
+        );
         Ok(status)
     }
 
@@ -6765,14 +6799,35 @@ mod tests {
             "one observed utterance"
         );
 
-        let claim = channel.claim_voice_summary("first-call".into(), "custom.summary".into(), "fixture".into()).await.unwrap();
-        assert!(channel.claim_voice_summary("first-call".into(), "custom.summary".into(), "fixture".into()).await.is_err());
+        let claim = channel
+            .claim_voice_summary(
+                "first-call".into(),
+                "custom.summary".into(),
+                "fixture".into(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            channel
+                .claim_voice_summary(
+                    "first-call".into(),
+                    "custom.summary".into(),
+                    "fixture".into()
+                )
+                .await
+                .is_err()
+        );
         let cancelled = claim.cancellation();
 
         // Direct actor revocation is not a web-controller operation.
         channel.revoke_native_voice_consent().await.unwrap();
         assert!(cancelled.is_cancelled());
-        assert!(channel.complete_voice_summary(claim, "stale summary".into()).await.is_err());
+        assert!(
+            channel
+                .complete_voice_summary(claim, "stale summary".into())
+                .await
+                .is_err()
+        );
         let voice = channel.prepare_native_voice_consent().await.unwrap();
         channel.grant_native_voice_consent(voice).await.unwrap();
         assert!(

@@ -496,7 +496,10 @@ pub(crate) async fn request_session_ended(request: &RequestPrincipal) {
         if session.ended_now().is_some() {
             return;
         }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         tokio::select! {
             _ = session.ended.cancelled() => {},
             _ = tokio::time::sleep(std::time::Duration::from_secs(session.expires_at.saturating_sub(now))) => {},
