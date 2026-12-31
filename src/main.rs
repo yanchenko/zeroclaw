@@ -23699,7 +23699,7 @@ mod tests {
         let path = harness
             ._tmp
             .path()
-            .join("trace")
+            .join("queued-runs.trace")
             .join(format!("{}.jsonl", receipt.run_id));
         let archived = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {

@@ -1084,6 +1084,7 @@ mod tests {
         ] {
             let active = run(id, SopRunStatus::Running, time);
             store.save_run(&active).unwrap();
+            assert!(store.register_diagnostic_archive(id).unwrap().is_some());
             let mut terminal = run(id, SopRunStatus::Completed, time);
             terminal.revision = 1;
             store.finish_run(id, &terminal).unwrap();
@@ -1096,6 +1097,12 @@ mod tests {
         }
         let active = run("run-active", SopRunStatus::Running, "2026-03-01T00:00:00Z");
         store.save_run(&active).unwrap();
+        assert!(
+            store
+                .register_diagnostic_archive("run-active")
+                .unwrap()
+                .is_some()
+        );
         let active_file = dir.join("run-active.jsonl");
         let route = zeroclaw_log::archive::ArchiveRoute::open(&active_file, 128 * 1024, |value| {
             Some(value.clone())
@@ -1114,6 +1121,20 @@ mod tests {
         assert!(!dir.join("run-old.jsonl").exists());
         assert!(dir.join("run-new.jsonl").exists());
         assert!(active_file.exists());
+        // An unindexed lookalike was never owned by this run store.
+        let unrelated = dir.join("run-unindexed.jsonl");
+        let route = zeroclaw_log::archive::ArchiveRoute::open(&unrelated, 128 * 1024, |value| {
+            Some(value.clone())
+        })
+        .unwrap();
+        assert!(route.finish(false).wait(std::time::Duration::from_secs(5)));
+        store
+            .prune(&RetentionPolicy {
+                max_terminal: 1,
+                keep_secs: None,
+            })
+            .unwrap();
+        assert!(unrelated.exists());
     }
 
     fn ev(run_id: &str, kind: &str) -> SopEventRecord {
