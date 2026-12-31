@@ -660,20 +660,30 @@ mod tests {
             Some(OwnedVoiceEvent::Ready)
         ));
         for raw in [
-            r#"{"type":"input_transcript.added","item":{"id":"i","type":"input_transcript","text":"caller fragment"}}"#,
+            r#"{"type":"input_transcript.added","item":{"id":"i","type":"input_transcript","text":"caller "}}"#,
             r#"{"type":"turn.done","turn":{"id":"t1","role":"user","transcript":"caller complete"}}"#,
-            r#"{"type":"output_transcript.added","item":{"id":"o","type":"output_transcript","text":"assistant fragment"}}"#,
+            r#"{"type":"output_transcript.added","item":{"id":"o","type":"output_transcript","text":"assistant "}}"#,
             r#"{"type":"turn.done","turn":{"id":"t2","role":"assistant","transcript":"assistant complete"}}"#,
             r#"{"type":"turn.done","turn":{"id":"t2","role":"assistant","transcript":"assistant complete"}}"#,
+            r#"{"type":"output_transcript.added","item":{"id":"o2","type":"output_transcript","text":"next "}}"#,
+            r#"{"type":"input_transcript.added","item":{"id":"i2","type":"input_transcript","text":"second "}}"#,
+            // The earlier assistant final arrives after a new assistant delta.
+            // Its turn ID is not the new delta's item ID.
+            r#"{"type":"turn.done","turn":{"id":"late-old","role":"assistant","transcript":"earlier speech"}}"#,
+            r#"{"type":"turn.done","turn":{"id":"t3","role":"user","transcript":"second caller"}}"#,
+            r#"{"type":"turn.done","turn":{"id":"t4","role":"assistant","transcript":"next answer"}}"#,
         ] {
             assert!(protocol.data(raw).unwrap().is_none());
         }
         capture.finish();
         let snapshot = slot.last().unwrap();
-        assert_eq!(snapshot.turns.len(), 2);
+        assert_eq!(snapshot.turns.len(), 4);
         assert_eq!(snapshot.turns[0].text, "caller complete");
         assert_eq!(snapshot.turns[1].text, "assistant complete");
+        assert_eq!(snapshot.turns[2].text, "next answer");
+        assert_eq!(snapshot.turns[3].text, "second caller");
         assert!(snapshot.turns.iter().all(|turn| turn.finalized));
+        assert!(snapshot.gap); // the ambiguous old final was not attributed to the new turn
     }
 
     #[tokio::test]
