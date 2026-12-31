@@ -3,7 +3,10 @@
 
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -113,7 +116,10 @@ impl ActiveCapture {
         }
         pending.text.push_str(text);
         self.bytes = self.bytes - old_bytes + text.len();
-        if matches!(update, TranscriptUpdate::FinalFragment | TranscriptUpdate::FinalSnapshot) {
+        if matches!(
+            update,
+            TranscriptUpdate::FinalFragment | TranscriptUpdate::FinalSnapshot
+        ) {
             if let Some(mut completed) = self.pending[index].take() {
                 completed.finalized = true;
                 self.turns.push(completed);
@@ -135,10 +141,21 @@ impl ActiveCapture {
     }
 
     fn finish(mut self) -> VoiceTranscriptSnapshot {
-        self.turns.extend(self.pending.into_iter().flatten().filter(|turn| !turn.text.is_empty()));
+        self.turns.extend(
+            self.pending
+                .into_iter()
+                .flatten()
+                .filter(|turn| !turn.text.is_empty()),
+        );
         self.turns.sort_by_key(|turn| turn.sequence);
-        let missing_caller = !self.turns.iter().any(|turn| turn.role == TranscriptRole::Caller);
-        let missing_assistant = !self.turns.iter().any(|turn| turn.role == TranscriptRole::Assistant);
+        let missing_caller = !self
+            .turns
+            .iter()
+            .any(|turn| turn.role == TranscriptRole::Caller);
+        let missing_assistant = !self
+            .turns
+            .iter()
+            .any(|turn| turn.role == TranscriptRole::Assistant);
         VoiceTranscriptSnapshot {
             call_id: self.call_id,
             turns: self.turns,
@@ -168,7 +185,10 @@ pub(crate) struct TranscriptSlot {
 impl TranscriptSlot {
     #[cfg(any(test, feature = "channel-telegram-account"))]
     pub(crate) fn new(stop: CancellationToken) -> Arc<Self> {
-        Arc::new(Self { stop, state: Mutex::new(SlotState::default()) })
+        Arc::new(Self {
+            stop,
+            state: Mutex::new(SlotState::default()),
+        })
     }
 
     #[cfg(any(test, feature = "channel-telegram-account"))]
@@ -196,9 +216,15 @@ impl TranscriptSlot {
     #[cfg(any(test, feature = "channel-telegram-account"))]
     pub(crate) fn prune_expired(&self) {
         if let Ok(mut state) = self.state.lock() {
-            if self.stop.is_cancelled() || state.enabled.as_ref().is_some_and(|key| key.is_cancelled()) {
+            if self.stop.is_cancelled()
+                || state.enabled.as_ref().is_some_and(|key| key.is_cancelled())
+            {
                 *state = SlotState::default();
-            } else if state.last.as_ref().is_some_and(|(ended, _)| ended.elapsed() >= RETENTION) {
+            } else if state
+                .last
+                .as_ref()
+                .is_some_and(|(ended, _)| ended.elapsed() >= RETENTION)
+            {
                 state.last = None;
             }
         }
@@ -207,7 +233,10 @@ impl TranscriptSlot {
     /// Issued only after the actor checks the current enrolled Voice grant
     /// and the exact native call. Does not allocate or start provider work.
     #[cfg(any(test, feature = "channel-telegram-account"))]
-    pub(crate) fn permit(self: &Arc<Self>, call_stop: CancellationToken) -> Option<TranscriptPermit> {
+    pub(crate) fn permit(
+        self: &Arc<Self>,
+        call_stop: CancellationToken,
+    ) -> Option<TranscriptPermit> {
         if self.stop.is_cancelled() || call_stop.is_cancelled() {
             return None;
         }
@@ -236,7 +265,10 @@ impl TranscriptSlot {
         };
         if !self.stop.is_cancelled()
             && let Ok(state) = self.state.lock()
-            && state.enabled.as_ref().is_some_and(|key| !key.is_cancelled())
+            && state
+                .enabled
+                .as_ref()
+                .is_some_and(|key| !key.is_cancelled())
         {
             status.enabled = true;
             if let Some((ended, snapshot)) = &state.last {
@@ -257,18 +289,27 @@ impl TranscriptSlot {
 
     #[cfg(feature = "channel-telegram-account")]
     pub(crate) fn is_enabled(&self) -> bool {
-        !self.stop.is_cancelled() && self.state.lock().is_ok_and(|state|
-            state.enabled.as_ref().is_some_and(|key| !key.is_cancelled()))
+        !self.stop.is_cancelled()
+            && self.state.lock().is_ok_and(|state| {
+                state
+                    .enabled
+                    .as_ref()
+                    .is_some_and(|key| !key.is_cancelled())
+            })
     }
 
     #[cfg(feature = "channel-telegram-account")]
     pub(crate) fn still_current(&self, call_id: &str) -> bool {
-        !self.stop.is_cancelled() && self.state.lock().is_ok_and(|state| {
-            state.enabled.as_ref().is_some_and(|key| !key.is_cancelled()) &&
-                state.last.as_ref().is_some_and(|(ended, snapshot)| {
-                    ended.elapsed() < RETENTION && snapshot.call_id == call_id
-                })
-        })
+        !self.stop.is_cancelled()
+            && self.state.lock().is_ok_and(|state| {
+                state
+                    .enabled
+                    .as_ref()
+                    .is_some_and(|key| !key.is_cancelled())
+                    && state.last.as_ref().is_some_and(|(ended, snapshot)| {
+                        ended.elapsed() < RETENTION && snapshot.call_id == call_id
+                    })
+            })
     }
 }
 
@@ -283,13 +324,20 @@ pub struct TranscriptPermit {
 impl TranscriptPermit {
     pub(crate) fn begin(&self, call_id: &str) {
         if let Ok(mut state) = self.slot.state.lock() {
-            if state.last.as_ref().is_some_and(|(ended, _)| ended.elapsed() >= RETENTION) {
+            if state
+                .last
+                .as_ref()
+                .is_some_and(|(ended, _)| ended.elapsed() >= RETENTION)
+            {
                 state.last = None;
             }
             if !self.slot.stop.is_cancelled()
                 && !self.key.call_stop.is_cancelled()
                 && !self.key.enabled.is_cancelled()
-                && state.enabled.as_ref().is_some_and(|enabled| Arc::ptr_eq(enabled, &self.key.enabled))
+                && state
+                    .enabled
+                    .as_ref()
+                    .is_some_and(|enabled| Arc::ptr_eq(enabled, &self.key.enabled))
                 && state.active.is_none()
             {
                 state.active = Some(ActiveCapture {
@@ -319,8 +367,11 @@ impl TranscriptPermit {
     }
 
     fn with_active(&self, observe: impl FnOnce(&mut ActiveCapture)) {
-        if !self.key.ready.load(Ordering::Acquire) || self.slot.stop.is_cancelled()
-            || self.key.call_stop.is_cancelled() || self.key.enabled.is_cancelled() {
+        if !self.key.ready.load(Ordering::Acquire)
+            || self.slot.stop.is_cancelled()
+            || self.key.call_stop.is_cancelled()
+            || self.key.enabled.is_cancelled()
+        {
             return;
         }
         // Optional transcript capture never waits for a UI read or other
@@ -329,8 +380,13 @@ impl TranscriptPermit {
             self.mark_gap();
             return;
         };
-        if !self.key.call_stop.is_cancelled() && !self.key.enabled.is_cancelled()
-            && let Some(active) = state.active.as_mut().filter(|active| Arc::ptr_eq(&active.key, &self.key)) {
+        if !self.key.call_stop.is_cancelled()
+            && !self.key.enabled.is_cancelled()
+            && let Some(active) = state
+                .active
+                .as_mut()
+                .filter(|active| Arc::ptr_eq(&active.key, &self.key))
+        {
             observe(active);
         }
     }
@@ -372,7 +428,10 @@ impl TranscriptPermit {
     /// transcript or revive one cleared by the account actor.
     pub(crate) fn finish(&self) {
         if let Ok(mut state) = self.slot.state.lock()
-            && state.active.as_ref().is_some_and(|active| Arc::ptr_eq(&active.key, &self.key))
+            && state
+                .active
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(&active.key, &self.key))
         {
             if let Some(active) = state.active.take()
                 && self.key.ready.load(Ordering::Acquire)
@@ -397,12 +456,28 @@ mod tests {
         slot.set_enabled(true);
         let first = slot.permit(CancellationToken::new()).unwrap();
         first.begin("call-a");
-        first.observe(TranscriptRole::Caller, "before ready", TranscriptUpdate::Fragment);
+        first.observe(
+            TranscriptRole::Caller,
+            "before ready",
+            TranscriptUpdate::Fragment,
+        );
         first.ready();
         first.observe(TranscriptRole::Caller, "hello ", TranscriptUpdate::Fragment);
-        first.observe(TranscriptRole::Assistant, "generated ", TranscriptUpdate::Fragment);
-        first.observe(TranscriptRole::Caller, "hello there", TranscriptUpdate::FinalSnapshot);
-        first.observe(TranscriptRole::Assistant, "answer", TranscriptUpdate::FinalFragment);
+        first.observe(
+            TranscriptRole::Assistant,
+            "generated ",
+            TranscriptUpdate::Fragment,
+        );
+        first.observe(
+            TranscriptRole::Caller,
+            "hello there",
+            TranscriptUpdate::FinalSnapshot,
+        );
+        first.observe(
+            TranscriptRole::Assistant,
+            "answer",
+            TranscriptUpdate::FinalFragment,
+        );
         assert!(slot.last().is_none());
         first.finish();
         let snapshot = slot.last().unwrap();
@@ -422,7 +497,11 @@ mod tests {
         let second = slot.permit(CancellationToken::new()).unwrap();
         second.begin("call-b");
         second.ready();
-        second.observe(TranscriptRole::Caller, "partial", TranscriptUpdate::Fragment);
+        second.observe(
+            TranscriptRole::Caller,
+            "partial",
+            TranscriptUpdate::Fragment,
+        );
         slot.set_enabled(false);
         slot.set_enabled(true);
         second.finish();
@@ -430,7 +509,11 @@ mod tests {
         let third = slot.permit(CancellationToken::new()).unwrap();
         third.begin("call-c");
         third.ready();
-        third.observe(TranscriptRole::Assistant, "final", TranscriptUpdate::FinalSnapshot);
+        third.observe(
+            TranscriptRole::Assistant,
+            "final",
+            TranscriptUpdate::FinalSnapshot,
+        );
         second.finish();
         third.finish();
         let snapshot = slot.last().unwrap();
@@ -448,8 +531,16 @@ mod tests {
         let permit = slot.permit(CancellationToken::new()).unwrap();
         permit.begin("bounded");
         permit.ready();
-        permit.observe(TranscriptRole::Caller, "partial utterance", TranscriptUpdate::Fragment);
-        permit.observe(TranscriptRole::Assistant, &"é".repeat(MAX_BYTES), TranscriptUpdate::FinalSnapshot);
+        permit.observe(
+            TranscriptRole::Caller,
+            "partial utterance",
+            TranscriptUpdate::Fragment,
+        );
+        permit.observe(
+            TranscriptRole::Assistant,
+            &"é".repeat(MAX_BYTES),
+            TranscriptUpdate::FinalSnapshot,
+        );
         permit.finish();
         let snapshot = slot.last().unwrap();
         assert!(snapshot.gap);

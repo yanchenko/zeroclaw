@@ -106,8 +106,13 @@ impl GrokContract {
             transcript: None,
         }
     }
-    pub(super) fn attach_transcript(&mut self, transcript: Option<super::voice_transcript::TranscriptPermit>) {
-        if self.ready().is_ok() && let Some(transcript) = &transcript {
+    pub(super) fn attach_transcript(
+        &mut self,
+        transcript: Option<super::voice_transcript::TranscriptPermit>,
+    ) {
+        if self.ready().is_ok()
+            && let Some(transcript) = &transcript
+        {
             transcript.ready();
         }
         self.transcript = transcript;
@@ -257,8 +262,14 @@ impl GrokContract {
                 }
                 let transcript = bounded_string(&v, "transcript", MAX_RESULT)?.to_owned();
                 r.transcript = true;
-                if let Some(capture) = &self.transcript && let Ok(id) = bounded_string(&v, "response_id", MAX_ID) {
-                    capture.observe_final(super::voice_transcript::TranscriptRole::Assistant, id, &transcript);
+                if let Some(capture) = &self.transcript
+                    && let Ok(id) = bounded_string(&v, "response_id", MAX_ID)
+                {
+                    capture.observe_final(
+                        super::voice_transcript::TranscriptRole::Assistant,
+                        id,
+                        &transcript,
+                    );
                 }
                 Ok(Event::Transcript(transcript))
             }
@@ -323,8 +334,11 @@ impl GrokContract {
                 self.active(bounded_string(&v, "response_id", MAX_ID)?)?;
                 if let Some(capture) = &self.transcript {
                     if let Ok(delta) = bounded_string(&v, "delta", MAX_RESULT) {
-                        capture.observe(super::voice_transcript::TranscriptRole::Assistant, delta,
-                            super::voice_transcript::TranscriptUpdate::Fragment);
+                        capture.observe(
+                            super::voice_transcript::TranscriptRole::Assistant,
+                            delta,
+                            super::voice_transcript::TranscriptUpdate::Fragment,
+                        );
                     } else {
                         capture.mark_gap();
                     }
@@ -339,7 +353,11 @@ impl GrokContract {
                         bounded_string(&v, "item_id", MAX_ID),
                         bounded_string(&v, "transcript", MAX_RESULT),
                     ) {
-                        (Ok(id), Ok(text)) => capture.observe_final(super::voice_transcript::TranscriptRole::Caller, id, text),
+                        (Ok(id), Ok(text)) => capture.observe_final(
+                            super::voice_transcript::TranscriptRole::Caller,
+                            id,
+                            text,
+                        ),
                         _ => capture.mark_gap(),
                     }
                 }
@@ -452,32 +470,38 @@ mod tests {
         use crate::speech_to_speech::voice_transcript::{TranscriptRole, TranscriptSlot};
         use tokio_util::sync::CancellationToken;
         for finalized in [false, true] {
-        let slot = TranscriptSlot::new(CancellationToken::new());
-        slot.set_enabled(true);
-        let capture = slot.permit(CancellationToken::new()).unwrap();
-        capture.begin("grok-fixture");
-        let mut s = GrokContract::new(1);
-        ready(&mut s);
-        s.attach_transcript(Some(capture.clone()));
-        assert_eq!(receive(&mut s,json!({"type":"conversation.item.input_audio_transcription.completed","event_id":"u","item_id":"spoken-user","transcript":"observed caller"})).unwrap(), Event::Ignored);
-        response(&mut s, "r", "start");
-        assert_eq!(receive(&mut s,json!({"type":"response.output_audio_transcript.delta","event_id":"delta","response_id":"r","delta":"observed "})).unwrap(), Event::Ignored);
-        if finalized {
-        assert_eq!(receive(&mut s,json!({"type":"response.output_audio_transcript.done","event_id":"a","response_id":"r","transcript":"observed assistant"})).unwrap(),Event::Transcript("observed assistant".into()));
-        }
-        assert_eq!(receive(&mut s,json!({"type":"conversation.item.input_audio_transcription.completed","event_id":"bad","item_id":"invalid"})).unwrap(),Event::Ignored);
-        assert!(!s.is_closed());
-        capture.finish();
-        let snapshot = slot.last().unwrap();
-        assert_eq!(snapshot.turns.len(), 2);
-        assert_eq!(snapshot.turns[0].role, TranscriptRole::Caller);
-        assert_eq!(snapshot.turns[1].role, TranscriptRole::Assistant);
-        assert!(snapshot.gap);
-        assert_eq!(snapshot.turns[1].finalized, finalized);
-        assert_eq!(snapshot.turns[1].text, if finalized { "observed assistant" } else { "observed " });
+            let slot = TranscriptSlot::new(CancellationToken::new());
+            slot.set_enabled(true);
+            let capture = slot.permit(CancellationToken::new()).unwrap();
+            capture.begin("grok-fixture");
+            let mut s = GrokContract::new(1);
+            ready(&mut s);
+            s.attach_transcript(Some(capture.clone()));
+            assert_eq!(receive(&mut s,json!({"type":"conversation.item.input_audio_transcription.completed","event_id":"u","item_id":"spoken-user","transcript":"observed caller"})).unwrap(), Event::Ignored);
+            response(&mut s, "r", "start");
+            assert_eq!(receive(&mut s,json!({"type":"response.output_audio_transcript.delta","event_id":"delta","response_id":"r","delta":"observed "})).unwrap(), Event::Ignored);
+            if finalized {
+                assert_eq!(receive(&mut s,json!({"type":"response.output_audio_transcript.done","event_id":"a","response_id":"r","transcript":"observed assistant"})).unwrap(),Event::Transcript("observed assistant".into()));
+            }
+            assert_eq!(receive(&mut s,json!({"type":"conversation.item.input_audio_transcription.completed","event_id":"bad","item_id":"invalid"})).unwrap(),Event::Ignored);
+            assert!(!s.is_closed());
+            capture.finish();
+            let snapshot = slot.last().unwrap();
+            assert_eq!(snapshot.turns.len(), 2);
+            assert_eq!(snapshot.turns[0].role, TranscriptRole::Caller);
+            assert_eq!(snapshot.turns[1].role, TranscriptRole::Assistant);
+            assert!(snapshot.gap);
+            assert_eq!(snapshot.turns[1].finalized, finalized);
+            assert_eq!(
+                snapshot.turns[1].text,
+                if finalized {
+                    "observed assistant"
+                } else {
+                    "observed "
+                }
+            );
         }
     }
-
 
     fn receive(s: &mut GrokContract, value: Value) -> Result<Event> {
         s.receive(&serde_json::to_vec(&value).unwrap())

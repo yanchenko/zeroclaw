@@ -1449,10 +1449,20 @@ impl WebAccountController {
     }
 
     #[cfg(feature = "native-calls")]
-    pub async fn set_voice_transcript(&self, config: &Config, operator: &str, enabled: bool) -> Result<()> {
+    pub async fn set_voice_transcript(
+        &self,
+        config: &Config,
+        operator: &str,
+        enabled: bool,
+    ) -> Result<()> {
         let mut state = self.0.lock().await;
-        let active = state.active.as_mut().filter(|active| active.scope.operator == operator)
-            .ok_or_else(|| anyhow::Error::msg("Telegram managed account absent or operator mismatch"))?;
+        let active = state
+            .active
+            .as_mut()
+            .filter(|active| active.scope.operator == operator)
+            .ok_or_else(|| {
+                anyhow::Error::msg("Telegram managed account absent or operator mismatch")
+            })?;
         if enabled {
             Self::check_current_voice(active, config).await?;
         }
@@ -1460,22 +1470,40 @@ impl WebAccountController {
     }
 
     #[cfg(not(feature = "native-calls"))]
-    pub async fn set_voice_transcript(&self, _config: &Config, _operator: &str, _enabled: bool) -> Result<()> {
+    pub async fn set_voice_transcript(
+        &self,
+        _config: &Config,
+        _operator: &str,
+        _enabled: bool,
+    ) -> Result<()> {
         anyhow::bail!("native Voice unavailable")
     }
 
     #[cfg(feature = "native-calls")]
-    pub async fn voice_transcript(&self, config: &Config, operator: &str) -> Result<serde_json::Value> {
+    pub async fn voice_transcript(
+        &self,
+        config: &Config,
+        operator: &str,
+    ) -> Result<serde_json::Value> {
         let mut state = self.0.lock().await;
-        let active = state.active.as_mut().filter(|active| active.scope.operator == operator)
-            .ok_or_else(|| anyhow::Error::msg("Telegram managed account absent or operator mismatch"))?;
+        let active = state
+            .active
+            .as_mut()
+            .filter(|active| active.scope.operator == operator)
+            .ok_or_else(|| {
+                anyhow::Error::msg("Telegram managed account absent or operator mismatch")
+            })?;
         Self::check_current_voice(active, config).await?;
         let status = active.control.voice_transcript_status().await?;
         Ok(serde_json::to_value(status)?)
     }
 
     #[cfg(not(feature = "native-calls"))]
-    pub async fn voice_transcript(&self, _config: &Config, _operator: &str) -> Result<serde_json::Value> {
+    pub async fn voice_transcript(
+        &self,
+        _config: &Config,
+        _operator: &str,
+    ) -> Result<serde_json::Value> {
         anyhow::bail!("native Voice unavailable")
     }
 
@@ -2081,11 +2109,33 @@ mod tests {
         let status = fresh.status(&live.handle(), "shared-operator").await;
         assert!(status.chat_allowed && status.voice_allowed && status.voice_available);
         assert!(!status.voice_restart_required);
-        assert!(fresh.set_voice_transcript(&config, "other-operator", true).await.is_err());
-        assert!(fresh.voice_transcript(&config, "other-operator").await.is_err());
-        assert_eq!(fresh.voice_transcript(&config, "shared-operator").await.unwrap()["enabled"], false);
-        fresh.set_voice_transcript(&config, "shared-operator", true).await.unwrap();
-        let transcript = fresh.voice_transcript(&config, "shared-operator").await.unwrap();
+        assert!(
+            fresh
+                .set_voice_transcript(&config, "other-operator", true)
+                .await
+                .is_err()
+        );
+        assert!(
+            fresh
+                .voice_transcript(&config, "other-operator")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fresh
+                .voice_transcript(&config, "shared-operator")
+                .await
+                .unwrap()["enabled"],
+            false
+        );
+        fresh
+            .set_voice_transcript(&config, "shared-operator", true)
+            .await
+            .unwrap();
+        let transcript = fresh
+            .voice_transcript(&config, "shared-operator")
+            .await
+            .unwrap();
         assert_eq!(transcript["enabled"], true);
         assert!(transcript["last"].is_null());
         let observed = channel.begin_native_call_observation(epoch).await.unwrap();
@@ -2209,7 +2259,12 @@ mod tests {
 
         // The selected profile can change independent of the Config revision.
         store("account-b").await;
-        assert!(fresh.voice_transcript(&config, "shared-operator").await.is_err());
+        assert!(
+            fresh
+                .voice_transcript(&config, "shared-operator")
+                .await
+                .is_err()
+        );
         assert!(fresh.operator_current(&live.handle()).await);
         assert!(lease.cancellation().is_cancelled());
         assert!(

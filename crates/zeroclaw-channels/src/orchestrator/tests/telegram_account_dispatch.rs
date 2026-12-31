@@ -1454,13 +1454,17 @@ async fn accepted_voice_call(
         .unwrap()
 }
 
-
 #[cfg(feature = "channel-speech-to-speech")]
 #[tokio::test]
 async fn native_voice_transcript_is_observed_on_actual_admitted_broker_and_after_close() {
-    use crate::speech_to_speech::{build_broker_setup, media::PlaybackMode, voice_transcript::TranscriptRole};
+    use crate::speech_to_speech::{
+        build_broker_setup, media::PlaybackMode, voice_transcript::TranscriptRole,
+    };
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use zeroclaw_gemini_live::{session::{ClientConfig, Session}, transport::FakeTransport};
+    use zeroclaw_gemini_live::{
+        session::{ClientConfig, Session},
+        transport::FakeTransport,
+    };
     tokio::time::timeout(Duration::from_secs(10), async {
         let dir = crate::telegram_account::private_test_dir();
         let mut f = AccountFixture::open(&dir.path().join("owner.sqlite")).await;

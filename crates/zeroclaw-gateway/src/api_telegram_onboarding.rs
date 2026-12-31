@@ -398,7 +398,10 @@ async fn transcript_consent(
     Json(form): Json<TranscriptConsent>,
 ) -> HttpResult<Response> {
     let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
-    controller.set_voice_transcript(&guard.current_config(), &id, form.allow_transcript).await.map_err(unavailable)?;
+    controller
+        .set_voice_transcript(&guard.current_config(), &id, form.allow_transcript)
+        .await
+        .map_err(unavailable)?;
     Ok(no_store(StatusCode::NO_CONTENT))
 }
 
@@ -410,7 +413,10 @@ async fn transcript(
     principal: RequestPrincipal,
 ) -> HttpResult<Response> {
     let (id, guard) = operator(&state, &principal, peer, &headers, &Method::GET).await?;
-    let result = controller.voice_transcript(&guard.current_config(), &id).await.map_err(unavailable)?;
+    let result = controller
+        .voice_transcript(&guard.current_config(), &id)
+        .await
+        .map_err(unavailable)?;
     Ok(no_store(Json(result)))
 }
 
@@ -464,8 +470,14 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
             "/api/telegram-account/onboarding/voice-consent",
             post(voice_consent),
         )
-        .route("/api/telegram-account/onboarding/transcript", get(transcript))
-        .route("/api/telegram-account/onboarding/transcript-consent", post(transcript_consent))
+        .route(
+            "/api/telegram-account/onboarding/transcript",
+            get(transcript),
+        )
+        .route(
+            "/api/telegram-account/onboarding/transcript-consent",
+            post(transcript_consent),
+        )
         .route(
             "/api/telegram-account/onboarding/incoming-review",
             post(incoming_review),
@@ -784,7 +796,10 @@ mod tests {
         ] {
             let response = send(&paired, peer, "GET", "transcript", paired_token, None).await;
             assert_eq!(response.status(), expected);
-            assert_eq!(response.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
         }
         for suffix in ["incoming-review", "incoming-decision", "transcript-consent"] {
             let refused = send(

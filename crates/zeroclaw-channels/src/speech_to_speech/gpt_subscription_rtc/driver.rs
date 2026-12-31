@@ -158,7 +158,8 @@ impl Protocol {
                     Some("assistant") => TranscriptRole::Assistant,
                     _ => return,
                 };
-                if let (Ok(id), Some(text)) = (checked_id(&turn["id"]), turn["transcript"].as_str()) {
+                if let (Ok(id), Some(text)) = (checked_id(&turn["id"]), turn["transcript"].as_str())
+                {
                     transcript.observe_final(role, id, text);
                 } else {
                     transcript.mark_gap();
@@ -520,7 +521,11 @@ where
     run_registered_with_settings(broker, media, exchange, super::local_settings()).await
 }
 
-fn start(peer: SubscriptionPeer, generation: CancellationToken, transcript: Option<TranscriptPermit>) -> OwnedVoiceSession {
+fn start(
+    peer: SubscriptionPeer,
+    generation: CancellationToken,
+    transcript: Option<TranscriptPermit>,
+) -> OwnedVoiceSession {
     let (commands, input) = mpsc::channel(4);
     let (events, output) = mpsc::channel(16);
     {
@@ -552,7 +557,10 @@ async fn drive(
     stop: CancellationToken,
     transcript: Option<TranscriptPermit>,
 ) -> Result<()> {
-    let mut protocol = Protocol { transcript, ..Protocol::default() };
+    let mut protocol = Protocol {
+        transcript,
+        ..Protocol::default()
+    };
     let ready_until = tokio::time::Instant::now() + READY_TIMEOUT;
     loop {
         tokio::select! {
@@ -641,8 +649,16 @@ mod tests {
         slot.set_enabled(true);
         let capture = slot.permit(CancellationToken::new()).unwrap();
         capture.begin("gpt-fixture");
-        let mut protocol = Protocol { transcript: Some(capture.clone()), ..Default::default() };
-        assert!(matches!(protocol.data(r#"{"type":"session.started","session":{"id":"session"}}"#).unwrap(), Some(OwnedVoiceEvent::Ready)));
+        let mut protocol = Protocol {
+            transcript: Some(capture.clone()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            protocol
+                .data(r#"{"type":"session.started","session":{"id":"session"}}"#)
+                .unwrap(),
+            Some(OwnedVoiceEvent::Ready)
+        ));
         for raw in [
             r#"{"type":"input_transcript.added","item":{"id":"i","type":"input_transcript","text":"caller fragment"}}"#,
             r#"{"type":"turn.done","turn":{"id":"t1","role":"user","transcript":"caller complete"}}"#,
@@ -659,7 +675,6 @@ mod tests {
         assert_eq!(snapshot.turns[1].text, "assistant complete");
         assert!(snapshot.turns.iter().all(|turn| turn.finalized));
     }
-
 
     #[tokio::test]
     async fn gpt_capture_expiry_while_driver_stalled_drops_unclaimed_without_closing() {
