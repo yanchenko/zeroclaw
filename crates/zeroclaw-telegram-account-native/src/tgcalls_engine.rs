@@ -750,14 +750,38 @@ mod tests {
     #[test]
     fn native_tx_progress_requires_contiguous_acceptance_and_bounded_consumption() {
         let mut progress = TxProgress::default();
-        assert!(progress.observe(1).is_err());
-        assert_eq!(progress.accept(1).unwrap().get(), 1);
-        assert!(progress.accept(3).is_err());
-        assert!(progress.observe(0).is_ok());
-        assert_eq!(progress.accept(2).unwrap().get(), 2);
-        progress.observe(2).unwrap();
-        assert!(progress.observe(1).is_err());
-        assert!(progress.observe(3).is_err());
+        assert!(progress.observe(1, 1).is_err());
+        assert_eq!(progress.accept(1, 1).unwrap().get(), 1);
+        assert!(progress.accept(1, 3).is_err());
+        assert!(progress.observe(1, 0).is_ok());
+        assert_eq!(progress.accept(1, 2).unwrap().get(), 2);
+        progress.observe(1, 2).unwrap();
+        assert!(progress.observe(1, 1).is_err());
+        assert!(progress.observe(1, 3).is_err());
+    }
+
+    #[test]
+    fn native_tx_purge_validates_old_consumption_and_discard_before_reset() {
+        let mut progress = TxProgress::default();
+        progress.accept(1, 1).unwrap();
+        progress.accept(1, 2).unwrap();
+        progress.observe(1, 1).unwrap();
+        assert!(progress.purged(2, 0, 2).is_err());
+        assert!(progress.purged(2, 2, 1).is_err());
+        assert!(progress.purged(3, 1, 1).is_err());
+        assert_eq!(
+            (progress.generation, progress.accepted, progress.consumed),
+            (1, 2, 1)
+        );
+        progress.purged(2, 1, 1).unwrap();
+        assert_eq!(
+            (progress.generation, progress.accepted, progress.consumed),
+            (2, 0, 0)
+        );
+        assert!(progress.accept(1, 1).is_err());
+        assert!(progress.observe(1, 2).is_err());
+        progress.accept(2, 1).unwrap();
+        progress.observe(2, 1).unwrap();
     }
 
     #[test]

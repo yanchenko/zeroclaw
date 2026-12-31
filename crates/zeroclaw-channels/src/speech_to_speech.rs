@@ -2095,6 +2095,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_gemini_interrupt_coalesces_before_physical_purge_ack() {
+        use media::pcm48k::{CaptureDisposition, NativePlaybackState, Pcm48kBridge};
+
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        scripted_audio(&mut fake, &[1000; 480]);
+        fake.push_data(br#"{"serverContent":{"interrupted":true,"turnComplete":true}}"#.to_vec());
+        // A new turn arrives before the native owner has acknowledged the
+        // first purge. A second interruption must discard this too.
+        scripted_audio(&mut fake, &[2000; 480]);
+        fake.push_data(br#"{"serverContent":{"interrupted":true,"turnComplete":true}}"#.to_vec());
+        scripted_audio(&mut fake, &[-3000; 480]);
+        fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"voice2","args":{"prompt":"next turn"}}]}}"#.to_vec());
+        let sent = fake.sent.clone();
+        let owner = CancellationToken::new();
+        let route = Arc::new(());
+        let (endpoint, media) = media::admitted_native_call_media(
+            "desk",
+            &owner,
+            media::PlaybackMode::Legacy,
+            route.clone(),
+            1,
+        )
+        .unwrap();
+        let mut bridge = Pcm48kBridge::new(endpoint);
+        let ch = Arc::new(
+            SpeechToSpeechChannel::new_native_owned("desk".into(), "owner".into(), route).unwrap(),
+        );
+        let (tx, mut rx) = mpsc::channel(1);
+        let listener = {
+            let ch = ch.clone();
+            tokio::spawn(async move { ch.listen(tx).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !ch.registered_media_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let driver = {
+            let ch = ch.clone();
+            tokio::spawn(async move {
+                ch.run_registered_media_session(media, || {
+                    Session::connect_once_with_transport(client_config(&cfg()), fake)
+                })
+                .await
+            })
+        };
+        let message = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.content, "next turn");
+        let Some(NativePlaybackState::Purge(request)) = bridge.native_playback_state() else {
+            panic!("a real Gemini interruption must request native purge");
+        };
+        assert_eq!((request.from_epoch(), request.to_epoch()), (0, 1));
+        assert_eq!(bridge.playback_epoch(), None);
+        let blocked = bridge.playback_local(1);
+        assert!(bridge.take_current_provider_audio(blocked).is_none());
+
+        // The exact call continues capture while awaiting the native cut.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            bridge.capture_remote(1, [700; 480], deadline),
+            CaptureDisposition::Buffered
+        );
+        assert_eq!(
+            bridge.capture_remote(2, [700; 480], deadline),
+            CaptureDisposition::Submitted
+        );
+
+        assert!(bridge.acknowledge_native_purge(&request).unwrap());
+        assert_eq!(bridge.playback_epoch(), Some(1));
+        let actual = bridge.playback_local(2);
+        let actual = bridge
+            .take_current_provider_audio(actual)
+            .expect("new response after purge");
+        // Compare against the existing resampler on only the final response.
+        let (fresh, fresh_media) = media::admitted_call_media("fresh", &owner).unwrap();
+        fresh_media.output(&[-3000; 480]).unwrap();
+        let mut reference = Pcm48kBridge::new(fresh);
+        let expected = reference.playback_local(1);
+        assert_eq!(
+            actual,
+            reference.take_current_provider_audio(expected).unwrap()
+        );
+        assert!(wait_for_sent(&sent, "\"realtimeInput\"").await);
+        owner.cancel();
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
     async fn owned_media_rejects_reconnecting_provider() {
         let owner = CancellationToken::new();
         let ch = Arc::new(SpeechToSpeechChannel::new_owned("desk", "owner").unwrap());

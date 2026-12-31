@@ -455,6 +455,54 @@ mod tests {
     }
 
     #[test]
+    fn native_explicit_purge_retires_old_split_and_rejects_stale_ack() {
+        use crate::speech_to_speech::media::{PlaybackMode, admitted_native_call_media};
+
+        let owner = CancellationToken::new();
+        let (endpoint, driver) =
+            admitted_native_call_media("fixture", &owner, PlaybackMode::Legacy, Arc::new(()), 1)
+                .unwrap();
+        let mut native_bridge = Pcm48kBridge::new(endpoint);
+        driver.output(&[1000; 480]).unwrap();
+        let first = native_bridge.playback_local(1);
+        assert!(native_bridge.take_current_provider_audio(first).is_some());
+        driver.interrupt_from_provider().unwrap();
+        let Some(NativePlaybackState::Purge(request)) = native_bridge.native_playback_state()
+        else {
+            panic!("native cut absent");
+        };
+        assert_eq!((request.from_epoch(), request.to_epoch()), (0, 1));
+        let second = native_bridge.playback_local(2);
+        assert!(native_bridge.take_current_provider_audio(second).is_none());
+        driver.output(&[-2000; 480]).unwrap();
+        assert!(native_bridge.acknowledge_native_purge(&request).unwrap());
+        let actual = native_bridge.playback_local(3);
+        let actual = native_bridge.take_current_provider_audio(actual).unwrap();
+        let (mut reference, reference_driver, _) = bridge();
+        reference_driver.output(&[-2000; 480]).unwrap();
+        let expected = reference.playback_local(1);
+        assert_eq!(
+            actual,
+            reference.take_current_provider_audio(expected).unwrap()
+        );
+
+        driver.interrupt_from_provider().unwrap();
+        let Some(NativePlaybackState::Purge(new_request)) = native_bridge.native_playback_state()
+        else {
+            panic!("second native cut absent");
+        };
+        assert_eq!((new_request.from_epoch(), new_request.to_epoch()), (1, 2));
+        assert!(native_bridge.acknowledge_native_purge(&request).is_err());
+        // Existing loss/close paths cannot be relabeled as a recovery.
+        driver.interrupt();
+        assert!(
+            native_bridge
+                .acknowledge_native_purge(&new_request)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn gpt_live_pcm48k_capture_pairs_only_adjacent_slots_and_revocation_closes() {
         let (mut bridge, mut driver, owner) = bridge();
         assert_eq!(
