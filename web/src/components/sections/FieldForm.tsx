@@ -1442,7 +1442,9 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
         onDelete={
           showDelete || alwaysDeletable ? () => handleDelete(f.path) : undefined
         }
-        description={descriptionForPath(schema, f.path)}
+        description={/^channels\.telegram_account\.[^.]+\.stream[_-]mode$/.test(f.path)
+          ? t("telegram_account.stream_mode_help")
+          : descriptionForPath(schema, f.path)}
         elementProps={
           f.kind === "object-array"
             ? objectArrayElementProps(schema, f.path)

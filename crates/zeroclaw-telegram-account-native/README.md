@@ -99,8 +99,11 @@ or deletes only its confirmed server ID after exact message properties and
 current actor authority. An initially selected document or voice reply stays
 final-only. A confirmed text preview cannot be replaced by late staged media
 or voice. It never retries an ambiguous write or creates a replacement final
-message. This source-level host option does not itself
-expose or enable a web configuration setting. The native owner starts
+message. Set `channels.telegram_account.<alias>.stream_mode` to `"partial"`
+in the existing Behavior configuration to opt in; `"off"` retains final-only
+delivery, including eligible media. The selected mode is captured for the
+native host generation; a restart may be required. It is not a consent grant.
+The native owner starts
 handoff only after a genuinely idle receive and an exact current actor
 claim. Both local pending receipt and terminal server metadata are required
 for a successful reply; ambiguous or conflicting results are Unknown, never

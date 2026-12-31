@@ -178,6 +178,7 @@ impl NativeAccountHost {
             receipt_db,
             CancellationToken::new(),
             None,
+            zeroclaw_config::schema::StreamMode::Off,
         )
         .await
     }
@@ -192,12 +193,19 @@ impl NativeAccountHost {
         receipt_db: PathBuf,
         generation: CancellationToken,
         voice_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+        stream_mode: zeroclaw_config::schema::StreamMode,
     ) -> Result<Self> {
         let cancel = generation.child_token();
         ensure!(!cancel.is_cancelled(), "native account generation stopped");
         let voice_tts = voice_config.map(|live| (agent.clone(), live));
-        let (channel, outbound) =
-            TelegramAccountChannel::open_with_tts(alias, enrollment, receipt_db, voice_tts).await?;
+        let (channel, outbound) = TelegramAccountChannel::open_with_tts_and_stream_mode(
+            alias,
+            enrollment,
+            receipt_db,
+            voice_tts,
+            stream_mode,
+        )
+        .await?;
         let channel = Arc::new(channel);
         let registration = NativeAccountRegistration::new(channel.clone(), agent).await?;
         ensure!(!cancel.is_cancelled(), "native account generation stopped");
@@ -1024,6 +1032,7 @@ mod tests {
             dir.path().join("receipt.sqlite"),
             generation.clone(),
             None,
+            zeroclaw_config::schema::StreamMode::Off,
         )
         .await
         .unwrap();
@@ -1075,6 +1084,7 @@ mod tests {
             dir.path().join("receipt.sqlite"),
             generation.clone(),
             None,
+            zeroclaw_config::schema::StreamMode::Off,
         )
         .await
         .unwrap();
@@ -1112,6 +1122,7 @@ mod tests {
                 dir.path().join("receipt.sqlite"),
                 generation.clone(),
                 None,
+                zeroclaw_config::schema::StreamMode::Off,
             )
             .await
             .unwrap();

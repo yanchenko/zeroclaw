@@ -244,6 +244,32 @@ impl StagedFinalAttachment {
     }
 }
 
+const TEXT_ONLY_DRAFT_REASON: &str =
+    "the originating draft can only be finalized as text on its existing receipt";
+
+fn text_only_draft_owns(target: Option<&str>) -> bool {
+    TURN_ROUTING
+        .try_with(|handle| {
+            handle.as_ref().is_some_and(|handle| {
+                let state = handle.lock().unwrap_or_else(|e| e.into_inner());
+                !state.closed
+                    && state
+                        .text_only_draft
+                        .as_deref()
+                        .is_some_and(|key| target.is_none_or(|target| target == key))
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn reject_text_only_draft() -> ToolResult {
+    ToolResult {
+        success: false,
+        output: ToolOutput::json(json!({"status":"rejected", "reason":TEXT_ONLY_DRAFT_REASON})),
+        error: None,
+    }
+}
+
 fn has_final_reply_origin() -> bool {
     TURN_ROUTING
         .try_with(|handle| {
@@ -1069,6 +1095,10 @@ impl Tool for SendViaTool {
                     }
                 };
 
+            if text_only_draft_owns(Some(&channel_key)) {
+                return Ok(reject_text_only_draft());
+            }
+
             // Fail closed: immediate-send requires a concrete recipient from the
             // peer group's external_peers. Without one we cannot address the message.
             let recipient = match recipient {
@@ -1167,6 +1197,9 @@ impl Tool for SendViaTool {
 
         // ── Routing instruction mode (no body) ───────────────────────────────
         if !attachment_paths.is_empty() {
+            if text_only_draft_owns(None) {
+                return Ok(reject_text_only_draft());
+            }
             if has_final_reply_origin() {
                 let eligible_modality = args
                     .get("modality")
@@ -1344,7 +1377,7 @@ impl Tool for SendViaTool {
                 output: ToolOutput::json(json!({
                     "target": resolved_channel.as_deref().unwrap_or("<originating>"),
                     "status": if has_turn_routing() { "rejected" } else { "ignored" },
-                    "reason": if text_only_rejected { "the originating draft can only be finalized as text on its existing receipt".to_string() }
+                    "reason": if text_only_rejected { TEXT_ONLY_DRAFT_REASON.to_string() }
                         else if has_turn_routing() { crate::i18n::get_required_tool_string("tool-send-via-final-attachment-error-staged-route") }
                         else { "routing is only available while handling a channel turn".to_string() }
                 })),

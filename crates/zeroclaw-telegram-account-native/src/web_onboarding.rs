@@ -1167,6 +1167,9 @@ impl WebAccountController {
         let Some(record) = managed_record(config)? else {
             return Ok(None);
         };
+        let stream_mode = config
+            .telegram_account_web_profile(&record.scope.alias, &record.scope.agent)?
+            .stream_mode;
         let candidate = if state.phase == "starting" {
             ensure!(
                 candidate_matches(&state, &record),
@@ -1196,6 +1199,7 @@ impl WebAccountController {
             record.scope.state_directory.join("receipts.sqlite"),
             generation,
             Some(live),
+            stream_mode,
         )
         .await?;
         let control = host.control();
@@ -2361,6 +2365,11 @@ mod tests {
             .telegram_account
             .get(&scope.alias)
             .map_or_else(Vec::new, |profile| profile.excluded_tools.clone());
+        let stream_mode = cfg
+            .channels
+            .telegram_account
+            .get(&scope.alias)
+            .map_or_else(Default::default, |profile| profile.stream_mode);
         cfg.channels.telegram_account.insert(
             scope.alias.clone(),
             TelegramAccountConfig {
@@ -2374,6 +2383,7 @@ mod tests {
                 state_directory: scope.state_directory.to_str().unwrap().into(),
                 voice_provider: scope.voice_provider.clone(),
                 excluded_tools,
+                stream_mode,
                 web_vault: Some(VAULT_FORMAT.into()),
             },
         );

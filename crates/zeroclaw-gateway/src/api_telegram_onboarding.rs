@@ -246,6 +246,7 @@ fn confirmed_profile(
         state_directory: scope.state_directory.to_string_lossy().into_owned(),
         voice_provider: scope.voice_provider.clone(),
         excluded_tools: existing.map_or_else(Vec::new, |profile| profile.excluded_tools.clone()),
+        stream_mode: existing.map_or_else(Default::default, |profile| profile.stream_mode),
         web_vault: Some(TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT.into()),
     }
 }

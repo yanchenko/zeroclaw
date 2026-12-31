@@ -14076,7 +14076,7 @@ async fn process_channel_message_body(
                     if is_redirect
                         || force_voice_override
                         || use_draft_streaming
-                        || channel.supports_draft_updates()
+                        || (channel.supports_draft_updates() && !channel.draft_requires_text_only())
                         || draft_message_id.is_some()
                         || ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
                         || cancellation_token.is_cancelled()

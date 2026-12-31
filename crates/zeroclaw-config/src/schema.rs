@@ -20397,11 +20397,22 @@ pub const TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT: &str = "encrypted_file";
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "channels.telegram_account"]
+#[field_metadata = "telegram_account_stream_mode_fields"]
 pub struct TelegramAccountConfig {
     /// Activates only through the trusted native host after vault validation.
     #[serde(default)]
     #[tab(Behavior)]
     pub enabled: bool,
+    /// Off sends a final reply with eligible attachments or voice. Partial edits one text
+    /// preview; an initially selected voice reply stays final-only, and a visible
+    /// preview cannot be replaced with late media or voice.
+    #[serde(default)]
+    #[tab(Behavior)]
+    #[cfg_attr(
+        feature = "schema-export",
+        schemars(schema_with = "telegram_account_stream_mode_schema")
+    )]
+    pub stream_mode: StreamMode,
     /// Stable enrollment namespace for durable receipts.
     #[serde(default)]
     #[tab(Connection)]
@@ -20442,6 +20453,27 @@ pub struct TelegramAccountConfig {
     pub web_vault: Option<String>,
 }
 
+fn telegram_account_stream_mode_variants() -> Vec<String> {
+    vec!["off".into(), "partial".into()]
+}
+
+fn telegram_account_stream_mode_fields(
+    _: &TelegramAccountConfig,
+    fields: &mut [crate::traits::PropFieldInfo],
+) {
+    if let Some(field) = fields
+        .iter_mut()
+        .find(|field| field.name.ends_with(".stream_mode"))
+    {
+        field.enum_variants = Some(telegram_account_stream_mode_variants);
+    }
+}
+
+#[cfg(feature = "schema-export")]
+fn telegram_account_stream_mode_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({"type": "string", "enum": telegram_account_stream_mode_variants()})
+}
+
 impl TelegramAccountConfig {
     /// Validate only declaration shape. The native host must verify the
     /// protected enrollment, current owner binding and trusted library.
@@ -20453,6 +20485,10 @@ impl TelegramAccountConfig {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
             "Telegram account alias invalid"
+        );
+        anyhow::ensure!(
+            self.stream_mode != StreamMode::MultiMessage,
+            "Telegram account stream mode must be off or partial"
         );
         if !self.enabled {
             return Ok(());
