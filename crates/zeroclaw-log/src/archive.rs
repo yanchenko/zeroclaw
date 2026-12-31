@@ -403,3 +403,63 @@ fn write_archive_inner(
     file.sync_all()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(route: &ArchiveRoute, body: &str) {
+        offer(&json!({"attributes":{"archive_route_id":route.id()},"message":body}));
+    }
+
+    #[test]
+    fn saturated_archive_cannot_hide_later_attempts_behind_a_complete_footer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("run.jsonl");
+        let first = ArchiveRoute::open(&path, 4096, |value| Some(value.clone())).unwrap();
+        event(&first, "first");
+        assert!(first.finish(false).wait(Duration::from_secs(5)));
+
+        let next = ArchiveRoute::open(&path, 4096, |value| Some(value.clone())).unwrap();
+        event(&next, &"x".repeat(3000));
+        assert!(next.finish(false).wait(Duration::from_secs(5)));
+        let bytes = fs::read(&path).unwrap();
+        let rows = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            rows.iter()
+                .any(|row| row["archive_status"] == "segment_closed" && row["complete"] == true)
+        );
+        let last = rows.last().unwrap();
+        assert_eq!(last["archive_status"], "archive_saturated");
+        assert_eq!(last["complete"], false);
+        assert_eq!(last["dropped"], 1);
+        assert!(bytes.len() <= 4096);
+        assert!(ArchiveRoute::open(&path, 4096, |value| Some(value.clone())).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn retiring_last_route_closes_writer_even_if_an_old_offer_holds_its_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("run.jsonl");
+        let first = ArchiveRoute::open(&path, 8192, |value| Some(value.clone())).unwrap();
+        let shared = ArchiveRoute::open(&path, 8192, |value| Some(value.clone())).unwrap();
+        let held = Arc::clone(&first.state);
+        event(&first, "first");
+        assert!(first.finish(false).wait(Duration::from_secs(5)));
+        event(&shared, "second");
+        assert!(shared.finish(true).wait(Duration::from_secs(5)));
+        assert!(!*held.active.lock());
+        let reopened = ArchiveRoute::open(&path, 8192, |value| Some(value.clone())).unwrap();
+        event(&reopened, "third");
+        assert!(reopened.finish(true).wait(Duration::from_secs(5)));
+        let rows = fs::read_to_string(path).unwrap();
+        for body in ["first", "second", "third"] {
+            assert_eq!(rows.matches(&format!("\"message\":\"{body}\"")).count(), 1);
+        }
+    }
+}
