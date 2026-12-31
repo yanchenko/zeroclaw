@@ -107,18 +107,29 @@ pub fn direct_subscription_available() -> bool {
         && !zeroclaw_config::schema::websocket_requires_proxy("model_provider.xai", WS)
 }
 
-async fn mint_subscription(
-    auth: &AuthService,
-    profile: &str,
-    expected_binding: Option<[u8; 32]>,
+async fn mint_subscription<F, Fut>(
+    access: GrokSubscriptionAccess<'_, F>,
     deadline: Instant,
-) -> Result<HeaderValue> {
+) -> Result<HeaderValue>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
+{
+    let GrokSubscriptionAccess {
+        auth,
+        profile,
+        expected_binding,
+        authorize,
+    } = access;
     // Exact provider-qualified profile only, never use an API key or active/default fallback.
     if !qualified_profile(profile) {
         return Err(GrokFault::MissingSubscriptionProfile);
     }
     let token = match expected_binding {
-        Some(binding) => auth.get_xai_voice_oauth_access_bound(profile, binding).await,
+        Some(binding) => {
+            auth.get_xai_voice_oauth_access_bound(profile, binding)
+                .await
+        }
         None => auth.get_xai_voice_oauth_access_only(profile).await,
     }
     .map_err(|_| GrokFault::MissingSubscriptionProfile)?
@@ -138,8 +149,14 @@ async fn mint_subscription(
     {
         return Err(GrokFault::MissingSubscriptionProfile);
     }
+    // The same credential snapshot will be used for mint, but the current
+    // owner/grant may have changed while its local lookup was pending.
+    authorize().await.map_err(|_| GrokFault::Closed)?;
     if !direct_subscription_available() {
         return Err(GrokFault::ProxyRequired);
+    }
+    if Instant::now() >= deadline || token.is_expiring_within(Duration::from_secs(30)) {
+        return Err(GrokFault::Closed);
     }
     let credential = bearer(&token.access_token)?;
     let client = reqwest::Client::builder()
@@ -218,15 +235,17 @@ impl GrokSession<TlsStream<TcpStream>> {
     /// API-key-backed mint; existing Hermes demonstrates an OAuth path, but
     /// this profile's entitlement and billing have not been verified live.
     /// The trusted transport owner must explicitly select this capability.
-    async fn connect_subscription(
-        auth: &AuthService,
-        profile: &str,
-        expected_binding: Option<[u8; 32]>,
+    async fn connect_subscription<F, Fut>(
+        access: GrokSubscriptionAccess<'_, F>,
         generation: u64,
         instructions: &str,
         stop: CancellationToken,
         deadline: Instant,
-    ) -> Result<Self> {
+    ) -> Result<Self>
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
+    {
         if generation == 0 || stop.is_cancelled() || Instant::now() >= deadline {
             return Err(GrokFault::Closed);
         }
@@ -237,7 +256,7 @@ impl GrokSession<TlsStream<TcpStream>> {
             biased;
             _ = stop.cancelled() => Err(GrokFault::Closed),
             result = timeout_at(deadline, async {
-                let authorization = mint_subscription(auth, profile, expected_binding, deadline).await?;
+                let authorization = mint_subscription(access, deadline).await?;
                 let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
                 let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                     .with_safe_default_protocol_versions().map_err(|_| GrokFault::Transport)?
@@ -828,10 +847,19 @@ pub async fn run_registered_subscription(
     deadline: std::time::Instant,
 ) -> anyhow::Result<()> {
     run_registered_subscription_checked(
-        broker, media, GrokSubscriptionAccess {
-            auth, profile, expected_binding: None, authorize: || async { Ok(()) },
-        }, generation, instructions, deadline,
-    ).await
+        broker,
+        media,
+        GrokSubscriptionAccess {
+            auth,
+            profile,
+            expected_binding: None,
+            authorize: || async { Ok(()) },
+        },
+        generation,
+        instructions,
+        deadline,
+    )
+    .await
 }
 
 /// Local authorization and exact credential bound to the connection attempt.
@@ -865,11 +893,8 @@ where
     );
     broker
         .run_registered_owned_provider(media, move |stop| async move {
-            (access.authorize)().await?;
             let session = GrokSession::connect_subscription(
-                access.auth,
-                access.profile,
-                access.expected_binding,
+                access,
                 generation,
                 instructions,
                 stop,
@@ -956,22 +981,40 @@ mod tests {
             anyhow::bail!("fixture Voice grant revoked")
         };
         let deadline = Instant::now() + Duration::from_secs(10);
-        let missing = mint_subscription(GrokSubscriptionAccess {
-            auth: &auth, profile: "xai:owner", expected_binding: Some([1; 32]),
-            authorize: rejected,
-        }, deadline).await;
-        assert!(matches!(missing, Err(GrokFault::MissingSubscriptionProfile)));
+        let missing = mint_subscription(
+            GrokSubscriptionAccess {
+                auth: &auth,
+                profile: "xai:owner",
+                expected_binding: Some([1; 32]),
+                authorize: rejected,
+            },
+            deadline,
+        )
+        .await;
+        assert!(matches!(
+            missing,
+            Err(GrokFault::MissingSubscriptionProfile)
+        ));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let token: TokenSet = serde_json::from_value(serde_json::json!({
             "access_token":"fixture-only", "expires_at":"2099-01-01T00:00:00Z",
             "token_type":"Bearer", "scope":"api:access"
-        })).unwrap();
-        auth.store_xai_tokens("owner", token, None, false).await.unwrap();
+        }))
+        .unwrap();
+        auth.store_xai_tokens("owner", token, None, false)
+            .await
+            .unwrap();
         let binding = auth.xai_voice_binding("xai:owner").await.unwrap().unwrap();
-        let revoked = mint_subscription(GrokSubscriptionAccess {
-            auth: &auth, profile: "xai:owner", expected_binding: Some(binding),
-            authorize: rejected,
-        }, deadline).await;
+        let revoked = mint_subscription(
+            GrokSubscriptionAccess {
+                auth: &auth,
+                profile: "xai:owner",
+                expected_binding: Some(binding),
+                authorize: rejected,
+            },
+            deadline,
+        )
+        .await;
         assert!(matches!(revoked, Err(GrokFault::Closed)));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }

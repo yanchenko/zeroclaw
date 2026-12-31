@@ -384,7 +384,14 @@ async fn voice_consent(
 ) -> HttpResult<Response> {
     let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
     controller
-        .set_voice_for_provider(&state.config, &id, form.allow_voice, form.provider.as_ref(), form.voice_confirmation.as_deref(), form.confirm_provider)
+        .set_voice_for_provider(
+            &state.config,
+            &id,
+            form.allow_voice,
+            form.provider.as_ref(),
+            form.voice_confirmation.as_deref(),
+            form.confirm_provider,
+        )
         .await
         .map_err(unavailable)?;
     Ok(no_store(StatusCode::NO_CONTENT))

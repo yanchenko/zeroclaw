@@ -77,8 +77,11 @@ impl NativeHostControl {
     }
     pub async fn voice_consent_ticket_current(&self, ticket: &NativeConsentTicket) -> Result<()> {
         ensure!(!self.cancel.is_cancelled(), "native host stopped");
-        self.channel.upgrade().ok_or_else(|| anyhow::Error::msg("native host absent"))?
-            .native_voice_consent_ticket_current(ticket).await
+        self.channel
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?
+            .native_voice_consent_ticket_current(ticket)
+            .await
     }
     pub async fn grant_voice_consent(&self, ticket: NativeConsentTicket) -> Result<()> {
         let channel = self
@@ -243,9 +246,14 @@ impl NativeAccountHost {
         confirm_grok_subscription_entitlement: bool,
     ) -> Result<VoiceEngineFactory> {
         self.register_named_voice_provider_checked(
-            config, selected, allow_provider, confirm_grok_subscription_entitlement,
-            super::tgcalls_engine::programmatic_provider_authorization(), None,
-        ).await
+            config,
+            selected,
+            allow_provider,
+            confirm_grok_subscription_entitlement,
+            super::tgcalls_engine::programmatic_provider_authorization(),
+            None,
+        )
+        .await
     }
 
     #[cfg(feature = "native-calls")]

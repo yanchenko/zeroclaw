@@ -518,19 +518,33 @@ impl Vault {
     }
 
     fn voice_grant_matches_scope(record: &VaultRecord, grant: &VoiceGrant) -> bool {
-        let Some(provider) = grant.provider.as_ref() else { return false };
-        if Some(provider) != record.scope.voice_provider.as_ref() || grant.account_binding.is_none() {
+        let Some(provider) = grant.provider.as_ref() else {
+            return false;
+        };
+        if Some(provider) != record.scope.voice_provider.as_ref() || grant.account_binding.is_none()
+        {
             return false;
         }
-        let Some((family, alias)) = provider.as_str().split_once('.') else { return false };
-        if alias.is_empty() { return false; }
-        let qualified = |prefix: &str| grant.profile.strip_prefix(prefix).is_some_and(|name| {
-            !name.is_empty() && name.len() <= 128
-                && !name.chars().any(|c| c.is_whitespace() || c.is_control() || c == ':')
-        });
+        let Some((family, alias)) = provider.as_str().split_once('.') else {
+            return false;
+        };
+        if alias.is_empty() {
+            return false;
+        }
+        let qualified = |prefix: &str| {
+            grant.profile.strip_prefix(prefix).is_some_and(|name| {
+                !name.is_empty()
+                    && name.len() <= 128
+                    && !name
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control() || c == ':')
+            })
+        };
         match (family, grant.credential_kind) {
             ("gpt_live", None) => qualified("openai-codex:"),
-            ("gemini_live", Some(VoiceCredentialKind::GeminiApiKey)) => grant.profile == provider.as_str(),
+            ("gemini_live", Some(VoiceCredentialKind::GeminiApiKey)) => {
+                grant.profile == provider.as_str()
+            }
             ("grok_live", Some(VoiceCredentialKind::GrokOAuth)) => qualified("xai:"),
             _ => false,
         }

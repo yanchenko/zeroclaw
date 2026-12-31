@@ -2664,7 +2664,7 @@ impl TelegramAccountChannel {
     }
     async fn prepare_native_consent(&self, voice: bool) -> Result<NativeConsentTicket> {
         self.worker
-            .call(move |s| {
+            .call_before_native_handoff(move |s| {
                 s.gate
                     .capture()
                     .map(|authority| NativeConsentTicket {
@@ -2678,13 +2678,23 @@ impl TelegramAccountChannel {
     }
     /// Read-only validation of a presented Voice decision. The web owner
     /// consumes its one-use local nonce; this neither grants nor changes consent.
-    pub async fn native_voice_consent_ticket_current(&self, ticket: &NativeConsentTicket) -> Result<()> {
-        let (authority, revision, voice) = (ticket.authority, ticket.decision_revision, ticket.voice);
-        self.worker.call(move |s| {
-            ensure!(voice && s.gate.capture().is_ok_and(|current| current == authority)
-                && s.native_consent_revision == revision, "account native consent ticket stale");
-            Ok(())
-        }).await
+    pub async fn native_voice_consent_ticket_current(
+        &self,
+        ticket: &NativeConsentTicket,
+    ) -> Result<()> {
+        let (authority, revision, voice) =
+            (ticket.authority, ticket.decision_revision, ticket.voice);
+        self.worker
+            .call_before_native_handoff(move |s| {
+                ensure!(
+                    voice
+                        && s.gate.capture().is_ok_and(|current| current == authority)
+                        && s.native_consent_revision == revision,
+                    "account native consent ticket stale"
+                );
+                Ok(())
+            })
+            .await
     }
 
     /// Atomically compare the ticket and grant Chat only. A canceled
@@ -6190,7 +6200,10 @@ mod tests {
         assert!(checked.is_err());
         assert!(!channel.native_transport_is_sealed());
         assert!(channel.inbound_authority_current(&msg).await.unwrap());
-        channel.native_voice_consent_ticket_current(&presentation).await.unwrap();
+        channel
+            .native_voice_consent_ticket_current(&presentation)
+            .await
+            .unwrap();
         channel.close().await.unwrap();
         listener.await.unwrap().unwrap();
     }

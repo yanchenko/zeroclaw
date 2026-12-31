@@ -497,7 +497,8 @@ impl Drop for TgCallsEngine {
 /// cancellable provider-connect future, before any external request.
 pub(super) type ProviderAuthorization = std::sync::Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
-        + Send + Sync,
+        + Send
+        + Sync,
 >;
 
 pub(super) fn programmatic_provider_authorization() -> ProviderAuthorization {
@@ -559,9 +560,12 @@ where
                 let _task = ::zeroclaw_spawn::spawn!(async move {
                     let _ = broker
                         .run_registered_media_session(media, move || async move {
-                            authorize().await.map_err(|_| zeroclaw_gemini_live::session::SessionError::Closed)?;
+                            authorize()
+                                .await
+                                .map_err(|_| zeroclaw_gemini_live::session::SessionError::Closed)?;
                             if zeroclaw_config::schema::websocket_requires_proxy(
-                                "channel.speech_to_speech", "wss://generativelanguage.googleapis.com/",
+                                "channel.speech_to_speech",
+                                "wss://generativelanguage.googleapis.com/",
                             ) {
                                 return Err(zeroclaw_gemini_live::session::SessionError::Closed);
                             }
@@ -630,7 +634,12 @@ pub(super) fn registered_grok_voice(
                     let _ = run_registered_subscription_checked(
                         &broker,
                         media,
-                        GrokSubscriptionAccess { auth: &auth, profile: &profile, expected_binding, authorize: move || authorize() },
+                        GrokSubscriptionAccess {
+                            auth: &auth,
+                            profile: &profile,
+                            expected_binding,
+                            authorize: move || authorize(),
+                        },
                         generation,
                         &instructions,
                         deadline,
