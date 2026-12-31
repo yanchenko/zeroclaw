@@ -301,7 +301,7 @@ test('one explicit provider-specific Voice confirmation for Gemini and Grok', as
     await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
     const rendered = JSON.stringify(tree.toJSON());
     assert.ok(rendered.includes(provider));
-    assert.ok(rendered.includes(provider.startsWith('gemini') ? 'may incur charges' : 'subscription entitlement'));
+    assert.ok(rendered.includes(provider.startsWith('gemini') ? 'may incur charges' : 'includes voice access'));
     assert.equal(calls.length,0);
     const button = tree.root.findAllByType('button').find(n=>n.children.includes('Allow voice calls'));
     assert.ok(button);
