@@ -21,6 +21,7 @@ interface Candidate {
   self_id: number;
   owner_id: number;
   owner_chat_id: number;
+  voice_provider?: string | null;
 }
 interface Status {
   phase: string;
@@ -30,6 +31,9 @@ interface Status {
   qr_matrix: string[] | null;
   candidate: Candidate | null;
   chat_allowed: boolean;
+  voice_allowed?: boolean;
+  voice_available?: boolean;
+  voice_restart_required?: boolean;
   verified_username: string | null;
 }
 const phases = new Set(['idle', 'needs_setup', 'connecting', 'login', 'qr', 'confirm_owner',
@@ -48,7 +52,7 @@ function validCandidate(candidate: Candidate | null): candidate is Candidate {
 }
 
 /** Local paired-dashboard wizard. Only the server can authorize a setup ID,
- * prompt, exact enrollment, or Chat grant. Credentials are write-only React
+ * prompt, exact enrollment, or Chat/Voice grant. Credentials are write-only React
  * state, cleared at submission or authorization loss; no local persistence. */
 export function TelegramAccountOnboarding() {
   const [status, setStatus] = useState<Status | null>(null);
@@ -73,6 +77,7 @@ export function TelegramAccountOnboarding() {
   const statusRequest = useRef<AbortController | null>(null);
   const busyRef = useRef(false);
   const freshRef = useRef(false);
+  const statusSnapshot = useRef<Status | null>(null);
 
   const clearInputs = useCallback(() => {
     setPreview(null); setApiId(''); setApiHash(''); setDbKey('');
@@ -86,6 +91,7 @@ export function TelegramAccountOnboarding() {
     statusRequest.current = null;
     busyRef.current = false;
     freshRef.current = false;
+    statusSnapshot.current = null;
     setBusy(false); setFresh(false); setStatus(null); setError(false);
     setAgents([]); setAgent(''); setAlias('personal'); clearInputs();
   }, [clearInputs]);
@@ -104,9 +110,11 @@ export function TelegramAccountOnboarding() {
       if (!current()) return;
       if (!next || !phases.has(next.phase)) throw new Error('invalid setup status');
       if (next.phase === 'unavailable') {
+        statusSnapshot.current = null;
         clearInputs();
         setStatus({phase:'unavailable',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,verified_username:null});
       } else {
+        statusSnapshot.current = next;
         setStatus(next);
       }
       freshRef.current = true;
@@ -119,6 +127,7 @@ export function TelegramAccountOnboarding() {
         // A transient error never leaves a usable stale QR, prompt or
         // candidate. The current card may remain to explain retrying.
         freshRef.current = false;
+        statusSnapshot.current = null;
         setFresh(false);
         clearInputs();
         setStatus(currentStatus => currentStatus ? {
@@ -146,6 +155,7 @@ export function TelegramAccountOnboarding() {
     window.addEventListener('storage', storageChanged);
     return () => {
       authorityGeneration.current++; refreshSequence.current++; statusRequest.current?.abort();
+      freshRef.current = false; statusSnapshot.current = null;
       window.removeEventListener(AUTH_EVENTS.unauthorized, lost);
       window.removeEventListener(AUTH_EVENTS.reauth, lost);
       window.removeEventListener(AUTH_EVENTS.accessLost, lost);
@@ -205,6 +215,23 @@ export function TelegramAccountOnboarding() {
   const canStart = fresh && (phase === 'idle' || phase === 'needs_setup');
   const active = fresh && (phase === 'connected' || phase === 'needs_consent');
   const candidate = fresh && validCandidate(status.candidate) ? status.candidate : null;
+  // The backend reports availability only for a currently installed, granted
+  // exact factory. A named GPT profile alone is an eligibility hint for an
+  // explicit request; the server verifies the actual build and account.
+  const voiceStatusKnown = typeof status.voice_allowed === 'boolean' &&
+    typeof status.voice_available === 'boolean' && typeof status.voice_restart_required === 'boolean';
+  const voiceAllowed = voiceStatusKnown && status.voice_allowed && status.voice_available && !status.voice_restart_required;
+  const voicePending = voiceStatusKnown && status.voice_restart_required && !status.voice_allowed && !status.voice_available;
+  const namedGpt = typeof candidate?.voice_provider === 'string' && /^gpt_live\.[a-z0-9][a-z0-9_-]{0,62}$/.test(candidate.voice_provider);
+  const canRevokeVoice = voiceStatusKnown && (status.voice_allowed || status.voice_restart_required);
+  const canAllowVoice = voiceStatusKnown && namedGpt && !status.voice_allowed && !status.voice_available && !status.voice_restart_required;
+  const changeVoiceConsent = (allow: boolean) => {
+    // A delayed click from an old owner, status poll or paired session must
+    // not act on the new active scope. The gateway still checks authority.
+    if (statusSnapshot.current !== status || !freshRef.current || busyRef.current ||
+        (allow ? !canAllowVoice : !canRevokeVoice)) return;
+    void action(() => post('/voice-consent', { allow_voice: allow }));
+  };
   return (
     <Card className="p-5 space-y-4 max-w-3xl">
       <div>
@@ -310,7 +337,16 @@ export function TelegramAccountOnboarding() {
         <div className="space-y-2">
           <p className="text-sm">{t('telegram_account.alias')}: {candidate.alias} · {t('telegram_account.owner_id')}: {candidate.owner_id} · {t('telegram_account.agent')}: {candidate.agent}</p>
           <label className="flex gap-2 text-sm"><input type="checkbox" checked={status.chat_allowed} disabled={busy} onChange={e => { const value = e.target.checked; void action(() => post('/consent', { allow_chat: value })); }} />{t('telegram_account.remember_chat')}</label>
-          <p className="text-xs text-pc-text-muted">{t('telegram_account.voice_later')}</p>
+          {voiceStatusKnown ? <div className="space-y-2 border-t border-pc-border pt-3 text-sm">
+            <p className="font-medium">{t('telegram_account.voice.title')}</p>
+            {namedGpt && <p className="text-xs text-pc-text-muted">{t('telegram_account.voice.profile')}: {candidate.voice_provider}</p>}
+            <p aria-live="polite">{t(voiceAllowed ? 'telegram_account.voice.allowed' :
+              voicePending ? 'telegram_account.voice.restart_required' :
+              canAllowVoice ? 'telegram_account.voice.not_allowed' : 'telegram_account.voice.unavailable')}</p>
+            {canAllowVoice && <p className="text-xs text-pc-text-muted">{t('telegram_account.voice.request_help')}</p>}
+            {canAllowVoice && <Button disabled={busy} onClick={() => changeVoiceConsent(true)}>{t('telegram_account.voice.allow')}</Button>}
+            {canRevokeVoice && <Button variant="ghost" disabled={busy} onClick={() => changeVoiceConsent(false)}>{t('telegram_account.voice.revoke')}</Button>}
+          </div> : <p className="text-xs text-pc-text-muted">{t('telegram_account.voice_later')}</p>}
         </div>
       )}
     </Card>
