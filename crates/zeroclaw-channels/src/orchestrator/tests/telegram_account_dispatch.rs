@@ -644,6 +644,180 @@ async fn accepted_voice_call(
 
 #[cfg(feature = "channel-speech-to-speech")]
 #[tokio::test]
+async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session() {
+    use crate::speech_to_speech::{
+        build_broker_setup, media::PlaybackMode, native_account_route::LiveTextOutcome,
+    };
+    use zeroclaw_gemini_live::{
+        session::{ClientConfig, Session},
+        transport::FakeTransport,
+    };
+
+    let dir = crate::telegram_account::private_test_dir();
+    let mut f = AccountFixture::open(&dir.path().join("owner.sqlite")).await;
+    let route = f
+        .registration
+        .register_voice_route(PlaybackMode::Legacy)
+        .unwrap();
+    let f = Arc::new(f);
+    let _ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
+    let lease = accepted_voice_call(&f, 7, -9).await;
+    // Voice consent changes the exact Chat grant revision; old dates fail closed.
+    let cutoff = wall();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while wall() <= cutoff {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (tx, mut pending) = tokio::sync::mpsc::channel(4);
+    let broker = route.broker().clone();
+    let listener = ::zeroclaw_spawn::spawn!(async move { broker.listen(tx).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !route.is_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let handle = route.clone();
+    let (_lease, endpoint, media, ingress) = std::thread::spawn(move || {
+        let (endpoint, media, ingress) = handle.admit_gemini_media_now(&lease).unwrap();
+        (lease, endpoint, media, ingress)
+    })
+    .join()
+    .unwrap();
+    let ingress = Arc::new(ingress);
+
+    let mut fake = FakeTransport::new(true);
+    fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+    let sent = fake.sent.clone();
+    let profile = zeroclaw_config::schema::SpeechToSpeechConfig::default();
+    let setup = build_broker_setup(&profile, "fixture voice");
+    let client = ClientConfig {
+        model: setup.model,
+        setup,
+        api_key: "fixture".into(),
+        proxy: None,
+        max_reconnect_attempts: Some(0),
+    };
+    let capture = |key, body: &'static str| {
+        let ingress = ingress.clone();
+        let channel = f.channel.clone();
+        let epoch = f.epoch;
+        std::thread::spawn(move || {
+            let date = wall();
+            let window = ingress.begin_receive(epoch).unwrap();
+            let receipt = channel
+                .capture_selective_receive(window, key, date)
+                .unwrap();
+            let update = TextUpdate {
+                chat_id: 42,
+                sender_id: 42,
+                message_id: key,
+                sent_at_secs: date,
+                ordinary_private_human: true,
+                safe_unforwarded_non_ephemeral: true,
+                body: body.into(),
+            };
+            (receipt, update)
+        })
+        .join()
+        .unwrap()
+    };
+    let (receipt, update) = capture(8, "typed clarification");
+    // Call-bound capture cannot fall back to an independent chat agent.
+    assert!(
+        f.channel
+            .submit_selective_text(receipt, update)
+            .await
+            .is_err()
+    );
+
+    let (receipt, update) = capture(8, "typed clarification");
+    let mut result = ingress.offer(receipt, update).unwrap();
+    assert!(matches!(
+        result.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    // A finite backlog cannot indefinitely delay the native media owner.
+    // These queued attempts are abandoned before the provider opens.
+    for id in 20..27 {
+        let (receipt, update) = capture(id, "abandoned before opening");
+        drop(ingress.offer(receipt, update).unwrap());
+    }
+    let (receipt, update) = capture(27, "full inbox");
+    assert!(ingress.offer(receipt, update).is_err());
+    // The queued text is not a provider write; only the same registered
+    // connection can consume it after acknowledging setup.
+    let broker = route.broker().clone();
+    let call = ::zeroclaw_spawn::spawn!(async move {
+        broker
+            .run_registered_media_session(media, || {
+                Session::connect_once_with_transport(client, fake)
+            })
+            .await
+    });
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), result)
+            .await
+            .unwrap()
+            .unwrap(),
+        LiveTextOutcome::Written
+    );
+    assert!(endpoint.capture([7; 320]));
+    let expected = zeroclaw_gemini_live::wire::build_client_content("typed clarification");
+    let audio = zeroclaw_gemini_live::wire::build_realtime_input(&[7; 320]);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if sent.lock().unwrap().iter().any(|frame| frame == &audio) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        sent.lock()
+            .unwrap()
+            .iter()
+            .filter(|frame| **frame == expected)
+            .count(),
+        1
+    );
+    assert!(!sent.lock().unwrap().iter().any(|frame| {
+        frame.contains("abandoned before opening") || frame.contains("full inbox")
+    }));
+
+    // The same TDLib message ID cannot be claimed again or sent via ordinary chat.
+    let (receipt, update) = capture(8, "duplicate");
+    let result = ingress.offer(receipt, update).unwrap();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), result)
+            .await
+            .unwrap()
+            .unwrap(),
+        LiveTextOutcome::Rejected
+    );
+    assert!(pending.try_recv().is_err());
+    assert!(f.incoming.lock().await.try_recv().is_err());
+    assert_eq!(f.sent_count(), 0);
+    assert!(!endpoint.is_closed());
+
+    let (receipt, update) = capture(9, "revoked before use");
+    f.channel.revoke_native_voice_consent().await.unwrap();
+    assert!(ingress.offer(receipt, update).is_err());
+    assert!(endpoint.is_closed());
+    call.await.unwrap().unwrap();
+    listener.abort();
+    f.close().await.unwrap();
+}
+
+#[cfg(feature = "channel-speech-to-speech")]
+#[tokio::test]
 async fn registered_native_voice_route_admits_one_exact_actor_lease_and_dispatches_consult() {
     use crate::speech_to_speech::{
         media::{PlaybackMode, admitted_tracked_call_media},
