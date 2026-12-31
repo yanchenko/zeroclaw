@@ -1538,6 +1538,7 @@ impl ManagedAccount {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::web_vault::VoiceGrant;
     use std::os::unix::fs::PermissionsExt;
     use zeroclaw_config::schema::{AliasedAgentConfig, TelegramAccountConfig};
 
