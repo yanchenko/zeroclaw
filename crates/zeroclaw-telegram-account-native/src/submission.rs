@@ -8,13 +8,16 @@ use std::collections::BTreeMap;
 use tdlib_native::{
     Bytes, Int53, Int64,
     api::{
-        functions::{DeleteMessages, EditMessageText, GetMessageProperties, SendMessage},
+        functions::{
+            DeleteMessages, EditMessageText, GetMessageProperties, SearchStickerSet, SendMessage,
+        },
         types::{
             FormattedText, InputDocument, InputFile, InputMessageContent, InputMessageReplyTo,
-            InputVoiceNote, LinkPreviewOptions, MessageSendOptions,
+            InputSticker, InputVoiceNote, LinkPreviewOptions, MessageSendOptions,
         },
     },
 };
+use zeroclaw_api::channel::StickerSelection;
 use zeroclaw_channels::telegram_account::{
     AccountDraftAction, AccountEnrollment, ClaimedOutboundText, MAX_ACCOUNT_TEXT_BYTES,
     NativeIdentityEpoch, OutboundMedia, OutboundMediaKind, SubmissionOutcome,
@@ -43,6 +46,7 @@ pub(super) struct PreparedSend {
     claim: ClaimedOutboundText,
     request: Option<SendMessage>,
     upload_dir: Option<tempfile::TempDir>,
+    sticker: Option<StickerSelection>,
     sending_id: i32,
     temp_id: Option<i64>,
     early: BTreeMap<i64, Terminal>,
@@ -71,6 +75,7 @@ fn owner_media_content(
 ) -> Result<(InputMessageContent, tempfile::TempDir)> {
     use std::io::Write;
     let (filename, data, duration, caption) = match media {
+        OutboundMedia::Sticker { .. } => anyhow::bail!("account sticker lookup required"),
         OutboundMedia::Document(document) => {
             ensure!(
                 valid_outbound_document(&document),
@@ -153,6 +158,80 @@ fn owner_media_content(
     Ok((content, directory))
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct StickerSetMeta {
+    id: Int64,
+    name: String,
+    sticker_type: StickerTag,
+    stickers: Vec<StickerMeta>,
+}
+#[derive(serde::Deserialize)]
+struct StickerTag {
+    #[serde(rename = "@type")]
+    kind: String,
+}
+#[derive(serde::Deserialize)]
+struct StickerMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    id: Int64,
+    set_id: Int64,
+    emoji: String,
+    width: i32,
+    height: i32,
+    full_type: StickerFullTypeMeta,
+    sticker: StickerFileMeta,
+}
+#[derive(serde::Deserialize)]
+struct StickerFullTypeMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    premium_animation: Option<serde::de::IgnoredAny>,
+}
+#[derive(serde::Deserialize)]
+struct StickerFileMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    id: i32,
+}
+impl StickerSetMeta {
+    fn content(self, selection: &StickerSelection) -> Option<InputMessageContent> {
+        if self.id.0 == 0
+            || !self.name.eq_ignore_ascii_case(selection.pack())
+            || self.sticker_type.kind != "stickerTypeRegular"
+        {
+            return None;
+        }
+        let mut candidates = self.stickers.into_iter().filter(|sticker| {
+            sticker.emoji == selection.emoji()
+                && sticker.id.0 != 0
+                && sticker.kind == "sticker"
+                && sticker.set_id == self.id
+                && sticker.full_type.kind == "stickerFullTypeRegular"
+                && sticker.full_type.premium_animation.is_none()
+                && sticker.sticker.kind == "file"
+                && sticker.sticker.id > 0
+                && sticker.width > 0
+                && sticker.height > 0
+        });
+        let selected = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        Some(InputMessageContent::InputMessageSticker {
+            sticker: Some(Box::new(InputSticker::InputSticker {
+                sticker: Some(Box::new(InputFile::InputFileId {
+                    id: selected.sticker.id,
+                })),
+                thumbnail: None,
+                width: selected.width,
+                height: selected.height,
+            })),
+            emoji: selection.emoji().to_owned(),
+        })
+    }
+}
+
 impl PreparedSend {
     pub(super) fn new(
         owner: AccountEnrollment,
@@ -183,6 +262,7 @@ impl PreparedSend {
                 claim,
                 request: None,
                 upload_dir: None,
+                sticker: None,
                 sending_id,
                 temp_id: None,
                 early: BTreeMap::new(),
@@ -203,15 +283,21 @@ impl PreparedSend {
                 }))
             })
             .transpose()?;
-        let (content, upload_dir) = if let Some(media) = claim.take_media() {
-            match owner_media_content(media, claim.text()) {
-                Ok((content, dir)) => (content, Some(dir)),
+        let mut sticker = None;
+        let (content, upload_dir) = match claim.take_media() {
+            Some(OutboundMedia::Sticker { selection, .. }) => {
+                sticker = Some(selection);
+                (None, None)
+            }
+            Some(media) => match owner_media_content(media, claim.text()) {
+                Ok((content, dir)) => (Some(Box::new(content)), Some(dir)),
                 Err(_) => {
                     return Ok(Self {
                         owner,
                         claim,
                         request: None,
                         upload_dir: None,
+                        sticker: None,
                         sending_id,
                         temp_id: None,
                         early: BTreeMap::new(),
@@ -220,15 +306,14 @@ impl PreparedSend {
                         draft_properties_checked: false,
                     });
                 }
-            }
-        } else {
-            (
-                owner_text_content(FormattedText::FormattedText {
+            },
+            None => (
+                Some(Box::new(owner_text_content(FormattedText::FormattedText {
                     text: claim.text().to_owned(),
                     entities: vec![],
-                }),
+                }))),
                 None,
-            )
+            ),
         };
         let request = SendMessage {
             chat_id: id(owner.owner_chat_id)?,
@@ -248,13 +333,14 @@ impl PreparedSend {
                 only_preview: false,
             })),
             reply_markup: None,
-            input_message_content: Some(Box::new(content)),
+            input_message_content: content,
         };
         Ok(Self {
             owner,
             claim,
             request: Some(request),
             upload_dir,
+            sticker,
             sending_id,
             temp_id: None,
             early: BTreeMap::new(),
@@ -262,6 +348,28 @@ impl PreparedSend {
             draft_server_id: None,
             draft_properties_checked: false,
         })
+    }
+
+    pub(super) fn sticker_lookup(&self) -> Option<SearchStickerSet> {
+        self.sticker.as_ref().map(|selection| SearchStickerSet {
+            name: selection.pack().to_owned(),
+            ignore_cache: true,
+        })
+    }
+
+    pub(super) fn accept_sticker_set(&mut self, set: Option<StickerSetMeta>) -> bool {
+        let Some(selection) = self.sticker.take() else {
+            return false;
+        };
+        if let Some(content) = set.and_then(|set| set.content(&selection))
+            && let Some(request) = self.request.as_mut()
+        {
+            request.input_message_content = Some(Box::new(content));
+            true
+        } else {
+            self.outcome = Some(SubmissionOutcome::Rejected);
+            false
+        }
     }
 
     pub(super) fn draft_action(&self) -> Option<AccountDraftAction> {
@@ -433,7 +541,7 @@ impl PreparedSend {
         channel.reject_unsubmitted_media(epoch, self.claim).await
     }
     pub(super) fn take_request(&mut self) -> Option<SendMessage> {
-        if self.outcome.is_some() {
+        if self.outcome.is_some() || self.sticker.is_some() {
             None
         } else {
             self.request.take()
@@ -559,15 +667,17 @@ impl PreparedSend {
         epoch: NativeIdentityEpoch,
     ) -> Result<()> {
         ensure!(
-            self.draft_target().is_none() || self.draft_properties_checked,
-            "account draft properties unverified"
+            (self.draft_target().is_none() || self.draft_properties_checked)
+                && self.sticker.is_none(),
+            "account send preparation incomplete"
         );
         channel.validate_native_claim(epoch, &self.claim).await
     }
     pub(super) fn begin_native_handoff(&self) -> Result<()> {
         ensure!(
-            self.draft_target().is_none() || self.draft_properties_checked,
-            "account draft properties unverified"
+            (self.draft_target().is_none() || self.draft_properties_checked)
+                && self.sticker.is_none(),
+            "account send preparation incomplete"
         );
         self.claim.begin_native_handoff()
     }
@@ -629,6 +739,209 @@ mod tests {
             "is_permanent":false,"from_cache":true
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn regular_sticker_lookup_has_one_exact_receipt_and_current_permission() {
+        use zeroclaw_api::channel::ConversationCapabilityReadiness as R;
+        // Real admitted owner response, with the TDLib search response fixture.
+        for mode in [
+            "delivered",
+            "ambiguous",
+            "wrong_set",
+            "premium",
+            "revoked",
+            "policy_revoked",
+        ] {
+            let mut actor = Actor::open().await;
+            let (msg, listener) = actor.bound_text().await;
+            let receipt = msg.id.as_str();
+            assert_eq!(
+                actor
+                    .channel
+                    .final_reply_sticker_readiness("42", receipt)
+                    .await,
+                R::Unknown
+            );
+            actor
+                .channel
+                .update_native_chat_media_permissions(actor.epoch, None, Some(false), None, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                actor
+                    .channel
+                    .final_reply_sticker_readiness("42", receipt)
+                    .await,
+                R::Blocked
+            );
+            actor
+                .channel
+                .update_native_chat_media_permissions(actor.epoch, None, Some(true), None, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                actor
+                    .channel
+                    .final_reply_sticker_readiness("42", receipt)
+                    .await,
+                R::Available
+            );
+            let response = ChannelSend::reply_to(&msg, "👍").suppress_voice();
+            let selection = StickerSelection::new("fixture_pack", "👍").unwrap();
+            let current = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let policy: zeroclaw_api::channel::FinalStickerPolicy = {
+                let current = current.clone();
+                std::sync::Arc::new(move || current.load(std::sync::atomic::Ordering::Acquire))
+            };
+            let mut waiter = Box::pin(actor.channel.send_final_sticker(
+                &response,
+                selection.clone(),
+                policy.clone(),
+            ));
+            assert!(matches!(
+                std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+                Poll::Pending
+            ));
+            let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = actor
+                .channel
+                .claim_outbound_for(actor.epoch, offer)
+                .await
+                .unwrap();
+            let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+            let lookup = serde_json::to_value(submission.sticker_lookup().unwrap()).unwrap();
+            assert_eq!(
+                lookup,
+                serde_json::json!({"@type":"searchStickerSet","name":"fixture_pack","ignore_cache":true})
+            );
+            assert!(submission.take_request().is_none());
+            assert!(
+                submission
+                    .authorize_handoff(&actor.channel, actor.epoch)
+                    .await
+                    .is_err()
+            );
+
+            let mut sticker = serde_json::json!({
+                "@type":"sticker", "id":"11", "set_id":"17", "emoji":"👍",
+                "width":512,"height":512,"full_type":{"@type":"stickerFullTypeRegular","premium_animation":null},
+                "sticker":{"@type":"file","id":47},
+            });
+            if mode == "delivered" {
+                sticker["full_type"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("premium_animation");
+            }
+            if mode == "premium" {
+                sticker["full_type"]["premium_animation"] =
+                    serde_json::json!({"@type":"file","id":48});
+            }
+            let mut stickers = vec![sticker.clone()];
+            if mode == "ambiguous" {
+                sticker["id"] = serde_json::json!("12");
+                sticker["sticker"]["id"] = serde_json::json!(49);
+                stickers.push(sticker);
+            }
+            let set = serde_json::from_value(serde_json::json!({
+                "@type":"stickerSet","id":"17",
+                "name":if mode=="wrong_set" {"other_pack"} else {"fixture_pack"},
+                "sticker_type":{"@type":"stickerTypeRegular"},"stickers":stickers,
+            }))
+            .unwrap();
+            let resolved = submission.accept_sticker_set(Some(set));
+            if matches!(mode, "ambiguous" | "wrong_set" | "premium") {
+                assert!(!resolved);
+                assert!(submission.take_request().is_none());
+                assert_eq!(
+                    submission
+                        .complete_native(&actor.channel, actor.epoch)
+                        .await
+                        .unwrap(),
+                    SubmissionOutcome::Rejected
+                );
+                assert!(waiter.await.is_err());
+            } else {
+                assert!(resolved);
+                submission
+                    .authorize_handoff(&actor.channel, actor.epoch)
+                    .await
+                    .unwrap();
+                let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+                assert_eq!(wire["chat_id"], 42);
+                assert_eq!(
+                    wire["input_message_content"],
+                    serde_json::json!({
+                        "@type":"inputMessageSticker","sticker":{"@type":"inputSticker","sticker":{"@type":"inputFileId","id":47},"thumbnail":null,"width":512,"height":512},"emoji":"👍",
+                    })
+                );
+                assert!(submission.take_request().is_none());
+                if mode == "revoked" || mode == "policy_revoked" {
+                    if mode == "policy_revoked" {
+                        current.store(false, std::sync::atomic::Ordering::Release);
+                    } else {
+                        actor
+                            .channel
+                            .update_native_chat_media_permissions(
+                                actor.epoch,
+                                None,
+                                Some(false),
+                                None,
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                        actor
+                            .channel
+                            .update_native_chat_media_permissions(
+                                actor.epoch,
+                                None,
+                                Some(true),
+                                None,
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    assert!(submission.begin_native_handoff().is_err());
+                    assert_eq!(
+                        submission
+                            .complete_native(&actor.channel, actor.epoch)
+                            .await
+                            .unwrap(),
+                        SubmissionOutcome::Rejected
+                    );
+                    assert!(waiter.await.is_err());
+                } else {
+                    submission.begin_native_handoff().unwrap();
+                    submission.bind_local_meta(local(1)).unwrap();
+                    submission.observe_terminal_meta(success(456));
+                    assert_eq!(
+                        submission
+                            .complete_native(&actor.channel, actor.epoch)
+                            .await
+                            .unwrap(),
+                        SubmissionOutcome::Delivered
+                    );
+                    waiter.await.unwrap();
+                }
+            }
+            assert!(
+                actor
+                    .channel
+                    .send_final_sticker(&response, selection, policy)
+                    .await
+                    .is_err()
+            );
+            assert!(actor.outbound.try_recv().is_err());
+            assert!(!actor.channel.native_transport_is_sealed());
+            actor.channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]

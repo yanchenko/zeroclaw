@@ -3982,6 +3982,10 @@ fn sender_prefers_voice(
     ctx: &ChannelRuntimeContext,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> Option<bool> {
+    sender_prefers_voice_in_config(&ctx.prompt_config, msg)
+}
+
+fn sender_prefers_voice_in_config(config: &Config, msg: &ChannelMessage) -> Option<bool> {
     use zeroclaw_config::multi_agent::OutputModality;
 
     let channel_type = msg.channel.as_str();
@@ -3999,7 +4003,7 @@ fn sender_prefers_voice(
         .collect();
     // The normalized peers of every group of `modality` on this channel.
     let peers_of = |modality: OutputModality| -> Vec<String> {
-        ctx.prompt_config
+        config
             .channel_modality_peers(channel_type, channel_alias, modality)
             .into_iter()
             .map(|p| normalize_peer_username(&p))
@@ -12879,8 +12883,7 @@ async fn process_channel_message_body(
     // Fresh per-turn routing handle, scoped into TURN_ROUTING for the duration of
     // the tool-call loop below. Allocating per turn (rather than clearing a shared
     // handle) keeps concurrent same-agent turns from reading each other's routes.
-    let routing_state = if let Some(channel) = target_channel.as_ref()
-        && channel.requires_individual_ingress()
+    let (attachment_ready, sticker_ready) = if let Some(channel) = target_channel.as_ref()
         && !use_draft_streaming
         && !ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
         && sender_voice != Some(true)
@@ -12890,10 +12893,20 @@ async fn process_channel_message_body(
             .channels_by_name
             .get(&channel_composite)
             .is_some_and(|exact| Arc::ptr_eq(exact, channel))
-        && channel
-            .final_reply_attachment_readiness(&msg.reply_target, &msg.id)
-            .await
-            == zeroclaw_api::channel::ConversationCapabilityReadiness::Available
+    {
+        use zeroclaw_api::channel::ConversationCapabilityReadiness::Available;
+        let (attachment, sticker) = channel
+            .final_reply_content_readiness(&msg.reply_target, &msg.id)
+            .await;
+        (
+            channel.requires_individual_ingress() && attachment == Available,
+            !channel.supports_draft_updates() && sticker == Available,
+        )
+    } else {
+        (false, false)
+    };
+    let routing_state = if let Some(channel) = target_channel.as_ref()
+        && (attachment_ready || sticker_ready)
     {
         // Only an opting-in adapter's exact bound receipt can mint an origin.
         // Preserve a minimal projection for the existing live restriction
@@ -12907,36 +12920,48 @@ async fn process_channel_message_body(
             msg.timestamp,
         );
         scope.channel_alias = msg.channel_alias.clone();
-        let live_ctx = Arc::clone(&ctx);
+        scope.platform_sender_id = msg.platform_sender_id.clone();
+        scope.voice_origin = msg.voice_origin;
+        let live_ctx = Arc::downgrade(&ctx);
         let cancel = cancellation_token.clone();
-        tools::TurnRoutingState::with_final_origin(tools::FinalReplyOrigin::new(
-            channel_composite.clone(),
-            Arc::clone(channel),
-            msg.reply_target.clone(),
-            msg.id.clone(),
-            move || {
-                if cancel.is_cancelled()
-                    || live_ctx
-                        .hooks
-                        .as_ref()
-                        .is_some_and(|hooks| !hooks.is_empty())
-                    || !live_ctx.security.is_tool_allowed("send_via")
-                    || live_ctx
-                        .security
-                        .authorize_tool_operation(
-                            zeroclaw_config::policy::ToolOperation::Act,
-                            "send_via",
-                        )
-                        .is_err()
-                {
-                    return false;
-                }
-                let restriction = channel_tool_restriction(live_ctx.as_ref(), &scope);
-                !channel_turn_excluded_tools(live_ctx.as_ref(), &scope, &restriction)
-                    .iter()
-                    .any(|excluded| excluded.trim().eq_ignore_ascii_case("send_via"))
-            },
-        ))
+        tools::TurnRoutingState::with_final_origin(
+            tools::FinalReplyOrigin::new(
+                channel_composite.clone(),
+                Arc::clone(channel),
+                msg.reply_target.clone(),
+                msg.id.clone(),
+                move || {
+                    let Some(live_ctx) = live_ctx.upgrade() else {
+                        return false;
+                    };
+                    let revision = live_ctx.live_config.revision();
+                    if cancel.is_cancelled()
+                        || sender_prefers_voice_in_config(&live_ctx.live_config.read(), &scope)
+                            == Some(true)
+                        || live_ctx
+                            .hooks
+                            .as_ref()
+                            .is_some_and(|hooks| !hooks.is_empty())
+                        || !live_ctx.security.is_tool_allowed("send_via")
+                        || live_ctx
+                            .security
+                            .authorize_tool_operation(
+                                zeroclaw_config::policy::ToolOperation::Act,
+                                "send_via",
+                            )
+                            .is_err()
+                    {
+                        return false;
+                    }
+                    let restriction = channel_tool_restriction(live_ctx.as_ref(), &scope);
+                    !channel_turn_excluded_tools(live_ctx.as_ref(), &scope, &restriction)
+                        .iter()
+                        .any(|excluded| excluded.trim().eq_ignore_ascii_case("send_via"))
+                        && live_ctx.live_config.revision() == revision
+                },
+            )
+            .with_capabilities(attachment_ready, sticker_ready),
+        )
     } else if draft_message_id.is_some()
         && target_channel
             .as_ref()
@@ -13710,10 +13735,13 @@ async fn process_channel_message_body(
     let staged_attachment = turn_routing
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .take_final_attachment();
+        .take_final_content();
     let staged_attachment = if matches!(&llm_result, LlmExecutionResult::Completed(Ok(response)) if !is_quiet_reply(response))
     {
-        staged_attachment
+        staged_attachment.filter(|staged| match &llm_result {
+            LlmExecutionResult::Completed(Ok(response)) => staged.accepts_response(response),
+            _ => false,
+        })
     } else {
         None
     };
@@ -14084,7 +14112,7 @@ async fn process_channel_message_body(
                         Err(anyhow::Error::msg(
                             "staged final attachment no longer eligible",
                         ))
-                    } else if let Some(attachment) = staged
+                    } else if let Some((content, policy_current)) = staged
                         .into_verified(&channel_composite, channel, &delivery_recipient, &msg.id)
                         .await
                     {
@@ -14093,13 +14121,25 @@ async fn process_channel_message_body(
                         } else {
                             let message = SendMessage::reply_to(&msg, &delivered_response)
                                 .with_cancellation(cancellation_token.clone())
-                                .with_attachments(vec![attachment])
                                 .with_inline_attachments(false)
                                 .suppress_voice();
-                            channel
-                                .send_final(&message)
-                                .await
-                                .map(|()| ReplyDelivery::Complete)
+                            match content {
+                                tools::FinalReplyContent::Attachment(attachment) => {
+                                    channel
+                                        .send_final(&message.with_attachments(vec![attachment]))
+                                        .await
+                                }
+                                tools::FinalReplyContent::Sticker(selection) => {
+                                    if delivered_response.trim() != selection.emoji() {
+                                        Err(anyhow::Error::msg("final sticker response changed"))
+                                    } else {
+                                        channel
+                                            .send_final_sticker(&message, selection, policy_current)
+                                            .await
+                                    }
+                                }
+                            }
+                            .map(|()| ReplyDelivery::Complete)
                         }
                     } else {
                         Err(anyhow::Error::msg(
@@ -56807,6 +56847,8 @@ api_key = "other-key"
         revoked: std::sync::atomic::AtomicBool,
         generic: AtomicUsize,
         finals: tokio::sync::Mutex<Vec<SendMessage>>,
+        stickers: tokio::sync::Mutex<Vec<zeroclaw_api::channel::StickerSelection>>,
+        supports_stickers: bool,
         drafts: bool,
         non_individual: bool,
     }
@@ -56882,6 +56924,39 @@ api_key = "other-key"
                 Blocked
             }
         }
+        async fn final_reply_sticker_readiness(
+            &self,
+            recipient: &str,
+            receipt: &str,
+        ) -> zeroclaw_api::channel::ConversationCapabilityReadiness {
+            use zeroclaw_api::channel::ConversationCapabilityReadiness::{Available, Unsupported};
+            if self.supports_stickers
+                && recipient == "owner"
+                && receipt == "bound"
+                && !self.revoked.load(Ordering::SeqCst)
+            {
+                Available
+            } else {
+                Unsupported
+            }
+        }
+        async fn send_final_sticker(
+            &self,
+            message: &SendMessage,
+            selection: zeroclaw_api::channel::StickerSelection,
+            policy_current: zeroclaw_api::channel::FinalStickerPolicy,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(policy_current());
+            anyhow::ensure!(
+                message.recipient == "owner"
+                    && message.in_reply_to.as_deref() == Some("bound")
+                    && message.content.trim() == selection.emoji()
+                    && message.suppress_voice
+                    && message.attachments.is_empty()
+            );
+            self.stickers.lock().await.push(selection);
+            Ok(())
+        }
         async fn send(&self, _message: &SendMessage) -> anyhow::Result<()> {
             self.generic.fetch_add(1, Ordering::SeqCst);
             anyhow::bail!("fixture has no generic outbound authority")
@@ -56952,12 +57027,24 @@ api_key = "other-key"
                 return verdict;
             }
             if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                if self.mode.starts_with("sticker_") {
+                    let exposed = request.tools.unwrap_or(&[]).iter().any(|tool| {
+                        tool.name == "send_via"
+                            && tool.parameters["properties"]["sticker"].is_object()
+                    });
+                    assert_eq!(exposed, self.mode != "sticker_draft", "{}", self.mode);
+                }
                 return Ok(zeroclaw_providers::ChatResponse {
                     text: None,
                     tool_calls: vec![zeroclaw_providers::ToolCall {
                         id: "stage-file".into(),
                         name: "send_via".into(),
-                        arguments: r#"{"target":"mail","attachments":["file.txt"]}"#.into(),
+                        arguments: if self.mode.starts_with("sticker_") {
+                            r#"{"sticker":{"pack":"TestPack","emoji":"👍"}}"#
+                        } else {
+                            r#"{"target":"mail","attachments":["file.txt"]}"#
+                        }
+                        .into(),
                         extra_content: None,
                     }],
                     usage: None,
@@ -56972,7 +57059,7 @@ api_key = "other-key"
                 Ordering::SeqCst,
             );
             match self.mode {
-                "revoke" => self.channel.revoked.store(true, Ordering::SeqCst),
+                "revoke" | "sticker_revoke" => self.channel.revoked.store(true, Ordering::SeqCst),
                 "policy" => {
                     self.groups
                         .write()
@@ -56980,15 +57067,16 @@ api_key = "other-key"
                         .unwrap()
                         .attachments_enabled = false
                 }
-                "cancel" => self.cancel.cancel(),
+                "cancel" | "sticker_cancel" => self.cancel.cancel(),
                 _ => {}
             }
             Ok(zeroclaw_providers::ChatResponse {
                 text: Some(
-                    if self.mode == "quiet" {
-                        "NO_REPLY"
-                    } else {
-                        "final document reply"
+                    match self.mode {
+                        "quiet" | "sticker_quiet" => "NO_REPLY",
+                        "sticker_success" | "sticker_revoke" | "sticker_cancel" => "👍",
+                        "sticker_prose" | "sticker_draft" => "ordinary prose",
+                        _ => "final document reply",
                     }
                     .into(),
                 ),
@@ -57014,13 +57102,20 @@ api_key = "other-key"
                 "draft",
                 "hook",
                 "non_individual",
+                "sticker_success",
+                "sticker_revoke",
+                "sticker_cancel",
+                "sticker_quiet",
+                "sticker_prose",
+                "sticker_draft",
             ] {
                 let workspace = tempfile::tempdir().unwrap();
                 let bytes = b"fixture attachment";
                 std::fs::write(workspace.path().join("file.txt"), bytes).unwrap();
                 let fixture = Arc::new(FinalAttachmentReceiptChannel {
-                    drafts: mode == "draft",
-                    non_individual: mode == "non_individual",
+                    drafts: matches!(mode, "draft" | "sticker_draft"),
+                    non_individual: mode == "non_individual" || mode.starts_with("sticker_"),
+                    supports_stickers: mode.starts_with("sticker_"),
                     ..Default::default()
                 });
                 let channel: Arc<dyn Channel> = fixture.clone();
@@ -57094,7 +57189,11 @@ api_key = "other-key"
                     "bound",
                     "owner",
                     "owner",
-                    "send my file",
+                    if mode.starts_with("sticker_") {
+                        "send me a sticker"
+                    } else {
+                        "send my file"
+                    },
                     "fixture_final",
                     1,
                 );
@@ -57105,6 +57204,33 @@ api_key = "other-key"
                 run_message_dispatch_loop_until_cancelled(rx, router, 1, cancel, None).await;
                 assert_eq!(fixture.generic.load(Ordering::SeqCst), 0, "{mode}");
                 let finals = fixture.finals.lock().await;
+                if mode.starts_with("sticker_") {
+                    assert_eq!(
+                        provider.staged.load(Ordering::SeqCst),
+                        mode != "sticker_draft",
+                        "{mode}"
+                    );
+                    let stickers = fixture.stickers.lock().await;
+                    if mode == "sticker_success" {
+                        assert_eq!(
+                            stickers.as_slice(),
+                            &[
+                                zeroclaw_api::channel::StickerSelection::new("TestPack", "👍")
+                                    .unwrap()
+                            ]
+                        );
+                        assert!(finals.is_empty());
+                    } else {
+                        assert!(stickers.is_empty(), "{mode}");
+                        if matches!(mode, "sticker_prose" | "sticker_draft") {
+                            assert_eq!(finals.len(), 1);
+                            assert_eq!(finals[0].content, "ordinary prose");
+                        } else {
+                            assert!(finals.is_empty(), "{mode}");
+                        }
+                    }
+                    continue;
+                }
                 assert_eq!(
                     provider.staged.load(Ordering::SeqCst),
                     !matches!(mode, "draft" | "hook" | "non_individual"),

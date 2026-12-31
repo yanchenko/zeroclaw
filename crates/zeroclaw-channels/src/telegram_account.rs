@@ -25,7 +25,7 @@ use zeroclaw_api::{
     attribution::{Attributable, ChannelKind, Role},
     channel::{
         Channel, ChannelConversationScope, ChannelMessage, ConversationCapabilityReadiness,
-        DeferredMediaStatus, SendMessage,
+        DeferredMediaStatus, FinalStickerPolicy, SendMessage, StickerSelection,
     },
     media::MediaAttachment,
 };
@@ -123,16 +123,31 @@ pub fn outbound_voice_duration(data: &[u8]) -> Option<i32> {
 pub enum OutboundMediaKind {
     Document,
     VoiceNote,
+    Sticker,
 }
 pub enum OutboundMedia {
     Document(MediaAttachment),
-    VoiceNote { data: Vec<u8>, duration_secs: i32 },
+    VoiceNote {
+        data: Vec<u8>,
+        duration_secs: i32,
+    },
+    Sticker {
+        selection: StickerSelection,
+        policy_current: FinalStickerPolicy,
+    },
 }
 impl OutboundMedia {
     fn kind(&self) -> OutboundMediaKind {
         match self {
             Self::Document(_) => OutboundMediaKind::Document,
             Self::VoiceNote { .. } => OutboundMediaKind::VoiceNote,
+            Self::Sticker { .. } => OutboundMediaKind::Sticker,
+        }
+    }
+    fn sticker_policy(&self) -> Option<&FinalStickerPolicy> {
+        match self {
+            Self::Sticker { policy_current, .. } => Some(policy_current),
+            _ => None,
         }
     }
 }
@@ -315,6 +330,7 @@ impl ClaimedDeferredMedia {
 enum MediaPermission {
     Document(u64),
     Voice(u64),
+    Sticker(u64),
 }
 
 /// Persistent local enrollment. IDs must come from explicit enrollment, not a
@@ -749,6 +765,7 @@ pub struct ClaimedOutboundText {
     actor_stop: CancellationToken,
     media: Option<OutboundMedia>,
     media_kind: Option<OutboundMediaKind>,
+    sticker_policy: Option<FinalStickerPolicy>,
     permission: Option<MediaPermission>,
     permission_stop: Option<CancellationToken>,
     captured: Authority,
@@ -797,6 +814,10 @@ impl ClaimedOutboundText {
                 .permission_stop
                 .as_ref()
                 .is_some_and(CancellationToken::is_cancelled)
+            || self
+                .sticker_policy
+                .as_ref()
+                .is_some_and(|current| !current())
             || Instant::now() >= self.deadline
             || self
                 .cancel
@@ -1105,6 +1126,9 @@ struct State {
     document_permission: Option<bool>,
     document_permission_revision: u64,
     document_permission_stop: CancellationToken,
+    sticker_permission: Option<bool>,
+    sticker_permission_revision: u64,
+    sticker_permission_stop: CancellationToken,
     voice_allowed: bool,
     voice_permission_revision: u64,
     voice_permission_stop: CancellationToken,
@@ -1146,6 +1170,20 @@ impl State {
         }
         Ok(())
     }
+    fn set_sticker_permission(&mut self, permission: Option<bool>) -> Result<()> {
+        if self.sticker_permission != permission {
+            self.sticker_permission_stop.cancel();
+            self.sticker_permission_revision = self
+                .sticker_permission_revision
+                .checked_add(1)
+                .ok_or_else(|| {
+                    anyhow::Error::msg("account sticker permission revision exhausted")
+                })?;
+            self.sticker_permission = permission;
+            self.sticker_permission_stop = CancellationToken::new();
+        }
+        Ok(())
+    }
     fn set_voice_permission(&mut self, allowed: bool) -> Result<()> {
         if self.voice_allowed != allowed {
             self.voice_permission_stop.cancel();
@@ -1169,6 +1207,10 @@ impl State {
             Some(MediaPermission::Document(revision)) => {
                 self.document_permission == Some(true)
                     && self.document_permission_revision == revision
+            }
+            Some(MediaPermission::Sticker(revision)) => {
+                self.sticker_permission == Some(true)
+                    && self.sticker_permission_revision == revision
             }
             Some(MediaPermission::Voice(revision)) => {
                 self.voice_allowed && self.voice_permission_revision == revision
@@ -1480,6 +1522,9 @@ impl Worker {
                         document_permission: None,
                         document_permission_revision: 0,
                         document_permission_stop: CancellationToken::new(),
+                        sticker_permission: None,
+                        sticker_permission_revision: 0,
+                        sticker_permission_stop: CancellationToken::new(),
                         voice_allowed: false,
                         voice_permission_revision: 0,
                         voice_permission_stop: CancellationToken::new(),
@@ -2046,6 +2091,7 @@ impl TelegramAccountChannel {
                 let ticket = uuid::Uuid::new_v4().as_u128();
                 s.identity_ticket = Some(ticket);
                 s.set_document_permission(None)?;
+                s.set_sticker_permission(None)?;
                 s.set_voice_permission(false)?;
                 Ok(IdentityTicket(ticket))
             })
@@ -2074,6 +2120,22 @@ impl TelegramAccountChannel {
         identity: VerifiedIdentity,
         document_permission: Option<bool>,
     ) -> Result<NativeIdentityEpoch> {
+        self.verify_native_identity_with_media_permissions(
+            ticket,
+            identity,
+            document_permission,
+            None,
+        )
+        .await
+    }
+
+    pub async fn verify_native_identity_with_media_permissions(
+        &self,
+        ticket: IdentityTicket,
+        identity: VerifiedIdentity,
+        document_permission: Option<bool>,
+        sticker_permission: Option<bool>,
+    ) -> Result<NativeIdentityEpoch> {
         self.worker
             .call(move |s| {
                 ensure!(s.identity_ticket == Some(ticket.0), "stale identity ticket");
@@ -2087,6 +2149,7 @@ impl TelegramAccountChannel {
                     )
                     .map_err(|_| anyhow::Error::msg("account identity denied"))?;
                 s.set_document_permission(document_permission)?;
+                s.set_sticker_permission(sticker_permission)?;
                 s.gate
                     .capture()
                     .map(NativeIdentityEpoch)
@@ -2108,6 +2171,28 @@ impl TelegramAccountChannel {
                 );
                 s.set_document_permission(permission)?;
                 Ok(())
+            })
+            .await
+    }
+    /// Commit the single verified peer's chat-permission snapshot together.
+    /// Voice still needs the independently scoped owner privacy evidence.
+    pub async fn update_native_chat_media_permissions(
+        &self,
+        identity: NativeIdentityEpoch,
+        document: Option<bool>,
+        sticker: Option<bool>,
+        voice: Option<bool>,
+        restricted: Option<bool>,
+    ) -> Result<()> {
+        self.worker
+            .call(move |s| {
+                ensure!(
+                    s.gate.same_identity_epoch(identity.0),
+                    "stale chat media permission"
+                );
+                s.set_document_permission(document)?;
+                s.set_sticker_permission(sticker)?;
+                s.set_voice_permission(voice == Some(true) && restricted == Some(false))
             })
             .await
     }
@@ -2137,6 +2222,7 @@ impl TelegramAccountChannel {
             .call(|s| {
                 s.identity_ticket = None;
                 s.set_document_permission(None)?;
+                s.set_sticker_permission(None)?;
                 s.set_voice_permission(false)?;
                 s.selective_grant = None;
                 s.clear_captures();
@@ -3257,6 +3343,11 @@ impl TelegramAccountChannel {
                     grant.authority == offer.captured && !grant.stop.is_cancelled()
                 });
                 let allowed = purpose_allowed
+                    && offer
+                        .media
+                        .as_ref()
+                        .and_then(OutboundMedia::sticker_policy)
+                        .is_none_or(|current| current())
                     && grant.is_some()
                     && !offer.completion.is_closed()
                     && Instant::now() < offer.deadline
@@ -3281,6 +3372,7 @@ impl TelegramAccountChannel {
                 let permission_stop = match offer.permission {
                     Some(MediaPermission::Document(_)) => Some(s.document_permission_stop.clone()),
                     Some(MediaPermission::Voice(_)) => Some(s.voice_permission_stop.clone()),
+                    Some(MediaPermission::Sticker(_)) => Some(s.sticker_permission_stop.clone()),
                     None => None,
                 };
                 let deadline = match &offer.purpose {
@@ -3303,6 +3395,11 @@ impl TelegramAccountChannel {
                     actor_stop,
                     purpose: offer.purpose,
                     media_kind: offer.media.as_ref().map(OutboundMedia::kind),
+                    sticker_policy: offer
+                        .media
+                        .as_ref()
+                        .and_then(OutboundMedia::sticker_policy)
+                        .cloned(),
                     permission: offer.permission,
                     media: offer.media,
                     permission_stop,
@@ -3330,6 +3427,7 @@ impl TelegramAccountChannel {
         let handoff = claim.handoff.clone();
         let grant_stop = claim.grant_stop.clone();
         let permission = claim.permission;
+        let sticker_policy = claim.sticker_policy.clone();
         self.worker
             .call_before_native_handoff(move |s| {
                 s.expire(Instant::now());
@@ -3339,7 +3437,8 @@ impl TelegramAccountChannel {
                         && !grant_stop.is_cancelled()
                         && s.gate.same_identity_epoch(identity.0)
                         && s.gate.check_chat(captured).is_ok()
-                        && s.check_media_permission(permission),
+                        && s.check_media_permission(permission)
+                        && sticker_policy.as_ref().is_none_or(|current| current()),
                     "account native handoff authority denied"
                 );
                 match purpose {
@@ -4639,39 +4738,107 @@ impl Channel for TelegramAccountChannel {
         recipient: &str,
         receipt: &str,
     ) -> ConversationCapabilityReadiness {
-        use ConversationCapabilityReadiness as R;
         if recipient != self.owner_chat_id.to_string() {
-            return R::Blocked;
+            return ConversationCapabilityReadiness::Blocked;
         }
         if !self.options.outbound_documents {
-            return R::Unsupported;
+            return ConversationCapabilityReadiness::Unsupported;
         }
+        self.final_reply_content_readiness(recipient, receipt)
+            .await
+            .0
+    }
+
+    async fn final_reply_content_readiness(
+        &self,
+        recipient: &str,
+        receipt: &str,
+    ) -> (
+        ConversationCapabilityReadiness,
+        ConversationCapabilityReadiness,
+    ) {
+        use ConversationCapabilityReadiness as R;
+        if recipient != self.owner_chat_id.to_string() {
+            return (R::Blocked, R::Blocked);
+        }
+        let documents = self.options.outbound_documents;
+        let document = move |value| if documents { value } else { R::Unsupported };
         let receipt = receipt.to_owned();
         self.worker
-            .call(move |s| {
+            .call_before_native_handoff(move |s| {
                 s.expire(Instant::now());
                 let Some(a) = s.active.get(&receipt) else {
-                    return Ok(R::Unknown);
+                    return Ok((document(R::Unknown), R::Unknown));
                 };
-                if !a.bound || a.sent || s.gate.check_chat(a.captured).is_err() {
-                    return Ok(R::Blocked);
+                if !a.bound || !a.reply_unspent() || s.gate.check_chat(a.captured).is_err() {
+                    return Ok((document(R::Blocked), R::Blocked));
                 }
-                Ok(match s.document_permission {
+                let readiness = |permission| match permission {
                     Some(true) => R::Available,
                     Some(false) => R::Blocked,
                     None => R::Unknown,
-                })
+                };
+                Ok((
+                    document(readiness(s.document_permission)),
+                    readiness(s.sticker_permission),
+                ))
             })
             .await
-            .unwrap_or(R::Unknown)
+            .unwrap_or((document(R::Unknown), R::Unknown))
     }
     /// Only shared runtime final response may consume the one-shot receipt.
     /// Progress, system notices and error routes must not consume it.
     async fn send_final(&self, message: &SendMessage) -> Result<()> {
+        self.send_final_media(message, None).await
+    }
+
+    async fn final_reply_sticker_readiness(
+        &self,
+        recipient: &str,
+        receipt: &str,
+    ) -> ConversationCapabilityReadiness {
+        self.final_reply_content_readiness(recipient, receipt)
+            .await
+            .1
+    }
+
+    async fn send_final_sticker(
+        &self,
+        message: &SendMessage,
+        selection: StickerSelection,
+        policy_current: FinalStickerPolicy,
+    ) -> Result<()> {
+        ensure!(
+            message.content == selection.emoji()
+                && message.suppress_voice
+                && !message.force_voice
+                && message.attachments.is_empty()
+                && policy_current(),
+            "account sticker reply denied"
+        );
+        self.send_final_media(message, Some((selection, policy_current)))
+            .await
+    }
+}
+
+impl TelegramAccountChannel {
+    async fn send_final_media(
+        &self,
+        message: &SendMessage,
+        sticker: Option<(StickerSelection, FinalStickerPolicy)>,
+    ) -> Result<()> {
         let id = self.outbound_receipt(message)?;
         let text = message.content.clone();
         let cancel = message.cancellation_token.clone();
-        let (reservation, media) = if message.force_voice {
+        let (reservation, media) = if let Some((selection, policy_current)) = sticker {
+            (
+                None,
+                Some(OutboundMedia::Sticker {
+                    selection,
+                    policy_current,
+                }),
+            )
+        } else if message.force_voice {
             let (captured, revision, lifetime, media) = self
                 .prepare_outbound_voice(&id, &text, cancel.clone())
                 .await?;
@@ -4726,6 +4893,9 @@ impl Channel for TelegramAccountChannel {
                     Some(OutboundMediaKind::Document) => {
                         Some(MediaPermission::Document(s.document_permission_revision))
                     }
+                    Some(OutboundMediaKind::Sticker) => {
+                        Some(MediaPermission::Sticker(s.sticker_permission_revision))
+                    }
                     Some(OutboundMediaKind::VoiceNote) => Some(MediaPermission::Voice(
                         reservation
                             .as_ref()
@@ -4734,7 +4904,12 @@ impl Channel for TelegramAccountChannel {
                     )),
                 };
                 ensure!(
-                    allowed && s.check_media_permission(permission),
+                    allowed
+                        && s.check_media_permission(permission)
+                        && media
+                            .as_ref()
+                            .and_then(OutboundMedia::sticker_policy)
+                            .is_none_or(|current| current()),
                     "account send authority denied"
                 );
                 let active = s
@@ -6026,6 +6201,31 @@ mod tests {
             .unwrap()
             .unwrap();
         release_tx
+    }
+
+    #[tokio::test]
+    async fn final_content_readiness_recovers_after_occupied_actor() {
+        use ConversationCapabilityReadiness as R;
+        let dir = private_test_dir();
+        let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let (msg, listener) = bound_text(&channel, epoch).await;
+        channel
+            .update_native_chat_media_permissions(epoch, None, Some(true), None, None)
+            .await
+            .unwrap();
+        let release = park_worker_for_timeout(&channel).await;
+        assert_eq!(
+            channel.final_reply_content_readiness("42", &msg.id).await,
+            (R::Unsupported, R::Unknown)
+        );
+        assert!(!channel.native_transport_is_sealed());
+        release.send(()).unwrap();
+        assert_eq!(
+            channel.final_reply_content_readiness("42", &msg.id).await,
+            (R::Unsupported, R::Available)
+        );
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
     }
 
     #[tokio::test]

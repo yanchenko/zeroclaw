@@ -35,6 +35,51 @@ pub enum ConversationCapabilityReadiness {
     Blocked,
 }
 
+/// A regular Telegram sticker selected from a named set by associated emoji.
+/// The transport resolves its own server-owned file reference; callers never
+/// provide raw file IDs, paths, URLs or another account's reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StickerSelection {
+    pack: String,
+    emoji: String,
+}
+impl StickerSelection {
+    pub fn new(pack: &str, emoji: &str) -> Option<Self> {
+        if pack.len() > 64
+            || !pack.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            || !pack.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !is_bounded_sticker_emoji(emoji)
+        {
+            return None;
+        }
+        Some(Self {
+            pack: pack.to_owned(),
+            emoji: emoji.to_owned(),
+        })
+    }
+    pub fn pack(&self) -> &str {
+        &self.pack
+    }
+    pub fn emoji(&self) -> &str {
+        &self.emoji
+    }
+}
+
+/// Trusted, turn-owned current policy fence carried to the irreversible native
+/// send boundary. It is not a model parameter or an authorization by itself.
+pub type FinalStickerPolicy = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Bounded associated emoji metadata shared by inbound and outbound stickers.
+pub fn is_bounded_sticker_emoji(emoji: &str) -> bool {
+    emoji.len() <= 64
+        && !emoji.is_ascii()
+        && !emoji.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || (ch.is_ascii() && !ch.is_ascii_digit() && ch != '#' && ch != '*')
+        })
+}
+
 /// Reserved `ChannelMessage.subject` prefix the git/forge channel uses to
 /// label SOP-ingress events. Routing is NOT keyed on this (see
 /// `ChannelMessage::internal_sop_event`); it exists so channels that fill
@@ -1231,6 +1276,18 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         self.send(message).await
     }
 
+    /// Send one selected regular sticker in place of this exact final reply.
+    /// The transport resolves the selection itself and must never fall back to
+    /// text, generic uploads or a second mutation on an uncertain result.
+    async fn send_final_sticker(
+        &self,
+        _message: &SendMessage,
+        _selection: StickerSelection,
+        _policy_current: FinalStickerPolicy,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("final sticker delivery unsupported")
+    }
+
     /// Start listening for incoming messages (long-running)
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()>;
 
@@ -1448,6 +1505,32 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         _receipt: &str,
     ) -> ConversationCapabilityReadiness {
         ConversationCapabilityReadiness::Unsupported
+    }
+
+    /// Recipient- and ingress-receipt-scoped readiness for a selected final sticker.
+    async fn final_reply_sticker_readiness(
+        &self,
+        _recipient: &str,
+        _receipt: &str,
+    ) -> ConversationCapabilityReadiness {
+        ConversationCapabilityReadiness::Unsupported
+    }
+
+    /// One current-receipt projection for adapters that can evaluate both
+    /// permissions together. Individual checks remain authoritative at send.
+    async fn final_reply_content_readiness(
+        &self,
+        recipient: &str,
+        receipt: &str,
+    ) -> (
+        ConversationCapabilityReadiness,
+        ConversationCapabilityReadiness,
+    ) {
+        (
+            self.final_reply_attachment_readiness(recipient, receipt)
+                .await,
+            self.final_reply_sticker_readiness(recipient, receipt).await,
+        )
     }
 
     /// Optional adapter-specific byte ceiling for a final attachment. The
