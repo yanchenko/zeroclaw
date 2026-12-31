@@ -405,7 +405,9 @@ impl SubscriptionCredentials {
             OAuthAccessSnapshot::ExternalReference => {
                 return Err(CodexUsageError::AuthStoreUnreadable);
             }
-            OAuthAccessSnapshot::Access { account_id, tokens } => (account_id, tokens),
+            OAuthAccessSnapshot::Access {
+                account_id, tokens, ..
+            } => (account_id, tokens),
             OAuthAccessSnapshot::NotOAuth => return Err(CodexUsageError::ProfileNotOAuth),
             OAuthAccessSnapshot::MissingAccessToken => {
                 return Err(CodexUsageError::AccessTokenMissing);

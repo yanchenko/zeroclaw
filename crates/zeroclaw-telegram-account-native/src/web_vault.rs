@@ -16,7 +16,7 @@ pub(super) use zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT as VAU
 pub(super) use zeroclaw_config::telegram_account::private_dir;
 #[cfg(feature = "web-onboarding")]
 pub(super) use zeroclaw_config::telegram_account::{
-    CHAT_GRANT_MARKER, clear_grant_marker, clear_voice_grant_marker,
+    CHAT_GRANT_MARKER, clear_grant_marker, clear_summary_grant_marker, clear_voice_grant_marker,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +111,18 @@ pub(super) struct VoiceGrant {
     pub nonce: String,
 }
 
+/// A recap grant is valid only alongside the two exact grants it was
+/// issued with. Re-enabling either parent cannot restore a stale recap.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct SummaryGrant {
+    pub provider_ref: String,
+    pub model: String,
+    pub route_digest: [u8; 32],
+    pub chat_nonce: String,
+    pub voice_nonce: String,
+    pub nonce: String,
+}
+
 /// Intentionally lacks Debug and is never returned from a dashboard handler.
 #[derive(Serialize, Deserialize)]
 pub(super) struct VaultRecord {
@@ -122,6 +134,8 @@ pub(super) struct VaultRecord {
     pub grant_nonce: Option<String>,
     #[serde(default)]
     pub voice_grant: Option<VoiceGrant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_grant: Option<SummaryGrant>,
 }
 impl Drop for VaultRecord {
     fn drop(&mut self) {
@@ -297,7 +311,10 @@ impl Vault {
         // Enrollment publication may save credentials but cannot write a
         // positive grant. Only the marker-coupled operations below may.
         ensure!(
-            !record.chat_allowed && record.grant_nonce.is_none() && record.voice_grant.is_none(),
+            !record.chat_allowed
+                && record.grant_nonce.is_none()
+                && record.voice_grant.is_none()
+                && record.summary_grant.is_none(),
             "Telegram positive grants require explicit marker publication"
         );
         if self.record_exists()? {
@@ -428,12 +445,16 @@ impl Vault {
             if self.remembered_voice(&current).is_none() {
                 current.voice_grant = None;
             }
+            if self.remembered_summary(&current).is_none() {
+                current.summary_grant = None;
+            }
             *record = current;
         } else {
             ensure!(
                 !record.chat_allowed
                     && record.grant_nonce.is_none()
-                    && record.voice_grant.is_none(),
+                    && record.voice_grant.is_none()
+                    && record.summary_grant.is_none(),
                 "Telegram initial enrollment cannot carry positive grants"
             );
         }
@@ -463,6 +484,7 @@ impl Vault {
             .map_err(|_| anyhow::Error::msg("Telegram grant nonce unavailable"))?;
         let nonce = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         record.chat_allowed = true;
+        record.summary_grant = None;
         record.grant_nonce = Some(nonce.clone());
         self.write_protected(record)?;
         if publish(&self.root, CHAT_GRANT_MARKER, nonce.as_bytes()).is_err() {
@@ -579,6 +601,7 @@ impl Vault {
             .map_err(|_| anyhow::Error::msg("Telegram voice grant nonce unavailable"))?;
         grant.nonce = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let nonce = grant.nonce.clone();
+        record.summary_grant = None;
         record.voice_grant = Some(grant);
         self.write_protected(record)?;
         if publish(&self.root, "voice-grant", nonce.as_bytes()).is_err() {
@@ -599,6 +622,7 @@ impl Vault {
         let mut record = self.read()?;
         ensure!(&record.scope == scope, "Telegram protected scope changed");
         record.voice_grant = None;
+        record.summary_grant = None;
         self.write_protected(&record)
     }
 
@@ -608,6 +632,98 @@ impl Vault {
         ensure!(&record.scope == scope, "Telegram protected scope changed");
         record.chat_allowed = false;
         record.grant_nonce = None;
+        record.summary_grant = None;
+        self.write_protected(&record)
+    }
+
+    #[cfg(feature = "web-onboarding")]
+    pub(super) fn summary_markers_match(&self, grant: &SummaryGrant) -> bool {
+        self.marker_matches(CHAT_GRANT_MARKER, &grant.chat_nonce)
+            && self.voice_marker_matches(&grant.voice_nonce)
+            && self.marker_matches("summary-grant", &grant.nonce)
+    }
+
+    #[cfg(feature = "web-onboarding")]
+    pub(super) fn remembered_summary(&self, record: &VaultRecord) -> Option<SummaryGrant> {
+        if !self.scope_matches(record) || !record.chat_allowed {
+            return None;
+        }
+        record
+            .summary_grant
+            .as_ref()
+            .filter(|grant| {
+                record.grant_nonce.as_ref() == Some(&grant.chat_nonce)
+                    && record.voice_grant.as_ref().is_some_and(|voice| {
+                        voice.nonce == grant.voice_nonce
+                            && Self::voice_grant_matches_scope(record, voice)
+                    })
+                    && self.read().is_ok_and(|current| {
+                        current.scope == record.scope
+                            && current.chat_allowed
+                            && current.grant_nonce == record.grant_nonce
+                            && current.voice_grant == record.voice_grant
+                            && current.summary_grant.as_ref() == Some(*grant)
+                    })
+                    && self.summary_markers_match(grant)
+            })
+            .cloned()
+    }
+
+    #[cfg(feature = "web-onboarding")]
+    pub(super) fn remember_summary(
+        &self,
+        record: &mut VaultRecord,
+        grant: SummaryGrant,
+    ) -> Result<()> {
+        self.remember_summary_with_publish(record, grant, atomic_private_write)
+    }
+
+    #[cfg(feature = "web-onboarding")]
+    fn remember_summary_with_publish(
+        &self,
+        record: &mut VaultRecord,
+        mut grant: SummaryGrant,
+        publish: impl FnOnce(&Path, &str, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.refresh_protected_record(record)?;
+        ensure!(
+            record.chat_allowed
+                && record.grant_nonce.as_ref() == Some(&grant.chat_nonce)
+                && record
+                    .voice_grant
+                    .as_ref()
+                    .is_some_and(|voice| voice.nonce == grant.voice_nonce),
+            "Telegram summary requires current Chat and Voice grants"
+        );
+        if clear_summary_grant_marker(&self.root).is_err() {
+            let _ = self.revoke_summary_record(&record.scope);
+            anyhow::bail!("Telegram remembered summary marker could not be retired");
+        }
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| anyhow::Error::msg("Telegram summary grant nonce unavailable"))?;
+        grant.nonce = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let nonce = grant.nonce.clone();
+        record.summary_grant = Some(grant);
+        self.write_protected(record)?;
+        if publish(&self.root, "summary-grant", nonce.as_bytes()).is_err() {
+            let marker = clear_summary_grant_marker(&self.root);
+            record.summary_grant = None;
+            let protected = self.write_protected(record);
+            ensure!(
+                marker.is_ok() || protected.is_ok(),
+                "Telegram summary grant outcome unknown"
+            );
+            anyhow::bail!("Telegram summary grant publication failed");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "web-onboarding")]
+    pub(super) fn revoke_summary_record(&self, scope: &EnrollmentScope) -> Result<()> {
+        let mut record = self.read()?;
+        ensure!(&record.scope == scope, "Telegram protected scope changed");
+        record.summary_grant = None;
         self.write_protected(&record)
     }
 }
@@ -764,6 +880,7 @@ mod tests {
             chat_allowed: false,
             grant_nonce: None,
             voice_grant: None,
+            summary_grant: None,
         };
         // A pre-voice serialized vault is accepted without creating Voice.
         let mut legacy = serde_json::to_value(&record).unwrap();
@@ -849,6 +966,41 @@ mod tests {
                 .profile,
             "openai-codex:fixture"
         );
+        let make_summary = |record: &VaultRecord| SummaryGrant {
+            provider_ref: "openai.summary".into(),
+            model: "fixture".into(),
+            route_digest: [9; 32],
+            chat_nonce: record.grant_nonce.clone().unwrap(),
+            voice_nonce: record.voice_grant.as_ref().unwrap().nonce.clone(),
+            nonce: String::new(),
+        };
+        let summary = make_summary(&record);
+        let failed =
+            vault.remember_summary_with_publish(&mut record, summary, |root, name, bytes| {
+                atomic_private_write(root, name, bytes)?;
+                anyhow::bail!("injected post-rename summary durability failure")
+            });
+        assert!(failed.is_err());
+        assert!(vault.remembered_summary(&vault.read().unwrap()).is_none());
+        let summary = make_summary(&record);
+        vault.remember_summary(&mut record, summary).unwrap();
+        assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
+        let stale_summary = vault.read().unwrap();
+        clear_summary_grant_marker(&root).unwrap();
+        assert!(vault.remembered_summary(&stale_summary).is_none());
+        let summary = make_summary(&record);
+        vault.remember_summary(&mut record, summary).unwrap();
+        let stale_summary = vault.read().unwrap();
+        vault.remember_voice(&mut record, grant()).unwrap();
+        assert!(vault.remembered_summary(&stale_summary).is_none());
+        assert!(vault.remembered_summary(&vault.read().unwrap()).is_none());
+        let summary = make_summary(&record);
+        vault.remember_summary(&mut record, summary).unwrap();
+        let stale_summary = vault.read().unwrap();
+        vault.remember(&mut record).unwrap();
+        assert!(vault.remembered_summary(&stale_summary).is_none());
+        assert!(vault.remembered_summary(&vault.read().unwrap()).is_none());
+        assert!(vault.remembered_voice(&vault.read().unwrap()).is_some());
         let read = vault.read().unwrap();
         let selected = provider.as_ref().unwrap();
         assert!(vault.remembered_voice_matching(

@@ -26,7 +26,7 @@ use zeroclaw_channels::{
         media::{AdmittedCallMedia, MediaEndpoint},
         native_account_route::NativeLiveTextIngress,
     },
-    telegram_account::{NativeLiveReceivePermit, SelectiveReceiveWindow},
+    telegram_account::{NativeCallAuthority, NativeLiveReceivePermit, SelectiveReceiveWindow},
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -314,6 +314,40 @@ struct Closing {
     ack: bool,
     terminal: bool,
     deadline: Instant,
+    #[cfg(feature = "native-calls")]
+    recap_authority: Option<NativeCallAuthority>,
+}
+impl Closing {
+    fn observe_terminal(
+        &mut self,
+        client: ClientId,
+        enrollment: AccountEnrollment,
+        header: &CallHeader,
+    ) {
+        if self.client == client
+            && closing_terminal_matches(
+                enrollment,
+                self.outgoing,
+                self.call_id,
+                self.unique_id,
+                header,
+            )
+        {
+            self.terminal = true;
+        }
+    }
+}
+fn closing_terminal_matches(
+    enrollment: AccountEnrollment,
+    outgoing: bool,
+    call_id: i32,
+    unique_id: i64,
+    header: &CallHeader,
+) -> bool {
+    header.owner_matches(enrollment, outgoing)
+        && header.id == call_id
+        && (unique_id == 0 || header.unique_id.0 == unique_id)
+        && matches!(header.state(), "callStateDiscarded" | "callStateError")
 }
 pub(super) struct VoiceTransport {
     factory: VoiceEngineFactory,
@@ -426,14 +460,7 @@ impl VoiceTransport {
             "updateCall" => {
                 let header = update.project::<CallHeaderEnvelope>()?.call;
                 if let Some(closing) = self.closing.as_mut() {
-                    if closing.client == client
-                        && header.owner_matches(enrollment, closing.outgoing)
-                        && header.id == closing.call_id
-                        && (closing.unique_id == 0 || header.unique_id.0 == closing.unique_id)
-                        && matches!(header.state(), "callStateDiscarded" | "callStateError")
-                    {
-                        closing.terminal = true;
-                    }
+                    closing.observe_terminal(client, enrollment, &header);
                     return Ok(None);
                 }
                 if let Some(creation) = self.creating.as_mut() {
@@ -733,6 +760,16 @@ impl VoiceTransport {
             }
             CallEvent::Terminal => {
                 report_stop("native_terminal");
+                #[cfg(feature = "native-calls")]
+                if let Some(active) = self.active.as_ref() {
+                    let authority = active.lease.authority();
+                    if runtime
+                        .block_on(channel.confirm_native_call_terminal(authority))
+                        .is_err()
+                    {
+                        channel.abort_native_call_recap(authority);
+                    }
+                }
                 self.stop(native, channel, runtime, true)?;
             }
             CallEvent::HangingUp => {
@@ -784,6 +821,8 @@ impl VoiceTransport {
                 ack: true,
                 terminal: false,
                 deadline,
+                #[cfg(feature = "native-calls")]
+                recap_authority: self.active.as_ref().map(|active| active.lease.authority()),
             });
         }
         self.stop(native, channel, runtime, true)
@@ -967,7 +1006,7 @@ impl VoiceTransport {
         if let Some(engine) = active.engine.as_mut() {
             if engine.is_closed() {
                 report_stop("native_engine_closed");
-                return self.stop(native, channel, runtime, false);
+                return self.stop_with_provider_end(native, channel, runtime, false, true);
             }
             if let Err(error) = engine.tick() {
                 // Emit only known fixed messages, never raw native errors.
@@ -1071,7 +1110,13 @@ impl VoiceTransport {
         });
         if let Some(reason) = active_stop {
             report_stop(reason);
-            self.stop(native, channel, runtime, false)?;
+            self.stop_with_provider_end(
+                native,
+                channel,
+                runtime,
+                false,
+                reason == "engine_closed",
+            )?;
         }
         if self
             .closing
@@ -1081,6 +1126,16 @@ impl VoiceTransport {
         {
             if let Some(pending) = closing.pending.take() {
                 native.retire(pending);
+            }
+            #[cfg(feature = "native-calls")]
+            if let Some(authority) = closing.recap_authority.take() {
+                if !(closing.ack && closing.terminal)
+                    || runtime
+                        .block_on(channel.confirm_native_call_terminal(authority))
+                        .is_err()
+                {
+                    channel.abort_native_call_recap(authority);
+                }
             }
             if !(closing.ack && closing.terminal) {
                 self.sealed = true;
@@ -1095,6 +1150,19 @@ impl VoiceTransport {
         runtime: &Handle,
         remote_terminal: bool,
     ) -> Result<()> {
+        self.stop_with_provider_end(native, channel, runtime, remote_terminal, false)
+    }
+
+    fn stop_with_provider_end(
+        &mut self,
+        native: &mut Native,
+        channel: &TelegramAccountChannel,
+        runtime: &Handle,
+        remote_terminal: bool,
+        provider_closed: bool,
+    ) -> Result<()> {
+        #[cfg(not(feature = "native-calls"))]
+        let _ = provider_closed;
         if let Some(mut creation) = self.creating.take() {
             let _ = runtime.block_on(channel.stop_native_call(creation.lease.authority()));
             if let Some(pending) = creation.pending.take() {
@@ -1114,6 +1182,17 @@ impl VoiceTransport {
         let Some(mut call) = self.active.take() else {
             return Ok(());
         };
+        // A generic engine closure is not completion. Preserve only a
+        // provider's explicit acknowledged normal end until DiscardCall's
+        // exact ack+terminal. All other local stops abandon recap custody.
+        #[cfg(feature = "native-calls")]
+        let normal_provider_end = !remote_terminal
+            && provider_closed
+            && channel.native_recap_provider_ended(call.lease.authority());
+        #[cfg(feature = "native-calls")]
+        if !remote_terminal && !normal_provider_end {
+            channel.abort_native_call_recap(call.lease.authority());
+        }
         let _ = runtime.block_on(channel.stop_native_call(call.lease.authority()));
         if let Some(pending) = call.accept.take() {
             native.retire(pending);
@@ -1122,13 +1201,24 @@ impl VoiceTransport {
             native.retire(pending);
         }
         if !remote_terminal {
-            self.discard_exact(
+            let result = self.discard_exact(
                 native,
                 call.client,
                 call.lease.call_id(),
                 call.lease.unique_id(),
                 call.lease.outgoing(),
-            )?;
+            );
+            #[cfg(feature = "native-calls")]
+            if normal_provider_end {
+                if result.is_ok()
+                    && let Some(closing) = self.closing.as_mut()
+                {
+                    closing.recap_authority = Some(call.lease.authority());
+                } else {
+                    channel.abort_native_call_recap(call.lease.authority());
+                }
+            }
+            result?;
         }
         if let Some(mut engine) = call.engine.take()
             && engine.stop().is_err()
@@ -1170,6 +1260,8 @@ impl VoiceTransport {
                     ack: false,
                     terminal: false,
                     deadline,
+                    #[cfg(feature = "native-calls")]
+                    recap_authority: None,
                 });
             }
             Err(_) => self.sealed = true,
@@ -1184,12 +1276,81 @@ impl VoiceTransport {
         runtime: &Handle,
     ) {
         let _ = self.stop(native, channel, runtime, false);
-        if let Some(mut closing) = self.closing.take()
-            && let Some(pending) = closing.pending.take()
-        {
-            native.retire(pending);
+        if let Some(mut closing) = self.closing.take() {
+            #[cfg(feature = "native-calls")]
+            if let Some(authority) = closing.recap_authority.take() {
+                channel.abort_native_call_recap(authority);
+            }
+            if let Some(pending) = closing.pending.take() {
+                native.retire(pending);
+            }
         }
         self.sealed = true;
+    }
+}
+
+#[cfg(test)]
+mod recap_terminal_tests {
+    use super::*;
+    #[test]
+    fn closing_terminal_requires_exact_typed_call_not_hanging_up_or_another_call() {
+        let enrollment = AccountEnrollment {
+            account_generation: 1,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+        };
+        let typed = |id: i32, unique: i64, peer: u64, outgoing: bool, state: &str| {
+            serde_json::from_value::<CallHeaderEnvelope>(serde_json::json!({
+                "call": {"@type":"call", "id":id, "unique_id":unique.to_string(),
+                    "user_id":peer, "is_outgoing":outgoing, "is_video":false,
+                    "state":{"@type":state}}
+            }))
+            .unwrap()
+            .call
+        };
+        assert!(!closing_terminal_matches(
+            enrollment,
+            false,
+            7,
+            -9,
+            &typed(7, -9, 42, false, "callStateHangingUp")
+        ));
+        assert!(!closing_terminal_matches(
+            enrollment,
+            false,
+            7,
+            -9,
+            &typed(8, -9, 42, false, "callStateDiscarded")
+        ));
+        assert!(!closing_terminal_matches(
+            enrollment,
+            false,
+            7,
+            -9,
+            &typed(7, -10, 42, false, "callStateDiscarded")
+        ));
+        assert!(!closing_terminal_matches(
+            enrollment,
+            false,
+            7,
+            -9,
+            &typed(7, -9, 43, false, "callStateDiscarded")
+        ));
+        assert!(!closing_terminal_matches(
+            enrollment,
+            false,
+            7,
+            -9,
+            &typed(7, -9, 42, true, "callStateDiscarded")
+        ));
+        assert!(closing_terminal_matches(
+            enrollment,
+            false,
+            7,
+            -9,
+            &typed(7, -9, 42, false, "callStateDiscarded")
+        ));
     }
 }
 

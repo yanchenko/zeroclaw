@@ -685,3 +685,63 @@ test('last-call summary is one explicit bounded attempt and stale responses stay
     await act(async()=>tree.unmount());
   }
 });
+
+test('call summary consent is separate from transcript viewing and tied to the current chat', async () => {
+  const root='/api/telegram-account/onboarding';
+  const json=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+  let enabled=false;
+  let available=true;
+  let chatAllowed=true;
+  const writes: unknown[]=[];
+  globalThis.fetch=async(input,init)=>{
+    const path=new URL(String(input),'http://localhost:42617').pathname;
+    if(path==='/api/agents/available') return json({agents:[{alias:'agent',enabled:true}]});
+    if(path===root+'/status') return json({
+      phase:'connected',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
+      candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,account_generation:'9007199254740993',voice_provider:'gpt_live.personal'},
+      verified_identity:null,chat_consent_after_binding:false,chat_allowed:chatAllowed,voice_allowed:true,voice_available:true,voice_restart_required:false,
+      transcript:{enabled:false,last_call_id:null},
+      summary:chatAllowed?{enabled,available,provider_ref:'openai.recap',model:'recap-model',confirmation:enabled?null:'fixture-consent'}:null,
+    });
+    assert.equal(init?.cache,'no-store');
+    assert.equal(path,root+'/summary-consent');
+    const body=JSON.parse(String(init?.body));
+    writes.push(body);
+    enabled=body.allow_summary===true;
+    return new Response(null,{status:204});
+  };
+  const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
+  let tree!:ReactTestRenderer;
+  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
+  try {
+    const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.props['aria-label']===label || n.children.includes(label));
+    const rendered=()=>JSON.stringify(tree.toJSON());
+    assert.ok(rendered().includes('openai.recap'));
+    assert.ok(rendered().includes('recap-model'));
+    assert.ok(rendered().includes('may incur charges'));
+    assert.ok(button('Enable transcript for next call'));
+    assert.ok(!button('View last call transcript'));
+    const enable=button('Enable call summary')!.props.onClick;
+    await act(async()=>{enable();enable();await flush();});
+    assert.deepEqual(writes,[{allow_summary:true,account_generation:'9007199254740993',confirmation:'fixture-consent'}]);
+    assert.ok(!button('Enable call summary'));
+    assert.ok(button('Enable transcript for next call'));
+    available=false;
+    await act(async()=>{intervalCallback?.();await flush();});
+    assert.ok(rendered().includes("Check the agent's Summary Provider configuration or sign-in."));
+    assert.ok(button('Disable call summary'));
+    available=true;
+    await act(async()=>{intervalCallback?.();await flush();});
+    const disable=button('Disable call summary')!.props.onClick;
+    await act(async()=>{disable();await flush();});
+    assert.deepEqual(writes[1],{allow_summary:false,account_generation:'9007199254740993',confirmation:null});
+    const stale=button('Enable call summary')!.props.onClick;
+    chatAllowed=false;
+    await act(async()=>{intervalCallback?.();await flush();});
+    assert.ok(!button('Enable call summary'));
+    await act(async()=>{stale();await flush();});
+    assert.equal(writes.length,2);
+  } finally {
+    await act(async()=>tree.unmount());
+  }
+});

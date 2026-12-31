@@ -39,6 +39,7 @@ interface Status {
   voice_confirmation?: string | null;
   voice_restart_required?: boolean;
   transcript?: { enabled: boolean; last_call_id: string | null } | null;
+  summary?: { enabled: boolean; available: boolean; provider_ref: string; model: string; confirmation: string | null } | null;
   chat_consent_after_binding: boolean;
   verified_identity: string | null;
 }
@@ -379,6 +380,15 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
       confirm_provider: gemini || grok,
     } : { allow_voice: false }));
   };
+  const summary = active && status.chat_allowed && voiceAllowed ? status.summary : null;
+  const changeSummaryConsent = (allow: boolean) => {
+    if (!summary || !candidate || statusSnapshot.current !== status || !freshRef.current || busyRef.current ||
+        summary.enabled === allow || (allow && !summary.confirmation)) return;
+    void action(() => post('/summary-consent', {
+      allow_summary: allow, account_generation: candidate.account_generation,
+      confirmation: allow ? summary.confirmation : null,
+    }));
+  };
   const currentTranscriptScope = active ? transcriptScope(status) : null;
   const captureStatus = currentTranscriptScope ? status.transcript : null;
   const visibleTranscript = transcriptDisplay?.scope === currentTranscriptScope ? transcriptDisplay : null;
@@ -589,6 +599,20 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
             {canAllowVoice && <p className="text-xs text-pc-text-muted">{t(gemini ? 'telegram_account.voice.gemini_help' : grok ? 'telegram_account.voice.grok_help' : 'telegram_account.voice.request_help')}</p>}
             {canAllowVoice && <Button disabled={busy} aria-label={t('telegram_account.voice.allow')} onClick={() => changeVoiceConsent(true)}>{t('entity_toggle.enable')}</Button>}
             {canRevokeVoice && <Button variant="ghost" disabled={busy} aria-label={t('telegram_account.voice.revoke')} onClick={() => changeVoiceConsent(false)}>{t('entity_toggle.disable')}</Button>}
+            {status.chat_allowed && voiceAllowed && <div className="space-y-2 border-t border-pc-border pt-3">
+              <p className="font-medium">{t('telegram_account.call_summary.title')}</p>
+              {summary ? <>
+                <p className="text-xs text-pc-text-muted">{t('telegram_account.call_summary.provider')}: {summary.provider_ref} · {summary.model}</p>
+                <p aria-live="polite">{t(summary.enabled ? 'telegram_account.call_summary.enabled' : 'telegram_account.call_summary.disabled')}</p>
+                {!summary.available && <p className="text-xs text-pc-text-muted">{t('telegram_account.call_summary.unavailable')}</p>}
+                {!summary.enabled && summary.available && <p className="text-xs text-pc-text-muted">{t('telegram_account.call_summary.help')}</p>}
+                <Button variant={summary.enabled ? 'ghost' : 'primary'} disabled={busy || (!summary.enabled && (!summary.available || !summary.confirmation))}
+                  aria-label={t(summary.enabled ? 'telegram_account.call_summary.disable' : 'telegram_account.call_summary.enable')}
+                  onClick={() => changeSummaryConsent(!summary.enabled)}>
+                  {t(summary.enabled ? 'entity_toggle.disable' : 'entity_toggle.enable')}
+                </Button>
+              </> : <p className="text-xs text-pc-text-muted">{t('telegram_account.call_summary.unavailable')}</p>}
+            </div>}
             {captureStatus && <div className="space-y-2 border-t border-pc-border pt-3">
               <p className="font-medium">{t('telegram_account.transcript.title')}</p>
               <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.help')}</p>

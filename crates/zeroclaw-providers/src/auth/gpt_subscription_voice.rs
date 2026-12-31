@@ -82,12 +82,12 @@ impl GptSubscriptionExchange {
     /// persist across normal local token refresh; actual exchange additionally
     /// checks both access-expiry sources. Not proof of remote entitlement.
     pub async fn account_binding(auth: &AuthService, profile: &str) -> Result<[u8; 32]> {
-        let (account, _tokens) = verified_access(auth, profile, false).await?;
+        let (_, account, _tokens) = verified_access(auth, Some(profile), false).await?;
         Ok(account_digest(&account))
     }
 
     async fn verified_exchange_access(&self) -> Result<(String, Box<TokenSet>)> {
-        let (account, tokens) = verified_access(&self.auth, &self.profile, true).await?;
+        let (_, account, tokens) = verified_access(&self.auth, Some(&self.profile), true).await?;
         ensure!(
             account_digest(&account) == self.expected_account,
             "Selected GPT subscription account changed"
@@ -126,24 +126,25 @@ impl GptSubscriptionExchange {
     }
 }
 
-async fn verified_access(
+pub(crate) async fn verified_access(
     auth: &AuthService,
-    profile: &str,
+    profile: Option<&str>,
     require_fresh: bool,
-) -> Result<(String, Box<TokenSet>)> {
+) -> Result<(String, String, Box<TokenSet>)> {
     ensure!(
-        valid_profile_name(profile),
+        profile.is_none_or(valid_profile_name),
         "Exact managed Codex profile required"
     );
-    // Single explicit locally stored OAuth access credential, never an
-    // active/default alternate profile, secret command or imported file.
+    // Select and decode one local access credential from one snapshot. An
+    // explicit profile never falls back; no secret command or imported file.
     let Some(OAuthAccessSnapshot::Access {
+        profile_id,
         account_id: Some(account),
         tokens,
     }) = auth
         .get_oauth_profile_access_only(
             OPENAI_CODEX_PROVIDER,
-            Some(profile),
+            profile,
             AccessSecretPolicy::LocalOnly,
         )
         .await
@@ -151,15 +152,15 @@ async fn verified_access(
     else {
         anyhow::bail!("GPT subscription profile unavailable");
     };
+    ensure!(
+        valid_profile_name(&profile_id),
+        "Exact managed Codex profile required"
+    );
     let identity_matches =
         super::openai_oauth::extract_chatgpt_account_id_from_jwt(&tokens.access_token).as_deref()
             == Some(account.as_str());
-    let fresh_after = Utc::now() + chrono::Duration::seconds(30);
-    let stored_fresh = tokens.expires_at.is_some_and(|expiry| expiry > fresh_after);
-    let jwt_fresh = super::openai_oauth::extract_expiry_from_jwt(&tokens.access_token)
-        .is_some_and(|expiry| expiry > fresh_after);
     ensure!(
-        identity_matches && (!require_fresh || (stored_fresh && jwt_fresh)),
+        identity_matches && (!require_fresh || access_fresh(&tokens)),
         "GPT subscription account identity or expiry unverified"
     );
     let bearer_type = tokens
@@ -176,10 +177,17 @@ async fn verified_access(
         bearer_type && !incompatible_scope,
         "Selected profile has an incompatible authorization grant"
     );
-    Ok((account, tokens))
+    Ok((profile_id, account, tokens))
 }
 
-fn account_digest(account: &str) -> [u8; 32] {
+pub(crate) fn access_fresh(tokens: &TokenSet) -> bool {
+    let fresh_after = Utc::now() + chrono::Duration::seconds(30);
+    tokens.expires_at.is_some_and(|expiry| expiry > fresh_after)
+        && super::openai_oauth::extract_expiry_from_jwt(&tokens.access_token)
+            .is_some_and(|expiry| expiry > fresh_after)
+}
+
+pub(crate) fn account_digest(account: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
     // Preserve the existing protected enrollment binding format.

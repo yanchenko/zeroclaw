@@ -385,6 +385,11 @@ impl PreparedSend {
         &mut self,
         parse: impl FnOnce(String) -> Option<FormattedText>,
     ) {
+        // Recap history must store exactly the delivered visible text. Use
+        // the existing literal FormattedText request, not a parser rewrite.
+        if self.claim.is_auto_summary() {
+            return;
+        }
         let Some(InputMessageContent::InputMessageText { text, .. }) = self
             .request
             .as_mut()

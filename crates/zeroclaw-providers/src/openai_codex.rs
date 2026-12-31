@@ -40,6 +40,7 @@ pub struct OpenAiCodexModelProvider {
     alias: String,
     auth: AuthService,
     auth_profile_override: Option<String>,
+    expected_codex_account: Option<[u8; 32]>,
     responses_url: String,
     custom_endpoint: bool,
     gateway_api_key: Option<String>,
@@ -205,6 +206,7 @@ impl OpenAiCodexModelProvider {
             alias: alias.to_string(),
             auth,
             auth_profile_override: options.auth_profile_override.clone(),
+            expected_codex_account: options.expected_codex_account,
             custom_endpoint: !is_default_responses_url(&responses_url),
             responses_url,
             gateway_api_key: gateway_api_key.map(ToString::to_string),
@@ -350,7 +352,9 @@ fn build_responses_url(base_or_endpoint: &str) -> anyhow::Result<String> {
     })
 }
 
-fn resolve_responses_url(options: &ModelProviderRuntimeOptions) -> anyhow::Result<String> {
+pub(crate) fn resolve_responses_url(
+    options: &ModelProviderRuntimeOptions,
+) -> anyhow::Result<String> {
     if let Some(api_url) = options
         .provider_api_url
         .as_deref()
@@ -1455,6 +1459,30 @@ struct ResolvedCodexCredentials {
 
 impl OpenAiCodexModelProvider {
     async fn resolve_credentials(&self) -> anyhow::Result<ResolvedCodexCredentials> {
+        if let Some(expected) = self.expected_codex_account {
+            anyhow::ensure!(
+                !self.custom_endpoint,
+                "Exact Codex account requires the official endpoint"
+            );
+            // One local snapshot selects the actual active profile and reads
+            // the same fresh bearer that will be used. Never invoke the
+            // generic OAuth refresh/reselection path for protected recap.
+            let (profile, account, tokens) =
+                crate::auth::gpt_subscription_voice::verified_access(&self.auth, None, true)
+                    .await?;
+            anyhow::ensure!(
+                self.auth_profile_override.as_deref() == Some(profile.as_str())
+                    && crate::auth::gpt_subscription_voice::account_digest(&account) == expected,
+                "Exact Codex account changed"
+            );
+            let token = tokens.access_token.clone();
+            return Ok(ResolvedCodexCredentials {
+                bearer_token: token.clone(),
+                account_id: Some(account),
+                access_token: Some(token),
+                use_gateway_api_key_auth: false,
+            });
+        }
         let use_gateway_api_key_auth = self.custom_endpoint && self.gateway_api_key.is_some();
 
         let profile = match self
@@ -3437,6 +3465,152 @@ mod tests {
         assert_eq!(credentials.account_id.as_deref(), Some("test-account"));
         assert!(!temp_dir.path().join(".secret_key").exists());
         (provider, captured, server_handle, temp_dir, proxy_guard)
+    }
+
+    #[tokio::test]
+    async fn protected_codex_request_uses_only_the_pinned_current_fresh_bearer() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method},
+        };
+        let _proxy = crate::RuntimeProxyTestGuard::acquire().await;
+        let state = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        let make_token = |account: &str, fresh: bool| {
+            let claims = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&serde_json::json!({
+                    "chatgpt_account_id": account,
+                    "exp": if fresh { 4070908800_u64 } else { 946684800_u64 }
+                }))
+                .unwrap(),
+            );
+            let token: crate::auth::profiles::TokenSet = serde_json::from_value(serde_json::json!({
+                "access_token": format!("fixture.{claims}.fixture"),
+                "expires_at": if fresh { "2099-01-01T00:00:00Z" } else { "2000-01-01T00:00:00Z" },
+                "token_type": "Bearer"
+            })).unwrap();
+            token
+        };
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.config_path = state.path().join("config.toml");
+        config.secrets.encrypt = false;
+        let entry = &mut config
+            .providers
+            .models
+            .openai
+            .entry("summary".into())
+            .or_default()
+            .base;
+        entry.requires_openai_auth = true;
+        entry.model = Some("gpt-5-codex".into());
+        let auth = AuthService::from_config(&config);
+        let fresh = make_token("account-a", true);
+        auth.store_openai_tokens("fixture", fresh.clone(), Some("account-a".into()), true)
+            .await
+            .unwrap();
+        let pin = crate::auth::exact_auxiliary_account(&config, "openai.summary")
+            .await
+            .unwrap();
+        let (pin, ready) = pin;
+        assert!(ready);
+        let pin = pin.unwrap();
+        let options = ModelProviderRuntimeOptions {
+            zeroclaw_dir: Some(state.path().to_path_buf()),
+            secrets_encrypt: false,
+            auth_profile_override: Some(pin.profile_id.clone()),
+            expected_codex_account: Some(pin.account_digest),
+            ..Default::default()
+        };
+        let mut provider =
+            OpenAiCodexModelProvider::new("summary", &options, Some("unused-gateway-key")).unwrap();
+        assert!(!provider.custom_endpoint);
+        // Existing mock pattern redirects only transport after constructing the
+        // official endpoint; the production identity/endpoint policy is intact.
+        provider.responses_url = format!("{}/responses", server.uri());
+        Mock::given(method("POST"))
+            .and(header(
+                "authorization",
+                format!("Bearer {}", fresh.access_token),
+            ))
+            .and(header("chatgpt-account-id", "account-a"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(COMPLETED_SSE),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let messages = [ChatMessage::user("synthetic recap")];
+        let chat = || async {
+            let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(1);
+            provider
+                .chat_with_attempt_budget(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    "gpt-5-codex",
+                    None,
+                    zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                    &budget,
+                )
+                .await
+        };
+        // Use the actual provider request and inspect the matched wire bearer.
+        let result = chat().await.unwrap();
+        assert_eq!(result.text.as_deref(), Some("ok"));
+        auth.store_openai_tokens(
+            "fixture",
+            make_token("account-a", false),
+            Some("account-a".into()),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(chat().await.is_err());
+        let (expired_pin, ready) = crate::auth::exact_auxiliary_account(&config, "openai.summary")
+            .await
+            .unwrap();
+        assert!(!ready && expired_pin.as_ref() == Some(&pin));
+        auth.store_openai_tokens(
+            "fixture",
+            make_token("account-b", true),
+            Some("account-b".into()),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(chat().await.is_err());
+        auth.store_openai_tokens(
+            "fixture",
+            make_token("account-a", true),
+            Some("account-a".into()),
+            true,
+        )
+        .await
+        .unwrap();
+        auth.store_openai_tokens(
+            "another",
+            make_token("account-a", true),
+            Some("account-a".into()),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(chat().await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        let custom_options = ModelProviderRuntimeOptions {
+            provider_api_url: Some(server.uri()),
+            ..options
+        };
+        let custom =
+            OpenAiCodexModelProvider::new("summary", &custom_options, Some("unused-gateway-key"))
+                .unwrap();
+        assert!(custom.resolve_credentials().await.is_err());
     }
 
     async fn mock_codex_provider_with_cache_affinity(

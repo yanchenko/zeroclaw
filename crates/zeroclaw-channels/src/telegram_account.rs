@@ -4,8 +4,8 @@
 
 #[cfg(feature = "channel-speech-to-speech")]
 use crate::speech_to_speech::voice_transcript::{
-    TranscriptPermit, TranscriptSlot, VoiceSummaryClaim, VoiceTranscriptCaptureStatus,
-    VoiceTranscriptStatus,
+    AutoSummaryClaim, AutoSummaryGrant, AutoSummaryRoute, TranscriptPermit, TranscriptSlot,
+    VoiceSummaryClaim, VoiceTranscriptCaptureStatus, VoiceTranscriptStatus,
 };
 #[cfg(feature = "channel-speech-to-speech")]
 use crate::telegram_owner_gate::valid_id;
@@ -695,6 +695,8 @@ enum OutboundPurpose {
     },
     #[cfg(feature = "channel-speech-to-speech")]
     LiveNotice(u64),
+    #[cfg(feature = "channel-speech-to-speech")]
+    AutoSummary(Arc<AutoSummaryGrant>),
 }
 
 // One marker spans actor authorization and the irreversible native handoff
@@ -818,6 +820,21 @@ impl ClaimedOutboundText {
             OutboundPurpose::AgentFinal(_) | OutboundPurpose::AgentDraft { .. } => None,
             #[cfg(feature = "channel-speech-to-speech")]
             OutboundPurpose::LiveNotice(message_id) => Some(*message_id),
+            #[cfg(feature = "channel-speech-to-speech")]
+            OutboundPurpose::AutoSummary(_) => None,
+        }
+    }
+
+    /// Recaps retain exact plain text so confirmed delivery can be appended
+    /// to the canonical history without preserving unseen formatting markup.
+    pub fn is_auto_summary(&self) -> bool {
+        #[cfg(feature = "channel-speech-to-speech")]
+        {
+            matches!(&self.purpose, OutboundPurpose::AutoSummary(_))
+        }
+        #[cfg(not(feature = "channel-speech-to-speech"))]
+        {
+            false
         }
     }
 
@@ -844,6 +861,16 @@ impl ClaimedOutboundText {
                 .as_ref()
                 .is_some_and(|fence| !fence.current())
             || self.grant_stop.is_cancelled()
+            || {
+                #[cfg(feature = "channel-speech-to-speech")]
+                {
+                    matches!(&self.purpose, OutboundPurpose::AutoSummary(grant) if !grant.current())
+                }
+                #[cfg(not(feature = "channel-speech-to-speech"))]
+                {
+                    false
+                }
+            }
             || self.actor_stop.is_cancelled()
             || self
                 .permission_stop
@@ -1153,6 +1180,8 @@ struct State {
     transcript: Arc<TranscriptSlot>,
     #[cfg(feature = "channel-speech-to-speech")]
     transcript_authority: Option<(Authority, u64)>,
+    #[cfg(feature = "channel-speech-to-speech")]
+    auto_summary_authority: Option<(Authority, u64)>,
     // Dropped after the gate/connection, keeping receipt ownership until close.
     _database_lease: DatabaseLease,
     enrollment: AccountEnrollment,
@@ -1187,8 +1216,39 @@ impl State {
         #[cfg(feature = "channel-speech-to-speech")]
         {
             self.transcript_authority = None;
-            self.transcript.set_enabled(false);
+            self.auto_summary_authority = None;
+            self.transcript.clear_all();
         }
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    fn clear_viewer_transcript(&mut self) {
+        self.transcript_authority = None;
+        self.transcript.set_enabled(false);
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    fn auto_summary_allowed(&self) -> bool {
+        self.auto_summary_authority
+            .is_some_and(|(authority, revision)| {
+                self.native_registered
+                    && self.route.is_some()
+                    && revision == self.native_consent_revision
+                    && self.selective_grant.as_ref().is_some_and(|grant| {
+                        grant.authority == authority && !grant.stop.is_cancelled()
+                    })
+                    && self.gate.check_chat(authority).is_ok()
+                    && self.gate.check_voice(authority).is_ok()
+            })
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    fn auto_summary_current(&self, captured: Authority, grant: &Arc<AutoSummaryGrant>) -> bool {
+        self.auto_summary_allowed()
+            && self
+                .auto_summary_authority
+                .is_some_and(|(authority, _)| authority == captured)
+            && self.transcript.auto_summary_current(grant)
     }
 
     #[cfg(feature = "channel-speech-to-speech")]
@@ -1588,6 +1648,8 @@ impl Worker {
                         transcript: actor_transcript,
                         #[cfg(feature = "channel-speech-to-speech")]
                         transcript_authority: None,
+                        #[cfg(feature = "channel-speech-to-speech")]
+                        auto_summary_authority: None,
                         _database_lease: lease,
                         enrollment,
                         alias,
@@ -1760,7 +1822,7 @@ impl Worker {
     }
     async fn close(&self) -> Result<()> {
         #[cfg(feature = "channel-speech-to-speech")]
-        self.transcript.set_enabled(false);
+        self.transcript.clear_all();
         self.stop.cancel();
         let mut done = self.done.lock().await;
         match &mut *done {
@@ -1787,7 +1849,7 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         #[cfg(feature = "channel-speech-to-speech")]
-        self.transcript.set_enabled(false);
+        self.transcript.clear_all();
         self.stop.cancel();
     }
 }
@@ -2102,7 +2164,7 @@ impl TelegramAccountChannel {
     }
     pub fn seal_native_transport(&self) {
         #[cfg(feature = "channel-speech-to-speech")]
-        self.worker.transcript.set_enabled(false);
+        self.worker.transcript.clear_all();
         self.worker.stop.cancel();
     }
 
@@ -2115,7 +2177,7 @@ impl TelegramAccountChannel {
             return self
                 .worker
                 .call_before_native_handoff(|s| {
-                    s.clear_voice_transcript();
+                    s.clear_viewer_transcript();
                     Ok(())
                 })
                 .await;
@@ -2150,6 +2212,100 @@ impl TelegramAccountChannel {
         result
     }
 
+    /// Install an independently protected recap route for subsequent calls.
+    /// No automatic capture or send is authorized by a viewer toggle.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub async fn set_auto_summary(&self, route: Option<AutoSummaryRoute>) -> Result<()> {
+        if route.is_none() {
+            self.worker
+                .transcript
+                .set_auto_summary(None, CancellationToken::new());
+            return self
+                .worker
+                .call_before_native_handoff(|s| {
+                    s.auto_summary_authority = None;
+                    Ok(())
+                })
+                .await;
+        }
+        let request = CancellationToken::new();
+        let mut guard = StopOnDrop::new(request.clone());
+        let result = self
+            .worker
+            .call_before_native_handoff(move |s| {
+                let route =
+                    route.ok_or_else(|| anyhow::Error::msg("account recap route absent"))?;
+                ensure!(
+                    !request.is_cancelled()
+                        && !route.provider_ref.trim().is_empty()
+                        && route.provider_ref.len() <= 256
+                        && !route.model.trim().is_empty()
+                        && route.model.len() <= 256
+                        && !route.consent_nonce.is_empty()
+                        && route.consent_nonce.len() <= 256,
+                    "account recap route invalid"
+                );
+                let authority = s
+                    .gate
+                    .capture()
+                    .map_err(|_| anyhow::Error::msg("account recap authority denied"))?;
+                ensure!(
+                    s.native_registered
+                        && s.route.is_some()
+                        && s.gate.check_chat(authority).is_ok()
+                        && s.gate.check_voice(authority).is_ok(),
+                    "account recap authority denied"
+                );
+                ensure!(
+                    s.transcript.set_auto_summary(Some(route), request),
+                    "account recap proof denied"
+                );
+                s.auto_summary_authority = Some((authority, s.native_consent_revision));
+                Ok(())
+            })
+            .await;
+        if result.is_ok() {
+            guard.disarm();
+        }
+        result
+    }
+
+    /// One bounded completion consumer belongs to this exact actor registration.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub fn take_auto_summary_receiver(&self) -> Result<async_mpsc::Receiver<AutoSummaryClaim>> {
+        self.worker
+            .transcript
+            .take_auto_summary_receiver()
+            .ok_or_else(|| anyhow::Error::msg("account recap receiver already claimed"))
+    }
+
+    /// Confirm a previously projected exact typed terminal. The call lease
+    /// may already have stopped; its media-minted completion key is retained
+    /// only until this fact or the native owner's explicit abort.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub async fn confirm_native_call_terminal(&self, authority: NativeCallAuthority) -> Result<()> {
+        self.worker
+            .call_before_native_handoff(move |s| {
+                if s.auto_summary_allowed() {
+                    s.transcript.confirm_terminal(authority.0);
+                } else {
+                    s.transcript.abort_auto_summary(authority.0);
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub fn native_recap_provider_ended(&self, authority: NativeCallAuthority) -> bool {
+        self.worker.transcript.provider_ended(authority.0)
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub fn abort_native_call_recap(&self, authority: NativeCallAuthority) {
+        self.worker.transcript.abort_auto_summary(authority.0);
+    }
+
     /// Read capture and retention metadata without copying transcript contents.
     #[cfg(feature = "channel-speech-to-speech")]
     pub async fn voice_transcript_capture_status(&self) -> Result<VoiceTranscriptCaptureStatus> {
@@ -2157,7 +2313,7 @@ impl TelegramAccountChannel {
             .worker
             .call_before_native_handoff(|s| {
                 if !s.transcript_current() {
-                    s.clear_voice_transcript();
+                    s.clear_viewer_transcript();
                 }
                 Ok(s.transcript.capture_status())
             })
@@ -2182,7 +2338,7 @@ impl TelegramAccountChannel {
             .worker
             .call_before_native_handoff(|s| {
                 if !s.transcript_current() {
-                    s.clear_voice_transcript();
+                    s.clear_viewer_transcript();
                 }
                 Ok(s.transcript.status())
             })
@@ -2871,8 +3027,13 @@ impl TelegramAccountChannel {
                 s.native_registered && s.route.is_some() && s.gate.call_is_current(authority.0),
                 "native voice actor authority denied"
             );
-            Ok(if mint_transcript && s.transcript_current() {
-                s.transcript.permit(call_stop)
+            Ok(if mint_transcript {
+                s.transcript.permit_for_call(
+                    call_stop,
+                    authority.0,
+                    s.transcript_current(),
+                    s.auto_summary_allowed(),
+                )
             } else {
                 None
             })
@@ -3391,6 +3552,79 @@ impl TelegramAccountChannel {
             .await
     }
 
+    /// Consume the exact admitted recap once through the existing ordinary
+    /// account native send receipt. Return only text whose delivery was confirmed.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub async fn send_auto_summary(&self, claim: AutoSummaryClaim, text: String) -> Result<String> {
+        ensure!(
+            claim.current()
+                && !text.trim().is_empty()
+                && text.len() <= MAX_ACCOUNT_TEXT_BYTES
+                && text.encode_utf16().count() <= 4096,
+            "account recap text or proof denied"
+        );
+        let (completion, receipt) = oneshot::channel();
+        let handoff = Arc::new(OutboundHandoff::default());
+        let offer_handoff = handoff.clone();
+        let deadline = claim.deadline().min(
+            Instant::now()
+                .checked_add(COMMAND_TIMEOUT)
+                .ok_or_else(|| anyhow::Error::msg("account recap deadline overflow"))?,
+        );
+        let grant = claim.grant();
+        let cancel = claim.cancellation();
+        let offer_cancel = cancel.clone();
+        let outbound = self.outgoing_tx.clone();
+        let wire_text = text.clone();
+        let enqueued = self
+            .worker
+            .call_before_native_handoff(move |s| {
+                s.expire(Instant::now());
+                let captured = s
+                    .auto_summary_authority
+                    .map(|(authority, _)| authority)
+                    .ok_or_else(|| anyhow::Error::msg("account recap authority absent"))?;
+                ensure!(
+                    Instant::now() < deadline && s.auto_summary_current(captured, &grant),
+                    "account recap authority denied"
+                );
+                outbound
+                    .try_send(OutboundText {
+                        handoff: offer_handoff,
+                        purpose: OutboundPurpose::AutoSummary(grant),
+                        captured,
+                        text: wire_text,
+                        media: None,
+                        permission: None,
+                        voice_config: None,
+                        cancel: Some(offer_cancel),
+                        deadline,
+                        completion,
+                    })
+                    .map_err(|_| anyhow::Error::msg("account recap queue unavailable"))?;
+                Ok(())
+            })
+            .await;
+        if let Err(error) = enqueued {
+            if !handoff.retire_unoffered(true) {
+                self.worker.stop.cancel();
+                anyhow::bail!("account recap delivery unknown");
+            }
+            return Err(error);
+        }
+        self.wait_outbound(
+            receipt,
+            Some(cancel),
+            handoff,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .await?;
+        self.worker
+            .transcript
+            .complete_auto_summary(&claim, text.clone());
+        Ok(text)
+    }
+
     /// A local notice may report a failed old live call once, under the same
     /// still-current Chat grant. It never claims a second model or agent
     /// turn, and no body is required to report unavailable input.
@@ -3523,6 +3757,10 @@ impl TelegramAccountChannel {
                     }),
                     #[cfg(feature = "channel-speech-to-speech")]
                     OutboundPurpose::LiveNotice(_) => s.route.is_some(),
+                    #[cfg(feature = "channel-speech-to-speech")]
+                    OutboundPurpose::AutoSummary(grant) => {
+                        s.auto_summary_current(offer.captured, grant)
+                    }
                 };
                 let grant = s.selective_grant.as_ref().filter(|grant| {
                     grant.authority == offer.captured && !grant.stop.is_cancelled()
@@ -3568,7 +3806,9 @@ impl TelegramAccountChannel {
                         offer.deadline.min(active.deadline)
                     }
                     #[cfg(feature = "channel-speech-to-speech")]
-                    OutboundPurpose::LiveNotice(_) => offer.deadline,
+                    OutboundPurpose::LiveNotice(_) | OutboundPurpose::AutoSummary(_) => {
+                        offer.deadline
+                    }
                 };
                 Ok(ClaimedOutboundText {
                     chat_id: s.enrollment.owner_chat_id,
@@ -3671,6 +3911,13 @@ impl TelegramAccountChannel {
                             "account notice handoff already used or denied"
                         );
                     }
+                    #[cfg(feature = "channel-speech-to-speech")]
+                    OutboundPurpose::AutoSummary(grant) => {
+                        ensure!(
+                            s.auto_summary_current(captured, &grant) && handoff.authorize(),
+                            "account recap handoff denied"
+                        );
+                    }
                 }
                 Ok(())
             })
@@ -3753,6 +4000,10 @@ impl TelegramAccountChannel {
                         }),
                         #[cfg(feature = "channel-speech-to-speech")]
                         OutboundPurpose::LiveNotice(_) => s.route.is_some(),
+                        #[cfg(feature = "channel-speech-to-speech")]
+                        OutboundPurpose::AutoSummary(grant) => {
+                            s.auto_summary_current(claim.captured, grant)
+                        }
                     };
                 let mut verdict = if allowed {
                     outcome
@@ -6868,6 +7119,359 @@ mod tests {
                 .is_ok()
         );
         channel.close().await.unwrap();
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    async fn recap_call(
+        channel: &Arc<TelegramAccountChannel>,
+        epoch: NativeIdentityEpoch,
+        local: i32,
+        unique: i64,
+        id: &str,
+    ) -> (NativeCallAuthority, TranscriptPermit) {
+        use crate::speech_to_speech::voice_transcript::{TranscriptRole, TranscriptUpdate};
+        let observation = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(
+            channel
+                .admit_native_incoming_call(observation, 42, local, unique)
+                .await
+                .unwrap()
+        );
+        let lease = channel
+            .take_native_incoming_call(epoch)
+            .await
+            .unwrap()
+            .unwrap();
+        let authority = lease.authority();
+        let worker = channel.clone();
+        let capture = std::thread::spawn(move || {
+            worker
+                .claim_native_voice_media_now(&lease)
+                .unwrap()
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+        capture.begin(id);
+        capture.ready();
+        capture.observe(
+            TranscriptRole::Caller,
+            "fixture observed speech",
+            TranscriptUpdate::FinalSnapshot,
+        );
+        (authority, capture)
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    fn recap_route(proof: Arc<AtomicBool>) -> AutoSummaryRoute {
+        let live =
+            zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default());
+        AutoSummaryRoute {
+            provider_ref: "custom.summary".into(),
+            model: "fixture".into(),
+            consent_nonce: "fixture-recap".into(),
+            revision: live.handle().revision(),
+            current: Arc::new(move || proof.load(Ordering::Acquire)),
+            codex_account: None,
+        }
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn automatic_recap_joins_exact_terminal_and_seal_once_without_viewer_or_fake_input() {
+        let dir = private_test_dir();
+        let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        let proof = Arc::new(AtomicBool::new(true));
+        channel
+            .set_auto_summary(Some(recap_route(proof.clone())))
+            .await
+            .unwrap();
+        let mut completed = channel.take_auto_summary_receiver().unwrap();
+        assert!(channel.take_auto_summary_receiver().is_err());
+        let (first_id, first) = recap_call(&channel, epoch, 7, -9, "first-recap").await;
+        channel
+            .confirm_native_call_terminal(first_id)
+            .await
+            .unwrap();
+        assert!(completed.try_recv().is_err());
+        channel.stop_native_call(first_id).await.unwrap();
+        first.finish();
+        let first_claim = tokio::time::timeout(COMMAND_TIMEOUT, completed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_claim.snapshot().call_id, "first-recap");
+        let status = channel.voice_transcript_status().await.unwrap();
+        assert!(!status.enabled && status.last.is_none());
+        channel
+            .confirm_native_call_terminal(first_id)
+            .await
+            .unwrap();
+        first.finish();
+        assert!(completed.try_recv().is_err());
+
+        // A later viewed call does not cancel the already admitted first claim.
+        channel.set_voice_transcript_enabled(true).await.unwrap();
+        let (second_id, second) = recap_call(&channel, epoch, 8, -10, "second-recap").await;
+        assert!(!channel.native_recap_provider_ended(second_id));
+        second.mark_graceful_end();
+        assert!(channel.native_recap_provider_ended(second_id));
+        second.finish();
+        assert!(completed.try_recv().is_err());
+        assert!(
+            channel
+                .claim_voice_summary(
+                    "second-recap".into(),
+                    "custom.summary".into(),
+                    "fixture".into()
+                )
+                .await
+                .is_err()
+        );
+        channel.stop_native_call(second_id).await.unwrap();
+        channel
+            .confirm_native_call_terminal(second_id)
+            .await
+            .unwrap();
+        let second_claim = tokio::time::timeout(COMMAND_TIMEOUT, completed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_claim.snapshot().call_id, "second-recap");
+        assert!(first_claim.current());
+        assert!(
+            channel
+                .claim_voice_summary(
+                    "second-recap".into(),
+                    "custom.summary".into(),
+                    "fixture".into()
+                )
+                .await
+                .is_err()
+        );
+        channel.set_voice_transcript_enabled(false).await.unwrap();
+        assert!(first_claim.current() && second_claim.current());
+        assert!(
+            channel
+                .voice_transcript_status()
+                .await
+                .unwrap()
+                .last
+                .is_none()
+        );
+
+        // Same native receipt/handoff as a normal exact outbound text;
+        // no inbound activity or original-message reply is fabricated.
+        let mut send =
+            Box::pin(channel.send_auto_summary(first_claim, "literal recap **text**".into()));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+        assert!(claim.is_auto_summary());
+        assert_eq!(claim.chat_id(), 42);
+        assert_eq!(claim.notice_reply_to(), None);
+        assert_eq!(claim.text(), "literal recap **text**");
+        channel.validate_native_claim(epoch, &claim).await.unwrap();
+        claim.begin_native_handoff().unwrap();
+        assert!(channel.validate_native_claim(epoch, &claim).await.is_err());
+        assert_eq!(
+            channel
+                .complete_native_claim(epoch, claim, SubmissionOutcome::Delivered)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Delivered
+        );
+        assert_eq!(send.await.unwrap(), "literal recap **text**");
+        assert!(second_claim.current());
+
+        // An uncertain stop never becomes a recap, even if a late terminal arrives.
+        let (third_id, third) = recap_call(&channel, epoch, 9, -11, "aborted-recap").await;
+        channel.abort_native_call_recap(third_id);
+        channel.stop_native_call(third_id).await.unwrap();
+        third.finish();
+        channel
+            .confirm_native_call_terminal(third_id)
+            .await
+            .unwrap();
+        assert!(completed.try_recv().is_err());
+        channel.set_auto_summary(None).await.unwrap();
+        assert!(second_claim.cancellation().is_cancelled());
+        assert!(
+            channel
+                .send_auto_summary(second_claim, "stale recap".into())
+                .await
+                .is_err()
+        );
+        assert!(outbound.try_recv().is_err());
+        channel.close().await.unwrap();
+    }
+
+    #[cfg(all(
+        feature = "channel-telegram-account",
+        feature = "channel-speech-to-speech"
+    ))]
+    #[tokio::test]
+    async fn recap_worker_generates_and_persists_only_confirmed_native_delivery() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use zeroclaw_config::schema::{Config, WireApi};
+        use zeroclaw_infra::session_backend::SessionBackend;
+        let dir = private_test_dir();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"fixture","object":"chat.completion","created":0,"model":"recap-model",
+                "choices":[{"index":0,"message":{"role":"assistant","content":"Delivered call recap"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+            }))).expect(2).mount(&server).await;
+        let mut config = Config::default();
+        config.cost.enabled = false;
+        config.data_dir = dir.path().to_path_buf();
+        config
+            .agents
+            .entry("agent".into())
+            .or_default()
+            .summary_provider = zeroclaw_config::providers::ModelProviderRef::new("openai.summary");
+        let model = &mut config
+            .providers
+            .models
+            .openai
+            .entry("summary".into())
+            .or_default()
+            .base;
+        model.model = Some("recap-model".into());
+        model.uri = Some(server.uri());
+        model.api_key = Some("fixture-key".into());
+        model.wire_api = Some(WireApi::ChatCompletions);
+        let history = dir.path().join("history");
+        std::fs::create_dir_all(&history).unwrap();
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(zeroclaw_infra::session_store::SessionStore::new(&history).unwrap());
+        backend
+            .append(
+                "history",
+                &zeroclaw_api::model_provider::ChatMessage::user("ordinary chat"),
+            )
+            .unwrap();
+        let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        let cancel = CancellationToken::new();
+        let (revision, worker) = crate::orchestrator::spawn_recap_worker_fixture(
+            channel.clone(),
+            config,
+            backend.clone(),
+            channel.take_auto_summary_receiver().unwrap(),
+            cancel.clone(),
+        );
+        channel
+            .set_auto_summary(Some(AutoSummaryRoute {
+                provider_ref: "openai.summary".into(),
+                model: "recap-model".into(),
+                consent_nonce: "fixture".into(),
+                revision,
+                current: Arc::new(|| true),
+                codex_account: None,
+            }))
+            .await
+            .unwrap();
+        for (id, unique, verdict) in [
+            (7, -9, SubmissionOutcome::Delivered),
+            (8, -10, SubmissionOutcome::Rejected),
+        ] {
+            let (call, capture) =
+                recap_call(&channel, epoch, id, unique, &format!("recap-{id}")).await;
+            channel.stop_native_call(call).await.unwrap();
+            capture.finish();
+            channel.confirm_native_call_terminal(call).await.unwrap();
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+            assert_eq!(claim.chat_id(), 42);
+            assert_eq!(claim.text(), "Delivered call recap");
+            channel.validate_native_claim(epoch, &claim).await.unwrap();
+            claim.begin_native_handoff().unwrap();
+            channel
+                .complete_native_claim(epoch, claim, verdict)
+                .await
+                .unwrap();
+        }
+        // The same worker cannot append the rejected result, retry or
+        // synthesize a user turn. Drain the real generation before reading.
+        cancel.cancel();
+        tokio::time::timeout(COMMAND_TIMEOUT, worker)
+            .await
+            .unwrap()
+            .unwrap();
+        let turns = backend.load("history");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(
+            (&*turns[0].role, &*turns[0].content),
+            ("user", "ordinary chat")
+        );
+        assert_eq!(
+            (&*turns[1].role, &*turns[1].content),
+            ("assistant", "Delivered call recap")
+        );
+        assert!(outbound.try_recv().is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        channel.close().await.unwrap();
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn automatic_recap_rechecks_protected_proof_before_native_handoff() {
+        let dir = private_test_dir();
+        let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        let proof = Arc::new(AtomicBool::new(true));
+        channel
+            .set_auto_summary(Some(recap_route(proof.clone())))
+            .await
+            .unwrap();
+        let mut completed = channel.take_auto_summary_receiver().unwrap();
+        let (id, capture) = recap_call(&channel, epoch, 7, -9, "receipt-recap").await;
+        channel.confirm_native_call_terminal(id).await.unwrap();
+        channel.stop_native_call(id).await.unwrap();
+        capture.finish();
+        let recap = tokio::time::timeout(COMMAND_TIMEOUT, completed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut send =
+            Box::pin(channel.send_auto_summary(recap, "not offered after revocation".into()));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+        channel.validate_native_claim(epoch, &claim).await.unwrap();
+        proof.store(false, Ordering::Release);
+        assert!(claim.begin_native_handoff().is_err());
+        assert!(
+            channel
+                .complete_native_claim(epoch, claim, SubmissionOutcome::Rejected)
+                .await
+                .unwrap()
+                != SubmissionOutcome::Delivered
+        );
+        assert!(send.await.is_err());
+        assert!(outbound.try_recv().is_err());
+        let _ = channel.close().await;
     }
 
     #[cfg(feature = "channel-speech-to-speech")]

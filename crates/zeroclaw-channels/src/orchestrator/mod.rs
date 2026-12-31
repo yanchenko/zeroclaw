@@ -17883,6 +17883,175 @@ impl Drop for NativeAccountRegistration {
     }
 }
 
+/// One supervised consumer for the exact native account actor. Calls are
+/// already sealed and claimed by that actor before reaching this queue.
+#[cfg(all(
+    feature = "channel-telegram-account",
+    feature = "channel-speech-to-speech"
+))]
+async fn run_auto_summary(
+    ctx: Arc<ChannelRuntimeContext>,
+    channel: Arc<crate::telegram_account::TelegramAccountChannel>,
+    history_key: String,
+    mut claims: tokio::sync::mpsc::Receiver<
+        crate::speech_to_speech::voice_transcript::AutoSummaryClaim,
+    >,
+    generation: CancellationToken,
+    native: CancellationToken,
+) {
+    use zeroclaw_runtime::agent::voice_summary::{VOICE_SUMMARY_TIMEOUT, summarize};
+    loop {
+        let claim = tokio::select! {
+            biased;
+            () = generation.cancelled() => break,
+            () = native.cancelled() => break,
+            next = claims.recv() => match next { Some(claim) => claim, None => break },
+        };
+        let route = claim.route();
+        let cancellation = claim.cancellation();
+        let (config, revision) = ctx.live_config.snapshot_with_revision();
+        if revision != route.revision || !claim.current() {
+            continue;
+        }
+        let deadline = tokio::time::Instant::from_std(claim.deadline())
+            .min(tokio::time::Instant::now() + VOICE_SUMMARY_TIMEOUT);
+        let admission = {
+            let current = route.current.clone();
+            let cancellation = cancellation.clone();
+            let generation = generation.clone();
+            let native = native.clone();
+            Arc::new(move || {
+                !cancellation.is_cancelled()
+                    && !generation.is_cancelled()
+                    && !native.is_cancelled()
+                    && tokio::time::Instant::now() < deadline
+                    && current()
+            })
+        };
+        let prepare = async {
+            use zeroclaw_providers::auth::exact_auxiliary_account;
+            use zeroclaw_runtime::agent::cost::ProtectedAuxiliaryCall;
+            let (account, ready) = exact_auxiliary_account(&config, &route.provider_ref).await?;
+            anyhow::ensure!(
+                config
+                    .effective_summary_provider(ctx.agent_alias.as_str())
+                    .as_deref()
+                    == Some(route.provider_ref.as_str())
+                    && account == route.codex_account
+                    && ready
+                    && claim.current()
+                    && ctx.live_config.revision() == revision,
+                "Summary Provider or consent changed"
+            );
+            let source = serde_json::to_value(claim.snapshot())?;
+            let text = summarize(
+                &config,
+                ctx.agent_alias.as_str(),
+                ctx.cost_tracking.as_ref().map(|cost| cost.tracker.clone()),
+                &route.provider_ref,
+                &route.model,
+                &source,
+                Some(ProtectedAuxiliaryCall {
+                    codex_account: route.codex_account.as_ref(),
+                    current: admission,
+                }),
+            )
+            .await?;
+            drop(source);
+            anyhow::ensure!(
+                exact_auxiliary_account(&config, &route.provider_ref)
+                    .await?
+                    .0
+                    == route.codex_account,
+                "Summary Provider changed"
+            );
+            Ok::<String, anyhow::Error>(text)
+        };
+        let result = tokio::select! {
+            biased;
+            () = generation.cancelled() => break,
+            () = native.cancelled() => break,
+            () = cancellation.cancelled() => continue,
+            _ = ctx.live_config.changed_since(revision) => continue,
+            () = tokio::time::sleep_until(deadline) => continue,
+            result = prepare => result,
+        };
+        let Ok(mut text) = result else {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                "Telegram call summary generation unavailable"
+            );
+            continue;
+        };
+        if !claim.current()
+            || generation.is_cancelled()
+            || native.is_cancelled()
+            || ctx.live_config.revision() != revision
+        {
+            continue;
+        }
+        // Telegram permits 4096 UTF-16 units in a single text message. Keep
+        // this a single evidenced delivery, not a multipart retry sequence.
+        let mut units = 0;
+        let end = text.char_indices().find_map(|(offset, ch)| {
+            units += ch.len_utf16();
+            (units > 4095).then_some(offset)
+        });
+        if let Some(end) = end {
+            text.truncate(end);
+            text.push('…');
+        }
+        // The native actor owns the last pre-handoff permission check and
+        // terminal delivery receipt. Never append on rejection or unknown.
+        if let Ok(delivered) = channel.send_auto_summary(claim, text).await {
+            if append_bound_exchange(&ctx, &history_key, &[ChatMessage::assistant(&delivered)])
+                .is_err()
+            {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    "Delivered Telegram call summary could not be persisted"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "channel-telegram-account",
+    feature = "channel-speech-to-speech"
+))]
+pub(crate) fn spawn_recap_worker_fixture(
+    channel: Arc<crate::telegram_account::TelegramAccountChannel>,
+    config: Config,
+    backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend>,
+    claims: tokio::sync::mpsc::Receiver<
+        crate::speech_to_speech::voice_transcript::AutoSummaryClaim,
+    >,
+    cancel: CancellationToken,
+) -> (
+    zeroclaw_config::live::ConfigRevision,
+    tokio::task::JoinHandle<()>,
+) {
+    let mut ctx = test_channel_ctx_with_backend(backend);
+    let inner = Arc::get_mut(&mut ctx).unwrap();
+    inner.agent_alias = Arc::new("agent".into());
+    inner.prompt_config = Arc::new(config.clone());
+    inner.live_config = zeroclaw_config::live::LiveConfig::new(config).handle();
+    let revision = inner.live_config.revision();
+    let worker = tokio::spawn(run_auto_summary(
+        ctx,
+        channel,
+        "history".into(),
+        claims,
+        cancel.clone(),
+        cancel,
+    ));
+    (revision, worker)
+}
+
 /// Fold constructed channel plugins into the configured-channel set.
 ///
 /// Plugin channels join the ordinary set rather than getting a lifecycle of
@@ -22163,6 +22332,29 @@ async fn start_channels_with_registration(
         })
         .collect();
 
+    #[cfg(all(
+        feature = "channel-telegram-account",
+        feature = "channel-speech-to-speech"
+    ))]
+    let auto_summary = if let Some((registration, native_cancel)) = native_account.as_ref()
+        && registration.has_voice_route()
+    {
+        let ctx = agent_ctxs
+            .get(&registration.agent)
+            .ok_or_else(|| anyhow::Error::msg("native account owner agent absent"))?;
+        let history = runtime_conversation_history_key(ctx, &registration.projection);
+        let claims = registration.channel.take_auto_summary_receiver()?;
+        Some((
+            ctx.clone(),
+            registration.channel.clone(),
+            history,
+            claims,
+            native_cancel.clone(),
+        ))
+    } else {
+        None
+    };
+
     let router = AgentRouter::multi(
         agent_ctxs,
         owner_by_channel_key,
@@ -22228,6 +22420,25 @@ async fn start_channels_with_registration(
         .collect();
     drop(tx);
     drop(publication_guard);
+    #[cfg(all(
+        feature = "channel-telegram-account",
+        feature = "channel-speech-to-speech"
+    ))]
+    let summary_cancel = cancel.child_token();
+    #[cfg(all(
+        feature = "channel-telegram-account",
+        feature = "channel-speech-to-speech"
+    ))]
+    let summary_handle = auto_summary.map(|(ctx, channel, history, claims, native)| {
+        tokio::spawn(run_auto_summary(
+            ctx,
+            channel,
+            history,
+            claims,
+            summary_cancel.clone(),
+            native,
+        ))
+    });
     zeroclaw_runtime::health::mark_component_ok("channels");
     println!("  Listening for messages... (Ctrl+C to stop)");
     println!();
@@ -22247,8 +22458,20 @@ async fn start_channels_with_registration(
     )
     .await;
 
+    #[cfg(all(
+        feature = "channel-telegram-account",
+        feature = "channel-speech-to-speech"
+    ))]
+    summary_cancel.cancel();
     for h in listener_handles {
         let _ = h.await;
+    }
+    #[cfg(all(
+        feature = "channel-telegram-account",
+        feature = "channel-speech-to-speech"
+    ))]
+    if let Some(handle) = summary_handle {
+        let _ = handle.await;
     }
     drop(cron_channel_registry_lease);
     drop(conversation_owner_leases);

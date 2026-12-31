@@ -25,6 +25,7 @@ pub mod tool_execution;
 pub mod tool_receipts;
 #[doc(hidden)]
 pub mod turn;
+pub mod voice_summary;
 
 pub use turn::context::TurnMeta;
 pub use turn::{

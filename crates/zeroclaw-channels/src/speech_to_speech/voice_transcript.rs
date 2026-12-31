@@ -74,10 +74,32 @@ pub struct VoiceTranscriptStatus {
 }
 
 struct CaptureKey {
-    enabled: Arc<CancellationToken>,
+    viewer: Option<Arc<CancellationToken>>,
+    #[cfg(feature = "channel-telegram-account")]
+    auto: Option<Arc<AutoSummaryGrant>>,
     call_stop: CancellationToken,
     ready: AtomicBool,
+    graceful_end: AtomicBool,
     gap: AtomicBool,
+}
+impl CaptureKey {
+    fn viewer_current(&self) -> bool {
+        self.viewer.as_ref().is_some_and(|key| !key.is_cancelled())
+    }
+    fn capture_current(&self) -> bool {
+        self.viewer_current() || {
+            #[cfg(feature = "channel-telegram-account")]
+            {
+                self.auto
+                    .as_ref()
+                    .is_some_and(|grant| !grant.stop.is_cancelled())
+            }
+            #[cfg(not(feature = "channel-telegram-account"))]
+            {
+                false
+            }
+        }
+    }
 }
 
 struct ActiveCapture {
@@ -228,11 +250,86 @@ impl Drop for VoiceSummaryClaim {
     }
 }
 
+/// Trusted account controller installs one exact, separately consented recap route.
+/// The callback checks the protected positive marker, provider selection and
+/// live configuration revision without granting access to credentials here.
+#[cfg(feature = "channel-telegram-account")]
+#[derive(Clone)]
+pub struct AutoSummaryRoute {
+    pub provider_ref: String,
+    pub model: String,
+    pub consent_nonce: String,
+    pub revision: zeroclaw_config::live::ConfigRevision,
+    pub current: Arc<dyn Fn() -> bool + Send + Sync>,
+    // The accounted helper pins the exact selected Codex account, if applicable.
+    pub codex_account: Option<zeroclaw_providers::auth::ExactCodexAccount>,
+}
+#[cfg(feature = "channel-telegram-account")]
+pub(crate) struct AutoSummaryGrant {
+    route: AutoSummaryRoute,
+    stop: CancellationToken,
+}
+#[cfg(feature = "channel-telegram-account")]
+impl AutoSummaryGrant {
+    pub(crate) fn current(&self) -> bool {
+        !self.stop.is_cancelled() && (self.route.current)() && !self.stop.is_cancelled()
+    }
+}
+
+/// Move-only completion, independent of the viewer's mutable latest call.
+#[cfg(feature = "channel-telegram-account")]
+pub struct AutoSummaryClaim {
+    snapshot: VoiceTranscriptSnapshot,
+    grant: Arc<AutoSummaryGrant>,
+    cancel: CancellationToken,
+    deadline: Instant,
+    done: Arc<AtomicBool>,
+}
+#[cfg(feature = "channel-telegram-account")]
+impl AutoSummaryClaim {
+    pub fn snapshot(&self) -> &VoiceTranscriptSnapshot {
+        &self.snapshot
+    }
+    pub fn route(&self) -> &AutoSummaryRoute {
+        &self.grant.route
+    }
+    pub fn cancellation(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+    pub fn current(&self) -> bool {
+        !self.cancel.is_cancelled() && Instant::now() < self.deadline && self.grant.current()
+    }
+    pub(crate) fn grant(&self) -> Arc<AutoSummaryGrant> {
+        self.grant.clone()
+    }
+}
+#[cfg(feature = "channel-telegram-account")]
+impl Drop for AutoSummaryClaim {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.done.store(true, Ordering::Release);
+    }
+}
+#[cfg(feature = "channel-telegram-account")]
+struct PendingAutoSummary {
+    call: crate::telegram_owner_gate::CallToken,
+    key: Arc<CaptureKey>,
+    terminal: bool,
+    sealed: Option<(Instant, VoiceTranscriptSnapshot)>,
+}
+
 #[derive(Default)]
 struct SlotState {
     enabled: Option<Arc<CancellationToken>>,
     active: Option<ActiveCapture>,
     last: Option<RetainedTranscript>,
+    #[cfg(feature = "channel-telegram-account")]
+    auto: Option<Arc<AutoSummaryGrant>>,
+    #[cfg(feature = "channel-telegram-account")]
+    pending_auto: Option<PendingAutoSummary>,
 }
 
 /// The existing exact native actor owns this slot and all opt-in transitions.
@@ -240,14 +337,24 @@ struct SlotState {
 pub(crate) struct TranscriptSlot {
     stop: CancellationToken,
     state: Mutex<SlotState>,
+    #[cfg(feature = "channel-telegram-account")]
+    recap_tx: tokio::sync::mpsc::Sender<AutoSummaryClaim>,
+    #[cfg(feature = "channel-telegram-account")]
+    recap_rx: Mutex<Option<tokio::sync::mpsc::Receiver<AutoSummaryClaim>>>,
 }
 
 impl TranscriptSlot {
     #[cfg(any(test, feature = "channel-telegram-account"))]
     pub(crate) fn new(stop: CancellationToken) -> Arc<Self> {
+        #[cfg(feature = "channel-telegram-account")]
+        let (recap_tx, recap_rx) = tokio::sync::mpsc::channel(2);
         Arc::new(Self {
             stop,
             state: Mutex::new(SlotState::default()),
+            #[cfg(feature = "channel-telegram-account")]
+            recap_tx,
+            #[cfg(feature = "channel-telegram-account")]
+            recap_rx: Mutex::new(Some(recap_rx)),
         })
     }
 
@@ -256,7 +363,218 @@ impl TranscriptSlot {
         if enabled {
             self.enable_request(CancellationToken::new());
         } else if let Ok(mut state) = self.state.lock() {
+            if let Some(viewer) = state.enabled.take() {
+                viewer.cancel();
+            }
+            state.last = None;
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|capture| !capture.key.capture_current())
+            {
+                state.active = None;
+            }
+        }
+    }
+
+    #[cfg(feature = "channel-telegram-account")]
+    pub(crate) fn clear_all(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(viewer) = state.enabled.take() {
+                viewer.cancel();
+            }
+            if let Some(auto) = state.auto.take() {
+                auto.stop.cancel();
+            }
             *state = SlotState::default();
+        }
+    }
+
+    #[cfg(feature = "channel-telegram-account")]
+    pub(crate) fn set_auto_summary(
+        &self,
+        route: Option<AutoSummaryRoute>,
+        request: CancellationToken,
+    ) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if let Some(route) = route.as_ref() {
+            if self.stop.is_cancelled() || request.is_cancelled() || !(route.current)() {
+                return false;
+            }
+            if state.auto.as_ref().is_some_and(|old| {
+                !old.stop.is_cancelled()
+                    && old.route.provider_ref == route.provider_ref
+                    && old.route.model == route.model
+                    && old.route.consent_nonce == route.consent_nonce
+                    && old.route.revision == route.revision
+                    && old.route.codex_account == route.codex_account
+            }) {
+                return true;
+            }
+        }
+        if let Some(old) = state.auto.take() {
+            old.stop.cancel();
+        }
+        state.pending_auto = None;
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|capture| !capture.key.capture_current())
+        {
+            state.active = None;
+        }
+        state.auto = route.map(|route| {
+            Arc::new(AutoSummaryGrant {
+                route,
+                stop: request.child_token(),
+            })
+        });
+        true
+    }
+
+    #[cfg(feature = "channel-telegram-account")]
+    pub(crate) fn auto_summary_current(&self, grant: &Arc<AutoSummaryGrant>) -> bool {
+        grant.current()
+            && self.state.lock().is_ok_and(|state| {
+                state
+                    .auto
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, grant))
+            })
+    }
+
+    #[cfg(feature = "channel-telegram-account")]
+    pub(crate) fn take_auto_summary_receiver(
+        &self,
+    ) -> Option<tokio::sync::mpsc::Receiver<AutoSummaryClaim>> {
+        self.recap_rx.lock().ok()?.take()
+    }
+
+    /// True only after the specific provider's acknowledged intentional end,
+    /// not merely after a media stop, driver error or cancellation.
+    #[cfg(feature = "channel-telegram-account")]
+    pub(crate) fn provider_ended(&self, call: crate::telegram_owner_gate::CallToken) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state.pending_auto.as_ref().is_some_and(|pending| {
+                pending.call == call
+                    && pending.key.graceful_end.load(Ordering::Acquire)
+                    && pending
+                        .key
+                        .auto
+                        .as_ref()
+                        .is_some_and(|grant| grant.current())
+            })
+        })
+    }
+
+    #[cfg(feature = "channel-telegram-account")]
+    pub(crate) fn confirm_terminal(&self, call: crate::telegram_owner_gate::CallToken) {
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(pending) = state.pending_auto.as_mut().filter(|p| p.call == call) {
+                pending.terminal = true;
+                self.dispatch_auto(&mut state);
+            }
+        }
+    }
+
+    #[cfg(feature = "channel-telegram-account")]
+    pub(crate) fn abort_auto_summary(&self, call: crate::telegram_owner_gate::CallToken) {
+        if let Ok(mut state) = self.state.lock()
+            && state.pending_auto.as_ref().is_some_and(|p| p.call == call)
+        {
+            state.pending_auto = None;
+        }
+    }
+
+    #[cfg(feature = "channel-telegram-account")]
+    fn dispatch_auto(&self, state: &mut SlotState) {
+        if !state
+            .pending_auto
+            .as_ref()
+            .is_some_and(|p| p.terminal && p.sealed.is_some())
+        {
+            return;
+        }
+        let Some(mut pending) = state.pending_auto.take() else {
+            return;
+        };
+        let Some((ended, snapshot)) = pending.sealed.take() else {
+            return;
+        };
+        let Some(grant) = pending
+            .key
+            .auto
+            .as_ref()
+            .filter(|grant| {
+                grant.current()
+                    && state
+                        .auto
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, grant))
+            })
+            .cloned()
+        else {
+            return;
+        };
+        if snapshot.turns.is_empty() || ended.elapsed() >= RETENTION {
+            return;
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        if let Some(last) = state
+            .last
+            .as_mut()
+            .filter(|last| last.snapshot.call_id == snapshot.call_id)
+        {
+            if last.summary.is_some() {
+                return;
+            }
+            last.summary = Some(SummaryState {
+                provider_ref: grant.route.provider_ref.clone(),
+                model: grant.route.model.clone(),
+                done: done.clone(),
+                result: None,
+            });
+        }
+        // A saturated or closed consumer drops the move-only snapshot. No
+        // retry, provider call or raw content is logged on the native path.
+        let cancel = grant.stop.child_token();
+        if self
+            .recap_tx
+            .try_send(AutoSummaryClaim {
+                snapshot,
+                grant,
+                cancel,
+                deadline: ended + RETENTION,
+                done,
+            })
+            .is_err()
+        {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                "Automatic call recap unavailable"
+            );
+        }
+    }
+
+    #[cfg(feature = "channel-telegram-account")]
+    pub(crate) fn complete_auto_summary(&self, claim: &AutoSummaryClaim, text: String) {
+        if !claim.current() {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock()
+            && let Some(last) = state
+                .last
+                .as_mut()
+                .filter(|last| last.snapshot.call_id == claim.snapshot.call_id)
+            && let Some(attempt) = last
+                .summary
+                .as_mut()
+                .filter(|attempt| Arc::ptr_eq(&attempt.done, &claim.done))
+        {
+            attempt.result = Some(text);
         }
     }
 
@@ -267,7 +585,17 @@ impl TranscriptSlot {
                 return;
             }
             if state.enabled.as_ref().is_none_or(|key| key.is_cancelled()) {
-                *state = SlotState::default();
+                if let Some(old) = state.enabled.take() {
+                    old.cancel();
+                }
+                state.last = None;
+                if state
+                    .active
+                    .as_ref()
+                    .is_some_and(|capture| !capture.key.capture_current())
+                {
+                    state.active = None;
+                }
                 state.enabled = Some(Arc::new(request));
             }
         }
@@ -276,23 +604,53 @@ impl TranscriptSlot {
     #[cfg(any(test, feature = "channel-telegram-account"))]
     pub(crate) fn prune_expired(&self) {
         if let Ok(mut state) = self.state.lock() {
-            if self.stop.is_cancelled()
-                || state.enabled.as_ref().is_some_and(|key| key.is_cancelled())
-            {
+            if self.stop.is_cancelled() {
+                #[cfg(feature = "channel-telegram-account")]
+                if let Some(auto) = state.auto.take() {
+                    auto.stop.cancel();
+                }
                 *state = SlotState::default();
-            } else if state
+                return;
+            }
+            if state.enabled.as_ref().is_some_and(|key| key.is_cancelled()) {
+                state.enabled = None;
+                state.last = None;
+            }
+            if state
                 .last
                 .as_ref()
                 .is_some_and(|last| last.ended.elapsed() >= RETENTION)
             {
                 state.last = None;
             }
+            #[cfg(feature = "channel-telegram-account")]
+            if state.pending_auto.as_ref().is_some_and(|p| {
+                p.key.auto.as_ref().is_none_or(|g| g.stop.is_cancelled())
+                    || p.sealed
+                        .as_ref()
+                        .is_some_and(|(ended, _)| ended.elapsed() >= RETENTION)
+                    || (p.key.call_stop.is_cancelled()
+                        && p.sealed.is_none()
+                        && state
+                            .active
+                            .as_ref()
+                            .is_none_or(|a| !Arc::ptr_eq(&a.key, &p.key)))
+            }) {
+                state.pending_auto = None;
+            }
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|capture| !capture.key.capture_current())
+            {
+                state.active = None;
+            }
         }
     }
 
     /// Issued only after the actor checks the current enrolled Voice grant
     /// and the exact native call. Does not allocate or start provider work.
-    #[cfg(any(test, feature = "channel-telegram-account"))]
+    #[cfg(test)]
     pub(crate) fn permit(
         self: &Arc<Self>,
         call_stop: CancellationToken,
@@ -300,18 +658,76 @@ impl TranscriptSlot {
         if self.stop.is_cancelled() || call_stop.is_cancelled() {
             return None;
         }
-        let enabled = self.state.lock().ok()?.enabled.clone()?;
-        if enabled.is_cancelled() {
+        let viewer = self.state.lock().ok()?.enabled.clone()?;
+        if viewer.is_cancelled() {
             return None;
         }
         Some(TranscriptPermit {
             slot: self.clone(),
             key: Arc::new(CaptureKey {
-                enabled,
+                viewer: Some(viewer),
+                #[cfg(feature = "channel-telegram-account")]
+                auto: None,
                 call_stop,
                 ready: AtomicBool::new(false),
+                graceful_end: AtomicBool::new(false),
                 gap: AtomicBool::new(false),
             }),
+        })
+    }
+
+    #[cfg(feature = "channel-telegram-account")]
+    pub(crate) fn permit_for_call(
+        self: &Arc<Self>,
+        call_stop: CancellationToken,
+        call: crate::telegram_owner_gate::CallToken,
+        viewer_allowed: bool,
+        auto_allowed: bool,
+    ) -> Option<TranscriptPermit> {
+        self.prune_expired();
+        if self.stop.is_cancelled() || call_stop.is_cancelled() {
+            return None;
+        }
+        let mut state = self.state.lock().ok()?;
+        if state.active.is_some() {
+            return None;
+        }
+        let viewer = if viewer_allowed {
+            state
+                .enabled
+                .as_ref()
+                .filter(|key| !key.is_cancelled())
+                .cloned()
+        } else {
+            None
+        };
+        let auto = if auto_allowed && state.pending_auto.is_none() {
+            state.auto.as_ref().filter(|grant| grant.current()).cloned()
+        } else {
+            None
+        };
+        if viewer.is_none() && auto.is_none() {
+            return None;
+        }
+        let key = Arc::new(CaptureKey {
+            viewer,
+            auto,
+            call_stop,
+            ready: AtomicBool::new(false),
+            graceful_end: AtomicBool::new(false),
+            gap: AtomicBool::new(false),
+        });
+        if key.auto.is_some() {
+            state.pending_auto = Some(PendingAutoSummary {
+                call,
+                key: key.clone(),
+                terminal: false,
+                sealed: None,
+            });
+        }
+        Some(TranscriptPermit {
+            slot: self.clone(),
+            key,
         })
     }
 
@@ -371,6 +787,15 @@ impl TranscriptSlot {
                 .enabled
                 .as_ref()
                 .is_some_and(|key| !key.is_cancelled())
+        {
+            return None;
+        }
+        #[cfg(feature = "channel-telegram-account")]
+        if state
+            .pending_auto
+            .as_ref()
+            .and_then(|p| p.sealed.as_ref())
+            .is_some_and(|(_, snapshot)| snapshot.call_id == call_id)
         {
             return None;
         }
@@ -501,11 +926,7 @@ impl TranscriptPermit {
             }
             if !self.slot.stop.is_cancelled()
                 && !self.key.call_stop.is_cancelled()
-                && !self.key.enabled.is_cancelled()
-                && state
-                    .enabled
-                    .as_ref()
-                    .is_some_and(|enabled| Arc::ptr_eq(enabled, &self.key.enabled))
+                && self.key.capture_current()
                 && state.active.is_none()
             {
                 state.active = Some(ActiveCapture {
@@ -522,14 +943,30 @@ impl TranscriptPermit {
         }
     }
 
+    /// Provider-specific typed, acknowledged intentional close. A generic
+    /// stream exit never sets this bit; native still requires a real terminal.
+    pub(crate) fn mark_graceful_end(&self) {
+        if self.key.ready.load(Ordering::Acquire)
+            && self.key.capture_current()
+            && !self.key.call_stop.is_cancelled()
+        {
+            self.key.graceful_end.store(true, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn graceful_end_observed(&self) -> bool {
+        self.key.graceful_end.load(Ordering::Acquire)
+    }
+
     pub(crate) fn ready(&self) {
-        if !self.key.call_stop.is_cancelled() && !self.key.enabled.is_cancelled() {
+        if !self.key.call_stop.is_cancelled() && self.key.capture_current() {
             self.key.ready.store(true, Ordering::Release);
         }
     }
 
     pub(crate) fn mark_gap(&self) {
-        if !self.key.call_stop.is_cancelled() && !self.key.enabled.is_cancelled() {
+        if !self.key.call_stop.is_cancelled() && self.key.capture_current() {
             self.key.gap.store(true, Ordering::Release);
         }
     }
@@ -538,7 +975,7 @@ impl TranscriptPermit {
         if !self.key.ready.load(Ordering::Acquire)
             || self.slot.stop.is_cancelled()
             || self.key.call_stop.is_cancelled()
-            || self.key.enabled.is_cancelled()
+            || !self.key.capture_current()
         {
             return;
         }
@@ -549,7 +986,7 @@ impl TranscriptPermit {
             return;
         };
         if !self.key.call_stop.is_cancelled()
-            && !self.key.enabled.is_cancelled()
+            && self.key.capture_current()
             && let Some(active) = state
                 .active
                 .as_mut()
@@ -628,14 +1065,33 @@ impl TranscriptPermit {
             && let Some(active) = state.active.take()
             && self.key.ready.load(Ordering::Acquire)
             && !self.slot.stop.is_cancelled()
-            && !self.key.enabled.is_cancelled()
+            && self.key.capture_current()
         {
-            state.last = Some(RetainedTranscript {
-                ended: Instant::now(),
-                snapshot: active.finish(),
-                cancel: self.slot.stop.child_token(),
-                summary: None,
-            });
+            let ended = Instant::now();
+            let snapshot = active.finish();
+            if self.key.viewer_current()
+                && state
+                    .enabled
+                    .as_ref()
+                    .zip(self.key.viewer.as_ref())
+                    .is_some_and(|(current, captured)| Arc::ptr_eq(current, captured))
+            {
+                state.last = Some(RetainedTranscript {
+                    ended,
+                    snapshot: snapshot.clone(),
+                    cancel: self.slot.stop.child_token(),
+                    summary: None,
+                });
+            }
+            #[cfg(feature = "channel-telegram-account")]
+            if let Some(pending) = state
+                .pending_auto
+                .as_mut()
+                .filter(|pending| Arc::ptr_eq(&pending.key, &self.key))
+            {
+                pending.sealed = Some((ended, snapshot));
+                self.slot.dispatch_auto(&mut state);
+            }
         }
     }
 }

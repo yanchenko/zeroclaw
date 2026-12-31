@@ -1,5 +1,7 @@
 //! The local web onboarding controller, shared by the daemon's gateway and
 //! channel supervisor. Neither HTTP handlers nor agent tools own Native.
+#[cfg(feature = "native-calls")]
+use super::web_vault::{SummaryGrant, clear_summary_grant_marker};
 use super::{
     DiscoveredEnrollment, EnrollmentScope, ExistingSessionParameters, LoginPrompt, LoginPromptKind,
     NativeAccountHost, NativeHostControl, ShutdownStatus, VoiceEngineFactory,
@@ -20,7 +22,9 @@ use std::{
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "native-calls")]
-use zeroclaw_channels::speech_to_speech::voice_transcript::VoiceTranscriptCaptureStatus;
+use zeroclaw_channels::speech_to_speech::voice_transcript::{
+    AutoSummaryRoute, VoiceTranscriptCaptureStatus,
+};
 use zeroclaw_channels::{
     orchestrator::NativeAccountRegistration,
     telegram_account::{AccountEnrollment, NativeConsentTicket, NativeIncomingCallOffer},
@@ -557,6 +561,8 @@ pub struct SetupStatus {
     pub voice_restart_required: bool,
     #[cfg(feature = "native-calls")]
     pub transcript: Option<VoiceTranscriptCaptureStatus>,
+    #[cfg(feature = "native-calls")]
+    pub summary: Option<SummaryConsentStatus>,
 }
 
 // The public dashboard needs an exact opaque generation, including values
@@ -611,6 +617,77 @@ fn voice_summary_route(config: &Config, agent: &str) -> Option<VoiceSummaryRoute
     })
 }
 
+#[cfg(feature = "native-calls")]
+#[derive(Serialize)]
+pub struct SummaryConsentStatus {
+    enabled: bool,
+    available: bool,
+    provider_ref: String,
+    model: String,
+    confirmation: Option<String>,
+}
+
+#[cfg(feature = "native-calls")]
+struct SummaryPresentation {
+    id: String,
+    revision: ConfigRevision,
+    grant: SummaryGrant,
+}
+
+#[cfg(feature = "native-calls")]
+struct SummaryBinding {
+    grant: SummaryGrant,
+    ready: bool,
+    codex_account: Option<zeroclaw_providers::auth::ExactCodexAccount>,
+}
+
+#[cfg(feature = "native-calls")]
+async fn summary_binding(config: &Config, record: &VaultRecord) -> Result<SummaryBinding> {
+    use sha2::{Digest, Sha256};
+    let route = voice_summary_route(config, &record.scope.agent)
+        .ok_or_else(|| anyhow::Error::msg("Telegram Summary Provider unavailable"))?;
+    let entry = config
+        .providers
+        .models
+        .find_exact_auxiliary_model(&route.provider_ref)
+        .ok_or_else(|| anyhow::Error::msg("Telegram Summary Provider unavailable"))?;
+    let (codex_account, ready) =
+        zeroclaw_providers::auth::exact_auxiliary_account(config, &route.provider_ref).await?;
+    // Value serialization gives deterministic ordered object keys. The
+    // credential-bearing input is hashed in memory, never returned or logged.
+    let endpoint = route
+        .provider_ref
+        .split_once('.')
+        .and_then(|(family, alias)| config.providers.models.resolved_endpoint_uri(family, alias));
+    let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&serde_json::to_value((
+        &route.provider_ref,
+        entry,
+        endpoint,
+        &codex_account,
+    ))?)?)
+    .into();
+    Ok(SummaryBinding {
+        grant: SummaryGrant {
+            provider_ref: route.provider_ref,
+            model: route.model,
+            route_digest: digest,
+            chat_nonce: record
+                .grant_nonce
+                .clone()
+                .ok_or_else(|| anyhow::Error::msg("Telegram Chat grant absent"))?,
+            voice_nonce: record
+                .voice_grant
+                .as_ref()
+                .ok_or_else(|| anyhow::Error::msg("Telegram Voice grant absent"))?
+                .nonce
+                .clone(),
+            nonce: String::new(),
+        },
+        codex_account,
+        ready,
+    })
+}
+
 /// Exact one-shot actor custody passed only to the paired local gateway.
 pub struct PreparedVoiceSummary {
     pub agent_alias: String,
@@ -651,6 +728,10 @@ struct Active {
     voice_allowed: bool,
     installed_voice_grant: Option<VoiceGrant>,
     voice_presentation: Option<VoicePresentation>,
+    #[cfg(feature = "native-calls")]
+    summary_presentation: Option<SummaryPresentation>,
+    #[cfg(feature = "native-calls")]
+    installed_summary: Option<(SummaryGrant, ConfigRevision)>,
     voice_offer: Option<(String, NativeIncomingCallOffer)>,
     operator_revision: Option<zeroclaw_config::live::ConfigRevision>,
     voice_verified_revision: watch::Sender<Option<ConfigRevision>>,
@@ -853,6 +934,8 @@ impl WebAccountController {
                 voice_restart_required: false,
                 #[cfg(feature = "native-calls")]
                 transcript: None,
+                #[cfg(feature = "native-calls")]
+                summary: None,
             };
         }
         if let Some(active) = state.active.as_mut() {
@@ -935,6 +1018,10 @@ impl WebAccountController {
                     result.transcript = active.control.voice_transcript_capture_status().await.ok();
                     if active.generation.is_cancelled() || live.revision() != revision {
                         result.transcript = None;
+                    }
+                    if result.chat_allowed {
+                        result.summary =
+                            Self::summary_status(active, config, live, revision, true).await;
                     }
                 }
                 if !active.voice_allowed
@@ -1186,6 +1273,7 @@ impl WebAccountController {
                         chat_allowed: false,
                         grant_nonce: None,
                         voice_grant: None,
+                        summary_grant: None,
                     });
                     draft.candidate = Some(candidate);
                     state.phase = "confirm_owner";
@@ -1343,6 +1431,7 @@ impl WebAccountController {
         }
         clear_voice_grant_marker(&record.scope.state_directory)?;
         record.voice_grant = None;
+        record.summary_grant = None;
         if allow_chat {
             vault.remember(record)?;
         } else {
@@ -1379,6 +1468,7 @@ impl WebAccountController {
             record.chat_allowed = false;
             record.grant_nonce = None;
             record.voice_grant = None;
+            record.summary_grant = None;
         }
         if usable {
             state.phase = "confirm_owner";
@@ -1522,6 +1612,10 @@ impl WebAccountController {
             voice_allowed: false,
             installed_voice_grant: None,
             voice_presentation: None,
+            #[cfg(feature = "native-calls")]
+            summary_presentation: None,
+            #[cfg(feature = "native-calls")]
+            installed_summary: None,
             voice_offer: None,
             operator_revision: None,
             voice_verified_revision: watch::channel(None).0,
@@ -1816,6 +1910,288 @@ impl WebAccountController {
     }
 
     #[cfg(feature = "native-calls")]
+    async fn retire_summary(active: &mut Active) -> Result<()> {
+        active.summary_presentation = None;
+        if active.installed_summary.take().is_some() {
+            active.control.set_auto_summary(None).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "native-calls")]
+    fn revoke_summary(active: &Active, vault: &Vault) -> Result<()> {
+        let marker = clear_summary_grant_marker(&active.scope.state_directory);
+        let record = vault.revoke_summary_record(&active.scope);
+        ensure!(
+            marker.is_ok() || record.is_ok(),
+            "Telegram durable summary revocation outcome unknown"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "native-calls")]
+    async fn install_summary(
+        active: &mut Active,
+        live: &LiveConfigHandle,
+        revision: ConfigRevision,
+        grant: SummaryGrant,
+        codex_account: Option<zeroclaw_providers::auth::ExactCodexAccount>,
+    ) -> Result<()> {
+        ensure!(
+            live.revision() == revision && !active.generation.is_cancelled(),
+            "Telegram summary scope changed"
+        );
+        if active
+            .installed_summary
+            .as_ref()
+            .is_some_and(|(old, old_revision)| old == &grant && *old_revision == revision)
+        {
+            return Ok(());
+        }
+        let current = {
+            let live = live.clone();
+            let scope = active.scope.clone();
+            let root = active.config_dir.clone();
+            let generation = active.generation.clone();
+            let voice = active.voice_verified_revision.subscribe();
+            let proof = grant.clone();
+            Arc::new(move || {
+                let verified = || *voice.borrow() == Some(revision) && voice.has_changed().is_ok();
+                !generation.is_cancelled()
+                    && live.revision() == revision
+                    && verified()
+                    && Vault::open(&root, &scope.state_directory, &scope.alias)
+                        .is_ok_and(|vault| vault.summary_markers_match(&proof))
+                    && live.revision() == revision
+                    && verified()
+                    && !generation.is_cancelled()
+            })
+        };
+        active
+            .control
+            .set_auto_summary(Some(AutoSummaryRoute {
+                provider_ref: grant.provider_ref.clone(),
+                model: grant.model.clone(),
+                consent_nonce: grant.nonce.clone(),
+                revision,
+                current,
+                codex_account,
+            }))
+            .await?;
+        active.installed_summary = Some((grant, revision));
+        Ok(())
+    }
+
+    /// Reconcile only the existing protected opt-in. A poll may restore an
+    /// exact remembered grant, but cannot create one.
+    #[cfg(feature = "native-calls")]
+    async fn summary_status(
+        active: &mut Active,
+        config: &Config,
+        live: &LiveConfigHandle,
+        revision: ConfigRevision,
+        present: bool,
+    ) -> Option<SummaryConsentStatus> {
+        if active.generation.is_cancelled() || live.revision() != revision {
+            return None;
+        }
+        let vault = Vault::open(
+            &active.config_dir,
+            &active.scope.state_directory,
+            &active.scope.alias,
+        )
+        .ok()?;
+        let record = vault.read().ok()?;
+        if record.scope != active.scope
+            || !active.chat_allowed
+            || !active.voice_allowed
+            || !vault.remembered(&record)
+            || vault.remembered_voice(&record).as_ref() != active.installed_voice_grant.as_ref()
+        {
+            let _ = Self::retire_summary(active).await;
+            return None;
+        }
+        let remembered = vault.remembered_summary(&record);
+        if remembered.is_none() && !present {
+            if active.installed_summary.is_some() {
+                let _ = Self::retire_summary(active).await;
+            }
+            return None;
+        }
+        let binding = summary_binding(config, &record).await.ok();
+        if live.revision() != revision || active.generation.is_cancelled() {
+            return None;
+        }
+        if let Some(grant) = remembered {
+            let matches = binding.as_ref().is_some_and(|b| {
+                let mut expected = b.grant.clone();
+                expected.nonce.clone_from(&grant.nonce);
+                expected == grant
+            });
+            if matches {
+                let binding = binding.as_ref()?;
+                if !binding.ready {
+                    // Expiry suspends processing, not the exact durable opt-in.
+                    let _ = Self::retire_summary(active).await;
+                    return Some(SummaryConsentStatus {
+                        enabled: true,
+                        available: false,
+                        provider_ref: grant.provider_ref,
+                        model: grant.model,
+                        confirmation: None,
+                    });
+                }
+                if Self::install_summary(
+                    active,
+                    live,
+                    revision,
+                    grant.clone(),
+                    binding.codex_account.clone(),
+                )
+                .await
+                .is_ok()
+                {
+                    active.summary_presentation = None;
+                    return Some(SummaryConsentStatus {
+                        enabled: true,
+                        available: true,
+                        provider_ref: grant.provider_ref,
+                        model: grant.model,
+                        confirmation: None,
+                    });
+                }
+                return None;
+            }
+            // Do not transfer consent to another current provider or restore
+            // a changed provider later by merely selecting the old name.
+            let _ = Self::retire_summary(active).await;
+            if Self::revoke_summary(active, &vault).is_err() {
+                return None;
+            }
+        } else if active.installed_summary.is_some() {
+            let _ = Self::retire_summary(active).await;
+        }
+        let binding = binding?;
+        if !present {
+            return None;
+        }
+        if !binding.ready {
+            active.summary_presentation = None;
+            return Some(SummaryConsentStatus {
+                enabled: false,
+                available: false,
+                provider_ref: binding.grant.provider_ref,
+                model: binding.grant.model,
+                confirmation: None,
+            });
+        }
+        if !active
+            .summary_presentation
+            .as_ref()
+            .is_some_and(|p| p.revision == revision && p.grant == binding.grant)
+        {
+            active.summary_presentation = Some(SummaryPresentation {
+                id: nonce().ok()?,
+                revision,
+                grant: binding.grant.clone(),
+            });
+        }
+        Some(SummaryConsentStatus {
+            enabled: false,
+            available: true,
+            provider_ref: binding.grant.provider_ref,
+            model: binding.grant.model,
+            confirmation: active.summary_presentation.as_ref().map(|p| p.id.clone()),
+        })
+    }
+
+    #[cfg(feature = "native-calls")]
+    pub async fn set_summary_consent(
+        &self,
+        live: &LiveConfigHandle,
+        operator: &str,
+        account_generation: &str,
+        allow: bool,
+        confirmation: Option<&str>,
+    ) -> Result<()> {
+        let mut state = self.0.lock().await;
+        let active = state
+            .active
+            .as_mut()
+            .filter(|active| {
+                active.scope.operator == operator
+                    && active.scope.account_generation.to_string() == account_generation
+            })
+            .ok_or_else(|| anyhow::Error::msg("Telegram summary scope changed"))?;
+        let vault = Vault::open(
+            &active.config_dir,
+            &active.scope.state_directory,
+            &active.scope.alias,
+        )?;
+        if !allow {
+            let retired = Self::retire_summary(active).await;
+            let revoked = Self::revoke_summary(active, &vault);
+            if retired.is_err() && revoked.is_err() {
+                active.control.stop();
+            }
+            return revoked.and(retired);
+        }
+        let (config, revision) = live.snapshot_with_revision();
+        Self::check_current_voice(active, &config).await?;
+        ensure!(
+            active.chat_allowed && live.revision() == revision,
+            "Telegram Chat grant absent"
+        );
+        let mut record = vault.read()?;
+        ensure!(
+            record.scope == active.scope
+                && vault.remembered(&record)
+                && vault.remembered_voice(&record).as_ref()
+                    == active.installed_voice_grant.as_ref(),
+            "Telegram summary parent grants changed"
+        );
+        let binding = summary_binding(&config, &record).await?;
+        ensure!(binding.ready, "Telegram Summary Provider sign-in required");
+        let presentation = active
+            .summary_presentation
+            .take()
+            .filter(|p| {
+                Some(p.id.as_str()) == confirmation
+                    && p.revision == revision
+                    && p.grant == binding.grant
+            })
+            .ok_or_else(|| anyhow::Error::msg("Telegram summary confirmation stale"))?;
+        ensure!(
+            live.revision() == revision && !active.generation.is_cancelled(),
+            "Telegram summary configuration changed"
+        );
+        vault.remember_summary(&mut record, presentation.grant)?;
+        let grant = record
+            .summary_grant
+            .clone()
+            .ok_or_else(|| anyhow::Error::msg("Telegram summary grant absent"))?;
+        if let Err(error) =
+            Self::install_summary(active, live, revision, grant, binding.codex_account).await
+        {
+            let _ = Self::revoke_summary(active, &vault);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "native-calls"))]
+    pub async fn set_summary_consent(
+        &self,
+        _live: &LiveConfigHandle,
+        _operator: &str,
+        _account_generation: &str,
+        _allow: bool,
+        _confirmation: Option<&str>,
+    ) -> Result<()> {
+        anyhow::bail!("native Voice unavailable")
+    }
+
+    #[cfg(feature = "native-calls")]
     pub async fn set_voice_transcript(
         &self,
         config: &Config,
@@ -2079,8 +2455,10 @@ impl WebAccountController {
         };
         let verified = active.voice_verified_revision.clone();
         let verified_revision = active.voice_allowed.then_some(revision);
-        state.phase = phase;
         verified.send_replace(verified_revision);
+        #[cfg(feature = "native-calls")]
+        let _ = Self::summary_status(active, &config, live, revision, false).await;
+        state.phase = phase;
         Ok(())
     }
 
@@ -2161,17 +2539,26 @@ impl WebAccountController {
                 && live.revision() == revision)
                 .then_some(revision),
         );
+        #[cfg(feature = "native-calls")]
+        let mut summary_needs_sync = active.installed_summary.is_some();
         if active.chat_allowed {
-            let current = Vault::open(
+            let (current, _has_summary_record) = Vault::open(
                 &active.config_dir,
                 &active.scope.state_directory,
                 &active.scope.alias,
             )
             .and_then(|vault| {
                 let record = vault.read()?;
-                Ok(record.scope == active.scope && vault.remembered(&record))
+                Ok((
+                    record.scope == active.scope && vault.remembered(&record),
+                    record.scope == active.scope && record.summary_grant.is_some(),
+                ))
             })
-            .unwrap_or(false);
+            .unwrap_or((false, false));
+            #[cfg(feature = "native-calls")]
+            {
+                summary_needs_sync |= _has_summary_record;
+            }
             if !current || !active.control.identity_available().await {
                 if current && active.retire_cancelled_generation() {
                     state.phase = "restart_required";
@@ -2192,6 +2579,10 @@ impl WebAccountController {
                 }
                 state.phase = "needs_consent";
             }
+        }
+        #[cfg(feature = "native-calls")]
+        if summary_needs_sync && let Some(active) = state.active.as_mut() {
+            let _ = Self::summary_status(active, &config, live, revision, false).await;
         }
         true
     }
@@ -2266,6 +2657,8 @@ fn empty_status(phase: &'static str) -> SetupStatus {
         voice_restart_required: false,
         #[cfg(feature = "native-calls")]
         transcript: None,
+        #[cfg(feature = "native-calls")]
+        summary: None,
     }
 }
 
@@ -2813,6 +3206,104 @@ mod tests {
                 .await
                 .is_err()
         );
+        // Summary Provider is independent of the text agent and viewer.
+        let mut recap_config = config.clone();
+        recap_config
+            .agents
+            .get_mut("agent")
+            .unwrap()
+            .summary_provider = zeroclaw_config::providers::ModelProviderRef::new("openai.recap");
+        let recap = &mut recap_config
+            .providers
+            .models
+            .openai
+            .entry("recap".into())
+            .or_default()
+            .base;
+        recap.requires_openai_auth = true;
+        recap.model = Some("recap-model".into());
+        live.publish(live.next_revision().unwrap(), recap_config.clone())
+            .unwrap();
+        let config = recap_config;
+        let generation_id = scope.account_generation.to_string();
+        let presented = fresh
+            .status(&live.handle(), "shared-operator")
+            .await
+            .summary
+            .unwrap();
+        assert!(!presented.enabled);
+        assert_eq!(presented.provider_ref, "openai.recap");
+        // The production monitor runs between rendering the button and clicking
+        // it; the ungranted presentation must remain usable.
+        assert!(fresh.operator_current(&live.handle()).await);
+        fresh
+            .set_summary_consent(
+                &live.handle(),
+                "shared-operator",
+                &generation_id,
+                true,
+                presented.confirmation.as_deref(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            fresh
+                .status(&live.handle(), "shared-operator")
+                .await
+                .summary
+                .unwrap()
+                .enabled
+        );
+        assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
+        // The same profile/account can temporarily expire without changing
+        // durable opt-in or exposing new captured text to a provider.
+        let expired_claim = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&serde_json::json!({
+                "chatgpt_account_id": "account-a", "exp": 946684800_u64
+            }))
+            .unwrap(),
+        );
+        let expired: TokenSet = serde_json::from_value(serde_json::json!({
+            "access_token": format!("fixture.{expired_claim}.fixture"),
+            "expires_at": "2000-01-01T00:00:00Z", "token_type": "Bearer"
+        }))
+        .unwrap();
+        auth.store_openai_tokens("fixture", expired, Some("account-a".into()), false)
+            .await
+            .unwrap();
+        let suspended = fresh
+            .status(&live.handle(), "shared-operator")
+            .await
+            .summary
+            .unwrap();
+        assert!(suspended.enabled && !suspended.available);
+        assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
+        store("account-a").await;
+        assert!(fresh.operator_current(&live.handle()).await);
+        let restored = fresh
+            .status(&live.handle(), "shared-operator")
+            .await
+            .summary
+            .unwrap();
+        assert!(restored.enabled && restored.available);
+        fresh
+            .set_summary_consent(
+                &live.handle(),
+                "shared-operator",
+                &generation_id,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(vault.remembered_summary(&vault.read().unwrap()).is_none());
+        assert_eq!(
+            fresh
+                .voice_transcript(&config, "shared-operator")
+                .await
+                .unwrap()["enabled"],
+            true
+        );
         let transport = super::super::voice_call::VoiceTransport::new(factory);
         assert!(transport.managed_answer_current());
         // Same selected alias, changed profile: a status refresh validates scope
@@ -3080,6 +3571,19 @@ mod tests {
             let transport = super::super::voice_call::VoiceTransport::new(factory);
             assert!(transport.managed_answer_current());
             if shutdown {
+                let presented = status.summary.unwrap();
+                assert!(!presented.enabled);
+                fresh
+                    .set_summary_consent(
+                        &live.handle(),
+                        "shared-operator",
+                        &generation_id,
+                        true,
+                        presented.confirmation.as_deref(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
                 // Exercise the monitor's identity-only post-await revoke seam
                 // while the actual parent generation is now cancelled.
                 generation.cancel();
@@ -3097,8 +3601,40 @@ mod tests {
                 assert!(!fresh.operator_current(&live.handle()).await);
                 assert!(vault.remembered_voice(&vault.read().unwrap()).is_some());
                 assert!(vault.remembered(&vault.read().unwrap()));
+                assert!(vault.remembered_summary(&vault.read().unwrap()).is_some());
             } else {
+                // A normal restart restores durable recap, but a new
+                // ungranted presentation cannot authorize a lost identity.
+                assert!(status.summary.unwrap().enabled);
+                fresh
+                    .set_summary_consent(
+                        &live.handle(),
+                        "shared-operator",
+                        &generation_id,
+                        false,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let presentation = fresh
+                    .status(&live.handle(), "shared-operator")
+                    .await
+                    .summary
+                    .unwrap();
                 channel.begin_authorization().await.unwrap();
+                assert!(
+                    fresh
+                        .set_summary_consent(
+                            &live.handle(),
+                            "shared-operator",
+                            &generation_id,
+                            true,
+                            presentation.confirmation.as_deref(),
+                        )
+                        .await
+                        .is_err()
+                );
+                assert!(vault.remembered_summary(&vault.read().unwrap()).is_none());
                 assert!(!generation.is_cancelled());
                 assert!(!managed.control.identity_available().await);
                 let _ = fresh.operator_current(&live.handle()).await;
@@ -3509,6 +4045,7 @@ mod tests {
             chat_allowed: false,
             grant_nonce: None,
             voice_grant: None,
+            summary_grant: None,
         }
     }
 
@@ -4351,6 +4888,10 @@ mod tests {
                 voice_allowed: false,
                 installed_voice_grant: None,
                 voice_presentation: None,
+                #[cfg(feature = "native-calls")]
+                summary_presentation: None,
+                #[cfg(feature = "native-calls")]
+                installed_summary: None,
                 voice_offer: None,
                 operator_revision: None,
                 voice_verified_revision: watch::channel(None).0,
