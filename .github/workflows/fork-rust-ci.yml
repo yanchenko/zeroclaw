@@ -258,6 +258,9 @@ jobs:
               if web_activation:
                   profiles.add('account-web')
                   profiles.add('account')
+              if any(f in ('web/src/components/TelegramAccountOnboarding.tsx',
+                           'web/src/components/TelegramAccountOnboarding.test.ts') for f in files):
+                  profiles.add('telegram-account-onboarding-ui')
               if profile(('sop', 'SOP')): profiles.add('sop')
               if profile(('sop-durable-queue',)): profiles.add('sop-durable-queue')
               # The durable run's real daemon fixture also owns scoped trace capture.
@@ -325,6 +328,10 @@ jobs:
           web_voice_integration = {'account-web', 'voice'} <= profiles and (
               native_call_delta
               or (native_src + 'native_host.rs' in files and 'src/main.rs' in files)
+              # Scoped transcript retention is exercised by the native-calls
+              # controller fixture even when the media engine itself is unchanged.
+              or ('crates/zeroclaw-channels/src/speech_to_speech/voice_transcript.rs' in files
+                  and native_src + 'web_onboarding.rs' in files)
               or ref.startswith('upstream-prep/telegram-web-integrated-')
           )
           if web_voice_integration:
@@ -396,6 +403,8 @@ jobs:
               tests.add((pkg, 'package', ''))
           plan = {'packages': sorted(pkgs), 'tests': sorted(tests), 'profiles': sorted(profiles)}
           lanes = ['format'] + (['fast'] if tier == 'fast' and (pkgs or profiles) else [])
+          if tier == 'fast' and 'telegram-account-onboarding-ui' in profiles:
+              lanes.append('web')
           coverage = 'checks + targeted tests' if len(lanes) > 1 else 'format only'
           if tier == 'full':
               coverage = 'full required checks'
@@ -457,7 +466,26 @@ jobs:
           persist-credentials: false
           submodules: false
           fetch-depth: 1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: matrix.lane == 'web'
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Validate exact Draft web fixture
+        if: matrix.lane == 'web'
+        working-directory: web
+        env:
+          EXPECTED: ${{ needs.resolve.outputs.sha }}
+          JITI_JSX: '1'
+          JITI_TSCONFIG_PATHS: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C .. rev-parse HEAD)" = "$EXPECTED"
+          npm ci --ignore-scripts
+          ./node_modules/.bin/jiti src/components/TelegramAccountOnboarding.test.ts
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        if: matrix.lane != 'web'
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
@@ -479,7 +507,7 @@ jobs:
           # not a Telegram implementation or a deployable native library.
           if jq -e '.profiles | index("native-calls") != null' <<<"$PLAN" >/dev/null; then
             native_manifest=crates/zeroclaw-telegram-account-native/Cargo.toml
-            native_calls=$(python3 - "$native_manifest" <<'PY'
+            native_rev=$(python3 - "$native_manifest" <<'PY'
           import sys, tomllib
           with open(sys.argv[1], "rb") as f:
               manifest = tomllib.load(f)
@@ -488,15 +516,23 @@ jobs:
               print("no")
           else:
               dep = manifest.get("dependencies", {}).get("tgcalls-native", {})
-              assert isinstance(calls, list) and {"dep:tgcalls-native", "tgcalls-native/native"}.issubset(calls), "native-calls must link the native shim"
-              assert isinstance(dep, dict) and dep.get("git") == "https://github.com/yanchenko/tgcalls-native" and dep.get("rev") == "7df0e81382fb9939fb37fe28537a6bd4ce0e03d2", "unapproved tgcalls-native dependency pin"
-              print("yes")
+              if not isinstance(calls, list) or not {"dep:tgcalls-native", "tgcalls-native/native"}.issubset(calls):
+                  raise SystemExit("native-calls must link the native shim")
+              approved_revisions = {
+                  "7df0e81382fb9939fb37fe28537a6bd4ce0e03d2",  # ABI 3
+                  "5dc8b6b76a9653e6dc5893428469ed8831e34b85",  # ABI 4
+              }
+              rev = dep.get("rev") if isinstance(dep, dict) else None
+              if not isinstance(rev, str) or rev not in approved_revisions or dep.get("git") != "https://github.com/yanchenko/tgcalls-native":
+                  raise SystemExit("unapproved tgcalls-native dependency pin")
+              print(rev)
           PY
             )
-            if [[ "$native_calls" == yes ]]; then
+            if [[ "$native_rev" != no ]]; then
+              [[ "$native_rev" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid native feature probe result' >&2; exit 1; }
               src="$RUNNER_TEMP/tgcalls-fixture-source"
               shim="$RUNNER_TEMP/tgcalls-fixture-shim"
-              rev=7df0e81382fb9939fb37fe28537a6bd4ce0e03d2
+              rev="$native_rev"
               git init -q "$src"
               git -C "$src" -c credential.helper= fetch --no-tags --depth 1 https://github.com/yanchenko/tgcalls-native "$rev"
               git -C "$src" checkout --detach FETCH_HEAD
@@ -506,13 +542,12 @@ jobs:
               test -s "$shim/libtgcalls_native_shim.so"
               printf 'TGCALLS_NATIVE_LIB_DIR=%s\nLD_LIBRARY_PATH=%s%s\n' "$shim" "$shim" "${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
               echo "Native calls: linked deterministic ABI fixture at pinned $rev; not real peer media."
-            elif [[ "$native_calls" != no ]]; then
-              echo 'Invalid native feature probe result' >&2; exit 1
             fi
           fi
           df -h .
           mkdir -p web/dist && touch web/dist/.gitkeep
       - name: Validate exact Draft PR head
+        if: matrix.lane != 'web'
         env:
           LANE: ${{ matrix.lane }}
           EXPECTED: ${{ needs.resolve.outputs.sha }}
