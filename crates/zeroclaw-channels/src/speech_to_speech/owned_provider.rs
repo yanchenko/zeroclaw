@@ -24,6 +24,57 @@ pub enum CaptureWriteOutcome {
     DroppedBeforeWrite,
 }
 
+/// Share one allocation between the command and its waiting caller.
+pub struct CapturePacket {
+    pub frame: [i16; 320],
+    pub admission: zeroclaw_gemini_live::session::WriteAdmission,
+}
+
+impl CapturePacket {
+    pub fn new(frame: [i16; 320]) -> Self {
+        Self {
+            frame,
+            admission: zeroclaw_gemini_live::session::WriteAdmission::default(),
+        }
+    }
+}
+
+/// Seal the exact generation on an abandoned/uncertain capture. At the
+/// original deadline only a successful Pending→Dropped transition (or an
+/// already dropped packet) can preserve the call.
+pub struct CaptureWaiter {
+    packet: Arc<CapturePacket>,
+    stop: CancellationToken,
+    deadline: Instant,
+    armed: bool,
+}
+
+impl CaptureWaiter {
+    pub fn new(packet: Arc<CapturePacket>, stop: CancellationToken, deadline: Instant) -> Self {
+        Self {
+            packet,
+            stop,
+            deadline,
+            armed: true,
+        }
+    }
+
+    /// The caller observed a definite successful local write or proved drop.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CaptureWaiter {
+    fn drop(&mut self) {
+        if self.armed
+            && !(Instant::now() >= self.deadline && self.packet.admission.expire_unwritten())
+        {
+            self.stop.cancel();
+        }
+    }
+}
+
 /// Implementations share the exact generation cancellation received from
 /// the broker connector. Before actually offering a queued command to the
 /// wire, check owner, deadline and reply cancellation again; never replay.
@@ -83,5 +134,48 @@ impl OwnedVoiceSession {
 impl Drop for OwnedVoiceSession {
     fn drop(&mut self) {
         self.stop.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn capture_admission_preserves_only_proved_unoffered_expiration() {
+        let now = Instant::now();
+        let stop = CancellationToken::new();
+        let packet = Arc::new(CapturePacket::new([1; 320]));
+        let waiter = CaptureWaiter::new(packet.clone(), stop.clone(), now);
+        drop(waiter);
+        assert!(!stop.is_cancelled());
+        assert!(packet.admission.is_expired());
+        assert!(!packet.admission.expire());
+        assert!(!packet.admission.claim());
+        assert!(packet.admission.expire_unwritten());
+
+        let stop = CancellationToken::new();
+        let packet = Arc::new(CapturePacket::new([1; 320]));
+        let waiter = CaptureWaiter::new(packet.clone(), stop.clone(), now);
+        assert!(packet.admission.claim());
+        drop(waiter);
+        assert!(stop.is_cancelled());
+        assert!(!packet.admission.expire_unwritten());
+
+        let stop = CancellationToken::new();
+        let packet = Arc::new(CapturePacket::new([1; 320]));
+        let waiter =
+            CaptureWaiter::new(packet.clone(), stop.clone(), now + Duration::from_secs(60));
+        drop(waiter);
+        assert!(stop.is_cancelled());
+
+        let stop = CancellationToken::new();
+        let packet = Arc::new(CapturePacket::new([1; 320]));
+        let mut waiter = CaptureWaiter::new(packet.clone(), stop.clone(), now);
+        assert!(packet.admission.claim());
+        waiter.disarm();
+        drop(waiter);
+        assert!(!stop.is_cancelled());
     }
 }

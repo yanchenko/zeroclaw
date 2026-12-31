@@ -225,14 +225,61 @@ pub enum Expiry {
     Decided(ControlOutcome),
 }
 
-/// Who reached an enqueued control first: the driver (it started the write)
-/// or the caller (it stopped waiting). Shared between the queued [`Command`]
-/// and its [`ControlReceipt`], so a receipt the caller expires is never
-/// written afterwards and a write the driver started is never reported as
-/// skipped.
-const CONTROL_PENDING: u8 = 0;
-const CONTROL_WRITING: u8 = 1;
-const CONTROL_EXPIRED: u8 = 2;
+/// Who reached an enqueued write first: the driver (it started the write)
+/// or the caller (it stopped waiting). Shared by the queued command and
+/// its receipt. An expired command can never be claimed afterwards, and
+/// a claimed write can never be reported as definitely unoffered.
+#[derive(Default)]
+pub struct WriteAdmission(AtomicU8);
+
+impl WriteAdmission {
+    const PENDING: u8 = 0;
+    const WRITING: u8 = 1;
+    const EXPIRED: u8 = 2;
+
+    /// First physical writer wins the claim.
+    #[must_use]
+    pub fn claim(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::PENDING,
+                Self::WRITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// First expiry withdraws the unclaimed command. The caller that
+    /// already expired it may use `is_expired` to observe that proof.
+    #[must_use]
+    pub fn expire(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::PENDING,
+                Self::EXPIRED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Idempotent proof that a timed-out frame was never claimed.
+    #[must_use]
+    pub fn expire_unwritten(&self) -> bool {
+        self.expire() || self.is_expired()
+    }
+
+    #[must_use]
+    pub fn is_claimed(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::WRITING
+    }
+
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::EXPIRED
+    }
+}
 
 /// The driver's half of one control's receipt: where the verdict goes, and
 /// the claim it must win before writing.
@@ -255,7 +302,7 @@ impl Freshness {
 
 struct Ack {
     verdict: Option<oneshot::Sender<ControlOutcome>>,
-    state: Arc<AtomicU8>,
+    state: Arc<WriteAdmission>,
     freshness: Option<Freshness>,
 }
 
@@ -263,16 +310,7 @@ impl Ack {
     /// Claim the control for writing. `false` means the caller expired it
     /// first; the driver must not write it.
     fn begin_write(&self) -> bool {
-        self.current()
-            && self
-                .state
-                .compare_exchange(
-                    CONTROL_PENDING,
-                    CONTROL_WRITING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
+        self.current() && self.state.claim()
     }
 
     fn current(&self) -> bool {
@@ -291,19 +329,20 @@ impl Ack {
 /// when it may not have.
 ///
 /// `Discarded` on an expired control is unobservable rather than contradictory:
-/// the state can only read `CONTROL_EXPIRED` once the [`ControlReceipt`] is
+/// the state can only be expired once the [`ControlReceipt`] is
 /// gone, because [`ControlReceipt::expire`] consumes it and its `Drop` is the
 /// only other writer of that state — so the caller already holds its
 /// [`Expiry`] answer and nothing is listening for this one.
 impl Drop for Ack {
     fn drop(&mut self) {
         if let Some(verdict) = self.verdict.take() {
-            let unreported = match self.state.load(Ordering::Acquire) {
+            let unreported = if self.state.is_claimed() {
                 // Claimed for writing, and no verdict followed: the frame may
                 // or may not have reached the model.
-                CONTROL_WRITING => ControlOutcome::Unknown,
+                ControlOutcome::Unknown
+            } else {
                 // Never claimed, so never written.
-                _ => ControlOutcome::Discarded,
+                ControlOutcome::Discarded
             };
             let _ = verdict.send(unreported);
         }
@@ -319,13 +358,13 @@ impl Drop for Ack {
 /// given up on is never written behind the caller's back.
 pub struct ControlReceipt {
     verdict: oneshot::Receiver<ControlOutcome>,
-    state: Arc<AtomicU8>,
+    state: Arc<WriteAdmission>,
 }
 
 impl ControlReceipt {
     fn pair(freshness: Option<Freshness>) -> (Ack, Self) {
         let (tx, rx) = oneshot::channel();
-        let state = Arc::new(AtomicU8::new(CONTROL_PENDING));
+        let state = Arc::new(WriteAdmission::default());
         (
             Ack {
                 verdict: Some(tx),
@@ -373,16 +412,7 @@ impl ControlReceipt {
     /// already in flight cannot be withdrawn; the caller learns that it is
     /// in flight rather than being told it failed.
     pub fn expire(mut self) -> Expiry {
-        if self
-            .state
-            .compare_exchange(
-                CONTROL_PENDING,
-                CONTROL_EXPIRED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
+        if self.state.expire() {
             return Expiry::Unwritten;
         }
         match self.verdict.try_recv() {
@@ -413,12 +443,7 @@ impl ControlReceipt {
 /// claim again — and it keeps the drop free of a verdict-dependent branch.
 impl Drop for ControlReceipt {
     fn drop(&mut self) {
-        let _ = self.state.compare_exchange(
-            CONTROL_PENDING,
-            CONTROL_EXPIRED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        let _ = self.state.expire();
     }
 }
 
