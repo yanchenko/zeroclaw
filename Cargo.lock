@@ -11673,7 +11673,7 @@ dependencies = [
 [[package]]
 name = "tgcalls-native"
 version = "0.1.0"
-source = "git+https://github.com/yanchenko/tgcalls-native?rev=7df0e81382fb9939fb37fe28537a6bd4ce0e03d2#7df0e81382fb9939fb37fe28537a6bd4ce0e03d2"
+source = "git+https://github.com/yanchenko/tgcalls-native?rev=5dc8b6b76a9653e6dc5893428469ed8831e34b85#5dc8b6b76a9653e6dc5893428469ed8831e34b85"
 dependencies = [
  "tgcalls-native-sys",
 ]
@@ -11681,7 +11681,7 @@ dependencies = [
 [[package]]
 name = "tgcalls-native-sys"
 version = "0.1.0"
-source = "git+https://github.com/yanchenko/tgcalls-native?rev=7df0e81382fb9939fb37fe28537a6bd4ce0e03d2#7df0e81382fb9939fb37fe28537a6bd4ce0e03d2"
+source = "git+https://github.com/yanchenko/tgcalls-native?rev=5dc8b6b76a9653e6dc5893428469ed8831e34b85#5dc8b6b76a9653e6dc5893428469ed8831e34b85"
 
 [[package]]
 name = "thiserror"

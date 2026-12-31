@@ -29,10 +29,19 @@ struct Playback {
     samples: VecDeque<i16>,
     last_progress: Option<Instant>,
     epoch: u64,
+    pending_purge: Option<PurgeRequest>,
     marker: Option<(usize, PlaybackMarker)>,
     // The marker remains live while held by the split frame or native
     // owner. No second fence can overtake an outstanding first fence.
     outstanding: Weak<()>,
+}
+
+// The request remains under the same queue lock as samples and ACK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PurgeRequest {
+    from_epoch: u64,
+    to_epoch: u64,
+    requested_at: Instant,
 }
 
 /// One immutable playback mode selected when the admitted pair is created.
@@ -82,14 +91,42 @@ struct PlaybackFrame {
 }
 
 impl Playback {
-    fn clear(&mut self) -> bool {
+    fn clear_samples(&mut self) -> bool {
         let lost = !self.samples.is_empty() || self.marker.is_some();
         self.marker = None;
         self.samples.clear();
         self.last_progress = None;
+        lost
+    }
+
+    fn clear(&mut self) -> bool {
+        let lost = self.clear_samples();
+        // Loss/expiry/shutdown is not a provider-authorized purge.
+        self.pending_purge = None;
         // Invalidate even a downstream split frame no longer in this queue.
         self.epoch = self.epoch.wrapping_add(1);
         lost
+    }
+
+    fn request_purge(&mut self, requested_at: Instant) -> Result<()> {
+        if self.pending_purge.is_some() {
+            // No new physical push can occur while pending. Coalesce the
+            // physical cut, but discard any intervening new provider audio.
+            self.clear_samples();
+            return Ok(());
+        }
+        let from_epoch = self.epoch;
+        let to_epoch = from_epoch
+            .checked_add(1)
+            .ok_or_else(|| anyhow::Error::msg("native playback epoch exhausted"))?;
+        self.clear_samples();
+        self.epoch = to_epoch;
+        self.pending_purge = Some(PurgeRequest {
+            from_epoch,
+            to_epoch,
+            requested_at,
+        });
+        Ok(())
     }
 
     fn discard_expired(&mut self) -> bool {
@@ -239,7 +276,7 @@ impl MediaEndpoint {
         if queue.discard_expired() {
             self.playback.lost_since_turn.store(true, Ordering::Release);
         }
-        if queue.samples.len() < 480 || self.stop.is_cancelled() {
+        if queue.pending_purge.is_some() || queue.samples.len() < 480 || self.stop.is_cancelled() {
             return None;
         }
         let mut samples = [0; 480];
@@ -267,6 +304,11 @@ impl MediaEndpoint {
     // Try-lock only: an unavailable/currently-mutating queue cannot authorize
     // stale playback on a native callback thread.
     fn playback_epoch(&self) -> Option<u64> {
+        let (epoch, pending) = self.native_playback_state()?;
+        pending.is_none().then_some(epoch)
+    }
+
+    fn native_playback_state(&self) -> Option<(u64, Option<PurgeRequest>)> {
         if self.stop.is_cancelled() {
             return None;
         }
@@ -274,7 +316,27 @@ impl MediaEndpoint {
         if queue.discard_expired() {
             self.playback.lost_since_turn.store(true, Ordering::Release);
         }
-        (!self.stop.is_cancelled()).then_some(queue.epoch)
+        (!self.stop.is_cancelled()).then_some((queue.epoch, queue.pending_purge))
+    }
+
+    fn acknowledge_native_purge(&self, request: PurgeRequest) -> Result<bool> {
+        ensure!(!self.stop.is_cancelled(), "media admission closed");
+        let mut queue = match self.playback.queue.try_lock() {
+            Ok(queue) => queue,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::Poisoned(_)) => anyhow::bail!("media queue unavailable"),
+        };
+        if queue.discard_expired() {
+            self.playback.lost_since_turn.store(true, Ordering::Release);
+        }
+        ensure!(
+            !self.stop.is_cancelled()
+                && queue.pending_purge == Some(request)
+                && queue.epoch == request.to_epoch,
+            "native playback purge retired"
+        );
+        queue.pending_purge = None;
+        Ok(true)
     }
 
     fn playback_offer(&self) -> PlaybackOffer {
@@ -414,6 +476,30 @@ impl AdmittedCallMedia {
         let remaining = queue.samples.len();
         queue.marker = Some((remaining, PlaybackMarker { consumed, alive }));
         Ok(())
+    }
+
+    /// An actual provider interruption may request a recoverable local
+    /// native purge only on the explicitly registered legacy native route.
+    /// Tracked providers require a separate proven response-cancel protocol.
+    pub(super) fn interrupt_from_provider(&self) -> Result<()> {
+        if self.native_route.is_none() || self.is_tracked() {
+            self.interrupt();
+            return Ok(());
+        }
+        let requested_at = Instant::now();
+        ensure!(!self.stop.is_cancelled(), "media admission closed");
+        let mut queue = self
+            .playback
+            .queue
+            .lock()
+            .map_err(|_| anyhow::Error::msg("media queue unavailable"))?;
+        ensure!(!self.stop.is_cancelled(), "media admission closed");
+        // A stale buffered queue is loss, not a recoverable explicit cut.
+        if queue.discard_expired() {
+            self.playback.lost_since_turn.store(true, Ordering::Release);
+            anyhow::bail!("native playback lost before interruption");
+        }
+        queue.request_purge(requested_at)
     }
 
     pub(super) fn interrupt(&self) {

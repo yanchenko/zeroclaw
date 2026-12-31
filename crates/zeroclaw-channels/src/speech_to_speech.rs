@@ -1280,8 +1280,9 @@ impl SpeechToSpeechChannel {
                             }
                         }
                         Some(Event::Interrupted) if media_ready => {
-                            if let Some(media) = &media {
-                                media.interrupt();
+                            if let Some(media) = &media
+                                && let Err(err) = media.interrupt_from_provider() {
+                                break Err(err);
                             }
                             interrupted = true;
                         }

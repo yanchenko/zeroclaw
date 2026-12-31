@@ -15,14 +15,15 @@ native-projection = [
   "dep:zeroclaw-spawn", "dep:tempfile", "dep:zeroclaw-api",
 ]
 web-onboarding = ["native-projection", "dep:qrcode", "dep:sha2", "dep:getrandom", "dep:zeroclaw-spawn"]
-# Explicit local ABI3 shim; never enabled in a default binary.
+# Explicit local ABI4 shim; rebuild the matching pinned library before use.
+# Native Gemini can purge queued TX on verified interruption; never enabled by default.
 native-calls = ["native-projection", "dep:tgcalls-native", "tgcalls-native/native", "zeroclaw-channels/channel-speech-to-speech", "dep:zeroclaw-gemini-live"]
 grok-subscription-ws = ["native-calls", "zeroclaw-channels/grok-subscription-ws", "dep:zeroclaw-providers"]
 gpt-subscription-rtc = ["native-calls", "zeroclaw-channels/gpt-subscription-rtc", "dep:zeroclaw-providers"]
 
 [dependencies]
 tdlib-native = { git = "https://github.com/yanchenko/tdlib-native", rev = "3b4a1eb75c495308ffb41ead7b38740b8d01f06a", default-features = false, optional = true }
-tgcalls-native = { git = "https://github.com/yanchenko/tgcalls-native", rev = "7df0e81382fb9939fb37fe28537a6bd4ce0e03d2", default-features = false, optional = true }
+tgcalls-native = { git = "https://github.com/yanchenko/tgcalls-native", rev = "5dc8b6b76a9653e6dc5893428469ed8831e34b85", default-features = false, optional = true }
 zeroclaw-channels = { workspace = true, features = ["channel-telegram-account"], optional = true }
 zeroclaw-config = { workspace = true, optional = true }
 anyhow = { version = "1.0", optional = true }

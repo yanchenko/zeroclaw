@@ -2,7 +2,7 @@
 //! tgcalls) and one already-admitted provider media endpoint. No transport
 //! authentication, native dependency or second call owner.
 
-use super::{MediaEndpoint, PlaybackMarker, PlaybackOffer};
+use super::{MediaEndpoint, PlaybackMarker, PlaybackOffer, PurgeRequest};
 use std::{num::NonZeroU64, sync::Arc, time::Instant};
 
 // Q15 Blackman-windowed sinc at 48 kHz, cutoffs 6.8 kHz / 10.4 kHz.
@@ -79,6 +79,34 @@ pub struct Playback48k {
 impl Playback48k {
     pub fn epoch(&self) -> Option<u64> {
         self.epoch
+    }
+}
+
+/// Native owner control for one exact broker playback epoch. Pending
+/// physical purge is distinct from ordinary loss or queue contention.
+pub enum NativePlaybackState {
+    Ready(u64),
+    Purge(NativePurge),
+}
+
+/// Opaque request bound to this exact bridge. A receipt from another
+/// call/bridge cannot acknowledge it even when its epoch numbers match.
+pub struct NativePurge {
+    request: PurgeRequest,
+    origin: Arc<()>,
+}
+
+impl NativePurge {
+    pub fn from_epoch(&self) -> u64 {
+        self.request.from_epoch
+    }
+
+    pub fn to_epoch(&self) -> u64 {
+        self.request.to_epoch
+    }
+
+    pub fn requested_at(&self) -> Instant {
+        self.request.requested_at
     }
 }
 
@@ -304,6 +332,30 @@ impl Pcm48kBridge {
 
     pub fn playback_epoch(&self) -> Option<u64> {
         self.endpoint.playback_epoch()
+    }
+
+    /// Read the exact pending purge before a native owner renders/pushes.
+    /// None denotes unavailable or closed, never permission to send.
+    pub fn native_playback_state(&self) -> Option<NativePlaybackState> {
+        let (epoch, pending) = self.endpoint.native_playback_state()?;
+        Some(match pending {
+            Some(request) => NativePlaybackState::Purge(NativePurge {
+                request,
+                origin: self.origin.clone(),
+            }),
+            None => NativePlaybackState::Ready(epoch),
+        })
+    }
+
+    /// Called only after the sole native owner confirms physical FIFO purge.
+    /// False means lock contention: retry only this acknowledgement, not the
+    /// native purge. A stale request is an error, not a successful drain.
+    pub fn acknowledge_native_purge(&self, purge: &NativePurge) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            Arc::ptr_eq(&self.origin, &purge.origin),
+            "foreign native playback purge"
+        );
+        self.endpoint.acknowledge_native_purge(purge.request)
     }
 
     /// Broker playout -> remote transport PCM. Interpolate once, then supply
