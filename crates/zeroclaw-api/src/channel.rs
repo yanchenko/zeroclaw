@@ -1572,6 +1572,9 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     }
 
     /// Send an initial draft message. Returns a platform-specific message ID for later edits.
+    /// A receipt-bound text-only adapter returns `None` only if no visible
+    /// draft exists and the original ordinary final reply is still eligible;
+    /// an ambiguous or consumed receipt returns an error instead.
     async fn send_draft(&self, _message: &SendMessage) -> anyhow::Result<Option<String>> {
         Ok(None)
     }

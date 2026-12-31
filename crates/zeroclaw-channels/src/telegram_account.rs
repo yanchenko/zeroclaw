@@ -700,6 +700,9 @@ impl OutboundHandoff {
     fn is_unoffered(&self) -> bool {
         self.0.load(Ordering::Acquire) == Self::EXPIRED
     }
+    fn is_claimed(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::CLAIMED
+    }
 
     fn retire_unoffered(&self, unknown_if_claimed: bool) -> bool {
         loop {
@@ -1004,6 +1007,30 @@ struct Active {
     claimed: bool,
     handed_off: bool,
     voice_preparation: Option<DropGuard>,
+}
+impl Active {
+    /// A released invisible draft retains its original cancellation token.
+    fn reply_unspent(&self) -> bool {
+        !self.sent
+            && self.draft.as_ref().is_none_or(|draft| {
+                !draft
+                    .cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+            })
+    }
+
+    /// The exact create was proven not visible. Keep a closed draft marker to
+    /// prohibit a second create, but release the single ordinary final receipt.
+    fn release_invisible_draft(&mut self) {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.closed = true;
+            draft.pending = None;
+        }
+        self.sent = false;
+        self.claimed = false;
+        self.handed_off = false;
+    }
 }
 /// A single wall-time high-water shared by the dedicated actor and the
 /// optional locally prepared live receive permit. Read the previous value
@@ -3460,13 +3487,26 @@ impl TelegramAccountChannel {
                 } else {
                     SubmissionOutcome::Unknown
                 };
+                let rejected_create = allowed
+                    && verdict == SubmissionOutcome::Rejected
+                    && matches!(
+                        &claim.purpose,
+                        OutboundPurpose::AgentDraft {
+                            action: AccountDraftAction::Create,
+                            ..
+                        }
+                    );
                 if allowed && let OutboundPurpose::AgentDraft { id, action, .. } = &claim.purpose {
                     let draft = s
                         .active
                         .get_mut(id)
                         .and_then(|a| a.draft.as_mut())
                         .ok_or_else(|| anyhow::Error::msg("account draft receipt absent"))?;
-                    draft.pending = None;
+                    // A known invisible create retains its exact handoff
+                    // marker until the original waiting caller retires it.
+                    if !rejected_create {
+                        draft.pending = None;
+                    }
                     match (action, verdict) {
                         (AccountDraftAction::Create, SubmissionOutcome::Delivered) => {
                             if let Some(message_id) =
@@ -3502,14 +3542,71 @@ impl TelegramAccountChannel {
                         _ => draft.closed = true,
                     }
                 }
-                Ok(if claim.completion.send(verdict).is_ok() {
-                    verdict
-                } else {
-                    SubmissionOutcome::Unknown
-                })
+                if claim.completion.send(verdict).is_err() {
+                    if rejected_create
+                        && let OutboundPurpose::AgentDraft { id, .. } = &claim.purpose
+                        && let Some(draft) = s.active.get_mut(id).and_then(|a| a.draft.as_mut())
+                    {
+                        // The caller never acquired the definite outcome; no
+                        // ordinary fallback may consume this receipt now.
+                        draft.pending = None;
+                    }
+                    return Ok(SubmissionOutcome::Unknown);
+                }
+                Ok(verdict)
             })
             .await
     }
+
+    async fn release_invisible_draft_create(
+        &self,
+        id: &str,
+        handoff: &Arc<OutboundHandoff>,
+        cancel: &Option<CancellationToken>,
+    ) -> bool {
+        let id = id.to_owned();
+        let handoff = handoff.clone();
+        let cancel = cancel.clone();
+        self.worker
+            .call_before_native_handoff(move |s| {
+                s.expire(Instant::now());
+                let allowed = !cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+                    && s.active
+                        .get(&id)
+                        .is_some_and(|a| a.bound && s.gate.check_chat(a.captured).is_ok());
+                if !allowed {
+                    return Ok(false);
+                }
+                let Some(active) = s.active.get_mut(&id) else {
+                    return Ok(false);
+                };
+                if !active.sent {
+                    // Queue admission never reserved a create. Record the
+                    // one attempted preview so only the ordinary final may
+                    // use this receipt; do not accept repeat draft requests.
+                    if active.draft.is_some() || !handoff.is_unoffered() { return Ok(false); }
+                    active.draft = Some(ActiveDraft { cancel, revision: 0, pending: None, confirmed: None, edits_blocked: false, closed: true });
+                    return Ok(true);
+                }
+                let safe = active.draft.as_ref().is_some_and(|draft| {
+                    draft.revision == 0 && draft.confirmed.is_none()
+                        && draft.pending.as_ref().is_some_and(|pending| pending.action == AccountDraftAction::Create
+                            && Arc::ptr_eq(&pending.handoff, &handoff))
+                        && !draft.cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+                        // Closed + exact retained physically claimed create
+                        // is exclusively a definitive correlated rejection
+                        // actually sent to this caller. Unknown drops proof.
+                        && (handoff.is_unoffered() || (draft.closed && handoff.is_claimed()))
+                });
+                if safe {
+                    active.release_invisible_draft();
+                }
+                Ok(safe)
+            })
+            .await
+            .unwrap_or(false)
+    }
+
     async fn mutate_draft(&self, recipient: &str, id: &str, mutation: DraftMutation) -> Result<()> {
         ensure!(
             recipient == self.owner_chat_id.to_string() && self.supports_draft_updates(),
@@ -3706,7 +3803,7 @@ impl TelegramAccountChannel {
                         .is_some_and(CancellationToken::is_cancelled)
                         && s.voice_allowed
                         && s.active.get(&id).is_some_and(|a| a.bound
-                            && !a.sent
+                            && a.reply_unspent()
                             && s.gate.check_chat(a.captured).is_ok()),
                     "account voice synthesis denied"
                 );
@@ -4363,7 +4460,11 @@ impl Channel for TelegramAccountChannel {
                     return Ok(R::Unknown);
                 };
                 Ok(
-                    if active.bound && !active.sent && s.gate.check_chat(active.captured).is_ok() {
+                    if active.bound
+                        && !active.sent
+                        && active.draft.is_none()
+                        && s.gate.check_chat(active.captured).is_ok()
+                    {
                         R::Available
                     } else {
                         R::Blocked
@@ -4393,72 +4494,91 @@ impl Channel for TelegramAccountChannel {
         let offer_handoff = handoff.clone();
         let outbound = self.outgoing_tx.clone();
         let (completion, receipt) = oneshot::channel();
-        let enqueued =
-            self.worker
-                .call_before_native_handoff(move |s| {
-                    s.expire(Instant::now());
-                    ensure!(
-                        !cancel_before
-                            .as_ref()
-                            .is_some_and(CancellationToken::is_cancelled),
-                        "account draft cancelled"
-                    );
-                    let allowed = s.active.get(&id).is_some_and(|a| {
-                        a.bound && !a.sent && s.gate.check_chat(a.captured).is_ok()
-                    });
-                    ensure!(allowed, "account draft authority denied");
-                    let active = s
-                        .active
-                        .get_mut(&id)
-                        .ok_or_else(|| anyhow::Error::msg("account draft receipt absent"))?;
-                    let action = AccountDraftAction::Create;
-                    let revision = 0;
-                    let deadline = active.deadline.min(Instant::now() + COMMAND_TIMEOUT);
-                    outbound
-                        .try_send(OutboundText {
-                            handoff: offer_handoff.clone(),
-                            purpose: OutboundPurpose::AgentDraft {
-                                id,
-                                revision,
-                                action,
-                            },
-                            captured: active.captured,
-                            text,
-                            media: None,
-                            permission: None,
-                            cancel: cancel_before.clone(),
-                            deadline,
-                            completion,
-                        })
-                        .map_err(|_| anyhow::Error::msg("account outbound queue full"))?;
-                    // Consume the existing one-shot final receipt before the actor
-                    // can claim the queued create. Generic final fallback cannot post
-                    // another message even if the create result later becomes unknown.
-                    active.sent = true;
-                    active.draft = Some(ActiveDraft {
-                        cancel: cancel_before,
-                        revision,
-                        pending: Some(PendingDraftAction {
+        let enqueued = self
+            .worker
+            .call_before_native_handoff(move |s| {
+                s.expire(Instant::now());
+                ensure!(
+                    !cancel_before
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled),
+                    "account draft cancelled"
+                );
+                let allowed = s.active.get(&id).is_some_and(|a| {
+                    a.bound && !a.sent && a.draft.is_none() && s.gate.check_chat(a.captured).is_ok()
+                });
+                ensure!(allowed, "account draft authority denied");
+                let active = s
+                    .active
+                    .get_mut(&id)
+                    .ok_or_else(|| anyhow::Error::msg("account draft receipt absent"))?;
+                let action = AccountDraftAction::Create;
+                let revision = 0;
+                let deadline = active.deadline.min(Instant::now() + COMMAND_TIMEOUT);
+                outbound
+                    .try_send(OutboundText {
+                        handoff: offer_handoff.clone(),
+                        purpose: OutboundPurpose::AgentDraft {
+                            id,
+                            revision,
                             action,
-                            handoff: offer_handoff,
-                        }),
-                        confirmed: None,
-                        edits_blocked: false,
-                        closed: false,
-                    });
-                    Ok(())
-                })
-                .await;
+                        },
+                        captured: active.captured,
+                        text,
+                        media: None,
+                        permission: None,
+                        cancel: cancel_before.clone(),
+                        deadline,
+                        completion,
+                    })
+                    .map_err(|_| anyhow::Error::msg("account outbound queue full"))?;
+                // Consume the existing one-shot final receipt before the actor
+                // can claim the queued create. Generic final fallback cannot post
+                // another message even if the create result later becomes unknown.
+                active.sent = true;
+                active.draft = Some(ActiveDraft {
+                    cancel: cancel_before,
+                    revision,
+                    pending: Some(PendingDraftAction {
+                        action,
+                        handoff: offer_handoff,
+                    }),
+                    confirmed: None,
+                    edits_blocked: false,
+                    closed: false,
+                });
+                Ok(())
+            })
+            .await;
         if let Err(error) = enqueued {
             if !handoff.retire_unoffered(true) {
                 self.worker.stop.cancel();
                 anyhow::bail!("account draft outcome unknown");
             }
+            if self
+                .release_invisible_draft_create(&handle, &handoff, &cancel)
+                .await
+            {
+                return Ok(None);
+            }
             return Err(error);
         }
-        self.wait_outbound(receipt, cancel, handoff, COMMAND_TIMEOUT)
-            .await?;
-        Ok(Some(handle))
+        match self
+            .wait_outbound(receipt, cancel.clone(), handoff.clone(), COMMAND_TIMEOUT)
+            .await
+        {
+            Ok(()) => Ok(Some(handle)),
+            Err(error) => {
+                if self
+                    .release_invisible_draft_create(&handle, &handoff, &cancel)
+                    .await
+                {
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     async fn update_draft(&self, recipient: &str, draft_id: &str, text: &str) -> Result<()> {
@@ -4596,7 +4716,7 @@ impl Channel for TelegramAccountChannel {
                     a.bound
                         && s.gate.check_chat(a.captured).is_ok()
                         && match reservation.as_ref() {
-                            None => !a.sent,
+                            None => a.reply_unspent(),
                             Some((captured, _, lifetime)) => {
                                 a.sent
                                     && !a.claimed
