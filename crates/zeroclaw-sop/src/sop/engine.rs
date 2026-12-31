@@ -9885,6 +9885,96 @@ mod tests {
     }
 
     #[test]
+    fn headless_audit_cap_preserves_actual_step_progress_and_bounded_export() {
+        use super::super::store::SqliteRunStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sop = test_sop("audit-many", SopExecutionMode::Auto, SopPriority::Normal);
+        sop.steps = (1..=34)
+            .map(|number| SopStep {
+                number,
+                title: format!("Step {number}"),
+                body: "Do the step".into(),
+                ..SopStep::default()
+            })
+            .collect();
+        let config = SopConfig {
+            headless_audit_sops: vec!["audit-many".into()],
+            ..SopConfig::default()
+        };
+        let store = Arc::new(SqliteRunStore::open(&tmp.path().join("audit.db")).unwrap());
+        let mut engine = engine_with_config_sops(config, vec![sop]).with_store(store);
+        let action = engine.start_run("audit-many", manual_event()).unwrap();
+        let run_id = extract_run_id(&action).to_string();
+        assert!(engine.try_lease_headless_driver(&run_id));
+        for step in 1..=34 {
+            let input = if step == 1 {
+                "Authorization: Bearer secret-audit-token-12345678"
+            } else {
+                "Do the step"
+            };
+            let attempt = engine
+                .begin_headless_audit(&run_id, step, "stepper", input)
+                .unwrap();
+            if step <= 32 {
+                let seq = attempt.expect("room in bounded audit");
+                engine
+                    .observe_headless_audit(&run_id, step, seq, Some("done"), true)
+                    .unwrap();
+                if step == 1 {
+                    engine
+                        .observe_headless_audit(&run_id, step, seq, Some("done"), true)
+                        .unwrap();
+                }
+            } else {
+                assert!(attempt.is_none(), "ordinary execution exceeds audit budget");
+            }
+            engine
+                .advance_step(&run_id, completed_step_result(step, "done"))
+                .unwrap();
+        }
+        assert_eq!(
+            engine.get_run(&run_id).unwrap().status,
+            SopRunStatus::Completed
+        );
+        let first = engine.headless_audit_page(&run_id, 0, None).unwrap();
+        let through = first["through"].as_u64().unwrap();
+        let after = first["next_after"].as_u64().unwrap();
+        let next = engine
+            .headless_audit_page(&run_id, after, Some(through))
+            .unwrap();
+        assert_eq!(first["events"].as_array().unwrap().len(), 64);
+        assert!(next["next_after"].is_null());
+        let mut rows = first["events"].as_array().unwrap().clone();
+        rows.extend(next["events"].as_array().unwrap().clone());
+        let lines = rows
+            .iter()
+            .map(|row| serde_json::to_string(row).unwrap())
+            .collect::<Vec<_>>();
+        for line in &lines {
+            assert!(serde_json::from_str::<serde_json::Value>(line).is_ok());
+        }
+        assert!(!lines.join("\n").contains("secret-audit-token-12345678"));
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["kind"] == "headless_attempt_started")
+                .count(),
+            32
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["kind"] == "headless_attempt_observed")
+                .count(),
+            32
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["kind"] == "headless_audit_limited")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn queued_webhooks_survive_restart_without_claim_and_drain_in_order() {
         use super::super::queue::{WebhookAcceptance, webhook_authority_hash};
         use super::super::store::SqliteRunStore;
