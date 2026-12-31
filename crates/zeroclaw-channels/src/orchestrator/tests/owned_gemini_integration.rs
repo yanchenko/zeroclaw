@@ -368,3 +368,205 @@ async fn owned_gemini_media_dispatcher_relays_exact_agent_result() {
         assert!(format!("{:?}", calls[0]).contains("owner-media-fact-841"));
     }).await.unwrap();
 }
+
+// Exercise the neutral driver contract with the actual owned listener,
+// registry, shared dispatcher and settled Channel::send_final path. The
+// transport fixture proves local write ordering; it is not a provider or
+// a production registration.
+#[derive(Default)]
+struct NeutralProviderWrites {
+    replies: std::sync::Mutex<Vec<(String, String)>>,
+    capture: std::sync::Mutex<Vec<[i16; 320]>>,
+    reply_started: tokio::sync::Notify,
+}
+struct NeutralProviderControl {
+    generation: CancellationToken,
+    writes: Arc<NeutralProviderWrites>,
+    hold_reply: bool,
+}
+#[async_trait::async_trait]
+impl crate::speech_to_speech::owned_provider::OwnedVoiceControl for NeutralProviderControl {
+    async fn send_pcm(
+        &self,
+        frame: [i16; 320],
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.generation.is_cancelled() && std::time::Instant::now() < deadline,
+            "fixture capture expired"
+        );
+        self.writes.capture.lock().unwrap().push(frame);
+        Ok(())
+    }
+    async fn send_reply(
+        &self,
+        delegation_id: &str,
+        reply: &str,
+        deadline: std::time::Instant,
+        cancellation: Option<CancellationToken>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.generation.is_cancelled()
+                && !cancellation
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                && std::time::Instant::now() < deadline,
+            "fixture reply expired"
+        );
+        self.writes.reply_started.notify_one();
+        if self.hold_reply {
+            self.generation.cancelled().await;
+            anyhow::bail!("fixture reply revoked");
+        }
+        self.writes
+            .replies
+            .lock()
+            .unwrap()
+            .push((delegation_id.to_owned(), reply.to_owned()));
+        Ok(())
+    }
+}
+
+async fn neutral_provider_real_dispatch(cancel_before_write: bool) {
+    use crate::speech_to_speech::owned_provider::{OwnedVoiceEvent, OwnedVoiceSession};
+    let call =
+        Arc::new(SpeechToSpeechChannel::new_owned("neutral_fixture", "fixture-owner").unwrap());
+    let model = Arc::new(HistoryCaptureModelProvider::default());
+    let channel: Arc<dyn Channel> = call.clone();
+    let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+        channel.clone(),
+        model.clone(),
+        zeroclaw_config::schema::Config::default(),
+        zeroclaw_config::schema::AliasedAgentConfig::default(),
+        "test-provider",
+        None,
+    );
+    let registry = configured_channel_map(&[ConfiguredChannel {
+        display_name: "Owned speech fixture",
+        alias: Some("neutral_fixture".into()),
+        channel: channel.clone(),
+    }]);
+    let key = "speech_to_speech.neutral_fixture".to_owned();
+    assert!(Arc::ptr_eq(registry.get(&key).unwrap(), &channel));
+    let inner = Arc::get_mut(&mut ctx).unwrap();
+    inner.agent_alias = Arc::new("fixture-owner".into());
+    inner.channels_by_name = Arc::new(registry);
+    let router = AgentRouter::multi(
+        HashMap::from([("fixture-owner".into(), ctx)]),
+        HashMap::from([(key, "fixture-owner".into())]),
+        None,
+        None,
+        None,
+    );
+    let owner = CancellationToken::new();
+    let (endpoint, media) = admitted_call_media("neutral_fixture", &owner).unwrap();
+    let (from_call, mut pending) = mpsc::channel(1);
+    let listener = {
+        let call = call.clone();
+        ::zeroclaw_spawn::spawn!(async move { call.listen(from_call).await })
+    };
+    while !call.registered_media_ready() {
+        tokio::task::yield_now().await;
+    }
+    let writes = Arc::new(NeutralProviderWrites::default());
+    let (events, rx) = mpsc::channel(4);
+    let driver = {
+        let observed = writes.clone();
+        ::zeroclaw_spawn::spawn!(async move {
+            call.run_registered_owned_provider(media, |generation| async move {
+                let control = Arc::new(NeutralProviderControl {
+                    generation: generation.clone(),
+                    writes: observed,
+                    hold_reply: cancel_before_write,
+                });
+                Ok(OwnedVoiceSession::new(rx, control, generation))
+            })
+            .await
+        })
+    };
+    events.send(OwnedVoiceEvent::Ready).await.unwrap();
+    events
+        .send(OwnedVoiceEvent::Consult {
+            id: "provider-delegation-7".into(),
+            prompt: "neutral-owner-fact-932".into(),
+        })
+        .await
+        .unwrap();
+    // An ordinary supervised listener yields the exact original envelope;
+    // run the existing dispatcher to completion for that one turn.
+    let msg = pending.recv().await.unwrap();
+    let (tx, rx) = mpsc::channel(1);
+    tx.send(msg).await.unwrap();
+    drop(tx);
+    let dispatcher = ::zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx, router, 1));
+    if cancel_before_write {
+        writes.reply_started.notified().await;
+        owner.cancel();
+        driver.await.unwrap().unwrap();
+        dispatcher.await.unwrap();
+        assert!(writes.replies.lock().unwrap().is_empty());
+    } else {
+        dispatcher.await.unwrap();
+        {
+            let replies = writes.replies.lock().unwrap();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0].0, "provider-delegation-7");
+            assert!(replies[0].1.contains("response-1"));
+        }
+        assert!(endpoint.capture([19; 320]));
+        while writes.capture.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(writes.capture.lock().unwrap().as_slice(), &[[19; 320]]);
+        events
+            .send(OwnedVoiceEvent::Audio(vec![17; 480]))
+            .await
+            .unwrap();
+        events.send(OwnedVoiceEvent::TurnComplete).await.unwrap();
+        loop {
+            if endpoint.playback() == [17; 480] {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        // Replayed provider-local identity after the real final reply has
+        // settled must not create another ingress receipt or provider write.
+        events
+            .send(OwnedVoiceEvent::Consult {
+                id: "provider-delegation-7".into(),
+                prompt: "replayed".into(),
+            })
+            .await
+            .unwrap();
+        let error = driver.await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "duplicate or excessive media delegation");
+        assert!(pending.try_recv().is_err());
+        assert_eq!(writes.replies.lock().unwrap().len(), 1);
+    }
+    listener.abort();
+    assert!(listener.await.unwrap_err().is_cancelled());
+    assert!(endpoint.is_closed());
+    let calls = model.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(format!("{:?}", calls[0]).contains("neutral-owner-fact-932"));
+}
+
+#[tokio::test]
+async fn owned_neutral_provider_uses_exact_dispatch_reply_and_rejects_replay() {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        neutral_provider_real_dispatch(false),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn owned_neutral_provider_call_revocation_seals_inflight_reply() {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        neutral_provider_real_dispatch(true),
+    )
+    .await
+    .unwrap();
+}
