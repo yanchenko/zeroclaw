@@ -2249,3 +2249,10 @@ turn-poll-route-unavailable = Current Telegram conversation route is unavailable
 turn-poll-account-unavailable = Current Telegram conversation account is unavailable.
 turn-poll-invalid-arguments = Invalid Telegram poll arguments.
 turn-poll-cross-route-refused = Telegram poll must target the exact current conversation.
+
+# WhatsApp native-poll readiness
+channel-whatsapp-poll-invalid-recipient = Invalid WhatsApp poll recipient
+channel-whatsapp-poll-recipient-blocked = WhatsApp poll recipient is not permitted by the channel allowlist or group policy
+channel-whatsapp-poll-recipient-unverified = WhatsApp poll recipient identity cannot be verified locally
+channel-whatsapp-poll-not-connected = WhatsApp Web client not connected or authenticated
+channel-whatsapp-poll-delivery-unconfirmed = WhatsApp native poll delivery unconfirmed

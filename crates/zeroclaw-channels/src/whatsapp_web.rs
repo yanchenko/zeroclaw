@@ -14,7 +14,7 @@ use zeroclaw_api::channel::{
     ChannelMessage, SendMessage,
 };
 #[cfg(feature = "whatsapp-web")]
-use zeroclaw_api::media::MediaAttachment;
+use zeroclaw_api::{channel::ConversationCapabilityReadiness, media::MediaAttachment};
 use zeroclaw_runtime::i18n;
 
 /// What a pending approval token is bound to.
@@ -1567,6 +1567,171 @@ impl WhatsAppWebChannel {
         }
 
         Ok(wacore_binary::jid::Jid::pn(digits))
+    }
+
+    /// Check the exact poll destination without network, storage, logging, or
+    /// side effects. Unlike the general send path, explicit poll targets must
+    /// not bypass the locally applicable allowlist merely by spelling a JID.
+    #[cfg(feature = "whatsapp-web")]
+    fn validated_poll_target(
+        &self,
+        recipient: &str,
+    ) -> std::result::Result<wacore_binary::jid::Jid, PollTargetError> {
+        use zeroclaw_config::schema::{
+            WhatsAppChatPolicy as Policy, peer_deny_identity, peer_grant_identity,
+        };
+        let target = Self::resolve_outbound_recipient(recipient);
+        if target.is_empty() || target.len() > 128 {
+            return Err(PollTargetError::Invalid);
+        }
+        if let Some((user, domain)) = target.split_once('@') {
+            // Conversation addresses only, never a device, service or malformed
+            // JID. Legacy group IDs can be <creator>-<timestamp>.
+            let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+            let valid_user = if domain == "g.us" {
+                numeric(user)
+                    || user
+                        .split_once('-')
+                        .is_some_and(|(a, b)| numeric(a) && numeric(b))
+            } else {
+                numeric(user)
+            };
+            if !valid_user {
+                return Err(PollTargetError::Invalid);
+            }
+            let jid = target
+                .parse::<wacore_binary::jid::Jid>()
+                .map_err(|_| PollTargetError::Invalid)?;
+            match domain {
+                "g.us" => {
+                    if self.group_policy == Policy::Ignore
+                        || !is_group_chat_allowed(
+                            &target,
+                            &(self.allowed_groups_resolver)(),
+                            &self.group_policy,
+                        )
+                    {
+                        return Err(PollTargetError::Blocked);
+                    }
+                }
+                "s.whatsapp.net" => {
+                    if user.len() > 15 || user.bytes().all(|b| b == b'0') {
+                        return Err(PollTargetError::Invalid);
+                    }
+                    self.check_poll_phone(&format!("+{user}"))?;
+                }
+                "lid" => {
+                    let peers = (self.peer_resolver)();
+                    // LID digits are not telephone digits. Without a local
+                    // exact grant or unambiguous wildcard, mapping would require
+                    // a separate backend lookup, so this probe cannot establish
+                    // eligibility. A matching deny remains authoritative.
+                    let identities = &[target.as_str()];
+                    let exact = |entry: &str, id: &str| entry.trim() == id;
+                    if crate::allowlist::is_identity_denied_by(&peers, identities, exact) {
+                        return Err(PollTargetError::Blocked);
+                    }
+                    let exact_grant =
+                        crate::allowlist::is_identity_allowed_by(&peers, identities, exact);
+                    if !exact_grant {
+                        // An unmapped LID may correspond to a configured PN;
+                        // otherwise there is no applicable grant to verify.
+                        let possible_phone_grant = peers
+                            .iter()
+                            .filter_map(|entry| peer_grant_identity(entry))
+                            .any(|grant| {
+                                !grant.trim().is_empty() && !grant.trim().ends_with("@lid")
+                            });
+                        return Err(if possible_phone_grant {
+                            PollTargetError::Unverified
+                        } else {
+                            PollTargetError::Blocked
+                        });
+                    }
+                    if peers
+                        .iter()
+                        .filter_map(|entry| peer_deny_identity(entry))
+                        .any(|deny| !deny.trim().ends_with("@lid"))
+                    {
+                        return Err(PollTargetError::Unverified);
+                    }
+                }
+                _ => return Err(PollTargetError::Invalid),
+            }
+            return Ok(jid);
+        }
+
+        // Preserve conventional formatted numbers, but don't strip digits
+        // out of arbitrary text and accidentally target a different peer.
+        let number = target.strip_prefix('+').unwrap_or(&target);
+        if number.is_empty()
+            || !number
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b' ' | b'-' | b'(' | b')'))
+        {
+            return Err(PollTargetError::Invalid);
+        }
+        let normalized = Self::normalize_phone_token(&target).ok_or(PollTargetError::Invalid)?;
+        let digits = normalized
+            .strip_prefix('+')
+            .ok_or(PollTargetError::Invalid)?;
+        if digits.len() > 15 || digits.bytes().all(|b| b == b'0') {
+            return Err(PollTargetError::Invalid);
+        }
+        self.check_poll_phone(&normalized)?;
+        Ok(wacore_binary::jid::Jid::pn(digits.to_string()))
+    }
+
+    #[cfg(feature = "whatsapp-web")]
+    fn check_poll_phone(&self, normalized: &str) -> std::result::Result<(), PollTargetError> {
+        use zeroclaw_config::schema::{peer_deny_identity, peer_grant_identity};
+        let peers = (self.peer_resolver)();
+        // PN authorization uses the canonical phone matcher only for phone
+        // identities. Equal digits in a LID do not identify the same account.
+        let phone_match = |entry: &str, id: &str| {
+            entry
+                .trim()
+                .rsplit_once('@')
+                .is_none_or(|(_, domain)| domain == "s.whatsapp.net")
+                && Self::phone_matches(entry, id)
+        };
+        let identities = &[normalized];
+        if crate::allowlist::is_identity_denied_by(&peers, identities, phone_match) {
+            return Err(PollTargetError::Blocked);
+        }
+        let phone_grant = crate::allowlist::is_identity_allowed_by(&peers, identities, phone_match);
+        let is_lid = |entry: &str| entry.trim().ends_with("@lid");
+        let unresolved_lid_deny = peers
+            .iter()
+            .filter_map(|entry| peer_deny_identity(entry))
+            .any(is_lid);
+        let possible_lid_grant = peers
+            .iter()
+            .filter_map(|entry| peer_grant_identity(entry))
+            .any(is_lid);
+        if phone_grant {
+            if unresolved_lid_deny {
+                return Err(PollTargetError::Unverified);
+            }
+            return Ok(());
+        }
+        // An unmapped LID grant may name this PN regardless of the digits.
+        // Without a mapping it cannot authorize a poll, but it is unknown
+        // rather than a proven denial. No possible grant remains blocked.
+        Err(if possible_lid_grant {
+            PollTargetError::Unverified
+        } else {
+            PollTargetError::Blocked
+        })
+    }
+
+    #[cfg(feature = "whatsapp-web")]
+    fn active_poll_client(&self) -> Option<Arc<whatsapp_rust::Client>> {
+        self.client
+            .lock()
+            .as_ref()
+            .filter(|client| client.is_connected() && client.is_logged_in())
+            .cloned()
     }
 
     // ── Reconnect state-machine helpers (used by listen() and tested directly) ──
@@ -3406,6 +3571,28 @@ fn is_direct_message_jid(chat_jid: &str) -> bool {
     chat_jid.rsplit_once('@').is_some_and(|(user, domain)| {
         !user.is_empty() && DIRECT_MESSAGE_JID_DOMAINS.contains(&domain)
     })
+}
+
+#[cfg(feature = "whatsapp-web")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollTargetError {
+    Invalid,
+    Blocked,
+    Unverified,
+}
+
+#[cfg(feature = "whatsapp-web")]
+fn poll_route_readiness(
+    target: std::result::Result<wacore_binary::jid::Jid, PollTargetError>,
+    active_client: bool,
+) -> ConversationCapabilityReadiness {
+    match target {
+        Ok(_) if active_client => ConversationCapabilityReadiness::Available,
+        Ok(_) | Err(PollTargetError::Unverified) => ConversationCapabilityReadiness::Unknown,
+        Err(PollTargetError::Invalid | PollTargetError::Blocked) => {
+            ConversationCapabilityReadiness::Blocked
+        }
+    }
 }
 
 #[cfg(feature = "whatsapp-web")]
@@ -5613,27 +5800,32 @@ impl Channel for WhatsAppWebChannel {
         true
     }
 
-    /// Post a native WhatsApp poll. Unlike `send`, a recipient outside the
-    /// allowlist is an error rather than a silent no-op: this is a tool call,
-    /// and the caller has to learn that nothing was posted.
-    async fn send_poll(&self, poll: &zeroclaw_api::channel::PollRequest) -> Result<()> {
-        // Validated before the client is touched, so a caller that got the
-        // recipient wrong hears that instead of a connection error.
-        if !Self::is_jid(&poll.recipient) {
-            let normalized = self.normalize_phone(&poll.recipient);
-            anyhow::ensure!(
-                self.is_number_allowed(&normalized),
-                "recipient `{}` is not in this channel's allowlist",
-                poll.recipient
-            );
-        }
-        let deliverable_recipient = Self::resolve_outbound_recipient(&poll.recipient);
-        let to = self.recipient_to_jid(&deliverable_recipient)?;
+    async fn native_poll_readiness(
+        &self,
+        recipient: &str,
+    ) -> Option<ConversationCapabilityReadiness> {
+        let target = self.validated_poll_target(recipient);
+        let active_client = target.is_ok() && self.active_poll_client().is_some();
+        Some(poll_route_readiness(target, active_client))
+    }
 
-        let client = self.client.lock().clone();
-        let Some(client) = client else {
-            anyhow::bail!("WhatsApp Web client not connected. Initialize the bot first.");
-        };
+    /// The local evidence is not a guarantee of server permission or delivery.
+    /// Recheck it at the actual native send, not at pacing enqueue time.
+    async fn send_poll(&self, poll: &zeroclaw_api::channel::PollRequest) -> Result<()> {
+        let to = self
+            .validated_poll_target(&poll.recipient)
+            .map_err(|error| {
+                anyhow::Error::msg(i18n::get_required_cli_string(match error {
+                    PollTargetError::Invalid => "channel-whatsapp-poll-invalid-recipient",
+                    PollTargetError::Blocked => "channel-whatsapp-poll-recipient-blocked",
+                    PollTargetError::Unverified => "channel-whatsapp-poll-recipient-unverified",
+                }))
+            })?;
+        let client = self.active_poll_client().ok_or_else(|| {
+            anyhow::Error::msg(i18n::get_required_cli_string(
+                "channel-whatsapp-poll-not-connected",
+            ))
+        })?;
 
         let (sent, secret) = Box::pin(client.polls().create(
             to,
@@ -5642,7 +5834,11 @@ impl Channel for WhatsAppWebChannel {
             poll.selectable_count,
         ))
         .await
-        .map_err(|e| anyhow::Error::msg(format!("WhatsApp poll creation failed: {e}")))?;
+        .map_err(|_| {
+            anyhow::Error::msg(i18n::get_required_cli_string(
+                "channel-whatsapp-poll-delivery-unconfirmed",
+            ))
+        })?;
 
         // The secret is the only way to read this poll's votes later; WhatsApp
         // never sends it again.
@@ -13334,6 +13530,170 @@ mod tests {
     #[cfg(feature = "whatsapp-web")]
     fn the_channel_advertises_native_polls() {
         assert!(poll_channel(&["+15550001111"]).supports_native_polls());
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn native_poll_readiness_is_exact_local_eligibility_not_static_support() {
+        use zeroclaw_api::channel::ConversationCapabilityReadiness::*;
+        let channel = poll_channel(&["+15550001111"]);
+        for allowed in [
+            "+15550001111",
+            "15550001111@s.whatsapp.net",
+            "+1 (555) 000-1111",
+        ] {
+            assert_eq!(channel.native_poll_readiness(allowed).await, Some(Unknown));
+            assert!(channel.validated_poll_target(allowed).is_ok());
+            assert_eq!(
+                poll_route_readiness(channel.validated_poll_target(allowed), true),
+                Available
+            );
+            assert_eq!(
+                poll_route_readiness(channel.validated_poll_target(allowed), false),
+                Unknown
+            );
+        }
+        for denied in [
+            "",
+            "+15559999999",
+            "15559999999@s.whatsapp.net",
+            "x15550001111",
+            "15550001111@newsletter",
+            "15550001111@@s.whatsapp.net",
+            "15550001111:1@s.whatsapp.net",
+            "120363000000000001@g.us",
+        ] {
+            assert_eq!(channel.native_poll_readiness(denied).await, Some(Blocked));
+            let error = channel.send_poll(&poll_request(denied)).await.unwrap_err();
+            assert!(
+                !error.to_string().contains("not connected"),
+                "local denial must precede client availability: {error}"
+            );
+        }
+        // A LID is not a telephone number with the same digits.
+        assert_eq!(
+            channel.native_poll_readiness("15550001111@lid").await,
+            Some(Unknown)
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn native_poll_phone_lid_policy_is_domain_aware_and_fail_closed() {
+        use zeroclaw_api::channel::ConversationCapabilityReadiness::*;
+        for peers in [
+            vec!["*", "!15550001111@lid"],
+            vec!["*", "!19990008888@lid"],
+            vec!["19990008888@lid"],
+            vec!["15550001111@lid"],
+        ] {
+            let channel = poll_channel(&peers);
+            for recipient in ["+15550001111", "15550001111@s.whatsapp.net"] {
+                assert!(
+                    matches!(
+                        channel.validated_poll_target(recipient),
+                        Err(PollTargetError::Unverified)
+                    ),
+                    "unresolved LID must not be compared as a PN: {peers:?}"
+                );
+                assert_eq!(
+                    channel.native_poll_readiness(recipient).await,
+                    Some(Unknown)
+                );
+                assert_eq!(
+                    poll_route_readiness(channel.validated_poll_target(recipient), true),
+                    Unknown
+                );
+                assert!(channel.send_poll(&poll_request(recipient)).await.is_err());
+            }
+        }
+        for peers in [
+            vec!["*", "!+15550001111", "19990008888@lid"],
+            vec!["19990008888@lid", "!15550001111@s.whatsapp.net"],
+            vec!["*", "!*"],
+            vec!["+15559999999"],
+        ] {
+            let channel = poll_channel(&peers);
+            assert_eq!(
+                poll_route_readiness(channel.validated_poll_target("+15550001111"), true),
+                Blocked
+            );
+        }
+        let channel = poll_channel(&["+15550001111"]);
+        assert_eq!(
+            poll_route_readiness(channel.validated_poll_target("+15550001111"), true),
+            Available
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn native_poll_rechecks_live_group_and_peer_authority_without_io() {
+        use zeroclaw_api::channel::ConversationCapabilityReadiness::*;
+        use zeroclaw_config::schema::WhatsAppChatPolicy as Policy;
+        let cfg = zeroclaw_config::schema::WhatsAppConfig {
+            enabled: true,
+            session_path: Some("/tmp/test-whatsapp-poll-readiness.db".into()),
+            group_policy: Policy::Allowlist,
+            ..Default::default()
+        };
+        let peers = Arc::new(Mutex::new(vec!["+15550001111".to_string()]));
+        let groups = Arc::new(Mutex::new(vec!["120363000000000001@g.us".to_string()]));
+        let live_peers = peers.clone();
+        let live_groups = groups.clone();
+        let channel = WhatsAppWebChannel::new(
+            &cfg,
+            "poll-route",
+            Arc::new(move || live_peers.lock().clone()),
+            Arc::new(move || live_groups.lock().clone()),
+        );
+        let group = "120363000000000001@g.us";
+        assert_eq!(
+            poll_route_readiness(channel.validated_poll_target(group), true),
+            Available
+        );
+        assert_eq!(channel.native_poll_readiness(group).await, Some(Unknown));
+        groups.lock().clear();
+        assert_eq!(channel.native_poll_readiness(group).await, Some(Blocked));
+        let error = channel.send_poll(&poll_request(group)).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            i18n::get_required_cli_string("channel-whatsapp-poll-recipient-blocked")
+        );
+        *peers.lock() = vec!["*".to_string(), "!+15550001111".to_string()];
+        assert_eq!(
+            channel
+                .native_poll_readiness("15550001111@s.whatsapp.net")
+                .await,
+            Some(Blocked)
+        );
+        let error = channel
+            .send_poll(&poll_request("15550001111@s.whatsapp.net"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            i18n::get_required_cli_string("channel-whatsapp-poll-recipient-blocked")
+        );
+        // Without mapping the LID, an explicit PN deny is unresolved.
+        assert_eq!(
+            channel.native_poll_readiness("100000000000001@lid").await,
+            Some(Unknown)
+        );
+        *peers.lock() = vec!["100000000000001@lid".to_string()];
+        assert_eq!(
+            poll_route_readiness(channel.validated_poll_target("100000000000001@lid"), true),
+            Available
+        );
+        assert_eq!(
+            channel.native_poll_readiness("100000000000002@lid").await,
+            Some(Blocked)
+        );
+        peers.lock().clear();
+        assert_eq!(
+            channel.native_poll_readiness("100000000000001@lid").await,
+            Some(Blocked)
+        );
     }
 
     #[tokio::test]
