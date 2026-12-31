@@ -213,7 +213,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
         <h2 className="text-base font-semibold">{t('telegram_account.title')}</h2>
         <p className="text-sm text-pc-text-muted">{t('telegram_account.description')}</p>
       </div>
-      <p className="text-sm font-medium" aria-live="polite">{t('telegram_account.phase.' + phase)}</p>
+      <p className={phase === 'confirm_owner' ? 'sr-only' : 'text-sm font-medium'} aria-live="polite">{t('telegram_account.phase.' + phase)}</p>
       {error && <p role="alert" className="text-sm text-status-error">{t('telegram_account.failed')}</p>}
       {canStart && !preview && (
         <form className="space-y-3" onSubmit={e => {

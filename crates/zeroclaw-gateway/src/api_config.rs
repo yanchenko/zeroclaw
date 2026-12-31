@@ -539,9 +539,39 @@ pub(crate) async fn persist_and_swap(
         guard,
         Vec::new(),
         Vec::new(),
-        None,
+        Default::default(),
     )
     .await
+}
+
+/// Successful protected enrollment changes native state even if its public config is identical.
+#[cfg(feature = "channel-telegram-account-web")]
+#[cfg_attr(target_pointer_width = "64", expect(clippy::result_large_err))]
+pub(crate) async fn persist_and_swap_enrollment(
+    state: &AppState,
+    authorization: ConfigWriteAuthorization,
+    new_config: zeroclaw_config::schema::Config,
+    guard: ConfigWriteGuard,
+) -> Result<RetainedConfigWrite, Response> {
+    persist_and_swap_retaining(
+        state,
+        authorization,
+        new_config,
+        guard,
+        Vec::new(),
+        Vec::new(),
+        ConfigWriteEffects {
+            reload_channel_generation: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+#[derive(Default)]
+struct ConfigWriteEffects {
+    credential_audit: Option<ScopedCredentialAudit>,
+    reload_channel_generation: bool,
 }
 
 #[cfg_attr(
@@ -558,7 +588,7 @@ async fn persist_and_swap_retaining(
     guard: ConfigWriteGuard,
     agent_reservations: Vec<zeroclaw_runtime::live_config_authority::AgentAdmissionReservation>,
     annotations: Vec<(String, String)>,
-    credential_audit: Option<ScopedCredentialAudit>,
+    effects: ConfigWriteEffects,
 ) -> Result<RetainedConfigWrite, Response> {
     let config_path = new_config.config_path.clone();
     let pending_reload = Arc::clone(&state.pending_reload);
@@ -571,10 +601,11 @@ async fn persist_and_swap_retaining(
                 controls,
                 new_config,
                 authorization,
-                credential_audit.is_some(),
+                effects.credential_audit.is_some(),
+                effects.reload_channel_generation,
             )
             .await;
-            if let Some(audit) = credential_audit {
+            if let Some(audit) = effects.credential_audit {
                 audit.record(prepared.is_ok());
             }
             finish_prepared_channel_generation(prepared?, pending_reload).await;
@@ -709,6 +740,7 @@ async fn persist_and_swap_prepared(
     mut new_config: zeroclaw_config::schema::Config,
     authorization: ConfigWriteAuthorization,
     scoped_credential_mutation: bool,
+    reload_channel_generation: bool,
 ) -> Result<
     Option<(
         zeroclaw_runtime::daemon::PreparedChannelGenerationDrain,
@@ -740,7 +772,7 @@ async fn persist_and_swap_prepared(
         let current = commit.current_config();
         channel_generation_projection(&current) != channel_generation_projection(&new_config)
     };
-    let prepared_channel_generation = if channel_generation_changed {
+    let prepared_channel_generation = if channel_generation_changed || reload_channel_generation {
         match reload_controls {
             Some(controls) => Some((
                 controls
@@ -753,6 +785,12 @@ async fn persist_and_swap_prepared(
                     })?,
                 controls,
             )),
+            None if reload_channel_generation => {
+                return Err(error_response(ConfigApiError::new(
+                    ConfigApiCode::ReloadFailed,
+                    "channel generation controls are unavailable for enrollment",
+                )));
+            }
             None => None,
         }
     } else {
@@ -1984,7 +2022,7 @@ pub async fn mutate_http_credential(
                 guard,
                 Vec::new(),
                 Vec::new(),
-                Some(audit),
+                ConfigWriteEffects { credential_audit: Some(audit), ..Default::default() },
             )
             .await
             {
@@ -2121,7 +2159,7 @@ pub async fn handle_prop_put(
         _cfg_guard,
         agent_config_reservation.into_iter().collect(),
         annotations,
-        None,
+        Default::default(),
     )
     .await
     {
@@ -2207,7 +2245,7 @@ pub async fn handle_prop_delete(
         _cfg_guard,
         agent_config_reservation.into_iter().collect(),
         Vec::new(),
-        None,
+        Default::default(),
     )
     .await
     {
@@ -2632,6 +2670,7 @@ async fn delete_agent_cascade(
                 working.clone(),
                 authorization,
                 false,
+                false,
             )
             .await?;
             // Committed: advance the alias generation exactly once.
@@ -2845,7 +2884,7 @@ pub async fn handle_map_key(
             _cfg_guard,
             agent_config_reservation.into_iter().collect(),
             Vec::new(),
-            None,
+            Default::default(),
         )
         .await
         {
@@ -3376,6 +3415,7 @@ async fn rename_agent_cascade(
                 working.clone(),
                 authorization.expect("persisting rename was authorized"),
                 false,
+                false,
             )
             .await?
         } else {
@@ -3871,7 +3911,7 @@ pub async fn handle_patch(
         _cfg_guard,
         agent_config_reservations,
         annotations,
-        None,
+        Default::default(),
     )
     .await
     {

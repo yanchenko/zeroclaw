@@ -322,7 +322,7 @@ async fn confirm(
     }
     let mut prepared = None;
     let mut denial = None;
-    let scope = match controller
+    match controller
         .confirm(&before, &id, &form.setup_id, form.allow_chat, |scope| {
             let (config, writes) = confirmed_config(&before, scope)?;
             let authorization = match authorize_config_write(&principal, writes, &guard) {
@@ -337,7 +337,7 @@ async fn confirm(
         })
         .await
     {
-        Ok(value) => value,
+        Ok(_) => {}
         Err(_) => return no_store(denial.unwrap_or_else(|| StatusCode::CONFLICT.into_response())),
     };
     let Some((config, authorization)) = prepared else {
@@ -347,13 +347,13 @@ async fn confirm(
     // Existing retained config publication drains the old channel generation
     // and schedules reload. The process-lifetime controller retains the
     // exact native candidate through that reload.
-    match crate::api_config::persist_and_swap(&state, authorization, config, guard).await {
+    match crate::api_config::persist_and_swap_enrollment(&state, authorization, config, guard).await
+    {
         Ok(_) => no_store(StatusCode::NO_CONTENT),
         Err(response) => {
-            let published = scope.validate_config(&state.config.read()).is_ok();
-            if !published {
-                controller.confirmation_failed(&id, &form.setup_id).await;
-            }
+            // An unchanged public profile cannot prove that this confirmation
+            // was published. Retire the staged grant/candidate on failure.
+            controller.confirmation_failed(&id, &form.setup_id).await;
             no_store(response)
         }
     }
@@ -423,8 +423,8 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn confirmed_profile_projects_exact_non_secret_scope() {
+    #[tokio::test]
+    async fn confirmed_profile_projects_exact_non_secret_scope() {
         let scope = zeroclaw_telegram_account_native::EnrollmentScope {
             alias: "local".into(),
             agent: "owner".into(),
@@ -453,7 +453,12 @@ mod tests {
             profile.web_vault.as_deref(),
             Some(zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT)
         );
-        let mut before = Config::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut before = Config {
+            config_path: tmp.path().join("config.toml"),
+            data_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
         before
             .risk_profiles
             .insert("default".into(), Default::default());
@@ -513,6 +518,51 @@ mod tests {
             },
         );
         assert!(confirmed_config(&wildcard, &scope).is_err());
+
+        // Repair an already enrolled account. Its public config is unchanged,
+        // but the protected candidate still needs to be claimed by a new generation.
+        let mut bound = bound;
+        bound.force_save().await.unwrap();
+        bound.clear_dirty();
+        let (repaired, writes) = confirmed_config(&bound, &scope).unwrap();
+        assert_eq!(
+            serde_json::to_value(&bound).unwrap(),
+            serde_json::to_value(&repaired).unwrap()
+        );
+        let mut state = crate::api::tests::test_state(bound.clone());
+        let guard = state.begin_config_commit().await.unwrap();
+        let authorization = authorize_config_write(&None, writes, &guard).unwrap();
+        assert!(
+            crate::api_config::persist_and_swap_enrollment(&state, authorization, repaired, guard)
+                .await
+                .is_err()
+        );
+        let (repaired, writes) = confirmed_config(&bound, &scope).unwrap();
+        let clears = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = clears.clone();
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(false);
+        state.reload_tx = Some(
+            zeroclaw_runtime::daemon::GatewayReloadControls::with_channel_generation(
+                shutdown_tx,
+                reload_tx,
+                std::sync::Arc::new(move || {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }),
+            ),
+        );
+        let guard = state.begin_config_commit().await.unwrap();
+        let authorization = authorize_config_write(&None, writes, &guard).unwrap();
+        let _guard =
+            crate::api_config::persist_and_swap_enrollment(&state, authorization, repaired, guard)
+                .await
+                .unwrap();
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 1);
+        tokio::time::timeout(std::time::Duration::from_secs(1), reload_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(*reload_rx.borrow());
     }
 
     #[test]
