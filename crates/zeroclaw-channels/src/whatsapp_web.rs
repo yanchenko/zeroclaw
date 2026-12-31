@@ -4886,6 +4886,10 @@ impl ::zeroclaw_api::attribution::Attributable for WhatsAppWebChannel {
 #[cfg(feature = "whatsapp-web")]
 #[async_trait]
 impl Channel for WhatsAppWebChannel {
+    fn supports_runtime_model_switch(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "whatsapp"
     }
@@ -5914,6 +5918,10 @@ impl ::zeroclaw_api::attribution::Attributable for WhatsAppWebChannel {
 #[cfg(not(feature = "whatsapp-web"))]
 #[async_trait]
 impl Channel for WhatsAppWebChannel {
+    fn supports_runtime_model_switch(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "whatsapp"
     }

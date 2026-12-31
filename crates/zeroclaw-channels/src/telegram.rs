@@ -10696,6 +10696,10 @@ impl TelegramChannel {
 
 #[async_trait]
 impl Channel for TelegramChannel {
+    fn supports_runtime_model_switch(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "telegram"
     }

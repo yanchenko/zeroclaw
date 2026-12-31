@@ -455,6 +455,10 @@ fn redact_recipient(raw: &str) -> String {
 
 #[async_trait]
 impl Channel for PacedChannel {
+    fn supports_runtime_model_switch(&self) -> bool {
+        self.inner.supports_runtime_model_switch()
+    }
+
     fn name(&self) -> &str {
         self.inner.name()
     }
