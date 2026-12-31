@@ -546,7 +546,13 @@ pub(crate) async fn persist_and_swap(
 
 /// Successful protected enrollment changes native state even if its public config is identical.
 #[cfg(feature = "channel-telegram-account-web")]
-#[cfg_attr(target_pointer_width = "64", expect(clippy::result_large_err))]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::result_large_err,
+        reason = "the error carries an axum Response so callers can forward its status and body"
+    )
+)]
 pub(crate) async fn persist_and_swap_enrollment(
     state: &AppState,
     authorization: ConfigWriteAuthorization,
