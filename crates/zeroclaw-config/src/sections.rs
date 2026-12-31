@@ -410,7 +410,7 @@ sections! {
         key:   "providers.speech_to_speech",
         shape: TypedFamilyMap,
         group: Foundation,
-        help:  "Named speech-to-speech provider profiles. A profile alone does not activate a call or channel.",
+        help:  "Configure models and voices for live conversations.",
     },
 
     // Tier 6 — Channels. How agents listen. agents.<alias>.channels

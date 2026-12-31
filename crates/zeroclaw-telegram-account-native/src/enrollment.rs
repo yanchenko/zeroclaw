@@ -19,7 +19,7 @@ use std::{
 };
 use tdlib_native::{
     Request,
-    api::functions::{GetChat, GetMe, GetUser, SearchPublicChat},
+    api::functions::{CreatePrivateChat, GetChat, GetMe, GetUser, SearchPublicChat},
     native::{ClientId, Error, Native, ProjectedEvent},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -28,18 +28,39 @@ use zeroclaw_channels::telegram_account::AccountEnrollment;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn public_username(value: &str) -> Result<String> {
-    let value = value.strip_prefix('@').unwrap_or(value);
-    ensure!(
-        !value.is_empty()
-            && value.len() <= 64
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-        "invalid public Telegram username"
-    );
-    Ok(value.to_owned())
+pub(super) enum PeerIdentity {
+    Numeric(u64),
+    Username(String),
 }
+impl PeerIdentity {
+    pub(super) fn parse(raw: &str) -> Result<Self> {
+        let value = zeroclaw_channels::orchestrator::normalize_telegram_identity(raw);
+        ensure!(
+            !value.is_empty()
+                && value.len() <= 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "invalid Telegram peer identity"
+        );
+        if value.bytes().all(|b| b.is_ascii_digit()) {
+            let id = value.parse::<u64>()?;
+            super::id(id)?;
+            Ok(Self::Numeric(id))
+        } else {
+            Ok(Self::Username(value))
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PeerVerificationFailed;
+impl std::fmt::Display for PeerVerificationFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Telegram peer verification failed")
+    }
+}
+impl std::error::Error for PeerVerificationFailed {}
 
 /// Move-only native-thread handoff. Discovery is not a consent grant.
 /// Dropping an unclaimed candidate cancels its exact owner.
@@ -180,39 +201,80 @@ fn metadata<R: Request, P: DeserializeOwned>(
 fn discover(
     native: &mut Native,
     client: ClientId,
-    username: String,
+    identity: PeerIdentity,
     generation: u64,
     cancel: &CancellationToken,
 ) -> Result<AccountEnrollment> {
     let deadline = Instant::now() + DISCOVERY_TIMEOUT;
     let current: UserMeta = metadata(native, client, GetMe {}, "user", cancel, deadline)?;
     let self_id = current.regular_id()?;
-    let candidate: ChatMeta = metadata(
-        native,
-        client,
-        SearchPublicChat {
-            username: username.clone(),
-        },
-        "chat",
-        cancel,
-        deadline,
-    )?;
+    let (candidate, known_user): (ChatMeta, Option<UserMeta>) = match &identity {
+        PeerIdentity::Numeric(owner_id) => {
+            ensure!(
+                *owner_id != self_id,
+                "Telegram private peer must be distinct"
+            );
+            let user: UserMeta = metadata(
+                native,
+                client,
+                GetUser {
+                    user_id: super::id(*owner_id)?,
+                },
+                "user",
+                cancel,
+                deadline,
+            )?;
+            user.check(*owner_id)?;
+            // GetUser is offline for ordinary accounts. Do not force-create a
+            // chat with incomplete metadata for an unknown numeric identity.
+            let chat = metadata(
+                native,
+                client,
+                CreatePrivateChat {
+                    user_id: super::id(*owner_id)?,
+                    force: false,
+                },
+                "chat",
+                cancel,
+                deadline,
+            )?;
+            (chat, Some(user))
+        }
+        PeerIdentity::Username(username) => {
+            let chat = metadata(
+                native,
+                client,
+                SearchPublicChat {
+                    username: username.clone(),
+                },
+                "chat",
+                cancel,
+                deadline,
+            )?;
+            (chat, None)
+        }
+    };
     let enrolled = candidate.discover_private(self_id, generation)?;
-    let owner: UserMeta = metadata(
-        native,
-        client,
-        GetUser {
-            user_id: super::id(enrolled.owner_id)?,
-        },
-        "user",
-        cancel,
-        deadline,
-    )?;
+    let owner: UserMeta = match known_user {
+        Some(user) => user,
+        None => metadata(
+            native,
+            client,
+            GetUser {
+                user_id: super::id(enrolled.owner_id)?,
+            },
+            "user",
+            cancel,
+            deadline,
+        )?,
+    };
     owner.check(enrolled.owner_id)?;
-    ensure!(
-        owner.has_active_username(&username),
-        "Telegram owner username changed during setup"
-    );
+    if let PeerIdentity::Username(username) = &identity {
+        ensure!(
+            owner.has_active_username(username),
+            "Telegram owner username changed during setup"
+        );
+    }
     let chat: ChatMeta = metadata(
         native,
         client,
@@ -227,8 +289,7 @@ fn discover(
     Ok(enrolled)
 }
 
-/// Run official local login if required, then targeted public-username
-/// discovery. The returned one-use candidate keeps the exact native owner
+/// Run official local login if required, then targeted user discovery. The returned one-use candidate keeps the exact native owner
 /// thread alive (no new load on activation).
 ///
 /// # Safety
@@ -236,12 +297,12 @@ fn discover(
 /// process-wide exclusive TDLib setup/active-generation lease.
 pub async unsafe fn discover_local_enrollment(
     parameters: ExistingSessionParameters,
-    username: &str,
+    identity: &str,
     generation: u64,
     prompts: mpsc::Sender<LoginPrompt>,
     cancellation: CancellationToken,
 ) -> Result<DiscoveredEnrollment> {
-    let username = public_username(username)?;
+    let identity = PeerIdentity::parse(identity)?;
     ensure!(generation != 0, "invalid Telegram enrollment generation");
     let cancel = cancellation.child_token();
     let awaiting = cancel.clone().drop_guard();
@@ -259,7 +320,7 @@ pub async unsafe fn discover_local_enrollment(
                 }?;
                 let verified = {
                     let (native, client) = session.parts_mut();
-                    discover(native, client, username, generation, &worker_cancel)
+                    discover(native, client, identity, generation, &worker_cancel)
                 };
                 let enrolled = match verified {
                     Ok(enrolled) => enrolled,
@@ -270,7 +331,7 @@ pub async unsafe fn discover_local_enrollment(
                                 error.context("Telegram discovery failed; close unverified")
                             );
                         }
-                        return Err(error);
+                        return Err(error.context(PeerVerificationFailed));
                     }
                 };
                 let activation = (|| {
@@ -350,11 +411,19 @@ pub async unsafe fn discover_local_enrollment(
 mod tests {
     use super::*;
     #[test]
-    fn public_username_is_targeted_and_never_a_url_or_phone() {
-        assert_eq!(public_username("@owner_name").unwrap(), "owner_name");
-        assert!(public_username("https://t.me/owner").is_err());
-        assert!(public_username("+4912345").is_err());
-        assert!(public_username("@").is_err());
+    fn private_peer_accepts_numeric_id_and_username_not_url_or_phone() {
+        assert!(
+            matches!(PeerIdentity::parse(" @owner_name ").unwrap(), PeerIdentity::Username(name) if name == "owner_name")
+        );
+        assert!(matches!(
+            PeerIdentity::parse("42").unwrap(),
+            PeerIdentity::Numeric(42)
+        ));
+        assert!(PeerIdentity::parse("https://t.me/owner").is_err());
+        assert!(PeerIdentity::parse("+4912345").is_err());
+        assert!(PeerIdentity::parse("@").is_err());
+        assert!(PeerIdentity::parse("0").is_err());
+        assert!(PeerIdentity::parse("9007199254740992").is_err());
     }
 
     fn fixture(

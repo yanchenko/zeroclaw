@@ -16147,7 +16147,8 @@ async fn run_message_dispatch_loop_until_cancelled(
     }
 }
 
-fn normalize_telegram_identity(value: &str) -> String {
+#[must_use]
+pub fn normalize_telegram_identity(value: &str) -> String {
     value.trim().trim_start_matches('@').to_string()
 }
 
@@ -16279,6 +16280,35 @@ pub fn bind_channel_identity_into(
         &normalized,
         |entry, identity| normalize(entry) == normalize(identity),
     )
+}
+
+/// Persist a peer proved by the native enrollment flow. This is not an
+/// operator-bind entry point: only the protected confirmation may supply it.
+pub fn bind_verified_telegram_account_peer(
+    config: &mut Config,
+    alias: &str,
+    owner_id: u64,
+) -> Result<Option<String>> {
+    anyhow::ensure!(
+        (1..=(1u64 << 53) - 1).contains(&owner_id)
+            && config
+                .telegram_account_bound_peer(alias)?
+                .is_none_or(|existing| existing == owner_id),
+        "Telegram account binding conflicts with the verified peer"
+    );
+    let identity = owner_id.to_string();
+    let changed = crate::identity_persist::merge_external_peer(
+        config,
+        "telegram_account",
+        alias,
+        &identity,
+        |entry, target| normalize_telegram_identity(entry) == normalize_telegram_identity(target),
+    )?;
+    anyhow::ensure!(
+        config.telegram_account_bound_peer(alias)? == Some(owner_id),
+        "Telegram account binding is not authorized"
+    );
+    Ok(changed)
 }
 
 /// Telegram-specific thin wrapper over [`bind_channel_identity_into`], kept
