@@ -586,12 +586,13 @@ test('last-call summary is one explicit bounded attempt and stale responses stay
   let writes=0;
   let attempted=false;
   let pending=false;
+  let failed=false;
   let resolveSummary:((response:Response)=>void)|undefined;
   let summarySignal:AbortSignal|null|undefined;
   const snapshot=()=>json({enabled:true,summary_route:route,last:{
     call_id:'summary-call',turns:[{role:'caller',sequence:1,text:'private observed fragment',finalized:false}],
     gap:true,interrupted:false,missing_caller:false,missing_assistant:true,coverage_unknown:true,
-    summary_attempt:attempted?{provider_ref:route.provider_ref,model:route.model,result:pending?null:'<script>private cached summary</script>',in_flight:pending}:null,
+    summary_attempt:attempted?{provider_ref:route.provider_ref,model:route.model,result:pending||failed?null:'<script>private cached summary</script>',in_flight:pending}:null,
   },expires_in_secs:60});
   globalThis.fetch=async(input,init)=>{
     const path=new URL(String(input),'http://localhost:42617').pathname;
@@ -651,6 +652,20 @@ test('last-call summary is one explicit bounded attempt and stale responses stay
     await act(async()=>{resolveSummary!(snapshot());await flush();});
     assert.ok(!rendered().includes('private cached summary'),'old response cannot repopulate current scope');
     assert.equal(writes,2);
+    // After reauthorization, explicitly read a fresh snapshot and make an
+    // attempt whose result is not confirmed. No retry is triggered.
+    generation++;attempted=false;failed=true;
+    await act(async()=>{intervalCallback?.();await flush();});
+    await click('View last call transcript');
+    await act(async()=>{button('Generate summary')!.props.onClick();await flush();});
+    assert.equal(writes,3);
+    pending=false;
+    await act(async()=>{resolveSummary!(new Response(null,{status:409}));await flush();});
+    assert.ok(rendered().includes('No summary result was confirmed.'));
+    assert.equal(button('Generate summary'),undefined);
+    await click('View last call transcript');
+    assert.ok(rendered().includes('No summary result was confirmed.'));
+    assert.equal(writes,3,'rereading a failed attempt does not retry it');
   } finally {
     await act(async()=>tree.unmount());
   }
