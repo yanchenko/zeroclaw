@@ -1,0 +1,578 @@
+//! Metadata-before-body projection for ordinary private text.
+use anyhow::{Result, ensure};
+use serde::{Deserialize, de::IgnoredAny};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tdlib_native::{
+    Int53, Int64,
+    native::{ClientId, ProjectedUpdate},
+};
+use zeroclaw_channels::telegram_account::{
+    AccountEnrollment, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES, SelectiveReceiveWindow,
+    SelectiveTextReceipt, TelegramAccountChannel, TextUpdate,
+};
+/// Required scalar facts have no serde defaults. Unknown/forbidden object
+/// fields are skipped instead of materialized. Do not use internally tagged
+/// enums for this projection: their buffering can retain ignored content.
+#[derive(Deserialize)]
+struct Envelope {
+    #[serde(rename = "@type")]
+    kind: String,
+    message: MessageMeta,
+}
+#[derive(Deserialize)]
+struct SenderMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    user_id: Int53,
+}
+#[derive(Deserialize)]
+struct MessageMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    id: Int53,
+    chat_id: Int53,
+    sender_id: SenderMeta,
+    date: i32,
+    edit_date: i32,
+    is_outgoing: bool,
+    is_from_offline: bool,
+    can_be_saved: bool,
+    // TDLib says this selects the target of media timestamp entities (this
+    // message vs replied-to message), not whether actual media is present.
+    // Still require the boolean on the wire; content and entities decide.
+    #[serde(rename = "has_timestamped_media")]
+    _has_timestamped_media: bool,
+    is_channel_post: bool,
+    is_paid_star_suggested_post: bool,
+    is_paid_gram_suggested_post: bool,
+    self_destruct_in: f64,
+    auto_delete_in: f64,
+    via_bot_user_id: Int53,
+    sender_business_bot_user_id: Int53,
+    paid_message_star_count: Int53,
+    media_album_id: Int64,
+    ephemeral_message_id: i32,
+    receiver_id: Option<IgnoredAny>,
+    sending_state: Option<IgnoredAny>,
+    scheduling_state: Option<IgnoredAny>,
+    forward_info: Option<IgnoredAny>,
+    import_info: Option<IgnoredAny>,
+    suggested_post_info: Option<IgnoredAny>,
+    reply_to: Option<IgnoredAny>,
+    topic_id: Option<IgnoredAny>,
+    self_destruct_type: Option<IgnoredAny>,
+    guest_bot_caller_id: Option<IgnoredAny>,
+    restriction_info: Option<IgnoredAny>,
+    ephemeral_content: Option<IgnoredAny>,
+    reply_markup: Option<IgnoredAny>,
+    content: ContentMeta,
+}
+#[derive(Deserialize)]
+struct ContentMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    text: Option<FormattedMeta>,
+    animated_emoji: Option<AnimatedEmojiMeta>,
+    emoji: Option<IgnoredAny>,
+    caption: Option<FormattedMeta>,
+    voice_note: Option<IgnoredAny>,
+    audio: Option<IgnoredAny>,
+    photo: Option<IgnoredAny>,
+    link_preview: Option<IgnoredAny>,
+    link_preview_options: Option<IgnoredAny>,
+}
+#[derive(Deserialize)]
+struct AnimatedEmojiMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    is_regular_emoji: bool,
+}
+#[derive(Deserialize)]
+struct FormattedMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    // Require field presence, never decode the body before capture. Its
+    // string type and size are checked by the second projection.
+    #[serde(rename = "text")]
+    _body_presence: IgnoredAny,
+    entities: Vec<IgnoredAny>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextKind {
+    Plain,
+    RegularEmoji,
+}
+#[derive(Clone, Copy)]
+struct MessageHeader {
+    message_id: u64,
+    sent_at_secs: u64,
+    kind: TextKind,
+}
+impl Envelope {
+    fn validate(self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
+        let m = self.message;
+        ensure!(
+            self.kind == "updateNewMessage"
+                && m.kind == "message"
+                && m.chat_id == super::id(enrolled.owner_chat_id)?
+                && m.sender_id.kind == "messageSenderUser"
+                && m.sender_id.user_id == super::id(enrolled.owner_id)?,
+            "account wrong peer or update"
+        );
+        ensure!(m.id.get() > 0, "account message predicate message_id");
+        ensure!(m.date > 0, "account message predicate date");
+        ensure!(m.edit_date == 0, "account message predicate edit_date");
+        ensure!(!m.is_outgoing, "account message predicate is_outgoing");
+        ensure!(
+            !m.is_from_offline,
+            "account message predicate is_from_offline"
+        );
+        ensure!(m.can_be_saved, "account message predicate can_be_saved");
+        ensure!(
+            !m.is_channel_post,
+            "account message predicate is_channel_post"
+        );
+        ensure!(
+            !m.is_paid_star_suggested_post,
+            "account message predicate is_paid_star_suggested_post"
+        );
+        ensure!(
+            !m.is_paid_gram_suggested_post,
+            "account message predicate is_paid_gram_suggested_post"
+        );
+        ensure!(
+            m.self_destruct_in == 0.0,
+            "account message predicate self_destruct_in"
+        );
+        ensure!(
+            m.auto_delete_in == 0.0,
+            "account message predicate auto_delete_in"
+        );
+        ensure!(
+            m.via_bot_user_id.get() == 0,
+            "account message predicate via_bot_user_id"
+        );
+        ensure!(
+            m.sender_business_bot_user_id.get() == 0,
+            "account message predicate sender_business_bot_user_id"
+        );
+        ensure!(
+            m.paid_message_star_count.get() == 0,
+            "account message predicate paid_message_star_count"
+        );
+        ensure!(
+            m.media_album_id.0 == 0,
+            "account message predicate media_album_id"
+        );
+        ensure!(
+            m.ephemeral_message_id == 0,
+            "account message predicate ephemeral_message_id"
+        );
+        ensure!(
+            m.receiver_id.is_none(),
+            "account message predicate receiver_id"
+        );
+        ensure!(
+            m.sending_state.is_none(),
+            "account message predicate sending_state"
+        );
+        ensure!(
+            m.scheduling_state.is_none(),
+            "account message predicate scheduling_state"
+        );
+        ensure!(
+            m.forward_info.is_none(),
+            "account message predicate forward_info"
+        );
+        ensure!(
+            m.import_info.is_none(),
+            "account message predicate import_info"
+        );
+        ensure!(
+            m.suggested_post_info.is_none(),
+            "account message predicate suggested_post_info"
+        );
+        ensure!(m.reply_to.is_none(), "account message predicate reply_to");
+        ensure!(m.topic_id.is_none(), "account message predicate topic_id");
+        ensure!(
+            m.self_destruct_type.is_none(),
+            "account message predicate self_destruct_type"
+        );
+        ensure!(
+            m.guest_bot_caller_id.is_none(),
+            "account message predicate guest_bot_caller_id"
+        );
+        ensure!(
+            m.restriction_info.is_none(),
+            "account message predicate restriction_info"
+        );
+        ensure!(
+            m.ephemeral_content.is_none(),
+            "account message predicate ephemeral_content"
+        );
+        ensure!(
+            m.reply_markup.is_none(),
+            "account message predicate reply_markup"
+        );
+        let kind = match m.content.kind.as_str() {
+            "messageText" => {
+                let text = m.content.text.as_ref().ok_or_else(|| {
+                    anyhow::Error::msg("account message predicate formatted_kind")
+                })?;
+                ensure!(
+                    text.kind == "formattedText",
+                    "account message predicate formatted_kind"
+                );
+                ensure!(
+                    text.entities.is_empty(),
+                    "account message predicate entities"
+                );
+                ensure!(
+                    m.content.animated_emoji.is_none()
+                        && m.content.emoji.is_none()
+                        && m.content.caption.is_none()
+                        && m.content.voice_note.is_none()
+                        && m.content.photo.is_none()
+                        && m.content.audio.is_none(),
+                    "account message predicate content_kind"
+                );
+                TextKind::Plain
+            }
+            "messageAnimatedEmoji" => {
+                let animation =
+                    m.content.animated_emoji.as_ref().ok_or_else(|| {
+                        anyhow::Error::msg("account message predicate regular_emoji")
+                    })?;
+                ensure!(
+                    animation.kind == "animatedEmoji"
+                        && animation.is_regular_emoji
+                        && m.content.emoji.is_some()
+                        && m.content.text.is_none()
+                        && m.content.caption.is_none()
+                        && m.content.voice_note.is_none()
+                        && m.content.photo.is_none()
+                        && m.content.audio.is_none(),
+                    "account message predicate regular_emoji"
+                );
+                TextKind::RegularEmoji
+            }
+            _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
+        };
+        ensure!(
+            m.content.link_preview.is_none(),
+            "account message predicate link_preview"
+        );
+        ensure!(
+            m.content.link_preview_options.is_none(),
+            "account message predicate link_preview_options"
+        );
+        let header = MessageHeader {
+            message_id: u64::try_from(m.id.get())?,
+            sent_at_secs: u64::try_from(m.date)?,
+            kind,
+        };
+        header.check_fresh(now_secs)?;
+        Ok(header)
+    }
+}
+impl MessageHeader {
+    fn check_fresh(&self, now_secs: u64) -> Result<()> {
+        ensure!(
+            self.message_id > 0
+                && self.sent_at_secs > 0
+                && self.sent_at_secs <= now_secs
+                && now_secs - self.sent_at_secs <= MAX_ACCOUNT_EVENT_AGE_SECS,
+            "account message stale"
+        );
+        Ok(())
+    }
+    fn into_text(self, enrolled: AccountEnrollment, body: String) -> Result<TextUpdate> {
+        ensure!(
+            body.len() <= MAX_ACCOUNT_TEXT_BYTES && !body.trim().is_empty(),
+            "account plain text denied"
+        );
+        if self.kind == TextKind::RegularEmoji {
+            // The pinned TDLib schema identifies a regular emoji (not custom)
+            // and supplies its corresponding Unicode string. Keep only that
+            // small text representation; no sticker, sound, or file fetch.
+            ensure!(
+                body.len() <= 64
+                    && !body.is_ascii()
+                    && !body.chars().any(|ch| ch.is_control()
+                        || ch.is_whitespace()
+                        || (ch.is_ascii() && !ch.is_ascii_digit() && ch != '#' && ch != '*')),
+                "account regular emoji text denied"
+            );
+        }
+        Ok(TextUpdate {
+            chat_id: enrolled.owner_chat_id,
+            sender_id: enrolled.owner_id,
+            message_id: self.message_id,
+            sent_at_secs: self.sent_at_secs,
+            ordinary_private_human: true,
+            safe_unforwarded_non_ephemeral: true,
+            body,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct BodyEnvelope {
+    message: BodyMessage,
+}
+#[derive(Deserialize)]
+struct BodyMessage {
+    content: BodyContent,
+}
+#[derive(Deserialize)]
+struct BodyContent {
+    text: BodyText,
+}
+#[derive(Deserialize)]
+struct BodyText {
+    text: String,
+}
+#[derive(Deserialize)]
+struct EmojiEnvelope {
+    message: EmojiMessage,
+}
+#[derive(Deserialize)]
+struct EmojiMessage {
+    content: EmojiContent,
+}
+#[derive(Deserialize)]
+struct EmojiContent {
+    emoji: String,
+}
+
+trait ProjectionSource {
+    fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader>;
+    fn body(&self, kind: TextKind) -> Result<String>;
+}
+fn capture_actor_text<S: ProjectionSource>(
+    source: &S,
+    channel: &zeroclaw_channels::telegram_account::TelegramAccountChannel,
+    window: zeroclaw_channels::telegram_account::SelectiveReceiveWindow,
+    now_secs: u64,
+) -> Result<(
+    zeroclaw_channels::telegram_account::SelectiveTextReceipt,
+    TextUpdate,
+)> {
+    let enrolled = window.enrollment();
+    let header = source.header(enrolled, now_secs)?;
+    let receipt =
+        channel.capture_selective_receive(window, header.message_id, header.sent_at_secs)?;
+    receipt.check_projection_deadline()?;
+    let text = header.into_text(enrolled, source.body(header.kind)?)?;
+    Ok((receipt, text))
+}
+impl ProjectionSource for ProjectedUpdate<'_> {
+    fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
+        self.project::<Envelope>()
+            .map_err(|_| anyhow::Error::msg("account native metadata malformed"))?
+            .validate(enrolled, now_secs)
+    }
+    fn body(&self, kind: TextKind) -> Result<String> {
+        match kind {
+            TextKind::Plain => self
+                .project::<BodyEnvelope>()
+                .map(|body| body.message.content.text.text),
+            TextKind::RegularEmoji => self
+                .project::<EmojiEnvelope>()
+                .map(|body| body.message.content.emoji),
+        }
+        .map_err(|_| anyhow::Error::msg("account native body malformed"))
+    }
+}
+/// Call only within the same borrowed native receive callback, on the
+/// dedicated native owner thread. The owner must process identity and
+/// authorization updates before requesting another window; this routine
+/// is not itself a receive loop. The exact ClientId must be independently
+/// correlated by that owner with the verified account enrollment.
+pub(super) fn capture_projected_text(
+    channel: &TelegramAccountChannel,
+    window: SelectiveReceiveWindow,
+    expected_client: ClientId,
+    actual_client: ClientId,
+    update: &ProjectedUpdate<'_>,
+) -> Result<(SelectiveTextReceipt, TextUpdate)> {
+    ensure!(
+        actual_client == expected_client && update.kind() == "updateNewMessage",
+        "account native receive client/update denied"
+    );
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    capture_actor_text(update, channel, window, now_secs)
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn raw_fixture(date: u64) -> serde_json::Value {
+    serde_json::json!({
+        "@type":"updateNewMessage",
+        "message":{
+            "@type":"message","id":7,"chat_id":42,
+            "sender_id":{"@type":"messageSenderUser","user_id":42},
+            "date":date,"edit_date":0,"is_outgoing":false,"is_from_offline":false,
+            "can_be_saved":true,"has_timestamped_media":false,"is_channel_post":false,
+            "is_paid_star_suggested_post":false,"is_paid_gram_suggested_post":false,
+            "self_destruct_in":0.0,"auto_delete_in":0.0,"via_bot_user_id":0,
+            "sender_business_bot_user_id":0,"paid_message_star_count":0,
+            "media_album_id":"0","ephemeral_message_id":0,
+            "content":{"@type":"messageText","text":{"@type":"formattedText","text":"synthetic owner text","entities":[]}}
+        }
+    })
+}
+
+#[cfg(all(test, unix))]
+struct RawFixture<'a> {
+    wire: &'a str,
+    body_calls: std::cell::Cell<usize>,
+}
+#[cfg(all(test, unix))]
+impl ProjectionSource for RawFixture<'_> {
+    fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader> {
+        serde_json::from_str::<Envelope>(self.wire)
+            .map_err(|_| anyhow::Error::msg("fixture metadata malformed"))?
+            .validate(enrolled, now_secs)
+    }
+    fn body(&self, kind: TextKind) -> Result<String> {
+        self.body_calls.set(self.body_calls.get() + 1);
+        match kind {
+            TextKind::Plain => serde_json::from_str::<BodyEnvelope>(self.wire)
+                .map(|body| body.message.content.text.text),
+            TextKind::RegularEmoji => serde_json::from_str::<EmojiEnvelope>(self.wire)
+                .map(|body| body.message.content.emoji),
+        }
+        .map_err(|_| anyhow::Error::msg("fixture body malformed"))
+    }
+}
+#[cfg(all(test, unix))]
+pub(super) fn capture_fixture(
+    channel: &TelegramAccountChannel,
+    epoch: zeroclaw_channels::telegram_account::NativeIdentityEpoch,
+    wire: serde_json::Value,
+) -> Result<(SelectiveTextReceipt, TextUpdate)> {
+    let wire = wire.to_string();
+    let source = RawFixture {
+        wire: &wire,
+        body_calls: std::cell::Cell::new(0),
+    };
+    let window = channel.begin_selective_receive_for(epoch)?;
+    capture_actor_text(&source, channel, window, crate::test_support::now())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::test_support::{Actor, ENROLLMENT, now};
+    use std::cell::Cell;
+
+    #[tokio::test]
+    async fn actual_actor_capture_precedes_body_and_revoked_window_never_decodes() {
+        let actor = Actor::open().await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let (receipt, update, stale_window) = std::thread::spawn(move || {
+            let wire = raw_fixture(now()).to_string();
+            let source = RawFixture {
+                wire: &wire,
+                body_calls: Cell::new(0),
+            };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            let (receipt, update) = capture_actor_text(&source, &channel, window, now()).unwrap();
+            assert_eq!(source.body_calls.get(), 1);
+            let stale = channel.begin_selective_receive_for(epoch).unwrap();
+            (receipt, update, stale)
+        })
+        .join()
+        .unwrap();
+        actor
+            .channel
+            .submit_selective_text(receipt, update)
+            .await
+            .unwrap();
+        actor.channel.revoke_native_chat_consent().await.unwrap();
+        let channel = actor.channel.clone();
+        std::thread::spawn(move || {
+            let wire = raw_fixture(now()).to_string();
+            let source = RawFixture {
+                wire: &wire,
+                body_calls: Cell::new(0),
+            };
+            assert!(capture_actor_text(&source, &channel, stale_window, now()).is_err());
+            assert_eq!(source.body_calls.get(), 0);
+        })
+        .join()
+        .unwrap();
+        actor.channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn selective_invalid_metadata_refuses_before_body_and_regular_emoji_is_text_only() {
+        let actor = Actor::open().await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        std::thread::spawn(move || {
+            let mut cases=Vec::new();
+            for field in ["id","chat_id","sender_id","date","edit_date","is_outgoing","is_from_offline",
+                "can_be_saved","has_timestamped_media","is_channel_post","is_paid_star_suggested_post",
+                "is_paid_gram_suggested_post","self_destruct_in","auto_delete_in","via_bot_user_id",
+                "sender_business_bot_user_id","paid_message_star_count","media_album_id","ephemeral_message_id"] {
+                let mut raw=raw_fixture(now());
+                raw["message"].as_object_mut().unwrap().remove(field);
+                cases.push(raw);
+            }
+            for field in ["receiver_id","sending_state","scheduling_state","forward_info","import_info",
+                "suggested_post_info","reply_to","topic_id","self_destruct_type","guest_bot_caller_id",
+                "restriction_info","ephemeral_content","reply_markup"] {
+                let mut raw=raw_fixture(now());
+                raw["message"][field]=serde_json::json!({"@type":"fixture"});
+                cases.push(raw);
+            }
+            for (field,value) in [
+                ("chat_id",serde_json::json!(43)),
+                ("sender_id",serde_json::json!({"@type":"messageSenderUser","user_id":43})),
+                ("is_outgoing",serde_json::json!(true)),
+                ("can_be_saved",serde_json::json!(false)),
+                ("content",serde_json::json!({"@type":"messagePhoto"})),
+                ("content",serde_json::json!({"@type":"messageText","text":{"@type":"formattedText","text":"fixture","entities":[{}]}})),
+                ("content",serde_json::json!({"@type":"messageText","link_preview":{},"text":{"@type":"formattedText","text":"fixture","entities":[]}})),
+            ] {
+                let mut raw=raw_fixture(now());
+                raw["message"][field]=value;
+                cases.push(raw);
+            }
+            let mut emoji=raw_fixture(now());
+            emoji["message"]["content"]=serde_json::json!({
+                "@type":"messageAnimatedEmoji","animated_emoji":{"@type":"animatedEmoji","is_regular_emoji":true,
+                "sticker":{"ignored":"fixture"}},"emoji":"😀"
+            });
+            let mut custom=emoji.clone();
+            custom["message"]["content"]["animated_emoji"]["is_regular_emoji"]=false.into();
+            cases.push(custom);
+            let mut mixed=emoji.clone();
+            mixed["message"]["content"]["audio"]=serde_json::json!({"@type":"audio"});
+            cases.push(mixed);
+            for raw in cases {
+                let wire=raw.to_string();
+                let source=RawFixture{wire:&wire,body_calls:Cell::new(0)};
+                let window=channel.begin_selective_receive_for(epoch).unwrap();
+                assert!(capture_actor_text(&source,&channel,window,now()).is_err());
+                assert_eq!(source.body_calls.get(),0);
+            }
+            let wire=emoji.to_string();
+            let source=RawFixture{wire:&wire,body_calls:Cell::new(0)};
+            let window=channel.begin_selective_receive_for(epoch).unwrap();
+            let (_,text)=capture_actor_text(&source,&channel,window,now()).unwrap();
+            assert_eq!(text.body,"😀");
+            assert_eq!(source.body_calls.get(),1);
+            // TDLib's required timestamp target flag is not media itself.
+            let mut plain=raw_fixture(now());
+            plain["message"]["has_timestamped_media"]=true.into();
+            let wire=plain.to_string();
+            let source=RawFixture{wire:&wire,body_calls:Cell::new(0)};
+            assert!(source.header(ENROLLMENT,now()).is_ok());
+        }).join().unwrap();
+        actor.channel.close().await.unwrap();
+    }
+}

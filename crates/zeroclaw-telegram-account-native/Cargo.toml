@@ -1,0 +1,31 @@
+[package]
+name = "zeroclaw-telegram-account-native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+native-projection = [
+  "dep:tdlib-native", "tdlib-native/native", "dep:zeroclaw-channels",
+  "dep:zeroclaw-config", "dep:anyhow", "dep:serde",
+  "dep:tokio", "dep:tokio-util", "dep:zeroize",
+]
+
+[dependencies]
+tdlib-native = { git = "https://github.com/yanchenko/tdlib-native", rev = "3b4a1eb75c495308ffb41ead7b38740b8d01f06a", default-features = false, optional = true }
+zeroclaw-channels = { workspace = true, features = ["channel-telegram-account"], optional = true }
+zeroclaw-config = { workspace = true, optional = true }
+anyhow = { version = "1.0", optional = true }
+serde = { version = "1.0", features = ["derive"], optional = true }
+tokio = { version = "1.52", features = ["macros", "rt", "sync", "time"], optional = true }
+tokio-util = { version = "0.7", default-features = false, optional = true }
+zeroize = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = "1.0"
+zeroclaw-api.workspace = true
+zeroclaw-spawn.workspace = true
+tempfile = "3.26"
