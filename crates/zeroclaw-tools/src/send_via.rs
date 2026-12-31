@@ -1344,7 +1344,7 @@ impl Tool for SendViaTool {
                 output: ToolOutput::json(json!({
                     "target": resolved_channel.as_deref().unwrap_or("<originating>"),
                     "status": if has_turn_routing() { "rejected" } else { "ignored" },
-                    "reason": if text_only_rejected { "the originating draft can only be finalized as text on its existing receipt".to_string() }
+                    "reason": if text_only_rejected { crate::i18n::get_required_tool_string("tool-send-via-error-text-only-draft") }
                         else if has_turn_routing() { crate::i18n::get_required_tool_string("tool-send-via-final-attachment-error-staged-route") }
                         else { "routing is only available while handling a channel turn".to_string() }
                 })),
