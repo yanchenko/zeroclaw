@@ -1153,6 +1153,7 @@ impl WebAccountController {
     pub async fn claim(
         &self,
         config: &Config,
+        live: LiveConfigHandle,
         generation: CancellationToken,
     ) -> Result<Option<ManagedAccount>> {
         let mut state = self.0.lock().await;
@@ -1194,7 +1195,7 @@ impl WebAccountController {
             record.scope.enrollment(),
             record.scope.state_directory.join("receipts.sqlite"),
             generation,
-            Some(config),
+            Some(live),
         )
         .await?;
         let control = host.control();
@@ -1970,7 +1971,7 @@ mod tests {
         };
         let first = WebAccountController::default();
         let mut managed = first
-            .claim(&config, CancellationToken::new())
+            .claim(&config, live.handle(), CancellationToken::new())
             .await
             .unwrap()
             .unwrap();
@@ -2021,7 +2022,7 @@ mod tests {
 
         let fresh = WebAccountController::default();
         let mut managed = fresh
-            .claim(&config, CancellationToken::new())
+            .claim(&config, live.handle(), CancellationToken::new())
             .await
             .unwrap()
             .unwrap();
@@ -2206,7 +2207,7 @@ mod tests {
         let live = zeroclaw_config::live::LiveConfig::new(config.clone());
         let controller = WebAccountController::default();
         let managed = controller
-            .claim(&config, CancellationToken::new())
+            .claim(&config, live.handle(), CancellationToken::new())
             .await
             .unwrap()
             .unwrap();
@@ -2757,7 +2758,11 @@ mod tests {
             .owner_id = 43;
         assert!(
             controller
-                .claim(&wrong, CancellationToken::new())
+                .claim(
+                    &wrong,
+                    zeroclaw_config::live::LiveConfig::new(wrong.clone()).handle(),
+                    CancellationToken::new()
+                )
                 .await
                 .is_err()
         );
@@ -2772,30 +2777,32 @@ mod tests {
         assert!(!controller.has_claim_candidate(&changed).await);
         assert!(
             controller
-                .claim(&changed, CancellationToken::new())
+                .claim(
+                    &changed,
+                    zeroclaw_config::live::LiveConfig::new(changed.clone()).handle(),
+                    CancellationToken::new()
+                )
                 .await
                 .is_err()
         );
         assert!(controller.has_claim_candidate(&committed).await);
+        let live = zeroclaw_config::live::LiveConfig::new(committed.clone());
         let managed = controller
-            .claim(&committed, CancellationToken::new())
+            .claim(&committed, live.handle(), CancellationToken::new())
             .await
             .unwrap()
             .unwrap();
         assert!(!controller.has_claim_candidate(&committed).await);
         assert!(
             controller
-                .claim(&committed, CancellationToken::new())
+                .claim(&committed, live.handle(), CancellationToken::new())
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(
             controller
-                .status(
-                    &zeroclaw_config::live::LiveConfig::new(committed.clone()).handle(),
-                    "other-operator"
-                )
+                .status(&live.handle(), "other-operator")
                 .await
                 .candidate
                 .is_none()

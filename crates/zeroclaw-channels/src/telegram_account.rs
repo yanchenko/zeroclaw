@@ -81,6 +81,52 @@ pub fn configured_voice_tts(
         .map(Arc::new)
 }
 
+/// Managed voice note synthesis always resolves from the same live config
+/// authority as the owning daemon generation. No cached provider or key.
+struct LiveVoiceTts {
+    owner: String,
+    enrollment: AccountEnrollment,
+    live: zeroclaw_config::live::LiveConfigHandle,
+}
+
+#[derive(Clone)]
+struct VoiceConfigFence {
+    live: zeroclaw_config::live::LiveConfigHandle,
+    revision: zeroclaw_config::live::ConfigRevision,
+}
+impl VoiceConfigFence {
+    fn current(&self) -> bool {
+        self.live.revision() == self.revision
+    }
+}
+impl LiveVoiceTts {
+    fn resolve(&self, alias: &str) -> Result<(Arc<TtsManager>, VoiceConfigFence)> {
+        let (config, revision) = self.live.snapshot_with_revision();
+        crate::orchestrator::validate_native_account_owner(
+            &config,
+            &crate::orchestrator::enabled_agent_aliases(&config),
+            &format!("{KIND}.{alias}"),
+            &self.owner,
+        )?;
+        let profile = config.telegram_account_web_profile(alias, &self.owner)?;
+        ensure!(
+            profile.account_generation == self.enrollment.account_generation
+                && profile.self_id == self.enrollment.self_id
+                && profile.owner_id == self.enrollment.owner_id
+                && profile.owner_chat_id == self.enrollment.owner_chat_id,
+            "account voice TTS owner enrollment changed"
+        );
+        let manager = configured_voice_tts(&config, &self.owner)
+            .ok_or_else(|| anyhow::Error::msg("account voice TTS unavailable"))?;
+        let fence = VoiceConfigFence {
+            live: self.live.clone(),
+            revision,
+        };
+        ensure!(fence.current(), "account voice configuration changed");
+        Ok((manager, fence))
+    }
+}
+
 /// Measure one bounded mono Ogg/Opus stream, without decoding audio.
 pub fn outbound_voice_duration(data: &[u8]) -> Option<i32> {
     if data.is_empty() || data.len() as u64 > MAX_OUTBOUND_MEDIA_BYTES {
@@ -688,6 +734,7 @@ pub struct OutboundText {
     text: String,
     media: Option<OutboundMedia>,
     permission: Option<MediaPermission>,
+    voice_config: Option<VoiceConfigFence>,
     cancel: Option<CancellationToken>,
     deadline: Instant,
     completion: oneshot::Sender<SubmissionOutcome>,
@@ -705,6 +752,7 @@ pub struct ClaimedOutboundText {
     media_kind: Option<OutboundMediaKind>,
     permission: Option<MediaPermission>,
     permission_stop: Option<CancellationToken>,
+    voice_config: Option<VoiceConfigFence>,
     captured: Authority,
     cancel: Option<CancellationToken>,
     deadline: Instant,
@@ -738,6 +786,10 @@ impl ClaimedOutboundText {
     }
     pub fn cancelled_or_expired(&self) -> bool {
         self.completion.is_closed()
+            || self
+                .voice_config
+                .as_ref()
+                .is_some_and(|fence| !fence.current())
             || self.grant_stop.is_cancelled()
             || self.actor_stop.is_cancelled()
             || self
@@ -1550,7 +1602,7 @@ pub struct TelegramAccountChannel {
     outgoing_tx: async_mpsc::Sender<OutboundText>,
     media_tx: async_mpsc::Sender<DeferredMediaOffer>,
     media_rx: Mutex<Option<async_mpsc::Receiver<DeferredMediaOffer>>>,
-    voice_tts: Option<Arc<TtsManager>>,
+    voice_tts: Option<LiveVoiceTts>,
     listener_cancel: std::sync::Mutex<Option<CancellationToken>>,
     typing_pending: AtomicBool,
     reaction_tx: async_mpsc::Sender<NativeReactionOffer>,
@@ -1571,7 +1623,7 @@ impl TelegramAccountChannel {
         alias: String,
         enrollment: AccountEnrollment,
         db: PathBuf,
-        voice_tts: Option<Arc<TtsManager>>,
+        voice_tts: Option<(String, zeroclaw_config::live::LiveConfigHandle)>,
     ) -> Result<(Self, async_mpsc::Receiver<OutboundText>)> {
         zeroclaw_config::helpers::validate_alias_key(&alias)
             .map_err(|_| anyhow::Error::msg("invalid account alias"))?;
@@ -1590,7 +1642,11 @@ impl TelegramAccountChannel {
                 outgoing_tx,
                 media_tx,
                 media_rx: Mutex::new(Some(media_rx)),
-                voice_tts,
+                voice_tts: voice_tts.map(|(owner, live)| LiveVoiceTts {
+                    owner,
+                    enrollment,
+                    live,
+                }),
                 listener_cancel: std::sync::Mutex::new(None),
                 typing_pending: AtomicBool::new(false),
                 reaction_tx,
@@ -1767,6 +1823,14 @@ impl TelegramAccountChannel {
     }
 
     pub fn outbound_voice_notes_enabled(&self) -> bool {
+        self.voice_tts
+            .as_ref()
+            .is_some_and(|source| source.resolve(&self.alias).is_ok())
+    }
+
+    /// The exact managed peer's note privacy metadata is needed if an
+    /// operator enables a selected TTS later, without restarting the host.
+    pub fn tracks_voice_note_permission(&self) -> bool {
         self.voice_tts.is_some()
     }
 
@@ -2965,6 +3029,7 @@ impl TelegramAccountChannel {
                     text: notice.kind.text().into(),
                     media: None,
                     permission: None,
+                    voice_config: None,
                     cancel: None,
                     deadline: ticket.deadline.min(Instant::now() + COMMAND_TIMEOUT),
                     completion,
@@ -3017,6 +3082,10 @@ impl TelegramAccountChannel {
                     && s.gate.same_identity_epoch(identity.0)
                     && s.gate.check_chat(offer.captured).is_ok()
                     && s.check_media_permission(offer.permission)
+                    && offer
+                        .voice_config
+                        .as_ref()
+                        .is_none_or(VoiceConfigFence::current)
                     && !offer
                         .cancel
                         .as_ref()
@@ -3057,6 +3126,7 @@ impl TelegramAccountChannel {
                     permission: offer.permission,
                     media: offer.media,
                     permission_stop,
+                    voice_config: offer.voice_config,
                     captured: offer.captured,
                     cancel: offer.cancel,
                     deadline,
@@ -3081,6 +3151,7 @@ impl TelegramAccountChannel {
         let handoff = claim.handoff.clone();
         let grant_stop = claim.grant_stop.clone();
         let permission = claim.permission;
+        let voice_config = claim.voice_config.clone();
         self.worker
             .call_before_native_handoff(move |s| {
                 s.expire(Instant::now());
@@ -3090,7 +3161,8 @@ impl TelegramAccountChannel {
                         && !grant_stop.is_cancelled()
                         && s.gate.same_identity_epoch(identity.0)
                         && s.gate.check_chat(captured).is_ok()
-                        && s.check_media_permission(permission),
+                        && s.check_media_permission(permission)
+                        && voice_config.as_ref().is_none_or(VoiceConfigFence::current),
                     "account native handoff authority denied"
                 );
                 match purpose {
@@ -3237,11 +3309,10 @@ impl TelegramAccountChannel {
         id: &str,
         text: &str,
         cancel: Option<CancellationToken>,
+        manager: &TtsManager,
+        fence: &VoiceConfigFence,
     ) -> Result<(Authority, u64, CancellationToken, OutboundMedia)> {
-        let manager = self
-            .voice_tts
-            .as_ref()
-            .ok_or_else(|| anyhow::Error::msg("account voice TTS unavailable"))?;
+        ensure!(fence.current(), "account voice configuration changed");
         ensure!(
             crate::util::voice_reply_skip_reason(text).is_none()
                 && text.chars().count() <= manager.max_text_length(),
@@ -3249,6 +3320,7 @@ impl TelegramAccountChannel {
         );
         let id = id.to_owned();
         let cancellation = cancel.clone();
+        let reserve_fence = fence.clone();
         let (captured, revision, deadline, lifetime) = self
             .worker
             .call_before_native_handoff(move |s| {
@@ -3257,6 +3329,7 @@ impl TelegramAccountChannel {
                     !cancellation
                         .as_ref()
                         .is_some_and(CancellationToken::is_cancelled)
+                        && reserve_fence.current()
                         && s.voice_allowed
                         && s.active.get(&id).is_some_and(|a| a.bound
                             && !a.sent
@@ -3278,6 +3351,12 @@ impl TelegramAccountChannel {
                 ))
             })
             .await?;
+        ensure!(
+            fence.current()
+                && !lifetime.is_cancelled()
+                && !cancel.as_ref().is_some_and(CancellationToken::is_cancelled),
+            "account voice configuration or receipt changed before synthesis"
+        );
         let data = tokio::select! { biased;
             _ = self.worker.stop.cancelled() => Err(anyhow::Error::msg("account voice stopped")),
             _ = lifetime.cancelled() => Err(anyhow::Error::msg("account voice permission revoked")),
@@ -3285,6 +3364,12 @@ impl TelegramAccountChannel {
             result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), manager.synthesize_opus(text)) =>
                 result.ok().and_then(|r| r.ok()).ok_or_else(|| anyhow::Error::msg("account voice synthesis unavailable")),
         }?;
+        ensure!(
+            fence.current()
+                && !lifetime.is_cancelled()
+                && !cancel.as_ref().is_some_and(CancellationToken::is_cancelled),
+            "account voice configuration or receipt changed"
+        );
         let duration_secs = outbound_voice_duration(&data)
             .ok_or_else(|| anyhow::Error::msg("account voice output is not bounded mono Opus"))?;
         Ok((
@@ -3296,6 +3381,126 @@ impl TelegramAccountChannel {
                 duration_secs,
             },
         ))
+    }
+
+    async fn send_final_bound(
+        &self,
+        message: &SendMessage,
+        voice: Option<(Arc<TtsManager>, VoiceConfigFence)>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<()> {
+        let id = self.outbound_receipt(message)?;
+        let text = message.content.clone();
+        let (reservation, media, voice_config) = if let Some((manager, fence)) = voice {
+            let (captured, revision, lifetime, media) = self
+                .prepare_outbound_voice(&id, &text, cancel.clone(), &manager, &fence)
+                .await?;
+            (
+                Some((captured, revision, lifetime)),
+                Some(media),
+                Some(fence),
+            )
+        } else {
+            (
+                None,
+                message
+                    .attachments
+                    .first()
+                    .cloned()
+                    .map(OutboundMedia::Document),
+                None,
+            )
+        };
+        let timeout = if media.is_some() {
+            MEDIA_SEND_TIMEOUT
+        } else {
+            COMMAND_TIMEOUT
+        };
+        let (completion, receipt) = oneshot::channel();
+        let handoff = Arc::new(OutboundHandoff::default());
+        let offer_handoff = handoff.clone();
+        let outbound = self.outgoing_tx.clone();
+        let cancel_before = cancel.clone();
+        let enqueued = self
+            .worker
+            .call_before_native_handoff(move |s| {
+                s.expire(Instant::now());
+                ensure!(
+                    !cancel_before
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                        && voice_config.as_ref().is_none_or(VoiceConfigFence::current),
+                    "account send cancelled or configuration changed"
+                );
+                let allowed = s.active.get(&id).is_some_and(|a| {
+                    a.bound
+                        && s.gate.check_chat(a.captured).is_ok()
+                        && match reservation.as_ref() {
+                            None => !a.sent,
+                            Some((captured, _, lifetime)) => {
+                                a.sent
+                                    && !a.claimed
+                                    && !a.handed_off
+                                    && a.captured == *captured
+                                    && a.voice_preparation.is_some()
+                                    && !lifetime.is_cancelled()
+                            }
+                        }
+                });
+                let permission = match media.as_ref().map(OutboundMedia::kind) {
+                    None => None,
+                    Some(OutboundMediaKind::Document) => {
+                        Some(MediaPermission::Document(s.document_permission_revision))
+                    }
+                    Some(OutboundMediaKind::VoiceNote) => Some(MediaPermission::Voice(
+                        reservation
+                            .as_ref()
+                            .ok_or_else(|| anyhow::Error::msg("account voice reservation absent"))?
+                            .1,
+                    )),
+                };
+                ensure!(
+                    allowed && s.check_media_permission(permission),
+                    "account send authority denied"
+                );
+                let active = s
+                    .active
+                    .get_mut(&id)
+                    .ok_or_else(|| anyhow::Error::msg("account receipt absent"))?;
+                active.sent = true;
+                let captured = active.captured;
+                let deadline = active.deadline.min(
+                    Instant::now()
+                        .checked_add(timeout)
+                        .ok_or_else(|| anyhow::Error::msg("account outbound deadline overflow"))?,
+                );
+                // Commit under the same serialized authority check. Native worker
+                // must additionally gate its actual claim before an external write.
+                outbound
+                    .try_send(OutboundText {
+                        handoff: offer_handoff,
+                        purpose: OutboundPurpose::AgentFinal(id),
+                        captured,
+                        text,
+                        media,
+                        permission,
+                        voice_config,
+                        cancel: cancel_before,
+                        deadline,
+                        completion,
+                    })
+                    .map_err(|_| anyhow::Error::msg("account outbound queue full"))?;
+                Ok(())
+            })
+            .await;
+        if let Err(error) = enqueued {
+            if !handoff.retire_unoffered(true) {
+                self.worker.stop.cancel();
+                anyhow::bail!("account send outcome unknown");
+            }
+            return Err(error);
+        }
+        self.wait_outbound(receipt, cancel, handoff, timeout).await
     }
 
     async fn wait_outbound(
@@ -3898,112 +4103,39 @@ impl Channel for TelegramAccountChannel {
     /// Only shared runtime final response may consume the one-shot receipt.
     /// Progress, system notices and error routes must not consume it.
     async fn send_final(&self, message: &SendMessage) -> Result<()> {
-        let id = self.outbound_receipt(message)?;
-        let text = message.content.clone();
-        let cancel = message.cancellation_token.clone();
-        let (reservation, media) = if message.force_voice {
-            let (captured, revision, lifetime, media) = self
-                .prepare_outbound_voice(&id, &text, cancel.clone())
-                .await?;
-            (Some((captured, revision, lifetime)), Some(media))
-        } else {
-            (
-                None,
-                message
-                    .attachments
-                    .first()
-                    .cloned()
-                    .map(OutboundMedia::Document),
-            )
-        };
-        let timeout = if media.is_some() {
-            MEDIA_SEND_TIMEOUT
-        } else {
-            COMMAND_TIMEOUT
-        };
-        let (completion, receipt) = oneshot::channel();
-        let handoff = Arc::new(OutboundHandoff::default());
-        let offer_handoff = handoff.clone();
-        let outbound = self.outgoing_tx.clone();
-        let cancel_before = cancel.clone();
-        let enqueued = self
-            .worker
-            .call_before_native_handoff(move |s| {
-                s.expire(Instant::now());
-                ensure!(
-                    !cancel_before
-                        .as_ref()
-                        .is_some_and(CancellationToken::is_cancelled),
-                    "account send cancelled"
-                );
-                let allowed = s.active.get(&id).is_some_and(|a| {
-                    a.bound
-                        && s.gate.check_chat(a.captured).is_ok()
-                        && match reservation.as_ref() {
-                            None => !a.sent,
-                            Some((captured, _, lifetime)) => {
-                                a.sent
-                                    && !a.claimed
-                                    && !a.handed_off
-                                    && a.captured == *captured
-                                    && a.voice_preparation.is_some()
-                                    && !lifetime.is_cancelled()
-                            }
-                        }
-                });
-                let permission = match media.as_ref().map(OutboundMedia::kind) {
-                    None => None,
-                    Some(OutboundMediaKind::Document) => {
-                        Some(MediaPermission::Document(s.document_permission_revision))
-                    }
-                    Some(OutboundMediaKind::VoiceNote) => Some(MediaPermission::Voice(
-                        reservation
-                            .as_ref()
-                            .ok_or_else(|| anyhow::Error::msg("account voice reservation absent"))?
-                            .1,
-                    )),
-                };
-                ensure!(
-                    allowed && s.check_media_permission(permission),
-                    "account send authority denied"
-                );
-                let active = s
-                    .active
-                    .get_mut(&id)
-                    .ok_or_else(|| anyhow::Error::msg("account receipt absent"))?;
-                active.sent = true;
-                let captured = active.captured;
-                let deadline = active.deadline.min(
-                    Instant::now()
-                        .checked_add(timeout)
-                        .ok_or_else(|| anyhow::Error::msg("account outbound deadline overflow"))?,
-                );
-                // Commit under the same serialized authority check. Native worker
-                // must additionally gate its actual claim before an external write.
-                outbound
-                    .try_send(OutboundText {
-                        handoff: offer_handoff,
-                        purpose: OutboundPurpose::AgentFinal(id),
-                        captured,
-                        text,
-                        media,
-                        permission,
-                        cancel: cancel_before,
-                        deadline,
-                        completion,
-                    })
-                    .map_err(|_| anyhow::Error::msg("account outbound queue full"))?;
-                Ok(())
-            })
-            .await;
-        if let Err(error) = enqueued {
-            if !handoff.retire_unoffered(true) {
-                self.worker.stop.cancel();
-                anyhow::bail!("account send outcome unknown");
-            }
-            return Err(error);
+        if !message.force_voice {
+            return self
+                .send_final_bound(message, None, message.cancellation_token.clone())
+                .await;
         }
-        self.wait_outbound(receipt, cancel, handoff, timeout).await
+        // Resolve once from the current owner-owned configuration. The
+        // revision is checked at every later custody boundary.
+        let (manager, fence) = self
+            .voice_tts
+            .as_ref()
+            .ok_or_else(|| anyhow::Error::msg("account voice TTS unavailable"))?
+            .resolve(&self.alias)?;
+        let cancel = message
+            .cancellation_token
+            .as_ref()
+            .map(CancellationToken::child_token)
+            .unwrap_or_default();
+        let delivery = self.send_final_bound(
+            message,
+            Some((manager, fence.clone())),
+            Some(cancel.clone()),
+        );
+        tokio::pin!(delivery);
+        tokio::select! { biased;
+            _ = fence.live.changed_since(fence.revision) => {
+                // Never drop a submitted send without resolving its existing
+                // custody. Only this reply's child is cancelled.
+                cancel.cancel();
+                let _ = delivery.await;
+                anyhow::bail!("account voice configuration changed");
+            }
+            result = &mut delivery => result,
+        }
     }
 }
 
@@ -4039,7 +4171,7 @@ mod tests {
 
     async fn enrolled_with_tts(
         db: PathBuf,
-        voice_tts: Option<Arc<TtsManager>>,
+        voice_tts: Option<(String, zeroclaw_config::live::LiveConfigHandle)>,
     ) -> (
         Arc<TelegramAccountChannel>,
         async_mpsc::Receiver<OutboundText>,
@@ -5046,10 +5178,38 @@ mod tests {
                 },
             },
         );
-        let manager = configured_voice_tts(&config, "agent").unwrap();
         let dir = private_test_dir();
-        let (channel, mut outbound, epoch) =
-            enrolled_with_tts(dir.path().join("receipts.sqlite"), Some(manager)).await;
+        config
+            .agents
+            .get_mut("agent")
+            .unwrap()
+            .channels
+            .push("telegram_account.private".into());
+        config.channels.telegram_account.insert(
+            "private".into(),
+            zeroclaw_config::schema::TelegramAccountConfig {
+                enabled: true,
+                account_generation: ENROLLMENT.account_generation,
+                self_id: ENROLLMENT.self_id,
+                owner_id: ENROLLMENT.owner_id,
+                owner_chat_id: ENROLLMENT.owner_chat_id,
+                api_id: 1,
+                native_library: dir
+                    .path()
+                    .join("native-fixture")
+                    .to_string_lossy()
+                    .into_owned(),
+                state_directory: dir.path().to_string_lossy().into_owned(),
+                web_vault: Some(zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT.into()),
+                ..Default::default()
+            },
+        );
+        let live = zeroclaw_config::live::LiveConfig::new(config);
+        let (channel, mut outbound, epoch) = enrolled_with_tts(
+            dir.path().join("receipts.sqlite"),
+            Some(("agent".into(), live.handle())),
+        )
+        .await;
         let (msg, listener) = bound_text(&channel, epoch).await;
         channel
             .update_native_voice_permissions(epoch, Some(true), Some(false))

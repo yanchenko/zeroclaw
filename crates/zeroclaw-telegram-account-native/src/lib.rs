@@ -105,15 +105,44 @@ mod test_support {
         ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-            let live_tts =
-                voice_config.map(|config| zeroclaw_config::live::LiveConfig::new(config.clone()));
+            let live_tts = voice_config.map(|config| {
+                let mut config = config.clone();
+                config
+                    .agents
+                    .get_mut("agent")
+                    .unwrap()
+                    .channels
+                    .push("telegram_account.private".into());
+                config.channels.telegram_account.insert(
+                    "private".into(),
+                    zeroclaw_config::schema::TelegramAccountConfig {
+                        enabled: true,
+                        account_generation: ENROLLMENT.account_generation,
+                        self_id: ENROLLMENT.self_id,
+                        owner_id: ENROLLMENT.owner_id,
+                        owner_chat_id: ENROLLMENT.owner_chat_id,
+                        api_id: 1,
+                        native_library: dir
+                            .path()
+                            .join("native-fixture")
+                            .to_string_lossy()
+                            .into_owned(),
+                        state_directory: dir.path().to_string_lossy().into_owned(),
+                        web_vault: Some(
+                            zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT.into(),
+                        ),
+                        ..Default::default()
+                    },
+                );
+                zeroclaw_config::live::LiveConfig::new(config)
+            });
             let (channel, outbound) = TelegramAccountChannel::open_with_tts(
                 "private".into(),
                 ENROLLMENT,
                 dir.path().join("receipts.sqlite"),
-                voice_config.and_then(|config| {
-                    zeroclaw_channels::telegram_account::configured_voice_tts(config, "agent")
-                }),
+                live_tts
+                    .as_ref()
+                    .map(|live| ("agent".to_owned(), live.handle())),
             )
             .await
             .unwrap();

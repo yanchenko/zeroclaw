@@ -191,13 +191,11 @@ impl NativeAccountHost {
         enrollment: AccountEnrollment,
         receipt_db: PathBuf,
         generation: CancellationToken,
-        voice_config: Option<&Config>,
+        voice_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     ) -> Result<Self> {
         let cancel = generation.child_token();
         ensure!(!cancel.is_cancelled(), "native account generation stopped");
-        let voice_tts = voice_config.and_then(|config| {
-            zeroclaw_channels::telegram_account::configured_voice_tts(config, &agent)
-        });
+        let voice_tts = voice_config.map(|live| (agent.clone(), live));
         let (channel, outbound) =
             TelegramAccountChannel::open_with_tts(alias, enrollment, receipt_db, voice_tts).await?;
         let channel = Arc::new(channel);
