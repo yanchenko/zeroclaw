@@ -251,7 +251,7 @@ test("Telegram Account Connection offers its configuration paths", async () => {
   const root = await mountAt("/config/channels/telegram_account/personal?tab=connection");
   const panel = root.findByProps({ role: "tabpanel" });
   const fields = panel.findAllByType("label").map((label) => label.props.htmlFor).filter((path) => typeof path === "string" && path.startsWith(`${prefix}.`));
-  assert.deepEqual(fields.sort(), ["native_library", "state_directory", "web_vault"].map((field) => `${prefix}.${field}`));
+  assert.deepEqual(fields, [`${prefix}.native_library`]);
   assert.deepEqual(writes(), []);
 });
 
