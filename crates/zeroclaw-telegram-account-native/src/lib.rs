@@ -86,6 +86,7 @@ mod test_support {
         pub epoch: NativeIdentityEpoch,
         pub outbound: mpsc::Receiver<OutboundText>,
         _registration: NativeAccountRegistration,
+        pub live_tts: Option<zeroclaw_config::live::LiveConfig>,
         _dir: tempfile::TempDir,
     }
     impl Actor {
@@ -104,6 +105,8 @@ mod test_support {
         ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let live_tts =
+                voice_config.map(|config| zeroclaw_config::live::LiveConfig::new(config.clone()));
             let (channel, outbound) = TelegramAccountChannel::open_with_tts(
                 "private".into(),
                 ENROLLMENT,
@@ -154,6 +157,7 @@ mod test_support {
                 epoch,
                 outbound,
                 _registration: registration,
+                live_tts,
                 _dir: dir,
             }
         }
