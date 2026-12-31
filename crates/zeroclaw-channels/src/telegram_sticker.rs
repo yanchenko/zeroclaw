@@ -28,14 +28,4 @@ impl StickerFormat {
     }
 }
 
-/// The provider declares the associated emoji; restrict it to a small,
-/// non-ASCII representation without whitespace, controls or ASCII words.
-pub fn is_bounded_emoji(emoji: &str) -> bool {
-    emoji.len() <= 64
-        && !emoji.is_ascii()
-        && !emoji.chars().any(|ch| {
-            ch.is_control()
-                || ch.is_whitespace()
-                || (ch.is_ascii() && !ch.is_ascii_digit() && ch != '#' && ch != '*')
-        })
-}
+pub use zeroclaw_api::channel::is_bounded_sticker_emoji as is_bounded_emoji;

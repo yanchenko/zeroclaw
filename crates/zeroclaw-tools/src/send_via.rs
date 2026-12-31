@@ -7,7 +7,10 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use zeroclaw_api::channel::{Channel, ConversationCapabilityReadiness, RoutedPeer, SendDelivery, SendMessage};
+use zeroclaw_api::channel::{
+    Channel, ConversationCapabilityReadiness, FinalStickerPolicy, RoutedPeer, SendDelivery, SendMessage,
+    StickerSelection,
+};
 use zeroclaw_api::media::MediaAttachment;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, ToolSpec};
 use zeroclaw_config::multi_agent::OutputModality;
@@ -178,7 +181,7 @@ pub struct TurnRoutingState {
     /// Confirmed immediate deliveries, retained for duplicate suppression.
     pub immediate_sends: Vec<ImmediateSendRecord>,
     origin: Option<FinalReplyOrigin>,
-    staged: Option<StagedFinalAttachment>,
+    staged: Option<StagedFinalContent>,
     text_only_draft: Option<String>,
     closed: bool,
 }
@@ -206,7 +209,7 @@ impl TurnRoutingState {
     }
 
     /// Close staging after the tool loop, move bytes to the sole final consumer.
-    pub fn take_final_attachment(&mut self) -> Option<StagedFinalAttachment> {
+    pub fn take_final_content(&mut self) -> Option<StagedFinalContent> {
         self.origin = None;
         self.closed = true;
         self.staged.take()
@@ -221,6 +224,8 @@ pub struct FinalReplyOrigin {
     recipient: String,
     receipt: String,
     allowed: Arc<dyn Fn() -> bool + Send + Sync>,
+    attachment: bool,
+    sticker: bool,
 }
 impl FinalReplyOrigin {
     pub fn new(
@@ -236,6 +241,21 @@ impl FinalReplyOrigin {
             recipient,
             receipt,
             allowed: Arc::new(allowed),
+            attachment: true,
+            sticker: false,
+        }
+    }
+
+    pub fn with_capabilities(mut self, attachment: bool, sticker: bool) -> Self {
+        self.attachment = attachment;
+        self.sticker = sticker;
+        self
+    }
+
+    fn supports(&self, kind: FinalReplyKind) -> bool {
+        match kind {
+            FinalReplyKind::Attachment => self.attachment,
+            FinalReplyKind::Sticker => self.sticker,
         }
     }
 
@@ -252,45 +272,84 @@ impl FinalReplyOrigin {
             && self.receipt == receipt
     }
 
-    async fn ready(&self) -> bool {
-        (self.allowed)()
-            && self
-                .channel
-                .final_reply_attachment_readiness(&self.recipient, &self.receipt)
-                .await
-                == ConversationCapabilityReadiness::Available
-            && (self.allowed)()
+    async fn ready(&self, kind: FinalReplyKind) -> bool {
+        if !self.supports(kind) || !(self.allowed)() {
+            return false;
+        }
+        let readiness = match kind {
+            FinalReplyKind::Attachment => {
+                self.channel
+                    .final_reply_attachment_readiness(&self.recipient, &self.receipt)
+                    .await
+            }
+            FinalReplyKind::Sticker => {
+                self.channel
+                    .final_reply_sticker_readiness(&self.recipient, &self.receipt)
+                    .await
+            }
+        };
+        readiness == ConversationCapabilityReadiness::Available && (self.allowed)()
     }
 }
 
-/// One owned attachment, deliberately not Debug or Clone. The callback
-/// rechecks the same live tool policy without reopening or changing its bytes.
-pub struct StagedFinalAttachment {
-    origin: FinalReplyOrigin,
-    attachment: MediaAttachment,
-    policy_current: Box<dyn Fn() -> bool + Send + Sync>,
+#[derive(Clone, Copy)]
+enum FinalReplyKind {
+    Attachment,
+    Sticker,
 }
-impl StagedFinalAttachment {
+
+/// The single owned final payload, never a second independent send route.
+pub enum FinalReplyContent {
+    Attachment(MediaAttachment),
+    Sticker(StickerSelection),
+}
+impl FinalReplyContent {
+    fn kind(&self) -> FinalReplyKind {
+        match self {
+            Self::Attachment(_) => FinalReplyKind::Attachment,
+            Self::Sticker(_) => FinalReplyKind::Sticker,
+        }
+    }
+}
+
+/// Recheck the original recipient, live policy and capability at delivery.
+pub struct StagedFinalContent {
+    origin: FinalReplyOrigin,
+    content: FinalReplyContent,
+    policy_current: FinalStickerPolicy,
+}
+impl StagedFinalContent {
+    /// A sticker replaces exactly the selected semantic emoji. If the model
+    /// instead writes prose, discard the unperformed intent, not its prose.
+    pub fn accepts_response(&self, response: &str) -> bool {
+        match &self.content {
+            FinalReplyContent::Attachment(_) => true,
+            FinalReplyContent::Sticker(selection) => response.trim() == selection.emoji(),
+        }
+    }
     pub async fn into_verified(
         self,
         key: &str,
         channel: &Arc<dyn Channel>,
         recipient: &str,
         receipt: &str,
-    ) -> Option<MediaAttachment> {
-        if self.origin.matches(key, channel, recipient, receipt)
-            && (self.policy_current)()
-            && self.origin.ready().await
-            && (self.policy_current)()
-            && channel.final_reply_attachment_valid(&self.attachment)
-            && channel
-                .final_reply_attachment_max_bytes()
-                .is_none_or(|max| self.attachment.data.len() as u64 <= max)
+    ) -> Option<(FinalReplyContent, FinalStickerPolicy)> {
+        if !self.origin.matches(key, channel, recipient, receipt)
+            || !(self.policy_current)()
+            || !self.origin.ready(self.content.kind()).await
+            || !(self.policy_current)()
         {
-            Some(self.attachment)
-        } else {
-            None
+            return None;
         }
+        if let FinalReplyContent::Attachment(attachment) = &self.content
+            && (!channel.final_reply_attachment_valid(attachment)
+                || channel
+                    .final_reply_attachment_max_bytes()
+                    .is_some_and(|max| attachment.data.len() as u64 > max))
+        {
+            return None;
+        }
+        Some((self.content, self.policy_current))
     }
 }
 
@@ -321,13 +380,16 @@ fn reject_text_only_draft() -> ToolResult {
     }
 }
 
-fn has_final_reply_origin() -> bool {
+fn has_final_reply_origin(kind: FinalReplyKind) -> bool {
     TURN_ROUTING
         .try_with(|handle| {
             handle.as_ref().is_some_and(|handle| {
                 let state = handle.lock().unwrap_or_else(|e| e.into_inner());
                 !state.closed
-                    && state.origin.is_some()
+                    && state
+                        .origin
+                        .as_ref()
+                        .is_some_and(|origin| origin.supports(kind))
                     && state.routes.is_empty()
                     && state.staged.is_none()
             })
@@ -389,7 +451,19 @@ fn schema_for_routing(routing_available: bool) -> serde_json::Value {
 }
 
 fn description_for_current_turn() -> &'static str {
-    description_for_routing(has_turn_routing())
+    static STICKER_ROUTING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if has_final_reply_origin(FinalReplyKind::Sticker) {
+        STICKER_ROUTING
+            .get_or_init(|| {
+                format!(
+                    "{} Select a Telegram sticker as the current final reply.",
+                    description_for_routing(true)
+                )
+            })
+            .as_str()
+    } else {
+        description_for_routing(has_turn_routing())
+    }
 }
 
 fn schema_for_current_turn() -> serde_json::Value {
@@ -425,6 +499,20 @@ fn project_final_attachment_description(schema: &mut serde_json::Value, eligible
     };
 }
 
+fn project_final_sticker(schema: &mut serde_json::Value) {
+    if has_final_reply_origin(FinalReplyKind::Sticker) {
+        schema["properties"]["sticker"] = json!({
+            "type": "object",
+            "description": "Select one regular Telegram sticker from a known named set for the current final reply. Omit target, body and attachments; finish with exactly the associated emoji. Available only before any visible streaming draft.",
+            "properties": {
+                "pack": {"type": "string", "description": "Telegram sticker set short name"},
+                "emoji": {"type": "string", "description": "Exact associated emoji"}
+            },
+            "required": ["pack", "emoji"], "additionalProperties": false
+        });
+    }
+}
+
 /// Re-project deferred discovery at read time, without changing a catalog shared
 /// by concurrent turns. The send tool remains the owner of its metadata.
 pub(crate) fn contextual_discovery_spec(spec: &ToolSpec) -> Option<ToolSpec> {
@@ -434,7 +522,11 @@ pub(crate) fn contextual_discovery_spec(spec: &ToolSpec) -> Option<ToolSpec> {
     let mut current = spec.clone();
     current.description = description_for_current_turn().to_string();
     let mut schema = with_advertised_attachments(spec, schema_for_current_turn());
-    project_final_attachment_description(&mut schema, has_final_reply_origin());
+    project_final_attachment_description(
+        &mut schema,
+        has_final_reply_origin(FinalReplyKind::Attachment),
+    );
+    project_final_sticker(&mut schema);
     current.parameters = Arc::new(schema);
     Some(current)
 }
@@ -774,11 +866,9 @@ impl SendViaTool {
         Ok(group.name)
     }
 
-    async fn stage_final_attachment(
-        &self,
-        target: &str,
-        path: &str,
-    ) -> Result<(String, Option<usize>), String> {
+    async fn claim_final_origin(
+        kind: FinalReplyKind,
+    ) -> Result<(TurnRoutingHandle, FinalReplyOrigin), String> {
         let handle = TURN_ROUTING
             .try_with(Clone::clone)
             .ok()
@@ -797,17 +887,77 @@ impl SendViaTool {
                     "tool-send-via-final-attachment-error-route",
                 ));
             }
+            if !state
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.supports(kind))
+            {
+                return Err(crate::i18n::get_required_tool_string(
+                    "tool-send-via-final-attachment-error-attempt",
+                ));
+            }
             state.origin.take().ok_or_else(|| {
                 crate::i18n::get_required_tool_string(
                     "tool-send-via-final-attachment-error-attempt",
                 )
             })?
         };
-        if !origin.ready().await {
+        if !origin.ready(kind).await {
             return Err(crate::i18n::get_required_tool_string(
                 "tool-send-via-final-attachment-error-receipt",
             ));
         }
+        Ok((handle, origin))
+    }
+
+    fn store_staged_final(
+        handle: &TurnRoutingHandle,
+        staged: StagedFinalContent,
+    ) -> Result<(), String> {
+        let mut state = handle.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed
+            || !state.routes.is_empty()
+            || state.staged.is_some()
+            || !(staged.origin.allowed)()
+        {
+            return Err(crate::i18n::get_required_tool_string(
+                "tool-send-via-final-attachment-error-route",
+            ));
+        }
+        state.staged = Some(staged);
+        Ok(())
+    }
+
+    async fn stage_final_sticker(&self, selection: StickerSelection) -> Result<(), String> {
+        let (handle, origin) = Self::claim_final_origin(FinalReplyKind::Sticker).await?;
+        let security = Arc::clone(&self.security);
+        let policy_origin = origin.clone();
+        let policy_current: FinalStickerPolicy = Arc::new(move || {
+            (policy_origin.allowed)()
+                && security.is_tool_allowed("send_via")
+                && security
+                    .authorize_tool_operation(ToolOperation::Act, "send_via")
+                    .is_ok()
+        });
+        if !policy_current() {
+            return Err("Sticker reply permission changed".into());
+        }
+        Self::store_staged_final(
+            &handle,
+            StagedFinalContent {
+                origin,
+                content: FinalReplyContent::Sticker(selection),
+                policy_current,
+            },
+        )
+    }
+
+    async fn stage_final_attachment(
+        &self,
+        target: &str,
+        path: &str,
+    ) -> Result<(String, Option<usize>), String> {
+        let (handle, origin) = Self::claim_final_origin(FinalReplyKind::Attachment).await?;
         let group = self.final_attachment_target(target, &origin, None)?;
         let limits = (self.attachment_limits)();
         if limits.max_attachments == 0 {
@@ -844,7 +994,7 @@ impl SendViaTool {
         let tool = self.clone();
         let target = target.to_owned();
         let policy_origin = origin.clone();
-        let policy_current = Box::new(move || {
+        let policy_current: FinalStickerPolicy = Arc::new(move || {
             let limits = (tool.attachment_limits)();
             (policy_origin.allowed)()
                 && limits.max_attachments > 0
@@ -854,23 +1004,20 @@ impl SendViaTool {
                     .final_attachment_target(&target, &policy_origin, Some(&group))
                     .is_ok()
         });
-        if !policy_current() || !origin.ready().await || !policy_current() {
+        if !policy_current() || !origin.ready(FinalReplyKind::Attachment).await || !policy_current()
+        {
             return Err(crate::i18n::get_required_tool_string(
                 "tool-send-via-final-attachment-error-changed",
             ));
         }
-        let mut state = handle.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed || !state.routes.is_empty() || state.staged.is_some() || !(origin.allowed)()
-        {
-            return Err(crate::i18n::get_required_tool_string(
-                "tool-send-via-final-attachment-error-route",
-            ));
-        }
-        state.staged = Some(StagedFinalAttachment {
-            origin,
-            attachment,
-            policy_current,
-        });
+        Self::store_staged_final(
+            &handle,
+            StagedFinalContent {
+                origin,
+                content: FinalReplyContent::Attachment(attachment),
+                policy_current,
+            },
+        )?;
         Ok((filename, caption_limit))
     }
 
@@ -1056,13 +1203,20 @@ impl Tool for SendViaTool {
             }
         }
 
+        if has_final_reply_origin(FinalReplyKind::Sticker) {
+            triggers.insert("sticker".to_string());
+        }
         triggers.into_iter().collect()
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
         let mut schema = schema_for_current_turn();
         schema["properties"]["attachments"] = self.attachments_schema();
-        project_final_attachment_description(&mut schema, has_final_reply_origin());
+        project_final_attachment_description(
+            &mut schema,
+            has_final_reply_origin(FinalReplyKind::Attachment),
+        );
+        project_final_sticker(&mut schema);
         schema
     }
 
@@ -1113,6 +1267,46 @@ impl Tool for SendViaTool {
                 });
             }
         };
+
+        if let Some(sticker) = args.get("sticker").filter(|value| !value.is_null()) {
+            let selection = sticker
+                .as_object()
+                .filter(|fields| fields.len() == 2)
+                .and_then(|fields| {
+                    StickerSelection::new(
+                        fields.get("pack")?.as_str()?,
+                        fields.get("emoji")?.as_str()?,
+                    )
+                });
+            let staged = match selection {
+                Some(selection)
+                    if target.is_none()
+                        && body.is_none()
+                        && attachment_paths.is_empty()
+                        && args.get("modality").is_none_or(|value| {
+                            value.is_null() || value.as_str() == Some("text")
+                        }) =>
+                {
+                    let emoji = selection.emoji().to_owned();
+                    self.stage_final_sticker(selection).await.map(|()| emoji)
+                }
+                _ => Err("Select only a named pack and associated emoji for this reply".into()),
+            };
+            return Ok(match staged {
+                Ok(emoji) => ToolResult {
+                    success: true,
+                    output: ToolOutput::json(
+                        json!({"status":"staged","instruction":"Finish with exactly the associated emoji", "emoji":emoji}),
+                    ),
+                    error: None,
+                },
+                Err(reason) => ToolResult {
+                    success: false,
+                    output: ToolOutput::json(json!({"status":"rejected", "reason":reason})),
+                    error: None,
+                },
+            });
+        }
 
         // ── Immediate send mode (body present) ───────────────────────────────
         if let Some(body) = body {
@@ -1289,7 +1483,7 @@ impl Tool for SendViaTool {
             if text_only_draft_owns(None) {
                 return Ok(reject_text_only_draft());
             }
-            if has_final_reply_origin() {
+            if has_final_reply_origin(FinalReplyKind::Attachment) {
                 let eligible_modality = args
                     .get("modality")
                     .is_none_or(|value| value.is_null() || value.as_str() == Some("text"));
@@ -3222,13 +3416,16 @@ mod tests {
             } else {
                 channel
             };
-            let staged = routing.lock().unwrap().take_final_attachment().unwrap();
-            assert!(routing.lock().unwrap().take_final_attachment().is_none());
+            let staged = routing.lock().unwrap().take_final_content().unwrap();
+            assert!(routing.lock().unwrap().take_final_content().is_none());
             let verified = staged
                 .into_verified("email.default", &final_channel, "ana@example.com", "bound")
                 .await;
             if matches!(change, "none" | "path") {
-                assert_eq!(verified.unwrap().data, original);
+                let Some((FinalReplyContent::Attachment(attachment), _)) = verified else {
+                    panic!("missing attachment")
+                };
+                assert_eq!(attachment.data, original);
             } else {
                 assert!(verified.is_none(), "{change}");
             }
@@ -3277,7 +3474,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(result.success, expected);
-            let staged = routing.lock().unwrap().take_final_attachment();
+            let staged = routing.lock().unwrap().take_final_content();
             assert_eq!(staged.is_some(), expected);
             assert_eq!(ch.sent.read().len(), 1, "staging must never send directly");
         }
@@ -3316,7 +3513,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(result.success, successful);
-            let staged = routing.lock().unwrap().take_final_attachment();
+            let staged = routing.lock().unwrap().take_final_content();
             assert_eq!(staged.is_some(), successful);
             if successful {
                 let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
@@ -3373,7 +3570,7 @@ mod tests {
                 result.output.data().unwrap()["reason"],
                 crate::i18n::get_required_tool_string(expected)
             );
-            assert!(routing.lock().unwrap().take_final_attachment().is_none());
+            assert!(routing.lock().unwrap().take_final_content().is_none());
             assert!(ch.sent.read().is_empty());
         }
     }

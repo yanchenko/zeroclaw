@@ -128,7 +128,7 @@ pub use zeroclaw_tools::report_template_tool::ReportTemplateTool;
 #[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::screenshot::ScreenshotTool;
 pub use zeroclaw_tools::send_via::{
-    AgentPeerGroupResolver, FinalReplyOrigin, ImmediateSendRecord, SendViaLimitsResolver, SendViaTool,
+    AgentPeerGroupResolver, FinalReplyContent, FinalReplyOrigin, ImmediateSendRecord, SendViaLimitsResolver, SendViaTool,
     TURN_REPLY_CONTEXT, TURN_ROUTING, TurnReplyContext, TurnRoutingHandle, TurnRoutingState,
 };
 pub use zeroclaw_tools::sessions::{

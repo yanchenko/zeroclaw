@@ -9,7 +9,7 @@ use super::{
     },
     selective::{GroupHeader, ProjectedInbound, capture_projected_message},
     send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
-    submission::PreparedSend,
+    submission::{PreparedSend, StickerSetMeta},
     voice_call::{CallEvent, VoiceEngineFactory, VoiceTransport},
 };
 use anyhow::{Result, ensure};
@@ -29,7 +29,7 @@ use tdlib_native::{
         },
         types::{
             Chat, ChatAction, Data, File, Message, MessageProperties, Ok as TdOk, ReactionType,
-            User, UserFullInfo,
+            StickerSet, User, UserFullInfo,
         },
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply, ProjectedUpdate},
@@ -95,6 +95,7 @@ struct Verification {
     chat: Option<Pending<Chat>>,
     chat_requested: bool,
     document_permission: Option<bool>,
+    sticker_permission: Option<bool>,
     voice_permission: Option<bool>,
     permission_changed_while_reading: bool,
 }
@@ -162,9 +163,11 @@ impl Verification {
             meta.check(enrolled).map_err(|_| Error::InvalidResponse)?;
             if self.permission_changed_while_reading {
                 self.document_permission = None;
+                self.sticker_permission = None;
                 self.voice_permission = None;
             } else {
                 self.document_permission = meta.document_permission();
+                self.sticker_permission = meta.sticker_permission();
                 self.voice_permission = meta.voice_note_permission();
             }
         }
@@ -300,10 +303,11 @@ impl NativeReaction {
     }
 }
 
-/// Read-only property discovery and the exact mutation share the existing
-/// single native outbound lane. Only the latter crosses the actor/FFI handoff.
-enum DraftMutationPhase {
+/// Read-only message properties and sticker discovery share the existing
+/// single native outbound lane with the ensuing irreversible write.
+enum NativeSendStage {
     Properties(Pending<MessageProperties>),
+    StickerSet(Pending<StickerSet>),
     Ready,
     Edit(Pending<Message>),
     Delete(Pending<TdOk>),
@@ -316,15 +320,15 @@ struct DraftProperties {
 
 struct NativeSend {
     pending: Option<Pending<Message>>,
-    mutation: Option<DraftMutationPhase>,
+    stage: Option<NativeSendStage>,
     submission: PreparedSend,
     epoch: NativeIdentityEpoch,
 }
 impl NativeSend {
     fn reply(&mut self, reply: ProjectedReply<'_>, retired: &BTreeSet<(i64, i64)>) {
-        if let Some(phase) = self.mutation.take() {
-            self.mutation = match phase {
-                DraftMutationPhase::Properties(pending) if reply.matches(&pending) => {
+        if let Some(phase) = self.stage.take() {
+            self.stage = match phase {
+                NativeSendStage::Properties(pending) if reply.matches(&pending) => {
                     let properties = (reply.kind() == "messageProperties")
                         .then(|| reply.project::<_, DraftProperties>(&pending).ok())
                         .flatten();
@@ -334,17 +338,25 @@ impl NativeSend {
                             .as_ref()
                             .is_some_and(|p| p.can_be_deleted_for_all_users),
                     ) {
-                        Some(DraftMutationPhase::Ready)
+                        Some(NativeSendStage::Ready)
                     } else {
                         None
                     }
                 }
-                DraftMutationPhase::Edit(pending) if reply.matches(&pending) => {
+                NativeSendStage::StickerSet(pending) if reply.matches(&pending) => {
+                    let set = (reply.kind() == "stickerSet")
+                        .then(|| reply.project::<_, StickerSetMeta>(&pending).ok())
+                        .flatten();
+                    self.submission
+                        .accept_sticker_set(set)
+                        .then_some(NativeSendStage::Ready)
+                }
+                NativeSendStage::Edit(pending) if reply.matches(&pending) => {
                     self.submission
                         .draft_edit_result(reply.project::<_, MessageMeta>(&pending));
                     None
                 }
-                DraftMutationPhase::Delete(pending) if reply.matches(&pending) => {
+                NativeSendStage::Delete(pending) if reply.matches(&pending) => {
                     self.submission.draft_delete_result(reply.decode(&pending));
                     None
                 }
@@ -396,14 +408,15 @@ impl NativeSend {
             "updateDeleteMessages" => {
                 let mut meta = update.project::<DeleteMeta>()?;
                 if self.submission.matches_draft_deletion(&meta) {
-                    match &self.mutation {
-                        Some(DraftMutationPhase::Properties(_) | DraftMutationPhase::Ready) => {
+                    match &self.stage {
+                        Some(NativeSendStage::Properties(_) | NativeSendStage::Ready) => {
                             self.submission.reject_draft_before_write()
                         }
-                        Some(DraftMutationPhase::Edit(_)) => self.submission.unknown(),
+                        Some(NativeSendStage::Edit(_)) => self.submission.unknown(),
                         // A successful DeleteMessages commonly produces this
                         // update before its own exact Ok; await that reply.
-                        Some(DraftMutationPhase::Delete(_)) | None => {}
+                        Some(NativeSendStage::Delete(_) | NativeSendStage::StickerSet(_))
+                        | None => {}
                     }
                 }
                 let chat_id = meta.chat_id.get();
@@ -481,8 +494,8 @@ pub(super) async fn prepare_send(
         submission.reject_before_handoff(&channel, epoch).await?;
         return Ok(None);
     }
-    if submission.draft_target().is_some() || submission.group_anchor().is_some() {
-        // Properties are read first. The exact current actor authorization
+    if submission.draft_target().is_some() || submission.group_anchor().is_some() || submission.sticker_lookup().is_some() {
+        // Read preparation evidence first. The exact current actor authorization
         // must happen after the correlated response, not before it.
         return Ok(Some(submission));
     }
@@ -684,7 +697,7 @@ enum Decision {
     Noop,
     Closed,
     Revoke,
-    ChatMediaPermissions(Option<bool>, Option<bool>),
+    ChatMediaPermissions(Option<bool>, Option<bool>, Option<bool>),
     VoicePrivacy(Option<bool>),
     TextDenied,
     Text(SelectiveTextReceipt, TextUpdate),
@@ -948,6 +961,7 @@ impl NativeOwner {
             chat: None,
             chat_requested: false,
             document_permission: None,
+            sticker_permission: None,
             voice_permission: None,
             permission_changed_while_reading: false,
         });
@@ -990,7 +1004,7 @@ impl NativeOwner {
             self.verified = Some(
                 self.runtime.block_on(
                     self.channel
-                        .verify_native_identity_with_document_permission(
+                        .verify_native_identity_with_media_permissions(
                             batch.ticket,
                             VerifiedIdentity {
                                 self_id: self.enrolled.self_id,
@@ -999,6 +1013,7 @@ impl NativeOwner {
                                 ordinary_private: true,
                             },
                             batch.document_permission,
+                            batch.sticker_permission,
                         ),
                 )?,
             );
@@ -1145,11 +1160,12 @@ impl NativeOwner {
         if let Some(pending) = send.pending.take() {
             self.native.retire(pending);
         }
-        match send.mutation.take() {
-            Some(DraftMutationPhase::Properties(pending)) => self.native.retire(pending),
-            Some(DraftMutationPhase::Edit(pending)) => self.native.retire(pending),
-            Some(DraftMutationPhase::Delete(pending)) => self.native.retire(pending),
-            Some(DraftMutationPhase::Ready) | None => {}
+        match send.stage.take() {
+            Some(NativeSendStage::Properties(pending)) => self.native.retire(pending),
+            Some(NativeSendStage::StickerSet(pending)) => self.native.retire(pending),
+            Some(NativeSendStage::Edit(pending)) => self.native.retire(pending),
+            Some(NativeSendStage::Delete(pending)) => self.native.retire(pending),
+            Some(NativeSendStage::Ready) | None => {}
         }
         if let Some(temp) = send.submission.temp_id()
             && (self.retired_temp.len() >= RETIRED_TEMP_CAPACITY || !self.retired_temp.insert(temp))
@@ -1515,10 +1531,33 @@ impl NativeOwner {
                     self.progress_group_reads();
                     return Ok(Some(PollOutcome::Progress));
                 }
+                if let Some(request) = submission.sticker_lookup() {
+                    let mut send = NativeSend {
+                        pending: None,
+                        stage: None,
+                        submission,
+                        epoch,
+                    };
+                    if send.submission.cancelled_or_expired() {
+                        self.begin_completion(send, true);
+                    } else {
+                        match self.native.send(self.client, &request) {
+                            Ok(pending) => {
+                                send.stage = Some(NativeSendStage::StickerSet(pending));
+                                self.send = Some(SendPhase::Native(Box::new(send)));
+                            }
+                            Err(_) => {
+                                send.submission.accept_sticker_set(None);
+                                self.begin_completion(send, false);
+                            }
+                        }
+                    }
+                    return Ok(Some(PollOutcome::Progress));
+                }
                 if submission.draft_target().is_some() {
                     let mut send = NativeSend {
                         pending: None,
-                        mutation: None,
+                        stage: None,
                         submission,
                         epoch,
                     };
@@ -1532,7 +1571,7 @@ impl NativeOwner {
                             .send(self.client, &send.submission.draft_properties_request()?)
                         {
                             Ok(pending) => {
-                                send.mutation = Some(DraftMutationPhase::Properties(pending));
+                                send.stage = Some(NativeSendStage::Properties(pending));
                                 self.send = Some(SendPhase::Native(Box::new(send)));
                             }
                             Err(_) => {
@@ -1569,18 +1608,18 @@ impl NativeOwner {
                         Write::Edit(request) => self
                             .native
                             .send(self.client, &request)
-                            .map(DraftMutationPhase::Edit),
+                            .map(NativeSendStage::Edit),
                         Write::Delete(request) => self
                             .native
                             .send(self.client, &request)
-                            .map(DraftMutationPhase::Delete),
+                            .map(NativeSendStage::Delete),
                     };
                     match stage {
                         Ok(stage) => {
                             let Some(SendPhase::Native(send)) = self.send.as_mut() else {
                                 anyhow::bail!("native draft mutation absent");
                             };
-                            send.mutation = Some(stage);
+                            send.stage = Some(stage);
                         }
                         Err(_) => {
                             let Some(SendPhase::Native(send)) = self.send.take() else {
@@ -1600,7 +1639,7 @@ impl NativeOwner {
                     .ok_or_else(|| anyhow::Error::msg("native send request absent"))?;
                 let send = NativeSend {
                     pending: None,
-                    mutation: None,
+                    stage: None,
                     submission,
                     epoch,
                 };
@@ -1627,9 +1666,7 @@ impl NativeOwner {
                 }
                 return Ok(Some(PollOutcome::Progress));
             }
-            Some(SendPhase::Native(send))
-                if matches!(send.mutation, Some(DraftMutationPhase::Ready)) =>
-            {
+            Some(SendPhase::Native(send)) if matches!(send.stage, Some(NativeSendStage::Ready)) => {
                 let NativeSend {
                     submission, epoch, ..
                 } = *send;
@@ -2016,8 +2053,8 @@ impl NativeOwner {
                         // redundant Ready does not recreate authorization/consent.
                         IdentityEvent::Ready | IdentityEvent::Unchanged => Ok(Decision::Noop),
                         IdentityEvent::Closed => Ok(Decision::Closed),
-                        IdentityEvent::ChatMediaPermissions(document, voice) => {
-                            Ok(Decision::ChatMediaPermissions(document, voice))
+                        IdentityEvent::ChatMediaPermissions(document, voice, sticker) => {
+                            Ok(Decision::ChatMediaPermissions(document, voice, sticker))
                         }
                         IdentityEvent::VoicePrivacy(restricted) => {
                             Ok(Decision::VoicePrivacy(restricted))
@@ -2294,25 +2331,24 @@ impl NativeOwner {
                 self.lose_authority()?;
                 anyhow::bail!("native account identity or authorization lost");
             }
-            Decision::ChatMediaPermissions(document, voice) => {
+            Decision::ChatMediaPermissions(document, voice, sticker) => {
                 if let Some(batch) = self.verification.as_mut()
                     && batch.chat_requested
                 {
                     // No ordering between the pending snapshot and update.
                     batch.permission_changed_while_reading = true;
                     batch.document_permission = None;
+                    batch.sticker_permission = None;
                     batch.voice_permission = None;
                 }
                 if let Some(epoch) = self.verified {
-                    self.runtime.block_on(
-                        self.channel
-                            .update_native_document_permission(epoch, document),
-                    )?;
                     self.voice_permission = voice;
                     self.runtime
-                        .block_on(self.channel.update_native_voice_permissions(
+                        .block_on(self.channel.update_native_chat_media_permissions(
                             epoch,
-                            self.voice_permission,
+                            document,
+                            sticker,
+                            voice,
                             self.voice_restriction,
                         ))?;
                     let denied = match self.send.as_ref().and_then(|phase| match phase {
@@ -2320,6 +2356,7 @@ impl NativeOwner {
                         _ => None,
                     }) {
                         Some(OutboundMediaKind::Document) => document != Some(true),
+                        Some(OutboundMediaKind::Sticker) => sticker != Some(true),
                         Some(OutboundMediaKind::VoiceNote) => {
                             voice != Some(true) || self.voice_restriction != Some(false)
                         }

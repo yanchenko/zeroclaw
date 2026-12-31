@@ -53,6 +53,7 @@ struct PermissionMeta {
     can_send_basic_messages: bool,
     can_send_documents: Option<bool>,
     can_send_voice_notes: Option<bool>,
+    can_send_other_messages: Option<bool>,
 }
 #[derive(Deserialize)]
 pub(super) struct VoicePrivacyMeta {
@@ -140,6 +141,9 @@ impl ChatMeta {
 
     pub(super) fn document_permission(&self) -> Option<bool> {
         self.permissions.can_send_documents
+    }
+    pub(super) fn sticker_permission(&self) -> Option<bool> {
+        self.permissions.can_send_other_messages
     }
     pub(super) fn voice_note_permission(&self) -> Option<bool> {
         self.permissions.can_send_voice_notes
@@ -239,7 +243,7 @@ pub(super) mod updates {
         AuthLost,
         Revoke,
         Unchanged,
-        ChatMediaPermissions(Option<bool>, Option<bool>),
+        ChatMediaPermissions(Option<bool>, Option<bool>, Option<bool>),
         VoicePrivacy(Option<bool>),
         Other,
     }
@@ -383,6 +387,7 @@ pub(super) mod updates {
                 IdentityEvent::ChatMediaPermissions(
                     chat.document_permission(),
                     chat.voice_note_permission(),
+                    chat.sticker_permission(),
                 )
             } else {
                 IdentityEvent::Revoke
@@ -412,6 +417,7 @@ pub(super) mod updates {
                         IdentityEvent::ChatMediaPermissions(
                             p.can_send_documents,
                             p.can_send_voice_notes,
+                            p.can_send_other_messages,
                         )
                     } else {
                         IdentityEvent::Revoke
@@ -557,17 +563,17 @@ mod update_tests {
             (
                 "updateChatPermissions",
                 r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true}}"#,
-                ChatMediaPermissions(None, None),
+                ChatMediaPermissions(None, None, None),
             ),
             (
                 "updateChatPermissions",
                 r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true,"can_send_documents":false}}"#,
-                ChatMediaPermissions(Some(false), None),
+                ChatMediaPermissions(Some(false), None, None),
             ),
             (
                 "updateChatPermissions",
                 r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true,"can_send_documents":true}}"#,
-                ChatMediaPermissions(Some(true), None),
+                ChatMediaPermissions(Some(true), None, None),
             ),
             (
                 "updateChatPermissions",
@@ -576,8 +582,8 @@ mod update_tests {
             ),
             (
                 "updateChatPermissions",
-                r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true,"can_send_documents":true,"can_send_voice_notes":false}}"#,
-                ChatMediaPermissions(Some(true), Some(false)),
+                r#"{"chat_id":42,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true,"can_send_documents":true,"can_send_voice_notes":false,"can_send_other_messages":true}}"#,
+                ChatMediaPermissions(Some(true), Some(false), Some(true)),
             ),
             (
                 "updateUserFullInfo",
