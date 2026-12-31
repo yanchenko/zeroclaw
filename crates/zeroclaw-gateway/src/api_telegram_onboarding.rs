@@ -482,11 +482,17 @@ mod tests {
             .is_err()
         );
         let existing = TelegramAccountConfig {
+            stream_mode: zeroclaw_config::schema::StreamMode::Partial,
             excluded_tools: vec!["shell".into(), "http_request".into()],
             ..Default::default()
         };
         let profile = confirmed_profile(&scope, Some(&existing));
         assert_eq!(profile.excluded_tools, existing.excluded_tools);
+        assert_eq!(profile.stream_mode, existing.stream_mode);
+        assert_eq!(
+            confirmed_profile(&scope, None).stream_mode,
+            zeroclaw_config::schema::StreamMode::Off
+        );
         assert!(confirmed_profile(&scope, None).excluded_tools.is_empty());
         assert!(profile.enabled);
         assert_eq!(profile.owner_id, scope.owner_id);

@@ -47135,6 +47135,34 @@ access_token = "tok"
         assert!(!parsed.ignore_stories);
     }
 
+    #[::core::prelude::v1::test]
+    fn native_telegram_stream_mode_reuses_only_supported_common_choices() {
+        let config = Config::default();
+        let off: TelegramAccountConfig = toml::from_str("").unwrap();
+        assert_eq!(off.stream_mode, StreamMode::Off);
+        let partial: TelegramAccountConfig = toml::from_str("stream_mode = \"partial\"").unwrap();
+        assert_eq!(partial.stream_mode, StreamMode::Partial);
+        assert!(partial.validate_shape(&config, "private").is_ok());
+        let multi: TelegramAccountConfig =
+            toml::from_str("stream_mode = \"multi_message\"").unwrap();
+        assert!(multi.validate_shape(&config, "private").is_err());
+        let fields = partial.prop_fields();
+        let field = fields
+            .iter()
+            .find(|f| f.name.ends_with(".stream_mode"))
+            .unwrap();
+        assert_eq!(field.enum_variants.unwrap()(), ["off", "partial"]);
+        #[cfg(feature = "schema-export")]
+        {
+            let schema =
+                serde_json::to_value(schemars::schema_for!(TelegramAccountConfig)).unwrap();
+            assert_eq!(
+                schema["properties"]["stream_mode"]["enum"],
+                serde_json::json!(["off", "partial"])
+            );
+        }
+    }
+
     #[test]
     async fn ordinary_telegram_web_enrollment_is_typed_default_off_and_private() {
         let mut config = Config::default();
@@ -47158,7 +47186,7 @@ access_token = "tok"
                 voice_provider: Some(crate::providers::SpeechToSpeechProviderRef::new(
                     "gpt_live.personal",
                 )),
-                capabilities: Default::default(),
+                stream_mode: StreamMode::Off,
                 excluded_tools: Vec::new(),
                 web_vault: Some("encrypted_file".into()),
             },

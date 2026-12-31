@@ -2,7 +2,7 @@
 use super::*;
 use crate::telegram_account::{
     AccountDraftAction, AccountEnrollment, DeferredMediaDescriptor, NativeIdentityEpoch,
-    SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
+    OutboundMedia, SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 use std::sync::Mutex as StdMutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +12,7 @@ const KIND: &str = "telegram_account";
 struct AccountFixture {
     channel: Arc<TelegramAccountChannel>,
     sends: Arc<StdMutex<Vec<String>>>,
+    delivered_documents: Arc<StdMutex<Vec<zeroclaw_api::media::MediaAttachment>>>,
     draft_actions: Arc<StdMutex<Vec<AccountDraftAction>>>,
     preview_delivered: Arc<tokio::sync::Notify>,
     reject_next_draft_create: Arc<std::sync::atomic::AtomicBool>,
@@ -89,6 +90,8 @@ impl AccountFixture {
         let weak = Arc::downgrade(&channel);
         let sends = Arc::new(StdMutex::new(Vec::new()));
         let sink = sends.clone();
+        let delivered_documents = Arc::new(StdMutex::new(Vec::new()));
+        let documents = delivered_documents.clone();
         let draft_actions = Arc::new(StdMutex::new(Vec::new()));
         let actions = draft_actions.clone();
         let preview_delivered = Arc::new(tokio::sync::Notify::new());
@@ -100,7 +103,7 @@ impl AccountFixture {
                 let Some(channel) = weak.upgrade() else {
                     break;
                 };
-                if let Ok(command) = channel.claim_outbound_for(epoch, offer).await {
+                if let Ok(mut command) = channel.claim_outbound_for(epoch, offer).await {
                     assert_eq!(command.chat_id(), 42);
                     if command.draft_action() == Some(AccountDraftAction::Create)
                         && reject_create.swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -124,6 +127,9 @@ impl AccountFixture {
                         );
                         // Synthetic final native success, never a local ACK.
                         sink.lock().unwrap().push(command.text().to_owned());
+                        if let Some(OutboundMedia::Document(document)) = command.take_media() {
+                            documents.lock().unwrap().push(document);
+                        }
                         let action = command.draft_action();
                         if let Some(action) = action {
                             actions.lock().unwrap().push(action);
@@ -156,6 +162,7 @@ impl AccountFixture {
         let f = Self {
             channel,
             sends,
+            delivered_documents,
             draft_actions,
             preview_delivered,
             reject_next_draft_create,
@@ -546,6 +553,315 @@ async fn telegram_account_dispatch_known_unoffered_preview_falls_back_to_one_fin
     );
     assert!(f.draft_actions.lock().unwrap().is_empty());
     assert_eq!(f.sends.lock().unwrap().as_slice(), ["ok"]);
+}
+
+struct AccountSendViaModel {
+    args: String,
+    calls: AtomicUsize,
+    result: StdMutex<String>,
+}
+impl zeroclaw_api::attribution::Attributable for AccountSendViaModel {
+    fn role(&self) -> zeroclaw_api::attribution::Role {
+        DummyModelProvider.role()
+    }
+    fn alias(&self) -> &str {
+        "account-final-routing-fixture"
+    }
+}
+#[async_trait::async_trait]
+impl ModelProvider for AccountSendViaModel {
+    async fn chat_with_system(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+        _: Option<f64>,
+    ) -> anyhow::Result<String> {
+        Ok("REPLY".into())
+    }
+    fn supports_native_tools(&self) -> bool {
+        true
+    }
+    async fn chat(
+        &self,
+        request: zeroclaw_providers::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+        if let Some(verdict) =
+            answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+        {
+            return verdict;
+        }
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Ok(zeroclaw_providers::ChatResponse {
+                text: None,
+                tool_calls: vec![zeroclaw_providers::ToolCall {
+                    id: "account-route".into(),
+                    name: "send_via".into(),
+                    arguments: self.args.clone(),
+                    extra_content: None,
+                }],
+                usage: None,
+                reasoning_content: None,
+            });
+        }
+        *self.result.lock().unwrap() = request
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(zeroclaw_providers::ChatResponse {
+            text: Some("final answer".into()),
+            tool_calls: Vec::new(),
+            usage: None,
+            reasoning_content: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn telegram_account_dispatch_partial_invisible_fallback_allows_document_but_visible_draft_denies_it()
+ {
+    use zeroclaw_config::multi_agent::{AgentAlias, OutputModality, PeerGroupConfig, PeerUsername};
+    for (invisible, redirect) in [(true, false), (false, false), (false, true)] {
+        let dir = crate::telegram_account::private_test_dir();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let bytes = b"owner fixture document";
+        std::fs::write(workspace.join("file.txt"), bytes).unwrap();
+        let f = Arc::new(
+            AccountFixture::open_with_stream_mode(
+                &dir.path().join("receipts.sqlite"),
+                zeroclaw_config::schema::StreamMode::Partial,
+            )
+            .await,
+        );
+        f.channel
+            .update_native_document_permission(f.epoch, Some(true))
+            .await
+            .unwrap();
+        f.reject_next_draft_create
+            .store(invisible, Ordering::SeqCst);
+        let provider = Arc::new(AccountSendViaModel {
+            args: if redirect {
+                r#"{"target":"other","modality":"text"}"#.into()
+            } else {
+                r#"{"target":"owner","attachments":["file.txt"]}"#.into()
+            },
+            calls: AtomicUsize::new(0),
+            result: StdMutex::default(),
+        });
+        let mut ctx = context_with_provider(
+            f.clone(),
+            Arc::new(RecordingObserver::default()),
+            None,
+            provider.clone(),
+        )
+        .await;
+        let inner = Arc::get_mut(&mut ctx).unwrap();
+        let bot = Arc::new(TelegramRecordingChannel::default());
+        let account_key = format!("{KIND}.{ALIAS}");
+        let bot_key = "telegram.bot".to_string();
+        Arc::make_mut(&mut inner.channels_by_name).insert(bot_key.clone(), bot.clone());
+        let groups = HashMap::from([
+            (
+                "owner".into(),
+                PeerGroupConfig {
+                    channel: account_key.clone().into(),
+                    agents: vec![AgentAlias::new("test-agent")],
+                    external_peers: vec![PeerUsername::new("42")],
+                    output_modality: OutputModality::Text,
+                    attachments_enabled: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "other".into(),
+                PeerGroupConfig {
+                    channel: bot_key.clone().into(),
+                    agents: vec![AgentAlias::new("test-agent")],
+                    external_peers: vec![PeerUsername::new("other")],
+                    output_modality: OutputModality::Text,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            autonomy: AutonomyLevel::Full,
+            ..Default::default()
+        });
+        let send_via = tools::SendViaTool::new(
+            security.clone(),
+            Arc::new(parking_lot::RwLock::new(
+                inner.channels_by_name.as_ref().clone(),
+            )),
+            Arc::new(move || groups.clone()),
+        );
+        inner.security = security;
+        inner.workspace_dir = Arc::new(workspace);
+        inner.autonomy_level = AutonomyLevel::Full;
+        inner.approval_manager = Arc::new(ApprovalManager::for_non_interactive(
+            &zeroclaw_config::schema::RiskProfileConfig {
+                level: AutonomyLevel::Full,
+                auto_approve: vec!["send_via".into()],
+                ..Default::default()
+            },
+        ));
+        inner.tools_registry = Arc::new(
+            zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                send_via,
+            )]),
+        );
+        inner.show_tool_calls = false;
+        let msg = f.candidate(7, "synthetic request").await.unwrap();
+        dispatch(ctx, vec![msg]).await;
+        let tool_result = provider.result.lock().unwrap().clone();
+        let actions = f.draft_actions.lock().unwrap().clone();
+        let documents = f.delivered_documents.lock().unwrap().clone();
+        if invisible {
+            assert!(tool_result.contains("staged"), "{tool_result}");
+            assert!(actions.is_empty());
+            assert_eq!(documents.len(), 1);
+            assert_eq!(documents[0].data, bytes);
+            assert_eq!(f.sent_count(), 1);
+        } else if redirect {
+            assert!(tool_result.contains("queued"), "{tool_result}");
+            assert_eq!(
+                actions,
+                [
+                    AccountDraftAction::Create,
+                    AccountDraftAction::Delete { message_id: 456 }
+                ]
+            );
+            assert!(documents.is_empty());
+            assert_eq!(bot.sent_messages.lock().await.as_slice(), ["final answer"]);
+        } else {
+            assert!(tool_result.contains("existing receipt"), "{tool_result}");
+            assert_eq!(
+                actions,
+                [
+                    AccountDraftAction::Create,
+                    AccountDraftAction::Edit {
+                        message_id: 456,
+                        finalize: true
+                    }
+                ]
+            );
+            assert!(documents.is_empty());
+        }
+        f.close().await.unwrap();
+    }
+}
+
+struct AccountCancelledDraftProvider(Arc<tokio::sync::Notify>);
+impl zeroclaw_api::attribution::Attributable for AccountCancelledDraftProvider {
+    fn role(&self) -> zeroclaw_api::attribution::Role {
+        DummyModelProvider.role()
+    }
+    fn alias(&self) -> &str {
+        "account-cancelled-draft-fixture"
+    }
+}
+#[async_trait::async_trait]
+impl ModelProvider for AccountCancelledDraftProvider {
+    async fn chat_with_system(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+        _: Option<f64>,
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("streaming cancellation fixture")
+    }
+    fn supports_streaming(&self) -> bool {
+        true
+    }
+    fn stream_chat(
+        &self,
+        _: zeroclaw_api::model_provider::ChatRequest<'_>,
+        _: &str,
+        _: Option<f64>,
+        _: zeroclaw_api::model_provider::StreamOptions,
+    ) -> futures_util::stream::BoxStream<
+        'static,
+        zeroclaw_api::model_provider::StreamResult<zeroclaw_api::model_provider::StreamEvent>,
+    > {
+        let ready = self.0.clone();
+        Box::pin(futures_util::stream::once(async move {
+            ready.notify_one();
+            std::future::pending().await
+        }))
+    }
+}
+
+#[tokio::test]
+async fn telegram_account_dispatch_cancelled_visible_draft_cleans_only_current_confirmed_id() {
+    for revoke in [false, true] {
+        let dir = crate::telegram_account::private_test_dir();
+        let f = Arc::new(
+            AccountFixture::open_with_stream_mode(
+                &dir.path().join("receipts.sqlite"),
+                zeroclaw_config::schema::StreamMode::Partial,
+            )
+            .await,
+        );
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let ctx = context_with_provider(
+            f.clone(),
+            Arc::new(RecordingObserver::default()),
+            None,
+            Arc::new(AccountCancelledDraftProvider(ready.clone())),
+        )
+        .await;
+        let msg = f.candidate(7, "synthetic request").await.unwrap();
+        assert!(f.admit_inbound(&msg).await.unwrap());
+        let receipt = IngressReceipt::new(f.channel.clone(), &msg);
+        let cancel = CancellationToken::new();
+        let delivery_id = msg.id.clone();
+        let text = msg.content.clone();
+        let running = process_channel_message_with_ingress(
+            ctx,
+            msg,
+            cancel.clone(),
+            delivery_id,
+            text,
+            None,
+            Some(receipt),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(running, async {
+                ready.notified().await;
+                assert_eq!(
+                    *f.draft_actions.lock().unwrap(),
+                    [AccountDraftAction::Create]
+                );
+                if revoke {
+                    f.revoke().await;
+                }
+                cancel.cancel();
+            });
+        })
+        .await
+        .unwrap();
+        let actions = f.draft_actions.lock().unwrap().clone();
+        assert_eq!(
+            actions,
+            if revoke {
+                vec![AccountDraftAction::Create]
+            } else {
+                vec![
+                    AccountDraftAction::Create,
+                    AccountDraftAction::Delete { message_id: 456 },
+                ]
+            }
+        );
+        assert!(f.delivered_documents.lock().unwrap().is_empty());
+        f.close().await.unwrap();
+    }
 }
 
 #[tokio::test]

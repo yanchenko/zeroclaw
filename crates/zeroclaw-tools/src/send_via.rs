@@ -1821,6 +1821,8 @@ mod tests {
             json!({"modality":"voice"}),
             json!({"target":"native", "modality":"voice"}),
             json!({"target":"native", "modality":"text"}),
+            json!({"target":"native", "attachments":["missing.pdf"]}),
+            json!({"target":"native", "body":"file", "attachments":["missing.pdf"]}),
         ] {
             let result = tool.execute(args).await.unwrap();
             assert!(!result.success);

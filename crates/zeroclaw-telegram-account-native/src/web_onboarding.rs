@@ -2678,7 +2678,13 @@ mod tests {
 
     #[tokio::test]
     async fn confirm_has_no_replay_and_claim_uses_exact_persisted_scope() {
-        let (_dir, cfg) = fixture();
+        use zeroclaw_api::channel::Channel;
+        let (_dir, mut cfg) = fixture();
+        cfg.channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .stream_mode = zeroclaw_config::schema::StreamMode::Partial;
         let (mut draft, _tx) = draft(&cfg);
         let scope = draft.record.as_ref().unwrap().scope.clone();
         draft.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
@@ -2748,6 +2754,10 @@ mod tests {
             scope
         );
         let committed = committed_config(&cfg, &scope);
+        assert_eq!(
+            committed.channels.telegram_account["private"].stream_mode,
+            zeroclaw_config::schema::StreamMode::Partial
+        );
         let mut wrong = committed.clone();
         wrong
             .channels
@@ -2791,6 +2801,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert!(managed.host.test_channel().supports_draft_updates());
         assert!(!controller.has_claim_candidate(&committed).await);
         assert!(
             controller
