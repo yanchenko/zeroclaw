@@ -19189,7 +19189,8 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub telegram: HashMap<String, TelegramConfig>,
-    /// Explicit private ordinary-account enrollment; never a Bot API channel.
+    /// Explicit enrollment of a Telegram user account for one private peer, separate from the Bot
+    /// API channel.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub telegram_account: HashMap<String, TelegramAccountConfig>,
@@ -19477,7 +19478,7 @@ impl ChannelsConfig {
                 kind: "telegram_account",
                 config_key: "telegram_account",
                 name: "Telegram account",
-                desc: "explicit private account enrollment",
+                desc: "enroll your Telegram user account",
                 configured: !self.telegram_account.is_empty(),
             },
             ChannelInfo {
@@ -20438,16 +20439,17 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Connection)]
     pub state_directory: String,
-    /// Exact named speech provider selection only; not consent or entitlement.
+    /// Exact named speech-to-speech provider profile. Selecting it does not authorize calls or
+    /// establish provider entitlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[tab(Behavior)]
     pub voice_provider: Option<crate::providers::SpeechToSpeechProviderRef>,
-    /// Tools excluded from turns arriving through this channel instance.
-    /// This is ordinary mutable channel policy, not an enrollment grant.
+    /// Tools excluded from turns received through this channel instance. This policy can change
+    /// independently of enrollment grants.
     #[tab(Behavior)]
     #[serde(default)]
     pub excluded_tools: Vec<String>,
-    /// Non-secret local vault backend name. Absence denies web activation.
+    /// Non-secret name of the local vault backend, required for web activation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[tab(Connection)]
     pub web_vault: Option<String>,
