@@ -18,7 +18,7 @@ use std::{
 };
 use tdlib_native::{
     api::{
-        functions::{Close, GetChat, GetMe, GetUser},
+        functions::{Close, CreatePrivateChat, GetMe, GetUser},
         types::{Chat, Message, Ok as TdOk, User},
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply},
@@ -33,6 +33,13 @@ const IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
 const RECEIVE_TIMEOUT_MS: u16 = 50;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const RETIRED_TEMP_CAPACITY: usize = 1024;
+
+fn verification_chat_request(enrolled: AccountEnrollment) -> Result<CreatePrivateChat> {
+    Ok(CreatePrivateChat {
+        user_id: id(enrolled.owner_id)?,
+        force: false,
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShutdownStatus {
@@ -304,14 +311,12 @@ impl NativeOwner {
             "account identity verification expired"
         );
         if batch.ready_for_chat() {
-            // Only after exact self/owner checks. No username inference or
-            // automatic lookup creates a new enrolled chat.
-            batch.chat = Some(self.native.send(
-                self.client,
-                &GetChat {
-                    chat_id: id(self.enrolled.owner_chat_id)?,
-                },
-            )?);
+            // Rehydrate the known private chat after exact self/owner checks.
+            // Offline getChat can fail before TDLib has materialized the chat.
+            batch.chat = Some(
+                self.native
+                    .send(self.client, &verification_chat_request(self.enrolled)?)?,
+            );
             batch.chat_requested = true;
         }
         if batch.ready() {
@@ -640,6 +645,21 @@ pub(super) fn close_exact_native(native: &mut Native, client_id: ClientId) -> Sh
 mod scheduling_tests {
     use super::*;
     use std::{cell::Cell, collections::VecDeque};
+
+    #[test]
+    fn startup_rehydrates_the_verified_existing_private_chat() {
+        let enrolled = AccountEnrollment {
+            account_generation: 1,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+        };
+        let request = serde_json::to_value(verification_chat_request(enrolled).unwrap()).unwrap();
+        assert_eq!(
+            request,
+            serde_json::json!({"@type":"createPrivateChat","user_id":42,"force":false})
+        );
+    }
 
     #[test]
     fn queued_unrelated_event_then_revocation_precedes_any_outbound_handoff() {
