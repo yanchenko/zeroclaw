@@ -2676,6 +2676,17 @@ impl TelegramAccountChannel {
             })
             .await
     }
+    /// Read-only validation of a presented Voice decision. The web owner
+    /// consumes its one-use local nonce; this neither grants nor changes consent.
+    pub async fn native_voice_consent_ticket_current(&self, ticket: &NativeConsentTicket) -> Result<()> {
+        let (authority, revision, voice) = (ticket.authority, ticket.decision_revision, ticket.voice);
+        self.worker.call(move |s| {
+            ensure!(voice && s.gate.capture().is_ok_and(|current| current == authority)
+                && s.native_consent_revision == revision, "account native consent ticket stale");
+            Ok(())
+        }).await
+    }
+
     /// Atomically compare the ticket and grant Chat only. A canceled
     /// authority-changing command must fail closed, a definite stale ticket
     /// must not revoke an unrelated current identity.

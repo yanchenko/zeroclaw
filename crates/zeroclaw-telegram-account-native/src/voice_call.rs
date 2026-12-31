@@ -1645,6 +1645,7 @@ mod prepared_live_input_tests {
                 || -> Result<zeroclaw_gemini_live::session::ClientConfig> {
                     panic!("outgoing provider ran before native Ready")
                 },
+                super::super::tgcalls_engine::programmatic_provider_authorization(),
             );
             let prepared = factory.prepare_for_call(&lease).unwrap();
             registered_route
@@ -1681,6 +1682,7 @@ mod prepared_live_input_tests {
                 || -> Result<zeroclaw_gemini_live::session::ClientConfig> {
                     panic!("provider configuration maker ran before native Ready")
                 },
+                super::super::tgcalls_engine::programmatic_provider_authorization(),
             );
             let prepared = factory.prepare_for_call(&lease).unwrap();
             registered_route

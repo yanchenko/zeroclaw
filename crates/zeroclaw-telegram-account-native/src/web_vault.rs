@@ -65,12 +65,22 @@ impl EnrollmentScope {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum VoiceCredentialKind {
+    GeminiApiKey,
+    GrokOAuth,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct VoiceGrant {
     /// A legacy untyped voice marker is never sufficient to restore Voice.
     #[serde(default)]
     pub provider: Option<SpeechToSpeechProviderRef>,
     pub profile: String,
+    /// Absent only for the existing typed GPT marker, preserving its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_kind: Option<VoiceCredentialKind>,
     pub config_digest: [u8; 32],
     #[serde(default)]
     pub account_binding: Option<[u8; 32]>,
@@ -508,25 +518,22 @@ impl Vault {
     }
 
     fn voice_grant_matches_scope(record: &VaultRecord, grant: &VoiceGrant) -> bool {
-        // The existing durable account-binding contract supports managed GPT
-        // subscription only. Other selected provider types are not grants.
-        grant.provider.as_ref().is_some_and(|provider| {
-            provider
-                .as_str()
-                .strip_prefix("gpt_live.")
-                .is_some_and(|alias| !alias.is_empty())
-                && Some(provider) == record.scope.voice_provider.as_ref()
-        }) && grant
-            .profile
-            .strip_prefix("openai-codex:")
-            .is_some_and(|name| {
-                !name.is_empty()
-                    && name.len() <= 128
-                    && !name
-                        .chars()
-                        .any(|c| c.is_whitespace() || c.is_control() || c == ':')
-            })
-            && grant.account_binding.is_some()
+        let Some(provider) = grant.provider.as_ref() else { return false };
+        if Some(provider) != record.scope.voice_provider.as_ref() || grant.account_binding.is_none() {
+            return false;
+        }
+        let Some((family, alias)) = provider.as_str().split_once('.') else { return false };
+        if alias.is_empty() { return false; }
+        let qualified = |prefix: &str| grant.profile.strip_prefix(prefix).is_some_and(|name| {
+            !name.is_empty() && name.len() <= 128
+                && !name.chars().any(|c| c.is_whitespace() || c.is_control() || c == ':')
+        });
+        match (family, grant.credential_kind) {
+            ("gpt_live", None) => qualified("openai-codex:"),
+            ("gemini_live", Some(VoiceCredentialKind::GeminiApiKey)) => grant.profile == provider.as_str(),
+            ("grok_live", Some(VoiceCredentialKind::GrokOAuth)) => qualified("xai:"),
+            _ => false,
+        }
     }
 
     /// Compare with the controller's independently verified current provider
@@ -796,6 +803,7 @@ mod tests {
         let grant = || VoiceGrant {
             provider: provider.clone(),
             profile: "openai-codex:fixture".into(),
+            credential_kind: None,
             config_digest: [7; 32],
             account_binding: Some([8; 32]),
             nonce: String::new(),

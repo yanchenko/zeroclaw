@@ -75,6 +75,11 @@ impl NativeHostControl {
         ensure!(!self.cancel.is_cancelled(), "native host stopped");
         channel.prepare_native_voice_consent().await
     }
+    pub async fn voice_consent_ticket_current(&self, ticket: &NativeConsentTicket) -> Result<()> {
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        self.channel.upgrade().ok_or_else(|| anyhow::Error::msg("native host absent"))?
+            .native_voice_consent_ticket_current(ticket).await
+    }
     pub async fn grant_voice_consent(&self, ticket: NativeConsentTicket) -> Result<()> {
         let channel = self
             .channel
@@ -237,6 +242,24 @@ impl NativeAccountHost {
         allow_provider: bool,
         confirm_grok_subscription_entitlement: bool,
     ) -> Result<VoiceEngineFactory> {
+        self.register_named_voice_provider_checked(
+            config, selected, allow_provider, confirm_grok_subscription_entitlement,
+            super::tgcalls_engine::programmatic_provider_authorization(), None,
+        ).await
+    }
+
+    #[cfg(feature = "native-calls")]
+    pub(super) async fn register_named_voice_provider_checked(
+        &mut self,
+        config: &Config,
+        selected: &zeroclaw_config::providers::SpeechToSpeechProviderRef,
+        allow_provider: bool,
+        confirm_grok_subscription_entitlement: bool,
+        authorize: super::tgcalls_engine::ProviderAuthorization,
+        expected_grok_binding: Option<[u8; 32]>,
+    ) -> Result<VoiceEngineFactory> {
+        #[cfg(not(feature = "grok-subscription-ws"))]
+        let _ = expected_grok_binding;
         use zeroclaw_channels::speech_to_speech::{DEFAULT_BROKER_PERSONA, media::PlaybackMode};
         use zeroclaw_config::providers::SpeechToSpeechProviderEntry;
         use zeroclaw_config::schema::{ModelKind, SpeechToSpeechConfig};
@@ -300,6 +323,7 @@ impl NativeAccountHost {
                             max_reconnect_attempts: Some(0),
                         })
                     },
+                    authorize,
                 ))
             }
             #[cfg(feature = "grok-subscription-ws")]
@@ -338,6 +362,8 @@ impl NativeAccountHost {
                     auth,
                     name,
                     DEFAULT_BROKER_PERSONA.into(),
+                    authorize,
+                    expected_grok_binding,
                 ))
             }
             _ => anyhow::bail!("named provider unsupported by this native host"),

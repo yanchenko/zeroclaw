@@ -110,17 +110,19 @@ pub fn direct_subscription_available() -> bool {
 async fn mint_subscription(
     auth: &AuthService,
     profile: &str,
+    expected_binding: Option<[u8; 32]>,
     deadline: Instant,
 ) -> Result<HeaderValue> {
     // Exact provider-qualified profile only, never use an API key or active/default fallback.
     if !qualified_profile(profile) {
         return Err(GrokFault::MissingSubscriptionProfile);
     }
-    let token = auth
-        .get_xai_voice_oauth_access_only(profile)
-        .await
-        .map_err(|_| GrokFault::MissingSubscriptionProfile)?
-        .ok_or(GrokFault::MissingSubscriptionProfile)?;
+    let token = match expected_binding {
+        Some(binding) => auth.get_xai_voice_oauth_access_bound(profile, binding).await,
+        None => auth.get_xai_voice_oauth_access_only(profile).await,
+    }
+    .map_err(|_| GrokFault::MissingSubscriptionProfile)?
+    .ok_or(GrokFault::MissingSubscriptionProfile)?;
     // Refresh/re-enrolment happens only through the existing managed auth
     // entry point; never retry mint after an entitlement denial.
     if token.expires_at.is_none()
@@ -135,6 +137,9 @@ async fn mint_subscription(
             .is_some_and(|s| s.split_whitespace().any(|x| x == "api:access"))
     {
         return Err(GrokFault::MissingSubscriptionProfile);
+    }
+    if !direct_subscription_available() {
+        return Err(GrokFault::ProxyRequired);
     }
     let credential = bearer(&token.access_token)?;
     let client = reqwest::Client::builder()
@@ -216,6 +221,7 @@ impl GrokSession<TlsStream<TcpStream>> {
     async fn connect_subscription(
         auth: &AuthService,
         profile: &str,
+        expected_binding: Option<[u8; 32]>,
         generation: u64,
         instructions: &str,
         stop: CancellationToken,
@@ -231,7 +237,7 @@ impl GrokSession<TlsStream<TcpStream>> {
             biased;
             _ = stop.cancelled() => Err(GrokFault::Closed),
             result = timeout_at(deadline, async {
-                let authorization = mint_subscription(auth, profile, deadline).await?;
+                let authorization = mint_subscription(auth, profile, expected_binding, deadline).await?;
                 let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
                 let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                     .with_safe_default_protocol_versions().map_err(|_| GrokFault::Transport)?
@@ -821,6 +827,34 @@ pub async fn run_registered_subscription(
     instructions: &str,
     deadline: std::time::Instant,
 ) -> anyhow::Result<()> {
+    run_registered_subscription_checked(
+        broker, media, GrokSubscriptionAccess {
+            auth, profile, expected_binding: None, authorize: || async { Ok(()) },
+        }, generation, instructions, deadline,
+    ).await
+}
+
+/// Local authorization and exact credential bound to the connection attempt.
+pub struct GrokSubscriptionAccess<'a, F> {
+    pub auth: &'a AuthService,
+    pub profile: &'a str,
+    pub expected_binding: Option<[u8; 32]>,
+    pub authorize: F,
+}
+
+/// Managed callers supply an exact local authorization check before network.
+pub async fn run_registered_subscription_checked<F, Fut>(
+    broker: &crate::speech_to_speech::SpeechToSpeechChannel,
+    media: crate::speech_to_speech::media::AdmittedCallMedia,
+    access: GrokSubscriptionAccess<'_, F>,
+    generation: u64,
+    instructions: &str,
+    deadline: std::time::Instant,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
+{
     anyhow::ensure!(media.is_tracked(), "Grok requires tracked playback");
     anyhow::ensure!(
         generation != 0
@@ -831,9 +865,11 @@ pub async fn run_registered_subscription(
     );
     broker
         .run_registered_owned_provider(media, move |stop| async move {
+            (access.authorize)().await?;
             let session = GrokSession::connect_subscription(
-                auth,
-                profile,
+                access.auth,
+                access.profile,
+                access.expected_binding,
                 generation,
                 instructions,
                 stop,
