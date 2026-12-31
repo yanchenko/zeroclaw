@@ -39,6 +39,7 @@ pub(super) enum Event {
         prompt: String,
     },
     Audio(Vec<u8>),
+    Interrupted(String),
     Transcript(String),
     EndSession {
         call_id: String,
@@ -55,6 +56,8 @@ struct Response {
     id: String,
     completed: bool,
     drained: bool,
+    interrupted: bool,
+    purged: bool,
     transcript: bool,
     audio_bytes: usize,
 }
@@ -110,7 +113,7 @@ impl GrokContract {
     pub(super) fn completed_response(&self) -> Option<&str> {
         self.response
             .as_ref()
-            .filter(|r| r.completed && !r.drained)
+            .filter(|r| r.completed && !r.drained && !r.interrupted)
             .map(|r| r.id.as_str())
     }
     pub(super) fn is_closed(&self) -> bool {
@@ -222,13 +225,19 @@ impl GrokContract {
                     id,
                     completed: false,
                     drained: false,
+                    interrupted: false,
+                    purged: false,
                     transcript: false,
                     audio_bytes: 0,
                 });
                 Ok(Event::Ignored)
             }
             "response.output_audio.delta" => {
-                let r = self.active(bounded_string(&v, "response_id", MAX_ID)?)?;
+                let id = bounded_string(&v, "response_id", MAX_ID)?;
+                if self.is_interrupted(id) {
+                    return Ok(Event::Ignored);
+                }
+                let r = self.active(id)?;
                 let encoded = bounded_string(&v, "delta", MAX_AUDIO_BYTES.div_ceil(3) * 4)?;
                 let pcm = STANDARD.decode(encoded).map_err(|_| Fault::Invalid)?;
                 if pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > MAX_AUDIO_BYTES {
@@ -242,7 +251,11 @@ impl GrokContract {
                 Ok(Event::Audio(pcm))
             }
             "response.output_audio_transcript.done" => {
-                let r = self.active(bounded_string(&v, "response_id", MAX_ID)?)?;
+                let id = bounded_string(&v, "response_id", MAX_ID)?;
+                if self.is_interrupted(id) {
+                    return Ok(Event::Ignored);
+                }
+                let r = self.active(id)?;
                 if r.transcript {
                     return Err(Fault::Duplicate);
                 }
@@ -253,7 +266,7 @@ impl GrokContract {
             "response.function_call_arguments.done" => {
                 let id = bounded_string(&v, "response_id", MAX_ID)?;
                 self.active(id)?;
-                if self.call.is_some() {
+                if self.is_interrupted(id) || self.call.is_some() {
                     return Err(Fault::Busy);
                 }
                 let call_id = bounded_string(&v, "call_id", MAX_ID)?.to_owned();
@@ -289,12 +302,23 @@ impl GrokContract {
                 Ok(event)
             }
             "response.done" => {
-                let r = self.active(bounded_string(&v["response"], "id", MAX_ID)?)?;
-                if v["response"]["status"] != "completed" {
+                let id = bounded_string(&v["response"], "id", MAX_ID)?;
+                let cancelled = v["response"]["status"] == "cancelled";
+                if !cancelled && v["response"]["status"] != "completed" {
                     return Err(Fault::Invalid);
                 }
+                self.active(id)?;
+                let event = if cancelled {
+                    self.interrupt_response()?
+                } else {
+                    Event::Ignored
+                };
+                let r = self.active(id)?;
                 r.completed = true;
-                Ok(Event::Ignored)
+                if r.interrupted && r.purged {
+                    self.response = None;
+                }
+                Ok(event)
             }
             // Documented intermediate notifications do not grant authority,
             // create actions, or release the continuation gate.
@@ -305,17 +329,42 @@ impl GrokContract {
             | "response.output_audio.done"
             | "response.output_audio_transcript.delta"
             | "response.function_call_arguments.delta" => {
-                self.active(bounded_string(&v, "response_id", MAX_ID)?)?;
+                let id = bounded_string(&v, "response_id", MAX_ID)?;
+                if !self.is_interrupted(id) {
+                    self.active(id)?;
+                }
                 Ok(Event::Ignored)
             }
             "conversation.item.added"
             | "input_audio_buffer.speech_stopped"
             | "input_audio_buffer.committed"
             | "conversation.item.input_audio_transcription.completed" => Ok(Event::Ignored),
-            "input_audio_buffer.speech_started" if self.response.is_none() => Ok(Event::Ignored),
+            "input_audio_buffer.speech_started" => self.interrupt_response(),
             _ => Err(Fault::Invalid),
         }
     }
+    fn is_interrupted(&self, id: &str) -> bool {
+        self.response
+            .as_ref()
+            .is_some_and(|r| r.id == id && r.interrupted)
+    }
+
+    fn interrupt_response(&mut self) -> Result<Event> {
+        // An already offered tool can have external effects. Do not guess
+        // whether cancelling model speech has revoked that tool.
+        if self.call.is_some() {
+            return Err(Fault::Busy);
+        }
+        let Some(r) = self.response.as_mut() else {
+            return Ok(Event::Ignored);
+        };
+        if r.interrupted {
+            return Ok(Event::Ignored);
+        }
+        r.interrupted = true;
+        Ok(Event::Interrupted(r.id.clone()))
+    }
+
     fn active(&mut self, id: &str) -> Result<&mut Response> {
         self.response
             .as_mut()
@@ -366,10 +415,13 @@ impl GrokContract {
         call.output_sent = true;
         Ok(())
     }
-    pub(super) fn playback_drained(&mut self, generation: u64, id: &str) -> Result<()> {
+    pub(super) fn playback_drained(&mut self, generation: u64, id: &str) -> Result<bool> {
         self.ready()?;
         if generation != self.generation {
             return Err(Fault::Stale);
+        }
+        if self.is_interrupted(id) {
+            return Ok(false); // exact interrupted response, never normal drain
         }
         let r = self
             .response
@@ -380,14 +432,32 @@ impl GrokContract {
         if self.call.is_none() {
             self.response = None;
         }
+        Ok(true)
+    }
+
+    pub(super) fn playback_purged(&mut self, generation: u64, id: &str) -> Result<()> {
+        self.ready()?;
+        if generation != self.generation {
+            return Err(Fault::Stale);
+        }
+        let r = self
+            .response
+            .as_mut()
+            .filter(|r| r.id == id && r.interrupted && !r.purged)
+            .ok_or(Fault::Stale)?;
+        r.purged = true;
+        if r.completed {
+            self.response = None;
+        }
         Ok(())
     }
+
     pub(super) fn continuation(&mut self) -> Option<Value> {
         if self.phase != Phase::Ready
             || !self
                 .response
                 .as_ref()
-                .is_some_and(|r| r.completed && r.drained)
+                .is_some_and(|r| r.completed && r.drained && !r.interrupted)
             || !self.call.as_ref().is_some_and(|c| c.output_sent)
         {
             return None;
@@ -488,6 +558,7 @@ mod tests {
             }
             assert!(s.completed_response().is_none());
             assert!(s.continuation().is_none());
+            assert!(!s.playback_drained(7, "old").unwrap());
             s.playback_purged(7, "old").unwrap();
             if !terminal_first {
                 assert_eq!(

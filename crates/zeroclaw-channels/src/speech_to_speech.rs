@@ -1087,6 +1087,9 @@ impl SpeechToSpeechChannel {
                             media.finish_turn()?;
                             interrupted = false;
                         }
+                        Some(OwnedVoiceEvent::TrackedInterrupted { purged }) if ready && !interrupted => {
+                            media.interrupt_tracked(purged)?;
+                        }
                         Some(OwnedVoiceEvent::TurnCompleteTracked { consumed }) if ready && !interrupted => {
                             media.finish_turn_tracked(consumed)?;
                         }

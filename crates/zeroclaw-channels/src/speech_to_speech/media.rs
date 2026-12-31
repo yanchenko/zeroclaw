@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,7 @@ struct Playback {
     last_progress: Option<Instant>,
     epoch: u64,
     pending_purge: Option<PurgeRequest>,
+    purge_ack: Option<oneshot::Sender<()>>,
     marker: Option<(usize, PlaybackMarker)>,
     // The marker remains live while held by the split frame or native
     // owner. No second fence can overtake an outstanding first fence.
@@ -58,7 +59,27 @@ struct PlaybackState {
     mode: PlaybackMode,
     queue: Mutex<Playback>,
     // A native callback records loss without waiting for the queue lock.
-    lost_since_turn: AtomicBool,
+    lost_epoch: AtomicU64,
+}
+
+impl PlaybackState {
+    // A late abandoned half of a deliberately retired epoch must not poison
+    // a later response. Monotonic max also preserves a newer concurrent loss.
+    fn record_loss(&self, epoch: u64) {
+        self.lost_epoch
+            .fetch_max(epoch.saturating_add(1), Ordering::AcqRel);
+    }
+
+    fn lost(&self, epoch: u64) -> bool {
+        self.lost_epoch.load(Ordering::Acquire) >= epoch.saturating_add(1)
+    }
+}
+
+enum MarkerConfirmation {
+    Confirmed,
+    RetiredByPurge,
+    Pending(PlaybackMarker),
+    Invalid,
 }
 
 struct PlaybackMarker {
@@ -70,6 +91,7 @@ struct PlaybackMarker {
 /// accepted at the native enqueue boundary, record loss without locking.
 struct PlaybackOffer {
     loss: Option<Arc<PlaybackState>>,
+    epoch: u64,
 }
 impl PlaybackOffer {
     fn accepted(mut self) {
@@ -79,7 +101,7 @@ impl PlaybackOffer {
 impl Drop for PlaybackOffer {
     fn drop(&mut self) {
         if let Some(loss) = self.loss.take() {
-            loss.lost_since_turn.store(true, Ordering::Release);
+            loss.record_loss(self.epoch);
         }
     }
 }
@@ -103,8 +125,9 @@ impl Playback {
         let lost = self.clear_samples();
         // Loss/expiry/shutdown is not a provider-authorized purge.
         self.pending_purge = None;
+        self.purge_ack = None;
         // Invalidate even a downstream split frame no longer in this queue.
-        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch = self.epoch.saturating_add(1);
         lost
     }
 
@@ -118,6 +141,7 @@ impl Playback {
         let from_epoch = self.epoch;
         let to_epoch = from_epoch
             .checked_add(1)
+            .filter(|epoch| *epoch < u64::MAX)
             .ok_or_else(|| anyhow::Error::msg("native playback epoch exhausted"))?;
         self.clear_samples();
         self.epoch = to_epoch;
@@ -212,7 +236,7 @@ fn admitted_media(
     let playback = Arc::new(PlaybackState {
         mode,
         queue: Mutex::new(Playback::default()),
-        lost_since_turn: AtomicBool::new(false),
+        lost_epoch: AtomicU64::new(0),
     });
     Ok((
         MediaEndpoint {
@@ -274,7 +298,7 @@ impl MediaEndpoint {
         }
         let mut queue = self.playback.queue.try_lock().ok()?;
         if queue.discard_expired() {
-            self.playback.lost_since_turn.store(true, Ordering::Release);
+            self.playback.record_loss(queue.epoch);
         }
         if queue.pending_purge.is_some() || queue.samples.len() < 480 || self.stop.is_cancelled() {
             return None;
@@ -314,7 +338,7 @@ impl MediaEndpoint {
         }
         let mut queue = self.playback.queue.try_lock().ok()?;
         if queue.discard_expired() {
-            self.playback.lost_since_turn.store(true, Ordering::Release);
+            self.playback.record_loss(queue.epoch);
         }
         (!self.stop.is_cancelled()).then_some((queue.epoch, queue.pending_purge))
     }
@@ -327,7 +351,7 @@ impl MediaEndpoint {
             Err(std::sync::TryLockError::Poisoned(_)) => anyhow::bail!("media queue unavailable"),
         };
         if queue.discard_expired() {
-            self.playback.lost_since_turn.store(true, Ordering::Release);
+            self.playback.record_loss(queue.epoch);
         }
         ensure!(
             !self.stop.is_cancelled()
@@ -335,13 +359,25 @@ impl MediaEndpoint {
                 && queue.epoch == request.to_epoch,
             "native playback purge retired"
         );
+        ensure!(
+            queue.outstanding.upgrade().is_none(),
+            "native purge has a live playback fence"
+        );
+        ensure!(
+            !self.playback.lost(queue.epoch),
+            "native playback lost during purge"
+        );
         queue.pending_purge = None;
+        if let Some(ack) = queue.purge_ack.take() {
+            ensure!(ack.send(()).is_ok(), "native purge recipient retired");
+        }
         Ok(true)
     }
 
-    fn playback_offer(&self) -> PlaybackOffer {
+    fn playback_offer(&self, epoch: u64) -> PlaybackOffer {
         PlaybackOffer {
             loss: Some(self.playback.clone()),
+            epoch,
         }
     }
 
@@ -352,32 +388,48 @@ impl MediaEndpoint {
             if queue.epoch != epoch {
                 return; // old split half; the queue already invalidated it
             }
-            self.playback.lost_since_turn.store(true, Ordering::Release);
+            self.playback.record_loss(queue.epoch);
             if queue.outstanding.upgrade().is_some() {
                 queue.clear(); // revoke a tracked fence already in flight
+                self.playback.record_loss(queue.epoch);
             }
         } else {
             // Do not change untracked Gemini/GPT playback; record the
             // uncertainty without blocking and disallow any fence.
-            self.playback.lost_since_turn.store(true, Ordering::Release);
+            self.playback.record_loss(epoch);
         }
     }
 
-    fn confirm_playback(&self, epoch: u64, marker: PlaybackMarker) -> bool {
-        let Ok(mut queue) = self.playback.queue.try_lock() else {
-            return false;
+    fn confirm_playback(&self, epoch: u64, marker: PlaybackMarker) -> MarkerConfirmation {
+        let mut queue = match self.playback.queue.try_lock() {
+            Ok(queue) => queue,
+            Err(std::sync::TryLockError::WouldBlock) => return MarkerConfirmation::Pending(marker),
+            Err(std::sync::TryLockError::Poisoned(_)) => return MarkerConfirmation::Invalid,
         };
         if queue.discard_expired() {
-            self.playback.lost_since_turn.store(true, Ordering::Release);
+            self.playback.record_loss(queue.epoch);
         }
-        !self.stop.is_cancelled()
-            && queue.epoch == epoch
-            && !self.playback.lost_since_turn.load(Ordering::Acquire)
-            && queue
+        if self.stop.is_cancelled()
+            || self.playback.lost(queue.epoch)
+            || !queue
                 .outstanding
                 .upgrade()
                 .is_some_and(|active| Arc::ptr_eq(&active, &marker.alive))
-            && marker.consumed.send(()).is_ok()
+        {
+            return MarkerConfirmation::Invalid;
+        }
+        if queue
+            .pending_purge
+            .is_some_and(|request| request.from_epoch == epoch)
+        {
+            // Retire the actual marker without sending a consumption receipt.
+            return MarkerConfirmation::RetiredByPurge;
+        }
+        if queue.epoch == epoch && marker.consumed.send(()).is_ok() {
+            MarkerConfirmation::Confirmed
+        } else {
+            MarkerConfirmation::Invalid
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -407,7 +459,7 @@ impl AdmittedCallMedia {
             .lock()
             .map_err(|_| anyhow::Error::msg("media queue unavailable"))?;
         if queue.discard_expired() {
-            self.playback.lost_since_turn.store(true, Ordering::Release);
+            self.playback.record_loss(queue.epoch);
         }
         ensure!(
             samples.len() <= PLAYBACK_CAPACITY - queue.samples.len(),
@@ -435,9 +487,7 @@ impl AdmittedCallMedia {
             // Capacity is a whole number of frames.
             queue.samples.extend(std::iter::repeat_n(0, 480 - tail));
         }
-        self.playback
-            .lost_since_turn
-            .store(false, Ordering::Release);
+        self.playback.lost_epoch.store(0, Ordering::Release);
         Ok(())
     }
 
@@ -453,14 +503,15 @@ impl AdmittedCallMedia {
             .lock()
             .map_err(|_| anyhow::Error::msg("media queue unavailable"))?;
         if queue.discard_expired() {
-            self.playback.lost_since_turn.store(true, Ordering::Release);
+            self.playback.record_loss(queue.epoch);
         }
         ensure!(
             self.is_tracked(),
             "untracked playback cannot become tracked"
         );
         ensure!(
-            !self.playback.lost_since_turn.load(Ordering::Acquire)
+            !self.playback.lost(queue.epoch)
+                && queue.pending_purge.is_none()
                 && queue.outstanding.upgrade().is_none(),
             "tracked playback lost or overlapping"
         );
@@ -496,16 +547,40 @@ impl AdmittedCallMedia {
         ensure!(!self.stop.is_cancelled(), "media admission closed");
         // A stale buffered queue is loss, not a recoverable explicit cut.
         if queue.discard_expired() {
-            self.playback.lost_since_turn.store(true, Ordering::Release);
+            self.playback.record_loss(queue.epoch);
             anyhow::bail!("native playback lost before interruption");
         }
         queue.request_purge(requested_at)
     }
 
+    pub(super) fn interrupt_tracked(&self, purged: oneshot::Sender<()>) -> Result<()> {
+        ensure!(
+            self.native_route.is_some() && self.is_tracked() && !self.stop.is_cancelled(),
+            "tracked interruption requires admitted native transport"
+        );
+        let mut queue = self
+            .playback
+            .queue
+            .lock()
+            .map_err(|_| anyhow::Error::msg("media queue unavailable"))?;
+        if queue.discard_expired() {
+            self.playback.record_loss(queue.epoch);
+        }
+        ensure!(
+            !self.stop.is_cancelled()
+                && !self.playback.lost(queue.epoch)
+                && queue.pending_purge.is_none(),
+            "tracked playback lost or overlapping interruption"
+        );
+        queue.request_purge(Instant::now())?;
+        queue.purge_ack = Some(purged);
+        Ok(())
+    }
+
     pub(super) fn interrupt(&self) {
         if let Ok(mut queue) = self.playback.queue.lock() {
             queue.clear();
-            self.playback.lost_since_turn.store(true, Ordering::Release);
+            self.playback.record_loss(queue.epoch);
         }
     }
 }

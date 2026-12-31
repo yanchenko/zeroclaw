@@ -17,7 +17,8 @@ use zeroclaw_channels::{
     speech_to_speech::media::{
         CAPTURE_AGE,
         pcm48k::{
-            CaptureDisposition, NativePlaybackState, NativePurge, Pcm48kBridge, PlaybackConsumption,
+            CaptureDisposition, NativePlaybackState, NativePurge, Pcm48kBridge,
+            PlaybackConfirmation, PlaybackConsumption,
         },
     },
     speech_to_speech::native_account_route::NativeVoiceRoute,
@@ -334,10 +335,6 @@ impl TgCallsEngine {
             }
             Some(NativePlaybackState::Purge(request)) => {
                 ensure!(
-                    !self.port.is_tracked() && self.pending_consumption.is_none(),
-                    "native tracked purge is not admitted"
-                );
-                ensure!(
                     self.epoch == Some(request.from_epoch())
                         || (self.epoch.is_none()
                             && request.from_epoch() == 0
@@ -355,6 +352,9 @@ impl TgCallsEngine {
                         evidence.discarded,
                     ),
                 )?;
+                // The old native receipt is not evidence of successful
+                // drain after this cut. Drop only after physical purge.
+                drop(self.pending_consumption.take());
                 self.epoch = Some(request.to_epoch());
                 if self.purge_measurements.len() < MAX_PURGE_MEASUREMENTS {
                     self.purge_measurements.push((
@@ -392,17 +392,21 @@ impl TgCallsEngine {
             .is_some_and(|(receipt, _)| progress.has_consumed(*receipt))
         {
             self.check()?;
-            if current_playback_epoch(Some(epoch), self.port.playback_epoch())?.is_none() {
-                return Ok(()); // no authority to consume the fence on contention
-            }
-            let (_, receipt) = self
+            let (native_receipt, receipt) = self
                 .pending_consumption
                 .take()
                 .ok_or_else(|| anyhow::Error::msg("native playback fence absent"))?;
-            ensure!(
-                self.port.confirm_consumed(receipt, progress.sequence()),
-                "native playback fence retired or lost"
-            );
+            match self.port.try_confirm_consumed(receipt, progress.sequence()) {
+                PlaybackConfirmation::Confirmed => {}
+                PlaybackConfirmation::RetiredByPurge => return Ok(()),
+                PlaybackConfirmation::Pending(receipt) => {
+                    self.pending_consumption = Some((native_receipt, receipt));
+                    return Ok(());
+                }
+                PlaybackConfirmation::Invalid => {
+                    anyhow::bail!("native playback fence retired or lost")
+                }
+            }
         }
         let rendered = self.port.playback_local(self.tick);
         let Some(frame) = self.port.take_current_tracked(rendered) else {
