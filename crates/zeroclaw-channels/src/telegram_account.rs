@@ -483,18 +483,13 @@ pub(crate) enum LiveNoticeKind {
 }
 #[cfg(feature = "channel-speech-to-speech")]
 impl LiveNoticeKind {
-    fn text(self) -> &'static str {
-        match self {
-            Self::Unsupported => {
-                "Your message was not sent to the live model: this voice session does not support typed input."
-            }
-            Self::NotOffered => {
-                "Your message was not sent to the live model. Please resend it if needed."
-            }
-            Self::Unknown => {
-                "Delivery to the live model could not be confirmed. It will not be resent automatically."
-            }
-        }
+    fn text(self) -> String {
+        let key = match self {
+            Self::Unsupported => "channel-telegram-account-live-input-unsupported",
+            Self::NotOffered => "channel-telegram-account-live-input-not-offered",
+            Self::Unknown => "channel-telegram-account-live-input-delivery-unknown",
+        };
+        zeroclaw_i18n::get_required_cli_string(key)
     }
 }
 #[cfg(feature = "channel-speech-to-speech")]
@@ -1936,6 +1931,7 @@ impl TelegramAccountChannel {
                 .await
                 .map_err(|_| anyhow::Error::msg("account notice queue unavailable"))?
                 .map_err(|_| anyhow::Error::msg("account notice queue closed"))?;
+        let text = notice.kind.text();
         self.worker
             .call_durable_notice(move |s| {
                 s.expire(Instant::now());
@@ -1994,7 +1990,7 @@ impl TelegramAccountChannel {
                     handoff: offer_handoff,
                     purpose: OutboundPurpose::LiveNotice(ticket.message_id),
                     captured: ticket.captured,
-                    text: notice.kind.text().into(),
+                    text,
                     cancel: None,
                     deadline: ticket.deadline.min(Instant::now() + COMMAND_TIMEOUT),
                     completion,
@@ -3359,13 +3355,18 @@ mod tests {
         // still permits the exact local input outcome to be reported.
         channel.stop_native_call(lease.authority()).await.unwrap();
         let notices = [
-            (LiveInputNotice::unsupported(unsupported), 19),
+            (
+                LiveInputNotice::unsupported(unsupported),
+                19,
+                "channel-telegram-account-live-input-unsupported",
+            ),
             (
                 LiveInputNotice::claimed(claimed.notice, LiveNoticeKind::Unknown),
                 20,
+                "channel-telegram-account-live-input-delivery-unknown",
             ),
         ];
-        for (notice, original_id) in notices {
+        for (notice, original_id, expected_key) in notices {
             let mut waiter = Box::pin(channel.send_live_input_notice(notice));
             assert!(matches!(
                 std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
@@ -3378,6 +3379,10 @@ mod tests {
             let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
             assert_eq!(claim.chat_id(), 42);
             assert_eq!(claim.notice_reply_to(), Some(original_id));
+            assert_eq!(
+                claim.text(),
+                zeroclaw_i18n::get_required_cli_string(expected_key)
+            );
             assert!(!claim.text().contains("user text must not become a notice"));
             channel.validate_native_claim(epoch, &claim).await.unwrap();
             claim.begin_native_handoff().unwrap();
