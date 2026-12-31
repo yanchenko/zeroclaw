@@ -21,6 +21,9 @@ use zeroclaw_channels::{
 };
 
 const FRAME: Duration = Duration::from_millis(10);
+// Pinned native TX FIFO capacity; only actual recorder consumption frees slots.
+const NATIVE_TX_CAPACITY: u64 = 32;
+const NATIVE_TX_STALL: Duration = Duration::from_millis(250);
 // Strict dequeue age cap; not the total shared capture-to-provider budget.
 const NATIVE_CAPTURE_MAX_AGE: Duration = Duration::from_millis(20);
 // Pinned InstanceV2ReferenceImpl uses a 20s disconnected-state timeout.
@@ -196,6 +199,7 @@ fn open_tgcalls(
 struct TxProgress {
     accepted: u64,
     consumed: u64,
+    full_since: Option<Instant>,
 }
 impl TxProgress {
     fn accept(&mut self, sequence: u64) -> Result<NonZeroU64> {
@@ -213,7 +217,27 @@ impl TxProgress {
             "native playback consumption sequence invalid"
         );
         self.consumed = consumed;
+        if self.accepted - self.consumed < NATIVE_TX_CAPACITY {
+            self.full_since = None;
+        }
         Ok(())
+    }
+
+    fn has_capacity(&mut self, now: Instant) -> Result<bool> {
+        let pending = self.accepted - self.consumed;
+        ensure!(
+            pending <= NATIVE_TX_CAPACITY,
+            "native playback capacity invariant violated"
+        );
+        if pending < NATIVE_TX_CAPACITY {
+            return Ok(true);
+        }
+        let since = *self.full_since.get_or_insert(now);
+        ensure!(
+            now.saturating_duration_since(since) < NATIVE_TX_STALL,
+            "native playback queue stalled"
+        );
+        Ok(false)
     }
 }
 
@@ -283,10 +307,18 @@ impl TgCallsEngine {
     }
 }
 impl TgCallsEngine {
-    fn tick_tracked(&mut self, epoch: u64) -> Result<()> {
+    fn pause_if_full(&mut self, epoch: u64) -> Result<bool> {
+        if self.tx_progress.has_capacity(Instant::now())? {
+            return Ok(false);
+        }
         self.check()?;
-        let consumed = native_operation("tx_consumed_sequence", self.call.tx_consumed_sequence())?;
-        media_operation("tx_progress_observe", self.tx_progress.observe(consumed))?;
+        self.port.pause_native_playback(self.tick, epoch);
+        self.check()?;
+        Ok(true)
+    }
+
+    fn tick_tracked(&mut self, epoch: u64, consumed: u64) -> Result<()> {
+        self.check()?;
         if self
             .pending_consumption
             .as_ref()
@@ -294,6 +326,7 @@ impl TgCallsEngine {
         {
             self.check()?;
             if current_playback_epoch(Some(epoch), self.port.playback_epoch())?.is_none() {
+                self.tx_progress.has_capacity(Instant::now())?;
                 return Ok(()); // no authority to consume the fence on contention
             }
             let (_, receipt) = self
@@ -304,6 +337,9 @@ impl TgCallsEngine {
                 self.port.confirm_consumed(receipt, consumed),
                 "native playback fence retired or lost"
             );
+        }
+        if self.pause_if_full(epoch)? {
+            return Ok(());
         }
         let rendered = self.port.playback_local(self.tick);
         let Some(frame) = self.port.take_current_tracked(rendered) else {
@@ -446,15 +482,21 @@ impl VoiceEngine for TgCallsEngine {
             }
         }
         self.check()?;
-        let Some(epoch) = current_playback_epoch(self.epoch, self.port.playback_epoch())? else {
-            // A busy broker queue cannot authorize a frame. Skip this
-            // handoff; the native engine supplies silence on underrun.
+        let epoch = current_playback_epoch(self.epoch, self.port.playback_epoch())?;
+        let consumed = native_operation("tx_consumed_sequence", self.call.tx_consumed_sequence())?;
+        media_operation("tx_progress_observe", self.tx_progress.observe(consumed))?;
+        let Some(epoch) = epoch else {
+            // Unknown broker state cannot authorize a continuity-preserving pause.
+            self.tx_progress.has_capacity(Instant::now())?;
             self.check()?;
             return Ok(());
         };
         self.epoch = Some(epoch);
         if self.port.is_tracked() {
-            return self.tick_tracked(epoch);
+            return self.tick_tracked(epoch, consumed);
+        }
+        if self.pause_if_full(epoch)? {
+            return Ok(());
         }
         let rendered = self.port.playback_local(self.tick);
         let Some(frame) = self.port.take_current_provider_audio(rendered) else {
@@ -468,7 +510,12 @@ impl VoiceEngine for TgCallsEngine {
             self.check()?;
             return Ok(());
         };
-        native_operation("push_pcm", self.call.push_pcm(&frame))?;
+        let native_sequence =
+            native_operation("push_pcm_tracked", self.call.push_pcm_tracked(&frame))?;
+        media_operation(
+            "tx_progress_accept",
+            self.tx_progress.accept(native_sequence),
+        )?;
         Ok(())
     }
     fn is_closed(&self) -> bool {
@@ -777,6 +824,28 @@ mod tests {
                 .to_string(),
             "native voice reconnecting after establishment"
         );
+    }
+
+    #[test]
+    fn native_tx_capacity_reopens_on_actual_consumption_and_times_out_when_stalled() {
+        let mut progress = TxProgress::default();
+        let now = Instant::now();
+        for sequence in 1..=NATIVE_TX_CAPACITY {
+            assert!(progress.has_capacity(now).unwrap());
+            progress.accept(sequence).unwrap();
+        }
+        assert!(!progress.has_capacity(now).unwrap());
+        assert!(
+            !progress
+                .has_capacity(now + NATIVE_TX_STALL - Duration::from_millis(1))
+                .unwrap()
+        );
+        progress.observe(1).unwrap();
+        assert!(progress.has_capacity(now + NATIVE_TX_STALL).unwrap());
+        progress.accept(NATIVE_TX_CAPACITY + 1).unwrap();
+        let full = now + NATIVE_TX_STALL;
+        assert!(!progress.has_capacity(full).unwrap());
+        assert!(progress.has_capacity(full + NATIVE_TX_STALL).is_err());
     }
 
     #[test]

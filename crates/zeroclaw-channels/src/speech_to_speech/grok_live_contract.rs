@@ -4,10 +4,8 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use zeroclaw_config::providers::GrokLiveSpeechProviderConfig;
 
-#[cfg(test)]
-const MODEL: &str = "grok-voice-3.0";
-pub(super) const VOICE: &str = "eve";
 const MIC_BYTES: usize = 640; // 20 ms, 16 kHz, signed PCM16 mono.
 const MAX_AUDIO_BYTES: usize = 96_000;
 const MAX_WIRE: usize = 256 * 1024;
@@ -140,7 +138,7 @@ impl GrokContract {
         let tools=super::broker_functions().into_iter().map(|decl|json!({
             "type":"function","name":decl.name,"description":decl.description,"parameters":decl.parameters
         })).collect::<Vec<_>>();
-        let session = json!({"instructions":instructions,"voice":VOICE,"turn_detection":{"type":"server_vad"},
+        let session = json!({"instructions":instructions,"voice":GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE,"turn_detection":{"type":"server_vad"},
             "resumption":{"enabled":false},"audio":{"input":{"format":{"type":"audio/pcm","rate":16000},"transport":"json"},
             "output":{"format":{"type":"audio/pcm","rate":24000},"transport":"json"}},"tools":tools});
         self.requested = Some(session.clone());
@@ -463,11 +461,11 @@ mod tests {
 
     #[test]
     fn grok_broker_setup_uses_exact_approved_functions() {
-        assert_eq!(MODEL, "grok-voice-3.0");
         let mut s = GrokContract::new(1);
         assert!(s.microphone(&vec![0; MIC_BYTES]).is_err());
         let setup = ready(&mut s);
         assert_eq!(setup["type"], "session.update");
+        assert_eq!(setup["session"]["voice"], "eve");
         assert_eq!(setup["session"]["turn_detection"]["type"], "server_vad");
         assert_eq!(
             setup["session"]["audio"]["input"]["format"],

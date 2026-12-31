@@ -10,11 +10,13 @@ let intervalCallback: (() => void) | null = null;
 const fakeWindow = Object.assign(new EventTarget(), { location, setTimeout, clearTimeout, setInterval: (tick: () => void) => { intervalCallback = tick; return 1; }, clearInterval: () => { intervalCallback = null; } });
 Object.assign(globalThis, {React,window:fakeWindow,document:Object.assign(new EventTarget(), {visibilityState:'visible'}), location,localStorage:storage,sessionStorage:storage,IS_REACT_ACT_ENVIRONMENT:true});
 const { TelegramAccountOnboarding } = await import('./TelegramAccountOnboarding.tsx');
+const { default: BindChannelForm } = await import('./sections/BindChannelForm.tsx');
 
 test('paired web wizard confirms one exact owner with no terminal action or persisted credential', async () => {
   const root = '/api/telegram-account/onboarding';
   let phase = 'idle';
   let allowed = false;
+  let libraryInstalled = false;
   const bodies: Array<{path:string; body:Record<string,unknown>}> = [];
   const json = (value: unknown) => new Response(JSON.stringify(value), {headers:{'Content-Type':'application/json'}});
   globalThis.fetch = async (input,init) => {
@@ -25,7 +27,7 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
       return json({phase,setup_id: ['login','confirm_owner'].includes(phase) ? 'setup1':null,
         qr_matrix:null, prompt: phase === 'login' ? 'code':null, prompt_id:phase === 'login' ? 'prompt1':null,
         candidate: ['confirm_owner','connected'].includes(phase) ? {alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42}:null,
-        verified_username: phase === 'confirm_owner' ? '@owner_fixture':null, chat_allowed: allowed,
+        verified_identity: phase === 'confirm_owner' ? '@owner_fixture':null, chat_allowed: allowed,
         voice_allowed:false,voice_available:false});
     }
     if (init?.method === 'POST') {
@@ -33,6 +35,7 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
       bodies.push({path,body});
       switch(path) {
         case root + '/preview':
+          if (!libraryInstalled) return Response.json({code:'telegram_native_library_missing', message:'TDLib library missing'}, {status:409});
           return json({alias:'personal',agent:'agent',native_library:'/trusted/libtdjson.dylib',native_digest:'a'.repeat(64),
             existing:false,resumable:false,saved_credentials:false,existing_api_id:null});
         case root + '/begin': phase='login'; break;
@@ -56,6 +59,10 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
     await flush();
   });
   await submit();
+  assert.equal(tree.root.findByProps({role:'alert'}).children[0], 'Install or restore the configured TDLib library, then try again.');
+  libraryInstalled = true;
+  await submit();
+  assert.equal(tree.root.findAllByProps({role:'alert'}).length, 0);
   const input = (predicate: (props: Record<string,unknown>)=>boolean) => tree.root.findAllByType('input').find(node=>predicate(node.props))!;
   await act(async () => {
     input(p=>p.maxLength===65).props.onChange({target:{value:'@owner_fixture'}});
@@ -70,8 +77,7 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
   const begin=bodies.find(b=>b.path===root+'/begin')!.body;
   assert.equal(begin.trusted_library_digest,'a'.repeat(64));
   assert.equal(begin.api_hash,'b'.repeat(32));
-  assert.equal(begin.existing_database_key,null);
-  assert.equal(begin.owner_username,'@owner_fixture');
+  assert.equal(begin.owner_identity,'@owner_fixture');
   assert.equal(begin.login_method,'phone');
   await act(async () => { input(p=>p.type==='password').props.onChange({target:{value:'12345'}}); });
   await submit();
@@ -86,7 +92,7 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
   assert.deepEqual(bodies.find(b=>b.path===root+'/answer')!.body,{setup_id:'setup1',prompt_id:'prompt1',value:'12345'});
   assert.deepEqual(bodies.find(b=>b.path===root+'/confirm')!.body,{setup_id:'setup1',allow_chat:true});
   assert.deepEqual([...stored.values()],['fixture-paired-device']);
-  await act(async () => { input(p=>p.type==='checkbox').props.onChange({target:{checked:false}}); await flush(); });
+  await act(async () => { tree.root.findAllByType('button').find(node=>node.props['aria-label']==='Disable chat')!.props.onClick(); await flush(); });
   assert.deepEqual(bodies.find(b=>b.path===root+'/consent')!.body,{allow_chat:false});
   assert.equal(allowed,false);
   await act(async () => tree.unmount());
@@ -103,7 +109,7 @@ test('local QR default renders newest matrix and clears before password input', 
     const path = new URL(String(input),'http://localhost:42617').pathname;
     if (path.startsWith(root)) assert.equal(init?.cache,'no-store');
     if (path === '/api/agents/available') return json({agents:[{alias:'agent',enabled:true}]});
-    if (path === root + '/status') return json({phase, setup_id:phase === 'idle'?null:'setup2', qr_matrix:phase === 'qr'?matrix:null, prompt:phase==='login'?'password':null, prompt_id:phase==='login'?'prompt2':null, candidate:null, verified_username:null, chat_allowed:false});
+    if (path === root + '/status') return json({phase, alias:phase === 'idle'?null:'personal', setup_id:phase === 'idle'?null:'setup2', qr_matrix:phase === 'qr'?matrix:null, prompt:phase==='login'?'password':null, prompt_id:phase==='login'?'prompt2':null, candidate:null, verified_identity:null, chat_allowed:false});
     if (path === root + '/preview') return json({alias:'personal',agent:'agent',native_library:'/trusted/libtdjson.dylib',native_digest:'a'.repeat(64),existing:false,resumable:false,saved_credentials:false,existing_api_id:null});
     if (path === root + '/begin' && init?.method === 'POST') { bodies.push(JSON.parse(String(init.body))); phase='qr'; return new Response(null,{status:204}); }
     if (path === root + '/cancel' && init?.method === 'POST') { bodies.push(JSON.parse(String(init.body))); phase='restart_required'; return new Response(null,{status:204}); }
@@ -111,18 +117,19 @@ test('local QR default renders newest matrix and clears before password input', 
   };
   const flush = async () => { for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve)); };
   let tree!: ReactTestRenderer;
-  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding)); await flush();});
+  await act(async()=>{tree=create(createElement(BindChannelForm,{channelType:'telegram_account', alias:'personal'})); await flush();});
   const submit = async () => act(async()=>{tree.root.findByType('form').props.onSubmit({preventDefault(){}}); await flush();});
   await submit();
   const input=(predicate:(props:Record<string,unknown>)=>boolean)=>tree.root.findAllByType('input').find(node=>predicate(node.props))!;
   await act(async()=>{
-    input(p=>p.maxLength===65).props.onChange({target:{value:'@owner_fixture'}});
+    input(p=>p.maxLength===65).props.onChange({target:{value:'42'}});
     input(p=>p.type==='number').props.onChange({target:{value:'123'}});
     input(p=>p.type==='password').props.onChange({target:{value:'b'.repeat(32)}});
     input(p=>p.type==='checkbox').props.onChange({target:{checked:true}});
   });
   await submit();
   assert.equal(bodies[0]?.login_method,'qr');
+  assert.equal(bodies[0]?.owner_identity,'42');
   assert.equal(tree.root.findByType('svg').props.viewBox,'0 0 29 29');
   assert.equal(tree.root.findByType('path').props.d,'M4 4h1v1h-1z');
   matrix = ['01'+'0'.repeat(19), ...Array.from({length:20},()=> '0'.repeat(21))];
@@ -141,7 +148,7 @@ test('local QR default renders newest matrix and clears before password input', 
 });
 
 
-test('Chat-only confirmation ignores obsolete Voice offer fields and never sends a Voice request', async () => {
+test('a restored private binding enables Chat only after verification', async () => {
   const root = '/api/telegram-account/onboarding';
   let phase = 'confirm_owner';
   const calls: Array<{path:string;body:Record<string,unknown>}> = [];
@@ -150,28 +157,28 @@ test('Chat-only confirmation ignores obsolete Voice offer fields and never sends
     const path = new URL(String(input),'http://localhost:42617').pathname;
     if (path === '/api/agents/available') return json({agents:[{alias:'agent',enabled:true}]});
     if (path === root+'/status') return json({
-      phase,setup_id:phase==='confirm_owner'?'setup-fixture':null,
+      phase,alias:'personal',setup_id:phase==='confirm_owner'?'setup-fixture':null,
       prompt:null,prompt_id:null,qr_matrix:null,candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42},
-      verified_username:'@owner_fixture',chat_allowed:false,voice_allowed:false,voice_available:false,
-      voice_profiles:['openai-codex:obsolete-fixture'],voice_restart_required:true
+      verified_identity:'@owner_fixture',chat_allowed:phase==='connected',chat_consent_after_binding:phase==='confirm_owner'
     });
-    assert.equal(path,root+'/confirm');
     assert.equal(init?.method,'POST');
     calls.push({path,body:JSON.parse(String(init.body))});
-    phase='needs_consent';
+    if (path === root+'/confirm') phase='needs_consent';
+    else if (path === root+'/consent') phase='connected';
+    else assert.fail('unexpected request: '+path);
     return new Response(null,{status:204});
   };
   const flush=async()=>{for(let i=0;i<3;i++)await new Promise<void>(resolve=>setImmediate(resolve));};
   let tree!:ReactTestRenderer;
   await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
-  assert.equal(tree.root.findAllByType('select').length,0);
-  assert.equal(tree.root.findByType('input').props.checked,false);
+  assert.equal(tree.root.findAllByType('input').length,0);
   await act(async()=>{tree.root.findAllByType('button').find(n=>n.children.includes('Finish setup'))!.props.onClick();await flush();});
   assert.deepEqual(calls,[{path:root+'/confirm',body:{setup_id:'setup-fixture',allow_chat:false}}]);
-  assert.equal(tree.root.findAllByType('button').some(n=>n.children.includes('Review incoming call')),false);
-  assert.equal(tree.root.findAllByType('select').length,0);
   await act(async()=>{intervalCallback?.();await flush();});
-  assert.equal(calls.length,1);
+  const consent=tree.root.findAllByType('button').find(n=>n.props['aria-label']==='Enable chat')!;
+  assert.equal(consent.props.disabled,false);
+  await act(async()=>{consent.props.onClick();await flush();});
+  assert.deepEqual(calls,[{path:root+'/confirm',body:{setup_id:'setup-fixture',allow_chat:false}},{path:root+'/consent',body:{allow_chat:true}}]);
   await act(async()=>tree.unmount());
 });
 
@@ -191,7 +198,7 @@ test('credential change discards typed secrets and ignores an older status reply
         holdStatus=false;
         return new Promise<Response>(resolve=>{resolveOld=resolve;});
       }
-      return json({phase,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,verified_username:null,chat_allowed:false,voice_allowed:false,voice_available:false});
+      return json({phase,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,verified_identity:null,chat_allowed:false,voice_allowed:false,voice_available:false});
     }
     assert.equal(path,root+'/preview');
     assert.equal(init?.method,'POST');
@@ -210,7 +217,7 @@ test('credential change discards typed secrets and ignores an older status reply
   assert.equal(statusReads,inFlightReads,'a slow status request must not spawn an overlapping poll');
   phase='unavailable';
   await act(async()=>{fakeWindow.dispatchEvent(new Event('zeroclaw-credentials-changed'));await flush();});
-  await act(async()=>{resolveOld!(json({phase:'confirm_owner',setup_id:'stale-setup',candidate:{alias:'private',agent:'agent',self_id:11,owner_id:999999,owner_chat_id:999999},prompt:null,prompt_id:null,qr_matrix:null,verified_username:'old-secret-user',chat_allowed:false}));await flush();});
+  await act(async()=>{resolveOld!(json({phase:'confirm_owner',setup_id:'stale-setup',candidate:{alias:'private',agent:'agent',self_id:11,owner_id:999999,owner_chat_id:999999},prompt:null,prompt_id:null,qr_matrix:null,verified_identity:'old-secret-user',chat_allowed:false}));await flush();});
   assert.equal(tree.root.findAllByType('input').filter(n=>n.props.type==='password').length,0);
   const rendered=JSON.stringify(tree.toJSON());
   assert.ok(!rendered.includes('secret-fixture'));
@@ -233,7 +240,7 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
     if(path===root+'/status') return json({
       phase:'needs_consent',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
       candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,voice_provider:provider},
-      verified_username:null,chat_allowed:false,voice_allowed:voiceAllowed,voice_available:voiceAllowed,voice_restart_required:pending,voice_eligible:provider==='gpt_live.personal',voice_confirmation:'voice-fixture',
+      verified_identity:null,chat_consent_after_binding:false,chat_allowed:false,voice_allowed:voiceAllowed,voice_available:voiceAllowed,voice_restart_required:pending,voice_eligible:provider==='gpt_live.personal',voice_confirmation:'voice-fixture',
     });
     assert.equal(path,root+'/voice-consent');
     assert.equal(init?.method,'POST');
@@ -251,8 +258,9 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   const click=async(label:string)=>act(async()=>{button(label)!.props.onClick();await flush();});
   const rendered=()=>JSON.stringify(tree.toJSON());
   assert.ok(button('Enable voice calls')?.children.includes('Enable'));
+  assert.ok(rendered().includes('Incoming calls from your verified contact are answered automatically'));
   assert.equal(calls.length,0,'no automatic consent');
-  assert.equal(tree.root.findByType('input').props.checked,false,'Chat remains independent');
+  assert.ok(button('Enable chat'),'Chat remains independent');
   await click('Enable voice calls');
   assert.deepEqual(calls,[{path:root+'/voice-consent',body:{allow_voice:true,provider:'gpt_live.personal',voice_confirmation:'voice-fixture',confirm_provider:false}}]);
   assert.ok(rendered().includes('Voice consent saved. A restart is required before calls are available.'));
@@ -260,19 +268,19 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   assert.ok(button('Disable voice calls')?.children.includes('Disable'));
   await click('Disable voice calls');
   assert.deepEqual(calls[calls.length-1]?.body,{allow_voice:false});
-  assert.equal(tree.root.findByType('input').props.checked,false);
+  assert.ok(button('Enable chat'));
   await click('Enable voice calls');
   // The backend, not the button click, reports a currently installed provider.
   pending=false;voiceAllowed=true;
   await act(async()=>{intervalCallback?.();await flush();});
-  assert.ok(rendered().includes('"Enabled"'));
+  assert.ok(button('Disable voice calls')?.children.includes('Disable'));
   // Explicit revocation remains available even if the reported provider is no longer selectable.
   provider='grok_live.other';
   await act(async()=>{intervalCallback?.();await flush();});
   await click('Disable voice calls');
   assert.deepEqual(calls.map(c=>c.body),[{allow_voice:true,provider:'gpt_live.personal',voice_confirmation:'voice-fixture',confirm_provider:false},{allow_voice:false},{allow_voice:true,provider:'gpt_live.personal',voice_confirmation:'voice-fixture',confirm_provider:false},{allow_voice:false}]);
   assert.equal(button('Enable voice calls'),undefined);
-  assert.equal(tree.root.findByType('input').props.checked,false);
+  assert.ok(button('Enable chat'));
   await act(async()=>tree.unmount());
 });
 
@@ -288,7 +296,7 @@ test('one explicit provider-specific Voice confirmation for Gemini and Grok', as
       if (path === root+'/status') return json({
         phase:'connected',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
         candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,voice_provider:provider},
-        verified_username:null,chat_allowed:true,voice_allowed:false,voice_available:false,
+        verified_identity:null,chat_consent_after_binding:false,chat_allowed:true,voice_allowed:false,voice_available:false,
         voice_restart_required:pending,voice_eligible:!pending,voice_confirmation:pending?null:'provider-fixture',
       });
       assert.equal(path,root+'/voice-consent');
@@ -307,7 +315,7 @@ test('one explicit provider-specific Voice confirmation for Gemini and Grok', as
     assert.ok(button);
     await act(async()=>{button.props.onClick();await flush();});
     assert.deepEqual(calls,[{allow_voice:true,provider,voice_confirmation:'provider-fixture',confirm_provider:true}]);
-    assert.equal(tree.root.findByType('input').props.checked,true);
+    assert.ok(tree.root.findAllByType('button').some(node=>node.props['aria-label']==='Disable chat'));
     await act(async()=>tree.unmount());
   }
 });
@@ -324,7 +332,7 @@ test('Voice enable refuses an obsolete rendered scope after status or paired aut
     if(path===root+'/status') return json({
       phase:'connected',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
       candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:owner,owner_chat_id:owner,voice_provider:provider},
-      verified_username:null,chat_allowed:true,voice_allowed:false,voice_available:false,voice_restart_required:false,voice_eligible:provider==='gpt_live.personal',voice_confirmation:'voice-fixture',
+      verified_identity:null,chat_consent_after_binding:false,chat_allowed:true,voice_allowed:false,voice_available:false,voice_restart_required:false,voice_eligible:provider==='gpt_live.personal',voice_confirmation:'voice-fixture',
     });
     if(init?.method==='POST') {posts++;return new Response(null,{status:204});}
     throw new Error('unexpected local route');
@@ -348,116 +356,23 @@ test('Voice enable refuses an obsolete rendered scope after status or paired aut
   await act(async()=>tree.unmount());
 });
 
-test('incoming call review is explicit and a fresh reviewed nonce is decided at most once', async () => {
-  const root='/api/telegram-account/onboarding';
-  const json=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
-  const decisions: Array<Record<string,unknown>>=[];
-  const offers: Array<string|null>=[null,'offer-first','offer-replacement','offer-accept','offer-expired'];
-  let reviews=0;
-  globalThis.fetch=async(input,init)=>{
-    const path=new URL(String(input),'http://localhost:42617').pathname;
-    if(path==='/api/agents/available') return json({agents:[{alias:'agent',enabled:true}]});
-    if(path===root+'/status') return json({
-      phase:'needs_consent',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
-      candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,account_generation:1,voice_provider:'gpt_live.personal'},
-      verified_username:null,chat_allowed:false,voice_allowed:true,voice_available:true,voice_restart_required:false,
-    });
-    assert.equal(init?.method,'POST');
-    assert.equal(init?.cache,'no-store');
-    if(path===root+'/incoming-review'){
-      assert.equal(init?.body,undefined);
-      return json({offer_id:offers[reviews++]});
-    }
-    assert.equal(path,root+'/incoming-decision');
-    const body=JSON.parse(String(init?.body)) as Record<string,unknown>;
-    decisions.push(body);
-    return new Response(null,{status:body.offer_id==='offer-expired'?409:204});
+test('Bind identity scoped to another native account does not expose active login prompt', async () => {
+  const root = '/api/telegram-account/onboarding';
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input), 'http://localhost:42617').pathname;
+    assert.notEqual(init?.method, 'POST');
+    const body = path === root + '/status'
+      ? {phase:'login', alias:'other', setup_id:'other-setup', prompt:'code', prompt_id:'other-prompt',
+          qr_matrix:null, candidate:null, verified_identity:null, chat_allowed:false}
+      : {agents:[{alias:'agent', enabled:true}]};
+    return new Response(JSON.stringify(body), {headers:{'Content-Type':'application/json'}});
   };
-  const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
-  let tree!:ReactTestRenderer;
-  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
-  const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label) || n.props['aria-label']===label);
-  const click=async(label:string)=>act(async()=>{const fn=button(label)!.props.onClick;fn();fn();await flush();});
-  const rendered=()=>JSON.stringify(tree.toJSON());
-  await act(async()=>{intervalCallback?.();await flush();});
-  assert.equal(reviews,0,'ordinary status polls must not claim an offer');
-  assert.equal(decisions.length,0);
-  await click('Review incoming call');
-  assert.equal(reviews,1);
-  assert.ok(rendered().includes('No incoming call to review.'));
-  assert.equal(button('Accept call'),undefined);
-  await click('Review incoming call');
-  const obsolete=button('Accept call')!.props.onClick;
-  assert.ok(button('Decline locally'));
-  assert.ok(!rendered().includes('offer-first'),'opaque nonce is not displayed');
-  await click('Review incoming call');
-  await act(async()=>{obsolete();await flush();});
-  assert.equal(decisions.length,0,'an old review cannot decide the replacement offer');
-  await click('Decline locally');
-  assert.deepEqual(decisions,[{offer_id:'offer-replacement',accept:false}]);
-  assert.ok(rendered().includes('Offer declined locally. Remote ringing may continue.'));
-  assert.equal(button('Accept call'),undefined);
-  await click('Review incoming call');
-  await click('Accept call');
-  assert.deepEqual(decisions[decisions.length-1],{offer_id:'offer-accept',accept:true});
-  assert.ok(rendered().includes('Acceptance requested. Call connection is not confirmed.'));
-  await click('Review incoming call');
-  await click('Accept call');
-  assert.deepEqual(decisions[decisions.length-1],{offer_id:'offer-expired',accept:true});
-  assert.equal(decisions.length,3);
-  assert.equal(button('Accept call'),undefined,'failed or uncertain decision retires the nonce locally');
-  assert.ok(tree.root.findAll(n=>n.props.role==='alert').length>0);
-  assert.equal(reviews,5);
-  await act(async()=>tree.unmount());
-});
-
-test('incoming presentation is retired on paired reauthorization or current Voice scope loss', async () => {
-  const root='/api/telegram-account/onboarding';
-  const json=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
-  let owner=42;
-  let voiceAllowed=true;
-  let reviews=0;
-  let decisions=0;
-  let resolveReview: ((r:Response)=>void)|undefined;
-  globalThis.fetch=async(input,init)=>{
-    const path=new URL(String(input),'http://localhost:42617').pathname;
-    if(path==='/api/agents/available') return json({agents:[{alias:'agent',enabled:true}]});
-    if(path===root+'/status') return json({
-      phase:'connected',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
-      candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:owner,owner_chat_id:owner,account_generation:1,voice_provider:'gpt_live.personal'},
-      verified_username:null,chat_allowed:true,voice_allowed:voiceAllowed,voice_available:voiceAllowed,voice_restart_required:false,
-    });
-    assert.equal(init?.method,'POST');
-    if(path===root+'/incoming-review'){
-      reviews++;
-      if(reviews===1) return new Promise<Response>(resolve=>{resolveReview=resolve;});
-      return json({offer_id:'offer-current'});
-    }
-    assert.equal(path,root+'/incoming-decision');
-    decisions++;
-    return new Response(null,{status:204});
-  };
-  const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
-  let tree!:ReactTestRenderer;
-  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
-  const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label) || n.props['aria-label']===label);
-  await act(async()=>{button('Review incoming call')!.props.onClick();await flush();});
-  assert.ok(resolveReview);
-  await act(async()=>{fakeWindow.dispatchEvent(new Event('zeroclaw-credentials-changed'));await flush();});
-  await act(async()=>{resolveReview!(json({offer_id:'offer-old-authority'}));await flush();});
-  assert.equal(button('Accept call'),undefined);
-  await act(async()=>{button('Review incoming call')!.props.onClick();await flush();});
-  const oldDecision=button('Accept call')!.props.onClick;
-  owner=43;
-  await act(async()=>{intervalCallback?.();await flush();});
-  assert.equal(button('Accept call'),undefined);
-  await act(async()=>{oldDecision();await flush();});
-  assert.equal(decisions,0);
-  await act(async()=>{button('Review incoming call')!.props.onClick();await flush();});
-  voiceAllowed=false;
-  await act(async()=>{intervalCallback?.();await flush();});
-  assert.equal(button('Review incoming call'),undefined);
-  assert.equal(button('Accept call'),undefined);
-  assert.equal(decisions,0);
+  let tree!: ReactTestRenderer;
+  await act(async () => {
+    tree = create(createElement(BindChannelForm, {channelType:'telegram_account', alias:'personal'}));
+    for (let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));
+  });
+  assert.deepEqual(tree.root.findAllByType('input'), []);
+  assert.ok(!JSON.stringify(tree.toJSON()).includes('other-prompt'));
   await act(async()=>tree.unmount());
 });
