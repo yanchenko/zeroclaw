@@ -300,6 +300,29 @@ jobs:
                   native_src + 'submission.rs',
               } for f in files):
                   profiles.add('final-document')
+              # Receipt-bound outbound stickers touch generic send/dispatcher
+              # modules also shared by unrelated channel features. Identify the
+              # changed contract from fixed source markers; existing ref hints
+              # cover cases where GitHub omits a bounded file patch. Patch text
+              # only selects these fixed tests; it is never executed.
+              sticker_contract_markers = {
+                  'crates/zeroclaw-api/src/channel.rs': ('StickerSelection', 'FinalStickerPolicy'),
+                  'crates/zeroclaw-channels/src/orchestrator/mod.rs': ('FinalReplyContent::Sticker', 'send_final_sticker'),
+                  'crates/zeroclaw-channels/src/telegram.rs': ('send_final_sticker', 'telegram_final_sticker_resolves_exact_set_then_sends_once'),
+                  'crates/zeroclaw-channels/src/telegram_account.rs': ('send_final_sticker', 'supports_final_sticker_search'),
+                  'crates/zeroclaw-channels/src/paced_channel.rs': ('PacedOp::SendSticker',),
+                  'crates/zeroclaw-tools/src/send_via.rs': ('stage_final_sticker', 'project_final_sticker'),
+                  native_src + 'native_owner.rs': ('NativeSendStage::StickerSet', 'NativeSendStage::StickerSearch'),
+                  native_src + 'submission.rs': ('regular_sticker_lookup_has_one_exact_receipt_and_current_permission', 'sticker_lookup'),
+              }
+              sticker_delta = any(
+                  any(marker in (row.get('patch') or '') for marker in sticker_contract_markers.get(row['filename'], ()))
+                  for row in rows)
+              sticker_ref = profile(('telegram-final-sticker', 'telegram-account-sticker-search'))
+              if sticker_delta or (sticker_ref and any(f in sticker_contract_markers for f in files)):
+                  profiles.add('final-sticker')
+                  if sticker_ref:
+                      profiles.add('telegram-stickers')
               if any(f in ('crates/zeroclaw-channels/src/telegram.rs', 'crates/zeroclaw-channels/src/telegram_sticker.rs') for f in files):
                   profiles.add('telegram-bot')
               if 'telegram-bot' in profiles and ('crates/zeroclaw-channels/src/telegram_sticker.rs' in files or 'telegram-sticker' in ref):
@@ -362,7 +385,7 @@ jobs:
           if 'sop' in profiles:
               pkgs.update(('zeroclaw-config', 'zeroclaw-gateway'))
               special.update(('zeroclaw-config', 'zeroclaw-gateway', 'zeroclaw-runtime', 'zeroclaw-sop'))
-          if profiles & {'voice', 'account', 'typing', 'telegram-bot', 'telegram-text', 'final-document', 'whatsapp-poll'}:
+          if profiles & {'voice', 'account', 'typing', 'telegram-bot', 'telegram-text', 'final-document', 'final-sticker', 'whatsapp-poll'}:
               pkgs.add('zeroclaw-channels')
               special.add('zeroclaw-channels')
           if 'postgres' in profiles:
@@ -383,6 +406,14 @@ jobs:
               tests.add(('zeroclaw-telegram-account-native', 'lib', 'voice_call::'))
           if 'final-document' in profiles:
               tests.add(('zeroclaw-channels', 'lib', 'actual_dispatcher_consumes_staged_attachment_only_in_exact_final_reply'))
+          if 'final-sticker' in profiles:
+              tests.add(('zeroclaw-channels', 'lib', 'actual_dispatcher_consumes_staged_attachment_only_in_exact_final_reply'))
+              # The complete Bot module selection already covers this test;
+              # the narrow inbound-only sticker selection does not.
+              if 'telegram-stickers' in profiles or 'telegram-bot' not in profiles:
+                  tests.add(('zeroclaw-channels', 'lib', 'telegram::tests::telegram_final_sticker_resolves_exact_set_then_sends_once'))
+              if ('zeroclaw-telegram-account-native', 'lib', 'submission::') not in tests:
+                  tests.add(('zeroclaw-telegram-account-native', 'lib', 'submission::tests::regular_sticker_lookup_has_one_exact_receipt_and_current_permission'))
           if 'account-reaction-dispatch' in profiles:
               tests.add(('zeroclaw-channels', 'lib', 'account_explicit_reaction_route_does_not_enable_automatic_ack'))
           if ('telegram-stickers' in profiles and ('telegram-text' in profiles or 'telegram-poll' in profiles)
@@ -696,8 +727,8 @@ jobs:
             }
             if [[ "$pkg" == zeroclaw-channels ]]; then
               if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
-              if has_profile account; then add_feature channel-telegram-account; fi
-              if has_profile telegram-bot || { has_profile telegram-text && ! has_profile account; }; then enabled+=(channel-telegram); fi
+              if has_profile account || has_profile final-sticker; then add_feature channel-telegram-account; fi
+              if has_profile telegram-bot || has_profile final-sticker || { has_profile telegram-text && ! has_profile account; }; then enabled+=(channel-telegram); fi
               if has_profile account-voice-note; then enabled+=(channel-matrix); fi
               if has_profile typing-wechat; then add_feature channel-wechat; fi
               if has_profile typing-mattermost; then add_feature channel-mattermost; fi
