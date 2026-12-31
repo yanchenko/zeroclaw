@@ -38,6 +38,50 @@ pub fn excluded_paths(cfg: &Config, prefix: &str) -> Vec<String> {
     Vec::new()
 }
 
+/// One mode-specific catalog for property metadata and editable list drafts.
+pub fn named_speech_catalog(
+    family: &str,
+    leaf: &str,
+    mode: VoiceAuthMode,
+) -> Option<fn() -> Vec<String>> {
+    match (family, leaf, mode) {
+        ("gpt_live", "model", VoiceAuthMode::Subscription) => {
+            Some(|| vec![GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()])
+        }
+        ("gpt_live", "model", VoiceAuthMode::ApiKey) => Some(|| {
+            GptLiveSpeechProviderConfig::API_MODELS
+                .iter()
+                .map(|model| (*model).into())
+                .collect()
+        }),
+        ("gpt_live", "voice", VoiceAuthMode::Subscription) => Some(|| {
+            GptLiveSpeechProviderConfig::SUBSCRIPTION_VOICES
+                .iter()
+                .map(|voice| (*voice).into())
+                .collect()
+        }),
+        ("gpt_live", "voice", VoiceAuthMode::ApiKey) => Some(|| {
+            GptLiveSpeechProviderConfig::API_VOICES
+                .iter()
+                .map(|voice| (*voice).into())
+                .collect()
+        }),
+        ("grok_live", "model", _) => {
+            Some(|| vec![GrokLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()])
+        }
+        ("grok_live", "voice", VoiceAuthMode::ApiKey) => Some(|| {
+            GrokLiveSpeechProviderConfig::API_VOICES
+                .iter()
+                .map(|voice| (*voice).into())
+                .collect()
+        }),
+        ("grok_live", "voice", VoiceAuthMode::Subscription) => {
+            Some(|| vec![GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE.into()])
+        }
+        _ => None,
+    }
+}
+
 /// Describe the model and voice catalogs for the selected named profile mode.
 pub fn describe_named_speech_field(config: &Config, mut field: PropFieldInfo) -> PropFieldInfo {
     let Some((family, (alias, leaf))) = field
@@ -48,40 +92,20 @@ pub fn describe_named_speech_field(config: &Config, mut field: PropFieldInfo) ->
     else {
         return field;
     };
-    let variants: Option<fn() -> Vec<String>> = match (family, leaf) {
-        ("gpt_live", "model") => {
-            Some(|| vec![GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()])
-        }
-        ("gpt_live", "voice") => Some(|| {
-            GptLiveSpeechProviderConfig::SUBSCRIPTION_VOICES
-                .iter()
-                .map(|voice| (*voice).into())
-                .collect()
-        }),
-        ("grok_live", "model") => {
-            Some(|| vec![GrokLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()])
-        }
-        ("grok_live", "voice")
-            if config
-                .providers
-                .speech_to_speech
-                .grok_live
-                .get(alias)
-                .is_some_and(|profile| profile.auth_mode == VoiceAuthMode::ApiKey) =>
-        {
-            Some(|| {
-                GrokLiveSpeechProviderConfig::API_VOICES
-                    .iter()
-                    .map(|voice| (*voice).into())
-                    .collect()
-            })
-        }
-        ("grok_live", "voice") => {
-            Some(|| vec![GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE.into()])
-        }
+    let profiles = &config.providers.speech_to_speech;
+    let mode = match family {
+        "gpt_live" => profiles
+            .gpt_live
+            .get(alias)
+            .map(|profile| profile.auth_mode),
+        "grok_live" => profiles
+            .grok_live
+            .get(alias)
+            .map(|profile| profile.auth_mode),
         _ => None,
-    };
-    if let Some(variants) = variants {
+    }
+    .unwrap_or_default();
+    if let Some(variants) = named_speech_catalog(family, leaf, mode) {
         field.kind = PropKind::Enum;
         field.enum_variants = Some(variants);
     }

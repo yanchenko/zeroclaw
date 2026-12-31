@@ -1014,10 +1014,19 @@ define_speech_to_speech_providers! {
     }),
     (gpt_live, GptLive, GptLiveSpeechProviderConfig,
         "providers.speech_to_speech.gpt_live", {
-            /// Account used for voice calls.
+            /// Subscription access or usage billed to your API key.
+            #[serde(default, skip_serializing_if = "VoiceAuthMode::is_subscription")]
+            pub auth_mode: VoiceAuthMode,
+            /// Account used for subscription voice calls.
             #[serde(default)]
             #[credential_class = "external_auth_store"]
             pub auth_profile: Option<String>,
+            /// Project API key used only for API-key voice access.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[secret]
+            #[credential_class = "encrypted_secret"]
+            #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+            pub api_key: Option<String>,
     }),
     (grok_live, GrokLive, GrokLiveSpeechProviderConfig,
         "providers.speech_to_speech.grok_live", {
@@ -1045,10 +1054,87 @@ impl GptLiveSpeechProviderConfig {
         "sol", "arbor", "breeze", "cove", "ember", "juniper", "maple", "spruce", "vale",
     ];
 
+    /// Official paid API catalog, independent from subscription names.
+    pub const API_MODELS: &'static [&'static str] = &["gpt-live-1.2", "gpt-live-1.1"];
+    pub const API_VOICES: &'static [&'static str] = &[
+        "marin",
+        "aabha",
+        "alloy",
+        "ash",
+        "bailin",
+        "ballad",
+        "beacon",
+        "bossa",
+        "brise",
+        "calandria",
+        "cedar",
+        "cinder",
+        "compas",
+        "coral",
+        "delta",
+        "destello",
+        "echo",
+        "flitz",
+        "gleam",
+        "halo",
+        "harema",
+        "hornero",
+        "juni",
+        "lino",
+        "luciernaga",
+        "meridian",
+        "nader",
+        "nira",
+        "noeul",
+        "nuri",
+        "orkun",
+        "pearl",
+        "quartz",
+        "ripple",
+        "sage",
+        "sandeul",
+        "senda",
+        "shida",
+        "shimmer",
+        "sillage",
+        "stone",
+        "tanyang",
+        "tempo",
+        "verse",
+        "vesper",
+        "willow",
+        "yaz",
+        "yomna",
+    ];
+
+    pub fn api_key(&self) -> Option<&str> {
+        let key = self.api_key.as_deref()?;
+        (self.auth_mode == VoiceAuthMode::ApiKey
+            && self
+                .auth_mode
+                .accepts_credentials(self.auth_profile.as_deref(), Some(key))
+            && self
+                .model
+                .as_deref()
+                .is_some_and(|model| Self::API_MODELS.contains(&model))
+            && self
+                .voice
+                .as_deref()
+                .is_none_or(|voice| Self::API_VOICES.contains(&voice))
+            && !key.is_empty()
+            && key.len() <= 4096
+            && key.bytes().all(|byte| byte.is_ascii_graphic()))
+        .then_some(key)
+    }
+
     pub fn subscription_profile(&self) -> Option<&str> {
         let id = self.auth_profile.as_deref()?;
         let name = id.strip_prefix("openai-codex:")?;
-        (self.model.as_deref() == Some(Self::SUBSCRIPTION_MODEL)
+        (self.auth_mode == VoiceAuthMode::Subscription
+            && self
+                .auth_mode
+                .accepts_credentials(self.auth_profile.as_deref(), self.api_key.as_deref())
+            && self.model.as_deref() == Some(Self::SUBSCRIPTION_MODEL)
             && self
                 .voice
                 .as_deref()

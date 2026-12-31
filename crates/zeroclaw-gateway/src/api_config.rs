@@ -2328,24 +2328,29 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
         })
         .collect();
 
-    use zeroclaw_config::providers::GrokLiveSpeechProviderConfig;
+    use zeroclaw_config::providers::VoiceAuthMode;
     for entry in &mut entries {
-        let Some((_, "voice")) = entry
+        let Some((family, (_, leaf))) = entry
             .path
-            .strip_prefix("providers.speech_to_speech.grok_live.")
+            .strip_prefix("providers.speech_to_speech.")
             .and_then(|rest| rest.split_once('.'))
+            .and_then(|(family, rest)| rest.split_once('.').map(|field| (family, field)))
         else {
             continue;
         };
-        let subscription = vec![GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE.into()];
-        let api_key = GrokLiveSpeechProviderConfig::API_VOICES
-            .iter()
-            .map(|voice| (*voice).to_owned())
-            .collect::<Vec<_>>();
-        entry.enum_variants_by_auth_mode = Some(std::collections::BTreeMap::from([
-            ("subscription", subscription),
-            ("api_key", api_key),
-        ]));
+        let (Some(subscription), Some(api_key)) = (
+            field_visibility::named_speech_catalog(family, leaf, VoiceAuthMode::Subscription),
+            field_visibility::named_speech_catalog(family, leaf, VoiceAuthMode::ApiKey),
+        ) else {
+            continue;
+        };
+        let (subscription, api_key) = (subscription(), api_key());
+        if subscription != api_key {
+            entry.enum_variants_by_auth_mode = Some(std::collections::BTreeMap::from([
+                ("subscription", subscription),
+                ("api_key", api_key),
+            ]));
+        }
     }
 
     let auth_provider = |path: &str| match path
@@ -9146,6 +9151,30 @@ mod tests {
                 ..Default::default()
             },
         );
+        config.providers.speech_to_speech.gpt_live.insert(
+            "paid".into(),
+            GptLiveSpeechProviderConfig {
+                auth_mode: VoiceAuthMode::ApiKey,
+                api_key: Some("fixture-gpt-project-key".into()),
+                model: Some("gpt-live-1.2".into()),
+                voice: Some("marin".into()),
+                ..Default::default()
+            },
+        );
+        for (leaf, variants) in [
+            ("model", GptLiveSpeechProviderConfig::API_MODELS),
+            ("voice", GptLiveSpeechProviderConfig::API_VOICES),
+        ] {
+            let entry = lookup_prop_field(
+                &config,
+                &format!("providers.speech_to_speech.gpt_live.paid.{leaf}"),
+            )
+            .unwrap();
+            assert_eq!(
+                entry.enum_variants.unwrap()(),
+                variants.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
+            );
+        }
         let state = test_state(config);
         let prefix = "providers.speech_to_speech";
         let (status, json) = response_json(
@@ -9209,6 +9238,34 @@ mod tests {
         assert_eq!(key["populated"], true);
         assert!(key.get("value").is_none());
         assert!(!json.to_string().contains("fixture-paid-key"));
+        assert!(!json.to_string().contains("fixture-gpt-project-key"));
+        for (leaf, api, subscription) in [
+            (
+                "model",
+                serde_json::json!(GptLiveSpeechProviderConfig::API_MODELS),
+                serde_json::json!([GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL]),
+            ),
+            (
+                "voice",
+                serde_json::json!(GptLiveSpeechProviderConfig::API_VOICES),
+                serde_json::json!(GptLiveSpeechProviderConfig::SUBSCRIPTION_VOICES),
+            ),
+        ] {
+            let path = format!("providers.speech_to_speech.gpt_live.paid.{leaf}");
+            let entry = entries.iter().find(|entry| entry["path"] == path).unwrap();
+            assert_eq!(entry["enum_variants"], api);
+            assert_eq!(
+                entry["enum_variants_by_auth_mode"]["subscription"],
+                subscription
+            );
+        }
+        let key = entries
+            .iter()
+            .find(|entry| entry["path"] == "providers.speech_to_speech.gpt_live.paid.api_key")
+            .unwrap();
+        assert_eq!(key["is_secret"], true);
+        assert_eq!(key["populated"], true);
+        assert!(key.get("value").is_none());
     }
 
     #[test]

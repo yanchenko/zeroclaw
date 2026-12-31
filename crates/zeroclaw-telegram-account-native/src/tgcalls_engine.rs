@@ -745,7 +745,30 @@ where
     E: FnOnce(String) -> F + Send + 'static,
     F: std::future::Future<Output = Result<String>> + Send + 'static,
 {
-    use zeroclaw_channels::speech_to_speech::gpt_subscription_rtc::driver::run_registered;
+    use zeroclaw_channels::speech_to_speech::gpt_subscription_rtc::driver::GptVoiceAnswer;
+    registered_gpt_voice_with_answer(route, runtime, move || {
+        let exchange = make_exchange()?;
+        Ok(move |offer| async move { exchange(offer).await.map(GptVoiceAnswer::Subscription) })
+    })
+}
+
+#[cfg(feature = "gpt-subscription-rtc")]
+pub(super) fn registered_gpt_voice_with_answer<M, E, F>(
+    route: NativeVoiceRoute,
+    runtime: tokio::runtime::Handle,
+    mut make_exchange: M,
+) -> VoiceEngineFactory
+where
+    M: FnMut() -> Result<E> + Send + 'static,
+    E: FnOnce(String) -> F + Send + 'static,
+    F: std::future::Future<
+            Output = Result<
+                zeroclaw_channels::speech_to_speech::gpt_subscription_rtc::driver::GptVoiceAnswer,
+            >,
+        > + Send
+        + 'static,
+{
+    use zeroclaw_channels::speech_to_speech::gpt_subscription_rtc::driver::run_registered_negotiated;
     let readiness = route.clone();
     let preparation = route.clone();
     registered_tgcalls_voice_factory(
@@ -776,7 +799,7 @@ where
             {
                 let _enter = runtime.enter();
                 let _task = ::zeroclaw_spawn::spawn!(async move {
-                    let _ = run_registered(&broker, media, move |offer| async move {
+                    let _ = run_registered_negotiated(&broker, media, move |offer| async move {
                         // The offer may have taken time to negotiate; consult
                         // current policy at the last local exchange boundary.
                         ensure!(

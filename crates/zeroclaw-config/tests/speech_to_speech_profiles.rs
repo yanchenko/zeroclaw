@@ -205,3 +205,80 @@ async fn grok_api_voice_preserves_subscription_shape_and_only_persists_encrypted
         "fixture-project-key"
     );
 }
+
+#[tokio::test]
+async fn gpt_paid_voice_requires_explicit_mode_and_encrypted_key_without_changing_subscription_shape()
+ {
+    use zeroclaw_config::providers::{GptLiveSpeechProviderConfig, VoiceAuthMode};
+    let subscription = GptLiveSpeechProviderConfig {
+        model: Some(GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()),
+        voice: Some("sol".into()),
+        auth_profile: Some("openai-codex:fixture".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_string(&subscription).unwrap(),
+        r#"{"model":"gpt-live-1.1-codex","voice":"sol","auth_profile":"openai-codex:fixture"}"#
+    );
+    assert_eq!(
+        subscription.subscription_profile(),
+        Some("openai-codex:fixture")
+    );
+    assert!(subscription.api_key().is_none());
+    let mut paid = GptLiveSpeechProviderConfig {
+        model: Some("gpt-live-1.2".into()),
+        voice: Some("marin".into()),
+        auth_mode: VoiceAuthMode::ApiKey,
+        api_key: Some("fixture-gpt-project-key".into()),
+        ..Default::default()
+    };
+    assert_eq!(paid.api_key(), Some("fixture-gpt-project-key"));
+    assert!(paid.subscription_profile().is_none());
+    paid.auth_profile = subscription.auth_profile;
+    assert!(paid.api_key().is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config {
+        config_path: dir.path().join("config.toml"),
+        data_dir: dir.path().join("workspace"),
+        ..Default::default()
+    };
+    config
+        .providers
+        .speech_to_speech
+        .gpt_live
+        .insert("call".into(), paid.clone());
+    assert!(config.validate().is_err());
+    paid.auth_profile = None;
+    paid.voice = Some("sol".into());
+    assert!(paid.api_key().is_none());
+    paid.voice = Some("marin".into());
+    paid.model = Some(GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into());
+    assert!(paid.api_key().is_none());
+    paid.model = Some("gpt-live-1.2".into());
+    config
+        .providers
+        .speech_to_speech
+        .gpt_live
+        .insert("call".into(), paid);
+    assert!(config.validate().is_ok());
+    assert!(Config::prop_is_secret(
+        "providers.speech_to_speech.gpt_live.call.api_key"
+    ));
+    config.save().await.unwrap();
+    let raw = std::fs::read_to_string(&config.config_path).unwrap();
+    assert!(!raw.contains("fixture-gpt-project-key"));
+    let saved: Config = toml::from_str(&raw).unwrap();
+    let encrypted = saved.providers.speech_to_speech.gpt_live["call"]
+        .api_key
+        .as_deref()
+        .unwrap();
+    assert!(zeroclaw_config::secrets::SecretStore::is_encrypted(
+        encrypted
+    ));
+    assert_eq!(
+        zeroclaw_config::secrets::SecretStore::new(dir.path(), true)
+            .decrypt(encrypted)
+            .unwrap(),
+        "fixture-gpt-project-key"
+    );
+}

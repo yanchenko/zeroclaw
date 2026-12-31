@@ -9,7 +9,7 @@
 use std::{
     future::Future,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -40,6 +40,7 @@ use zeroclaw_gemini_live::session::WriteAdmission;
 
 const SETUP: Duration = Duration::from_secs(20);
 const CONTROL: Duration = Duration::from_millis(250);
+const API_FINALIZE: Duration = Duration::from_secs(2);
 const MAX_SDP: usize = 64 * 1024;
 const MAX_EVENT: usize = 64 * 1024;
 const AUDIO_FRAME: Duration = Duration::from_millis(20);
@@ -49,7 +50,7 @@ fn peer_note(stage: &'static str, reason: &'static str) {
         INFO,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
             .with_attrs(serde_json::json!({"stage": stage, "reason": reason})),
-        "GPT subscription RTC stage"
+        "GPT Live RTC stage"
     );
 }
 
@@ -170,6 +171,24 @@ impl SubscriptionPeer {
         E: FnOnce(String) -> F,
         F: Future<Output = Result<String>>,
     {
+        Self::connect_with_metadata(
+            owner,
+            |offer| async move { exchange(offer).await.map(|sdp| (sdp, None)) },
+            settings,
+        )
+        .await
+        .map(|(peer, _)| peer)
+    }
+
+    async fn connect_with_metadata<E, F>(
+        owner: &CancellationToken,
+        exchange: E,
+        settings: SettingEngine,
+    ) -> Result<(Self, Option<ApiSessionMetadata>)>
+    where
+        E: FnOnce(String) -> F,
+        F: Future<Output = Result<(String, Option<ApiSessionMetadata>)>>,
+    {
         ensure!(!owner.is_cancelled(), "voice owner revoked");
         let stop = owner.child_token();
         let mut engine = MediaEngine::default();
@@ -200,10 +219,13 @@ impl SubscriptionPeer {
         }
     }
 
-    async fn negotiate<E, F>(lifetime: PeerLifetime, exchange: E) -> Result<Self>
+    async fn negotiate<E, F>(
+        lifetime: PeerLifetime,
+        exchange: E,
+    ) -> Result<(Self, Option<ApiSessionMetadata>)>
     where
         E: FnOnce(String) -> F,
-        F: Future<Output = Result<String>>,
+        F: Future<Output = Result<(String, Option<ApiSessionMetadata>)>>,
     {
         let peer = lifetime.peer.clone();
         let stop = lifetime.stop.clone();
@@ -297,13 +319,22 @@ impl SubscriptionPeer {
                 Box::pin(async {})
             }
         }));
+        let terminal_observer = Arc::new(Mutex::new(None::<ApiTerminalObserver>));
         data.on_message(Box::new({
             let stop = stop.clone();
+            let terminal_observer = terminal_observer.clone();
             move |message| {
                 match std::str::from_utf8(&message.data) {
                     Ok(body)
                         if message.is_string && !body.is_empty() && body.len() <= MAX_EVENT =>
                     {
+                        // The sole paid finalization observer survives media cancellation;
+                        // it never dispatches work or accepts another audio frame.
+                        if let Ok(mut observer) = terminal_observer.lock() {
+                            if let Some(observer) = observer.as_mut() {
+                                observer.observe(body);
+                            }
+                        }
                         enqueue(&tx, &stop, PeerEvent::Data(body.to_owned()))
                     }
                     _ => peer_cancel(&stop, "invalid_data_message_type_or_size"),
@@ -328,20 +359,36 @@ impl SubscriptionPeer {
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-            "GPT subscription local offer ready"
+            "GPT Live local offer ready"
         );
         let answer = exchange(offer).await;
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_attrs(serde_json::json!({"exchange_succeeded": answer.is_ok()})),
-            "GPT subscription exchange completed"
+            "GPT Live exchange completed"
         );
-        let answer = answer.map_err(|_| anyhow::Error::msg("subscription voice offer refused"))?;
+        let (answer, metadata) =
+            answer.map_err(|_| anyhow::Error::msg("GPT Live voice offer refused"))?;
         ensure!(
             !answer.is_empty() && answer.len() <= MAX_SDP && !stop.is_cancelled(),
             "voice answer unavailable"
         );
+        if let Some(metadata) = &metadata {
+            let (terminal, receipt) = oneshot::channel();
+            *terminal_observer
+                .lock()
+                .map_err(|_| anyhow::Error::msg("voice API finalization unavailable"))? =
+                Some(ApiTerminalObserver {
+                    session_id: metadata.session_id.clone(),
+                    terminal: Some(terminal),
+                    latest_seconds: None,
+                });
+            lifetime.install_api_close(ApiClosePlan {
+                data: data.clone(),
+                receipt,
+            })?;
+        }
         let answer = RTCSessionDescription::answer(answer)
             .map_err(|_| anyhow::Error::msg("invalid voice SDP answer"))?;
         peer.set_remote_description(answer)
@@ -355,14 +402,17 @@ impl SubscriptionPeer {
             !stop.is_cancelled() && data.ready_state() == RTCDataChannelState::Open,
             "voice channel closed"
         );
-        Ok(Self {
-            lifetime,
-            data,
-            track,
-            events,
-            stop,
-            encoder: Encoder::new(16_000, Channels::Mono, Application::Voip)?,
-        })
+        Ok((
+            Self {
+                lifetime,
+                data,
+                track,
+                events,
+                stop,
+                encoder: Encoder::new(16_000, Channels::Mono, Application::Voip)?,
+            },
+            metadata,
+        ))
     }
 
     /// Input is the broker's exact 20ms/16kHz frame. The public raw
@@ -479,31 +529,188 @@ async fn guarded_write<T, E>(
     result
 }
 
+struct ApiSessionMetadata {
+    session_id: String,
+    model: String,
+}
+
+#[derive(Debug, PartialEq)]
+struct ApiFinalUsage {
+    seconds: f64,
+    active_seconds: Option<f64>,
+    paused_seconds: Option<f64>,
+    video_seconds: Option<f64>,
+    reason: &'static str,
+}
+fn api_final_usage(
+    value: &serde_json::Value,
+    expected_id: &str,
+    running_seconds: Option<f64>,
+) -> Result<ApiFinalUsage> {
+    ensure!(
+        value["type"] == "session.closed"
+            && value["session"]["id"] == expected_id
+            && value["event_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && id.len() <= 512 && !id.contains('\0')),
+        "voice API session identity changed"
+    );
+    let seconds = api_usage_seconds(value, running_seconds)?;
+    let reason = match value["reason"].as_str() {
+        Some("close_requested") => "close_requested",
+        Some("remote_hangup") => "remote_hangup",
+        Some("expired") => "expired",
+        Some("content") => "content",
+        Some("connection_lost") => "connection_lost",
+        _ => anyhow::bail!("invalid voice API close reason"),
+    };
+    let optional_seconds = |key: &str| -> Result<Option<f64>> {
+        let Some(value) = value["usage"].get(key) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            value
+                .as_f64()
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .ok_or_else(|| anyhow::Error::msg("invalid voice API usage component"))?,
+        ))
+    };
+    Ok(ApiFinalUsage {
+        seconds,
+        active_seconds: optional_seconds("active_seconds")?,
+        paused_seconds: optional_seconds("paused_seconds")?,
+        video_seconds: optional_seconds("video_seconds")?,
+        reason,
+    })
+}
+fn api_usage_seconds(value: &serde_json::Value, previous: Option<f64>) -> Result<f64> {
+    value["usage"]["seconds"]
+        .as_f64()
+        .filter(|s| s.is_finite() && *s >= 0.0 && previous.is_none_or(|p| *s >= p))
+        .ok_or_else(|| anyhow::Error::msg("invalid voice API cumulative usage"))
+}
+struct ApiTerminalObserver {
+    session_id: String,
+    terminal: Option<oneshot::Sender<ApiFinalUsage>>,
+    latest_seconds: Option<f64>,
+}
+impl ApiTerminalObserver {
+    fn observe(&mut self, body: &str) {
+        let Ok(value) = super::voice_wire_json::parse_unique(body.as_bytes()) else {
+            return;
+        };
+        match value["type"].as_str() {
+            Some("session.usage.updated") => {
+                if let Ok(seconds) = api_usage_seconds(&value, self.latest_seconds) {
+                    self.latest_seconds = Some(seconds);
+                }
+            }
+            Some("session.closed") => {
+                if let Ok(final_usage) =
+                    api_final_usage(&value, &self.session_id, self.latest_seconds)
+                    && let Some(terminal) = self.terminal.take()
+                {
+                    let _ = terminal.send(final_usage);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+struct ApiClosePlan {
+    data: Arc<RTCDataChannel>,
+    receipt: oneshot::Receiver<ApiFinalUsage>,
+}
+impl ApiClosePlan {
+    async fn finish(mut self) {
+        // Existing connection only; after owner cancellation the sole extra
+        // write is session.close, never new audio or a replacement session.
+        let usage = match self.receipt.try_recv() {
+            Ok(usage) => Some(usage),
+            Err(oneshot::error::TryRecvError::Empty) => {
+                if self.data.ready_state() == RTCDataChannelState::Open {
+                    let body = serde_json::json!({"type":"session.close", "event_id": uuid::Uuid::new_v4().to_string()}).to_string();
+                    // A failed/unknown local close write is never retried.
+                    let _ = tokio::time::timeout(CONTROL, self.data.send_text(body)).await;
+                }
+                tokio::time::timeout(API_FINALIZE, self.receipt)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            }
+            Err(_) => None,
+        };
+        if let Some(usage) = usage {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(serde_json::json!({"seconds":usage.seconds,"active_seconds":usage.active_seconds,"paused_seconds":usage.paused_seconds,"video_seconds":usage.video_seconds,"reason":usage.reason})),
+                "GPT Live API final cumulative usage"
+            );
+        } else {
+            peer_note("api_finalization", "unconfirmed");
+        }
+    }
+}
+
 struct PeerLifetime {
     peer: Arc<RTCPeerConnection>,
     stop: CancellationToken,
     closed: oneshot::Receiver<bool>,
+    api_close: Arc<Mutex<Option<ApiClosePlan>>>,
+    has_api_close: AtomicBool,
 }
 
 impl PeerLifetime {
     fn new(peer: Arc<RTCPeerConnection>, stop: CancellationToken) -> Self {
         let (done, closed) = oneshot::channel();
+        let api_close = Arc::new(Mutex::new(None::<ApiClosePlan>));
         // This sole close task is installed before the offer exchange. Owner
         // revocation closes the underlying peer even with a retained handle,
         // and Drop never needs a runtime context or races another close.
         {
             let peer = peer.clone();
             let stop = stop.clone();
+            let api_close = api_close.clone();
             ::zeroclaw_spawn::spawn!(async move {
                 stop.cancelled().await;
+                let plan = api_close.lock().ok().and_then(|mut plan| plan.take());
+                if let Some(plan) = plan {
+                    plan.finish().await;
+                }
                 let _ = done.send(peer.close().await.is_ok());
             });
         }
-        Self { peer, stop, closed }
+        Self {
+            peer,
+            stop,
+            closed,
+            api_close,
+            has_api_close: AtomicBool::new(false),
+        }
+    }
+
+    fn install_api_close(&self, plan: ApiClosePlan) -> Result<()> {
+        let mut slot = self
+            .api_close
+            .lock()
+            .map_err(|_| anyhow::Error::msg("voice API finalization unavailable"))?;
+        ensure!(
+            !self.stop.is_cancelled() && slot.is_none(),
+            "voice API peer no longer admitted"
+        );
+        *slot = Some(plan);
+        self.has_api_close.store(true, Ordering::Release);
+        Ok(())
     }
 
     async fn wait_closed(&mut self) -> Result<()> {
-        let closed = tokio::time::timeout(CONTROL, &mut self.closed).await;
+        let limit = if self.has_api_close.load(Ordering::Acquire) {
+            API_FINALIZE + CONTROL + CONTROL
+        } else {
+            CONTROL
+        };
+        let closed = tokio::time::timeout(limit, &mut self.closed).await;
         ensure!(
             matches!(closed, Ok(Ok(true))),
             "voice peer closure not confirmed"
@@ -620,6 +827,86 @@ pub(crate) async fn answer_peer() -> LoopbackAnswerPeer {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn official_api_close_waits_for_delayed_final_usage_before_physical_teardown() {
+        let owner = CancellationToken::new();
+        let answer = answer_peer().await;
+        let remote = answer.peer.clone();
+        let (observed, mut received) = mpsc::channel(1);
+        remote.on_data_channel(Box::new(move |channel| {
+            let observed=observed.clone(); let answer_channel=channel.clone();
+            channel.on_message(Box::new(move |message| {
+                let observed=observed.clone(); let answer_channel=answer_channel.clone();
+                Box::pin(async move {
+                    let event:serde_json::Value=serde_json::from_slice(&message.data).unwrap();
+                    assert_eq!(event["type"],"session.close");
+                    tokio::time::sleep(CONTROL + Duration::from_millis(100)).await;
+                    answer_channel.send_text(serde_json::json!({"type":"session.closed","event_id":"final","session":{"id":"live_fixture"},"reason":"close_requested","usage":{"seconds":13,"active_seconds":10,"paused_seconds":3}}).to_string()).await.unwrap();
+                    observed.send(()).await.unwrap();
+                })
+            }));
+            Box::pin(async {})
+        }));
+        let (peer, _) = SubscriptionPeer::connect_with_metadata(
+            &owner,
+            move |offer| async move {
+                remote
+                    .set_remote_description(RTCSessionDescription::offer(offer)?)
+                    .await?;
+                let answer = remote.create_answer(None).await?;
+                let mut gathered = remote.gathering_complete_promise().await;
+                remote.set_local_description(answer).await?;
+                let _ = gathered.recv().await;
+                Ok((
+                    remote.local_description().await.unwrap().sdp,
+                    Some(ApiSessionMetadata {
+                        session_id: "live_fixture".into(),
+                        model: "gpt-live-1.2".into(),
+                    }),
+                ))
+            },
+            local_settings(),
+        )
+        .await
+        .unwrap();
+        peer.close().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let _ = answer.peer.close().await;
+    }
+
+    #[test]
+    fn official_api_final_usage_receipt_rejects_wrong_session_and_decreasing_totals() {
+        let (terminal, mut receipt) = oneshot::channel();
+        let mut observer = ApiTerminalObserver {
+            session_id: "live_fixture".into(),
+            terminal: Some(terminal),
+            latest_seconds: None,
+        };
+        observer.observe(r#"{"type":"session.usage.updated","usage":{"seconds":12}}"#);
+        observer.observe(r#"{"type":"session.closed","event_id":"wrong","reason":"close_requested","session":{"id":"another"},"usage":{"seconds":13}}"#);
+        observer.observe(r#"{"type":"session.closed","event_id":"decrease","reason":"close_requested","session":{"id":"live_fixture"},"usage":{"seconds":8}}"#);
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        observer.observe(r#"{"type":"session.closed","event_id":"final","reason":"connection_lost","session":{"id":"live_fixture"},"usage":{"seconds":13,"active_seconds":10,"paused_seconds":3}}"#);
+        assert_eq!(
+            receipt.try_recv().unwrap(),
+            ApiFinalUsage {
+                seconds: 13.,
+                active_seconds: Some(10.),
+                paused_seconds: Some(3.),
+                video_seconds: None,
+                reason: "connection_lost"
+            }
+        );
+    }
 
     #[tokio::test]
     async fn gpt_subscription_rtc_actual_loopback_opus_and_control() {

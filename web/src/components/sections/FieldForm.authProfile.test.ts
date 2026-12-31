@@ -35,7 +35,11 @@ async function fixture(t: TestContext, family: string, profiles: string[], curre
   const patches: PatchOp[][] = [];
   let mode = "subscription";
   let keySet = false;
-  let voice = "eve";
+  const isGpt = family === "gpt_live";
+  let voice = isGpt ? "sol" : "eve";
+  let model = "gpt-live-1.1-codex";
+  const voiceSubscription = isGpt ? ["sol"] : ["eve"];
+  const voiceApi = isGpt ? ["marin", "cedar"] : ["ara", "eve"];
   t.mock.method(globalThis, "fetch", async (input: unknown, init?: RequestInit) => {
     const url = String(input);
     if (init?.method === "OPTIONS" || url === "/api/config/schema") return Response.json({});
@@ -49,8 +53,11 @@ async function fixture(t: TestContext, family: string, profiles: string[], curre
           {path: `${prefix}.api_key`, kind: "string", type_hint: "Option<String>",
             populated: keySet, is_secret: true},
           {path: `${prefix}.voice`, kind: "enum", type_hint: "Option<String>", value: voice,
-            populated: true, is_secret: false, enum_variants: mode === "api_key" ? ["ara","eve"] : ["eve"],
-            enum_variants_by_auth_mode: {subscription:["eve"],api_key:["ara","eve"]}},
+            populated: true, is_secret: false, enum_variants: mode === "api_key" ? voiceApi : voiceSubscription,
+            enum_variants_by_auth_mode: {subscription:voiceSubscription,api_key:voiceApi}},
+          ...(isGpt ? [{path: `${prefix}.model`,kind:"enum",type_hint:"Option<String>",value:model,populated:true,is_secret:false,
+            enum_variants:mode==="api_key"?["gpt-live-1.2","gpt-live-1.1"]:["gpt-live-1.1-codex"],
+            enum_variants_by_auth_mode:{subscription:["gpt-live-1.1-codex"],api_key:["gpt-live-1.2","gpt-live-1.1"]}}] : []),
         ] : [])],
     });
     assert.equal(url, "/api/config");
@@ -62,6 +69,7 @@ async function fixture(t: TestContext, family: string, profiles: string[], curre
       if (op.path === `${prefix}.auth_mode`) mode = String(op.value);
       if (op.path === `${prefix}.api_key`) keySet = op.op !== "remove";
       if (op.path === `${prefix}.voice`) voice = String(op.value);
+      if (op.path === `${prefix}.model`) model = String(op.value);
     }
     return Response.json({ saved: true, results: ops, warnings: [] });
   });
@@ -135,5 +143,22 @@ test("switching billing mode uses a single draft save and the matching credentia
     [`${f.prefix}.auth_mode`,"replace","subscription"],
     [`${f.prefix}.auth_profile`,"replace","xai:fixture"],
     [`${f.prefix}.voice`,"replace","eve"],
+  ].sort());
+});
+
+
+test("GPT paid mode replaces incompatible subscription model and voice and removes OAuth selection in one save", async (t) => {
+  const f = await fixture(t,"gpt_live",["openai-codex:fixture"],"openai-codex:fixture",true);
+  await f.select("auth_mode","API key");
+  assert.equal(f.control("auth_profile"),undefined);
+  assert.ok(f.control("api_key"));
+  await act(async()=>f.control("api_key")!.props.onChange({target:{value:"fixture-gpt-key"}}));
+  await f.save();
+  assert.deepEqual(f.patches[0]?.map(op=>[op.path,op.op,op.value??null]).sort(),[
+    [`${f.prefix}.api_key`,"replace","fixture-gpt-key"],
+    [`${f.prefix}.auth_mode`,"replace","api_key"],
+    [`${f.prefix}.auth_profile`,"remove",null],
+    [`${f.prefix}.model`,"replace","gpt-live-1.2"],
+    [`${f.prefix}.voice`,"replace","marin"],
   ].sort());
 });
