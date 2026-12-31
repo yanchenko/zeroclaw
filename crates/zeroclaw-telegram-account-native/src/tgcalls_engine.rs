@@ -12,6 +12,7 @@ use zeroclaw_channels::{
         CAPTURE_AGE,
         pcm48k::{CaptureDisposition, Pcm48kBridge, PlaybackConsumption},
     },
+    speech_to_speech::native_account_route::NativeVoiceRoute,
     telegram_account::NativeCallLease,
 };
 
@@ -464,6 +465,159 @@ impl Drop for TgCallsEngine {
     fn drop(&mut self) {
         self.port.close();
     }
+}
+
+/// Explicit Gemini-only connector. The trusted registration has already
+/// resolved the named provider; the maker creates a fresh single-connection
+/// client config for each accepted native generation, never a fallback.
+pub(super) fn registered_gemini_voice<M>(
+    route: NativeVoiceRoute,
+    runtime: tokio::runtime::Handle,
+    mut make_config: M,
+) -> VoiceEngineFactory
+where
+    M: FnMut() -> Result<zeroclaw_gemini_live::session::ClientConfig> + Send + 'static,
+{
+    use zeroclaw_gemini_live::session::Session;
+    let readiness = route.clone();
+    tgcalls_voice_factory(
+        move || {
+            readiness.is_ready()
+                && !zeroclaw_config::schema::websocket_requires_proxy(
+                    "channel.speech_to_speech",
+                    "wss://generativelanguage.googleapis.com/",
+                )
+        },
+        move |lease| {
+            ensure!(
+                !zeroclaw_config::schema::websocket_requires_proxy(
+                    "channel.speech_to_speech",
+                    "wss://generativelanguage.googleapis.com/",
+                ),
+                "native Gemini voice does not support the required proxy"
+            );
+            let (endpoint, media) = route.admit_media_now(lease)?;
+            let config = make_config()?;
+            let broker = route.broker().clone();
+            {
+                let _enter = runtime.enter();
+                let _task = ::zeroclaw_spawn::spawn!(async move {
+                    let _ = broker
+                        .run_registered_media_session(media, move || Session::connect_once(config))
+                        .await;
+                });
+            }
+            Ok(Pcm48kBridge::new(endpoint))
+        },
+    )
+}
+
+/// Grok requires the exact explicitly authorized subscription profile and
+/// tracked native playback on this registration. No project key fallback.
+#[cfg(feature = "grok-subscription-ws")]
+pub(super) fn registered_grok_voice(
+    route: NativeVoiceRoute,
+    runtime: tokio::runtime::Handle,
+    auth: zeroclaw_providers::auth::AuthService,
+    profile: String,
+    instructions: String,
+) -> VoiceEngineFactory {
+    use zeroclaw_channels::speech_to_speech::grok_subscription_ws::{
+        direct_subscription_available, run_registered_subscription,
+    };
+    let readiness = route.clone();
+    tgcalls_voice_factory(
+        move || readiness.is_ready() && direct_subscription_available(),
+        move |lease| {
+            ensure!(
+                direct_subscription_available(),
+                "native Grok voice does not support the required proxy"
+            );
+            let generation = lease.generation();
+            let deadline = Instant::now()
+                .checked_add(Duration::from_secs(15 * 60))
+                .ok_or_else(|| anyhow::Error::msg("native Grok session deadline overflow"))?;
+            let (endpoint, media) = route.admit_media_now(lease)?;
+            let broker = route.broker().clone();
+            let auth = auth.clone();
+            let profile = profile.clone();
+            let instructions = instructions.clone();
+            {
+                let _enter = runtime.enter();
+                let _task = ::zeroclaw_spawn::spawn!(async move {
+                    let _ = run_registered_subscription(
+                        &broker,
+                        media,
+                        &auth,
+                        &profile,
+                        generation,
+                        &instructions,
+                        deadline,
+                    )
+                    .await;
+                });
+            }
+            Ok(Pcm48kBridge::new(endpoint))
+        },
+    )
+}
+
+#[cfg(feature = "gpt-subscription-rtc")]
+fn native_gpt_direct_available() -> bool {
+    let proxy = zeroclaw_config::schema::runtime_proxy_config();
+    !(proxy.enabled && proxy.has_any_proxy_url())
+}
+
+/// Exactly one host-authorized SDP exchange maker for each distinct
+/// incoming native lease. Only the existing enrolled and named profile
+/// selects this factory; the driver itself receives no credential.
+/// The trusted maker constructs a callback locally without I/O. The callback
+/// owns endpoint-specific proxy policy, entitlement, and no paid fallback.
+#[cfg(feature = "gpt-subscription-rtc")]
+pub(super) fn registered_gpt_voice<M, E, F>(
+    route: NativeVoiceRoute,
+    runtime: tokio::runtime::Handle,
+    mut make_exchange: M,
+) -> VoiceEngineFactory
+where
+    M: FnMut() -> Result<E> + Send + 'static,
+    E: FnOnce(String) -> F + Send + 'static,
+    F: std::future::Future<Output = Result<String>> + Send + 'static,
+{
+    use zeroclaw_channels::speech_to_speech::gpt_subscription_rtc::driver::run_registered;
+    let readiness = route.clone();
+    tgcalls_voice_factory(
+        move || readiness.is_ready() && native_gpt_direct_available(),
+        move |lease| {
+            ensure!(
+                native_gpt_direct_available(),
+                "native GPT voice does not support configured proxy"
+            );
+            let (endpoint, media) = route.admit_media_now(lease)?;
+            let exchange = make_exchange()?;
+            ensure!(
+                !lease.cancellation().is_cancelled(),
+                "native voice lease revoked"
+            );
+            let broker = route.broker().clone();
+            {
+                let _enter = runtime.enter();
+                let _task = ::zeroclaw_spawn::spawn!(async move {
+                    let _ = run_registered(&broker, media, move |offer| async move {
+                        // The offer may have taken time to negotiate; consult
+                        // current policy at the last local exchange boundary.
+                        ensure!(
+                            native_gpt_direct_available(),
+                            "native GPT voice does not support configured proxy"
+                        );
+                        exchange(offer).await
+                    })
+                    .await;
+                });
+            }
+            Ok(Pcm48kBridge::new(endpoint))
+        },
+    )
 }
 
 #[cfg(test)]

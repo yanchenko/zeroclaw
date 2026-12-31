@@ -16444,7 +16444,9 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-channels",
  "zeroclaw-config",
+ "zeroclaw-gemini-live",
  "zeroclaw-log",
+ "zeroclaw-providers",
  "zeroclaw-spawn",
  "zeroize",
 ]

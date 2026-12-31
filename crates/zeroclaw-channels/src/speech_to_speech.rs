@@ -30,9 +30,12 @@ pub mod media;
 #[cfg(any(test, feature = "channel-telegram-account"))]
 pub mod native_account_route;
 pub mod owned_provider;
-#[cfg(all(
-    target_pointer_width = "64",
-    any(test, feature = "grok-subscription-ws")
+#[cfg(any(
+    feature = "gpt-subscription-rtc",
+    all(
+        target_pointer_width = "64",
+        any(test, feature = "grok-subscription-ws")
+    )
 ))]
 mod voice_wire_json;
 #[cfg(all(
@@ -44,8 +47,6 @@ use owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession};
 
 #[cfg(feature = "gpt-subscription-rtc")]
 pub mod gpt_subscription_rtc;
-#[cfg(feature = "gpt-subscription-rtc")]
-mod voice_wire_json;
 
 use zeroclaw_api::channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage};
 use zeroclaw_config::paths::{normalize_lexical, resolve_under};
@@ -177,7 +178,7 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// generic and standalone: this is the voice-facing broker's persona, not
 /// the agent's own instructions, so it must never fall back to (or even
 /// mention) `AGENTS.md`.
-const DEFAULT_BROKER_PERSONA: &str = "You are a helpful voice call broker. Speak naturally \
+pub const DEFAULT_BROKER_PERSONA: &str = "You are a helpful voice call broker. Speak naturally \
     and concisely, as if on a phone call. When the caller asks for something you cannot \
     answer yourself, relay it to the agent via consult_agent and relay its reply back in \
     your own words. When the call is over, end it with end_session.";

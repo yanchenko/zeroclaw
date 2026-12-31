@@ -19,13 +19,20 @@ use tokio::{
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_util::sync::CancellationToken;
 use tokio_websockets::{ClientBuilder, Limits, Message, WebSocketStream};
+use zeroclaw_config::providers::GrokLiveSpeechProviderConfig;
 use zeroclaw_providers::auth::AuthService;
 
 const HOST: &str = "api.grok.com";
 const MINT: &str = "https://api.grok.com/v1/realtime/client_secrets";
 const MAX_GRANT: usize = 8192;
-const WS: &str = "wss://api.grok.com/v1/realtime?model=grok-voice-3.0";
 const MAX_WIRE: usize = 256 * 1024;
+
+fn subscription_ws_url() -> String {
+    format!(
+        "wss://api.grok.com/v1/realtime?model={}",
+        GrokLiveSpeechProviderConfig::SUBSCRIPTION_MODEL
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GrokFault {
@@ -79,18 +86,41 @@ fn grant_payload(bytes: &[u8], now: u64) -> Result<HeaderValue> {
     bearer(token)
 }
 
+fn qualified_profile(profile: &str) -> bool {
+    profile.strip_prefix("xai:").is_some_and(|name| {
+        !name.is_empty()
+            && name.len() <= 128
+            && !name.contains(':')
+            && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
+}
+
+/// Fixed wire model and voice supported by this connector. A selected
+/// subscription identifier is only preliminary eligibility, not entitlement.
+pub fn supports_subscription_profile(
+    model: Option<&str>,
+    voice: Option<&str>,
+    profile: &str,
+) -> bool {
+    qualified_profile(profile)
+        && model.is_none_or(|model| model == GrokLiveSpeechProviderConfig::SUBSCRIPTION_MODEL)
+        && voice.is_none_or(|voice| voice == GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE)
+}
+
+/// No proxy support in this fixed direct TLS connector.
+pub fn direct_subscription_available() -> bool {
+    let ws = subscription_ws_url();
+    !zeroclaw_config::schema::websocket_requires_proxy("channel.speech_to_speech", &ws)
+        && !zeroclaw_config::schema::websocket_requires_proxy("model_provider.xai", &ws)
+}
+
 async fn mint_subscription(
     auth: &AuthService,
     profile: &str,
     deadline: Instant,
 ) -> Result<HeaderValue> {
     // Exact provider-qualified profile only, never use an API key or active/default fallback.
-    if !profile.strip_prefix("xai:").is_some_and(|name| {
-        !name.is_empty()
-            && name.len() <= 128
-            && !name.contains(':')
-            && !name.chars().any(|c| c.is_whitespace() || c.is_control())
-    }) {
+    if !qualified_profile(profile) {
         return Err(GrokFault::MissingSubscriptionProfile);
     }
     let token = auth
@@ -201,9 +231,7 @@ impl GrokSession<TlsStream<TcpStream>> {
         if generation == 0 || stop.is_cancelled() || Instant::now() >= deadline {
             return Err(GrokFault::Closed);
         }
-        if zeroclaw_config::schema::websocket_requires_proxy("channel.speech_to_speech", WS)
-            || zeroclaw_config::schema::websocket_requires_proxy("model_provider.xai", WS)
-        {
+        if !direct_subscription_available() {
             return Err(GrokFault::ProxyRequired);
         }
         tokio::select! {
@@ -247,7 +275,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
             return Err(GrokFault::Closed);
         }
         let builder = ClientBuilder::new()
-            .uri(WS)
+            .uri(&subscription_ws_url())
             .map_err(|_| GrokFault::Transport)?
             .add_header(AUTHORIZATION, authorization)
             .map_err(|_| GrokFault::Transport)?
