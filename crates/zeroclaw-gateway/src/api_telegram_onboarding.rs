@@ -373,6 +373,64 @@ async fn consent(
     Ok(no_store(StatusCode::NO_CONTENT))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceConsent {
+    allow_voice: bool,
+}
+async fn voice_consent(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<VoiceConsent>,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller
+        .set_voice(&guard.current_config(), &id, form.allow_voice)
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(StatusCode::NO_CONTENT))
+}
+
+async fn incoming_review(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    let offer_id = controller
+        .review_incoming(&guard.current_config(), &id)
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(Json(serde_json::json!({"offer_id":offer_id}))))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IncomingDecision {
+    offer_id: String,
+    accept: bool,
+}
+async fn incoming_decision(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<IncomingDecision>,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller
+        .decide_incoming(&guard.current_config(), &id, &form.offer_id, form.accept)
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(StatusCode::NO_CONTENT))
+}
+
 pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) -> Router<AppState> {
     Router::new()
         .route("/api/telegram-account/onboarding/status", get(status))
@@ -382,6 +440,18 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
         .route("/api/telegram-account/onboarding/confirm", post(confirm))
         .route("/api/telegram-account/onboarding/cancel", post(cancel))
         .route("/api/telegram-account/onboarding/consent", post(consent))
+        .route(
+            "/api/telegram-account/onboarding/voice-consent",
+            post(voice_consent),
+        )
+        .route(
+            "/api/telegram-account/onboarding/incoming-review",
+            post(incoming_review),
+        )
+        .route(
+            "/api/telegram-account/onboarding/incoming-decision",
+            post(incoming_decision),
+        )
         .layer(DefaultBodyLimit::max(16384))
         .layer(Extension(controller))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -515,6 +585,10 @@ mod tests {
                     Body::from(
                         r#"{"setup_id":"invalid-fixture","allow_chat":true,"voice_profile":"stale"}"#,
                     )
+                } else if suffix == "voice-consent" {
+                    Body::from(r#"{"allow_voice":true}"#)
+                } else if suffix == "incoming-decision" {
+                    Body::from(r#"{"offer_id":"fixture","accept":true}"#)
                 } else {
                     Body::from(r#"{"setup_id":"invalid-fixture"}"#)
                 }
@@ -662,5 +736,46 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let response = send(
+            &paired,
+            "127.0.0.1:1234",
+            "POST",
+            "voice-consent",
+            true,
+            Some("http://localhost:42617"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        for suffix in ["incoming-review", "incoming-decision"] {
+            let refused = send(
+                &paired,
+                "127.0.0.1:1234",
+                "POST",
+                suffix,
+                true,
+                Some("http://untrusted.invalid"),
+            )
+            .await;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            let no_offer = send(
+                &paired,
+                "127.0.0.1:1234",
+                "POST",
+                suffix,
+                true,
+                Some("http://localhost:42617"),
+            )
+            .await;
+            assert_eq!(no_offer.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                no_offer.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+        }
     }
 }

@@ -2145,7 +2145,7 @@ impl TelegramAccountChannel {
     /// Present the one pending exact offer to trusted local acceptance UI.
     pub async fn prepare_native_incoming_call(&self) -> Result<Option<NativeIncomingCallOffer>> {
         self.worker
-            .call(|s| {
+            .call_before_native_handoff(|s| {
                 s.expire(Instant::now());
                 match s.pending_native_call {
                     Some(offer) if s.gate.check_voice(offer.authority).is_ok() => {
@@ -5524,6 +5524,27 @@ mod tests {
             .join()
             .unwrap()
             .unwrap();
+
+        // Explicit review is reachable during an already accepted call.
+        // A busy actor cannot present another offer; losing this read-only
+        // response must not close the unrelated active call.
+        let release = park_worker_for_timeout(&channel).await;
+        assert!(channel.prepare_native_incoming_call().await.is_err());
+        assert!(!channel.native_transport_is_sealed());
+        assert!(!lease.cancellation().is_cancelled());
+        release.send(()).unwrap();
+        assert!(
+            channel
+                .prepare_native_incoming_call()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        channel
+            .check_native_call(epoch, lease.authority())
+            .await
+            .unwrap();
+
         channel.revoke_native_voice_consent().await.unwrap();
         assert!(lease.cancellation().is_cancelled());
         assert!(

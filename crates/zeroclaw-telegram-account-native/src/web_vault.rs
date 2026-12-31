@@ -555,12 +555,12 @@ impl Vault {
         })
     }
 
-    #[cfg(test)]
-    fn remember_voice(&self, record: &mut VaultRecord, grant: VoiceGrant) -> Result<()> {
+    #[cfg(feature = "web-onboarding")]
+    pub(super) fn remember_voice(&self, record: &mut VaultRecord, grant: VoiceGrant) -> Result<()> {
         self.remember_voice_with_publish(record, grant, atomic_private_write)
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "web-onboarding")]
     fn remember_voice_with_publish(
         &self,
         record: &mut VaultRecord,
