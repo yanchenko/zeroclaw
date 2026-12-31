@@ -18896,7 +18896,10 @@ mod tests {
         let dispatcher = RpcDispatcher::new(ctx, tx, "wss:203.0.113.7:44321".to_string());
 
         let err = dispatcher
-            .handle_sops_run_detail(&serde_json::json!({ "run_id": "run-anything" }))
+            .handle_sops_run_detail(&serde_json::json!({
+                "run_id": "run-anything",
+                "audit": { "after": 0 }
+            }))
             .expect_err("run detail must not answer a remote WSS caller");
 
         assert_eq!(

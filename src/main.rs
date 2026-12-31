@@ -23643,6 +23643,7 @@ mod tests {
             path: "/sop/deploy".into(),
         }];
         harness.config.sop.max_queued_runs = 2;
+        harness.config.sop.headless_audit_sops = vec!["cron-sop".into()];
         harness.config.gateway.require_pairing = false;
         harness.config.gateway.webhook_secret = Some("test-secret".into());
         let binding = zeroclaw_runtime::sop::queue::webhook_authority_hash("test-secret");
@@ -23694,6 +23695,27 @@ mod tests {
             .unwrap();
         assert_eq!(audited.status, SopRunStatus::Completed);
         assert_eq!(audited.step_results.len(), 1);
+        let reopened = SqliteRunStore::open(&harness._tmp.path().join("queued-runs.db")).unwrap();
+        let events =
+            zeroclaw_runtime::sop::SopRunStore::list_events(&reopened, &receipt.run_id).unwrap();
+        let started = events
+            .iter()
+            .find(|event| event.kind == "headless_attempt_started")
+            .expect("headless provider input retained across store reopen");
+        assert_eq!(started.payload["step"], 1);
+        assert!(
+            started.payload["input"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Do step one")
+        );
+        let observed = events
+            .iter()
+            .find(|event| event.kind == "headless_attempt_observed")
+            .expect("headless provider output retained across store reopen");
+        assert_eq!(observed.payload["attempt_seq"], started.seq);
+        assert_eq!(observed.payload["outcome"], "completed");
+        assert_eq!(observed.payload["output"]["text"], "step one done");
         run_sop_maintenance_tick(
             &harness.config,
             &harness.engine,

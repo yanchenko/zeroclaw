@@ -1558,7 +1558,8 @@ mod tests {
         use zeroclaw_api::memory_traits::PrincipalScope;
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let config = owned_run_config(&tmp);
+        let mut config = owned_run_config(&tmp);
+        config.sop.headless_audit_sops = vec!["owned-sop".into()];
         let shared: Arc<dyn zeroclaw_memory::Memory> =
             Arc::new(zeroclaw_memory::SqliteMemory::new("sqlite", tmp.path()).unwrap());
         let shared_audit = Arc::new(SopAuditLogger::new(Arc::clone(&shared)));
@@ -1566,7 +1567,7 @@ mod tests {
         let db = tmp.path().join("sop.db");
         let open_engine = || {
             let store = Arc::new(crate::sop::store::sqlite::SqliteRunStore::open(&db).unwrap());
-            let mut engine = SopEngine::new(SopConfig::default()).with_store(store);
+            let mut engine = SopEngine::new(config.sop.clone()).with_store(store);
             engine.set_sops_for_test(vec![owned_sop()]);
             engine
         };
@@ -1636,6 +1637,27 @@ mod tests {
             vec![(1, Some(Some(owner.clone())))],
             "the resumed step turn is started over the owner's plane for the step agent"
         );
+        let reopened = crate::sop::store::SqliteRunStore::open(&db).unwrap();
+        let events = reopened.list_events(&run_id).unwrap();
+        let started = events
+            .iter()
+            .find(|event| event.kind == "headless_attempt_started")
+            .expect("actual failed headless turn retains its input");
+        assert_eq!(started.payload["step"], 1);
+        assert!(
+            started.payload["input"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Complete the step")
+        );
+        let observed = events
+            .iter()
+            .find(|event| event.kind == "headless_attempt_observed")
+            .expect("actual failed headless turn retains its outcome");
+        assert_eq!(observed.payload["attempt_seq"], started.seq);
+        assert_eq!(observed.payload["outcome"], "failed");
+        assert!(observed.payload.get("output").is_none());
+
         let on_shared = sop_rows(&shared, None).await;
         assert!(
             !on_shared.contains("P-HEADLESS-PAYLOAD-MARKER") && !on_shared.contains(&run_id),
@@ -1660,6 +1682,119 @@ mod tests {
     #[tokio::test]
     async fn an_owned_run_restored_and_resumed_off_session_is_audited_on_its_owners_plane() {
         resume_an_owned_run_off_session(true).await;
+    }
+
+    /// Use an actual queued headless driver and provider socket. Storage refusal
+    /// must prevent the model call; an interrupted call must not be replayed or
+    /// be presented as a completed audit attempt after startup recovery.
+    #[tokio::test]
+    async fn headless_audit_preserves_custody_across_start_failure_and_interruption() {
+        use crate::sop::{queue::WebhookAcceptance, queue::webhook_authority_hash};
+
+        for reject_start in [true, false] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let server = wiremock::MockServer::start().await;
+            let requested = Arc::new(tokio::sync::Notify::new());
+            let seen = Arc::clone(&requested);
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(move |_: &wiremock::Request| {
+                    seen.notify_one();
+                    wiremock::ResponseTemplate::new(200)
+                        .set_delay(std::time::Duration::from_secs(60))
+                })
+                .mount(&server)
+                .await;
+            let mut config = owned_run_config(&tmp);
+            config
+                .providers
+                .models
+                .ensure("openai", "closed")
+                .unwrap()
+                .uri = Some(server.uri());
+            config.reliability.provider_retries = 0;
+            config.reliability.scheduler_retries = 0;
+            config.sop.max_queued_runs = 1;
+            config.sop.headless_audit_sops = vec!["audit-sop".into()];
+            let mut sop = test_sop("audit-sop");
+            sop.agent = Some("stepper".into());
+            sop.triggers = vec![SopTrigger::Webhook {
+                path: "/sop/audit".into(),
+            }];
+            let db = tmp.path().join("audit.db");
+            let open = || {
+                let store = Arc::new(crate::sop::store::SqliteRunStore::open(&db).unwrap());
+                let mut engine = SopEngine::new(config.sop.clone()).with_store(store);
+                engine.set_sops_for_test(vec![sop.clone()]);
+                engine
+            };
+            let mut engine = open();
+            let authority = webhook_authority_hash("audit-test-secret");
+            let WebhookAcceptance::Accepted(receipt) = engine
+                .enqueue_webhook("/sop/audit", Some("{}"), "ticket", &authority)
+                .unwrap()
+            else {
+                panic!("expected durable admission");
+            };
+            let action = engine
+                .drain_queued_webhooks(Some(&authority))
+                .unwrap()
+                .pop()
+                .unwrap();
+            if reject_start {
+                rusqlite::Connection::open(&db)
+                    .unwrap()
+                    .execute_batch(
+                        "CREATE TRIGGER reject_audit_start BEFORE INSERT ON sop_events
+                         WHEN NEW.kind = 'headless_attempt_started'
+                         BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;",
+                    )
+                    .unwrap();
+            }
+            let engine = Arc::new(Mutex::new(engine));
+            let driver = spawn_headless_run_driver(config.clone(), engine.clone(), None, action)
+                .expect("actual queued driver");
+            if reject_start {
+                tokio::time::timeout(std::time::Duration::from_secs(10), driver)
+                    .await
+                    .expect("audit refusal settles driver")
+                    .unwrap();
+                assert!(server.received_requests().await.unwrap().is_empty());
+            } else {
+                tokio::time::timeout(std::time::Duration::from_secs(10), requested.notified())
+                    .await
+                    .expect("actual provider request reached socket");
+                driver.abort();
+                assert!(driver.await.unwrap_err().is_cancelled());
+            }
+            drop(engine);
+            let mut rebuilt = open();
+            rebuilt.restore_runs();
+            let expected = if reject_start {
+                SopRunStatus::Cancelled
+            } else {
+                SopRunStatus::Failed
+            };
+            assert_eq!(rebuilt.get_run(&receipt.run_id).unwrap().status, expected);
+            assert!(
+                rebuilt
+                    .drain_queued_webhooks(Some(&authority))
+                    .unwrap()
+                    .is_empty()
+            );
+            let events = rebuilt.run_events(&receipt.run_id).unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.kind == "headless_attempt_started")
+                    .count(),
+                usize::from(!reject_start)
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| event.kind == "headless_attempt_observed")
+            );
+        }
     }
 
     /// The failure a headless step of an owned run reports when the owner's
