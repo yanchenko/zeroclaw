@@ -311,3 +311,116 @@ test('Voice enable refuses an obsolete rendered scope after status or paired aut
   assert.equal(posts,0,'an obsolete paired authority cannot use a prior status button');
   await act(async()=>tree.unmount());
 });
+
+test('incoming call review is explicit and a fresh reviewed nonce is decided at most once', async () => {
+  const root='/api/telegram-account/onboarding';
+  const json=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+  const decisions: Array<Record<string,unknown>>=[];
+  const offers: Array<string|null>=[null,'offer-first','offer-replacement','offer-accept','offer-expired'];
+  let reviews=0;
+  globalThis.fetch=async(input,init)=>{
+    const path=new URL(String(input),'http://localhost:42617').pathname;
+    if(path==='/api/agents/available') return json({agents:[{alias:'agent',enabled:true}]});
+    if(path===root+'/status') return json({
+      phase:'needs_consent',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
+      candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,account_generation:1,voice_provider:'gpt_live.personal'},
+      verified_username:null,chat_allowed:false,voice_allowed:true,voice_available:true,voice_restart_required:false,
+    });
+    assert.equal(init?.method,'POST');
+    assert.equal(init?.cache,'no-store');
+    if(path===root+'/incoming-review'){
+      assert.equal(init?.body,undefined);
+      return json({offer_id:offers[reviews++]});
+    }
+    assert.equal(path,root+'/incoming-decision');
+    const body=JSON.parse(String(init.body)) as Record<string,unknown>;
+    decisions.push(body);
+    return new Response(null,{status:body.offer_id==='offer-expired'?409:204});
+  };
+  const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
+  let tree!:ReactTestRenderer;
+  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
+  const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label));
+  const click=async(label:string)=>act(async()=>{const fn=button(label)!.props.onClick;fn();fn();await flush();});
+  const rendered=()=>JSON.stringify(tree.toJSON());
+  await act(async()=>{intervalCallback?.();await flush();});
+  assert.equal(reviews,0,'ordinary status polls must not claim an offer');
+  assert.equal(decisions.length,0);
+  await click('Review incoming call');
+  assert.equal(reviews,1);
+  assert.ok(rendered().includes('No incoming call is waiting for review.'));
+  assert.equal(button('Accept incoming call'),undefined);
+  await click('Review incoming call');
+  const obsolete=button('Accept incoming call')!.props.onClick;
+  assert.ok(button('Decline locally'));
+  assert.ok(!rendered().includes('offer-first'),'opaque nonce is not displayed');
+  await click('Review incoming call');
+  await act(async()=>{obsolete();await flush();});
+  assert.equal(decisions.length,0,'an old review cannot decide the replacement offer');
+  await click('Decline locally');
+  assert.deepEqual(decisions,[{offer_id:'offer-replacement',accept:false}]);
+  assert.ok(rendered().includes('Offer declined locally. Remote ringing may continue.'));
+  assert.equal(button('Accept incoming call'),undefined);
+  await click('Review incoming call');
+  await click('Accept incoming call');
+  assert.deepEqual(decisions.at(-1),{offer_id:'offer-accept',accept:true});
+  assert.ok(rendered().includes('Acceptance requested. Call connection is not confirmed.'));
+  await click('Review incoming call');
+  await click('Accept incoming call');
+  assert.deepEqual(decisions.at(-1),{offer_id:'offer-expired',accept:true});
+  assert.equal(decisions.length,3);
+  assert.equal(button('Accept incoming call'),undefined,'failed or uncertain decision retires the nonce locally');
+  assert.ok(tree.root.findAll(n=>n.props.role==='alert').length>0);
+  assert.equal(reviews,5);
+  await act(async()=>tree.unmount());
+});
+
+test('incoming presentation is retired on paired reauthorization or current Voice scope loss', async () => {
+  const root='/api/telegram-account/onboarding';
+  const json=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+  let owner=42;
+  let voiceAllowed=true;
+  let reviews=0;
+  let decisions=0;
+  let resolveReview: ((r:Response)=>void)|undefined;
+  globalThis.fetch=async(input,init)=>{
+    const path=new URL(String(input),'http://localhost:42617').pathname;
+    if(path==='/api/agents/available') return json({agents:[{alias:'agent',enabled:true}]});
+    if(path===root+'/status') return json({
+      phase:'connected',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
+      candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:owner,owner_chat_id:owner,account_generation:1,voice_provider:'gpt_live.personal'},
+      verified_username:null,chat_allowed:true,voice_allowed:voiceAllowed,voice_available:voiceAllowed,voice_restart_required:false,
+    });
+    if(path===root+'/incoming-review'){
+      reviews++;
+      if(reviews===1) return new Promise<Response>(resolve=>{resolveReview=resolve;});
+      return json({offer_id:'offer-current'});
+    }
+    assert.equal(path,root+'/incoming-decision');
+    decisions++;
+    return new Response(null,{status:204});
+  };
+  const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
+  let tree!:ReactTestRenderer;
+  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
+  const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label));
+  await act(async()=>{button('Review incoming call')!.props.onClick();await flush();});
+  assert.ok(resolveReview);
+  await act(async()=>{fakeWindow.dispatchEvent(new Event('zeroclaw-credentials-changed'));await flush();});
+  await act(async()=>{resolveReview!(json({offer_id:'offer-old-authority'}));await flush();});
+  assert.equal(button('Accept incoming call'),undefined);
+  await act(async()=>{button('Review incoming call')!.props.onClick();await flush();});
+  const oldDecision=button('Accept incoming call')!.props.onClick;
+  owner=43;
+  await act(async()=>{intervalCallback?.();await flush();});
+  assert.equal(button('Accept incoming call'),undefined);
+  await act(async()=>{oldDecision();await flush();});
+  assert.equal(decisions,0);
+  await act(async()=>{button('Review incoming call')!.props.onClick();await flush();});
+  voiceAllowed=false;
+  await act(async()=>{intervalCallback?.();await flush();});
+  assert.equal(button('Review incoming call'),undefined);
+  assert.equal(button('Accept incoming call'),undefined);
+  assert.equal(decisions,0);
+  await act(async()=>tree.unmount());
+});
