@@ -605,3 +605,5 @@ tool-poll-readiness-unavailable = Native poll is blocked or readiness is unknown
 tool-poll-current-conversation-refused = Telegram polls must target the exact current conversation. No poll was sent.
 
 tool-poll-description = Create a poll for a specific conversation. Available uses a native poll card; Unsupported uses numbered text with emoji voting when outbound sending is supported. Unknown or Blocked means no send or fallback. Channels without a recipient readiness probe keep their existing native or text route. On ACP channels advertising elicitation.form, wait for the user's choice and return a JSON result with question, answer (or answers), and channel; otherwise return a confirmation on success.
+
+tool-send-via-error-text-only-draft = The originating draft can only be finalized as text using its existing receipt.
