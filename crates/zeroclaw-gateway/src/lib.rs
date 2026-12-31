@@ -7491,6 +7491,14 @@ mod tests {
         tmp: &tempfile::TempDir,
         trigger_path: &str,
     ) -> (AppState, Arc<MockModelProvider>) {
+        webhook_sop_state_with_config(tmp, trigger_path, |_| {})
+    }
+
+    fn webhook_sop_state_with_config(
+        tmp: &tempfile::TempDir,
+        trigger_path: &str,
+        configure: impl FnOnce(&mut zeroclaw_config::schema::SopConfig),
+    ) -> (AppState, Arc<MockModelProvider>) {
         let mut state = admin_paircode_state(tmp, false, false);
         let provider = Arc::new(MockModelProvider::default());
         state.model_provider = provider.clone();
@@ -7522,6 +7530,7 @@ path = "{trigger_path}"
         let mut sop_config = state.config.read().sop.clone();
         sop_config.sops_dir = Some(sops_dir.to_string_lossy().into_owned());
         sop_config.persist_runs = false;
+        configure(&mut sop_config);
         state.publish_test_config(|c| c.sop = sop_config.clone());
         let data_dir = state.config.read().data_dir.clone();
         let install_root = state.config.read().install_root_dir();
@@ -15024,6 +15033,105 @@ data: [DONE]\n\n";
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn sop_webhook_durably_accepts_at_capacity_and_replays_receipt() {
+        use zeroclaw_runtime::sop::{SopEvent, SopRunAction, SopTriggerSource};
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut state, provider) = webhook_sop_state_with_config(&tmp, "/sop/deploy", |cfg| {
+            cfg.persist_runs = true;
+            cfg.run_state_dir = Some(tmp.path().join("runs").display().to_string());
+            cfg.max_concurrent_total = 1;
+            cfg.max_queued_runs = 2;
+        });
+        state.sop_driver_handles = Some(Default::default());
+        let engine = state.sop_engine.as_ref().unwrap().clone();
+        // Retain the real admission action without launching the agent so the
+        // claimed slot stays occupied for the duration of these requests.
+        let blocker = engine
+            .lock()
+            .unwrap()
+            .start_run(
+                "webhook-test",
+                SopEvent {
+                    source: SopTriggerSource::Webhook,
+                    topic: Some("/sop/deploy".into()),
+                    payload: Some("{}".into()),
+                    timestamp: zeroclaw_runtime::sop::engine::now_iso8601(),
+                },
+            )
+            .unwrap();
+        assert!(matches!(blocker, SopRunAction::ExecuteStep { .. }));
+        state.publish_test_config(|c| c.gateway.require_pairing = false);
+        let (state, secret) = with_webhook_secret(state);
+        let live_state = state.clone();
+        let app = sop_webhook_routes().with_state(state);
+        let post = |key: &'static str, body: &'static str| {
+            let mut request = axum::http::Request::post("/sop/deploy")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .header("X-Webhook-Secret", secret.clone())
+                .header("X-Idempotency-Key", key)
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            request.extensions_mut().insert(test_connect_info());
+            app.clone().oneshot(request)
+        };
+        let first = post("ticket-2", r#"{"number":2}"#).await.unwrap();
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        let first: serde_json::Value =
+            serde_json::from_slice(&first.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = first["results"][0]["run_id"]
+            .as_str()
+            .expect("durably accepted invocation has a stable ID")
+            .to_owned();
+        assert_eq!(first["results"][0]["status"], "queued");
+        let repeated = post("ticket-2", r#"{"number":2}"#).await.unwrap();
+        assert_eq!(repeated.status(), StatusCode::ACCEPTED);
+        let repeated: serde_json::Value =
+            serde_json::from_slice(&repeated.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(repeated["results"][0]["run_id"], id);
+        let second = post("ticket-3", r#"{"number":3}"#).await.unwrap();
+        assert_eq!(second.status(), StatusCode::ACCEPTED);
+        let overflow = post("ticket-4", r#"{"number":4}"#).await.unwrap();
+        assert_eq!(overflow.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        let store =
+            zeroclaw_runtime::sop::store::SqliteRunStore::open(&tmp.path().join("runs/runs.db"))
+                .unwrap();
+        use zeroclaw_runtime::sop::store::SopRunStore;
+        assert_eq!(
+            store.load_run(&id).unwrap().unwrap().run.status.to_string(),
+            "queued"
+        );
+        assert_eq!(store.claim_counts("webhook-test").unwrap(), (1, 1));
+        engine
+            .lock()
+            .unwrap()
+            .cancel_run_idempotent(&id, None, None)
+            .unwrap();
+        let retried = post("ticket-4", r#"{"number":4}"#).await.unwrap();
+        assert_eq!(retried.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            store.load_run(&id).unwrap().unwrap().run.status.to_string(),
+            "cancelled"
+        );
+        assert_eq!(store.claim_counts("webhook-test").unwrap(), (1, 1));
+        live_state.publish_test_config(|c| c.sop.max_queued_runs = 0);
+        let after_disable = post("ticket-2", r#"{"number":2}"#).await.unwrap();
+        assert_eq!(after_disable.status(), StatusCode::ACCEPTED);
+        let replay: serde_json::Value = serde_json::from_slice(
+            &after_disable
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(replay["results"][0]["run_id"], id);
+        assert_eq!(store.claim_counts("webhook-test").unwrap(), (1, 1));
     }
 
     async fn post_sop_route_without_credentials(

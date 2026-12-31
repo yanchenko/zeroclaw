@@ -13,6 +13,7 @@ pub mod graph;
 pub mod metrics;
 mod port;
 pub mod procedural_memory;
+pub mod queue;
 pub mod route;
 pub mod rundata;
 pub mod schema;
@@ -201,7 +202,9 @@ pub fn build_sop_engine_with_capability(
     // startup, so fall back to in-memory with a loud log. The run store is anchored
     // at the daemon data dir, so a durable store lands at `<data_dir>/sop/runs.db`
     // unless `[sop] run_state_dir` overrides it.
+    let mut store_open_failed = false;
     let store = store::build_run_store(&config, data_dir).unwrap_or_else(|e| {
+        store_open_failed = true;
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -230,6 +233,7 @@ pub fn build_sop_engine_with_capability(
     capabilities.register(capability::LlmGenerateCapability::new(llm_adapter));
     let mut engine = SopEngine::new(config)
         .with_store(store)
+        .with_queue_store_open_failed(store_open_failed)
         .with_metrics(SopMetricsCollector::shared())
         .with_run_notifier(run_tx)
         .with_approval_broker(approval_broker)

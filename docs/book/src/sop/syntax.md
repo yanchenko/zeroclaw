@@ -83,8 +83,9 @@ and choose the run's execution mode. See [Decision models](./decision-models.md)
 - `drop` - legacy fire-and-forget: a trigger that cannot admit is dropped.
   Explicit opt-in only; never the default.
 
-A deferred trigger's recovery is transport-dependent - there is no in-engine
-durable pending-trigger queue in this version (that is a separate follow-up):
+With durable webhook admission disabled, a deferred trigger's recovery remains
+transport-dependent. The opt-in SOP-only HTTP queue is described in
+[Webhook fan-in](./fan-in/webhook.md). Other transports keep their existing behavior:
 
 - **AMQP** (`durable_ack = true`, SOP-only dispatch): the delivery is nacked
   (`requeue = true`) so the broker retries it once there is room.
@@ -428,6 +429,7 @@ The `[sop]` config also controls whether run state survives a daemon restart:
 |---|---:|---|
 | `persist_runs` | `true` | Persist run state - including runs parked at a HITL approval or a deterministic checkpoint - so they survive a restart. Set `false` for an in-memory-only, non-durable engine. |
 | `run_store_backend` | `"sqlite"` | Durable backend when `persist_runs` is true. `sqlite` writes `runs.db` under the run-state dir. |
+| `max_queued_runs` | `0` | Opt-in bound on durable queued SOP-only HTTP invocations across all SOPs. Requires disk-backed SQLite and an active daemon maintenance tick. Zero disables new durable admission. |
 
 `persist_runs = true` is the default so a parked HITL approval is not lost on
 restart (`build_sop_engine` falls back to an in-memory store with a loud log if
