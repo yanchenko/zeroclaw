@@ -284,10 +284,10 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   await act(async()=>tree.unmount());
 });
 
-test('one explicit provider-specific Voice confirmation for Gemini and Grok', async () => {
+test('one explicit provider-specific Voice confirmation for Gemini and paid or subscription voice', async () => {
   const root = '/api/telegram-account/onboarding';
   const json = (value: unknown) => new Response(JSON.stringify(value), {headers:{'Content-Type':'application/json'}});
-  for (const [provider, paid] of [['gemini_live.personal',false],['grok_live.personal',false],['grok_live.personal',true]] as const) {
+  for (const [provider, paid] of [['gemini_live.personal',false],['grok_live.personal',false],['grok_live.personal',true],['gpt_live.personal',true]] as const) {
     let pending = false;
     const calls: Record<string,unknown>[] = [];
     globalThis.fetch = async (input,init) => {

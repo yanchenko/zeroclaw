@@ -93,6 +93,7 @@ impl EnrollmentScope {
 #[serde(rename_all = "snake_case")]
 pub(super) enum VoiceCredentialKind {
     GeminiApiKey,
+    GptApiKey,
     GrokOAuth,
     GrokApiKey,
 }
@@ -525,7 +526,8 @@ impl Vault {
         };
         match (family, grant.credential_kind) {
             ("gpt_live", None) => qualified("openai-codex:"),
-            ("gemini_live", Some(VoiceCredentialKind::GeminiApiKey))
+            ("gpt_live", Some(VoiceCredentialKind::GptApiKey))
+            | ("gemini_live", Some(VoiceCredentialKind::GeminiApiKey))
             | ("grok_live", Some(VoiceCredentialKind::GrokApiKey)) => {
                 grant.profile == provider.as_str()
             }

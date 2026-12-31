@@ -468,6 +468,69 @@ impl NativeAccountHost {
         ))
     }
 
+    /// Explicit API-key route; the same native RTC bridge has no credential
+    /// knowledge and the caller must attest exact current protected authorization.
+    #[cfg(feature = "gpt-subscription-rtc")]
+    pub async fn register_named_gpt_api<M, E, F>(
+        &mut self,
+        config: &Config,
+        selected: &zeroclaw_config::providers::SpeechToSpeechProviderRef,
+        allow_provider: bool,
+        mut make_exchange: M,
+    ) -> Result<VoiceEngineFactory>
+    where
+        M: FnMut(&str, &str, Option<&str>, &str) -> Result<E> + Send + 'static,
+        E: FnOnce(String) -> F + Send + 'static,
+        F: std::future::Future<
+                Output = Result<zeroclaw_providers::auth::gpt_api_voice::ApiSessionAnswer>,
+            > + Send
+            + 'static,
+    {
+        use zeroclaw_channels::speech_to_speech::{
+            DEFAULT_BROKER_PERSONA, gpt_subscription_rtc::driver::GptVoiceAnswer,
+            media::PlaybackMode,
+        };
+        use zeroclaw_config::providers::SpeechToSpeechProviderEntry;
+        ensure!(
+            allow_provider && !self.cancel.is_cancelled(),
+            "explicit GPT Live API voice authorization required"
+        );
+        ensure!(
+            !(config.proxy.enabled && config.proxy.has_any_proxy_url()),
+            "native voice does not support configured proxy"
+        );
+        self.registration.validate_config(config)?;
+        let Some(SpeechToSpeechProviderEntry::GptLive(profile)) =
+            config.providers.speech_to_speech.find(selected)
+        else {
+            anyhow::bail!("explicit GPT Live API profile required");
+        };
+        let key = profile
+            .api_key()
+            .ok_or_else(|| anyhow::Error::msg("eligible named GPT Live API profile required"))?
+            .to_owned();
+        let model = profile
+            .model
+            .clone()
+            .ok_or_else(|| anyhow::Error::msg("GPT Live API model absent"))?;
+        let voice = profile.voice.clone();
+        let route = self.register_voice_route(PlaybackMode::Legacy)?;
+        Ok(super::tgcalls_engine::registered_gpt_voice_with_answer(
+            route,
+            Handle::current(),
+            move || {
+                let exchange =
+                    make_exchange(&key, &model, voice.as_deref(), DEFAULT_BROKER_PERSONA)?;
+                let model = model.clone();
+                Ok(move |offer| async move {
+                    exchange(offer)
+                        .await
+                        .map(|answer| GptVoiceAnswer::Api { answer, model })
+                })
+            },
+        ))
+    }
+
     #[cfg(all(test, feature = "web-onboarding"))]
     pub(super) fn test_channel(&self) -> Arc<TelegramAccountChannel> {
         self.channel.clone()
@@ -962,6 +1025,7 @@ mod tests {
                 auth_profile: Some("openai-codex:fixture".into()),
                 model: Some(GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()),
                 voice: Some("sol".into()),
+                ..Default::default()
             },
         );
         let makers = Arc::new(AtomicUsize::new(0));

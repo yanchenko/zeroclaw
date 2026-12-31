@@ -189,6 +189,31 @@ async fn voice_binding(config: &Config, scope: &EnrollmentScope) -> Result<Voice
             )
         }
         #[cfg(feature = "gpt-subscription-rtc")]
+        Some(SpeechToSpeechProviderEntry::GptLive(profile))
+            if profile.auth_mode == zeroclaw_config::providers::VoiceAuthMode::ApiKey =>
+        {
+            use zeroclaw_providers::auth::gpt_api_voice::{direct_api_available, key_binding};
+            ensure!(
+                direct_api_available(),
+                "Telegram GPT Live API proxy unsupported"
+            );
+            let key = profile
+                .api_key()
+                .ok_or_else(|| anyhow::Error::msg("Telegram GPT Live API profile unavailable"))?;
+            (
+                selected.as_str().to_owned(),
+                Sha256::digest(serde_json::to_vec(&(
+                    selected,
+                    profile.auth_mode,
+                    &profile.model,
+                    &profile.voice,
+                ))?)
+                .into(),
+                key_binding(key)?,
+                Some(VoiceCredentialKind::GptApiKey),
+            )
+        }
+        #[cfg(feature = "gpt-subscription-rtc")]
         Some(SpeechToSpeechProviderEntry::GptLive(profile)) => {
             use zeroclaw_providers::auth::{
                 AuthService,
@@ -943,8 +968,13 @@ impl WebAccountController {
                                 .voice_presentation
                                 .as_ref()
                                 .is_some_and(|presentation| {
-                                    presentation.grant.credential_kind
-                                        == Some(super::web_vault::VoiceCredentialKind::GrokApiKey)
+                                    matches!(
+                                        presentation.grant.credential_kind,
+                                        Some(
+                                            super::web_vault::VoiceCredentialKind::GrokApiKey
+                                                | super::web_vault::VoiceCredentialKind::GptApiKey
+                                        )
+                                    )
                                 });
                     }
                 }
@@ -2165,6 +2195,45 @@ impl ManagedAccount {
                     && live.revision() == revision
             }
         };
+        #[cfg(feature = "gpt-subscription-rtc")]
+        if grant.credential_kind == Some(VoiceCredentialKind::GptApiKey) {
+            use zeroclaw_providers::auth::gpt_api_voice::GptApiExchange;
+            let binding = grant.account_binding?;
+            let expected = grant.clone();
+            let live = live.clone();
+            let factory = self
+                .host
+                .register_named_gpt_api(
+                    config,
+                    &selected,
+                    true,
+                    move |key, model, voice, instructions| {
+                        let exchange = GptApiExchange::new(key.to_owned(), binding)?;
+                        let (model, voice, instructions) = (
+                            model.to_owned(),
+                            voice.map(str::to_owned),
+                            instructions.to_owned(),
+                        );
+                        let (live, scope, root, expected) =
+                            (live.clone(), scope.clone(), root.clone(), expected.clone());
+                        Ok(move |offer| async move {
+                            let (config, revision) = live.snapshot_with_revision();
+                            scope_matches(&config, &scope)?;
+                            ensure!(
+                                current_voice_grant(&config, &scope, &root).await.as_ref()
+                                    == Some(&expected)
+                                    && live.revision() == revision,
+                                "Telegram Voice grant changed"
+                            );
+                            exchange.exchange(offer, instructions, model, voice).await
+                        })
+                    },
+                )
+                .await
+                .ok()?;
+            active.installed_voice_grant = Some(grant);
+            return Some(factory.with_managed_answer(answer));
+        }
         if let Some(kind) = grant.credential_kind {
             let expected = grant.clone();
             let live = live.clone();
@@ -2185,6 +2254,7 @@ impl ManagedAccount {
             });
             let expected_grok = match kind {
                 VoiceCredentialKind::GeminiApiKey | VoiceCredentialKind::GrokApiKey => None,
+                VoiceCredentialKind::GptApiKey => return None,
                 VoiceCredentialKind::GrokOAuth => Some(grant.account_binding?),
             };
             let factory = self
@@ -2389,6 +2459,7 @@ mod tests {
                 auth_profile: Some("openai-codex:fixture".into()),
                 model: Some(GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()),
                 voice: Some("sol".into()),
+                ..Default::default()
             },
         );
         let (mut draft, _tx) = draft(&config);
@@ -2879,9 +2950,10 @@ mod tests {
 
     #[cfg(feature = "grok-subscription-ws")]
     #[tokio::test]
-    async fn paired_gemini_and_grok_voice_use_exact_provider_consent_and_restart() {
+    async fn paired_named_voice_modes_use_exact_provider_consent_and_restart() {
         use zeroclaw_config::providers::{
-            GeminiLiveSpeechProviderConfig, GrokLiveSpeechProviderConfig, VoiceAuthMode,
+            GeminiLiveSpeechProviderConfig, GptLiveSpeechProviderConfig,
+            GrokLiveSpeechProviderConfig, VoiceAuthMode,
         };
         use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
 
@@ -2889,6 +2961,8 @@ mod tests {
             ("gemini_live", false),
             ("grok_live", false),
             ("grok_live", true),
+            #[cfg(feature = "gpt-subscription-rtc")]
+            ("gpt_live", true),
         ] {
             let (_dir, mut config) = fixture();
             config.agents.get_mut("agent").unwrap().model_provider =
@@ -2930,6 +3004,18 @@ mod tests {
                     voice: None,
                 },
             );
+            if family == "gpt_live" {
+                config.providers.speech_to_speech.gpt_live.insert(
+                    "fixture".into(),
+                    GptLiveSpeechProviderConfig {
+                        auth_mode: VoiceAuthMode::ApiKey,
+                        api_key: Some("fixture-gpt-api-key".into()),
+                        model: Some("gpt-live-1.2".into()),
+                        voice: Some("marin".into()),
+                        ..Default::default()
+                    },
+                );
+            }
             let (mut draft, _tx) = draft(&config);
             let mut record = draft.record.take().unwrap();
             let scope = record.scope.clone();
@@ -3087,13 +3173,23 @@ mod tests {
                 .unwrap();
             if paid {
                 let mut replaced = config.clone();
-                replaced
-                    .providers
-                    .speech_to_speech
-                    .grok_live
-                    .get_mut("fixture")
-                    .unwrap()
-                    .api_key = Some("replacement-key".into());
+                if family == "gpt_live" {
+                    replaced
+                        .providers
+                        .speech_to_speech
+                        .gpt_live
+                        .get_mut("fixture")
+                        .unwrap()
+                        .api_key = Some("replacement-key".into());
+                } else {
+                    replaced
+                        .providers
+                        .speech_to_speech
+                        .grok_live
+                        .get_mut("fixture")
+                        .unwrap()
+                        .api_key = Some("replacement-key".into());
+                }
                 live.publish(live.next_revision().unwrap(), replaced.clone())
                     .unwrap();
                 assert!(!transport.managed_answer_current());
@@ -3681,6 +3777,7 @@ mod tests {
                         auth_profile: Some(format!("openai-codex:{alias}")),
                         model: Some(GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()),
                         voice: Some("sol".into()),
+                        ..Default::default()
                     },
                 );
             }

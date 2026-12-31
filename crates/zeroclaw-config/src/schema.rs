@@ -29911,15 +29911,31 @@ impl Config {
             }
         }
 
-        for (alias, profile) in &self.providers.speech_to_speech.grok_live {
-            if !profile
-                .auth_mode
-                .accepts_credentials(profile.auth_profile.as_deref(), profile.api_key.as_deref())
-            {
+        let named_voice = &self.providers.speech_to_speech;
+        let grok = named_voice.grok_live.iter().map(|(alias, profile)| {
+            (
+                "grok_live",
+                alias,
+                profile.auth_mode,
+                profile.auth_profile.as_deref(),
+                profile.api_key.as_deref(),
+            )
+        });
+        let gpt = named_voice.gpt_live.iter().map(|(alias, profile)| {
+            (
+                "gpt_live",
+                alias,
+                profile.auth_mode,
+                profile.auth_profile.as_deref(),
+                profile.api_key.as_deref(),
+            )
+        });
+        for (family, alias, mode, auth_profile, api_key) in grok.chain(gpt) {
+            if !mode.accepts_credentials(auth_profile, api_key) {
                 validation_bail!(
                     InvalidFormat,
-                    format!("providers.speech_to_speech.grok_live.{alias}.auth_mode"),
-                    "Grok voice authentication requires credentials for the selected mode"
+                    format!("providers.speech_to_speech.{family}.{alias}.auth_mode"),
+                    "Voice authentication requires credentials for the selected mode"
                 );
             }
         }
