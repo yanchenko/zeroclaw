@@ -10,7 +10,10 @@ use super::model::{
     ClaimToken, PersistedRun, ProposalRecord, ProposalStatus, RetentionPolicy, SopEventRecord,
     WebhookQueueAdmission, WebhookReceipt,
 };
-use super::{RETAINED_TERMINAL_ROLLBACK_HOLDER, SopRunStore, StoreError, pending_capacity_member};
+use super::{
+    DiagnosticArchiveReservation, RETAINED_TERMINAL_ROLLBACK_HOLDER, SopRunStore, StoreError,
+    pending_capacity_member,
+};
 
 /// Default claim lease. The concurrency tick renews via `heartbeat_claim`;
 /// the reaper reclaims claims past this without a heartbeat.
@@ -198,7 +201,13 @@ impl SqliteRunStore {
     /// Open (creating if absent) a database at `path`.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open(path).map_err(sql_err)?;
-        Self::init(conn, true, Some(path.with_extension("trace")))
+        // Canonical physical database identity also shares opening leases
+        // across replacement store generations and path aliases.
+        let archive_dir = path
+            .canonicalize()
+            .ok()
+            .map(|path| path.with_extension("trace"));
+        Self::init(conn, true, archive_dir)
     }
 
     /// In-memory database (tests + the no-durability fallback).
@@ -245,6 +254,9 @@ impl SqliteRunStore {
                 continue;
             }
             let path = dir.join(format!("{run_id}.jsonl"));
+            if DiagnosticArchiveReservation::opening(&path) {
+                continue;
+            }
             let removed = match std::fs::symlink_metadata(&path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
                 Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
@@ -288,13 +300,19 @@ impl SqliteRunStore {
 }
 
 impl SopRunStore for SqliteRunStore {
-    fn register_diagnostic_archive(&self, run_id: &str) -> Result<Option<PathBuf>, StoreError> {
+    fn register_diagnostic_archive(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<DiagnosticArchiveReservation>, StoreError> {
         let Some(dir) = &self.archive_dir else {
             return Ok(None);
         };
         if !crate::sop::trace_archive::valid_run_id(run_id) {
             return Ok(None);
         }
+        // Reserve before registration, including across independent SQLite
+        // connections owned by a replacement runtime generation.
+        let reservation = DiagnosticArchiveReservation::new(dir.join(format!("{run_id}.jsonl")));
         let db = self.lock()?;
         db.execute(
             "INSERT OR IGNORE INTO sop_trace_archives(run_id)
@@ -309,7 +327,7 @@ impl SopRunStore for SqliteRunStore {
                 |row| row.get(0),
             )
             .map_err(sql_err)?;
-        Ok(exists.then(|| dir.join(format!("{run_id}.jsonl"))))
+        Ok(exists.then_some(reservation))
     }
 
     fn is_webhook_queue_run(&self, run_id: &str) -> Result<bool, StoreError> {
