@@ -866,6 +866,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grok_capture_expires_unoffered_while_real_socket_is_busy() {
+        use crate::speech_to_speech::owned_provider::CaptureWriteOutcome;
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let (client, mut server) = ready_pair(128).await;
+        let (handle, task) = client.start();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut first = Box::pin(handle.control.send_capture([7; 320], deadline));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        // The first command has left the queue and its actual masked PCM
+        // frame cannot fit into the pipe until the peer reads it.
+        timeout_at(deadline, async {
+            while handle.control.commands.capacity() != handle.control.commands.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let expired = handle
+            .control
+            .send_capture([8; 320], Instant::now() + Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(expired, CaptureWriteOutcome::DroppedBeforeWrite);
+        assert!(!handle.control.stop.is_cancelled());
+
+        let (written, wire) = timeout_at(deadline, async { tokio::join!(first, server.next()) })
+            .await
+            .unwrap();
+        assert_eq!(written.unwrap(), CaptureWriteOutcome::Written);
+        let input: Value = serde_json::from_str(wire.unwrap().unwrap().as_text().unwrap()).unwrap();
+        assert_eq!(input["type"], "input_audio_buffer.append");
+        assert_eq!(
+            STANDARD.decode(input["audio"].as_str().unwrap()).unwrap(),
+            [7, 0].repeat(320)
+        );
+
+        // The command behind the dropped frame must still be written.
+        let (written, wire) = timeout_at(deadline, async {
+            tokio::join!(
+                handle.control.send_capture([9; 320], deadline),
+                server.next()
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(written.unwrap(), CaptureWriteOutcome::Written);
+        let input: Value = serde_json::from_str(wire.unwrap().unwrap().as_text().unwrap()).unwrap();
+        assert_eq!(input["type"], "input_audio_buffer.append");
+        assert_eq!(
+            STANDARD.decode(input["audio"].as_str().unwrap()).unwrap(),
+            [9, 0].repeat(320)
+        );
+        assert!(!handle.control.stop.is_cancelled());
+        handle.close();
+        let _ = timeout_at(deadline, task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn grok_capture_claimed_by_real_socket_expires_and_seals_generation() {
+        let (client, server) = ready_pair(128).await;
+        let (handle, task) = client.start();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut write = Box::pin(
+            handle
+                .control
+                .send_capture([7; 320], Instant::now() + Duration::from_millis(100)),
+        );
+        assert!(futures_util::poll!(&mut write).is_pending());
+        timeout_at(deadline, async {
+            while handle.control.commands.capacity() != handle.control.commands.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(write.await.is_err());
+        assert!(handle.control.stop.is_cancelled());
+        let _ = timeout_at(deadline, task).await.unwrap().unwrap();
+        let mut raw = server.into_inner();
+        let mut bytes = Vec::new();
+        timeout_at(deadline, raw.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !bytes.is_empty(),
+            "actual socket may have emitted partial frame bytes"
+        );
+        assert!(
+            handle
+                .control
+                .send_capture([9; 320], deadline)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn grok_guarded_transport_binary_ping_close_and_frame_bounds() {
         let (client, mut server) = ready_pair(8192).await;
         let (mut handle, task) = client.start();
