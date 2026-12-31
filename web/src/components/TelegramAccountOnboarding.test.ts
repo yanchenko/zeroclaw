@@ -276,6 +276,42 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   await act(async()=>tree.unmount());
 });
 
+test('one explicit provider-specific Voice confirmation for Gemini and Grok', async () => {
+  const root = '/api/telegram-account/onboarding';
+  const json = (value: unknown) => new Response(JSON.stringify(value), {headers:{'Content-Type':'application/json'}});
+  for (const provider of ['gemini_live.personal','grok_live.personal']) {
+    let pending = false;
+    const calls: Record<string,unknown>[] = [];
+    globalThis.fetch = async (input,init) => {
+      const path = new URL(String(input),'http://localhost:42617').pathname;
+      if (path === '/api/agents/available') return json({agents:[{alias:'agent',enabled:true}]});
+      if (path === root+'/status') return json({
+        phase:'connected',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
+        candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,voice_provider:provider},
+        verified_username:null,chat_allowed:true,voice_allowed:false,voice_available:false,
+        voice_restart_required:pending,voice_eligible:!pending,voice_confirmation:pending?null:'provider-fixture',
+      });
+      assert.equal(path,root+'/voice-consent');
+      calls.push(JSON.parse(String(init?.body)));
+      pending = true;
+      return new Response(null,{status:204});
+    };
+    const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
+    let tree!: ReactTestRenderer;
+    await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
+    const rendered = JSON.stringify(tree.toJSON());
+    assert.ok(rendered.includes(provider));
+    assert.ok(rendered.includes(provider.startsWith('gemini') ? 'may incur charges' : 'subscription entitlement'));
+    assert.equal(calls.length,0);
+    const button = tree.root.findAllByType('button').find(n=>n.children.includes('Allow voice calls'));
+    assert.ok(button);
+    await act(async()=>{button.props.onClick();await flush();});
+    assert.deepEqual(calls,[{allow_voice:true,provider,voice_confirmation:'provider-fixture',confirm_provider:true}]);
+    assert.equal(tree.root.findByType('input').props.checked,true);
+    await act(async()=>tree.unmount());
+  }
+});
+
 test('Voice enable refuses an obsolete rendered scope after status or paired authority changes', async () => {
   const root='/api/telegram-account/onboarding';
   const json=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
