@@ -304,7 +304,7 @@ pub fn ingress_kind(source: SopTriggerSource) -> SopIngressKind {
 // ── Action helpers ──────────────────────────────────────────────
 
 /// Extract the `run_id` from any `SopRunAction` variant.
-pub(crate) fn extract_run_id_from_action(action: &SopRunAction) -> &str {
+pub fn extract_run_id_from_action(action: &SopRunAction) -> &str {
     match action {
         SopRunAction::ExecuteStep { run_id, .. }
         | SopRunAction::WaitApproval { run_id, .. }
@@ -1330,43 +1330,50 @@ async fn dispatch_sop_event_filtered(
     };
 
     // Phase 3: audit (async, no lock)
-    use zeroclaw_log::Instrument;
     for run in &started_runs {
-        let span = zeroclaw_log::attribution_span!(run);
-        let run_id = run.run_id.clone();
-        let audit_result = zeroclaw_log::scope!(
-            session_key: run_id.as_str(),
-            sop_run_id: run_id.as_str(),
-            =>
-            async {
-                audit.log_run_start(run).await?;
-                for result in &run.step_results {
-                    audit.log_step_result(&run.run_id, result).await?;
-                }
-                if matches!(
-                    run.status,
-                    SopRunStatus::Completed | SopRunStatus::Failed | SopRunStatus::Cancelled
-                ) {
-                    audit.log_run_complete(run).await?;
-                }
-                Ok::<(), anyhow::Error>(())
-            }
-        )
-        .instrument(span)
-        .await;
-        if let Err(e) = audit_result {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                &format!("SOP dispatch: audit log failed for run {}", run.run_id)
-            );
-        }
+        audit_initial_run(audit, run).await;
     }
 
     crate::health::mark_component_ok("sop_dispatch");
     results
+}
+
+/// Audit the initial run snapshot using the same contract for trigger and
+/// queued admission. The caller captures the snapshot without awaiting under
+/// the engine lock, before handing execution to a driver.
+pub async fn audit_initial_run(audit: &SopAuditLogger, run: &SopRun) {
+    use zeroclaw_log::Instrument;
+    let span = zeroclaw_log::attribution_span!(run);
+    let run_id = run.run_id.clone();
+    let audit_result = zeroclaw_log::scope!(
+        session_key: run_id.as_str(),
+        sop_run_id: run_id.as_str(),
+        =>
+        async {
+            audit.log_run_start(run).await?;
+            for result in &run.step_results {
+                audit.log_step_result(&run.run_id, result).await?;
+            }
+            if matches!(
+                run.status,
+                SopRunStatus::Completed | SopRunStatus::Failed | SopRunStatus::Cancelled
+            ) {
+                audit.log_run_complete(run).await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        }
+    )
+    .instrument(span)
+    .await;
+    if let Err(e) = audit_result {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+            &format!("SOP dispatch: audit log failed for run {}", run.run_id)
+        );
+    }
 }
 
 // ── Headless result processing ──────────────────────────────────

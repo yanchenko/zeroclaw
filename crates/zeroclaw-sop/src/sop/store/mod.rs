@@ -14,7 +14,7 @@ use zeroclaw_config::schema::{SopConfig, SopRunStoreBackend};
 
 pub use model::{
     ClaimToken, PersistedRun, ProposalKind, ProposalRecord, ProposalStatus, RetentionPolicy,
-    SOP_STORE_VERSION, SopEventRecord,
+    SOP_STORE_VERSION, SopEventRecord, WebhookQueueAdmission, WebhookReceipt,
 };
 pub use sqlite::SqliteRunStore;
 
@@ -26,6 +26,38 @@ pub trait SopRunStore: Send + Sync {
         Err(StoreError::Backend(crate::i18n::get_required_cli_string(
             "sop-store-nonblocking-unavailable",
         )))
+    }
+
+    // Durable webhook admission is deliberately unsupported by volatile stores.
+    fn is_webhook_queue_run(&self, _run_id: &str) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+    fn webhook_receipt(&self, _key_hash: &str) -> Result<Option<WebhookReceipt>, StoreError> {
+        Ok(None)
+    }
+    fn accept_queued_webhook(
+        &self,
+        _run: &PersistedRun,
+        _receipt: &WebhookReceipt,
+        _max_queued: usize,
+    ) -> Result<WebhookQueueAdmission, StoreError> {
+        Err(StoreError::Backend(
+            "durable webhook queue unavailable".into(),
+        ))
+    }
+    fn queued_webhooks(&self) -> Result<Vec<(WebhookReceipt, PersistedRun)>, StoreError> {
+        Ok(Vec::new())
+    }
+    fn claim_queued_webhook(
+        &self,
+        _running: &PersistedRun,
+        _prior_revision: u64,
+        _per_sop_cap: usize,
+        _global_cap: usize,
+    ) -> Result<bool, StoreError> {
+        Err(StoreError::Backend(
+            "durable webhook queue unavailable".into(),
+        ))
     }
 
     // ── run state (persistence-resume, state-machine) ──

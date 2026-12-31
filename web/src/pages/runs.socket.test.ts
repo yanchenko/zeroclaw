@@ -173,6 +173,19 @@ const running: SopRunSummary = {
   active: true,
 };
 
+test("an accepted queued run displays its state and updates when execution begins", async () => {
+  await mountRuns();
+  assert.ok(renderer);
+  const { root } = renderer;
+  const queued = { ...running, status: "queued" as const, current_step: 0, trigger_source: "webhook" };
+  await act(async () => last().serverSend({ type: "snapshot", runs: [queued] }));
+  const status = () => root.findByType("tbody").findAllByType("td")[1].findByType("span").children[0];
+  assert.equal(status(), "queued");
+  assert.ok(root.findByType("button"));
+  await act(async () => last().serverSend({ type: "run", run: running }));
+  assert.equal(status(), "running");
+});
+
 for (const httpStatus of [202, 503]) {
   test(`a late stop HTTP ${httpStatus} leaves a cancelled run out of the active list`, async (context) => {
     let finishStop!: (response: Response) => void;
