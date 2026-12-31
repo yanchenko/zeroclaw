@@ -3574,7 +3574,7 @@ impl Channel for TelegramAccountChannel {
         }
         Some(
             self.worker
-                .call(|state| {
+                .call_before_native_handoff(|state| {
                     Ok(if state.gate.capture().is_ok() {
                         Blocked
                     } else {
