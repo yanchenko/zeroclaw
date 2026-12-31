@@ -28572,7 +28572,7 @@ impl Config {
                 warnings.push(crate::validation_warnings::ValidationWarning::new(
                     "speech_to_speech_gpt_live_unavailable",
                     format!(
-                        "channels.speech_to_speech.{alias}: GPT Live capability {:?}. This build has no registered GPT Live transport. A separate, explicitly authorized project API may incur duration and backend charges; ChatGPT subscription voice is not a supported public API authorization route. No Gemini fallback is performed.",
+                        "channels.speech_to_speech.{alias}: GPT Live transport is unavailable in this build (capability: {:?}). A separately authorized project API may incur duration and backend charges. A ChatGPT subscription does not authorize public API voice access. No Gemini fallback is performed.",
                         cfg.gpt_live_capability()
                     ),
                     format!("channels.speech_to_speech.{alias}.backend"),
@@ -28583,7 +28583,7 @@ impl Config {
                 warnings.push(crate::validation_warnings::ValidationWarning::new(
                     "speech_to_speech_grok_live_unavailable",
                     format!(
-                        "channels.speech_to_speech.{alias}: Grok Voice capability {:?}. The standalone route is unavailable; managed subscription voice entitlement and actual native playback consumption must be established before activation. No API-key or Gemini fallback is performed.",
+                        "channels.speech_to_speech.{alias}: Grok Voice standalone transport is unavailable (capability: {:?}). Activation requires verified managed subscription entitlement and confirmed native playback consumption. No API-key or Gemini fallback is performed.",
                         cfg.grok_live_capability()
                     ),
                     format!("channels.speech_to_speech.{alias}.backend"),
