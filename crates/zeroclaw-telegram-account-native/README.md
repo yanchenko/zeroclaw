@@ -65,6 +65,22 @@ current turn, not an already authorized shared upload. A normal subsequent
 file-reading tool call and result may be retained according to the agent's normal tool
 and history policy. TDLib may independently retain its cache on disk.
 
+Separate default-off trusted `AccountChannelOptions::voice_notes` and
+`audio_files` opt-ins admit ordinary uncaptioned Ogg/Opus voice notes and
+recognized MP3 audio files (up to 2 MiB, claimed duration 1–300 seconds).
+Other audio containers and unrecognized MP3 variants are rejected; signature
+recognition is not decoding. The exact owning agent must select an available
+transcription provider with both transcription and audio processing enabled
+before a native download. Only the selected provider receives the bounded
+recording; a remote provider may charge for transcription. There is no
+alternate provider, retry by the channel, or fallback to TDLib's speech
+recognition. Voice notes become spoken user text, and regular audio files
+become labelled transcript context. Only the resulting text enters normal
+agent history; no raw audio workspace upload, inline history, or transcript
+echo is created. TDLib can independently retain the native cache. A rejected
+or stale transfer is not dispatched; a static diagnostic records unavailable
+audio without logging the content.
+
 No outbound sticker, file, sound, attachment, group, voice, other media,
 draft, QR, credential persistence, or arbitrary RPC is provided.
 

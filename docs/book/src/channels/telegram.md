@@ -187,7 +187,7 @@ sticker, its thumbnail, or its premium animation, or treat it as a GIF.
 The existing sender, chat, topic, and group mention rules apply. Mask and
 custom-emoji sticker types are not processed as regular stickers.
 
-### Experimental ordinary-account photo and text document ingress
+### Experimental ordinary-account deferred media ingress
 
 The optional programmatic native account host supports static JPEG photos
 when a trusted caller explicitly enables it. It does not enable a new Bot
@@ -199,8 +199,15 @@ documents only when the selected model supports native tool calls and the
 current scoped agent can use its native persistent workspace reader without
 approval. Uploads use generated relative content-addressed paths and remain
 in the workspace by design, subject to the normal agent file-reading policy.
-Other document formats, groups, media and ordinary-account web activation
-are not implied. See the native account host README for its trust and
+Two further trusted programmatic opt-ins admit uncaptioned Ogg/Opus voice
+notes and recognized MP3 audio files, bounded by the same receipt-owned
+download (2 MiB and claimed duration of at most 300 seconds). Only the
+owning agent's explicitly selected transcription provider is used when both
+transcription and audio processing are enabled. A remote transcription
+service may charge. The resulting text enters the ordinary agent turn;
+raw bytes are not uploaded to the workspace, stored in history, or echoed.
+TDLib may retain its own local cache. Other document and audio formats,
+groups, media and ordinary-account web activation are not implied. See the native account host README for its trust and
 lifecycle contract.
 
 ### Voice-note transcripts

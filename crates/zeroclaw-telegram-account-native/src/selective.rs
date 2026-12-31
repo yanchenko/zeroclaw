@@ -322,6 +322,36 @@ impl Envelope {
                     );
                     TextKind::RegularEmoji
                 }
+                "messageVoiceNote" | "messageAudio" => {
+                    let caption = m
+                        .content
+                        .caption
+                        .as_ref()
+                        .ok_or_else(|| anyhow::Error::msg("account audio caption missing"))?;
+                    let voice = m.content.kind == "messageVoiceNote";
+                    ensure!(
+                        caption.kind == "formattedText"
+                            && caption.entities.is_empty()
+                            && m.content.voice_note.is_some() == voice
+                            && m.content.audio.is_some() != voice
+                            && m.content.has_spoiler.is_none()
+                            && m.content.is_secret.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.document.is_none()
+                            && m.content.video.is_none()
+                            && m.content.text.is_none()
+                            && m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account audio metadata denied"
+                    );
+                    TextKind::Media(if voice {
+                        DeferredMediaKind::VoiceNote
+                    } else {
+                        DeferredMediaKind::AudioFile
+                    })
+                }
                 "messagePhoto" => {
                     let caption = m
                         .content
@@ -650,6 +680,80 @@ impl DocumentContent {
     }
 }
 
+#[derive(Deserialize)]
+struct AudioEnvelope {
+    message: AudioMessage,
+}
+#[derive(Deserialize)]
+struct AudioMessage {
+    content: AudioContent,
+}
+#[derive(Deserialize)]
+struct AudioContent {
+    #[serde(rename = "@type")]
+    kind: String,
+    voice_note: Option<VoiceMeta>,
+    audio: Option<AudioMeta>,
+    caption: CaptionBody,
+    is_secret: Option<bool>,
+}
+#[derive(Deserialize)]
+struct VoiceMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    duration: i32,
+    mime_type: String,
+    voice: MediaFile,
+}
+#[derive(Deserialize)]
+struct AudioMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    duration: i32,
+    mime_type: String,
+    audio: MediaFile,
+}
+impl AudioContent {
+    fn descriptor(self) -> Result<(DeferredMediaDescriptor, String)> {
+        ensure!(
+            self.caption.kind == "formattedText"
+                && self.caption.entities.is_empty()
+                && self.caption.text.is_empty(),
+            "account audio caption denied"
+        );
+        let descriptor = match (self.kind.as_str(), self.voice_note, self.audio) {
+            ("messageVoiceNote", Some(voice), None)
+                if self.is_secret.is_none()
+                    && voice.kind == "voiceNote"
+                    && voice.voice.kind == "file" =>
+            {
+                DeferredMediaDescriptor::voice_note(
+                    voice.voice.id,
+                    voice.voice.size.get(),
+                    voice.voice.expected_size.get(),
+                    voice.duration,
+                    &voice.mime_type,
+                )?
+            }
+            ("messageAudio", None, Some(audio))
+                if self.is_secret.is_none()
+                    && audio.kind == "audio"
+                    && audio.audio.kind == "file" =>
+            {
+                DeferredMediaDescriptor::audio_file(
+                    audio.audio.id,
+                    audio.audio.size.get(),
+                    audio.audio.expected_size.get(),
+                    audio.duration,
+                    &audio.mime_type,
+                )?
+            }
+            _ => anyhow::bail!("account audio descriptor denied"),
+        };
+        Ok((descriptor, self.caption.text))
+    }
+}
+
 pub(super) enum ProjectedInbound {
     Text(SelectiveTextReceipt, TextUpdate),
     Media(SelectiveMediaReceipt, DeferredMediaDescriptor, String),
@@ -733,6 +837,12 @@ impl ProjectionSource for ProjectedUpdate<'_> {
                 .message
                 .content
                 .descriptor(),
+            DeferredMediaKind::VoiceNote | DeferredMediaKind::AudioFile => self
+                .project::<AudioEnvelope>()
+                .map_err(|_| anyhow::Error::msg("account audio body malformed"))?
+                .message
+                .content
+                .descriptor(),
         }
     }
 }
@@ -812,6 +922,13 @@ impl ProjectionSource for RawFixture<'_> {
                 .message
                 .content
                 .descriptor(),
+            DeferredMediaKind::VoiceNote | DeferredMediaKind::AudioFile => {
+                serde_json::from_str::<AudioEnvelope>(self.wire)
+                    .map_err(|_| anyhow::Error::msg("fixture audio malformed"))?
+                    .message
+                    .content
+                    .descriptor()
+            }
         }
     }
 }
@@ -881,6 +998,68 @@ mod tests {
                 .await
                 .is_err()
         );
+        actor.channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn audio_projection_only_captures_ordinary_owner_voice_or_audio_metadata() {
+        use zeroclaw_api::channel::Channel;
+        use zeroclaw_channels::telegram_account::AccountChannelOptions;
+        let actor = Actor::open_with_options(AccountChannelOptions {
+            voice_notes: true,
+            audio_files: true,
+            ..Default::default()
+        })
+        .await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        std::thread::spawn(move || {
+            for (id, kind, content, file) in [
+                (7, DeferredMediaKind::VoiceNote, serde_json::json!({
+                    "@type":"messageVoiceNote", "is_listened":false,
+                    "voice_note":{"@type":"voiceNote","duration":2,"mime_type":"audio/ogg","voice":{"@type":"file","id":9,"size":128,"expected_size":128,"local":{"path":"/untrusted"}}}
+                }), "voice_note"),
+                (8, DeferredMediaKind::AudioFile, serde_json::json!({
+                    "@type":"messageAudio",
+                    "audio":{"@type":"audio","duration":2,"mime_type":"audio/mpeg","file_name":"../../untrusted.mp3","audio":{"@type":"file","id":9,"size":128,"expected_size":128,"local":{"path":"/untrusted"}}}
+                }), "audio"),
+            ] {
+                let mut raw = raw_fixture(now());
+                raw["message"]["id"] = id.into();
+                raw["message"]["content"] = content;
+                raw["message"]["content"]["caption"] = serde_json::json!({"@type":"formattedText","text":"","entities":[]});
+                for (field, value) in [
+                    ("photo", serde_json::json!({"@type":"photo","has_stickers":false,"sizes":[]})),
+                    ("text", serde_json::json!({"@type":"formattedText","text":"injected","entities":[]})),
+                ] {
+                    let mut mixed = raw.clone();
+                    mixed["message"]["content"][field] = value;
+                    let wire = mixed.to_string();
+                    let source = RawFixture { wire: &wire, body_calls: Cell::new(0) };
+                    let window = channel.begin_selective_receive_for(epoch).unwrap();
+                    assert!(capture_actor_message(&source, &channel, window, now()).is_err());
+                    assert_eq!(source.body_calls.get(), 0);
+                }
+                let mut denied = raw.clone();
+                denied["message"]["content"][file]["mime_type"] = "audio/wav".into();
+                let wire = denied.to_string();
+                let source = RawFixture { wire: &wire, body_calls: Cell::new(0) };
+                let window = channel.begin_selective_receive_for(epoch).unwrap();
+                assert!(capture_actor_message(&source, &channel, window, now()).is_err());
+                assert_eq!(source.body_calls.get(), 1);
+                let wire = raw.to_string();
+                let source = RawFixture { wire:&wire, body_calls:Cell::new(0) };
+                let window = channel.begin_selective_receive_for(epoch).unwrap();
+                match capture_actor_message(&source, &channel, window, now()).unwrap() {
+                    ProjectedInbound::Media(_, descriptor, caption) => {
+                        assert_eq!(descriptor.kind(), kind);
+                        assert_eq!(descriptor.file_id(), 9);
+                        assert!(caption.is_empty());
+                    }
+                    _ => panic!("expected account audio descriptor"),
+                }
+            }
+        }).join().unwrap();
         actor.channel.close().await.unwrap();
     }
 
