@@ -263,6 +263,12 @@ jobs:
               if voice_profile(('speech-to-speech', 'speech_to_speech', 'owned_gemini', 'owned_gpt', 'owned_grok', 'gpt-subscription', 'gpt_subscription', 'grok_subscription', 'voice', 'speech-session')): profiles.add('voice')
               if profile(('telegram-account', 'telegram_account', 'telegram_owner_gate')): profiles.add('account')
               if profile(('typing',)): profiles.add('typing')
+              if 'typing' in profiles:
+                  # Default channels omit both of these transports. Enable
+                  # only changed feature-gated typing implementations.
+                  for channel in ('wechat', 'mattermost'):
+                      if f'crates/zeroclaw-channels/src/{channel}.rs' in files:
+                          profiles.add(f'typing-{channel}')
               # The Ogg parser is shared by the account voice-note adapter and
               # Matrix. Account-only module filtering would omit both the
               # moved parser suite and the existing Matrix upload fixture.
@@ -549,6 +555,8 @@ jobs:
               if has_profile account; then add_feature channel-telegram-account; fi
               if has_profile telegram-bot || { has_profile telegram-text && ! has_profile account; }; then enabled+=(channel-telegram); fi
               if has_profile account-voice-note; then enabled+=(channel-matrix); fi
+              if has_profile typing-wechat; then add_feature channel-wechat; fi
+              if has_profile typing-mattermost; then add_feature channel-mattermost; fi
             elif [[ "$pkg" == zeroclaw-memory ]] && has_profile postgres; then add_feature memory-postgres
             elif [[ "$pkg" == zeroclaw-telegram-account-native ]]; then
               add_feature native-projection
