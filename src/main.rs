@@ -23642,6 +23642,11 @@ mod tests {
         sop.triggers = vec![SopTrigger::Webhook {
             path: "/sop/deploy".into(),
         }];
+        let mut second = sop.steps[0].clone();
+        second.number = 2;
+        second.title = "Step two".into();
+        second.body = "Do step two".into();
+        sop.steps.push(second);
         harness.config.sop.max_queued_runs = 2;
         harness.config.sop.retained_trace_sops = vec!["cron-sop".into()];
         zeroclaw_log::try_install_capture_subscriber();
@@ -23695,7 +23700,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(audited.status, SopRunStatus::Completed);
-        assert_eq!(audited.step_results.len(), 1);
+        assert_eq!(audited.step_results.len(), 2);
         let path = harness
             ._tmp
             .path()
@@ -23717,24 +23722,40 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        let request = rows
+        let mut attempts = std::collections::HashSet::new();
+        for step in ["1", "2"] {
+            let request = rows
+                .iter()
+                .find(|row| {
+                    row["message"] == "llm_request" && row["attributes"]["sop_step"] == step
+                })
+                .expect("real provider call is retained for each step");
+            assert_eq!(request["zeroclaw"]["sop_run_id"], receipt.run_id);
+            let attempt = request["attributes"]["sop_attempt_id"].as_str().unwrap();
+            assert!(!attempt.is_empty() && attempts.insert(attempt));
+            let reply = rows
+                .iter()
+                .find(|row| {
+                    row["message"] == "llm_response" && row["attributes"]["sop_step"] == step
+                })
+                .expect("real provider result is retained for each step");
+            assert_eq!(reply["attributes"]["sop_attempt_id"], attempt);
+            assert!(reply["attributes"].get("raw_response").is_none());
+            assert!(request["attributes"].get("request_messages").is_none());
+        }
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["archive_status"] == "segment_started")
+                .count(),
+            1,
+            "consecutive headless steps share one diagnostic segment"
+        );
+        let footers: Vec<_> = rows
             .iter()
-            .find(|row| row["message"] == "llm_request")
-            .expect("real provider call is retained");
-        assert_eq!(request["zeroclaw"]["sop_run_id"], receipt.run_id);
-        assert_eq!(request["attributes"]["sop_step"], "1");
-        let attempt = request["attributes"]["sop_attempt_id"].as_str().unwrap();
-        assert!(!attempt.is_empty());
-        let reply = rows
-            .iter()
-            .find(|row| row["message"] == "llm_response")
-            .expect("real provider result is retained");
-        assert_eq!(reply["attributes"]["sop_attempt_id"], attempt);
-        assert!(reply["attributes"].get("raw_response").is_none());
-        assert!(request["attributes"].get("request_messages").is_none());
-        assert!(rows.iter().any(
-            |row| row["archive_status"] == "segment_closed" && row["terminal_observed"] == true
-        ));
+            .filter(|row| row["archive_status"] == "segment_closed")
+            .collect();
+        assert_eq!(footers.len(), 1);
+        assert_eq!(footers[0]["terminal_observed"], true);
         run_sop_maintenance_tick(
             &harness.config,
             &harness.engine,

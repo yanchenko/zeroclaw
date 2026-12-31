@@ -2720,9 +2720,8 @@ mod tests {
         let tmp = crate::archive::private_tempdir();
         install_writer(tmp.path(), 100);
         let path = tmp.path().join("selected.jsonl");
-        let route =
-            crate::archive::ArchiveRoute::open(&path, 128 * 1024, |value| Some(value.clone()))
-                .unwrap();
+        let writer = crate::archive::ArchiveWriter::open(&path, 128 * 1024).unwrap();
+        let route = writer.route(|value| Some(value.clone()));
         let mut plain = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
         plain.attributes = serde_json::json!({"archive_route_id":route.id(),"data":"plain"});
         plain.ephemeral_attributes = serde_json::json!({"pair_code":"never-retain-ephemeral"});
@@ -2746,21 +2745,19 @@ mod tests {
         let unrelated_id = unrelated.id.clone();
         record_event(unrelated);
         let retired = route.id().to_owned();
-        let drain = route.finish(false);
-        assert!(drain.wait(Duration::from_secs(5)));
+        route.finish(false);
         let mut late = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
         late.attributes = serde_json::json!({"archive_route_id":retired});
         let late_id = late.id.clone();
         record_event(late);
 
-        let reopened =
-            crate::archive::ArchiveRoute::open(&path, 128 * 1024, |value| Some(value.clone()))
-                .unwrap();
+        let next_route = writer.route(|value| Some(value.clone()));
         let mut next = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
-        next.attributes = serde_json::json!({"archive_route_id":reopened.id()});
+        next.attributes = serde_json::json!({"archive_route_id":next_route.id()});
         let next_id = next.id.clone();
         record_event(next);
-        assert!(reopened.finish(true).wait(Duration::from_secs(5)));
+        next_route.finish(false);
+        assert!(writer.finish(true).wait(Duration::from_secs(5)));
         flush_for_test().unwrap();
 
         let text = fs::read_to_string(&path).unwrap();
@@ -2768,6 +2765,18 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["archive_status"] == "segment_started")
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["archive_status"] == "segment_closed")
+                .count(),
+            1
+        );
         let ids: Vec<_> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
         assert_eq!(ids, [plain_id.as_str(), rich_id.as_str(), next_id.as_str()]);
         assert!(

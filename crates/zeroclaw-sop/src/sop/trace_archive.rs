@@ -137,32 +137,80 @@ pub(super) struct TraceTarget {
     pub live: Option<LiveConfigHandle>,
 }
 
-pub(super) fn open(
-    target: TraceTarget,
+/// One existing archive writer for the active headless driver, not for parked
+/// runs. Each agent attempt still has its own revocable logging scope.
+pub(super) struct RunTraceArchive {
+    writer: zeroclaw_log::archive::ArchiveWriter,
     run_id: String,
-    step: u32,
-    attempt: String,
-) -> Result<zeroclaw_log::archive::ArchiveRoute> {
+    sop_name: String,
+    live: Option<LiveConfigHandle>,
+}
+
+fn selected(live: Option<&LiveConfigHandle>, sop_name: &str) -> bool {
+    live.is_none_or(|handle| {
+        handle.try_read().is_some_and(|config| {
+            config
+                .sop
+                .retained_trace_sops
+                .iter()
+                .any(|name| name == sop_name)
+        })
+    })
+}
+
+impl RunTraceArchive {
+    pub(super) fn step_route(
+        &self,
+        run_id: &str,
+        step: u32,
+        attempt: String,
+    ) -> Option<zeroclaw_log::archive::ArchiveRoute> {
+        if self.run_id != run_id
+            || self.live.as_ref().is_some_and(|handle| {
+                !handle
+                    .read()
+                    .sop
+                    .retained_trace_sops
+                    .iter()
+                    .any(|name| name == &self.sop_name)
+            })
+        {
+            return None;
+        }
+        let run_id = self.run_id.clone();
+        let sop_name = self.sop_name.clone();
+        let live = self.live.clone();
+        let step = step.to_string();
+        Some(self.writer.route(move |value| {
+            if !selected(live.as_ref(), &sop_name) {
+                return None;
+            }
+            project(value, &run_id, &step, &attempt)
+        }))
+    }
+
+    /// Only the last shared owner waits for the existing worker's footer.
+    pub(super) async fn finish(self, terminal: bool) {
+        let drain = self.writer.finish(terminal);
+        let _ =
+            tokio::task::spawn_blocking(move || drain.wait(std::time::Duration::from_millis(500)))
+                .await;
+    }
+}
+
+pub(super) fn open(target: TraceTarget, run_id: String) -> Result<RunTraceArchive> {
     let TraceTarget {
         path,
         sop_name,
         live,
     } = target;
     prepare_dir(path.path())?;
-    let step = step.to_string();
-    zeroclaw_log::archive::ArchiveRoute::open(path.path(), MAX_ARCHIVE_BYTES, move |value| {
-        if live.as_ref().is_some_and(|handle| {
-            !handle.try_read().is_some_and(|config| {
-                config
-                    .sop
-                    .retained_trace_sops
-                    .iter()
-                    .any(|name| name == &sop_name)
-            })
-        }) {
-            return None;
-        }
-        project(value, &run_id, &step, &attempt)
+    let writer = zeroclaw_log::archive::ArchiveWriter::open(path.path(), MAX_ARCHIVE_BYTES)?;
+    Ok(RunTraceArchive {
+        writer,
+        run_id,
+        sop_name,
+        live,
     })
 }
 

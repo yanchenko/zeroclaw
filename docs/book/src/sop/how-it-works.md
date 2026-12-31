@@ -167,8 +167,11 @@ retained_trace_sops = ["my-procedure"]
 With the persistent SQLite SOP store, each run has one owner-private JSONL file
 in the sibling directory of its actual database (normally
 `data/sop/runs.trace/<run-id>.jsonl`). Attempts append to the same file across
-steps, retries and approval resumes. The same normalized event IDs as the
-ordinary runtime trace identify the provider requests, responses and tool
+steps, retries and approval resumes. Consecutive agent steps share one active
+writer, with a separate observation scope for each attempt. The active writer
+closes at a terminal or parked boundary; individual diagnostics are not
+synchronously flushed before advancing a step. The same normalized event IDs as
+the ordinary runtime trace identify the provider requests, responses and tool
 activity; step and attempt identifiers distinguish repeated execution. This
 initial slice retains headless agent steps only (not nested in-turn SOP steps).
 It uses an allowlist of diagnostic metadata: model/tool names, timings, tokens,

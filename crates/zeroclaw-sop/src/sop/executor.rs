@@ -845,6 +845,7 @@ async fn drive_headless_run(
     use crate::sop::types::SopStepStatus;
 
     let mut action = first_action;
+    let mut run_trace: Option<crate::sop::trace_archive::RunTraceArchive> = None;
     for _ in 0..MAX_HEADLESS_DRIVE_STEPS {
         match action {
             SopRunAction::ExecuteStep {
@@ -946,6 +947,8 @@ async fn drive_headless_run(
                 match cancel_at_boundary {
                     Ok(Some(cancelled)) => {
                         action = cancelled;
+                        drop(execution_admission);
+                        finish_parked_run_trace(&action, &mut run_trace).await;
                         continue;
                     }
                     Ok(None) => {}
@@ -1032,46 +1035,49 @@ async fn drive_headless_run(
                     // and the turn would then run without the exclusions.
                     Ok(agent_alias) => match step_turn_security(&effective_config, &agent_alias) {
                         Ok(policy) => {
-                            let archive_target = {
-                                let guard = engine
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                guard.prepare_diagnostic_archive(&run_id, &effective_config.sop)
-                            };
-                            match archive_target {
-                                Ok(Some(target)) => {
-                                    let id = run_id.clone();
-                                    let attempt = attempt_id.clone();
-                                    let step_number = step.number;
-                                    match tokio::task::spawn_blocking(move || {
-                                        crate::sop::trace_archive::open(target, id, step_number, attempt)
-                                    }).await {
-                                        Ok(Ok(archive)) => trace = Some(archive),
-                                        Ok(Err(error)) => ::zeroclaw_log::record!(
-                                            WARN,
-                                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                                .with_attrs(serde_json::json!({"run_id":run_id,"error":error.to_string()})),
-                                            "SOP diagnostic archive unavailable; step continues"
-                                        ),
-                                        Err(error) => ::zeroclaw_log::record!(
-                                            WARN,
-                                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                                .with_attrs(serde_json::json!({"run_id":run_id,"error":error.to_string()})),
-                                            "SOP diagnostic archive setup interrupted; step continues"
-                                        ),
+                            if run_trace.is_none() {
+                                let archive_target = {
+                                    let guard = engine
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    guard.prepare_diagnostic_archive(&run_id, &effective_config.sop)
+                                };
+                                match archive_target {
+                                    Ok(Some(target)) => {
+                                        let id = run_id.clone();
+                                        match tokio::task::spawn_blocking(move || {
+                                            crate::sop::trace_archive::open(target, id)
+                                        }).await {
+                                            Ok(Ok(archive)) => run_trace = Some(archive),
+                                            Ok(Err(error)) => ::zeroclaw_log::record!(
+                                                WARN,
+                                                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                                    .with_attrs(serde_json::json!({"run_id":run_id,"error":error.to_string()})),
+                                                "SOP diagnostic archive unavailable; step continues"
+                                            ),
+                                            Err(error) => ::zeroclaw_log::record!(
+                                                WARN,
+                                                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                                    .with_attrs(serde_json::json!({"run_id":run_id,"error":error.to_string()})),
+                                                "SOP diagnostic archive setup interrupted; step continues"
+                                            ),
+                                        }
                                     }
+                                    Ok(None) => {}
+                                    Err(error) => ::zeroclaw_log::record!(
+                                        WARN,
+                                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                            .with_attrs(serde_json::json!({"run_id":run_id,"error":error.to_string()})),
+                                        "SOP diagnostic archive registration failed; step continues"
+                                    ),
                                 }
-                                Ok(None) => {}
-                                Err(error) => ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                        .with_attrs(serde_json::json!({"run_id":run_id,"error":error.to_string()})),
-                                    "SOP diagnostic archive registration failed; step continues"
-                                ),
                             }
+                            trace = run_trace.as_ref().and_then(|archive| {
+                                archive.step_route(&run_id, step.number, attempt_id.clone())
+                            });
                             let session_path = std::path::PathBuf::from(format!(
                                 "sop-{run_id}-step-{}",
                                 step.number
@@ -1206,16 +1212,13 @@ async fn drive_headless_run(
                         )
                         .await;
                         if let Some(archive) = trace.take() {
-                            let drain = archive.finish(finished_run.is_some());
-                            // Do not block unrelated async work on the writer.
-                            // A stalled diagnostic sink never retries a step.
-                            let _ = tokio::task::spawn_blocking(move || {
-                                drain.wait(std::time::Duration::from_millis(500))
-                            })
-                            .await;
+                            // Scope retirement excludes late events without
+                            // closing or waiting for the run's existing writer.
+                            archive.finish(false);
                         }
                         action = next;
                         drop(execution_admission);
+                        finish_parked_run_trace(&action, &mut run_trace).await;
                     }
                     Err(e) => {
                         ::zeroclaw_log::record!(
@@ -1258,7 +1261,10 @@ async fn drive_headless_run(
                         // this task attempts to reacquire the shared engine lock.
                         tokio::task::yield_now().await;
                     }
-                    Ok(next) => action = next,
+                    Ok(next) => {
+                        action = next;
+                        finish_parked_run_trace(&action, &mut run_trace).await;
+                    }
                     Err(e) => {
                         ::zeroclaw_log::record!(
                             WARN,
@@ -1358,6 +1364,25 @@ async fn drive_headless_run(
         _ => return,
     };
     fail_exhausted_step_budget(&engine, &run_id);
+}
+
+/// Keep one archive writer for the actively driven run; never retain it on a
+/// parked action, nor hold an agent execution admission while draining it.
+async fn finish_parked_run_trace(
+    action: &SopRunAction,
+    trace: &mut Option<crate::sop::trace_archive::RunTraceArchive>,
+) {
+    if driven_run_id(action).is_none()
+        && let Some(archive) = trace.take()
+    {
+        let terminal = matches!(
+            action,
+            SopRunAction::Completed { .. }
+                | SopRunAction::Failed { .. }
+                | SopRunAction::Cancelled { .. }
+        );
+        archive.finish(terminal).await;
+    }
 }
 
 /// Release this driver's lease while `guard` is still held, so the release and

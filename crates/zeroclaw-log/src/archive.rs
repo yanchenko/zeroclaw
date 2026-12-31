@@ -44,7 +44,7 @@ struct Target {
     max_bytes: u64,
     counters: Arc<Counters>,
     completion: Arc<Completion>,
-    routes: AtomicUsize,
+    leases: AtomicUsize,
 }
 
 struct RouteState {
@@ -66,21 +66,15 @@ fn targets() -> &'static Mutex<Targets> {
     TARGETS.get_or_init(Mutex::default)
 }
 
-/// Own a diagnostic scope. Closing the lease retires the route immediately;
-/// a spawned child retaining an old span cannot append through it afterward.
-pub struct ArchiveRoute {
-    id: String,
-    state: Arc<RouteState>,
+/// Keep the shared private file writer alive across consecutive scopes.
+pub struct ArchiveWriter {
+    target: Arc<Target>,
+    closed: bool,
 }
 
-impl ArchiveRoute {
-    /// Open or share the exclusive writer of a private archive file. Callers
-    /// choose the path and projection; the logger knows no workflow semantics.
-    pub fn open(
-        path: &Path,
-        max_bytes: u64,
-        projector: impl Fn(&Value) -> Option<Value> + Send + Sync + 'static,
-    ) -> Result<Self> {
+impl ArchiveWriter {
+    /// Open or share the existing exclusive writer of a private archive file.
+    pub fn open(path: &Path, max_bytes: u64) -> Result<Self> {
         ensure!(
             max_bytes >= FOOTER_BYTES * 2,
             "archive byte limit too small"
@@ -122,14 +116,85 @@ impl ArchiveRoute {
                     max_bytes,
                     counters,
                     completion,
-                    routes: AtomicUsize::new(0),
+                    leases: AtomicUsize::new(0),
                 });
                 registry.insert(key, Arc::downgrade(&target));
                 target
             };
-            target.routes.fetch_add(1, Ordering::AcqRel);
+            target.leases.fetch_add(1, Ordering::AcqRel);
             target
         };
+        Ok(Self {
+            target,
+            closed: false,
+        })
+    }
+
+    /// Each scope gets its own projection and opaque route. Retiring it does
+    /// not close the writer while the enclosing run owns this lease.
+    pub fn route(
+        &self,
+        projector: impl Fn(&Value) -> Option<Value> + Send + Sync + 'static,
+    ) -> ArchiveRoute {
+        let target = Arc::clone(&self.target);
+        {
+            let _registry = targets().lock();
+            target.leases.fetch_add(1, Ordering::AcqRel);
+        }
+        ArchiveRoute::new(target, projector)
+    }
+
+    pub fn finish(mut self, terminal: bool) -> ArchiveDrain {
+        self.closed = true;
+        release_target(&self.target, terminal)
+    }
+}
+
+impl Drop for ArchiveWriter {
+    fn drop(&mut self) {
+        if !self.closed {
+            release_target(&self.target, false);
+        }
+    }
+}
+
+fn release_target(target: &Target, terminal: bool) -> ArchiveDrain {
+    if terminal {
+        target.counters.terminal.store(true, Ordering::Release);
+    }
+    let mut registry = targets().lock();
+    let last = target.leases.fetch_sub(1, Ordering::AcqRel) == 1;
+    if last {
+        registry.remove(&target.key);
+        target.tx.lock().take();
+    }
+    ArchiveDrain {
+        completion: Arc::clone(&target.completion),
+        last,
+    }
+}
+
+/// Own a diagnostic scope. Closing the lease retires the route immediately;
+/// a spawned child retaining an old span cannot append through it afterward.
+pub struct ArchiveRoute {
+    id: String,
+    state: Arc<RouteState>,
+}
+
+impl ArchiveRoute {
+    /// Convenience for a single scope that does not need a longer writer lease.
+    pub fn open(
+        path: &Path,
+        max_bytes: u64,
+        projector: impl Fn(&Value) -> Option<Value> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Ok(ArchiveWriter::open(path, max_bytes)?.route(projector))
+    }
+
+    fn new(
+        target: Arc<Target>,
+        projector: impl Fn(&Value) -> Option<Value> + Send + Sync + 'static,
+    ) -> Self {
         let id = uuid::Uuid::new_v4().to_string();
         let state = Arc::new(RouteState {
             target,
@@ -137,7 +202,7 @@ impl ArchiveRoute {
             active: Mutex::new(true),
         });
         routes().lock().insert(id.clone(), Arc::downgrade(&state));
-        Ok(Self { id, state })
+        Self { id, state }
     }
 
     /// Opaque route identity for the caller's existing tracing scope.
@@ -148,40 +213,30 @@ impl ArchiveRoute {
     /// Normal closure of a route; terminal is a caller observation only.
     /// The returned drain can be waited on outside the async runtime.
     pub fn finish(self, terminal: bool) -> ArchiveDrain {
-        let last = self.close(terminal, false);
-        ArchiveDrain {
+        self.close(terminal, false).unwrap_or_else(|| ArchiveDrain {
             completion: Arc::clone(&self.state.target.completion),
-            last,
-        }
+            last: false,
+        })
     }
 
-    fn close(&self, terminal: bool, interrupted: bool) -> bool {
+    fn close(&self, terminal: bool, interrupted: bool) -> Option<ArchiveDrain> {
         let mut active = self.state.active.lock();
         if !*active {
-            return false;
+            return None;
         }
         *active = false;
         routes().lock().remove(&self.id);
         let target = &self.state.target;
-        if terminal {
-            target.counters.terminal.store(true, Ordering::Release);
-        }
         if interrupted {
             target.counters.interrupted.fetch_add(1, Ordering::Relaxed);
         }
-        let mut registry = targets().lock();
-        let last = target.routes.fetch_sub(1, Ordering::AcqRel) == 1;
-        if last {
-            registry.remove(&target.key);
-            target.tx.lock().take();
-        }
-        last
+        Some(release_target(target, terminal))
     }
 }
 
 impl Drop for ArchiveRoute {
     fn drop(&mut self) {
-        self.close(false, true);
+        let _ = self.close(false, true);
     }
 }
 
