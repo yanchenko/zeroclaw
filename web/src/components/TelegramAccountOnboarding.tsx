@@ -378,14 +378,14 @@ export function TelegramAccountOnboarding() {
     transcriptRequest.current = controller;
     // Subtract both network and refresh time from the server's remaining
     // whole seconds. Never extend the original call retention in this view.
-    const started = Date.now();
+    const started = performance.now();
     void action(async () => parseTranscript(await apiFetch<unknown>(root + '/transcript', {
       cache: 'no-store', signal: controller.signal,
     })), undefined, result => {
       if (transcriptRequest.current !== controller || controller.signal.aborted ||
           transcriptScopeRef.current !== scope || transcriptScope(statusSnapshot.current) !== scope) return;
       transcriptRequest.current = null;
-      const remaining = started + result.expires_in_secs * 1000 - Date.now();
+      const remaining = started + result.expires_in_secs * 1000 - performance.now();
       const last = remaining > 0 ? result.last : null;
       setTranscriptDisplay({scope, enabled: result.enabled, last});
       if (last) transcriptTimer.current = window.setTimeout(clearTranscript, remaining);
