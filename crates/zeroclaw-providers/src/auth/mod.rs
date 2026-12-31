@@ -2609,6 +2609,8 @@ mod tests {
         );
         store("opaque-fixture-three".into(), None, None).await;
         assert!(auth.xai_voice_binding("xai:voice").await.unwrap().is_none());
+        store("malformed fixture token".into(), None, Some("api:access".into())).await;
+        assert!(auth.xai_voice_binding("xai:voice").await.unwrap().is_none());
     }
 
     use super::*;
