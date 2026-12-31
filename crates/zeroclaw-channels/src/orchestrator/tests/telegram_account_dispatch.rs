@@ -889,7 +889,8 @@ async fn telegram_account_dispatch_cancelled_visible_draft_cleans_only_current_c
         let msg = f.candidate(7, "synthetic request").await.unwrap();
         assert!(f.admit_inbound(&msg).await.unwrap());
         let receipt = IngressReceipt::new(f.channel.clone(), &msg);
-        let cancel = CancellationToken::new();
+        let generation = CancellationToken::new();
+        let cancel = generation.child_token();
         let delivery_id = msg.id.clone();
         let text = msg.content.clone();
         let running = process_channel_message_with_ingress(
@@ -900,6 +901,7 @@ async fn telegram_account_dispatch_cancelled_visible_draft_cleans_only_current_c
             text,
             None,
             Some(receipt),
+            Some(generation.clone()),
         );
         tokio::time::timeout(std::time::Duration::from_secs(8), async {
             tokio::join!(running, async {
@@ -916,6 +918,7 @@ async fn telegram_account_dispatch_cancelled_visible_draft_cleans_only_current_c
         })
         .await
         .unwrap();
+        assert!(!generation.is_cancelled());
         let actions = f.draft_actions.lock().unwrap().clone();
         assert_eq!(
             actions,
