@@ -1825,8 +1825,9 @@ mod tests {
             let result = tool.execute(args).await.unwrap();
             assert!(!result.success);
             let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-            assert!(
-                out["reason"].as_str().unwrap().contains("existing receipt"),
+            assert_eq!(
+                out["reason"].as_str().unwrap(),
+                crate::i18n::get_required_tool_string("tool-send-via-error-text-only-draft"),
                 "{out}"
             );
             assert!(routing.lock().unwrap().is_empty());
