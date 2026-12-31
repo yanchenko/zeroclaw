@@ -2273,6 +2273,138 @@ mod tests {
         channel.close().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn managed_saved_repair_rebinds_only_selected_voice_provider_after_confirmation() {
+        use zeroclaw_config::providers::GptLiveSpeechProviderConfig;
+        for old_selection in [None, Some(SpeechToSpeechProviderRef::new("gpt_live.old"))] {
+            let (_dir, mut initial) = fixture();
+            for alias in ["old", "new"] {
+                initial.providers.speech_to_speech.gpt_live.insert(
+                    alias.into(),
+                    GptLiveSpeechProviderConfig {
+                        auth_profile: Some(format!("openai-codex:{alias}")),
+                        model: Some(GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()),
+                        voice: Some("sol".into()),
+                    },
+                );
+            }
+            initial
+                .channels
+                .telegram_account
+                .get_mut("private")
+                .unwrap()
+                .voice_provider = old_selection.clone();
+            let (mut previous, _tx) = draft(&initial);
+            let mut old = previous.record.take().unwrap();
+            let vault = Vault::open(
+                config_dir(&initial).unwrap(),
+                &old.scope.state_directory,
+                &old.scope.alias,
+            )
+            .unwrap();
+            vault.remember(&mut old).unwrap();
+            if let Some(provider) = old_selection.clone() {
+                vault
+                    .remember_voice(
+                        &mut old,
+                        VoiceGrant {
+                            provider: Some(provider),
+                            profile: "openai-codex:old".into(),
+                            config_digest: [1; 32],
+                            account_binding: Some([2; 32]),
+                            nonce: String::new(),
+                        },
+                    )
+                    .unwrap();
+            }
+            let mut current = committed_config(&initial, &old.scope);
+            let selected = SpeechToSpeechProviderRef::new("gpt_live.new");
+            current
+                .channels
+                .telegram_account
+                .get_mut("private")
+                .unwrap()
+                .voice_provider = Some(selected.clone());
+            let setup = plan(&current, "private", "agent").unwrap();
+            let mut form = BeginEnrollment {
+                alias: "private".into(),
+                agent: "agent".into(),
+                operator: "other-operator".into(),
+                owner_username: "fixture_owner".into(),
+                api_id: old.scope.api_id,
+                api_hash: Zeroizing::new(String::new()),
+                existing_database_key: None,
+                trusted_library_digest: setup.preview.native_digest.clone(),
+                login_method: LoginMethod::Qr,
+            };
+            // Rebinding a provider is not permission to transfer the owner or operator.
+            assert!(saved_repair_record(&setup, &form, old.scope.enrollment()).is_err());
+            assert!(vault.remembered(&vault.read().unwrap()));
+            form.operator = "shared-operator".into();
+            let mut wrong = old.scope.enrollment();
+            wrong.owner_id += 1;
+            assert!(saved_repair_record(&setup, &form, wrong).is_err());
+            assert!(vault.remembered(&vault.read().unwrap()));
+            let saved = saved_repair_record(&setup, &form, old.scope.enrollment()).unwrap();
+            assert_eq!(saved.scope, old.scope);
+            let retired = vault.read().unwrap();
+            assert_eq!(retired.scope, old.scope);
+            assert!(!vault.remembered(&retired));
+            assert!(vault.remembered_voice(&retired).is_none());
+
+            // The actual discovery path creates an ungranted record from the
+            // verified enrollment and the exact selected setup plan.
+            let (mut discovered, _tx) = draft(&current);
+            let new_scope = discovered.record.as_ref().unwrap().scope.clone();
+            discovered.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
+                new_scope.enrollment(),
+            ));
+            let controller = WebAccountController::default();
+            {
+                let mut state = controller.0.lock().await;
+                state.phase = "confirm_owner";
+                state.native_claimed = true;
+                // An unrelated key is not permitted through this dedicated repair.
+                discovered.record.as_mut().unwrap().database_key[0] ^= 1;
+                state.draft = Some(discovered);
+            }
+            assert!(
+                controller
+                    .confirm(&current, "shared-operator", "setup-fixture", true)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(vault.read().unwrap().scope, old.scope);
+            {
+                let mut state = controller.0.lock().await;
+                state
+                    .draft
+                    .as_mut()
+                    .unwrap()
+                    .record
+                    .as_mut()
+                    .unwrap()
+                    .database_key[0] ^= 1;
+            }
+            let allow_chat = old_selection.is_none();
+            let confirmed = controller
+                .confirm(&current, "shared-operator", "setup-fixture", allow_chat)
+                .await
+                .unwrap();
+            assert_eq!(confirmed.voice_provider, Some(selected));
+            let mut only_provider = old.scope.clone();
+            only_provider.voice_provider = confirmed.voice_provider.clone();
+            assert_eq!(confirmed, only_provider);
+            let persisted = vault.read().unwrap();
+            assert_eq!(persisted.scope, confirmed);
+            assert_eq!(persisted.api_hash, old.api_hash);
+            assert_eq!(persisted.database_key, old.database_key);
+            assert_eq!(vault.remembered(&persisted), allow_chat);
+            assert!(persisted.voice_grant.is_none());
+            assert!(vault.remembered_voice(&persisted).is_none());
+        }
+    }
+
     fn fixture() -> (tempfile::TempDir, Config) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
