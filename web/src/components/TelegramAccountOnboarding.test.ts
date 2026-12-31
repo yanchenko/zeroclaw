@@ -675,8 +675,16 @@ test('last-call summary is one explicit bounded attempt and stale responses stay
     generation++;attempted=false;failed=false;
     await act(async()=>{intervalCallback?.();await flush();});
     await click('View last call transcript');
+    const staleView=button('View last call transcript')!.props.onClick;
+    const staleEnable=button('Enable transcript for next call')!.props.onClick;
+    const previousReads=reads;
     await act(async()=>{button('Generate summary')!.props.onClick();await flush();});
     assert.equal(writes,4);
+    assert.equal(button('View last call transcript')!.props.disabled,true);
+    assert.equal(button('Enable transcript for next call')!.props.disabled,true);
+    await act(async()=>{staleView();staleEnable();await flush();});
+    assert.equal(reads,previousReads,'pending summary cannot be aborted by a redundant read');
+    assert.equal(summarySignal?.aborted,false,'redundant controls do not abort model request');
     assert.ok(button('Disable and clear transcript'),'pending model request must not block revocation');
     await click('Disable and clear transcript');
     assert.equal(cleared,1);
