@@ -773,6 +773,13 @@ impl Channel for PacedChannel {
         self.inner.supports_native_polls()
     }
 
+    async fn native_poll_readiness(
+        &self,
+        recipient: &str,
+    ) -> Option<zeroclaw_api::channel::ConversationCapabilityReadiness> {
+        self.inner.native_poll_readiness(recipient).await
+    }
+
     async fn send_poll(&self, poll: &PollRequest) -> Result<()> {
         if !self.inner.supports_native_polls() {
             return self.inner.send_poll(poll).await;
@@ -1159,6 +1166,20 @@ mod tests {
         }
         fn supports_native_polls(&self) -> bool {
             true
+        }
+        async fn native_poll_readiness(
+            &self,
+            recipient: &str,
+        ) -> Option<zeroclaw_api::channel::ConversationCapabilityReadiness> {
+            use zeroclaw_api::channel::ConversationCapabilityReadiness::{
+                Available, Blocked, Unknown,
+            };
+            match recipient {
+                "15550001111" => Some(Available),
+                "blocked" => Some(Blocked),
+                "unknown" => Some(Unknown),
+                _ => None,
+            }
         }
         async fn send_poll(&self, poll: &zeroclaw_api::channel::PollRequest) -> Result<()> {
             assert_eq!(poll.question, "Which tasting slot?");
@@ -1983,6 +2004,15 @@ mod tests {
             },
         );
 
+        use zeroclaw_api::channel::ConversationCapabilityReadiness::{Available, Blocked, Unknown};
+        for (recipient, expected) in [
+            ("15550001111", Some(Available)),
+            ("blocked", Some(Blocked)),
+            ("unknown", Some(Unknown)),
+            ("legacy", None),
+        ] {
+            assert_eq!(paced.native_poll_readiness(recipient).await, expected);
+        }
         assert!(paced.supports_native_polls());
         paced
             .send_poll(&zeroclaw_api::channel::PollRequest::new(

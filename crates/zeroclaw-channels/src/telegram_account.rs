@@ -3698,7 +3698,7 @@ impl TelegramAccountChannel {
         let cancellation = cancel.clone();
         let (captured, revision, deadline, lifetime) = self
             .worker
-            .call(move |s| {
+            .call_before_native_handoff(move |s| {
                 s.expire(Instant::now());
                 ensure!(
                     !cancellation
@@ -3904,6 +3904,30 @@ impl Channel for TelegramAccountChannel {
     }
     fn requires_individual_ingress(&self) -> bool {
         true
+    }
+
+    /// TDLib permits native polls in private chats only with bots or Saved
+    /// Messages; this adapter verifies a distinct ordinary private human.
+    async fn native_poll_readiness(
+        &self,
+        recipient: &str,
+    ) -> Option<ConversationCapabilityReadiness> {
+        use ConversationCapabilityReadiness::{Blocked, Unknown};
+        if recipient != self.owner_chat_id.to_string() {
+            return Some(Blocked);
+        }
+        Some(
+            self.worker
+                .call_before_native_handoff(|state| {
+                    Ok(if state.gate.capture().is_ok() {
+                        Blocked
+                    } else {
+                        Unknown
+                    })
+                })
+                .await
+                .unwrap_or(Unknown),
+        )
     }
     fn uses_cancel_token(&self) -> bool {
         true
@@ -4713,11 +4737,24 @@ mod tests {
         async_mpsc::Receiver<OutboundText>,
         NativeIdentityEpoch,
     ) {
-        let (channel, outbound) = TelegramAccountChannel::open_with_media_ingress(
+        enrolled_with_options_and_tts(db, options, None).await
+    }
+
+    async fn enrolled_with_options_and_tts(
+        db: PathBuf,
+        options: AccountChannelOptions,
+        voice_tts: Option<Arc<TtsManager>>,
+    ) -> (
+        Arc<TelegramAccountChannel>,
+        async_mpsc::Receiver<OutboundText>,
+        NativeIdentityEpoch,
+    ) {
+        let (channel, outbound) = TelegramAccountChannel::open_with_options(
             "private".into(),
             ENROLLMENT,
             db,
             options,
+            voice_tts,
         )
         .await
         .unwrap();
@@ -5258,6 +5295,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordinary_account_poll_readiness_is_exact_known_block_or_unknown() {
+        use zeroclaw_api::channel::{
+            ConversationCapabilityReadiness::{Blocked, Unknown},
+            PollRequest,
+        };
+        let dir = private_test_dir();
+        let (channel, mut outbound, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        assert_eq!(channel.native_poll_readiness("42").await, Some(Blocked));
+        assert_eq!(channel.native_poll_readiness("99").await, Some(Blocked));
+        assert!(
+            channel
+                .send_poll(&PollRequest::new(
+                    "42",
+                    "Question?",
+                    vec!["A".into(), "B".into()]
+                ))
+                .await
+                .is_err()
+        );
+        assert!(outbound.try_recv().is_err());
+        // A read-only readiness probe must fail Unknown without sealing
+        // the native actor when it cannot acquire the serialized state.
+        let release = park_worker_for_timeout(&channel).await;
+        let readiness = channel.native_poll_readiness("42").await;
+        release.send(()).unwrap();
+        assert_eq!(readiness, Some(Unknown));
+        assert!(!channel.native_transport_is_sealed());
+        assert_eq!(channel.native_poll_readiness("42").await, Some(Blocked));
+        assert!(outbound.try_recv().is_err());
+        // Revoked Chat is still known ineligible; stale native identity is
+        // different evidence. No other recipient becomes available.
+        channel.revoke_native_chat_consent().await.unwrap();
+        assert_eq!(channel.native_poll_readiness("42").await, Some(Blocked));
+        channel.invalidate_identity().await.unwrap();
+        assert_eq!(channel.native_poll_readiness("42").await, Some(Unknown));
+        assert_eq!(channel.native_poll_readiness("99").await, Some(Blocked));
+        assert!(outbound.try_recv().is_err());
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn account_oversized_typed_update_refused_before_actor_queue() {
         let dir = private_test_dir();
         let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
@@ -5765,6 +5843,69 @@ mod tests {
         // Serialized actor barrier: the timed out command could not have
         // enqueued its native offer after being released.
         channel.prepare_native_chat_consent().await.unwrap();
+        assert!(matches!(
+            outbound.try_recv(),
+            Err(async_mpsc::error::TryRecvError::Empty)
+        ));
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_unstarted_voice_preparation_timeout_never_synthesizes_or_seals() {
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, OpenAITtsProviderConfig, TtsProviderConfig,
+        };
+        let server = wiremock::MockServer::start().await;
+        let mut config = Config::default();
+        config.tts.enabled = true;
+        config.agents.insert(
+            "agent".into(),
+            AliasedAgentConfig {
+                tts_provider: "openai.fixture".into(),
+                ..Default::default()
+            },
+        );
+        config.providers.tts.openai.insert(
+            "fixture".into(),
+            OpenAITtsProviderConfig {
+                base: TtsProviderConfig {
+                    api_key: Some("fixture-key".into()),
+                    model: Some("fixture-model".into()),
+                    uri: Some(format!("{}/v1/audio/speech", server.uri())),
+                    response_format: Some("opus".into()),
+                    ..Default::default()
+                },
+            },
+        );
+        let manager = configured_voice_tts(&config, "agent", true).unwrap();
+        let dir = private_test_dir();
+        let (channel, mut outbound, epoch) = enrolled_with_options_and_tts(
+            dir.path().join("receipts.sqlite"),
+            AccountChannelOptions {
+                outbound_voice_notes: true,
+                ..Default::default()
+            },
+            Some(manager),
+        )
+        .await;
+        let (msg, listener) = bound_text(&channel, epoch).await;
+        channel
+            .update_native_voice_permissions(epoch, Some(true), Some(false))
+            .await
+            .unwrap();
+        let response = SendMessage::reply_to(
+            &msg,
+            "This verified owner reply is long enough for the configured speech provider.",
+        )
+        .force_voice();
+        let release = park_worker_for_timeout(&channel).await;
+        let result = channel.send_final(&response).await;
+        release.send(()).unwrap();
+        assert!(result.is_err());
+        assert!(!channel.native_transport_is_sealed());
+        channel.prepare_native_chat_consent().await.unwrap();
+        assert!(server.received_requests().await.unwrap().is_empty());
         assert!(matches!(
             outbound.try_recv(),
             Err(async_mpsc::error::TryRecvError::Empty)

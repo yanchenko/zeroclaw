@@ -571,7 +571,8 @@ async fn execute_one_tool_with_provenance(
     let context = ToolExecutionContext::new(cancellation_token.cloned())
         .with_agent_alias(meta.agent_alias)
         .with_native_file_read(native_file_read)
-        .with_interactive_authorization(dispatch.interactive_authorization);
+        .with_interactive_authorization(dispatch.interactive_authorization)
+        .with_telegram_poll_origin(zeroclaw_api::tool::current_telegram_poll_origin());
     let parent_events = event_tx.map(|tx| ParentTurnEvents {
         tx: tx.clone(),
         parent_tool_call_id: event_call_id.clone(),
