@@ -2909,7 +2909,7 @@ impl TelegramAccountChannel {
     }
     async fn prepare_native_consent(&self, voice: bool) -> Result<NativeConsentTicket> {
         self.worker
-            .call(move |s| {
+            .call_before_native_handoff(move |s| {
                 s.gate
                     .capture()
                     .map(|authority| NativeConsentTicket {
@@ -2921,6 +2921,27 @@ impl TelegramAccountChannel {
             })
             .await
     }
+    /// Read-only validation of a presented Voice decision. The web owner
+    /// consumes its one-use local nonce; this neither grants nor changes consent.
+    pub async fn native_voice_consent_ticket_current(
+        &self,
+        ticket: &NativeConsentTicket,
+    ) -> Result<()> {
+        let (authority, revision, voice) =
+            (ticket.authority, ticket.decision_revision, ticket.voice);
+        self.worker
+            .call_before_native_handoff(move |s| {
+                ensure!(
+                    voice
+                        && s.gate.capture().is_ok_and(|current| current == authority)
+                        && s.native_consent_revision == revision,
+                    "account native consent ticket stale"
+                );
+                Ok(())
+            })
+            .await
+    }
+
     /// Atomically compare the ticket and grant Chat only. A canceled
     /// authority-changing command must fail closed, a definite stale ticket
     /// must not revoke an unrelated current identity.
@@ -5191,7 +5212,7 @@ mod tests {
         (receipt, update)
     }
 
-    async fn bound_text(
+    async fn admitted_text(
         channel: &Arc<TelegramAccountChannel>,
         epoch: NativeIdentityEpoch,
     ) -> (ChannelMessage, tokio::task::JoinHandle<Result<()>>) {
@@ -5208,6 +5229,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(channel.admit_inbound(&msg).await.unwrap());
+        (msg, listener)
+    }
+
+    async fn bound_text(
+        channel: &Arc<TelegramAccountChannel>,
+        epoch: NativeIdentityEpoch,
+    ) -> (ChannelMessage, tokio::task::JoinHandle<Result<()>>) {
+        let (msg, listener) = admitted_text(channel, epoch).await;
         let projection = ChannelMessage {
             content: String::new(),
             platform_sender_id: None,
@@ -6404,6 +6433,39 @@ mod tests {
         assert!(offers.try_recv().is_err());
         assert!(outbound.try_recv().is_err());
         channel.stop_native_call(lease.authority()).await.unwrap();
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn passive_voice_consent_presentation_timeout_preserves_admitted_chat() {
+        let dir = private_test_dir();
+        let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let (msg, listener) = admitted_text(&channel, epoch).await;
+        assert!(channel.inbound_authority_current(&msg).await.unwrap());
+        let presentation = channel.prepare_native_voice_consent().await.unwrap();
+        // Dashboard status prepares and validates read-only presentations.
+        // A genuine occupied actor must not seal its unrelated Chat transport.
+        let release = park_worker_for_timeout(&channel).await;
+        let (prepared, checked) = tokio::join!(
+            channel.prepare_native_voice_consent(),
+            channel.native_voice_consent_ticket_current(&presentation),
+        );
+        release.send(()).unwrap();
+        assert!(prepared.is_err());
+        assert!(checked.is_err());
+        assert!(!channel.native_transport_is_sealed());
+        assert!(channel.inbound_authority_current(&msg).await.unwrap());
+        channel
+            .native_voice_consent_ticket_current(&presentation)
+            .await
+            .unwrap();
+        channel
+            .inbound_runtime_bound(&msg, "agent", "history")
+            .await
+            .unwrap();
+        assert!(!channel.inbound_authority_current(&msg).await.unwrap());
+        channel.inbound_returned(&msg).await.unwrap();
         channel.close().await.unwrap();
         listener.await.unwrap().unwrap();
     }

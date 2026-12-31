@@ -540,6 +540,18 @@ impl Drop for TgCallsEngine {
     }
 }
 
+/// A trusted per-call authorization check executed inside the broker's
+/// cancellable provider-connect future, before any external request.
+pub(super) type ProviderAuthorization = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub(super) fn programmatic_provider_authorization() -> ProviderAuthorization {
+    std::sync::Arc::new(|| Box::pin(async { Ok(()) }))
+}
+
 /// Explicit Gemini-only connector. The trusted registration has already
 /// resolved the named provider; the maker creates a fresh single-connection
 /// client config for each accepted native generation, never a fallback.
@@ -547,6 +559,7 @@ pub(super) fn registered_gemini_voice<M>(
     route: NativeVoiceRoute,
     runtime: tokio::runtime::Handle,
     mut make_config: M,
+    authorize: ProviderAuthorization,
 ) -> VoiceEngineFactory
 where
     M: FnMut() -> Result<zeroclaw_gemini_live::session::ClientConfig> + Send + 'static,
@@ -581,6 +594,7 @@ where
             );
             let config = make_config()?;
             let broker = route.broker().clone();
+            let authorize = authorize.clone();
             ensure!(
                 Instant::now() < lease.deadline()
                     && route.is_ready()
@@ -592,7 +606,18 @@ where
                 let _enter = runtime.enter();
                 let _task = ::zeroclaw_spawn::spawn!(async move {
                     let _ = broker
-                        .run_registered_media_session(media, move || Session::connect_once(config))
+                        .run_registered_media_session(media, move || async move {
+                            authorize()
+                                .await
+                                .map_err(|_| zeroclaw_gemini_live::session::SessionError::Closed)?;
+                            if zeroclaw_config::schema::websocket_requires_proxy(
+                                "channel.speech_to_speech",
+                                "wss://generativelanguage.googleapis.com/",
+                            ) {
+                                return Err(zeroclaw_gemini_live::session::SessionError::Closed);
+                            }
+                            Session::connect_once(config).await
+                        })
                         .await;
                 });
             }
@@ -610,9 +635,11 @@ pub(super) fn registered_grok_voice(
     auth: zeroclaw_providers::auth::AuthService,
     profile: String,
     instructions: String,
+    authorize: ProviderAuthorization,
+    expected_binding: Option<[u8; 32]>,
 ) -> VoiceEngineFactory {
     use zeroclaw_channels::speech_to_speech::grok_subscription_ws::{
-        direct_subscription_available, run_registered_subscription,
+        GrokSubscriptionAccess, direct_subscription_available, run_registered_subscription_checked,
     };
     let readiness = route.clone();
     let preparation = route.clone();
@@ -640,6 +667,7 @@ pub(super) fn registered_grok_voice(
             let auth = auth.clone();
             let profile = profile.clone();
             let instructions = instructions.clone();
+            let authorize = authorize.clone();
             ensure!(
                 Instant::now() < lease.deadline()
                     && route.is_ready()
@@ -650,11 +678,15 @@ pub(super) fn registered_grok_voice(
             {
                 let _enter = runtime.enter();
                 let _task = ::zeroclaw_spawn::spawn!(async move {
-                    let _ = run_registered_subscription(
+                    let _ = run_registered_subscription_checked(
                         &broker,
                         media,
-                        &auth,
-                        &profile,
+                        GrokSubscriptionAccess {
+                            auth: &auth,
+                            profile: &profile,
+                            expected_binding,
+                            authorize: move || authorize(),
+                        },
                         generation,
                         &instructions,
                         deadline,

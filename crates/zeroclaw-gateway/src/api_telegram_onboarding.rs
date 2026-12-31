@@ -413,6 +413,12 @@ async fn consent(
 #[serde(deny_unknown_fields)]
 struct VoiceConsent {
     allow_voice: bool,
+    #[serde(default)]
+    provider: Option<zeroclaw_config::providers::SpeechToSpeechProviderRef>,
+    #[serde(default)]
+    voice_confirmation: Option<String>,
+    #[serde(default)]
+    confirm_provider: bool,
 }
 async fn voice_consent(
     State(state): State<AppState>,
@@ -422,9 +428,16 @@ async fn voice_consent(
     principal: RequestPrincipal,
     Json(form): Json<VoiceConsent>,
 ) -> HttpResult<Response> {
-    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
     controller
-        .set_voice(&guard.current_config(), &id, form.allow_voice)
+        .set_voice_for_provider(
+            &state.config,
+            &id,
+            form.allow_voice,
+            form.provider.as_ref(),
+            form.voice_confirmation.as_deref(),
+            form.confirm_provider,
+        )
         .await
         .map_err(unavailable)?;
     Ok(no_store(StatusCode::NO_CONTENT))
