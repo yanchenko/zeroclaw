@@ -10419,7 +10419,7 @@ impl ::zeroclaw_api::attribution::Attributable for TelegramChannel {
 }
 
 impl TelegramChannel {
-    async fn send_typing_once(&self, recipient: &str) -> reqwest::Result<()> {
+    async fn send_typing(&self, recipient: &str) -> reqwest::Result<()> {
         let _ = self
             .http_client()
             .post(self.api_url("sendChatAction"))
@@ -10448,7 +10448,7 @@ impl TelegramChannel {
 
             // Send one typing indicator for the logical inbound message. A media
             // group reaches this helper only after all members are materialized.
-            if let Err(error) = self.send_typing_once(&msg.reply_target).await {
+            if let Err(error) = self.send_typing(&msg.reply_target).await {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -12163,7 +12163,7 @@ Ensure only one `zeroclaw` process is using this bot token."
     }
 
     async fn start_typing(&self, recipient: &str) -> anyhow::Result<()> {
-        self.send_typing_once(recipient).await?;
+        self.send_typing(recipient).await?;
         Ok(())
     }
 
