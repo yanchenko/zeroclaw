@@ -4,11 +4,14 @@
 //! Wire shapes follow openai/codex public source:
 //! codex-rs/codex-api/src/endpoint/realtime_websocket/{protocol,methods}_frameless_bidi.rs.
 
-use super::{CaptureAdmission, PeerEvent, SubscriptionPeer};
+use super::{PeerEvent, SubscriptionPeer};
 use crate::speech_to_speech::{
     SpeechToSpeechChannel,
     media::AdmittedCallMedia,
-    owned_provider::{CaptureWriteOutcome, OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession},
+    owned_provider::{
+        CapturePacket, CaptureWaiter, CaptureWriteOutcome, OwnedVoiceControl, OwnedVoiceEvent,
+        OwnedVoiceSession,
+    },
     voice_wire_json::parse_unique,
 };
 use anyhow::{Result, ensure};
@@ -274,10 +277,6 @@ fn checked_id(value: &Value) -> Result<&str> {
         .ok_or_else(|| anyhow::Error::msg("invalid voice identity"))
 }
 
-struct CapturePacket {
-    frame: [i16; 320],
-    admission: CaptureAdmission,
-}
 enum Payload {
     Audio(Arc<CapturePacket>),
     Reply { delegation: String, text: String },
@@ -293,41 +292,14 @@ struct Control {
     stop: CancellationToken,
 }
 
-// A cancelled waiter before its deadline still closes this generation. At
-// the exact original deadline it can release the session only if the actual
-// writer has not claimed the packet. Dropped state can never be reclaimed.
-struct CaptureWaiter {
-    packet: Arc<CapturePacket>,
-    stop: CancellationToken,
-    deadline: Instant,
-    armed: bool,
-}
-impl Drop for CaptureWaiter {
-    fn drop(&mut self) {
-        if self.armed
-            && !(Instant::now() >= self.deadline && self.packet.admission.drop_before_write())
-        {
-            self.stop.cancel();
-        }
-    }
-}
-
 impl Control {
     async fn capture(&self, frame: [i16; 320], deadline: Instant) -> Result<CaptureWriteOutcome> {
         ensure!(!self.stop.is_cancelled(), "voice generation revoked");
         if Instant::now() >= deadline {
             return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
         }
-        let packet = Arc::new(CapturePacket {
-            frame,
-            admission: CaptureAdmission::default(),
-        });
-        let mut guard = CaptureWaiter {
-            packet: packet.clone(),
-            stop: self.stop.clone(),
-            deadline,
-            armed: true,
-        };
+        let packet = Arc::new(CapturePacket::new(frame));
+        let mut guard = CaptureWaiter::new(packet.clone(), self.stop.clone(), deadline);
         let (written, receipt) = oneshot::channel();
         self.commands
             .try_send(Command {
@@ -343,7 +315,7 @@ impl Control {
             received = tokio::time::timeout_at(deadline.into(), receipt) => match received {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(anyhow::Error::msg("voice driver ended")),
-                Err(_) if packet.admission.drop_before_write() => {
+                Err(_) if packet.admission.expire_unwritten() => {
                     Ok(CaptureWriteOutcome::DroppedBeforeWrite)
                 }
                 Err(_) => {
@@ -353,7 +325,7 @@ impl Control {
             }
         };
         if result.is_ok() {
-            guard.armed = false;
+            guard.disarm();
         }
         result
     }
@@ -568,8 +540,8 @@ async fn drive(
                     Payload::Reply { .. } => None,
                 };
                 if let Some(packet) = &packet
-                    && (Instant::now() >= command.deadline || packet.admission.is_dropped())
-                    && packet.admission.drop_before_write()
+                    && (Instant::now() >= command.deadline || packet.admission.is_expired())
+                    && packet.admission.expire_unwritten()
                 {
                     let _ = command.written.send(Ok(CaptureWriteOutcome::DroppedBeforeWrite));
                     continue;
@@ -596,7 +568,7 @@ async fn drive(
                         }
                     }) => match result {
                         Ok(result) => result,
-                        Err(_) if packet.as_ref().is_some_and(|p| p.admission.drop_before_write()) => {
+                        Err(_) if packet.as_ref().is_some_and(|p| p.admission.expire_unwritten()) => {
                             Ok(CaptureWriteOutcome::DroppedBeforeWrite)
                         }
                         Err(_) => {
@@ -676,7 +648,7 @@ mod tests {
             assert!(packet.admission.claim());
             stop.cancelled().await;
             assert!(cmd.written.is_closed());
-            assert!(!packet.admission.drop_before_write());
+            assert!(!packet.admission.expire_unwritten());
         };
         let (result, ()) = tokio::join!(send, claim_and_stall);
         assert!(result.is_err());
