@@ -14,6 +14,7 @@ use super::{
 use anyhow::{Result, ensure};
 use std::{
     collections::BTreeSet,
+    future::Future,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -24,7 +25,11 @@ use tdlib_native::{
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply},
 };
-use tokio::{runtime::Handle, sync::mpsc};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 use zeroclaw_channels::telegram_account::{
     AccountEnrollment, IdentityTicket, NativeIdentityEpoch, OutboundText, SelectiveTextReceipt,
     SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
@@ -182,6 +187,75 @@ impl NativeSend {
     }
 }
 
+// One owner-scoped task can prepare or complete the exact outbound command.
+// Its result is polled without waiting on the dedicated native media thread.
+struct OwnerTask<T> {
+    result: oneshot::Receiver<T>,
+    task: Option<JoinHandle<()>>,
+}
+impl<T: Send + 'static> OwnerTask<T> {
+    fn spawn(runtime: &Handle, work: impl Future<Output = T> + Send + 'static) -> Self {
+        let (tx, result) = oneshot::channel();
+        let _enter = runtime.enter();
+        let task = ::zeroclaw_spawn::spawn!(level = DEBUG, async move {
+            let _ = tx.send(work.await);
+        });
+        Self {
+            result,
+            task: Some(task),
+        }
+    }
+
+    fn try_take(&mut self) -> Result<Option<T>> {
+        match self.result.try_recv() {
+            Ok(result) => {
+                drop(self.task.take());
+                Ok(Some(result))
+            }
+            Err(oneshot::error::TryRecvError::Empty) => Ok(None),
+            Err(oneshot::error::TryRecvError::Closed) => {
+                anyhow::bail!("native account outbound task ended without result")
+            }
+        }
+    }
+}
+impl<T> Drop for OwnerTask<T> {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+enum SendPhase {
+    Preparing {
+        epoch: NativeIdentityEpoch,
+        task: OwnerTask<Result<Option<PreparedSend>>>,
+    },
+    Native(Box<NativeSend>),
+    Completing(OwnerTask<Result<SubmissionOutcome>>),
+}
+
+pub(super) async fn prepare_send(
+    channel: Arc<TelegramAccountChannel>,
+    enrolled: AccountEnrollment,
+    epoch: NativeIdentityEpoch,
+    offer: OutboundText,
+    sending_id: i32,
+) -> Result<Option<PreparedSend>> {
+    let Ok(claim) = channel.claim_outbound_for(epoch, offer).await else {
+        return Ok(None);
+    };
+    let submission = PreparedSend::new(enrolled, claim, sending_id)?;
+    if submission.authorize_handoff(&channel, epoch).await.is_err() {
+        // No native handoff has occurred: retire the exact command, never
+        // retry or mistake actor authorization for an external offer.
+        submission.complete_native(&channel, epoch).await?;
+        return Ok(None);
+    }
+    Ok(Some(submission))
+}
+
 enum Decision {
     Noop,
     Closed,
@@ -219,7 +293,7 @@ pub(super) struct NativeOwner {
     verified: Option<NativeIdentityEpoch>,
     closed: bool,
     outbound: mpsc::Receiver<OutboundText>,
-    send: Option<NativeSend>,
+    send: Option<SendPhase>,
     next_sending_id: i32,
     retired_temp: BTreeSet<i64>,
     voice: Option<VoiceTransport>,
@@ -341,11 +415,11 @@ impl NativeOwner {
         Ok(())
     }
 
-    fn finish_send(&mut self, unknown: bool) -> Result<SubmissionOutcome> {
-        let mut send = self
-            .send
-            .take()
-            .ok_or_else(|| anyhow::Error::msg("native send absent"))?;
+    fn retire_send(
+        &mut self,
+        mut send: NativeSend,
+        unknown: bool,
+    ) -> (PreparedSend, NativeIdentityEpoch) {
         if let Some(pending) = send.pending.take() {
             self.native.retire(pending);
         }
@@ -357,16 +431,65 @@ impl NativeOwner {
         if unknown {
             send.submission.unknown();
         }
-        let verdict = self
-            .runtime
-            .block_on(send.submission.complete_native(&self.channel, send.epoch));
+        (send.submission, send.epoch)
+    }
+
+    fn begin_completion(&mut self, send: NativeSend, unknown: bool) {
+        let (submission, epoch) = self.retire_send(send, unknown);
+        let channel = self.channel.clone();
+        self.send = Some(SendPhase::Completing(OwnerTask::spawn(
+            &self.runtime,
+            async move { submission.complete_native(&channel, epoch).await },
+        )));
+    }
+
+    fn poll_completion(&mut self) -> Result<Option<PollOutcome>> {
+        let Some(SendPhase::Completing(task)) = self.send.as_mut() else {
+            return Ok(None);
+        };
+        let verdict = match task.try_take() {
+            Ok(None) => return Ok(None),
+            Ok(Some(verdict)) => verdict,
+            Err(error) => Err(error),
+        };
+        self.send = None;
         if !matches!(
             &verdict,
             Ok(SubmissionOutcome::Delivered | SubmissionOutcome::Rejected)
         ) {
             self.channel.seal_native_transport();
         }
-        verdict
+        verdict.map(|outcome| Some(PollOutcome::SendFinished(outcome)))
+    }
+
+    fn retire_send_on_shutdown(&mut self) {
+        match self.send.take() {
+            Some(SendPhase::Native(send)) => {
+                let (submission, epoch) = self.retire_send(*send, true);
+                let verdict = self
+                    .runtime
+                    .block_on(submission.complete_native(&self.channel, epoch));
+                if !matches!(
+                    verdict,
+                    Ok(SubmissionOutcome::Delivered | SubmissionOutcome::Rejected)
+                ) {
+                    self.channel.seal_native_transport();
+                }
+            }
+            Some(SendPhase::Completing(mut task)) => {
+                // An actual physical completion that is not confirmed must
+                // never leave the lost native owner usable or retryable.
+                if !matches!(
+                    task.try_take(),
+                    Ok(Some(Ok(
+                        SubmissionOutcome::Delivered | SubmissionOutcome::Rejected
+                    )))
+                ) {
+                    self.channel.seal_native_transport();
+                }
+            }
+            Some(SendPhase::Preparing { .. }) | None => {}
+        }
     }
 
     fn lose_authority(&mut self) -> Result<()> {
@@ -380,9 +503,7 @@ impl NativeOwner {
         if let Some(batch) = self.verification.take() {
             batch.retire(&mut self.native);
         }
-        if self.send.is_some() {
-            let _ = self.finish_send(true);
-        }
+        self.retire_send_on_shutdown();
         let voice_result = if let Some(voice) = self.voice.as_mut() {
             voice.stop(&mut self.native, &self.channel, &self.runtime, self.closed)
         } else {
@@ -391,9 +512,50 @@ impl NativeOwner {
         result.and(voice_result)
     }
 
-    fn start_next_send(&mut self) -> Result<Option<PollOutcome>> {
-        if self.send.is_some() || self.closed {
+    fn progress_send_on_idle(&mut self) -> Result<Option<PollOutcome>> {
+        if self.closed {
             return Ok(None);
+        }
+        if let Some(outcome) = self.poll_completion()? {
+            return Ok(Some(outcome));
+        }
+        match self.send.take() {
+            Some(SendPhase::Preparing { epoch, mut task }) => {
+                let Some(prepared) = task.try_take()? else {
+                    self.send = Some(SendPhase::Preparing { epoch, task });
+                    return Ok(Some(PollOutcome::Progress));
+                };
+                let Some(mut submission) = prepared? else {
+                    return Ok(Some(PollOutcome::Progress));
+                };
+                let request = submission
+                    .take_request()
+                    .ok_or_else(|| anyhow::Error::msg("native send request absent"))?;
+                let mut send = NativeSend {
+                    pending: None,
+                    submission,
+                    epoch,
+                };
+                // This still runs only after a genuine idle receive. The
+                // actor proof cannot bypass an already queued revocation.
+                if send.submission.begin_native_handoff().is_err() {
+                    self.begin_completion(send, true);
+                    return Ok(Some(PollOutcome::Progress));
+                }
+                match self.native.send(self.client, &request) {
+                    Ok(pending) => {
+                        send.pending = Some(pending);
+                        self.send = Some(SendPhase::Native(Box::new(send)));
+                    }
+                    Err(_) => self.begin_completion(send, true),
+                }
+                return Ok(Some(PollOutcome::Progress));
+            }
+            Some(phase) => {
+                self.send = Some(phase);
+                return Ok(None);
+            }
+            None => {}
         }
         ensure!(
             !self.channel.native_transport_is_sealed(),
@@ -413,45 +575,22 @@ impl NativeOwner {
                 anyhow::bail!("native account outbound closed")
             }
         };
-        let Ok(claim) = self
-            .runtime
-            .block_on(self.channel.claim_outbound_for(epoch, offer))
-        else {
-            return Ok(None);
-        };
         self.next_sending_id = self
             .next_sending_id
             .checked_add(1)
             .ok_or_else(|| anyhow::Error::msg("native sending ID exhausted"))?;
-        let mut submission = PreparedSend::new(self.enrolled, claim, self.next_sending_id)?;
-        let request = submission
-            .take_request()
-            .ok_or_else(|| anyhow::Error::msg("native send request absent"))?;
-        // Store the exact claim before checking FFI handoff. If the check
-        // fails or the FFI call is ambiguous, retire with Unknown, never retry.
-        self.send = Some(NativeSend {
-            pending: None,
-            submission,
-            epoch,
-        });
-        let send = self
-            .send
-            .as_mut()
-            .ok_or_else(|| anyhow::Error::msg("native send absent"))?;
-        if self
-            .runtime
-            .block_on(send.submission.authorize_handoff(&self.channel, epoch))
-            .is_err()
-        {
-            return Ok(Some(PollOutcome::SendFinished(self.finish_send(true)?)));
-        }
-        match self.native.send(self.client, &request) {
-            Ok(pending) => {
-                send.pending = Some(pending);
-                Ok(Some(PollOutcome::Progress))
-            }
-            Err(_) => Ok(Some(PollOutcome::SendFinished(self.finish_send(true)?))),
-        }
+        let task = OwnerTask::spawn(
+            &self.runtime,
+            prepare_send(
+                self.channel.clone(),
+                self.enrolled,
+                epoch,
+                offer,
+                self.next_sending_id,
+            ),
+        );
+        self.send = Some(SendPhase::Preparing { epoch, task });
+        Ok(Some(PollOutcome::Progress))
     }
 
     fn on_idle(&mut self) -> Result<Option<PollOutcome>> {
@@ -464,11 +603,15 @@ impl NativeOwner {
                 &self.runtime,
                 true,
             )?;
-            if voice.occupied() {
-                return Ok(Some(PollOutcome::Progress));
-            }
         }
-        self.start_next_send()
+        if let Some(outcome) = self.progress_send_on_idle()? {
+            return Ok(Some(outcome));
+        }
+        Ok(self
+            .voice
+            .as_ref()
+            .is_some_and(VoiceTransport::occupied)
+            .then_some(PollOutcome::Progress))
     }
     fn progress_active_voice(&mut self) -> Result<()> {
         if let Some(voice) = self.voice.as_mut()
@@ -501,12 +644,12 @@ impl NativeOwner {
         if let Some(voice) = self.voice.as_mut() {
             voice.check_lifecycle(&mut self.native, &self.channel, &self.runtime)?;
         }
-        if self
-            .send
-            .as_ref()
-            .is_some_and(|send| send.submission.cancelled_or_expired())
+        if matches!(&self.send, Some(SendPhase::Native(send)) if send.submission.cancelled_or_expired())
         {
-            return Ok(PollOutcome::SendFinished(self.finish_send(true)?));
+            let Some(SendPhase::Native(send)) = self.send.take() else {
+                anyhow::bail!("native send absent");
+            };
+            self.begin_completion(*send, true);
         }
         if self
             .verification
@@ -593,7 +736,7 @@ impl NativeOwner {
                             )
                         }
                         IdentityEvent::Other => {
-                            if let Some(send) = active_send.as_mut() {
+                            if let Some(SendPhase::Native(send)) = active_send.as_mut() {
                                 send.update(&update, retired)?;
                             }
                             Ok(Decision::Noop)
@@ -609,7 +752,7 @@ impl NativeOwner {
                             None => Decision::Noop,
                         });
                     }
-                    if let Some(send) = active_send.as_mut() {
+                    if let Some(SendPhase::Native(send)) = active_send.as_mut() {
                         send.reply(reply, retired);
                     } else if let Some(batch) = verification.as_mut() {
                         batch.reply(reply, enrolled)?;
@@ -651,13 +794,15 @@ impl NativeOwner {
         }
         self.progress_active_voice()?;
         self.progress_verification()?;
-        if self
-            .send
-            .as_ref()
-            .and_then(|send| send.submission.outcome())
-            .is_some()
+        if matches!(&self.send, Some(SendPhase::Native(send)) if send.submission.outcome().is_some())
         {
-            return Ok(PollOutcome::SendFinished(self.finish_send(false)?));
+            let Some(SendPhase::Native(send)) = self.send.take() else {
+                anyhow::bail!("native send absent");
+            };
+            self.begin_completion(*send, false);
+        }
+        if let Some(outcome) = self.poll_completion()? {
+            return Ok(outcome);
         }
         ensure!(
             !self.channel.native_transport_is_sealed(),
@@ -743,6 +888,127 @@ pub(super) fn close_exact_native(native: &mut Native, client_id: ClientId) -> Sh
 mod scheduling_tests {
     use super::*;
     use std::{cell::Cell, collections::VecDeque};
+
+    #[cfg(unix)]
+    use crate::test_support::{Actor, ENROLLMENT};
+    #[cfg(unix)]
+    use std::{future::Future, task::Poll};
+    #[cfg(unix)]
+    use zeroclaw_api::channel::{Channel, SendMessage as ChannelSend};
+
+    #[cfg(unix)]
+    async fn wait_task<T: Send + 'static>(task: &mut OwnerTask<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(result) = task.try_take().unwrap() {
+                    return result;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owner_prepares_send_off_receive_lane_and_rechecks_revocation_on_idle() {
+        let mut actor = Actor::open().await;
+        let (msg, listener) = actor.bound_text().await;
+        let response = ChannelSend::reply_to(&msg, "literal fixture");
+        let mut waiter = Box::pin(actor.channel.send_final(&response));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let mut task = OwnerTask::spawn(&Handle::current(), async move {
+            gate.await.unwrap();
+            prepare_send(channel, ENROLLMENT, epoch, offer, 1).await
+        });
+        // Receive owner never waits for pending actor work.
+        assert!(task.try_take().unwrap().is_none());
+        release.send(()).unwrap();
+        let mut submission = wait_task(&mut task).await.unwrap().unwrap();
+        assert!(submission.take_request().is_some());
+
+        // A finished background authorization still cannot bypass an actual
+        // queued update or a subsequent actor revocation before native I/O.
+        assert!(matches!(
+            after_receive(Some(Decision::Noop), || panic!("not idle")).unwrap(),
+            AfterReceive::Event(Decision::Noop)
+        ));
+        assert!(matches!(
+            after_receive(Some(Decision::Revoke), || panic!("not idle")).unwrap(),
+            AfterReceive::Event(Decision::Revoke)
+        ));
+        actor.channel.revoke_native_chat_consent().await.unwrap();
+        assert!(matches!(
+            after_receive(None::<Decision>, || {
+                assert!(submission.begin_native_handoff().is_err());
+                Ok(None)
+            })
+            .unwrap(),
+            AfterReceive::Outcome(PollOutcome::Idle)
+        ));
+        let channel = actor.channel.clone();
+        let mut completing = OwnerTask::spawn(&Handle::current(), async move {
+            submission.complete_native(&channel, epoch).await
+        });
+        assert_eq!(
+            wait_task(&mut completing).await.unwrap(),
+            SubmissionOutcome::Rejected
+        );
+        assert!(waiter.await.is_err());
+        assert!(!actor.channel.native_transport_is_sealed());
+        actor.channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owner_drop_cancels_pending_preparation_without_external_offer() {
+        let mut actor = Actor::open().await;
+        let (msg, listener) = actor.bound_text().await;
+        let response = ChannelSend::reply_to(&msg, "literal fixture");
+        let mut waiter = Box::pin(actor.channel.send_final(&response));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let (entered, running) = tokio::sync::oneshot::channel();
+        let task = OwnerTask::spawn(&Handle::current(), async move {
+            let _ = entered.send(());
+            std::future::pending::<()>().await;
+            prepare_send(channel, ENROLLMENT, epoch, offer, 1).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), running)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(task);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(!actor.channel.native_transport_is_sealed());
+        actor.channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
 
     #[test]
     fn queued_unrelated_event_then_revocation_precedes_any_outbound_handoff() {

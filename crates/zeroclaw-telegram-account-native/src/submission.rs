@@ -230,6 +230,9 @@ impl PreparedSend {
     ) -> Result<()> {
         channel.validate_native_claim(epoch, &self.claim).await
     }
+    pub(super) fn begin_native_handoff(&self) -> Result<()> {
+        self.claim.begin_native_handoff()
+    }
     pub(super) async fn complete_native(
         self,
         channel: &TelegramAccountChannel,
@@ -303,12 +306,16 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let claim = actor
-            .channel
-            .claim_outbound_for(actor.epoch, offer)
-            .await
-            .unwrap();
-        let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+        let mut submission = crate::native_owner::prepare_send(
+            actor.channel.clone(),
+            ENROLLMENT,
+            actor.epoch,
+            offer,
+            1,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
         assert_eq!(wire["chat_id"], 42);
         assert_eq!(wire["reply_to"]["@type"], "inputMessageReplyToMessage");
@@ -320,16 +327,13 @@ mod tests {
                 .contains("not sent")
         );
         assert!(submission.take_request().is_none());
-        submission
-            .authorize_handoff(&actor.channel, actor.epoch)
-            .await
-            .unwrap();
         assert!(
             submission
                 .authorize_handoff(&actor.channel, actor.epoch)
                 .await
                 .is_err()
         );
+        submission.begin_native_handoff().unwrap();
         submission.bind_local_meta(local(1)).unwrap();
         submission.observe_terminal_meta(success(124));
         assert_eq!(submission.outcome(), Some(SubmissionOutcome::Delivered));
@@ -395,6 +399,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        submission.begin_native_handoff().unwrap();
         let expected = match case {
             Case::LocalFirst => {
                 submission.bind_local_meta(local(1)).unwrap();

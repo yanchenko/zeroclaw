@@ -86,6 +86,7 @@ impl AccountFixture {
                 if let Ok(command) = channel.claim_outbound_for(epoch, offer).await {
                     assert_eq!(command.chat_id(), 42);
                     if channel.validate_native_claim(epoch, &command).await.is_ok() {
+                        command.begin_native_handoff().unwrap();
                         assert!(
                             channel
                                 .validate_native_claim(epoch, &command)
