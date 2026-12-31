@@ -97,6 +97,7 @@ pub struct NativeCallAuthority(CallToken);
 /// One-use accepted reservation, consumed by the native owner.
 pub struct NativeCallLease {
     lease: CallLease,
+    actor_stop: CancellationToken,
     deadline: Instant,
     #[cfg(feature = "channel-speech-to-speech")]
     media_claimed: AtomicBool,
@@ -120,6 +121,17 @@ impl NativeCallLease {
     }
     pub fn deadline(&self) -> Instant {
         self.deadline
+    }
+    /// Nonblocking liveness of the already transferred exact call. Every
+    /// authority mutation cancels its token before changing the gate. Worker
+    /// stop also denies immediately, even if its actor is still parked.
+    /// This is not new call admission, secret projection or a write barrier.
+    pub fn check_current(&self, identity: NativeIdentityEpoch) -> Result<()> {
+        ensure!(
+            !self.actor_stop.is_cancelled() && self.lease.is_current_for(identity.0),
+            "account native call authority denied"
+        );
+        Ok(())
     }
 }
 
@@ -146,7 +158,7 @@ impl SelectiveReceiveWindow {
 /// each poll without an actor round-trip. Call/grant revocation cancels all
 /// of these windows; the actor still exclusively claims the durable receipt.
 #[cfg(feature = "channel-speech-to-speech")]
-pub(crate) struct NativeLiveReceivePermit {
+pub struct NativeLiveReceivePermit {
     authority: Authority,
     enrollment: AccountEnrollment,
     grant_secs: u64,
@@ -155,10 +167,7 @@ pub(crate) struct NativeLiveReceivePermit {
 }
 #[cfg(feature = "channel-speech-to-speech")]
 impl NativeLiveReceivePermit {
-    pub(crate) fn begin_receive(
-        &self,
-        identity: NativeIdentityEpoch,
-    ) -> Result<SelectiveReceiveWindow> {
+    pub fn begin_receive(&self, identity: NativeIdentityEpoch) -> Result<SelectiveReceiveWindow> {
         self.begin_receive_with_clock(identity, unix_now)
     }
 
@@ -491,6 +500,14 @@ impl LiveInputNotice {
         Self {
             source: LiveNoticeSource::Unclaimed(receipt),
             kind: LiveNoticeKind::Unsupported,
+        }
+    }
+
+    /// Exact captured input that could not be offered to its original call.
+    pub fn not_offered(receipt: SelectiveTextReceipt) -> Self {
+        Self {
+            source: LiveNoticeSource::Unclaimed(receipt),
+            kind: LiveNoticeKind::NotOffered,
         }
     }
 
@@ -1309,7 +1326,8 @@ impl TelegramAccountChannel {
     /// Explicit local acceptance, not a remotely supplied flag. No native
     /// acceptance is issued until the sole owner takes this exact lease.
     pub async fn accept_native_incoming_call(&self, offer: NativeIncomingCallOffer) -> Result<()> {
-        let mut guard = StopOnDrop::new(self.worker.stop.clone());
+        let actor_stop = self.worker.stop.clone();
+        let mut guard = StopOnDrop::new(actor_stop.clone());
         let result = self
             .worker
             .call(move |s| {
@@ -1330,6 +1348,7 @@ impl TelegramAccountChannel {
                 s.pending_native_call = None;
                 s.approved_native_call = Some(NativeCallLease {
                     lease,
+                    actor_stop,
                     deadline: offer.0.deadline,
                     #[cfg(feature = "channel-speech-to-speech")]
                     media_claimed: AtomicBool::new(false),
@@ -1461,6 +1480,31 @@ impl TelegramAccountChannel {
     /// call token before claiming the single local provider/media construction.
     #[cfg(feature = "channel-speech-to-speech")]
     pub(crate) fn claim_native_voice_media_now(&self, lease: &NativeCallLease) -> Result<()> {
+        self.check_native_voice_media_now(lease)?;
+        ensure!(
+            !lease.media_claimed.swap(true, Ordering::AcqRel),
+            "native voice lease already claimed"
+        );
+        ensure!(
+            !lease.cancellation().is_cancelled() && Instant::now() < lease.deadline(),
+            "native voice lease revoked"
+        );
+        Ok(())
+    }
+
+    /// Revalidate the already allocated pair at the final provider start
+    /// boundary. Never consumes a second media claim for this lease.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub(crate) fn recheck_native_voice_media_now(&self, lease: &NativeCallLease) -> Result<()> {
+        ensure!(
+            lease.media_claimed.load(Ordering::Acquire),
+            "native voice media not claimed"
+        );
+        self.check_native_voice_media_now(lease)
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    fn check_native_voice_media_now(&self, lease: &NativeCallLease) -> Result<()> {
         let now = Instant::now();
         ensure!(
             now < lease.deadline() && !lease.cancellation().is_cancelled(),
@@ -1479,10 +1523,6 @@ impl TelegramAccountChannel {
             );
             Ok(())
         })?;
-        ensure!(
-            !lease.media_claimed.swap(true, Ordering::AcqRel),
-            "native voice lease already claimed"
-        );
         ensure!(
             !lease.cancellation().is_cancelled() && Instant::now() < lease.deadline(),
             "native voice lease revoked"
@@ -3194,12 +3234,22 @@ mod tests {
         channel: &Arc<TelegramAccountChannel>,
         epoch: NativeIdentityEpoch,
     ) -> (NativeCallLease, NativeLiveReceivePermit, CancellationToken) {
+        accepted_live_receive_permit_for(channel, epoch, 7, -9).await
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    async fn accepted_live_receive_permit_for(
+        channel: &Arc<TelegramAccountChannel>,
+        epoch: NativeIdentityEpoch,
+        call_id: i32,
+        unique_id: i64,
+    ) -> (NativeCallLease, NativeLiveReceivePermit, CancellationToken) {
         let voice = channel.prepare_native_voice_consent().await.unwrap();
         channel.grant_native_voice_consent(voice).await.unwrap();
         let observation = channel.begin_native_call_observation(epoch).await.unwrap();
         assert!(
             channel
-                .record_native_incoming_call(observation, 42, 7, -9)
+                .record_native_incoming_call(observation, 42, call_id, unique_id)
                 .await
                 .unwrap()
         );
@@ -3226,6 +3276,34 @@ mod tests {
         })
         .join()
         .unwrap()
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[tokio::test]
+    async fn active_native_lease_check_never_waits_for_actor_and_rejects_old_generation() {
+        let dir = private_test_dir();
+        let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let (first, _, _) = accepted_live_receive_permit(&channel, epoch).await;
+        let release = park_worker_for_timeout(&channel).await;
+        // Current committed call remains locally checkable while the actor is
+        // genuinely unavailable; no new acceptance or secret projection.
+        assert!(first.check_current(epoch).is_ok());
+        release.send(()).unwrap();
+        channel.revoke_native_voice_consent().await.unwrap();
+        assert!(first.check_current(epoch).is_err());
+
+        let (replacement, _, _) = accepted_live_receive_permit_for(&channel, epoch, 8, -10).await;
+        assert_ne!(first.generation(), replacement.generation());
+        assert!(first.check_current(epoch).is_err());
+        assert!(replacement.check_current(epoch).is_ok());
+
+        // Sealing a parked actor must invalidate its exact lease immediately,
+        // even before OwnerGate Drop gets a chance to cancel the call.
+        let release = park_worker_for_timeout(&channel).await;
+        channel.seal_native_transport();
+        assert!(replacement.check_current(epoch).is_err());
+        release.send(()).unwrap();
+        channel.close().await.unwrap();
     }
 
     #[cfg(feature = "channel-speech-to-speech")]

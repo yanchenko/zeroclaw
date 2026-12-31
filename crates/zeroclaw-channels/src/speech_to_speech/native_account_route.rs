@@ -87,6 +87,23 @@ impl NativeVoiceRoute {
         Ok((endpoint, media, ingress))
     }
 
+    /// A provider with no verified typed-input wire may only capture the
+    /// same live metadata to report a local refusal. No body/inbox is made.
+    pub fn admit_unsupported_media_now(
+        &self,
+        lease: &NativeCallLease,
+    ) -> Result<(
+        MediaEndpoint,
+        AdmittedCallMedia,
+        Option<NativeLiveReceivePermit>,
+    )> {
+        let (endpoint, media) = self.admit_media_now(lease)?;
+        let permit = self
+            .actor
+            .prepare_live_receive_permit(lease, media.stop.clone())?;
+        Ok((endpoint, media, permit))
+    }
+
     /// Dedicated native owner thread only; no provider work before this.
     pub fn admit_media_now(
         &self,
@@ -99,9 +116,35 @@ impl NativeVoiceRoute {
             &lease.cancellation(),
             self.mode,
             self.route.clone(),
+            lease.generation(),
         )?;
         ensure!(!endpoint.is_closed(), "native voice media revoked");
         Ok((endpoint, media))
+    }
+    /// Keep original final actor validation after native engine construction
+    /// even when the local pair was allocated earlier. The registration
+    /// marker, generation and cancellation all belong to this single pair.
+    pub fn recheck_prepared_media_now(
+        &self,
+        lease: &NativeCallLease,
+        media: &AdmittedCallMedia,
+    ) -> Result<()> {
+        ensure!(
+            self.is_ready()
+                && media
+                    .native_route
+                    .as_ref()
+                    .is_some_and(|route| Arc::ptr_eq(route, &self.route))
+                && media.native_generation == Some(lease.generation())
+                && !media.stop.is_cancelled(),
+            "native prepared media denied"
+        );
+        self.actor.recheck_native_voice_media_now(lease)?;
+        ensure!(
+            self.is_ready() && !media.stop.is_cancelled(),
+            "native prepared media revoked"
+        );
+        Ok(())
     }
 }
 
@@ -156,15 +199,15 @@ impl NativeLiveTextIngress {
         update: TextUpdate,
     ) -> Result<oneshot::Receiver<LiveTextDelivery>> {
         ensure!(
-            receipt.matches_live_call(self.authority)
-                && receipt.matches_update(&update)
-                && !update.body.trim().is_empty()
-                && update.body.len() <= MAX_ACCOUNT_TEXT_BYTES
-                && !update.body.contains('\0'),
+            receipt.matches_live_call(self.authority) && receipt.matches_update(&update),
             "live text input denied"
         );
         let (completion, outcome) = oneshot::channel();
-        let eligible = !self.stop.is_cancelled() && receipt.check_projection_deadline().is_ok();
+        let eligible = !self.stop.is_cancelled()
+            && receipt.check_projection_deadline().is_ok()
+            && !update.body.trim().is_empty()
+            && update.body.len() <= MAX_ACCOUNT_TEXT_BYTES
+            && !update.body.contains('\0');
         let input = LiveTextInput {
             update,
             completion: LiveTextCompletion {

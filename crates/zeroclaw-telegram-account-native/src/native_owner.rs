@@ -35,6 +35,13 @@ use zeroclaw_channels::telegram_account::{
     SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 
+#[cfg(feature = "native-calls")]
+use super::{selective::capture_projected_metadata, voice_call::NativeInputRoute};
+#[cfg(feature = "native-calls")]
+use zeroclaw_channels::{
+    speech_to_speech::native_account_route::LiveTextDelivery, telegram_account::LiveInputNotice,
+};
+
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
 const RECEIVE_TIMEOUT_MS: u16 = 50;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -256,12 +263,106 @@ pub(super) async fn prepare_send(
     Ok(Some(submission))
 }
 
+#[cfg(feature = "native-calls")]
+const LIVE_OUTCOME_CAPACITY: usize = 16;
+
+#[cfg(feature = "native-calls")]
+enum LiveOutcome {
+    Provider(oneshot::Receiver<LiveTextDelivery>),
+    Notice(Box<LiveInputNotice>),
+}
+
+#[cfg(feature = "native-calls")]
+struct LiveOutcomeLane {
+    tx: mpsc::Sender<LiveOutcome>,
+    // Lives for the native owner, not for one call. Dropping the owner
+    // cancels the lane and its structured children.
+    _task: OwnerTask<()>,
+}
+#[cfg(feature = "native-calls")]
+impl LiveOutcomeLane {
+    fn new(runtime: &Handle, channel: Arc<TelegramAccountChannel>) -> Self {
+        let (tx, rx) = mpsc::channel(LIVE_OUTCOME_CAPACITY);
+        let task = OwnerTask::spawn(runtime, drive_live_outcomes(channel, rx));
+        Self { tx, _task: task }
+    }
+
+    fn reserve(&self) -> Option<mpsc::OwnedPermit<LiveOutcome>> {
+        self.tx.clone().try_reserve_owned().ok()
+    }
+}
+
+#[cfg(feature = "native-calls")]
+fn report_live_outcome_unavailable(reason: &'static str) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_attrs(serde_json::json!({"reason": reason})),
+        "Telegram live input outcome unavailable"
+    );
+}
+
+#[cfg(feature = "native-calls")]
+async fn drive_live_outcomes(
+    channel: Arc<TelegramAccountChannel>,
+    mut rx: mpsc::Receiver<LiveOutcome>,
+) {
+    let mut inflight = tokio::task::JoinSet::new();
+    let mut closed = false;
+    // Both the queue and the active receipt waits are bounded. A pending
+    // pre-Ready provider write cannot block a later explicit local refusal.
+    while !closed || !inflight.is_empty() {
+        tokio::select! {
+            biased;
+            result = inflight.join_next(), if !inflight.is_empty() => {
+                if result.is_some_and(|result| result.is_err()) {
+                    report_live_outcome_unavailable("outcome_task_failed");
+                }
+            }
+            outcome = rx.recv(), if !closed && inflight.len() < LIVE_OUTCOME_CAPACITY => {
+                match outcome {
+                    Some(outcome) => {
+                        let channel = channel.clone();
+                        inflight.spawn(async move {
+                            let notice = match outcome {
+                                LiveOutcome::Provider(result) => match result.await {
+                                    Ok(delivery) => delivery.into_notice(),
+                                    Err(_) => {
+                                        report_live_outcome_unavailable("provider_receipt_absent");
+                                        None
+                                    }
+                                },
+                                LiveOutcome::Notice(notice) => Some(*notice),
+                            };
+                            if let Some(notice) = notice
+                                && channel.send_live_input_notice(notice).await.is_err()
+                            {
+                                // No automatic replay or raw body/error logs.
+                                report_live_outcome_unavailable("local_notice_not_confirmed");
+                            }
+                        });
+                    }
+                    None => closed = true,
+                }
+            }
+        }
+    }
+}
+
 enum Decision {
     Noop,
     Closed,
     Revoke,
     TextDenied,
     Text(SelectiveTextReceipt, TextUpdate),
+    #[cfg(feature = "native-calls")]
+    LiveText(
+        mpsc::OwnedPermit<LiveOutcome>,
+        SelectiveTextReceipt,
+        TextUpdate,
+    ),
+    #[cfg(feature = "native-calls")]
+    LiveNotice(mpsc::OwnedPermit<LiveOutcome>, SelectiveTextReceipt),
     Voice(CallEvent),
 }
 
@@ -297,6 +398,10 @@ pub(super) struct NativeOwner {
     next_sending_id: i32,
     retired_temp: BTreeSet<i64>,
     voice: Option<VoiceTransport>,
+    #[cfg(feature = "native-calls")]
+    live_outcomes: Option<LiveOutcomeLane>,
+    #[cfg(feature = "native-calls")]
+    live_outcome_saturated: bool,
 }
 impl NativeOwner {
     pub(super) fn from_authenticated(
@@ -338,6 +443,10 @@ impl NativeOwner {
             next_sending_id: 0,
             retired_temp: BTreeSet::new(),
             voice: None,
+            #[cfg(feature = "native-calls")]
+            live_outcomes: None,
+            #[cfg(feature = "native-calls")]
+            live_outcome_saturated: false,
         };
         if let Err(error) = owner.begin_verification() {
             owner.shutdown();
@@ -347,6 +456,10 @@ impl NativeOwner {
     }
 
     pub(super) fn with_voice_factory(mut self, factory: VoiceEngineFactory) -> Self {
+        #[cfg(feature = "native-calls")]
+        if factory.has_registered_input() {
+            self.live_outcomes = Some(LiveOutcomeLane::new(&self.runtime, self.channel.clone()));
+        }
         self.voice = Some(VoiceTransport::new(factory));
         self
     }
@@ -660,9 +773,25 @@ impl NativeOwner {
         }
         // Capture before every native poll, never after seeing a buffered text.
         // Even with no grant, keep receiving identity/authorization metadata.
-        let voice_occupied = self.voice.as_ref().is_some_and(VoiceTransport::occupied);
-        let window = if voice_occupied {
-            None
+        // Select the interlocutor, not the message format. Once the exact
+        // local call ends, a remaining native closing handshake does not
+        // route subsequent ordinary input into the retired live session.
+        let voice_active = self.voice.as_ref().is_some_and(VoiceTransport::has_active);
+        #[cfg(feature = "native-calls")]
+        let live_input = self.voice.as_ref().and_then(VoiceTransport::input_route);
+        #[cfg(feature = "native-calls")]
+        let live_text_supported = live_input.map(NativeInputRoute::supports_text);
+        let window = if voice_active {
+            #[cfg(feature = "native-calls")]
+            {
+                self.verified.and_then(|identity| {
+                    live_input.and_then(|route| route.begin_receive(identity).ok())
+                })
+            }
+            #[cfg(not(feature = "native-calls"))]
+            {
+                None
+            }
         } else {
             self.verified
                 .and_then(|epoch| self.channel.begin_selective_receive_for(epoch).ok())
@@ -692,6 +821,10 @@ impl NativeOwner {
         let verification = &mut self.verification;
         let active_send = &mut self.send;
         let retired = &self.retired_temp;
+        #[cfg(feature = "native-calls")]
+        let outcomes = &self.live_outcomes;
+        #[cfg(feature = "native-calls")]
+        let saturated = &mut self.live_outcome_saturated;
         let event = self.native.receive_projected(timeout, |event| {
             match event {
                 ProjectedEvent::Update {
@@ -726,6 +859,39 @@ impl NativeOwner {
                             let Some(window) = window else {
                                 return Ok(Decision::TextDenied);
                             };
+                            #[cfg(feature = "native-calls")]
+                            if let Some(supported) = live_text_supported {
+                                // Reserve exact outcome custody before any
+                                // user body is projected. Hard saturation
+                                // cannot silently create an untracked turn.
+                                let Some(slot) =
+                                    outcomes.as_ref().and_then(LiveOutcomeLane::reserve)
+                                else {
+                                    if !*saturated {
+                                        report_live_outcome_unavailable("outcome_lane_saturated");
+                                        *saturated = true;
+                                    }
+                                    return Ok(Decision::TextDenied);
+                                };
+                                *saturated = false;
+                                return Ok(if supported {
+                                    match capture_projected_text(
+                                        channel, window, client, actual, &update,
+                                    ) {
+                                        Ok((receipt, text)) => {
+                                            Decision::LiveText(slot, receipt, text)
+                                        }
+                                        Err(_) => Decision::TextDenied,
+                                    }
+                                } else {
+                                    match capture_projected_metadata(
+                                        channel, window, client, actual, &update,
+                                    ) {
+                                        Ok(receipt) => Decision::LiveNotice(slot, receipt),
+                                        Err(_) => Decision::TextDenied,
+                                    }
+                                });
+                            }
                             Ok(
                                 match capture_projected_text(
                                     channel, window, client, actual, &update,
@@ -784,6 +950,33 @@ impl NativeOwner {
                 let _ = self
                     .runtime
                     .block_on(self.channel.submit_selective_text(receipt, text));
+            }
+            #[cfg(feature = "native-calls")]
+            Decision::LiveText(slot, receipt, text) => {
+                if let Some(NativeInputRoute::Gemini(ingress)) =
+                    self.voice.as_ref().and_then(VoiceTransport::input_route)
+                {
+                    match ingress.offer(receipt, text) {
+                        Ok(outcome) => drop(slot.send(LiveOutcome::Provider(outcome))),
+                        Err(_) => report_live_outcome_unavailable("live_input_denied"),
+                    }
+                } else {
+                    // Never retarget the old call's receipt to the ordinary
+                    // agent or another provider generation.
+                    drop(
+                        slot.send(LiveOutcome::Notice(Box::new(LiveInputNotice::not_offered(
+                            receipt,
+                        )))),
+                    );
+                }
+            }
+            #[cfg(feature = "native-calls")]
+            Decision::LiveNotice(slot, receipt) => {
+                drop(
+                    slot.send(LiveOutcome::Notice(Box::new(LiveInputNotice::unsupported(
+                        receipt,
+                    )))),
+                );
             }
             Decision::Voice(event) => {
                 if let Some(voice) = self.voice.as_mut() {
@@ -1008,6 +1201,52 @@ mod scheduling_tests {
         assert!(!actor.channel.native_transport_is_sealed());
         actor.channel.close().await.unwrap();
         listener.await.unwrap().unwrap();
+    }
+
+    #[cfg(all(unix, feature = "native-calls"))]
+    #[tokio::test]
+    async fn pending_live_provider_receipt_does_not_block_local_notice_after_call_ends() {
+        let mut actor = Actor::open().await;
+        let notice = actor.unsupported_live_input().await;
+        // This receipt is still pending, as an early provider write may be
+        // while setup completes. The real notice from the previous call
+        // should still reach the same existing native outbox.
+        let (_pending, receipt) = oneshot::channel();
+        let lane = LiveOutcomeLane::new(&Handle::current(), actor.channel.clone());
+        drop(lane.reserve().unwrap().send(LiveOutcome::Provider(receipt)));
+        drop(
+            lane.reserve()
+                .unwrap()
+                .send(LiveOutcome::Notice(Box::new(notice))),
+        );
+        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut submission = prepare_send(actor.channel.clone(), ENROLLMENT, actor.epoch, offer, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+        assert_eq!(wire["chat_id"], 42);
+        assert_eq!(wire["reply_to"]["message_id"], 19);
+        assert!(
+            wire["input_message_content"]["text"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("not sent")
+        );
+        // No actual external offer; retire the real typed native command.
+        assert_eq!(
+            submission
+                .complete_native(&actor.channel, actor.epoch)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Rejected
+        );
+        assert!(!actor.channel.native_transport_is_sealed());
+        drop(lane);
+        actor.channel.close().await.unwrap();
     }
 
     #[test]
