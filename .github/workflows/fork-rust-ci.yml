@@ -604,6 +604,14 @@ jobs:
                   fast_test zeroclaw --bin zeroclaw tests::sop_maintenance_tick_drives_durable_webhook_and_audits_terminal_run -- --exact
                 fi
               fi
+              # Move the selected native web suite ahead of unrelated cold
+              # check/Clippy work. Run it once with the same plan/ABI flags.
+              priority_native_web=false
+              if has_profile account-web &&
+                 jq -e 'any(.tests[]; . == ["zeroclaw-telegram-account-native","lib","web_onboarding::"])' <<<"$PLAN" >/dev/null; then
+                fast_test zeroclaw-telegram-account-native --lib web_onboarding::
+                priority_native_web=true
+              fi
               mapfile -t pkgs < <(printf '%s\n' "${pkgs[@]}" | sort -u)
               for pkg in "${pkgs[@]}"; do
                 [[ "$pkg" =~ ^(zeroclaw(-[a-z0-9-]+)?|zerocode|zerorelay)$ ]] || exit 2
@@ -613,6 +621,10 @@ jobs:
               done
               while IFS=$'\t' read -r pkg mode target; do
                 [[ -n "$pkg" ]] || continue
+                if [[ "$priority_native_web" == true && "$pkg" == zeroclaw-telegram-account-native &&
+                      "$mode" == lib && "$target" == web_onboarding:: ]]; then
+                  continue
+                fi
                 case "$mode" in
                   lib) fast_test "$pkg" --lib "$target";;
                   package) fast_test "$pkg" --lib --bins;;
