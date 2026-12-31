@@ -4965,7 +4965,7 @@ mod tests {
         (receipt, update)
     }
 
-    async fn bound_text(
+    async fn admitted_text(
         channel: &Arc<TelegramAccountChannel>,
         epoch: NativeIdentityEpoch,
     ) -> (ChannelMessage, tokio::task::JoinHandle<Result<()>>) {
@@ -4982,6 +4982,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(channel.admit_inbound(&msg).await.unwrap());
+        (msg, listener)
+    }
+
+    async fn bound_text(
+        channel: &Arc<TelegramAccountChannel>,
+        epoch: NativeIdentityEpoch,
+    ) -> (ChannelMessage, tokio::task::JoinHandle<Result<()>>) {
+        let (msg, listener) = admitted_text(channel, epoch).await;
         let projection = ChannelMessage {
             content: String::new(),
             platform_sender_id: None,
@@ -6186,7 +6194,8 @@ mod tests {
     async fn passive_voice_consent_presentation_timeout_preserves_admitted_chat() {
         let dir = private_test_dir();
         let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
-        let (msg, listener) = bound_text(&channel, epoch).await;
+        let (msg, listener) = admitted_text(&channel, epoch).await;
+        assert!(channel.inbound_authority_current(&msg).await.unwrap());
         let presentation = channel.prepare_native_voice_consent().await.unwrap();
         // Dashboard status prepares and validates read-only presentations.
         // A genuine occupied actor must not seal its unrelated Chat transport.
@@ -6204,6 +6213,12 @@ mod tests {
             .native_voice_consent_ticket_current(&presentation)
             .await
             .unwrap();
+        channel
+            .inbound_runtime_bound(&msg, "agent", "history")
+            .await
+            .unwrap();
+        assert!(!channel.inbound_authority_current(&msg).await.unwrap());
+        channel.inbound_returned(&msg).await.unwrap();
         channel.close().await.unwrap();
         listener.await.unwrap().unwrap();
     }
