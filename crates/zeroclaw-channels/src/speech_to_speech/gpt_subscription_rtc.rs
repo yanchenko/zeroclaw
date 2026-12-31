@@ -330,10 +330,10 @@ impl SubscriptionPeer {
                     {
                         // The sole paid finalization observer survives media cancellation;
                         // it never dispatches work or accepts another audio frame.
-                        if let Ok(mut observer) = terminal_observer.lock() {
-                            if let Some(observer) = observer.as_mut() {
-                                observer.observe(body);
-                            }
+                        if let Ok(mut observer) = terminal_observer.lock()
+                            && let Some(observer) = observer.as_mut()
+                        {
+                            observer.observe(body);
                         }
                         enqueue(&tx, &stop, PeerEvent::Data(body.to_owned()))
                     }
