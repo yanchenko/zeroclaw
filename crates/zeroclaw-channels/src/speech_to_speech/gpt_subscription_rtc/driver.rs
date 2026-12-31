@@ -277,9 +277,30 @@ fn checked_id(value: &Value) -> Result<&str> {
         .ok_or_else(|| anyhow::Error::msg("invalid voice identity"))
 }
 
+struct UserContext {
+    text: String,
+    admission: zeroclaw_gemini_live::session::WriteAdmission,
+}
+
+/// Dropping a waiter withdraws context before the physical write, or seals
+/// the exact call when a claimed write has an unknown outcome.
+struct ContextWaiter<'a> {
+    admission: &'a zeroclaw_gemini_live::session::WriteAdmission,
+    stop: &'a CancellationToken,
+    armed: bool,
+}
+impl Drop for ContextWaiter<'_> {
+    fn drop(&mut self) {
+        if self.armed && !self.admission.expire_unwritten() {
+            self.stop.cancel();
+        }
+    }
+}
+
 enum Payload {
     Audio(Arc<CapturePacket>),
     Reply { delegation: String, text: String },
+    UserContext(Arc<UserContext>),
 }
 struct Command {
     payload: Payload,
@@ -390,6 +411,59 @@ impl OwnedVoiceControl for Control {
     ) -> Result<CaptureWriteOutcome> {
         self.capture(frame, deadline).await
     }
+    async fn send_user_context(
+        &self,
+        text: &str,
+        deadline: Instant,
+    ) -> Result<CaptureWriteOutcome> {
+        if text.trim().is_empty()
+            || text.len() > APPEND_BYTES
+            || text.contains('\0')
+            || self.stop.is_cancelled()
+            || Instant::now() >= deadline
+        {
+            return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
+        }
+        let packet = Arc::new(UserContext {
+            text: text.to_owned(),
+            admission: Default::default(),
+        });
+        let (written, receipt) = oneshot::channel();
+        let mut guard = ContextWaiter {
+            admission: &packet.admission,
+            stop: &self.stop,
+            armed: true,
+        };
+        if self
+            .commands
+            .try_send(Command {
+                payload: Payload::UserContext(packet.clone()),
+                deadline,
+                cancellation: None,
+                written,
+            })
+            .is_err()
+        {
+            return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
+        }
+        let result = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => None,
+            received = tokio::time::timeout_at(deadline.into(), receipt) => received.ok().and_then(|r| r.ok()),
+        };
+        let result = match result {
+            Some(result) => result,
+            None if packet.admission.expire_unwritten() => {
+                Ok(CaptureWriteOutcome::DroppedBeforeWrite)
+            }
+            None => Err(anyhow::Error::msg("voice command write unconfirmed")),
+        };
+        if result.is_ok() {
+            guard.armed = false;
+        }
+        result
+    }
+
     async fn send_reply(
         &self,
         delegation_id: &str,
@@ -532,12 +606,48 @@ async fn drive(
             }
             command = input.recv() => {
                 let Some(command) = command else {return Ok(());};
+                if let Payload::UserContext(packet) = &command.payload {
+                    if protocol.session.is_none()
+                        || stop.is_cancelled()
+                        || command.written.is_closed()
+                        || Instant::now() >= command.deadline
+                        || packet.admission.is_expired()
+                    {
+                        if packet.admission.expire_unwritten() {
+                            let _ = command.written.send(Ok(CaptureWriteOutcome::DroppedBeforeWrite));
+                            continue;
+                        }
+                        anyhow::bail!("voice command no longer admitted");
+                    }
+                    // Codex's frameless caller text is a context append, not
+                    // a role-bearing item. Never add it to speech-derived
+                    // delegation authority or issue response.create.
+                    let frame = json!({
+                        "type": "session.context.append",
+                        "content": [{"type":"input_text", "text":packet.text}],
+                    }).to_string();
+                    if !packet.admission.claim() {
+                        ensure!(packet.admission.is_expired(), "voice command write unconfirmed");
+                        let _ = command.written.send(Ok(CaptureWriteOutcome::DroppedBeforeWrite));
+                        continue;
+                    }
+                    let result = tokio::time::timeout_at(command.deadline.into(), peer.send_control(frame))
+                        .await
+                        .map_err(|_| anyhow::Error::msg("voice command write unconfirmed"))
+                        .and_then(|r| r)
+                        .map(|()| CaptureWriteOutcome::Written);
+                    let success = result.is_ok();
+                    let _ = command.written.send(result);
+                    ensure!(success, "voice write unconfirmed");
+                    continue;
+                }
                 if stop.is_cancelled() || cancelled(&command.cancellation) {
                     anyhow::bail!("voice command no longer admitted");
                 }
                 let packet = match &command.payload {
                     Payload::Audio(packet) => Some(packet.clone()),
                     Payload::Reply { .. } => None,
+                    Payload::UserContext(_) => unreachable!("context handled above"),
                 };
                 if let Some(packet) = &packet
                     && (Instant::now() >= command.deadline || packet.admission.is_expired())
@@ -557,6 +667,7 @@ async fn drive(
                     result = tokio::time::timeout_at(command.deadline.into(), async {
                         match command.payload {
                             Payload::Audio(packet) => peer.send_capture(packet.frame, command.deadline, &packet.admission).await,
+                            Payload::UserContext(_) => unreachable!("context handled above"),
                             Payload::Reply { delegation, text } => {
                                 for frame in protocol.reply_frames(&delegation, &text)? {
                                     ensure!(!stop.is_cancelled() && !cancelled(&command.cancellation) && !command.written.is_closed() && Instant::now() < command.deadline, "voice reply expired");
@@ -591,6 +702,53 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gpt_context_expiry_and_full_mailbox_are_known_unoffered() {
+        let stop = CancellationToken::new();
+        let (commands, mut input) = mpsc::channel(1);
+        let control = Control {
+            commands,
+            stop: stop.clone(),
+        };
+        let deadline = Instant::now() + Duration::from_millis(20);
+        assert_eq!(
+            control
+                .send_user_context("expired context", deadline)
+                .await
+                .unwrap(),
+            CaptureWriteOutcome::DroppedBeforeWrite,
+        );
+        assert_eq!(
+            control
+                .send_user_context("full mailbox", Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap(),
+            CaptureWriteOutcome::DroppedBeforeWrite,
+        );
+        let queued = input.try_recv().unwrap();
+        let Payload::UserContext(packet) = queued.payload else {
+            panic!("wrong payload");
+        };
+        assert_eq!(packet.text, "expired context");
+        assert!(!packet.admission.claim());
+        assert!(input.try_recv().is_err());
+        assert!(!stop.is_cancelled());
+        let next =
+            control.send_user_context("fresh context", Instant::now() + Duration::from_secs(1));
+        let respond = async {
+            let cmd = input.recv().await.unwrap();
+            let Payload::UserContext(packet) = cmd.payload else {
+                panic!("wrong payload");
+            };
+            assert_eq!(packet.text, "fresh context");
+            assert!(packet.admission.claim());
+            cmd.written.send(Ok(CaptureWriteOutcome::Written)).unwrap();
+        };
+        let (result, ()) = tokio::join!(next, respond);
+        assert_eq!(result.unwrap(), CaptureWriteOutcome::Written);
+        assert!(!stop.is_cancelled());
+    }
 
     #[tokio::test]
     async fn gpt_capture_expiry_while_driver_stalled_drops_unclaimed_without_closing() {

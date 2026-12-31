@@ -516,11 +516,11 @@ where
                 )
         },
         move |lease| {
-            let (endpoint, media, ingress) = preparation.admit_gemini_media_now(lease)?;
+            let (endpoint, media, ingress) = preparation.admit_live_text_media_now(lease)?;
             Ok(PreparedInput::registered(
                 endpoint,
                 media,
-                NativeInputRoute::Gemini(ingress),
+                NativeInputRoute::Text(ingress),
             ))
         },
         move |lease, PreparedMedia { endpoint, media }| {
@@ -648,11 +648,11 @@ where
     registered_tgcalls_voice_factory(
         move || readiness.is_ready() && native_gpt_direct_available(),
         move |lease| {
-            let (endpoint, media, permit) = preparation.admit_unsupported_media_now(lease)?;
+            let (endpoint, media, ingress) = preparation.admit_live_text_media_now(lease)?;
             Ok(PreparedInput::registered(
                 endpoint,
                 media,
-                NativeInputRoute::Unsupported(permit),
+                NativeInputRoute::Text(ingress),
             ))
         },
         move |lease, PreparedMedia { endpoint, media }| {

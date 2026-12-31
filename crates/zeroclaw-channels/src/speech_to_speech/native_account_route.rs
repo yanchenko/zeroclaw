@@ -4,6 +4,7 @@
 use super::{
     SpeechToSpeechChannel,
     media::{self, AdmittedCallMedia, MediaEndpoint, PlaybackMode},
+    owned_provider::{CaptureWriteOutcome, OwnedVoiceControl},
 };
 use crate::telegram_account::{
     ClaimedLiveUserText, LiveInputNotice, LiveNoticeKind, LiveNoticeSource, LiveUserTextClaim,
@@ -60,10 +61,10 @@ impl NativeVoiceRoute {
         &self.broker
     }
 
-    /// Internal opt-in typed-input path for Gemini only. The pair still
+    /// Internal opt-in typed-input path for a verified provider wire. The pair still
     /// consumes the same one-use native media claim; no second session or
     /// ordinary dispatcher route is created.
-    pub fn admit_gemini_media_now(
+    pub fn admit_live_text_media_now(
         &self,
         lease: &NativeCallLease,
     ) -> Result<(MediaEndpoint, AdmittedCallMedia, NativeLiveTextIngress)> {
@@ -284,10 +285,15 @@ pub(super) struct LiveTextInbox {
     rx: mpsc::Receiver<LiveTextInput>,
 }
 
+pub(super) enum LiveTextWriter {
+    Gemini(ClientTextSender),
+    Owned(Arc<dyn OwnedVoiceControl>),
+}
+
 impl LiveTextInbox {
     /// Scoped sibling of the actual broker driver; one queued control at a
     /// time, never block its audio/event loop on a provider write receipt.
-    pub(super) async fn drive(mut self, sender: ClientTextSender, stop: CancellationToken) {
+    pub(super) async fn drive(mut self, sender: LiveTextWriter, stop: CancellationToken) {
         loop {
             let input = tokio::select! {
                 biased;
@@ -344,6 +350,25 @@ impl LiveTextInbox {
                 completion.settle(LiveTextOutcome::Rejected);
                 continue;
             }
+            if let LiveTextWriter::Owned(control) = &sender {
+                completion.unsettled = LiveTextOutcome::Unknown;
+                let verdict = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => None,
+                    _ = completion.closed() => None,
+                    result = control.send_user_context(&text, deadline) => Some(result),
+                };
+                let outcome = match verdict {
+                    Some(Ok(CaptureWriteOutcome::Written)) => LiveTextOutcome::Written,
+                    Some(Ok(CaptureWriteOutcome::DroppedBeforeWrite)) => LiveTextOutcome::Rejected,
+                    _ => LiveTextOutcome::Unknown,
+                };
+                completion.settle(outcome);
+                continue;
+            }
+            let LiveTextWriter::Gemini(sender) = &sender else {
+                unreachable!("owned writer handled above")
+            };
             let queued = tokio::select! {
                 biased;
                 _ = stop.cancelled() => return,

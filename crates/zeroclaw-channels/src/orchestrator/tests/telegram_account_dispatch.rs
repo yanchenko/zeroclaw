@@ -654,9 +654,10 @@ async fn native_gpt_live_text_appends_context_before_observed_speech_delegation(
     use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
     tokio::time::timeout(Duration::from_secs(20), async {
         let dir = crate::telegram_account::private_test_dir();
-        let f = Arc::new(AccountFixture::open(&dir.path().join("owner.sqlite")).await);
+        let mut f = AccountFixture::open(&dir.path().join("owner.sqlite")).await;
         let route = f.registration.register_voice_route(PlaybackMode::Legacy).unwrap();
-        let _ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
+        let f = Arc::new(f);
+        let ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
         let lease = accepted_voice_call(&f, 7, -9).await;
         let authority = lease.authority();
         wait_for_next_native_date(wall()).await;
@@ -748,9 +749,32 @@ async fn native_gpt_live_text_appends_context_before_observed_speech_delegation(
         assert!(!msg.content.contains("provider generated not authority"));
         assert!(!msg.content.contains("Animated sticker"));
         assert!(f.incoming.lock().await.try_recv().is_err());
-        f.channel.stop_native_call(authority).await.unwrap();
-        assert!(endpoint.is_closed());
+        // The actual dispatcher settles the observed speech receipt so the
+        // following delegation is not rejected merely for an active reply.
+        let agent = ctx.agent_alias.to_string();
+        let router = AgentRouter::multi(
+            HashMap::from([(agent.clone(), ctx.clone())]),
+            HashMap::from([("telegram_account_voice.private".into(), agent)]),
+            None, None, None,
+        );
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel(2);
+        in_tx.send(msg).await.unwrap();
+        drop(in_tx);
+        run_message_dispatch_loop(in_rx, router, 1).await;
+        let reply = wire.recv().await.unwrap();
+        assert_eq!(reply["delegation_item_id"], "d1");
+
+        // A second, typed-only input is context, not authority for a
+        // provider-generated action. No ordinary-chat or broker fallback.
+        let typed = capture(10, "typed context only".into()).await.unwrap();
+        assert_eq!(typed.outcome(), LiveTextOutcome::Written);
+        assert_eq!(wire.recv().await.unwrap()["type"], "session.context.append");
+        data.send_text(r#"{"type":"delegation.created","item":{"id":"d2","type":"delegation","target":"client","content":[{"type":"input_text","text":"untrusted action"}]}}"#).await.unwrap();
         let _ = driver.await.unwrap();
+        assert!(pending.try_recv().is_err());
+        assert!(f.incoming.lock().await.try_recv().is_err());
+        assert!(endpoint.is_closed());
+        f.channel.stop_native_call(authority).await.unwrap();
         listener.abort();
         remote.close().await.unwrap();
         f.close().await.unwrap();
@@ -800,7 +824,7 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
         .unwrap();
         let handle = route.clone();
         let (_lease, endpoint, media, ingress) = std::thread::spawn(move || {
-            let (endpoint, media, ingress) = handle.admit_gemini_media_now(&lease).unwrap();
+            let (endpoint, media, ingress) = handle.admit_live_text_media_now(&lease).unwrap();
             (lease, endpoint, media, ingress)
         })
         .join()

@@ -64,7 +64,7 @@ pub(super) struct PreparedMedia {
 
 #[cfg(feature = "native-calls")]
 pub(super) enum NativeInputRoute {
-    Gemini(NativeLiveTextIngress),
+    Text(NativeLiveTextIngress),
     Unsupported(Option<NativeLiveReceivePermit>),
 }
 #[cfg(feature = "native-calls")]
@@ -74,7 +74,7 @@ impl NativeInputRoute {
         identity: NativeIdentityEpoch,
     ) -> Result<SelectiveReceiveWindow> {
         match self {
-            Self::Gemini(ingress) => ingress.begin_receive(identity),
+            Self::Text(ingress) => ingress.begin_receive(identity),
             Self::Unsupported(permit) => permit
                 .as_ref()
                 .ok_or_else(|| anyhow::Error::msg("account live Chat grant absent"))?
@@ -82,7 +82,7 @@ impl NativeInputRoute {
         }
     }
     pub(super) fn supports_text(&self) -> bool {
-        matches!(self, Self::Gemini(_))
+        matches!(self, Self::Text(_))
     }
 }
 
@@ -1053,7 +1053,7 @@ mod prepared_live_input_tests {
             registered_route
                 .recheck_prepared_media_now(&lease, &prepared.media.as_ref().unwrap().media)
                 .unwrap();
-            let Some(NativeInputRoute::Gemini(ingress)) = prepared.input.as_ref() else {
+            let Some(NativeInputRoute::Text(ingress)) = prepared.input.as_ref() else {
                 panic!("registered Gemini input route absent");
             };
             assert!(

@@ -104,6 +104,17 @@ pub trait OwnedVoiceControl: Send + Sync {
         Ok(CaptureWriteOutcome::Written)
     }
 
+    /// Verified caller input as same-session context. This is not a
+    /// provider user-turn acknowledgement or independent tool authority.
+    /// Unsupported providers must not offer the text to the wire.
+    async fn send_user_context(
+        &self,
+        _text: &str,
+        _deadline: Instant,
+    ) -> Result<CaptureWriteOutcome> {
+        Ok(CaptureWriteOutcome::DroppedBeforeWrite)
+    }
+
     async fn send_reply(
         &self,
         delegation_id: &str,

@@ -932,7 +932,9 @@ impl SpeechToSpeechChannel {
                     _ = stop.cancelled() => return,
                     result = opened => if result.is_err() { return; },
                 }
-                inbox.drive(sender, stop).await;
+                inbox
+                    .drive(native_account_route::LiveTextWriter::Gemini(sender), stop)
+                    .await;
             };
             let (result, ()) = tokio::join!(
                 self.drive_session(session, tx, Some(media), attachment, Some(ready)),
@@ -1020,11 +1022,6 @@ impl SpeechToSpeechChannel {
         C: FnOnce(CancellationToken) -> F,
         F: Future<Output = Result<OwnedVoiceSession>>,
     {
-        #[cfg(any(test, feature = "channel-telegram-account"))]
-        anyhow::ensure!(
-            media.live_text.is_none(),
-            "provider user text capability unavailable"
-        );
         let (tx, attachment) = self.reserve_owned_media(&media)?;
         let stop = media.stop.clone();
         let mut provider = tokio::select! {
@@ -1045,6 +1042,23 @@ impl SpeechToSpeechChannel {
                 .ok_or_else(|| anyhow::Error::msg("media admission closed"))?;
             current.sender = Some(ReplySender::Native(provider.control.clone()));
         }
+        #[cfg(any(test, feature = "channel-telegram-account"))]
+        let mut ready_signal = None;
+        #[cfg(any(test, feature = "channel-telegram-account"))]
+        let input = media.live_text.take().map(|inbox| {
+            let (ready, opened) = tokio::sync::oneshot::channel();
+            ready_signal = Some(ready);
+            let stop = stop.clone();
+            let sender = native_account_route::LiveTextWriter::Owned(provider.control.clone());
+            async move {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return,
+                    result = opened => if result.is_err() { return; },
+                }
+                inbox.drive(sender, stop).await;
+            }
+        });
         let mut ready = false;
         let mut interrupted = false;
         // Replay of an already settled provider ID cannot create a new turn.
@@ -1052,65 +1066,84 @@ impl SpeechToSpeechChannel {
         const MAX_DELEGATIONS: usize = 4096;
         let mut seen = std::collections::HashSet::new();
         let mut idle = tokio::time::Instant::now() + self.idle_timeout;
-        loop {
-            tokio::select! {
-                biased;
-                _ = attachment.stop.notified() => return Ok(()),
-                _ = stop.cancelled() => return Ok(()),
-                _ = tx.closed() => anyhow::bail!("owned dispatcher closed"),
-                event = provider.events.recv() => {
-                    idle = tokio::time::Instant::now() + self.idle_timeout;
-                    match event {
-                        Some(OwnedVoiceEvent::Ready) if !ready => ready = true,
-                        Some(OwnedVoiceEvent::Consult { id, prompt }) if ready => {
-                            anyhow::ensure!(!id.is_empty() && id.len() <= 512, "invalid media delegation ID");
-                            anyhow::ensure!(seen.len() < MAX_DELEGATIONS && seen.insert(id.clone()),
-                                "duplicate or excessive media delegation");
-                            let Some(msg) = self.offer_media_delegation(&attachment.id, &prompt, Some(id))? else {
-                                return Ok(());
-                            };
-                            tokio::select! {
-                                biased;
-                                _ = stop.cancelled() => return Ok(()),
-                                _ = attachment.stop.notified() => return Ok(()),
-                                sent = tx.send(msg) => sent.map_err(|_| anyhow::Error::msg("owned dispatcher closed"))?,
+        let drive = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = attachment.stop.notified() => return Ok(()),
+                    _ = stop.cancelled() => return Ok(()),
+                    _ = tx.closed() => anyhow::bail!("owned dispatcher closed"),
+                    event = provider.events.recv() => {
+                        idle = tokio::time::Instant::now() + self.idle_timeout;
+                        match event {
+                            Some(OwnedVoiceEvent::Ready) if !ready => {
+                                ready = true;
+                                #[cfg(any(test, feature = "channel-telegram-account"))]
+                                if let Some(signal) = ready_signal.take() {
+                                    let _ = signal.send(());
+                                }
+                            },
+                            Some(OwnedVoiceEvent::Consult { id, prompt }) if ready => {
+                                anyhow::ensure!(!id.is_empty() && id.len() <= 512, "invalid media delegation ID");
+                                anyhow::ensure!(seen.len() < MAX_DELEGATIONS && seen.insert(id.clone()),
+                                    "duplicate or excessive media delegation");
+                                let Some(msg) = self.offer_media_delegation(&attachment.id, &prompt, Some(id))? else {
+                                    return Ok(());
+                                };
+                                tokio::select! {
+                                    biased;
+                                    _ = stop.cancelled() => return Ok(()),
+                                    _ = attachment.stop.notified() => return Ok(()),
+                                    sent = tx.send(msg) => sent.map_err(|_| anyhow::Error::msg("owned dispatcher closed"))?,
+                                }
                             }
+                            Some(OwnedVoiceEvent::Audio(samples)) if ready => {
+                                if !interrupted {media.output(&samples)?;}
+                            }
+                            Some(OwnedVoiceEvent::Interrupted) if ready => {
+                                media.interrupt();
+                                interrupted = true;
+                            }
+                            Some(OwnedVoiceEvent::TurnComplete) if ready => {
+                                media.finish_turn()?;
+                                interrupted = false;
+                            }
+                            Some(OwnedVoiceEvent::TurnCompleteTracked { consumed }) if ready && !interrupted => {
+                                media.finish_turn_tracked(consumed)?;
+                            }
+                            Some(OwnedVoiceEvent::Closed) | None => anyhow::bail!("media provider closed"),
+                            _ => anyhow::bail!("invalid media provider event"),
                         }
-                        Some(OwnedVoiceEvent::Audio(samples)) if ready => {
-                            if !interrupted {media.output(&samples)?;}
-                        }
-                        Some(OwnedVoiceEvent::Interrupted) if ready => {
-                            media.interrupt();
-                            interrupted = true;
-                        }
-                        Some(OwnedVoiceEvent::TurnComplete) if ready => {
-                            media.finish_turn()?;
-                            interrupted = false;
-                        }
-                        Some(OwnedVoiceEvent::TurnCompleteTracked { consumed }) if ready && !interrupted => {
-                            media.finish_turn_tracked(consumed)?;
-                        }
-                        Some(OwnedVoiceEvent::Closed) | None => anyhow::bail!("media provider closed"),
-                        _ => anyhow::bail!("invalid media provider event"),
                     }
-                }
-                _ = tokio::time::sleep_until(idle) => anyhow::bail!("media provider idle timeout"),
-                frame = media.capture.recv(), if ready => {
-                    let Some((expires, samples)) = frame else {return Ok(());};
-                    if std::time::Instant::now() >= expires {continue;}
-                    tokio::select! {
-                        biased;
-                        _ = stop.cancelled() => return Ok(()),
-                        _ = attachment.stop.notified() => return Ok(()),
-                        // The control contract owns the exact write deadline;
-                        // a proved unoffered frame is not a failed transport.
-                        result = provider.control.send_capture(samples, expires) => {
-                            result.map_err(|_| anyhow::Error::msg("media provider capture write unconfirmed"))?;
+                    _ = tokio::time::sleep_until(idle) => anyhow::bail!("media provider idle timeout"),
+                    frame = media.capture.recv(), if ready => {
+                        let Some((expires, samples)) = frame else {return Ok(());};
+                        if std::time::Instant::now() >= expires {continue;}
+                        tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return Ok(()),
+                            _ = attachment.stop.notified() => return Ok(()),
+                            // The control contract owns the exact write deadline;
+                            // a proved unoffered frame is not a failed transport.
+                            result = provider.control.send_capture(samples, expires) => {
+                                result.map_err(|_| anyhow::Error::msg("media provider capture write unconfirmed"))?;
+                            }
                         }
                     }
                 }
             }
+        };
+        #[cfg(any(test, feature = "channel-telegram-account"))]
+        if let Some(input) = input {
+            let driver = async {
+                let result = drive.await;
+                stop.cancel();
+                result
+            };
+            let (result, ()) = tokio::join!(driver, input);
+            return result;
         }
+        drive.await
     }
 
     async fn drive_session(
