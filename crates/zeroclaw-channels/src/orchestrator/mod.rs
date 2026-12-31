@@ -57102,7 +57102,7 @@ api_key = "other-key"
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 tx.send(msg).await.unwrap();
                 drop(tx);
-                run_message_dispatch_loop_until_cancelled(rx, router, 1, cancel).await;
+                run_message_dispatch_loop_until_cancelled(rx, router, 1, cancel, None).await;
                 assert_eq!(fixture.generic.load(Ordering::SeqCst), 0, "{mode}");
                 let finals = fixture.finals.lock().await;
                 assert_eq!(

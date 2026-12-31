@@ -1830,7 +1830,7 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
         let (tx, inbound) = tokio::sync::mpsc::channel(2);
         tx.send(msg).await.unwrap();
         let dispatch =
-            run_message_dispatch_loop_until_cancelled(inbound, router, 2, generation.clone());
+            run_message_dispatch_loop_until_cancelled(inbound, router, 2, generation.clone(), None);
         let mut rx = f.take_native_media_receiver().await.unwrap();
         if native_tools && reader {
             let native = async {
@@ -2349,13 +2349,14 @@ async fn assert_native_stop_releases_active_turn(
         None,
     );
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let dispatch = ::zeroclaw_spawn::spawn!(run_message_dispatch_loop_until_cancelled(
+    let dispatch_future = run_message_dispatch_loop_until_cancelled(
         rx,
         router,
         1,
         generation.clone(),
         Some(native.clone()),
-    ));
+    );
+    let dispatch = ::zeroclaw_spawn::spawn!(dispatch_future);
     tx.send(msg).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while provider.in_flight.load(Ordering::SeqCst) == 0 {
@@ -2852,7 +2853,8 @@ async fn telegram_account_photo_revoke_or_delete_does_not_cancel_dispatch_genera
         let mut offers = f.take_native_media_receiver().await.unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         let generation = CancellationToken::new();
-        let dispatch = run_message_dispatch_loop_until_cancelled(rx, router, 2, generation.clone());
+        let dispatch =
+            run_message_dispatch_loop_until_cancelled(rx, router, 2, generation.clone(), None);
         let native = async {
             tx.send(photo).await.unwrap();
             let offer = offers.recv().await.unwrap();
