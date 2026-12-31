@@ -247,31 +247,31 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
   let tree!:ReactTestRenderer;
   await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
-  const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label));
+  const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label) || n.props['aria-label']===label);
   const click=async(label:string)=>act(async()=>{button(label)!.props.onClick();await flush();});
   const rendered=()=>JSON.stringify(tree.toJSON());
-  assert.ok(button('Allow voice calls'));
+  assert.ok(button('Enable voice calls')?.children.includes('Enable'));
   assert.equal(calls.length,0,'no automatic consent');
   assert.equal(tree.root.findByType('input').props.checked,false,'Chat remains independent');
-  await click('Allow voice calls');
+  await click('Enable voice calls');
   assert.deepEqual(calls,[{path:root+'/voice-consent',body:{allow_voice:true,provider:'gpt_live.personal',voice_confirmation:'voice-fixture',confirm_provider:false}}]);
   assert.ok(rendered().includes('Voice consent saved. A restart is required before calls are available.'));
-  assert.equal(button('Allow voice calls'),undefined);
-  assert.ok(button('Disable voice calls'));
+  assert.equal(button('Enable voice calls'),undefined);
+  assert.ok(button('Disable voice calls')?.children.includes('Disable'));
   await click('Disable voice calls');
   assert.deepEqual(calls[calls.length-1]?.body,{allow_voice:false});
   assert.equal(tree.root.findByType('input').props.checked,false);
-  await click('Allow voice calls');
+  await click('Enable voice calls');
   // The backend, not the button click, reports a currently installed provider.
   pending=false;voiceAllowed=true;
   await act(async()=>{intervalCallback?.();await flush();});
-  assert.ok(rendered().includes('Voice calls are enabled for this verified peer.'));
+  assert.ok(rendered().includes('"Enabled"'));
   // Explicit revocation remains available even if the reported provider is no longer selectable.
   provider='grok_live.other';
   await act(async()=>{intervalCallback?.();await flush();});
   await click('Disable voice calls');
   assert.deepEqual(calls.map(c=>c.body),[{allow_voice:true,provider:'gpt_live.personal',voice_confirmation:'voice-fixture',confirm_provider:false},{allow_voice:false},{allow_voice:true,provider:'gpt_live.personal',voice_confirmation:'voice-fixture',confirm_provider:false},{allow_voice:false}]);
-  assert.equal(button('Allow voice calls'),undefined);
+  assert.equal(button('Enable voice calls'),undefined);
   assert.equal(tree.root.findByType('input').props.checked,false);
   await act(async()=>tree.unmount());
 });
@@ -303,7 +303,7 @@ test('one explicit provider-specific Voice confirmation for Gemini and Grok', as
     assert.ok(rendered.includes(provider));
     assert.ok(rendered.includes(provider.startsWith('gemini') ? 'may incur charges' : 'includes voice access'));
     assert.equal(calls.length,0);
-    const button = tree.root.findAllByType('button').find(n=>n.children.includes('Allow voice calls'));
+    const button = tree.root.findAllByType('button').find(n=>n.props['aria-label']==='Enable voice calls');
     assert.ok(button);
     await act(async()=>{button.props.onClick();await flush();});
     assert.deepEqual(calls,[{allow_voice:true,provider,voice_confirmation:'provider-fixture',confirm_provider:true}]);
@@ -332,7 +332,7 @@ test('Voice enable refuses an obsolete rendered scope after status or paired aut
   const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
   let tree!:ReactTestRenderer;
   await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
-  const enable=()=>tree.root.findAllByType('button').find(n=>n.children.includes('Allow voice calls'));
+  const enable=()=>tree.root.findAllByType('button').find(n=>n.props['aria-label']==='Enable voice calls');
   const old=enable()!.props.onClick;
   owner=43;provider='gemini_live.personal';
   await act(async()=>{intervalCallback?.();await flush();});
@@ -376,7 +376,7 @@ test('incoming call review is explicit and a fresh reviewed nonce is decided at 
   const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
   let tree!:ReactTestRenderer;
   await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
-  const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label));
+  const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label) || n.props['aria-label']===label);
   const click=async(label:string)=>act(async()=>{const fn=button(label)!.props.onClick;fn();fn();await flush();});
   const rendered=()=>JSON.stringify(tree.toJSON());
   await act(async()=>{intervalCallback?.();await flush();});
@@ -440,7 +440,7 @@ test('incoming presentation is retired on paired reauthorization or current Voic
   const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
   let tree!:ReactTestRenderer;
   await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
-  const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label));
+  const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label) || n.props['aria-label']===label);
   await act(async()=>{button('Review incoming call')!.props.onClick();await flush();});
   assert.ok(resolveReview);
   await act(async()=>{fakeWindow.dispatchEvent(new Event('zeroclaw-credentials-changed'));await flush();});

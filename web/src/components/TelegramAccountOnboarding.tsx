@@ -420,8 +420,8 @@ export function TelegramAccountOnboarding() {
               voicePending ? 'telegram_account.voice.restart_required' :
               canAllowVoice ? 'telegram_account.voice.not_allowed' : 'telegram_account.voice.unavailable')}</p>
             {canAllowVoice && <p className="text-xs text-pc-text-muted">{t(gemini ? 'telegram_account.voice.gemini_help' : grok ? 'telegram_account.voice.grok_help' : 'telegram_account.voice.request_help')}</p>}
-            {canAllowVoice && <Button disabled={busy} onClick={() => changeVoiceConsent(true)}>{t('telegram_account.voice.allow')}</Button>}
-            {canRevokeVoice && <Button variant="ghost" disabled={busy} onClick={() => changeVoiceConsent(false)}>{t('telegram_account.voice.revoke')}</Button>}
+            {canAllowVoice && <Button disabled={busy} aria-label={t('telegram_account.voice.allow')} onClick={() => changeVoiceConsent(true)}>{t('entity_toggle.enable')}</Button>}
+            {canRevokeVoice && <Button variant="ghost" disabled={busy} aria-label={t('telegram_account.voice.revoke')} onClick={() => changeVoiceConsent(false)}>{t('entity_toggle.disable')}</Button>}
             {incomingScope && <div className="space-y-2">
               <Button variant="ghost" disabled={busy} onClick={reviewIncoming}>{t('telegram_account.incoming.review')}</Button>
               {incomingNotice && <p aria-live="polite">{t('telegram_account.incoming.' + incomingNotice)}</p>}
