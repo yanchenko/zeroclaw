@@ -70,6 +70,15 @@ pub enum CommandExecution {
     GoalAdmission,
 }
 
+/// Bot command-menu presentation is narrower than channel command admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelegramBotMenu {
+    /// Stable position among the built-in Bot menu commands.
+    pub order: u8,
+    /// Localized Telegram menu label, not the generic command-help text.
+    pub description_key: &'static str,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct CommandSpec {
     /// Stable id for code that should not branch on display text.
@@ -86,6 +95,9 @@ pub struct CommandSpec {
     pub surfaces: &'static [CommandSurface],
     /// Current owner of command execution.
     pub execution: CommandExecution,
+    /// Explicit Bot menu presentation; not part of the serialized command API.
+    #[serde(skip)]
+    pub telegram_bot_menu: Option<TelegramBotMenu>,
 }
 
 impl CommandSpec {
@@ -128,6 +140,7 @@ static BUILTIN_COMMANDS: &[CommandSpec] = &[
         description_key: "command-help-description",
         surfaces: CHANNEL_AND_TUI,
         execution: CommandExecution::ClientLocal,
+        telegram_bot_menu: None,
     },
     CommandSpec {
         id: BuiltinCommandId::Clear,
@@ -137,6 +150,10 @@ static BUILTIN_COMMANDS: &[CommandSpec] = &[
         description_key: "command-clear-description",
         surfaces: CHANNEL_ONLY,
         execution: CommandExecution::RuntimeCommand,
+        telegram_bot_menu: Some(TelegramBotMenu {
+            order: 1,
+            description_key: "channel-telegram-cmd-clear-desc",
+        }),
     },
     CommandSpec {
         id: BuiltinCommandId::New,
@@ -146,6 +163,10 @@ static BUILTIN_COMMANDS: &[CommandSpec] = &[
         description_key: "command-new-description",
         surfaces: CHANNEL_AND_TUI,
         execution: CommandExecution::RuntimeCommand,
+        telegram_bot_menu: Some(TelegramBotMenu {
+            order: 0,
+            description_key: "channel-telegram-cmd-new-desc",
+        }),
     },
     CommandSpec {
         id: BuiltinCommandId::Stop,
@@ -155,6 +176,10 @@ static BUILTIN_COMMANDS: &[CommandSpec] = &[
         description_key: "command-stop-description",
         surfaces: CHANNEL_ONLY,
         execution: CommandExecution::RuntimeCommand,
+        telegram_bot_menu: Some(TelegramBotMenu {
+            order: 2,
+            description_key: "channel-telegram-cmd-stop-desc",
+        }),
     },
     CommandSpec {
         id: BuiltinCommandId::Model,
@@ -164,6 +189,10 @@ static BUILTIN_COMMANDS: &[CommandSpec] = &[
         description_key: "command-model-description",
         surfaces: CHANNEL_AND_TUI,
         execution: CommandExecution::RuntimeCommand,
+        telegram_bot_menu: Some(TelegramBotMenu {
+            order: 3,
+            description_key: "channel-telegram-cmd-model-desc",
+        }),
     },
     CommandSpec {
         id: BuiltinCommandId::Models,
@@ -173,6 +202,10 @@ static BUILTIN_COMMANDS: &[CommandSpec] = &[
         description_key: "command-models-description",
         surfaces: CHANNEL_ONLY,
         execution: CommandExecution::RuntimeCommand,
+        telegram_bot_menu: Some(TelegramBotMenu {
+            order: 4,
+            description_key: "channel-telegram-cmd-models-desc",
+        }),
     },
     CommandSpec {
         id: BuiltinCommandId::Config,
@@ -182,6 +215,10 @@ static BUILTIN_COMMANDS: &[CommandSpec] = &[
         description_key: "command-config-description",
         surfaces: CHANNEL_ONLY,
         execution: CommandExecution::RuntimeCommand,
+        telegram_bot_menu: Some(TelegramBotMenu {
+            order: 5,
+            description_key: "channel-telegram-cmd-config-desc",
+        }),
     },
     CommandSpec {
         id: BuiltinCommandId::Thinking,
@@ -191,6 +228,7 @@ static BUILTIN_COMMANDS: &[CommandSpec] = &[
         description_key: "command-thinking-description",
         surfaces: CHANNEL_ONLY,
         execution: CommandExecution::RuntimeCommand,
+        telegram_bot_menu: None,
     },
 ];
 
@@ -205,6 +243,18 @@ pub fn commands_for_surface(
         .iter()
         .copied()
         .filter(move |spec| spec.supports(surface))
+}
+
+/// Canonical commands and their localized description keys, in Telegram's
+/// built-in menu order. This does not change command admission on any surface.
+pub fn telegram_bot_menu_commands() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let mut commands: Vec<_> = commands_for_surface(CommandSurface::Channel)
+        .filter_map(|spec| spec.telegram_bot_menu.map(|menu| (spec.name, menu)))
+        .collect();
+    commands.sort_by_key(|(_, menu)| menu.order);
+    commands
+        .into_iter()
+        .map(|(name, menu)| (name, menu.description_key))
 }
 
 pub fn command_by_name(name: &str) -> Option<CommandSpec> {
