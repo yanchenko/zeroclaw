@@ -386,18 +386,13 @@ pub(crate) enum LiveNoticeKind {
 }
 #[cfg(feature = "channel-speech-to-speech")]
 impl LiveNoticeKind {
-    fn text(self) -> &'static str {
-        match self {
-            Self::Unsupported => {
-                "Your message was not sent to the live model: this voice session does not support typed input."
-            }
-            Self::NotOffered => {
-                "Your message was not sent to the live model. Please resend it if needed."
-            }
-            Self::Unknown => {
-                "Delivery to the live model could not be confirmed. It will not be resent automatically."
-            }
-        }
+    fn text(self) -> String {
+        let key = match self {
+            Self::Unsupported => "channel-telegram-account-live-input-unsupported",
+            Self::NotOffered => "channel-telegram-account-live-input-not-offered",
+            Self::Unknown => "channel-telegram-account-live-input-delivery-unknown",
+        };
+        zeroclaw_i18n::get_required_cli_string(key)
     }
 }
 #[cfg(feature = "channel-speech-to-speech")]
@@ -1725,6 +1720,7 @@ impl TelegramAccountChannel {
                 .await
                 .map_err(|_| anyhow::Error::msg("account notice queue unavailable"))?
                 .map_err(|_| anyhow::Error::msg("account notice queue closed"))?;
+        let text = notice.kind.text();
         self.worker
             .call(move |s| {
                 s.expire(Instant::now());
@@ -1781,7 +1777,7 @@ impl TelegramAccountChannel {
                 let _ = outbound.send(OutboundText {
                     purpose: OutboundPurpose::LiveNotice(ticket.message_id),
                     captured: ticket.captured,
-                    text: notice.kind.text().into(),
+                    text,
                     cancel: None,
                     deadline: ticket.deadline.min(Instant::now() + COMMAND_TIMEOUT),
                     completion,
