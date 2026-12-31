@@ -430,6 +430,7 @@ test('transcript is explicitly enabled, read, expired and cleared without backgr
   const root='/api/telegram-account/onboarding';
   const json=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
   let enabled=false;
+  let retainedCallId:string|null=null;
   let reads=0;
   const consents:boolean[]=[];
   let expireView:(()=>void)|undefined;
@@ -446,12 +447,14 @@ test('transcript is explicitly enabled, read, expired and cleared without backgr
       phase:'connected',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
       candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,account_generation:1,voice_provider:'gpt_live.personal'},
       verified_username:null,chat_allowed:true,voice_allowed:true,voice_available:true,voice_restart_required:false,
+      transcript:{enabled,last_call_id:retainedCallId},
     });
     assert.equal(init?.cache,'no-store');
     if(path===root+'/transcript-consent'){
       assert.equal(init?.method,'POST');
       enabled=JSON.parse(String(init.body)).allow_transcript;
       consents.push(enabled);
+      if(!enabled) retainedCallId=null;
       return new Response(null,{status:204});
     }
     assert.equal(path,root+'/transcript');
@@ -460,28 +463,36 @@ test('transcript is explicitly enabled, read, expired and cleared without backgr
     reads++;
     // Wall-clock correction during a real GET must not extend the server TTL.
     Date.now=()=>originalNow()-60_000;
-    return json({enabled,last:enabled?{
-      call_id:'opaque-call',turns:[
+    return json({enabled,last:retainedCallId?{
+      call_id:retainedCallId,turns:[
         {role:'caller',sequence:1,text:'fixture-private caller',finalized:true},
         {role:'assistant',sequence:2,text:'<script>fixture-private reply</script>',finalized:false},
       ],gap:true,interrupted:true,missing_caller:false,missing_assistant:false,coverage_unknown:true,
-    }:null,expires_in_secs:enabled?1:0});
+    }:null,expires_in_secs:retainedCallId?1:0});
   };
   const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
   let tree!:ReactTestRenderer;
   try {
     await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
-    const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label));
+    const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label) || n.props['aria-label']===label);
     const click=async(label:string)=>act(async()=>{button(label)!.props.onClick();await flush();});
     const rendered=()=>JSON.stringify(tree.toJSON());
     await act(async()=>{intervalCallback?.();await flush();});
     assert.equal(reads,0,'ordinary status refresh must never read raw transcript');
     assert.deepEqual(consents,[]);
-    assert.ok(button('Enable transcript for next call'));
+    assert.ok(button('Enable transcript for next call')?.children.includes('Enable'));
+    assert.ok(!button('Disable and clear transcript'));
+    assert.ok(!button('View last call transcript'));
     assert.ok(!rendered().includes('fixture-private'));
     await click('Enable transcript for next call');
     assert.deepEqual(consents,[true]);
     assert.equal(reads,0,'enable must not automatically read the last call');
+    assert.ok(button('Disable and clear transcript')?.children.includes('Disable'));
+    assert.ok(!button('Enable transcript for next call'));
+    assert.ok(!button('View last call transcript'));
+    retainedCallId='opaque-call';
+    await act(async()=>{intervalCallback?.();await flush();});
+    assert.equal(reads,0,'call retention metadata must not read transcript text');
     await click('View last call transcript');
     assert.equal(reads,1);
     assert.ok(rendered().includes('fixture-private caller'));
@@ -494,15 +505,29 @@ test('transcript is explicitly enabled, read, expired and cleared without backgr
     assert.ok(!rendered().includes('opaque-call'));
     assert.equal(tree.root.findAllByType('script').length,0);
     assert.equal(tree.root.findAll(n=>n.props.dangerouslySetInnerHTML!==undefined).length,0);
+    retainedCallId='replacement-call';
+    await act(async()=>{intervalCallback?.();await flush();});
+    assert.ok(!rendered().includes('fixture-private'),'a newer retained call invalidates the old view');
+    assert.ok(button('View last call transcript'));
+    await click('View last call transcript');
+    assert.ok(rendered().includes('fixture-private'));
     assert.ok(expireView,'backward wall clock adjustment cannot extend remaining server TTL');
-    await act(async()=>{expireView!();await flush();});
+    retainedCallId=null;
+    await act(async()=>{expireView!();intervalCallback?.();await flush();});
     assert.ok(!rendered().includes('fixture-private'),'local view expires no later than server TTL');
+    assert.ok(!button('View last call transcript'));
+    assert.ok(button('Disable and clear transcript')?.children.includes('Disable'));
+    retainedCallId='next-call'; // another captured call
+    await act(async()=>{intervalCallback?.();await flush();});
     await click('View last call transcript');
     assert.ok(rendered().includes('fixture-private'));
     await click('Disable and clear transcript');
     assert.deepEqual(consents,[true,false]);
+    assert.ok(button('Enable transcript for next call')?.children.includes('Enable'));
+    assert.ok(!button('Disable and clear transcript'));
+    assert.ok(!button('View last call transcript'));
     assert.ok(!rendered().includes('fixture-private'));
-    assert.equal(reads,2);
+    assert.equal(reads,3);
     assert.ok(!JSON.stringify([...stored]).includes('fixture-private'),'no browser persistence');
   } finally {
     Date.now=originalNow;
@@ -532,6 +557,7 @@ test('transcript response and controls cannot outlive paired authority or curren
       phase:'connected',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
       candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:owner,owner_chat_id:owner,account_generation:generation,voice_provider:'gpt_live.personal'},
       verified_username:null,chat_allowed:true,voice_allowed:voiceAllowed,voice_available:voiceAllowed,voice_restart_required:false,
+      transcript:voiceAllowed ? {enabled:true,last_call_id:"scope-private"} : null,
     });
     if(path===root+'/transcript'){
       reads++;
@@ -546,7 +572,7 @@ test('transcript response and controls cannot outlive paired authority or curren
   let tree!:ReactTestRenderer;
   await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
   try {
-    const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label));
+    const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label) || n.props['aria-label']===label);
     const rendered=()=>JSON.stringify(tree.toJSON());
     await act(async()=>{button('View last call transcript')!.props.onClick();await flush();});
     assert.ok(resolveRead);
@@ -569,7 +595,7 @@ test('transcript response and controls cannot outlive paired authority or curren
     voiceAllowed=false;
     await act(async()=>{intervalCallback?.();await flush();});
     assert.ok(!rendered().includes('scope-private transcript'));
-    assert.equal(button('View last call transcript'),undefined);
+    assert.ok(!button('View last call transcript'));
     assert.equal(reads,3);
   } finally {
     await act(async()=>tree.unmount());

@@ -19,6 +19,8 @@ use std::{
 };
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
+#[cfg(feature = "native-calls")]
+use zeroclaw_channels::speech_to_speech::voice_transcript::VoiceTranscriptCaptureStatus;
 use zeroclaw_channels::{
     orchestrator::NativeAccountRegistration,
     telegram_account::{AccountEnrollment, NativeIncomingCallOffer},
@@ -394,6 +396,8 @@ pub struct SetupStatus {
     pub voice_allowed: bool,
     pub voice_available: bool,
     pub voice_restart_required: bool,
+    #[cfg(feature = "native-calls")]
+    pub transcript: Option<VoiceTranscriptCaptureStatus>,
 }
 struct Draft {
     setup_id: String,
@@ -592,6 +596,8 @@ impl WebAccountController {
                 voice_allowed: false,
                 voice_available: false,
                 voice_restart_required: false,
+                #[cfg(feature = "native-calls")]
+                transcript: None,
             };
         }
         if let Some(active) = state.active.as_mut() {
@@ -650,6 +656,13 @@ impl WebAccountController {
                     && live.revision() == revision;
                 result.voice_available = result.voice_allowed;
                 result.voice_restart_required = current.is_some() && !result.voice_allowed;
+                #[cfg(feature = "native-calls")]
+                if result.voice_allowed {
+                    result.transcript = active.control.voice_transcript_capture_status().await.ok();
+                    if live.revision() != revision {
+                        result.transcript = None;
+                    }
+                }
             }
             if expose_prompt && (prompt.is_some() || qr_matrix.is_some()) {
                 result.phase = if prompt.is_some() { "login" } else { "qr" };
@@ -1748,6 +1761,8 @@ fn empty_status(phase: &'static str) -> SetupStatus {
         voice_allowed: false,
         voice_available: false,
         voice_restart_required: false,
+        #[cfg(feature = "native-calls")]
+        transcript: None,
     }
 }
 
