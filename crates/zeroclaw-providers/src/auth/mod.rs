@@ -2518,9 +2518,9 @@ mod tests {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         let directory = tempfile::tempdir().unwrap();
         let auth = AuthService::new(directory.path(), true);
-        let jwt = |account: &str, label: &str| {
+        let jwt = |account: &str, subject: &str, label: &str| {
             let claim = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&serde_json::json!({
-                "email": account, "jti": label
+                "email": account, "sub": subject, "jti": label
             })).unwrap());
             format!("fixture.{claim}.fixture")
         };
@@ -2534,15 +2534,18 @@ mod tests {
                 auth.store_xai_tokens("voice", tokens, account, true).await.unwrap();
             }
         };
-        store(jwt("account-a", "first"), Some("account-a".into()), Some("api:access".into())).await;
+        store(jwt("account-a", "subject-a", "first"), Some("account-a".into()), Some("api:access".into())).await;
         let binding = auth.xai_voice_binding("xai:voice").await.unwrap().unwrap();
         let before = tokio::fs::read(auth.store.path()).await.unwrap();
         let selected = auth.get_xai_voice_oauth_access_bound("xai:voice", binding).await.unwrap().unwrap();
         assert!(selected.refresh_token.is_none());
         assert_eq!(tokio::fs::read(auth.store.path()).await.unwrap(), before);
-        store(jwt("account-a", "next"), Some("account-a".into()), Some("api:access".into())).await;
-        assert_eq!(auth.xai_voice_binding("xai:voice").await.unwrap(), Some(binding));
-        store(jwt("account-b", "replacement"), Some("account-b".into()), Some("api:access".into())).await;
+        // A locally decoded unsigned JWT claim cannot prove stable ownership.
+        // Same email after rotation and a different subject under that email
+        // each require a fresh explicit grant.
+        store(jwt("account-a", "subject-a", "next"), Some("account-a".into()), Some("api:access".into())).await;
+        assert!(auth.get_xai_voice_oauth_access_bound("xai:voice", binding).await.unwrap().is_none());
+        store(jwt("account-a", "subject-b", "replacement"), Some("account-a".into()), Some("api:access".into())).await;
         assert!(auth.get_xai_voice_oauth_access_bound("xai:voice", binding).await.unwrap().is_none());
         store("opaque-fixture-one".into(), None, Some("api:access".into())).await;
         let opaque = auth.xai_voice_binding("xai:voice").await.unwrap().unwrap();
