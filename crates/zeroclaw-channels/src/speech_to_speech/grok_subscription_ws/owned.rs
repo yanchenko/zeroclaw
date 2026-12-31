@@ -4,7 +4,7 @@
 //! agent dispatch. Provider registration is still a separate gate.
 use super::*;
 use crate::speech_to_speech::owned_provider::{
-    OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession,
+    CaptureWriteOutcome, OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession,
 };
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -25,6 +25,20 @@ impl OwnedVoiceControl for OwnedGrokControl {
             .send_pcm(frame, self.deadline.min(deadline.into()))
             .await
             .map_err(|e| anyhow::Error::msg(format!("Grok PCM write refused: {e:?}")))
+    }
+
+    async fn send_capture(
+        &self,
+        frame: [i16; 320],
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<CaptureWriteOutcome> {
+        if Instant::now() >= self.deadline {
+            anyhow::bail!("Grok session deadline expired");
+        }
+        self.inner
+            .send_capture(frame, self.deadline.min(deadline.into()))
+            .await
+            .map_err(|e| anyhow::Error::msg(format!("Grok PCM write unconfirmed: {e:?}")))
     }
 
     async fn send_reply(
