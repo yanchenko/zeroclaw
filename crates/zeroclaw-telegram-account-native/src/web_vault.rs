@@ -48,7 +48,11 @@ impl EnrollmentScope {
     /// separate authorization decisions, not granted by this lookup.
     pub fn validate_config(&self, config: &Config) -> Result<()> {
         let profile = config.telegram_account_web_profile(&self.alias, &self.agent)?;
-        self.validate_profile(profile)?;
+        self.validate_repair_profile(profile)?;
+        ensure!(
+            profile.voice_provider == self.voice_provider,
+            "Telegram protected enrollment voice provider changed"
+        );
         ensure!(
             config.telegram_account_bound_peer(&self.alias)? == Some(self.owner_id),
             "Telegram verified peer is not bound"
@@ -59,7 +63,7 @@ impl EnrollmentScope {
     /// The trusted record also identifies a saved enrollment when its public
     /// peer permission is revoked. Repair may verify that enrollment again,
     /// but cannot restore consent without explicit confirmation.
-    pub(super) fn validate_profile(
+    pub(super) fn validate_repair_profile(
         &self,
         profile: &zeroclaw_config::schema::TelegramAccountConfig,
     ) -> Result<()> {
@@ -71,7 +75,6 @@ impl EnrollmentScope {
                 && self.owner_id != self.self_id
                 && (1..=(1u64 << 53) - 1).contains(&self.owner_id)
                 && profile.api_id == self.api_id
-                && profile.voice_provider == self.voice_provider
                 && Path::new(&profile.state_directory).canonicalize()? == self.state_directory
                 && Path::new(&profile.native_library).canonicalize()? == self.native_library,
             "Telegram protected enrollment no longer matches configuration"
@@ -294,6 +297,34 @@ impl Vault {
         self.write_protected(record)
     }
 
+    /// The paired enrollment controller calls this only after explicit
+    /// saved-credential repair and reverified identity. The provider
+    /// selection can change, but not identity, credentials or grants.
+    #[cfg(feature = "web-onboarding")]
+    pub(super) fn rebind_voice_provider_after_repair(&self, record: &VaultRecord) -> Result<()> {
+        let old = self.read()?;
+        let mut expected = old.scope.clone();
+        expected
+            .voice_provider
+            .clone_from(&record.scope.voice_provider);
+        ensure!(
+            expected == record.scope
+                && old.scope.voice_provider != record.scope.voice_provider
+                && old.backend == record.backend
+                && old.api_hash == record.api_hash
+                && old.database_key == record.database_key
+                && !record.chat_allowed
+                && record.grant_nonce.is_none()
+                && record.voice_grant.is_none()
+                && !self.remembered(&old)
+                && self.remembered_voice(&old).is_none(),
+            "Telegram protected scope changed"
+        );
+        clear_grant_marker(&self.root)?;
+        clear_voice_grant_marker(&self.root)?;
+        self.write_protected(record)
+    }
+
     fn write_protected(&self, record: &VaultRecord) -> Result<()> {
         ensure!(self.scope_matches(record), "Telegram vault scope mismatch");
         let bytes = Zeroizing::new(
@@ -494,7 +525,7 @@ impl Vault {
     }
 
     #[cfg(test)]
-    fn remember_voice(&self, record: &mut VaultRecord, grant: VoiceGrant) -> Result<()> {
+    pub(super) fn remember_voice(&self, record: &mut VaultRecord, grant: VoiceGrant) -> Result<()> {
         self.remember_voice_with_publish(record, grant, atomic_private_write)
     }
 

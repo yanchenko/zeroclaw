@@ -252,7 +252,7 @@ fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
             record.scope.alias == alias && record.scope.agent == agent,
             "Telegram saved enrollment scope mismatch"
         );
-        record.scope.validate_profile(profile)?;
+        record.scope.validate_repair_profile(profile)?;
         Some(record.scope.enrollment())
     } else {
         None
@@ -288,6 +288,35 @@ fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
         voice_provider: profile.and_then(|p| p.voice_provider.clone()),
         config_dir: config_dir(config)?.canonicalize()?,
     })
+}
+
+/// Read the exact saved identity and retire both old grants before native
+/// repair. The selected supported provider is a new declaration, not an old
+/// Voice grant. Its protected scope is only changed after fresh confirmation.
+fn saved_repair_record(
+    plan: &SetupPlan,
+    form: &BeginEnrollment,
+    existing: AccountEnrollment,
+) -> Result<VaultRecord> {
+    let state = private_dir(&plan.state, false)?;
+    let vault = Vault::open(&plan.config_dir, &state, &form.alias)?;
+    let old = vault.read()?;
+    ensure!(
+        old.scope.enrollment() == existing
+            && old.scope.alias == form.alias
+            && old.scope.agent == form.agent
+            && old.scope.operator == form.operator
+            && old.scope.api_id == form.api_id
+            && old.scope.state_directory == state
+            && old.scope.native_library == plan.library
+            && old.scope.native_digest == plan.digest,
+        "Telegram managed repair scope mismatch"
+    );
+    let chat = revoke_remembered(&plan.config_dir, &old.scope);
+    let voice = revoke_remembered_voice(&plan.config_dir, &old.scope);
+    chat?;
+    voice?;
+    Ok(old)
 }
 
 impl SetupPlan {
@@ -342,6 +371,7 @@ pub struct SetupStatus {
     pub prompt: Option<&'static str>,
     pub prompt_id: Option<String>,
     pub qr_matrix: Option<QrMatrix>,
+    #[serde(serialize_with = "serialize_status_candidate")]
     pub candidate: Option<EnrollmentScope>,
     pub verified_identity: Option<String>,
     pub chat_allowed: bool,
@@ -349,6 +379,21 @@ pub struct SetupStatus {
     pub voice_allowed: bool,
     pub voice_available: bool,
 }
+
+// The public dashboard needs an exact opaque generation, including values
+// outside JavaScript's safe integer range. The protected record keeps its u64.
+fn serialize_status_candidate<S: serde::Serializer>(
+    candidate: &Option<EnrollmentScope>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let Some(scope) = candidate else {
+        return serializer.serialize_none();
+    };
+    let mut value = serde_json::to_value(scope).map_err(serde::ser::Error::custom)?;
+    value["account_generation"] = scope.account_generation.to_string().into();
+    value.serialize(serializer)
+}
+
 struct Draft {
     setup_id: String,
     operator: String,
@@ -636,27 +681,9 @@ impl WebAccountController {
                 form.api_hash.is_empty(),
                 "Telegram managed repair uses stored credentials"
             );
-            let state = private_dir(&plan.state, false)?;
-            let vault = Vault::open(config_dir(config)?, &state, &form.alias)?;
-            let old = vault.read()?;
-            ensure!(
-                old.scope.enrollment() == existing
-                    && old.scope.alias == form.alias
-                    && old.scope.agent == form.agent
-                    && old.scope.operator == form.operator
-                    && old.scope.api_id == form.api_id
-                    && old.scope.state_directory == state
-                    && old.scope.native_library == plan.library
-                    && old.scope.native_digest == plan.digest
-                    && old.scope.voice_provider == plan.voice_provider,
-                "Telegram managed repair scope mismatch"
-            );
-            let chat = revoke_remembered(config_dir(config)?, &old.scope);
-            let voice = revoke_remembered_voice(config_dir(config)?, &old.scope);
-            chat?;
-            voice?;
+            let old = saved_repair_record(&plan, &form, existing)?;
             (
-                state,
+                old.scope.state_directory.clone(),
                 Zeroizing::new(old.database_key.clone()),
                 existing.account_generation,
                 Zeroizing::new(old.api_hash.clone()),
@@ -952,6 +979,20 @@ impl WebAccountController {
             &record.scope.state_directory,
             &record.scope.alias,
         )?;
+        // Only explicit saved-credential repair may change the selected
+        // provider, after the exact enrolled identity is reverified. No
+        // positive grant crosses this protected scope change.
+        if vault.record_exists()? && vault.read()?.scope != record.scope {
+            ensure!(
+                draft.plan.preview.saved_credentials
+                    && draft.plan.existing == Some(record.scope.enrollment())
+                    && draft.candidate.as_ref().is_some_and(|candidate| {
+                        candidate.enrollment() == record.scope.enrollment()
+                    }),
+                "Telegram protected scope changed"
+            );
+            vault.rebind_voice_provider_after_repair(record)?;
+        }
         clear_voice_grant_marker(&record.scope.state_directory)?;
         record.voice_grant = None;
         if allow_chat {
@@ -1888,6 +1929,148 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_saved_repair_rebinds_only_selected_voice_provider_after_confirmation() {
+        use zeroclaw_config::providers::GptLiveSpeechProviderConfig;
+        for old_selection in [None, Some(SpeechToSpeechProviderRef::new("gpt_live.old"))] {
+            let (_dir, mut initial) = fixture();
+            for alias in ["old", "new"] {
+                initial.providers.speech_to_speech.gpt_live.insert(
+                    alias.into(),
+                    GptLiveSpeechProviderConfig {
+                        auth_profile: Some(format!("openai-codex:{alias}")),
+                        model: Some(GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()),
+                        voice: Some("sol".into()),
+                    },
+                );
+            }
+            initial
+                .channels
+                .telegram_account
+                .get_mut("private")
+                .unwrap()
+                .voice_provider = old_selection.clone();
+            let (mut previous, _tx) = draft(&initial);
+            let mut old = previous.record.take().unwrap();
+            let vault = Vault::open(
+                config_dir(&initial).unwrap(),
+                &old.scope.state_directory,
+                &old.scope.alias,
+            )
+            .unwrap();
+            vault.remember(&mut old).unwrap();
+            if let Some(provider) = old_selection.clone() {
+                vault
+                    .remember_voice(
+                        &mut old,
+                        VoiceGrant {
+                            provider: Some(provider),
+                            profile: "openai-codex:old".into(),
+                            config_digest: [1; 32],
+                            account_binding: Some([2; 32]),
+                            nonce: String::new(),
+                        },
+                    )
+                    .unwrap();
+            }
+            let mut current = committed_config(&initial, &old.scope);
+            let selected = SpeechToSpeechProviderRef::new("gpt_live.new");
+            current
+                .channels
+                .telegram_account
+                .get_mut("private")
+                .unwrap()
+                .voice_provider = Some(selected.clone());
+            // Repair may inspect the same saved identity, but activation cannot
+            // reuse the old provider's protected scope or consent.
+            assert!(old.scope.validate_config(&current).is_err());
+            let setup = plan(&current, "private", "agent").unwrap();
+            let mut form = BeginEnrollment {
+                alias: "private".into(),
+                agent: "agent".into(),
+                operator: "other-operator".into(),
+                owner_identity: "fixture_owner".into(),
+                api_id: old.scope.api_id,
+                api_hash: Zeroizing::new(String::new()),
+                trusted_library_digest: setup.preview.native_digest.clone(),
+                login_method: LoginMethod::Qr,
+            };
+            // Rebinding a provider is not permission to transfer the owner or operator.
+            assert!(saved_repair_record(&setup, &form, old.scope.enrollment()).is_err());
+            assert!(vault.remembered(&vault.read().unwrap()));
+            form.operator = "shared-operator".into();
+            let mut wrong = old.scope.enrollment();
+            wrong.owner_id += 1;
+            assert!(saved_repair_record(&setup, &form, wrong).is_err());
+            assert!(vault.remembered(&vault.read().unwrap()));
+            let saved = saved_repair_record(&setup, &form, old.scope.enrollment()).unwrap();
+            assert_eq!(saved.scope, old.scope);
+            let retired = vault.read().unwrap();
+            assert_eq!(retired.scope, old.scope);
+            assert!(!vault.remembered(&retired));
+            assert!(vault.remembered_voice(&retired).is_none());
+
+            // The actual discovery path creates an ungranted record from the
+            // verified enrollment and the exact selected setup plan.
+            let (mut discovered, _tx) = draft(&current);
+            let new_scope = discovered.record.as_ref().unwrap().scope.clone();
+            discovered.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
+                new_scope.enrollment(),
+            ));
+            let controller = WebAccountController::default();
+            {
+                let mut state = controller.0.lock().await;
+                state.phase = "confirm_owner";
+                state.native_claimed = true;
+                // An unrelated key is not permitted through this dedicated repair.
+                discovered.record.as_mut().unwrap().database_key[0] ^= 1;
+                state.draft = Some(discovered);
+            }
+            assert!(
+                controller
+                    .confirm(&current, "shared-operator", "setup-fixture", true, |_| Ok(
+                        ()
+                    ))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(vault.read().unwrap().scope, old.scope);
+            {
+                let mut state = controller.0.lock().await;
+                state
+                    .draft
+                    .as_mut()
+                    .unwrap()
+                    .record
+                    .as_mut()
+                    .unwrap()
+                    .database_key[0] ^= 1;
+            }
+            let allow_chat = old_selection.is_none();
+            let confirmed = controller
+                .confirm(
+                    &current,
+                    "shared-operator",
+                    "setup-fixture",
+                    allow_chat,
+                    |_| Ok(()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(confirmed.voice_provider, Some(selected));
+            let mut only_provider = old.scope.clone();
+            only_provider.voice_provider = confirmed.voice_provider.clone();
+            assert_eq!(confirmed, only_provider);
+            let persisted = vault.read().unwrap();
+            assert_eq!(persisted.scope, confirmed);
+            assert_eq!(persisted.api_hash, old.api_hash);
+            assert_eq!(persisted.database_key, old.database_key);
+            assert_eq!(vault.remembered(&persisted), allow_chat);
+            assert!(persisted.voice_grant.is_none());
+            assert!(vault.remembered_voice(&persisted).is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn saved_account_rebinding_requires_chat_consent_after_verification() {
         let (_dir, cfg) = fixture();
         let (mut initial, _tx) = draft(&cfg);
@@ -2079,6 +2262,7 @@ mod tests {
         let (_dir, cfg) = fixture();
         let (mut draft, _tx) = draft(&cfg);
         let mut record = draft.record.take().unwrap();
+        record.scope.account_generation = 9_007_199_254_740_993;
         let scope = record.scope.clone();
         let vault = Vault::open(
             config_dir(&cfg).unwrap(),
@@ -2132,11 +2316,11 @@ mod tests {
             });
         }
         controller.restore_consent(&live.handle()).await.unwrap();
-        assert!(
-            controller
-                .status(&live.handle(), "shared-operator")
-                .await
-                .chat_allowed
+        let status = controller.status(&live.handle(), "shared-operator").await;
+        assert!(status.chat_allowed);
+        assert_eq!(
+            serde_json::to_value(&status).unwrap()["candidate"]["account_generation"],
+            "9007199254740993",
         );
         assert!(channel.begin_native_call_observation(epoch).await.is_err());
         vault.revoke_record(&scope).unwrap();
