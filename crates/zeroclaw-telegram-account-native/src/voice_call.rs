@@ -140,6 +140,7 @@ enum FactoryOpen {
 pub struct VoiceEngineFactory {
     ready: Box<dyn Fn() -> bool + Send>,
     opening: FactoryOpen,
+    managed_answer: Option<Box<dyn Fn() -> bool + Send>>,
 }
 impl VoiceEngineFactory {
     pub fn new<R, F>(ready: R, open: F) -> Self
@@ -150,6 +151,7 @@ impl VoiceEngineFactory {
         Self {
             ready: Box::new(ready),
             opening: FactoryOpen::Legacy(Box::new(open)),
+            managed_answer: None,
         }
     }
 
@@ -168,7 +170,17 @@ impl VoiceEngineFactory {
                 prepare: Box::new(prepare),
                 open: Box::new(open),
             },
+            managed_answer: None,
         }
+    }
+
+    #[cfg(all(feature = "web-onboarding", feature = "gpt-subscription-rtc"))]
+    pub(super) fn with_managed_answer(
+        mut self,
+        current: impl Fn() -> bool + Send + 'static,
+    ) -> Self {
+        self.managed_answer = Some(Box::new(current));
+        self
     }
 
     fn is_ready(&self) -> bool {
@@ -617,6 +629,32 @@ impl VoiceTransport {
         None
     }
 
+    pub(super) async fn record_incoming_offer(
+        &self,
+        channel: &TelegramAccountChannel,
+        observed: NativeCallObservation,
+        peer: u64,
+        call_id: i32,
+        unique_id: i64,
+    ) -> Result<bool> {
+        if self.factory.managed_answer.is_some() {
+            channel
+                .admit_native_incoming_call(observed, peer, call_id, unique_id)
+                .await
+        } else {
+            channel
+                .record_native_incoming_call(observed, peer, call_id, unique_id)
+                .await
+        }
+    }
+
+    pub(super) fn managed_answer_current(&self) -> bool {
+        self.factory
+            .managed_answer
+            .as_ref()
+            .is_none_or(|current| current())
+    }
+
     pub(super) fn handle(
         &mut self,
         event: CallEvent,
@@ -629,7 +667,8 @@ impl VoiceTransport {
                 // A missing/revoked grant or replay is an application denial,
                 // never a reason to invoke the native accept API.
                 let _ = runtime.block_on(
-                    channel.record_native_incoming_call(
+                    self.record_incoming_offer(
+                        channel,
                         observed,
                         header
                             .owner_id()
@@ -844,7 +883,8 @@ impl VoiceTransport {
                     return Ok(());
                 }
             };
-            if Instant::now() >= lease.deadline()
+            if !self.managed_answer_current()
+                || Instant::now() >= lease.deadline()
                 || !self.factory.is_ready()
                 || lease.check_current(identity).is_err()
             {

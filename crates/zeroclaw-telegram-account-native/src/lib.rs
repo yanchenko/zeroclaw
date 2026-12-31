@@ -35,7 +35,8 @@ pub use tgcalls_engine::tgcalls_voice_factory;
 pub use voice_call::{VoiceEngine, VoiceEngineFactory};
 #[cfg(feature = "web-onboarding")]
 pub use web_onboarding::{
-    BeginEnrollment, LoginMethod, ManagedAccount, SetupPreview, SetupStatus, WebAccountController,
+    BeginEnrollment, LoginMethod, ManagedAccount, MissingNativeLibrary, SetupPreview, SetupStatus,
+    WebAccountController,
 };
 #[cfg(feature = "web-onboarding")]
 pub use web_vault::EnrollmentScope;
@@ -126,8 +127,6 @@ mod test_support {
                         enabled: true,
                         account_generation: ENROLLMENT.account_generation,
                         self_id: ENROLLMENT.self_id,
-                        owner_id: ENROLLMENT.owner_id,
-                        owner_chat_id: ENROLLMENT.owner_chat_id,
                         api_id: 1,
                         native_library: dir
                             .path()
@@ -141,6 +140,12 @@ mod test_support {
                         ..Default::default()
                     },
                 );
+                zeroclaw_channels::orchestrator::bind_verified_telegram_account_peer(
+                    &mut config,
+                    "private",
+                    ENROLLMENT.owner_id,
+                )
+                .unwrap();
                 zeroclaw_config::live::LiveConfig::new(config)
             });
             let (channel, outbound) = TelegramAccountChannel::open_with_tts_and_stream_mode(
