@@ -8999,8 +8999,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn named_gpt_live_settings_expose_the_subscription_catalog() {
-        use zeroclaw_config::providers::GptLiveSpeechProviderConfig;
+    async fn named_voice_settings_expose_subscription_catalogs() {
+        use zeroclaw_config::providers::{
+            GptLiveSpeechProviderConfig, GrokLiveSpeechProviderConfig,
+        };
 
         let tmp = tempfile::tempdir().unwrap();
         let mut config = temp_config(&tmp);
@@ -9009,8 +9011,13 @@ mod tests {
             .speech_to_speech
             .gpt_live
             .insert("call".into(), Default::default());
+        config
+            .providers
+            .speech_to_speech
+            .grok_live
+            .insert("call".into(), Default::default());
         let state = test_state(config);
-        let prefix = "providers.speech_to_speech.gpt_live.call";
+        let prefix = "providers.speech_to_speech";
         let (status, json) = response_json(
             handle_list(
                 State(state),
@@ -9024,12 +9031,20 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         for (leaf, expected) in [
             (
-                "model",
+                "gpt_live.call.model",
                 serde_json::json!([GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL]),
             ),
             (
-                "voice",
+                "gpt_live.call.voice",
                 serde_json::json!(GptLiveSpeechProviderConfig::SUBSCRIPTION_VOICES),
+            ),
+            (
+                "grok_live.call.model",
+                serde_json::json!([GrokLiveSpeechProviderConfig::SUBSCRIPTION_MODEL]),
+            ),
+            (
+                "grok_live.call.voice",
+                serde_json::json!([GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE]),
             ),
         ] {
             let path = format!("{prefix}.{leaf}");

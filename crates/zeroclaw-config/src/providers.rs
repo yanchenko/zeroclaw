@@ -1027,6 +1027,11 @@ impl GptLiveSpeechProviderConfig {
     }
 }
 
+impl GrokLiveSpeechProviderConfig {
+    pub const SUBSCRIPTION_MODEL: &'static str = "grok-voice-3.0";
+    pub const SUBSCRIPTION_VOICE: &'static str = "eve";
+}
+
 /// Top-level wrapper for every configured provider category.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
