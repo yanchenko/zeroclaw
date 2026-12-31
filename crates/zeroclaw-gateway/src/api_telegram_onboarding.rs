@@ -16,20 +16,16 @@ use axum::{
 };
 use serde::{Deserialize, Deserializer};
 use std::net::{IpAddr, SocketAddr};
-use zeroclaw_config::schema::{TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT, TelegramAccountConfig};
-use zeroclaw_telegram_account_native::{BeginEnrollment, LoginMethod, WebAccountController};
+use zeroclaw_config::schema::{Config, TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT, TelegramAccountConfig};
+use zeroclaw_telegram_account_native::{
+    BeginEnrollment, LoginMethod, MissingNativeLibrary, WebAccountController,
+};
 use zeroize::Zeroizing;
 
 type HttpResult<T> = Result<T, StatusCode>;
 
 fn secret<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Zeroizing<String>, D::Error> {
     String::deserialize(deserializer).map(Zeroizing::new)
-}
-
-fn optional_secret<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Zeroizing<String>>, D::Error> {
-    Option::<String>::deserialize(deserializer).map(|value| value.map(Zeroizing::new))
 }
 
 fn direct_local_origin(
@@ -142,22 +138,27 @@ async fn preview(
     Json(form): Json<Preview>,
 ) -> HttpResult<Response> {
     let (_id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
-    let result = controller
-        .preview(&guard.current_config(), &form.alias, &form.agent)
-        .map_err(unavailable)?;
-    Ok(no_store(Json(result)))
+    match controller.preview(&guard.current_config(), &form.alias, &form.agent) {
+        Ok(result) => Ok(no_store(Json(result))),
+        Err(error) if error.is::<MissingNativeLibrary>() => Ok(no_store((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "telegram_native_library_missing",
+                "message": "TDLib library missing"
+            })),
+        ))),
+        Err(error) => Err(unavailable(error)),
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Begin {
     alias: String,
     agent: String,
-    owner_username: String,
+    owner_identity: String,
     api_id: i32,
     #[serde(deserialize_with = "secret")]
     api_hash: Zeroizing<String>,
-    #[serde(default, deserialize_with = "optional_secret")]
-    existing_database_key: Option<Zeroizing<String>>,
     trusted_library_digest: String,
     #[serde(default)]
     login_method: LoginMethod,
@@ -180,10 +181,9 @@ async fn begin(
                 alias: form.alias,
                 agent: form.agent,
                 operator: id,
-                owner_username: form.owner_username,
+                owner_identity: form.owner_identity,
                 api_id: form.api_id,
                 api_hash: form.api_hash,
-                existing_database_key: form.existing_database_key,
                 trusted_library_digest: form.trusted_library_digest,
                 login_method: form.login_method,
             },
@@ -239,8 +239,6 @@ fn confirmed_profile(
         enabled: true,
         account_generation: scope.account_generation,
         self_id: scope.self_id,
-        owner_id: scope.owner_id,
-        owner_chat_id: scope.owner_chat_id,
         api_id: scope.api_id,
         native_library: scope.native_library.to_string_lossy().into_owned(),
         state_directory: scope.state_directory.to_string_lossy().into_owned(),
@@ -249,6 +247,60 @@ fn confirmed_profile(
         stream_mode: existing.map_or_else(Default::default, |profile| profile.stream_mode),
         web_vault: Some(TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT.into()),
     }
+}
+
+/// Prepare one publication of the verified enrollment and its existing
+/// instance-scoped peer policy. The caller authorizes all dirty paths before
+/// allowing the native controller to write any durable consent.
+fn confirmed_config(
+    before: &Config,
+    scope: &zeroclaw_telegram_account_native::EnrollmentScope,
+) -> anyhow::Result<(Config, ConfigWriteSet)> {
+    let mut config = before.clone();
+    let profile_path = format!("channels.telegram_account.{}", scope.alias);
+    let route_path = format!("agents.{}.channels", scope.agent);
+    let key = format!("telegram_account.{}", scope.alias);
+    let profile = confirmed_profile(scope, before.channels.telegram_account.get(&scope.alias));
+    config
+        .channels
+        .telegram_account
+        .insert(scope.alias.clone(), profile);
+    let agent = config
+        .agents
+        .get_mut(&scope.agent)
+        .ok_or_else(|| anyhow::Error::msg("Telegram account agent absent"))?;
+    if !agent.channels.iter().any(|r| r.as_str() == key) {
+        agent.channels.push(key.into());
+        config.mark_dirty(&route_path);
+    }
+    config.mark_dirty(&profile_path);
+    let group = zeroclaw_channels::orchestrator::bind_verified_telegram_account_peer(
+        &mut config,
+        &scope.alias,
+        scope.owner_id,
+    )?;
+    let mut writes = ConfigWriteSet::by_effect(
+        before,
+        &config,
+        [profile_path.as_str(), route_path.as_str()],
+    );
+    if let Some(group) = group {
+        let (path, verb) =
+            crate::api_config::channel_bind_write(&group, !before.peer_groups.contains_key(&group));
+        config.mark_dirty(&path);
+        // Authorize the whole group only if the shared writer created it.
+        // Existing groups need only the same external_peers update as Bind.
+        writes = ConfigWriteSet::by_effect(
+            before,
+            &config,
+            [profile_path.as_str(), route_path.as_str(), path.as_str()],
+        );
+        if let Some(verb) = verb {
+            writes = writes.with(path, verb);
+        }
+    }
+    config.validate()?;
+    Ok((config, writes))
 }
 
 async fn confirm(
@@ -264,60 +316,54 @@ async fn confirm(
         Err(status) => return no_store(status),
     };
     let before = guard.current_config();
-    let scope = match controller
-        .confirm(&before, &id, &form.setup_id, form.allow_chat)
+    // Do not overwrite a peer policy externally changed after the setup
+    // snapshot. The regular bind path also refreshes persisted policy under
+    // the shared writer; here an already-verified candidate is bound to its
+    // reviewed setup snapshot, so require a fresh setup after policy drift.
+    match zeroclaw_config::schema::persisted_peer_groups(&before.config_path).await {
+        Ok(Some(persisted)) => {
+            if !matches!((serde_json::to_value(&persisted), serde_json::to_value(&before.peer_groups)), (Ok(left), Ok(right)) if left == right)
+            {
+                return no_store(StatusCode::CONFLICT);
+            }
+        }
+        Ok(None) => {}
+        Err(_) => return no_store(StatusCode::CONFLICT),
+    }
+    let mut prepared = None;
+    let mut denial = None;
+    match controller
+        .confirm(&before, &id, &form.setup_id, form.allow_chat, |scope| {
+            let (config, writes) = confirmed_config(&before, scope)?;
+            let authorization = match authorize_config_write(&principal, writes, &guard) {
+                Ok(authorization) => authorization,
+                Err(denied) => {
+                    denial = Some(denied.into_response());
+                    anyhow::bail!("Telegram account configuration write denied");
+                }
+            };
+            prepared = Some((config, authorization));
+            Ok(())
+        })
         .await
     {
-        Ok(value) => value,
-        Err(_) => return no_store(StatusCode::CONFLICT),
+        Ok(_) => {}
+        Err(_) => return no_store(denial.unwrap_or_else(|| StatusCode::CONFLICT.into_response())),
     };
-    let mut config = before.clone();
-    let profile_path = format!("channels.telegram_account.{}", scope.alias);
-    let route_path = format!("agents.{}.channels", scope.agent);
-    let key = format!("telegram_account.{}", scope.alias);
-    let profile = confirmed_profile(&scope, before.channels.telegram_account.get(&scope.alias));
-    config
-        .channels
-        .telegram_account
-        .insert(scope.alias.clone(), profile);
-    let Some(agent) = config.agents.get_mut(&scope.agent) else {
+    let Some((config, authorization)) = prepared else {
         controller.confirmation_failed(&id, &form.setup_id).await;
         return no_store(StatusCode::CONFLICT);
-    };
-    if !agent.channels.iter().any(|r| r.as_str() == key) {
-        agent.channels.push(key.into());
-        config.mark_dirty(&route_path);
-    }
-    config.mark_dirty(&profile_path);
-    if config.validate().is_err() {
-        controller.confirmation_failed(&id, &form.setup_id).await;
-        return no_store(StatusCode::BAD_REQUEST);
-    }
-    let authorization = match authorize_config_write(
-        &principal,
-        ConfigWriteSet::by_effect(
-            &before,
-            &config,
-            [profile_path.as_str(), route_path.as_str()],
-        ),
-        &guard,
-    ) {
-        Ok(authorization) => authorization,
-        Err(denied) => {
-            controller.confirmation_failed(&id, &form.setup_id).await;
-            return no_store(denied.into_response());
-        }
     };
     // Existing retained config publication drains the old channel generation
     // and schedules reload. The process-lifetime controller retains the
     // exact native candidate through that reload.
-    match crate::api_config::persist_and_swap(&state, authorization, config, guard).await {
+    match crate::api_config::persist_and_swap_enrollment(&state, authorization, config, guard).await
+    {
         Ok(_) => no_store(StatusCode::NO_CONTENT),
         Err(response) => {
-            let published = scope.validate_config(&state.config.read()).is_ok();
-            if !published {
-                controller.confirmation_failed(&id, &form.setup_id).await;
-            }
+            // An unchanged public profile cannot prove that this confirmation
+            // was published. Retire the staged grant/candidate on failure.
+            controller.confirmation_failed(&id, &form.setup_id).await;
             no_store(response)
         }
     }
@@ -457,8 +503,8 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn confirmed_profile_projects_exact_non_secret_scope() {
+    #[tokio::test]
+    async fn confirmed_profile_projects_exact_non_secret_scope() {
         let scope = zeroclaw_telegram_account_native::EnrollmentScope {
             alias: "local".into(),
             agent: "owner".into(),
@@ -496,13 +542,122 @@ mod tests {
         );
         assert!(confirmed_profile(&scope, None).excluded_tools.is_empty());
         assert!(profile.enabled);
-        assert_eq!(profile.owner_id, scope.owner_id);
         assert_eq!(profile.account_generation, scope.account_generation);
         assert_eq!(profile.voice_provider, scope.voice_provider);
         assert_eq!(
             profile.web_vault.as_deref(),
             Some(zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT)
         );
+        let tmp = tempfile::tempdir().unwrap();
+        let mut before = Config {
+            config_path: tmp.path().join("config.toml"),
+            data_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        before
+            .risk_profiles
+            .insert("default".into(), Default::default());
+        before
+            .providers
+            .models
+            .anthropic
+            .insert("default".into(), Default::default());
+        before.agents.insert(
+            "owner".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                model_provider: "anthropic.default".into(),
+                risk_profile: "default".into(),
+                ..Default::default()
+            },
+        );
+        before
+            .channels
+            .telegram_account
+            .insert("local".into(), existing);
+        let (bound, _) = confirmed_config(&before, &scope).unwrap();
+        assert_eq!(
+            bound.telegram_account_bound_peer("local").unwrap(),
+            Some(42)
+        );
+        assert!(
+            bound.agents["owner"]
+                .channels
+                .iter()
+                .any(|route| route.as_str() == "telegram_account.local")
+        );
+        assert_eq!(
+            bound.channels.telegram_account["local"].excluded_tools,
+            vec!["shell", "http_request"]
+        );
+        let mut wrong = bound.clone();
+        wrong
+            .peer_groups
+            .get_mut("telegram_account_local")
+            .unwrap()
+            .external_peers = vec!["43".into()];
+        assert!(confirmed_config(&wrong, &scope).is_err());
+        let mut denied = bound.clone();
+        denied
+            .peer_groups
+            .get_mut("telegram_account_local")
+            .unwrap()
+            .ignore = vec!["42".into()];
+        assert!(confirmed_config(&denied, &scope).is_err());
+        let mut wildcard = before.clone();
+        wildcard.peer_groups.insert(
+            "global".into(),
+            zeroclaw_config::multi_agent::PeerGroupConfig {
+                channel: "telegram_account".into(),
+                external_peers: vec!["*".into()],
+                ..Default::default()
+            },
+        );
+        assert!(confirmed_config(&wildcard, &scope).is_err());
+
+        // Repair an already enrolled account. Its public config is unchanged,
+        // but the protected candidate still needs to be claimed by a new generation.
+        let mut bound = bound;
+        bound.force_save().await.unwrap();
+        bound.clear_dirty();
+        let (repaired, writes) = confirmed_config(&bound, &scope).unwrap();
+        assert_eq!(
+            serde_json::to_value(&bound).unwrap(),
+            serde_json::to_value(&repaired).unwrap()
+        );
+        let mut state = crate::api::tests::test_state(bound.clone());
+        let guard = state.begin_config_commit().await.unwrap();
+        let authorization = authorize_config_write(&None, writes, &guard).unwrap();
+        assert!(
+            crate::api_config::persist_and_swap_enrollment(&state, authorization, repaired, guard)
+                .await
+                .is_err()
+        );
+        let (repaired, writes) = confirmed_config(&bound, &scope).unwrap();
+        let clears = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = clears.clone();
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(false);
+        state.reload_tx = Some(
+            zeroclaw_runtime::daemon::GatewayReloadControls::with_channel_generation(
+                shutdown_tx,
+                reload_tx,
+                std::sync::Arc::new(move || {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }),
+            ),
+        );
+        let guard = state.begin_config_commit().await.unwrap();
+        let authorization = authorize_config_write(&None, writes, &guard).unwrap();
+        let _guard =
+            crate::api_config::persist_and_swap_enrollment(&state, authorization, repaired, guard)
+                .await
+                .unwrap();
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 1);
+        tokio::time::timeout(std::time::Duration::from_secs(1), reload_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(*reload_rx.borrow());
     }
 
     #[test]
@@ -536,8 +691,22 @@ mod tests {
         use tower::ServiceExt;
         use zeroclaw_config::{pairing::PairingGuard, schema::Config};
 
-        fn router_for(paired: bool) -> Router {
+        fn router_for(paired: bool, root: &std::path::Path) -> Router {
             let mut config = Config::default();
+            config.config_path = root.join("config.toml");
+            config.data_dir = root.to_path_buf();
+            config.agents.insert("agent".into(), Default::default());
+            config.channels.telegram_account.insert(
+                "private".into(),
+                TelegramAccountConfig {
+                    native_library: root
+                        .join("missing-tdlib-fixture")
+                        .to_string_lossy()
+                        .into_owned(),
+                    state_directory: root.join("enrollment").to_string_lossy().into_owned(),
+                    ..Default::default()
+                },
+            );
             config.gateway.require_pairing = paired;
             config.gateway.paired_tokens = vec!["zc_fixture".into()];
             let state = AppState {
@@ -573,7 +742,9 @@ mod tests {
             }
             let body = if method == "POST" {
                 builder = builder.header(header::CONTENT_TYPE, "application/json");
-                if suffix == "confirm" {
+                if suffix == "preview" {
+                    Body::from(r#"{"alias":"private","agent":"agent"}"#)
+                } else if suffix == "confirm" {
                     Body::from(
                         r#"{"setup_id":"invalid-fixture","allow_chat":true,"voice_profile":"stale"}"#,
                     )
@@ -593,7 +764,9 @@ mod tests {
                 .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
             router.clone().oneshot(request).await.unwrap()
         }
-        let paired = router_for(true);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let paired = router_for(true, &root);
         let response = send(&paired, "127.0.0.1:1234", "GET", "status", true, None).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
@@ -613,7 +786,7 @@ mod tests {
         );
         assert_eq!(
             send(
-                &router_for(false),
+                &router_for(false, &root),
                 "127.0.0.1:1234",
                 "GET",
                 "status",
@@ -661,6 +834,41 @@ mod tests {
             response.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-store"
         );
+        let response = send(
+            &paired,
+            "127.0.0.1:1234",
+            "POST",
+            "preview",
+            true,
+            Some("http://localhost:42617"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"code":"telegram_native_library_missing","message":"TDLib library missing"})
+        );
+        std::fs::write(root.join("missing-tdlib-fixture"), b"fixture library bytes").unwrap();
+        let response = send(
+            &paired,
+            "127.0.0.1:1234",
+            "POST",
+            "preview",
+            true,
+            Some("http://localhost:42617"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
         // A local reverse proxy is not direct enrollment transport.
         let mut request = Request::builder()
             .uri("/api/telegram-account/onboarding/status")

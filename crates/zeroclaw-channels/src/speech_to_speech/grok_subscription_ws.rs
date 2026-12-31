@@ -20,13 +20,20 @@ use tokio::{
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_util::sync::CancellationToken;
 use tokio_websockets::{ClientBuilder, Limits, Message, WebSocketStream};
+use zeroclaw_config::providers::GrokLiveSpeechProviderConfig;
 use zeroclaw_providers::auth::AuthService;
 
 const HOST: &str = "api.grok.com";
 const MINT: &str = "https://api.grok.com/v1/realtime/client_secrets";
 const MAX_GRANT: usize = 8192;
-const WS: &str = "wss://api.grok.com/v1/realtime?model=grok-voice-3.0";
 const MAX_WIRE: usize = 256 * 1024;
+
+fn subscription_ws_url() -> String {
+    format!(
+        "wss://api.grok.com/v1/realtime?model={}",
+        GrokLiveSpeechProviderConfig::SUBSCRIPTION_MODEL
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GrokFault {
@@ -97,14 +104,15 @@ pub fn supports_subscription_profile(
     profile: &str,
 ) -> bool {
     qualified_profile(profile)
-        && model.is_none_or(|model| WS.split_once("?model=").is_some_and(|(_, m)| m == model))
-        && voice.is_none_or(|voice| voice == super::grok_live_contract::VOICE)
+        && model.is_none_or(|model| model == GrokLiveSpeechProviderConfig::SUBSCRIPTION_MODEL)
+        && voice.is_none_or(|voice| voice == GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE)
 }
 
 /// No proxy support in this fixed direct TLS connector.
 pub fn direct_subscription_available() -> bool {
-    !zeroclaw_config::schema::websocket_requires_proxy("channel.speech_to_speech", WS)
-        && !zeroclaw_config::schema::websocket_requires_proxy("model_provider.xai", WS)
+    let ws = subscription_ws_url();
+    !zeroclaw_config::schema::websocket_requires_proxy("channel.speech_to_speech", &ws)
+        && !zeroclaw_config::schema::websocket_requires_proxy("model_provider.xai", &ws)
 }
 
 async fn mint_subscription(
@@ -268,7 +276,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
             return Err(GrokFault::Closed);
         }
         let builder = ClientBuilder::new()
-            .uri(WS)
+            .uri(&subscription_ws_url())
             .map_err(|_| GrokFault::Transport)?
             .add_header(AUTHORIZATION, authorization)
             .map_err(|_| GrokFault::Transport)?

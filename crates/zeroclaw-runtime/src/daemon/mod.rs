@@ -4059,8 +4059,6 @@ mod tests {
                 enabled: true,
                 account_generation: 1,
                 self_id: 11,
-                owner_id: 42,
-                owner_chat_id: 42,
                 api_id: 1,
                 native_library: "/trusted/libtdjson.so".into(),
                 state_directory: tmp.path().join("account").display().to_string(),

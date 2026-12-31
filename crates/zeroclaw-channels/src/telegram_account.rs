@@ -113,8 +113,8 @@ impl LiveVoiceTts {
         ensure!(
             profile.account_generation == self.enrollment.account_generation
                 && profile.self_id == self.enrollment.self_id
-                && profile.owner_id == self.enrollment.owner_id
-                && profile.owner_chat_id == self.enrollment.owner_chat_id,
+                && self.enrollment.owner_chat_id == self.enrollment.owner_id
+                && config.telegram_account_bound_peer(alias)? == Some(self.enrollment.owner_id),
             "account voice TTS owner enrollment changed"
         );
         let manager = configured_voice_tts(&config, &self.owner)
@@ -1174,6 +1174,35 @@ struct State {
     seen_native_calls: HashSet<(i32, i64)>,
 }
 impl State {
+    fn accept_incoming_offer(
+        &mut self,
+        offer: CallOffer,
+        actor_stop: CancellationToken,
+    ) -> Result<()> {
+        ensure!(
+            self.pending_native_call == Some(offer),
+            "account incoming call offer stale"
+        );
+        let lease = self
+            .gate
+            .reserve_incoming_call(
+                offer.authority,
+                self.enrollment.owner_id,
+                offer.call_id,
+                offer.unique_id,
+            )
+            .map_err(|_| anyhow::Error::msg("account incoming call acceptance denied"))?;
+        self.pending_native_call = None;
+        self.approved_native_call = Some(NativeCallLease {
+            lease,
+            actor_stop,
+            deadline: offer.deadline,
+            #[cfg(feature = "channel-speech-to-speech")]
+            media_claimed: AtomicBool::new(false),
+        });
+        Ok(())
+    }
+
     fn grant_identity(&self) -> Option<(Authority, u64)> {
         self.selective_grant
             .as_ref()
@@ -2205,6 +2234,31 @@ impl TelegramAccountChannel {
         call_id: i32,
         unique_id: i64,
     ) -> Result<bool> {
+        self.record_incoming_call(observed, peer, call_id, unique_id, false)
+            .await
+    }
+
+    /// Trusted managed Voice policy: record and admit the exact offer in one actor operation.
+    pub async fn admit_native_incoming_call(
+        &self,
+        observed: NativeCallObservation,
+        peer: u64,
+        call_id: i32,
+        unique_id: i64,
+    ) -> Result<bool> {
+        self.record_incoming_call(observed, peer, call_id, unique_id, true)
+            .await
+    }
+
+    async fn record_incoming_call(
+        &self,
+        observed: NativeCallObservation,
+        peer: u64,
+        call_id: i32,
+        unique_id: i64,
+        accept: bool,
+    ) -> Result<bool> {
+        let actor_stop = self.worker.stop.clone();
         self.worker
             .call(move |s| {
                 s.expire(Instant::now());
@@ -2240,12 +2294,16 @@ impl TelegramAccountChannel {
                 let deadline = Instant::now()
                     .checked_add(TTL)
                     .ok_or_else(|| anyhow::Error::msg("account call deadline overflow"))?;
-                s.pending_native_call = Some(CallOffer {
+                let offer = CallOffer {
                     authority,
                     call_id,
                     unique_id,
                     deadline,
-                });
+                };
+                s.pending_native_call = Some(offer);
+                if accept {
+                    s.accept_incoming_offer(offer, actor_stop)?;
+                }
                 Ok(true)
             })
             .await
@@ -2273,28 +2331,7 @@ impl TelegramAccountChannel {
             .worker
             .call(move |s| {
                 s.expire(Instant::now());
-                ensure!(
-                    s.pending_native_call == Some(offer.0),
-                    "account incoming call offer stale"
-                );
-                let lease = s
-                    .gate
-                    .reserve_incoming_call(
-                        offer.0.authority,
-                        s.enrollment.owner_id,
-                        offer.0.call_id,
-                        offer.0.unique_id,
-                    )
-                    .map_err(|_| anyhow::Error::msg("account incoming call acceptance denied"))?;
-                s.pending_native_call = None;
-                s.approved_native_call = Some(NativeCallLease {
-                    lease,
-                    actor_stop,
-                    deadline: offer.0.deadline,
-                    #[cfg(feature = "channel-speech-to-speech")]
-                    media_claimed: AtomicBool::new(false),
-                });
-                Ok(())
+                s.accept_incoming_offer(offer.0, actor_stop)
             })
             .await;
         guard.disarm();
@@ -6216,8 +6253,6 @@ mod tests {
                 enabled: true,
                 account_generation: ENROLLMENT.account_generation,
                 self_id: ENROLLMENT.self_id,
-                owner_id: ENROLLMENT.owner_id,
-                owner_chat_id: ENROLLMENT.owner_chat_id,
                 api_id: 1,
                 native_library: dir
                     .path()
@@ -6229,6 +6264,12 @@ mod tests {
                 ..Default::default()
             },
         );
+        crate::orchestrator::bind_verified_telegram_account_peer(
+            &mut config,
+            "private",
+            ENROLLMENT.owner_id,
+        )
+        .unwrap();
         let live = zeroclaw_config::live::LiveConfig::new(config);
         let (channel, mut outbound, epoch) = enrolled_with_tts(
             dir.path().join("receipts.sqlite"),

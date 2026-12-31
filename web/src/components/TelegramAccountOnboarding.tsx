@@ -21,11 +21,12 @@ interface Candidate {
   self_id: number;
   owner_id: number;
   owner_chat_id: number;
-  account_generation?: number;
+  account_generation: string;
   voice_provider?: string | null;
 }
 interface Status {
   phase: string;
+  alias: string | null;
   setup_id: string | null;
   prompt: 'phone' | 'code' | 'password' | null;
   prompt_id: string | null;
@@ -35,10 +36,11 @@ interface Status {
   voice_allowed?: boolean;
   voice_available?: boolean;
   voice_restart_required?: boolean;
-  verified_username: string | null;
+  chat_consent_after_binding: boolean;
+  verified_identity: string | null;
 }
 const phases = new Set(['idle', 'needs_setup', 'connecting', 'login', 'qr', 'confirm_owner',
-  'starting', 'verifying', 'connected', 'needs_consent', 'needs_reverification', 'restart_required', 'unavailable']);
+  'starting', 'verifying', 'connected', 'needs_consent', 'needs_reverification', 'restart_required', 'peer_unavailable', 'unavailable']);
 const inputClass = 'w-full rounded-[var(--radius-md)] border border-pc-border bg-pc-base px-3 py-2 text-sm text-pc-text';
 function post<T = unknown>(path: string, data: unknown): Promise<T> {
   return apiFetch<T>(root + path, { method: 'POST', body: JSON.stringify(data), cache: 'no-store' });
@@ -52,44 +54,29 @@ function validCandidate(candidate: Candidate | null): candidate is Candidate {
     [candidate.self_id, candidate.owner_id, candidate.owner_chat_id].every(id => Number.isSafeInteger(id) && id > 0);
 }
 
-interface ReviewedIncomingOffer {
-  offerId: string;
-  scope: string;
-}
 function namedGptProvider(candidate: Candidate): boolean {
   return typeof candidate.voice_provider === 'string' && /^gpt_live\.[a-z0-9][a-z0-9_-]{0,62}$/.test(candidate.voice_provider);
-}
-function incomingVoiceScope(status: Status): string | null {
-  const candidate = status.candidate;
-  if (!['connected', 'needs_consent'].includes(status.phase) || !validCandidate(candidate) ||
-      !namedGptProvider(candidate) || status.voice_allowed !== true || status.voice_available !== true ||
-      status.voice_restart_required !== false) return null;
-  // Only a UI snapshot key. The opaque offer ID and server actor still
-  // authorize the actual generation, owner, provider and native call.
-  return JSON.stringify([candidate.alias, candidate.agent, candidate.account_generation,
-    candidate.self_id, candidate.owner_id, candidate.owner_chat_id, candidate.voice_provider]);
 }
 
 /** Local paired-dashboard wizard. Only the server can authorize a setup ID,
  * prompt, exact enrollment, or Chat/Voice grant. Credentials are write-only React
  * state, cleared at submission or authorization loss; no local persistence. */
-export function TelegramAccountOnboarding() {
+export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAlias?: string; onBound?: () => void } = {}) {
   const [status, setStatus] = useState<Status | null>(null);
   const [fresh, setFresh] = useState(false);
   const [agents, setAgents] = useState<string[]>([]);
-  const [alias, setAlias] = useState('personal');
+  const [alias, setAlias] = useState(channelAlias ?? 'personal');
   const [agent, setAgent] = useState('');
   const [preview, setPreview] = useState<Preview | null>(null);
-  const [username, setUsername] = useState('');
+  const [identity, setIdentity] = useState('');
   const [apiId, setApiId] = useState('');
   const [apiHash, setApiHash] = useState('');
-  const [dbKey, setDbKey] = useState('');
   const [trust, setTrust] = useState(false);
   const [loginMethod, setLoginMethod] = useState<'qr' | 'phone'>('qr');
   const [promptValue, setPromptValue] = useState('');
   const [allowChat, setAllowChat] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<'failed' | 'native_library_missing' | null>(null);
   const [authVersion, setAuthVersion] = useState(0);
   const refreshSequence = useRef(0);
   const authorityGeneration = useRef(0);
@@ -97,23 +84,12 @@ export function TelegramAccountOnboarding() {
   const busyRef = useRef(false);
   const freshRef = useRef(false);
   const statusSnapshot = useRef<Status | null>(null);
-  const incomingScopeRef = useRef<string | null>(null);
-  const incomingOfferRef = useRef<ReviewedIncomingOffer | null>(null);
-  const [incomingOffer, setIncomingOffer] = useState<ReviewedIncomingOffer | null>(null);
-  const [incomingNotice, setIncomingNotice] = useState<'none' | 'accepted' | 'declined' | null>(null);
 
-  const clearIncoming = useCallback(() => {
-    incomingScopeRef.current = null;
-    incomingOfferRef.current = null;
-    setIncomingOffer(null);
-    setIncomingNotice(null);
-  }, []);
 
   const clearInputs = useCallback(() => {
-    setPreview(null); setApiId(''); setApiHash(''); setDbKey('');
-    setPromptValue(''); setTrust(false); setAllowChat(false); setUsername(''); setLoginMethod('qr');
-    clearIncoming();
-  }, [clearIncoming]);
+    setPreview(null); setApiId(''); setApiHash('');
+    setPromptValue(''); setTrust(false); setAllowChat(false); setIdentity(''); setLoginMethod('qr');
+  }, []);
   const invalidate = useCallback(() => {
     authorityGeneration.current++;
     setAuthVersion(authorityGeneration.current);
@@ -123,9 +99,9 @@ export function TelegramAccountOnboarding() {
     busyRef.current = false;
     freshRef.current = false;
     statusSnapshot.current = null;
-    setBusy(false); setFresh(false); setStatus(null); setError(false);
-    setAgents([]); setAgent(''); setAlias('personal'); clearInputs();
-  }, [clearInputs]);
+    setBusy(false); setFresh(false); setStatus(null); setError(null);
+    setAgents([]); setAgent(''); setAlias(channelAlias ?? 'personal'); clearInputs();
+  }, [clearInputs, channelAlias]);
   const refresh = useCallback(async () => {
     if (busyRef.current || (statusRequest.current && !statusRequest.current.signal.aborted)) return;
     const sequence = ++refreshSequence.current;
@@ -140,12 +116,12 @@ export function TelegramAccountOnboarding() {
       const next = await apiFetch<Status>(root + '/status', { cache: 'no-store', signal: controller.signal });
       if (!current()) return;
       if (!next || !phases.has(next.phase)) throw new Error('invalid setup status');
-      if (next.phase === 'unavailable') {
+      const otherAlias = channelAlias && (next.alias !== null || next.setup_id || next.candidate) && next.alias !== channelAlias;
+      if (next.phase === 'unavailable' || otherAlias) {
         statusSnapshot.current = null;
         clearInputs();
-        setStatus({phase:'unavailable',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,verified_username:null});
+        setStatus({phase:'unavailable',alias:null,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,chat_consent_after_binding:false,verified_identity:null});
       } else {
-        if (incomingScopeRef.current !== null && incomingScopeRef.current !== incomingVoiceScope(next)) clearIncoming();
         statusSnapshot.current = next;
         setStatus(next);
       }
@@ -163,14 +139,14 @@ export function TelegramAccountOnboarding() {
         setFresh(false);
         clearInputs();
         setStatus(currentStatus => currentStatus ? {
-          phase:'unavailable',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,verified_username:null,
+          phase:'unavailable',alias:null,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,chat_consent_after_binding:false,verified_identity:null,
         } : null);
-        setError(true);
+        setError('failed');
       }
     } finally {
       if (statusRequest.current === controller) statusRequest.current = null;
     }
-  }, [clearIncoming, clearInputs, invalidate]);
+  }, [clearInputs, invalidate, channelAlias]);
   useEffect(() => {
     void refresh();
     const lost = () => invalidate();
@@ -188,7 +164,6 @@ export function TelegramAccountOnboarding() {
     return () => {
       authorityGeneration.current++; refreshSequence.current++; statusRequest.current?.abort();
       freshRef.current = false; statusSnapshot.current = null;
-      incomingScopeRef.current = null; incomingOfferRef.current = null;
       window.removeEventListener(AUTH_EVENTS.unauthorized, lost);
       window.removeEventListener(AUTH_EVENTS.reauth, lost);
       window.removeEventListener(AUTH_EVENTS.accessLost, lost);
@@ -226,14 +201,15 @@ export function TelegramAccountOnboarding() {
     const generation = authorityGeneration.current;
     busyRef.current = true; freshRef.current = false;
     refreshSequence.current++; statusRequest.current?.abort();
-    setBusy(true); setFresh(false); setError(false);
+    setBusy(true); setFresh(false); setError(null);
     try {
       const result = await work();
       if (generation === authorityGeneration.current) applied?.(result);
     } catch (err) {
       if (generation === authorityGeneration.current) {
         if (forbidden(err)) invalidate();
-        else setError(true);
+        else if (err instanceof ApiError && err.status === 409 && err.envelope.code === 'telegram_native_library_missing') setError('native_library_missing');
+        else setError('failed');
       }
     } finally {
       if (generation === authorityGeneration.current) {
@@ -263,49 +239,16 @@ export function TelegramAccountOnboarding() {
     // not act on the new active scope. The gateway still checks authority.
     if (statusSnapshot.current !== status || !freshRef.current || busyRef.current ||
         (allow ? !canAllowVoice : !canRevokeVoice)) return;
-    clearIncoming();
     void action(() => post('/voice-consent', { allow_voice: allow }));
-  };
-  const incomingScope = active ? incomingVoiceScope(status) : null;
-  const reviewedOffer = incomingOffer && incomingOffer.scope === incomingScope ? incomingOffer : null;
-  const reviewIncoming = () => {
-    if (!incomingScope || statusSnapshot.current !== status || !freshRef.current || busyRef.current) return;
-    // Explicit review retires the previous presentation, never polls offers.
-    clearIncoming();
-    incomingScopeRef.current = incomingScope;
-    void action(() => post<{offer_id: string | null}>('/incoming-review', undefined), result => {
-      if (incomingScopeRef.current !== incomingScope) return;
-      if (result?.offer_id === null) {
-        setIncomingNotice('none');
-      } else if (typeof result?.offer_id === 'string' && result.offer_id.length > 0 && result.offer_id.length <= 128) {
-        const reviewed = {offerId: result.offer_id, scope: incomingScope};
-        incomingOfferRef.current = reviewed;
-        setIncomingOffer(reviewed);
-      } else {
-        throw new Error('invalid incoming offer response');
-      }
-    });
-  };
-  const decideIncoming = (offer: ReviewedIncomingOffer, accept: boolean) => {
-    if (!incomingScope || offer.scope !== incomingScope || incomingOfferRef.current !== offer ||
-        statusSnapshot.current !== status || !freshRef.current || busyRef.current) return;
-    // Consume the local presentation before any network await, including
-    // unknown/rejected decisions. Never reuse or automatically retry a nonce.
-    incomingOfferRef.current = null;
-    setIncomingOffer(null);
-    setIncomingNotice(null);
-    void action(() => post('/incoming-decision', { offer_id: offer.offerId, accept }), () => {
-      if (incomingScopeRef.current === incomingScope) setIncomingNotice(accept ? 'accepted' : 'declined');
-    });
   };
   return (
     <Card className="p-5 space-y-4 max-w-3xl">
       <div>
         <h2 className="text-base font-semibold">{t('telegram_account.title')}</h2>
-        <p className="text-sm text-pc-text-muted">{t('telegram_account.description')}</p>
+        {!active && <p className="text-sm text-pc-text-muted">{t('telegram_account.description')}</p>}
       </div>
-      <p className="text-sm font-medium" aria-live="polite">{t('telegram_account.phase.' + phase)}</p>
-      {error && <p role="alert" className="text-sm text-status-error">{t('telegram_account.failed')}</p>}
+      <p className={phase === 'confirm_owner' ? 'sr-only' : 'text-sm font-medium'} aria-live="polite">{t('telegram_account.phase.' + phase)}</p>
+      {error && <p role="alert" className="text-sm text-status-error">{t('telegram_account.' + error)}</p>}
       {canStart && !preview && (
         <form className="space-y-3" onSubmit={e => {
           e.preventDefault();
@@ -318,7 +261,7 @@ export function TelegramAccountOnboarding() {
             setTrust(false);
           });
         }}>
-          <label className="block text-sm">{t('telegram_account.alias')}<input className={inputClass} value={alias} onChange={e => setAlias(e.target.value)} required maxLength={64} pattern="[A-Za-z0-9_-]+" /></label>
+          <label className="block text-sm">{t('telegram_account.alias')}<input className={inputClass} value={alias} onChange={e => setAlias(e.target.value)} required maxLength={64} pattern="[A-Za-z0-9_-]+" readOnly={!!channelAlias} /></label>
           <label className="block text-sm">{t('telegram_account.agent')}<select className={inputClass} value={agent} onChange={e => setAgent(e.target.value)} required><option value="">—</option>{agents.map(name => <option key={name} value={name}>{name}</option>)}</select></label>
           <Button type="submit" disabled={busy || !alias || !agent}>{t('telegram_account.continue')}</Button>
         </form>
@@ -329,25 +272,22 @@ export function TelegramAccountOnboarding() {
           if (!freshRef.current || busyRef.current || !trust) return;
           const id = Number(apiId);
           if (!Number.isSafeInteger(id) || id < 1 || id > 2147483647 ||
-              !/^@?[A-Za-z0-9_]{1,64}$/.test(username) ||
-              (!preview.saved_credentials && !((preview.resumable && !apiHash) || /^[a-fA-F0-9]{32}$/.test(apiHash))) ||
-              (preview.existing && !preview.saved_credentials && !dbKey)) {
-            setError(true); return;
+              !/^@?[A-Za-z0-9_]{1,64}$/.test(identity.trim()) ||
+              (!preview.saved_credentials && !((preview.resumable && !apiHash) || /^[a-fA-F0-9]{32}$/.test(apiHash)))) {
+            setError('failed'); return;
           }
           const payload = {
-            alias: preview.alias, agent: preview.agent, owner_username: username, api_id: id,
+            alias: preview.alias, agent: preview.agent, owner_identity: identity.trim(), api_id: id,
             api_hash: preview.saved_credentials ? '' : apiHash,
-            existing_database_key: preview.existing && !preview.saved_credentials ? dbKey : null,
             trusted_library_digest: preview.native_digest, login_method: loginMethod,
           };
-          setApiHash(''); setDbKey(''); setTrust(false);
-          void action(() => post('/begin', payload), () => { setPreview(null); setUsername(''); });
+          setApiHash(''); setTrust(false);
+          void action(() => post('/begin', payload), () => { setPreview(null); setIdentity(''); });
         }}>
-          <p className="text-sm">{preview.saved_credentials ? t('telegram_account.repair') : preview.existing ? t('telegram_account.migrate') : preview.resumable ? t('telegram_account.resume') : t('telegram_account.new')}</p>
-          <label className="block text-sm">{t('telegram_account.owner_username')}<input className={inputClass} value={username} onChange={e => setUsername(e.target.value)} required maxLength={65} pattern="@?[A-Za-z0-9_]+" autoComplete="off" /></label>
+          <p className="text-sm">{preview.saved_credentials ? t('telegram_account.repair') : preview.resumable ? t('telegram_account.resume') : t('telegram_account.new')}</p>
+          <label className="block text-sm">{t('telegram_account.owner_identity')}<input className={inputClass} value={identity} onChange={e => setIdentity(e.target.value)} required maxLength={65} pattern="@?[A-Za-z0-9_]+" autoComplete="off" /></label>
           <label className="block text-sm">{t('telegram_account.api_id')}<input className={inputClass} type="number" min="1" max="2147483647" step="1" value={apiId} onChange={e => setApiId(e.target.value)} required readOnly={preview.existing} /></label>
           {!preview.saved_credentials && <label className="block text-sm">{t('telegram_account.api_hash')}<input className={inputClass} type="password" value={apiHash} onChange={e => setApiHash(e.target.value)} required={!preview.resumable} minLength={apiHash ? 32 : undefined} maxLength={32} pattern="[A-Fa-f0-9]{32}" autoComplete="off" /></label>}
-          {preview.existing && !preview.saved_credentials && <label className="block text-sm">{t('telegram_account.database_key')}<input className={inputClass} type="password" value={dbKey} onChange={e => setDbKey(e.target.value)} required maxLength={256} autoComplete="off" /></label>}
           <fieldset className="space-y-1 text-sm">
             <legend>{t('telegram_account.login_method')}</legend>
             <label className="flex gap-2"><input type="radio" name="telegram-login" checked={loginMethod === 'qr'} onChange={() => setLoginMethod('qr')} />{t('telegram_account.login_qr')}</label>
@@ -358,7 +298,7 @@ export function TelegramAccountOnboarding() {
             <div>{preview.native_library}</div><div className="font-mono text-xs">SHA-256: {preview.native_digest}</div>
           </div>
           <label className="flex gap-2 text-sm"><input type="checkbox" checked={trust} onChange={e => setTrust(e.target.checked)} />{t('telegram_account.trust')}</label>
-          <div className="flex gap-2"><Button type="submit" disabled={busy || !trust}>{t('telegram_account.connect')}</Button><Button variant="ghost" disabled={busy} onClick={() => { setPreview(null); setApiHash(''); setDbKey(''); setTrust(false); }}>{t('common.back')}</Button></div>
+          <div className="flex gap-2"><Button type="submit" disabled={busy || !trust}>{t('telegram_account.connect')}</Button><Button variant="ghost" disabled={busy} onClick={() => { setPreview(null); setApiHash(''); setTrust(false); }}>{t('common.back')}</Button></div>
         </form>
       )}
       {fresh && phase === 'qr' && status.qr_matrix && (
@@ -384,13 +324,13 @@ export function TelegramAccountOnboarding() {
           <div className="text-sm rounded border border-pc-border p-3">
             <p>{t('telegram_account.alias')}: {candidate.alias}</p>
             <p>{t('telegram_account.self_id')}: {candidate.self_id}</p>
-            <p>{t('telegram_account.owner_username')}: {status.verified_username}</p>
+            <p>{t('telegram_account.owner_identity')}: {status.verified_identity}</p>
             <p>{t('telegram_account.owner_id')}: {candidate.owner_id}</p>
             <p>{t('telegram_account.chat_id')}: {candidate.owner_chat_id}</p>
             <p>{t('telegram_account.agent')}: {candidate.agent}</p>
           </div>
-          <label className="flex gap-2 text-sm"><input type="checkbox" checked={allowChat} onChange={e => setAllowChat(e.target.checked)} />{t('telegram_account.remember_chat')}</label>
-          <Button disabled={busy} onClick={() => void action(() => post('/confirm', { setup_id: status.setup_id, allow_chat: allowChat }))}>{t('telegram_account.finish')}</Button>
+          {!status.chat_consent_after_binding && <label className="flex gap-2 text-sm"><input type="checkbox" checked={allowChat} onChange={e => setAllowChat(e.target.checked)} />{t('telegram_account.remember_chat')}</label>}
+          <Button disabled={busy} onClick={() => void action(() => post('/confirm', { setup_id: status.setup_id, allow_chat: !status.chat_consent_after_binding && allowChat }), () => onBound?.())}>{t('telegram_account.finish')}</Button>
         </div>
       )}
       {fresh && status.setup_id && ['connecting', 'login', 'qr', 'confirm_owner'].includes(phase) && (
@@ -401,8 +341,25 @@ export function TelegramAccountOnboarding() {
       )}
       {active && candidate && (
         <div className="space-y-2">
-          <p className="text-sm">{t('telegram_account.alias')}: {candidate.alias} · {t('telegram_account.owner_id')}: {candidate.owner_id} · {t('telegram_account.agent')}: {candidate.agent}</p>
-          <label className="flex gap-2 text-sm"><input type="checkbox" checked={status.chat_allowed} disabled={busy} onChange={e => { const value = e.target.checked; void action(() => post('/consent', { allow_chat: value })); }} />{t('telegram_account.remember_chat')}</label>
+          <details className="text-sm text-pc-text-muted">
+            <summary className="cursor-pointer">{t('telegram_account.identity_details')}</summary>
+            <div className="mt-2 space-y-1">
+              {!channelAlias && <p>{t('telegram_account.alias')}: {candidate.alias}</p>}
+              <p>{t('telegram_account.owner_id')}: {candidate.owner_id}</p>
+              <p>{t('telegram_account.agent')}: {candidate.agent}</p>
+            </div>
+          </details>
+          <div className="space-y-2 border-t border-pc-border pt-3 text-sm">
+            <p className="font-medium">{t('telegram_account.chat.title')}</p>
+            <p aria-live="polite">{t(status.chat_allowed ? 'telegram_account.chat.enabled' : 'telegram_account.chat.disabled')}</p>
+            {!status.chat_allowed && <p className="text-xs text-pc-text-muted">{t('telegram_account.remember_chat')}</p>}
+            <Button
+              variant={status.chat_allowed ? 'ghost' : 'primary'}
+              aria-label={t(status.chat_allowed ? 'telegram_account.chat.disable' : 'telegram_account.chat.enable')}
+              disabled={busy}
+              onClick={() => void action(() => post('/consent', { allow_chat: !status.chat_allowed }))}
+            >{t(status.chat_allowed ? 'entity_toggle.disable' : 'entity_toggle.enable')}</Button>
+          </div>
           {voiceStatusKnown ? <div className="space-y-2 border-t border-pc-border pt-3 text-sm">
             <p className="font-medium">{t('telegram_account.voice.title')}</p>
             {namedGpt && <p className="text-xs text-pc-text-muted">{t('telegram_account.voice.profile')}: {candidate.voice_provider}</p>}
@@ -410,20 +367,8 @@ export function TelegramAccountOnboarding() {
               voicePending ? 'telegram_account.voice.restart_required' :
               canAllowVoice ? 'telegram_account.voice.not_allowed' : 'telegram_account.voice.unavailable')}</p>
             {canAllowVoice && <p className="text-xs text-pc-text-muted">{t('telegram_account.voice.request_help')}</p>}
-            {canAllowVoice && <Button disabled={busy} onClick={() => changeVoiceConsent(true)}>{t('telegram_account.voice.allow')}</Button>}
-            {canRevokeVoice && <Button variant="ghost" disabled={busy} onClick={() => changeVoiceConsent(false)}>{t('telegram_account.voice.revoke')}</Button>}
-            {incomingScope && <div className="space-y-2">
-              <Button variant="ghost" disabled={busy} onClick={reviewIncoming}>{t('telegram_account.incoming.review')}</Button>
-              {incomingNotice && <p aria-live="polite">{t('telegram_account.incoming.' + incomingNotice)}</p>}
-              {reviewedOffer && <div className="space-y-2">
-                <p>{t('telegram_account.incoming.waiting')}</p>
-                <div className="flex flex-wrap gap-2">
-                  <Button disabled={busy} onClick={() => decideIncoming(reviewedOffer, true)}>{t('telegram_account.incoming.accept')}</Button>
-                  <Button variant="ghost" disabled={busy} onClick={() => decideIncoming(reviewedOffer, false)}>{t('telegram_account.incoming.decline')}</Button>
-                </div>
-                <p className="text-xs text-pc-text-muted">{t('telegram_account.incoming.decline_help')}</p>
-              </div>}
-            </div>}
+            {canAllowVoice && <Button disabled={busy} aria-label={t('telegram_account.voice.allow')} onClick={() => changeVoiceConsent(true)}>{t('entity_toggle.enable')}</Button>}
+            {canRevokeVoice && <Button variant="ghost" disabled={busy} aria-label={t('telegram_account.voice.revoke')} onClick={() => changeVoiceConsent(false)}>{t('entity_toggle.disable')}</Button>}
           </div> : <p className="text-xs text-pc-text-muted">{t('telegram_account.voice_later')}</p>}
         </div>
       )}
