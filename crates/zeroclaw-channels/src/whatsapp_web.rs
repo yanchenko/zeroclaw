@@ -4015,38 +4015,8 @@ fn pdfinfo_page_count(stdout: &str) -> Option<u32> {
         .filter(|pages| *pages > 0)
 }
 
-/// Width and height from the first start-of-frame segment of a JPEG.
 #[cfg(feature = "whatsapp-web")]
-fn jpeg_dimensions(jpeg: &[u8]) -> Option<(u32, u32)> {
-    if !jpeg.starts_with(&[0xFF, 0xD8]) {
-        return None;
-    }
-    let mut pos = 2;
-    while pos + 4 <= jpeg.len() {
-        if jpeg[pos] != 0xFF {
-            return None;
-        }
-        let marker = jpeg[pos + 1];
-        // Fill bytes before a marker.
-        if marker == 0xFF {
-            pos += 1;
-            continue;
-        }
-        let length = usize::from(u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]));
-        // SOF0..SOF15, except DHT (C4), JPG (C8) and DAC (CC).
-        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
-            let frame = jpeg.get(pos + 4..pos + 9)?;
-            let height = u32::from(u16::from_be_bytes([frame[1], frame[2]]));
-            let width = u32::from(u16::from_be_bytes([frame[3], frame[4]]));
-            return (width > 0 && height > 0).then_some((width, height));
-        }
-        if length < 2 {
-            return None;
-        }
-        pos += 2 + length;
-    }
-    None
-}
+use crate::util::jpeg_dimensions;
 
 #[cfg(feature = "whatsapp-web")]
 impl WhatsAppMediaKind {
@@ -13654,21 +13624,8 @@ mod tests {
 
     // ── PDF document previews ──
 
-    /// A JPEG header carrying only what `jpeg_dimensions` reads: SOI, an
-    /// APP0 segment, optionally a DHT segment, then a start-of-frame marker.
     #[cfg(feature = "whatsapp-web")]
-    fn jpeg_header(sof_marker: u8, width: u16, height: u16, with_dht: bool) -> Vec<u8> {
-        let mut jpeg = vec![0xFF, 0xD8];
-        jpeg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00]);
-        if with_dht {
-            jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x04, 0x00, 0x00]);
-        }
-        jpeg.extend_from_slice(&[0xFF, sof_marker, 0x00, 0x11, 0x08]);
-        jpeg.extend_from_slice(&height.to_be_bytes());
-        jpeg.extend_from_slice(&width.to_be_bytes());
-        jpeg.extend_from_slice(&[0x03; 12]);
-        jpeg
-    }
+    use crate::util::jpeg_test_header as jpeg_header;
 
     /// A minimal three-page PDF, so the preview can be exercised end to end
     /// without a fixture file.
@@ -13724,39 +13681,6 @@ mod tests {
     #[cfg(feature = "whatsapp-web")]
     fn document_thumbnails_are_off_by_default() {
         assert!(!zeroclaw_config::schema::WhatsAppConfig::default().document_thumbnails);
-    }
-
-    #[test]
-    #[cfg(feature = "whatsapp-web")]
-    fn jpeg_dimensions_reads_the_start_of_frame() {
-        assert_eq!(
-            jpeg_dimensions(&jpeg_header(0xC0, 464, 600, false)),
-            Some((464, 600))
-        );
-        assert_eq!(
-            jpeg_dimensions(&jpeg_header(0xC2, 600, 338, false)),
-            Some((600, 338)),
-            "progressive JPEGs carry the size in SOF2"
-        );
-        assert_eq!(
-            jpeg_dimensions(&jpeg_header(0xC0, 464, 600, true)),
-            Some((464, 600)),
-            "a DHT segment (0xC4) is not a frame header and must be skipped"
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "whatsapp-web")]
-    fn jpeg_dimensions_rejects_malformed_input() {
-        let full = jpeg_header(0xC0, 464, 600, false);
-        for bytes in [
-            &b""[..],
-            &b"%PDF-1.4"[..],
-            &full[..full.len() - 14],
-            &jpeg_header(0xC0, 0, 600, false)[..],
-        ] {
-            assert_eq!(jpeg_dimensions(bytes), None);
-        }
     }
 
     #[test]

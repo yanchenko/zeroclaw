@@ -6,7 +6,7 @@ use super::{
         ChatMeta, UserMeta,
         updates::{IdentityEvent, authorization_kind, classify},
     },
-    selective::capture_projected_text,
+    selective::{ProjectedInbound, capture_projected_message},
     send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
     submission::PreparedSend,
 };
@@ -17,16 +17,20 @@ use std::{
     time::{Duration, Instant},
 };
 use tdlib_native::{
+    Int53,
     api::{
-        functions::{Close, GetChat, GetMe, GetUser},
-        types::{Chat, Message, Ok as TdOk, User},
+        functions::{
+            CancelDownloadFile, Close, DownloadFile, GetChat, GetMe, GetUser, ReadFilePart,
+        },
+        types::{Chat, Data, File, Message, Ok as TdOk, User},
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply},
 };
 use tokio::{runtime::Handle, sync::mpsc};
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, IdentityTicket, NativeIdentityEpoch, OutboundText, SelectiveTextReceipt,
-    SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
+    AccountEnrollment, ClaimedDeferredMedia, DeferredMediaOffer, IdentityTicket,
+    NativeIdentityEpoch, OutboundText, PhotoDescriptor, SelectivePhotoReceipt,
+    SelectiveTextReceipt, SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -181,12 +185,86 @@ impl NativeSend {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct DownloadedFile {
+    id: i32,
+    size: Int53,
+    local: DownloadedLocal,
+}
+#[derive(serde::Deserialize)]
+struct DownloadedLocal {
+    is_downloading_completed: bool,
+}
+impl DownloadedFile {
+    fn exact_size(&self, d: PhotoDescriptor) -> Option<usize> {
+        (self.id == d.file_id()
+            && self.local.is_downloading_completed
+            && self.size.get() > 0
+            && self.size.get() as u64 <= d.download_limit())
+        .then_some(self.size.get() as usize)
+    }
+}
+#[cfg(test)]
+#[test]
+fn photo_download_requires_exact_completed_bounded_file() {
+    let descriptor = PhotoDescriptor::new(7, 128, 128, 1, 1).unwrap();
+    let mut file = DownloadedFile {
+        id: 7,
+        size: Int53::new(128).unwrap(),
+        local: DownloadedLocal {
+            is_downloading_completed: true,
+        },
+    };
+    assert_eq!(file.exact_size(descriptor), Some(128));
+    file.id = 8;
+    assert_eq!(file.exact_size(descriptor), None);
+    file.id = 7;
+    file.local.is_downloading_completed = false;
+    assert_eq!(file.exact_size(descriptor), None);
+    file.local.is_downloading_completed = true;
+    file.size = Int53::new(129).unwrap();
+    assert_eq!(file.exact_size(descriptor), None);
+}
+enum MediaPhase {
+    Download(Pending<File>),
+    Ready(usize),
+    Read(Pending<Data>, usize),
+}
+struct NativeMedia {
+    claim: ClaimedDeferredMedia,
+    epoch: NativeIdentityEpoch,
+    phase: MediaPhase,
+}
+impl NativeMedia {
+    fn retire(self, native: &mut Native, client: ClientId) {
+        match self.phase {
+            MediaPhase::Download(pending) => {
+                native.retire(pending);
+                if let Ok(p) = native.send(
+                    client,
+                    &CancelDownloadFile {
+                        file_id: self.claim.descriptor().file_id(),
+                        only_if_pending: false,
+                    },
+                ) {
+                    native.retire(p);
+                }
+            }
+            MediaPhase::Read(pending, _) => native.retire(pending),
+            MediaPhase::Ready(_) => {}
+        }
+    }
+}
 enum Decision {
     Noop,
     Closed,
     Revoke,
     TextDenied,
     Text(SelectiveTextReceipt, TextUpdate),
+    Photo(SelectivePhotoReceipt, PhotoDescriptor, String),
+    DeletedPhotos(u64, Vec<u64>),
+    MediaDownloaded(Option<usize>),
+    MediaData(Option<Vec<u8>>),
 }
 
 /// One outbound handoff can begin only after an actual idle receive, not
@@ -220,6 +298,8 @@ pub(super) struct NativeOwner {
     send: Option<NativeSend>,
     next_sending_id: i32,
     retired_temp: BTreeSet<i64>,
+    media_offers: mpsc::Receiver<DeferredMediaOffer>,
+    media: Option<NativeMedia>,
 }
 impl NativeOwner {
     pub(super) fn from_authenticated(
@@ -247,6 +327,14 @@ impl NativeOwner {
             let _ = close_exact_native(&mut native, client);
             return Err(error);
         }
+        let media_offers = match runtime.block_on(channel.take_native_media_receiver()) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                channel.seal_native_transport();
+                let _ = close_exact_native(&mut native, client);
+                return Err(error);
+            }
+        };
         let mut owner = Self {
             native,
             client,
@@ -260,6 +348,8 @@ impl NativeOwner {
             send: None,
             next_sending_id: 0,
             retired_temp: BTreeSet::new(),
+            media_offers,
+            media: None,
         };
         if let Err(error) = owner.begin_verification() {
             owner.shutdown();
@@ -374,6 +464,9 @@ impl NativeOwner {
         if self.send.is_some() {
             let _ = self.finish_send(true);
         }
+        if let Some(media) = self.media.take() {
+            media.retire(&mut self.native, self.client);
+        }
         result
     }
 
@@ -440,6 +533,88 @@ impl NativeOwner {
         }
     }
 
+    // Start requests only after a genuinely idle native poll; revocations
+    // already queued by TDLib take precedence over external I/O.
+    fn progress_media(&mut self) -> Result<Option<PollOutcome>> {
+        if self.send.is_some() || self.closed {
+            return Ok(None);
+        }
+        let Some(epoch) = self.verified else {
+            return Ok(None);
+        };
+        if let Some(mut media) = self.media.take() {
+            if media.claim.cancelled_or_expired() {
+                media.retire(&mut self.native, self.client);
+                return Ok(Some(PollOutcome::Progress));
+            }
+            if let MediaPhase::Ready(size) = media.phase {
+                if self
+                    .runtime
+                    .block_on(self.channel.authorize_media_read(epoch, &media.claim))
+                    .is_err()
+                    || media.claim.cancelled_or_expired()
+                {
+                    return Ok(Some(PollOutcome::Progress));
+                }
+                let request = ReadFilePart {
+                    file_id: media.claim.descriptor().file_id(),
+                    offset: Int53::new(0)
+                        .ok_or_else(|| anyhow::Error::msg("account photo offset denied"))?,
+                    count: Int53::new(size as i64)
+                        .ok_or_else(|| anyhow::Error::msg("account photo size denied"))?,
+                };
+                if let Ok(pending) = self.native.send(self.client, &request) {
+                    media.phase = MediaPhase::Read(pending, size);
+                    self.media = Some(media);
+                }
+                return Ok(Some(PollOutcome::Progress));
+            }
+            self.media = Some(media);
+            return Ok(None);
+        }
+        let Ok(offer) = self.media_offers.try_recv() else {
+            return Ok(None);
+        };
+        let Ok(claim) = self
+            .runtime
+            .block_on(self.channel.claim_native_media(epoch, offer))
+        else {
+            return Ok(Some(PollOutcome::Progress));
+        };
+        if self
+            .runtime
+            .block_on(self.channel.authorize_media_download(epoch, &claim))
+            .is_err()
+            || claim.cancelled_or_expired()
+        {
+            return Ok(Some(PollOutcome::Progress));
+        }
+        let d = claim.descriptor();
+        let request = DownloadFile {
+            file_id: d.file_id(),
+            priority: 16,
+            offset: Int53::new(0)
+                .ok_or_else(|| anyhow::Error::msg("account photo offset denied"))?,
+            limit: Int53::new(d.download_limit() as i64)
+                .ok_or_else(|| anyhow::Error::msg("account photo size denied"))?,
+            synchronous: true,
+        };
+        if let Ok(pending) = self.native.send(self.client, &request) {
+            self.media = Some(NativeMedia {
+                claim,
+                epoch,
+                phase: MediaPhase::Download(pending),
+            });
+        }
+        Ok(Some(PollOutcome::Progress))
+    }
+    fn on_idle(&mut self) -> Result<Option<PollOutcome>> {
+        if let Some(outcome) = self.start_next_send()? {
+            return Ok(Some(outcome));
+        }
+        self.progress_media()
+    }
+
     pub(super) fn poll_once(&mut self) -> Result<PollOutcome> {
         ensure!(
             Handle::try_current().is_err(),
@@ -466,6 +641,14 @@ impl NativeOwner {
         {
             anyhow::bail!("account identity verification expired");
         }
+        if self
+            .media
+            .as_ref()
+            .is_some_and(|m| m.claim.cancelled_or_expired())
+            && let Some(media) = self.media.take()
+        {
+            media.retire(&mut self.native, self.client);
+        }
         // Capture before every native poll, never after seeing a buffered text.
         // Even with no grant, keep receiving identity/authorization metadata.
         let window = self
@@ -480,6 +663,7 @@ impl NativeOwner {
         let channel = &self.channel;
         let verification = &mut self.verification;
         let active_send = &mut self.send;
+        let active_media = &mut self.media;
         let retired = &self.retired_temp;
         let event = self.native.receive_projected(RECEIVE_TIMEOUT_MS, |event| {
             match event {
@@ -498,10 +682,15 @@ impl NativeOwner {
                                 return Ok(Decision::TextDenied);
                             };
                             Ok(
-                                match capture_projected_text(
+                                match capture_projected_message(
                                     channel, window, client, actual, &update,
                                 ) {
-                                    Ok((receipt, text)) => Decision::Text(receipt, text),
+                                    Ok(ProjectedInbound::Text(receipt, text)) => {
+                                        Decision::Text(receipt, text)
+                                    }
+                                    Ok(ProjectedInbound::Photo(receipt, descriptor, caption)) => {
+                                        Decision::Photo(receipt, descriptor, caption)
+                                    }
                                     Err(_) => Decision::TextDenied,
                                 },
                             )
@@ -510,11 +699,58 @@ impl NativeOwner {
                             if let Some(send) = active_send.as_mut() {
                                 send.update(&update, retired)?;
                             }
+                            if update.kind() == "updateDeleteMessages" {
+                                let meta = update.project::<DeleteMeta>()?;
+                                if meta.is_permanent
+                                    && !meta.from_cache
+                                    && let Ok(chat_id) = u64::try_from(meta.chat_id.get())
+                                {
+                                    let ids = meta
+                                        .message_ids
+                                        .into_iter()
+                                        .filter_map(|id| u64::try_from(id.get()).ok())
+                                        .collect();
+                                    return Ok(Decision::DeletedPhotos(chat_id, ids));
+                                }
+                            }
                             Ok(Decision::Noop)
                         }
                     }
                 }
                 ProjectedEvent::Reply(reply) => {
+                    if let Some(media) = active_media.as_ref() {
+                        match &media.phase {
+                            MediaPhase::Download(pending) if reply.matches(pending) => {
+                                let size = if !media.claim.cancelled_or_expired()
+                                    && reply.kind() == "file"
+                                {
+                                    reply
+                                        .project::<_, DownloadedFile>(pending)
+                                        .ok()
+                                        .and_then(|file| file.exact_size(media.claim.descriptor()))
+                                } else {
+                                    None
+                                };
+                                return Ok(Decision::MediaDownloaded(size));
+                            }
+                            MediaPhase::Read(pending, size) if reply.matches(pending) => {
+                                let bytes = if channel
+                                    .native_media_read_current(media.epoch, &media.claim)
+                                    .unwrap_or(false)
+                                {
+                                    reply.project::<_, Data>(pending).ok().and_then(
+                                        |Data::Data { data }| {
+                                            (data.0.len() == *size).then_some(data.0)
+                                        },
+                                    )
+                                } else {
+                                    None
+                                };
+                                return Ok(Decision::MediaData(bytes));
+                            }
+                            _ => {}
+                        }
+                    }
                     if let Some(send) = active_send.as_mut() {
                         send.reply(reply, retired);
                     } else if let Some(batch) = verification.as_mut() {
@@ -527,7 +763,7 @@ impl NativeOwner {
         })?;
         // Complete an observed send only under fresh actor authority. A
         // structural parse failure from the wrapper is never a policy denial.
-        let decision = match after_receive(event, || self.start_next_send())? {
+        let decision = match after_receive(event, || self.on_idle())? {
             AfterReceive::Outcome(outcome) => return Ok(outcome),
             AfterReceive::Event(decision) => decision,
         };
@@ -547,6 +783,43 @@ impl NativeOwner {
                 let _ = self
                     .runtime
                     .block_on(self.channel.submit_selective_text(receipt, text));
+            }
+            Decision::Photo(receipt, descriptor, caption) => {
+                let _ = self.runtime.block_on(
+                    self.channel
+                        .submit_selective_photo(receipt, descriptor, caption),
+                );
+            }
+            Decision::DeletedPhotos(chat_id, ids) => {
+                if let Some(epoch) = self.verified {
+                    self.runtime.block_on(
+                        self.channel
+                            .retire_deleted_native_photos(epoch, chat_id, ids),
+                    )?;
+                }
+            }
+            Decision::MediaDownloaded(size) => {
+                if let Some(mut media) = self.media.take() {
+                    if let Some(size) = size {
+                        media.phase = MediaPhase::Ready(size);
+                        self.media = Some(media);
+                    } else {
+                        media.retire(&mut self.native, self.client);
+                    }
+                }
+            }
+            Decision::MediaData(bytes) => {
+                if let Some(media) = self.media.take() {
+                    if let Some(data) = bytes {
+                        let _ = self.runtime.block_on(self.channel.complete_native_media(
+                            media.epoch,
+                            media.claim,
+                            data,
+                        ));
+                    } else {
+                        media.retire(&mut self.native, self.client);
+                    }
+                }
             }
             Decision::Noop | Decision::TextDenied => {}
         }
