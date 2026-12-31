@@ -670,7 +670,7 @@ async fn native_gpt_live_text_appends_context_before_observed_speech_delegation(
         }
         let (endpoint, media, ingress) = std::thread::spawn(move || route.admit_live_text_media_now(&lease).unwrap()).join().unwrap();
         let ingress = Arc::new(ingress);
-        let capture = |id: i64, body: String| {
+        let capture = |id: u64, body: String| {
             let ingress = ingress.clone();
             let channel = f.channel.clone();
             let epoch = f.epoch;
