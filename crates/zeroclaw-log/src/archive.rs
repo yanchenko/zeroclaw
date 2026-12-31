@@ -459,18 +459,19 @@ fn write_archive_inner(
 }
 
 #[cfg(test)]
+pub(crate) fn private_tempdir() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    tmp
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn private_tempdir() -> tempfile::TempDir {
-        let tmp = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        tmp
-    }
 
     fn event(route: &ArchiveRoute, body: &str) {
         offer(&json!({"attributes":{"archive_route_id":route.id()},"message":body}));

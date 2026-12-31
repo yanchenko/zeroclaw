@@ -2717,7 +2717,7 @@ mod tests {
     #[test]
     fn scoped_archive_reuses_plain_and_rich_normalized_events_without_ephemerals() {
         let _guard = WRITER_TEST_LOCK.lock();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::archive::private_tempdir();
         install_writer(tmp.path(), 100);
         let path = tmp.path().join("selected.jsonl");
         let route =
