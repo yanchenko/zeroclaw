@@ -4766,6 +4766,162 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_partial_streaming_uses_one_confirmed_server_id_and_exact_receipt() {
+        use ConversationCapabilityReadiness as R;
+        let dir = private_test_dir();
+        let (channel, mut outbound, epoch) = enrolled_with_options(
+            dir.path().join("receipts.sqlite"),
+            AccountChannelOptions {
+                partial_streaming: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let (msg, listener) = bound_text(&channel, epoch).await;
+        let initial = SendMessage::reply_to(&msg, "...");
+        assert_eq!(channel.draft_update_readiness(&initial).await, R::Available);
+        let mut forged = initial.clone();
+        forged.in_reply_to = Some("another receipt".into());
+        assert_ne!(channel.draft_update_readiness(&forged).await, R::Available);
+        assert_ne!(
+            channel
+                .draft_update_readiness(&initial.clone().force_voice())
+                .await,
+            R::Available
+        );
+        let (draft, ()) = tokio::join!(channel.send_draft(&initial), async {
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+            assert_eq!(claim.draft_action(), Some(AccountDraftAction::Create));
+            channel.validate_native_claim(epoch, &claim).await.unwrap();
+            claim.begin_native_handoff().unwrap();
+            assert_eq!(
+                channel
+                    .complete_native_claim_with_server_id(
+                        epoch,
+                        claim,
+                        SubmissionOutcome::Delivered,
+                        Some(456)
+                    )
+                    .await
+                    .unwrap(),
+                SubmissionOutcome::Delivered
+            );
+        });
+        let draft = draft.unwrap().unwrap();
+        assert_eq!(draft, msg.id);
+        assert!(channel.send_draft(&initial).await.is_err());
+        assert!(
+            channel
+                .send_final(&SendMessage::reply_to(&msg, "duplicate"))
+                .await
+                .is_err()
+        );
+        assert!(
+            channel
+                .update_draft("99", &draft, "wrong peer")
+                .await
+                .is_err()
+        );
+        assert!(
+            channel
+                .update_draft("42", "456", "raw server id")
+                .await
+                .is_err()
+        );
+        channel
+            .update_draft("42", &draft, "too soon")
+            .await
+            .unwrap();
+        assert!(outbound.try_recv().is_err());
+        // Finalization bypasses preview throttling but may only edit the confirmed ID.
+        let (finalized, ()) = tokio::join!(
+            channel.finalize_draft("42", &draft, "final answer", false),
+            async {
+                let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+                assert_eq!(
+                    claim.draft_action(),
+                    Some(AccountDraftAction::Edit {
+                        message_id: 456,
+                        finalize: true
+                    })
+                );
+                assert_eq!(claim.text(), "final answer");
+                channel.validate_native_claim(epoch, &claim).await.unwrap();
+                claim.begin_native_handoff().unwrap();
+                assert_eq!(
+                    channel
+                        .complete_native_claim(epoch, claim, SubmissionOutcome::Delivered)
+                        .await
+                        .unwrap(),
+                    SubmissionOutcome::Delivered
+                );
+            }
+        );
+        finalized.unwrap();
+        assert!(
+            channel
+                .update_draft("42", &draft, "late edit")
+                .await
+                .is_err()
+        );
+        assert!(channel.cancel_draft("42", &draft).await.is_err());
+        assert!(outbound.try_recv().is_err());
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_partial_streaming_remains_off_or_unavailable_for_final_media_routes() {
+        use ConversationCapabilityReadiness as R;
+        for options in [
+            AccountChannelOptions::default(),
+            AccountChannelOptions {
+                partial_streaming: true,
+                outbound_documents: true,
+                ..Default::default()
+            },
+        ] {
+            let dir = private_test_dir();
+            let (channel, mut outbound, epoch) =
+                enrolled_with_options(dir.path().join("receipts.sqlite"), options).await;
+            let (msg, listener) = bound_text(&channel, epoch).await;
+            let response = SendMessage::reply_to(&msg, "...");
+            assert_ne!(
+                channel.draft_update_readiness(&response).await,
+                R::Available
+            );
+            assert!(channel.send_draft(&response).await.unwrap().is_none());
+            assert!(outbound.try_recv().is_err());
+            // Readiness denial must not consume the one ordinary final receipt.
+            let (finalized, ()) = tokio::join!(channel.send_final(&response), async {
+                let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+                assert_eq!(claim.draft_action(), None);
+                channel.validate_native_claim(epoch, &claim).await.unwrap();
+                claim.begin_native_handoff().unwrap();
+                channel
+                    .complete_native_claim(epoch, claim, SubmissionOutcome::Delivered)
+                    .await
+                    .unwrap();
+            });
+            finalized.unwrap();
+            channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn account_dropped_sole_listener_seals_queued_outbound_offer() {
         let dir = private_test_dir();
         let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
