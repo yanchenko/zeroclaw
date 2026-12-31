@@ -1127,13 +1127,14 @@ async fn assert_native_stop_releases_active_turn(
         None,
     );
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let dispatch = ::zeroclaw_spawn::spawn!(run_message_dispatch_loop_until_cancelled(
+    let dispatch_future = run_message_dispatch_loop_until_cancelled(
         rx,
         router,
         1,
         generation.clone(),
         Some(native.clone()),
-    ));
+    );
+    let dispatch = ::zeroclaw_spawn::spawn!(dispatch_future);
     tx.send(msg).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while provider.in_flight.load(Ordering::SeqCst) == 0 {
