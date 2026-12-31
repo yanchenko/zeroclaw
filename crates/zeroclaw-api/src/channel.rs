@@ -1532,6 +1532,13 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         Ok(false)
     }
 
+    /// Whether this adapter supports selecting the owning agent's text model,
+    /// provider and visible configuration through ordinary runtime commands.
+    /// This is transport support, not authority to change agent-wide settings.
+    fn supports_runtime_model_switch(&self) -> bool {
+        false
+    }
+
     /// Listener health as the channel itself last observed it.
     ///
     /// `health_check` is an *active* probe: implementations reach the remote

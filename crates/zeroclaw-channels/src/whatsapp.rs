@@ -975,6 +975,10 @@ impl ::zeroclaw_api::attribution::Attributable for WhatsAppChannel {
 
 #[async_trait]
 impl Channel for WhatsAppChannel {
+    fn supports_runtime_model_switch(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "whatsapp"
     }

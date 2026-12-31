@@ -3463,7 +3463,10 @@ mod inbound {
         // visit, as their own threaded reply would anyway.
         if let Some(tid) = thread_id.as_ref()
             && ctx_mod::claim_first_visit(&ctx.threads_seen, tid).await
-            && let Some(at) = crate::orchestrator::context_insertion_point("matrix", &body)
+            && let Some(at) = crate::orchestrator::context_insertion_point(
+                super::MatrixChannel::SUPPORTS_RUNTIME_MODEL_SWITCH,
+                &body,
+            )
         {
             match room.event(tid, None).await {
                 Ok(timeline_event) => {
@@ -5383,6 +5386,7 @@ pub struct MatrixChannel {
 }
 
 impl MatrixChannel {
+    const SUPPORTS_RUNTIME_MODEL_SWITCH: bool = true;
     /// Seeds the approval reactions and catches up on any already sent. When
     /// a reaction cannot be placed, sends the typed commands the prompt left
     /// out without waiting for the catch-up.
@@ -5986,6 +5990,10 @@ impl ::zeroclaw_api::attribution::Attributable for MatrixChannel {
 
 #[async_trait]
 impl Channel for MatrixChannel {
+    fn supports_runtime_model_switch(&self) -> bool {
+        Self::SUPPORTS_RUNTIME_MODEL_SWITCH
+    }
+
     fn name(&self) -> &str {
         "matrix"
     }

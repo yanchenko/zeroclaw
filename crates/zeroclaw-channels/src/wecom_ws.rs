@@ -1500,6 +1500,10 @@ impl ::zeroclaw_api::attribution::Attributable for WeComWsChannel {
 
 #[async_trait]
 impl Channel for WeComWsChannel {
+    fn supports_runtime_model_switch(&self) -> bool {
+        true
+    }
+
     async fn start_typing(&self, _recipient: &str) -> anyhow::Result<()> {
         // No typing-indicator endpoint in the WeCom WS API.
         Ok(())

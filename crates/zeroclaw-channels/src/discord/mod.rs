@@ -1992,6 +1992,10 @@ impl ::zeroclaw_api::attribution::Attributable for DiscordChannel {
 
 #[async_trait]
 impl Channel for DiscordChannel {
+    fn supports_runtime_model_switch(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "discord"
     }

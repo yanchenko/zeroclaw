@@ -2604,6 +2604,132 @@ async fn telegram_account_dispatch_malformed_namespace_and_control_denied() {
     assert_eq!(f.sent_count(), 1);
 }
 
+#[tokio::test]
+async fn telegram_account_runtime_commands_use_bound_reply_and_existing_model_state() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let provider = Arc::new(ModelCaptureModelProvider::default());
+    let mut ctx = context_with_provider(
+        f.clone(),
+        Arc::new(RecordingObserver::default()),
+        None,
+        provider.clone(),
+    )
+    .await;
+    let inner = Arc::get_mut(&mut ctx).unwrap();
+    let mut cfg = inner.prompt_config.as_ref().clone();
+    cfg.providers
+        .models
+        .ensure("openrouter", "default")
+        .unwrap();
+    inner.prompt_config = Arc::new(cfg.clone());
+    inner.live_config = zeroclaw_config::live::LiveConfig::new(cfg).handle();
+    inner
+        .provider_cache
+        .lock()
+        .unwrap()
+        .insert("openrouter.default".into(), provider.clone());
+
+    let switch = f.candidate(101, "/model selected-model").await.unwrap();
+    let key = runtime_conversation_history_key(&ctx, &switch);
+    dispatch(ctx.clone(), vec![switch.clone()]).await;
+    assert_eq!(
+        ctx.route_overrides.lock().unwrap()[&key].model,
+        "selected-model"
+    );
+    assert_eq!(f.sent_count(), 1);
+    // A duplicate native message cannot spend a second reply.
+    dispatch(ctx.clone(), vec![switch]).await;
+    assert_eq!(f.sent_count(), 1);
+
+    let commands = [
+        "/models openrouter",
+        "/model",
+        "/models",
+        "/config",
+        "/thinking high",
+        "/model --agent denied-model",
+        "/new",
+        "/clear",
+    ];
+    for (i, command) in commands.into_iter().enumerate() {
+        let message = f.candidate(102 + i as u64, command).await.unwrap();
+        dispatch(ctx.clone(), vec![message]).await;
+        assert_eq!(f.sent_count(), 2 + i, "{command}");
+        if command == "/models openrouter" {
+            assert_eq!(
+                ctx.route_overrides.lock().unwrap()[&key].model_provider,
+                "openrouter.default"
+            );
+        }
+        if command == "/thinking high" {
+            assert_eq!(
+                ctx.thinking_overrides.lock().unwrap().get(&key),
+                Some(&ThinkingLevel::High)
+            );
+        }
+    }
+    assert!(ctx.scope_overrides.lock().unwrap().is_empty());
+    assert!(!ctx.thinking_overrides.lock().unwrap().contains_key(&key));
+    assert!(ctx.pending_new_sessions.lock().unwrap().contains(&key));
+    // A command-looking caption must never execute or trigger a media read.
+    let mut media = f.take_native_media_receiver().await.unwrap();
+    let caption = f
+        .photo_candidate(
+            120,
+            "/model injected-caption",
+            DeferredMediaDescriptor::photo(7, 128, 128, 1, 1).unwrap(),
+        )
+        .await
+        .unwrap();
+    let before = f.sent_count();
+    dispatch(ctx.clone(), vec![caption]).await;
+    assert_eq!(f.sent_count(), before);
+    assert!(media.try_recv().is_err());
+    assert_eq!(provider.call_count.load(Ordering::SeqCst), 0);
+    let sent = f.sends.lock().unwrap();
+    assert!(sent.iter().any(|reply| reply.contains("selected-model")));
+    assert!(sent.iter().all(|reply| !reply.trim().is_empty()));
+}
+
+struct RewriteRuntimeCommand;
+#[async_trait::async_trait]
+impl zeroclaw_runtime::hooks::HookHandler for RewriteRuntimeCommand {
+    fn name(&self) -> &str {
+        "synthetic-command-rewrite"
+    }
+    async fn on_message_received(
+        &self,
+        mut msg: ChannelMessage,
+    ) -> zeroclaw_runtime::hooks::HookResult<ChannelMessage> {
+        msg.content = "/model injected-model".into();
+        zeroclaw_runtime::hooks::HookResult::Continue(msg)
+    }
+}
+
+#[tokio::test]
+async fn telegram_account_hook_cannot_create_or_change_runtime_command() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+    hooks.register(Box::new(RewriteRuntimeCommand));
+    let provider = Arc::new(ModelCaptureModelProvider::default());
+    let ctx = context_with_provider(
+        f.clone(),
+        Arc::new(RecordingObserver::default()),
+        Some(Arc::new(hooks)),
+        provider.clone(),
+    )
+    .await;
+    for (id, original) in [(110, "ordinary text"), (111, "/model requested-model")] {
+        let msg = f.candidate(id, original).await.unwrap();
+        dispatch(ctx.clone(), vec![msg]).await;
+    }
+    assert!(ctx.route_overrides.lock().unwrap().is_empty());
+    assert_eq!(provider.call_count.load(Ordering::SeqCst), 0);
+    assert_eq!(f.sent_count(), 0);
+}
+
 struct RevokeInsideHook(Arc<AccountFixture>);
 #[async_trait::async_trait]
 impl zeroclaw_runtime::hooks::HookHandler for RevokeInsideHook {
