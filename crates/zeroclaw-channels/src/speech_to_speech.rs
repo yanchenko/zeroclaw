@@ -1022,10 +1022,10 @@ impl SpeechToSpeechChannel {
                                     // Remote stop/revocation still wins.
                                     {
                                         let active = self.session();
-                                        if let Some(current) = active.as_ref().filter(|a| a.id == attachment.id) {
-                                            if current.media_receipt.is_some() {
-                                                break Err(anyhow::Error::msg("provider ended during media delegation"));
-                                            }
+                                        if let Some(current) = active.as_ref().filter(|a| a.id == attachment.id)
+                                            && current.media_receipt.is_some()
+                                        {
+                                            break Err(anyhow::Error::msg("provider ended during media delegation"));
                                         }
                                     }
                                     let settled = tokio::select! {
