@@ -19,6 +19,12 @@ pub use model::{
 pub use sqlite::SqliteRunStore;
 
 pub trait SopRunStore: Send + Sync {
+    /// Record archive ownership only for an existing durable run. A volatile
+    /// store cannot promise retention cleanup across restart.
+    fn register_diagnostic_archive(&self, _run_id: &str) -> Result<Option<PathBuf>, StoreError> {
+        Ok(None)
+    }
+
     /// A view sharing this store's data that refuses lock/writer contention.
     /// Used only while an RPC holds current authority through a synchronous
     /// effect. Unknown backends fail closed instead of silently waiting.

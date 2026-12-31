@@ -7140,6 +7140,53 @@ impl SopEngine {
         self.headless_drivers.remove(run_id);
     }
 
+    /// Select an opt-in trace only for an actual persisted run. The same
+    /// store owns the archive index and its terminal retention.
+    pub(super) fn prepare_diagnostic_archive(
+        &self,
+        run_id: &str,
+        config: &SopConfig,
+    ) -> Result<Option<super::trace_archive::TraceTarget>> {
+        let Some(run) = self.active_runs.get(run_id) else {
+            return Ok(None);
+        };
+        let live = self
+            .execution_capability
+            .as_ref()
+            .map(AgentExecutionCapability::config_handle);
+        let selected = live.as_ref().map_or_else(
+            || {
+                config
+                    .retained_trace_sops
+                    .iter()
+                    .any(|name| name == &run.sop_name)
+            },
+            |handle| {
+                handle
+                    .read()
+                    .sop
+                    .retained_trace_sops
+                    .iter()
+                    .any(|name| name == &run.sop_name)
+            },
+        );
+        if !selected {
+            return Ok(None);
+        }
+        let path = self
+            .store
+            .nonblocking()?
+            .register_diagnostic_archive(run_id)?
+            .ok_or_else(|| {
+                anyhow::anyhow!("SOP diagnostic archive requires a durable run store")
+            })?;
+        Ok(Some(super::trace_archive::TraceTarget {
+            path,
+            sop_name: run.sop_name.clone(),
+            live,
+        }))
+    }
+
     /// Ordered event/ledger history for a run (from the durable store).
     pub fn run_events(&self, run_id: &str) -> Result<Vec<SopEventRecord>, StoreError> {
         self.store.list_events(run_id)

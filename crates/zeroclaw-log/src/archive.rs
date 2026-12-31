@@ -1,0 +1,405 @@
+//! Optional per-target diagnostic retention. The same serialized log row
+//! feeds this sink and ordinary persistence; no event or payload is generated
+//! here. This is a best-effort archive, not an execution journal.
+
+use std::collections::HashMap;
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, OnceLock, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::{ambient_authority, fs::Dir};
+use parking_lot::{Condvar, Mutex};
+use serde_json::{Value, json};
+
+const ROW_BYTES: usize = 16 * 1024;
+const QUEUE_ROWS: usize = 128;
+const FOOTER_BYTES: u64 = 1024;
+const ROUTE_FIELD: &str = "archive_route_id";
+
+type Projector = dyn Fn(&Value) -> Option<Value> + Send + Sync;
+
+#[derive(Default)]
+struct Counters {
+    dropped: AtomicU64,
+    interrupted: AtomicU64,
+    terminal: AtomicBool,
+}
+
+#[derive(Default)]
+struct Completion {
+    done: Mutex<bool>,
+    changed: Condvar,
+}
+
+struct Target {
+    tx: SyncSender<Vec<u8>>,
+    max_bytes: u64,
+    counters: Arc<Counters>,
+    completion: Arc<Completion>,
+    routes: AtomicUsize,
+}
+
+struct RouteState {
+    target: Arc<Target>,
+    projector: Box<Projector>,
+    active: Mutex<bool>,
+}
+
+type Routes = HashMap<String, Weak<RouteState>>;
+type Targets = HashMap<PathBuf, Weak<Target>>;
+
+fn routes() -> &'static Mutex<Routes> {
+    static ROUTES: OnceLock<Mutex<Routes>> = OnceLock::new();
+    ROUTES.get_or_init(Mutex::default)
+}
+
+fn targets() -> &'static Mutex<Targets> {
+    static TARGETS: OnceLock<Mutex<Targets>> = OnceLock::new();
+    TARGETS.get_or_init(Mutex::default)
+}
+
+/// Own a diagnostic scope. Closing the lease retires the route immediately;
+/// a spawned child retaining an old span cannot append through it afterward.
+pub struct ArchiveRoute {
+    id: String,
+    state: Arc<RouteState>,
+}
+
+impl ArchiveRoute {
+    /// Open or share the exclusive writer of a private archive file. Callers
+    /// choose the path and projection; the logger knows no workflow semantics.
+    pub fn open(
+        path: &Path,
+        max_bytes: u64,
+        projector: impl Fn(&Value) -> Option<Value> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        ensure!(
+            max_bytes >= FOOTER_BYTES * 2,
+            "archive byte limit too small"
+        );
+        let (dir, name, key) = private_parent(path)?;
+        let target = {
+            let mut registry = targets().lock();
+            registry.retain(|_, target| target.strong_count() > 0);
+            if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
+                ensure!(
+                    existing.max_bytes == max_bytes,
+                    "archive limit differs from the active writer"
+                );
+                existing
+            } else {
+                let file = open_file(&dir, &name, true)?;
+                crate::temp_guard::try_lock_file(&file).map_err(|error| {
+                    anyhow::anyhow!("archive file already owned or lock unavailable: {error}")
+                })?;
+                let (tx, rx) = mpsc::sync_channel(QUEUE_ROWS);
+                let counters = Arc::new(Counters::default());
+                let completion = Arc::new(Completion::default());
+                let worker_counters = Arc::clone(&counters);
+                let worker_completion = Arc::clone(&completion);
+                thread::Builder::new()
+                    .name("zeroclaw-diagnostic-archive".into())
+                    .spawn(move || {
+                        write_archive(file, rx, max_bytes, &worker_counters);
+                        *worker_completion.done.lock() = true;
+                        worker_completion.changed.notify_all();
+                    })?;
+                let target = Arc::new(Target {
+                    tx,
+                    max_bytes,
+                    counters,
+                    completion,
+                    routes: AtomicUsize::new(0),
+                });
+                registry.insert(key, Arc::downgrade(&target));
+                target
+            }
+        };
+        target.routes.fetch_add(1, Ordering::AcqRel);
+        let id = uuid::Uuid::new_v4().to_string();
+        let state = Arc::new(RouteState {
+            target,
+            projector: Box::new(projector),
+            active: Mutex::new(true),
+        });
+        routes().lock().insert(id.clone(), Arc::downgrade(&state));
+        Ok(Self { id, state })
+    }
+
+    /// Opaque route identity for the caller's existing tracing scope.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Normal closure of a route; terminal is a caller observation only.
+    /// The returned drain can be waited on outside the async runtime.
+    pub fn finish(self, terminal: bool) -> ArchiveDrain {
+        let last = self.close(terminal, false);
+        ArchiveDrain {
+            completion: Arc::clone(&self.state.target.completion),
+            last,
+        }
+    }
+
+    fn close(&self, terminal: bool, interrupted: bool) -> bool {
+        let mut active = self.state.active.lock();
+        if !*active {
+            return false;
+        }
+        *active = false;
+        routes().lock().remove(&self.id);
+        let target = &self.state.target;
+        if terminal {
+            target.counters.terminal.store(true, Ordering::Release);
+        }
+        if interrupted {
+            target.counters.interrupted.fetch_add(1, Ordering::Relaxed);
+        }
+        target.routes.fetch_sub(1, Ordering::AcqRel) == 1
+    }
+}
+
+impl Drop for ArchiveRoute {
+    fn drop(&mut self) {
+        self.close(false, true);
+    }
+}
+
+/// Drain acknowledgement is about the worker lifetime, not completeness of
+/// the diagnostic events. The file's footer carries loss/incomplete status.
+pub struct ArchiveDrain {
+    completion: Arc<Completion>,
+    last: bool,
+}
+
+impl ArchiveDrain {
+    pub fn wait(&self, limit: Duration) -> bool {
+        if !self.last {
+            return true;
+        }
+        let deadline = Instant::now() + limit;
+        let mut done = self.completion.done.lock();
+        while !*done {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            self.completion.changed.wait_for(&mut done, remaining);
+        }
+        *done
+    }
+}
+
+struct LimitedRow(Vec<u8>);
+
+impl Write for LimitedRow {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > ROW_BYTES.saturating_sub(self.0.len()) {
+            return Err(io::Error::other("diagnostic archive row too large"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Fan out exactly one normalized frame. No file I/O or queue wait here.
+pub(crate) fn offer(value: &Value) {
+    let Some(id) = value
+        .get("attributes")
+        .and_then(|attrs| attrs.get(ROUTE_FIELD))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let Some(route) = routes().lock().get(id).and_then(Weak::upgrade) else {
+        return;
+    };
+    let target = &route.target;
+    let Some(projected) = (route.projector)(value) else {
+        target.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let mut row = LimitedRow(Vec::new());
+    if serde_json::to_writer(&mut row, &projected).is_err() || row.write_all(b"\n").is_err() {
+        target.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let active = route.active.lock();
+    if *active && target.tx.try_send(row.0).is_err() {
+        target.counters.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn private_parent(path: &Path) -> Result<(Dir, PathBuf, PathBuf)> {
+    let parent = path.parent().context("archive parent missing")?;
+    let name = path.file_name().context("archive name missing")?;
+    let parent_meta = fs::symlink_metadata(parent)?;
+    ensure!(
+        parent_meta.is_dir() && !parent_meta.file_type().is_symlink(),
+        "archive parent is not a real directory"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            parent_meta.permissions().mode() & 0o077 == 0,
+            "archive parent is not private"
+        );
+    }
+    let top = Dir::open_ambient_dir(
+        parent.parent().context("archive parent root missing")?,
+        ambient_authority(),
+    )?;
+    let dir = top.open_dir_nofollow(parent.file_name().context("archive parent name missing")?)?;
+    Ok((dir, PathBuf::from(name), parent.canonicalize()?.join(name)))
+}
+
+fn open_file(dir: &Dir, name: &Path, create: bool) -> Result<File> {
+    match dir.symlink_metadata(name) {
+        Ok(meta) => ensure!(
+            meta.is_file() && !meta.file_type().is_symlink(),
+            "archive target is not a regular file"
+        ),
+        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut options = cap_std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .append(true)
+        .create(create)
+        .follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = dir.open_with(name, &options)?.into_std();
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "archive target is not a regular file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            meta.permissions().mode() & 0o077 == 0,
+            "archive file is not private"
+        );
+    }
+    Ok(file)
+}
+
+/// Remove a regular private archive only when its file has no writer. The
+/// caller must have established its own retention policy before calling this.
+pub fn remove_if_closed(path: &Path) -> Result<bool> {
+    let (dir, name, _) = private_parent(path)?;
+    let file = open_file(&dir, &name, false)?;
+    match crate::temp_guard::try_lock_file(&file) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let opened = file.metadata()?;
+                let named = fs::symlink_metadata(path)?;
+                ensure!(
+                    named.is_file() && opened.dev() == named.dev() && opened.ino() == named.ino(),
+                    "archive file changed before removal"
+                );
+            }
+            dir.remove_file(&name)?;
+            Ok(true)
+        }
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+fn append(file: &mut File, length: &mut u64, limit: u64, row: &[u8]) -> Result<bool> {
+    let size = u64::try_from(row.len()).context("archive row length")?;
+    if size > limit.saturating_sub(*length) {
+        return Ok(false);
+    }
+    match crate::writer::write_row_bytes(file, row)? {
+        crate::writer::Appended::Whole => {
+            *length += size;
+            Ok(true)
+        }
+        crate::writer::Appended::WithoutNewline(error) => Err(error.into()),
+    }
+}
+
+fn marker(file: &mut File, length: &mut u64, limit: u64, value: Value) -> Result<bool> {
+    let mut row = serde_json::to_vec(&value)?;
+    row.push(b'\n');
+    append(file, length, limit, &row)
+}
+
+fn write_archive(mut file: File, rx: mpsc::Receiver<Vec<u8>>, max_bytes: u64, counters: &Counters) {
+    if let Err(error) = write_archive_inner(&mut file, rx, max_bytes, counters) {
+        // Do not emit through the capture layer: the archive may be the
+        // failing sink. A segment without its footer is explicitly incomplete.
+        eprintln!("diagnostic archive write failed: {error}");
+    }
+}
+
+fn write_archive_inner(
+    file: &mut File,
+    rx: mpsc::Receiver<Vec<u8>>,
+    max_bytes: u64,
+    counters: &Counters,
+) -> Result<()> {
+    let mut length = file.metadata()?.len();
+    let data_limit = max_bytes.saturating_sub(FOOTER_BYTES);
+    let mut partial_tail = false;
+    if length > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            partial_tail = true;
+            ensure!(
+                append(file, &mut length, data_limit, b"\n")?,
+                "archive partial tail reaches cap"
+            );
+        }
+    }
+    let segment_id = uuid::Uuid::new_v4().to_string();
+    let started = marker(
+        file,
+        &mut length,
+        data_limit,
+        json!({
+            "archive_status":"segment_started","segment_id":segment_id,"previous_partial_tail":partial_tail,
+        }),
+    )?;
+    for row in rx {
+        if !started || !append(file, &mut length, data_limit, &row)? {
+            counters.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let dropped = counters.dropped.load(Ordering::Acquire);
+    let interrupted = counters.interrupted.load(Ordering::Acquire);
+    marker(
+        file,
+        &mut length,
+        max_bytes,
+        json!({
+            "archive_status":"segment_closed","segment_id":segment_id,"dropped":dropped,
+            "interrupted_routes":interrupted,
+            "terminal_observed":counters.terminal.load(Ordering::Acquire),
+            "complete":started && !partial_tail && dropped == 0 && interrupted == 0,
+        }),
+    )?;
+    file.sync_all()?;
+    Ok(())
+}

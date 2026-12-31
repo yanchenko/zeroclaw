@@ -1014,6 +1014,8 @@ async fn drive_headless_run(
                 // unattended run is precisely the one whose record of what it
                 // actually ran cannot be reconstructed from a conversation.
                 let call_sink = new_step_call_sink();
+                let attempt_id = uuid::Uuid::new_v4().to_string();
+                let mut trace = None;
                 let run_result = match resolved_agent {
                     // The step turn returns its result to THIS driver. It must
                     // not be able to advance the run itself through the SOP
@@ -1030,6 +1032,46 @@ async fn drive_headless_run(
                     // and the turn would then run without the exclusions.
                     Ok(agent_alias) => match step_turn_security(&effective_config, &agent_alias) {
                         Ok(policy) => {
+                            let archive_target = {
+                                let guard = engine
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                guard.prepare_diagnostic_archive(&run_id, &effective_config.sop)
+                            };
+                            match archive_target {
+                                Ok(Some(target)) => {
+                                    let id = run_id.clone();
+                                    let attempt = attempt_id.clone();
+                                    let step_number = step.number;
+                                    match tokio::task::spawn_blocking(move || {
+                                        crate::sop::trace_archive::open(target, id, step_number, attempt)
+                                    }).await {
+                                        Ok(Ok(archive)) => trace = Some(archive),
+                                        Ok(Err(error)) => ::zeroclaw_log::record!(
+                                            WARN,
+                                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                                .with_attrs(serde_json::json!({"run_id":run_id,"error":error.to_string()})),
+                                            "SOP diagnostic archive unavailable; step continues"
+                                        ),
+                                        Err(error) => ::zeroclaw_log::record!(
+                                            WARN,
+                                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                                .with_attrs(serde_json::json!({"run_id":run_id,"error":error.to_string()})),
+                                            "SOP diagnostic archive setup interrupted; step continues"
+                                        ),
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(error) => ::zeroclaw_log::record!(
+                                    WARN,
+                                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                        .with_attrs(serde_json::json!({"run_id":run_id,"error":error.to_string()})),
+                                    "SOP diagnostic archive registration failed; step continues"
+                                ),
+                            }
                             let session_path = std::path::PathBuf::from(format!(
                                 "sop-{run_id}-step-{}",
                                 step.number
@@ -1085,15 +1127,17 @@ async fn drive_headless_run(
                             // tool event the step turn emits, so a run-filtered
                             // log query (and an OTLP collector) sees what the
                             // step actually ran, not only its lifecycle rows.
-                            zeroclaw_log::scope!(
-                                sop_run_id: run_id.as_str(),
-                                =>
+                            crate::sop::trace_archive::scope_step(
+                                &run_id,
+                                step.number,
+                                &attempt_id,
+                                trace.as_ref(),
                                 scope_step_call_sink(
                                     call_sink.clone(),
                                     crate::sop::active_scope::with_active_headless_step_scope(
                                         task_scope, turn,
                                     ),
-                                )
+                                ),
                             )
                             .await
                         }
@@ -1148,13 +1192,28 @@ async fn drive_headless_run(
                 match advance_sop_step_as_driver(&engine, &run_id, step_result.clone(), &mut lease)
                 {
                     Ok((next, finished_run)) => {
-                        audit_sop_step(
-                            run_audit.as_deref(),
+                        crate::sop::trace_archive::scope_step(
                             &run_id,
-                            &step_result,
-                            finished_run.as_ref(),
+                            step.number,
+                            &attempt_id,
+                            trace.as_ref(),
+                            audit_sop_step(
+                                run_audit.as_deref(),
+                                &run_id,
+                                &step_result,
+                                finished_run.as_ref(),
+                            ),
                         )
                         .await;
+                        if let Some(archive) = trace.take() {
+                            let drain = archive.finish(finished_run.is_some());
+                            // Do not block unrelated async work on the writer.
+                            // A stalled diagnostic sink never retries a step.
+                            let _ = tokio::task::spawn_blocking(move || {
+                                drain.wait(std::time::Duration::from_millis(500))
+                            })
+                            .await;
+                        }
                         action = next;
                         drop(execution_admission);
                     }

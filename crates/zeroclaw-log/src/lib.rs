@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(test), deny(clippy::string_slice))]
 
+pub mod archive;
 pub mod broadcast;
 pub mod chain;
 pub mod config;

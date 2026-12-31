@@ -1243,7 +1243,7 @@ fn write_row(
 
 /// How far a row's bytes got into the file.
 #[derive(Debug)]
-enum Appended {
+pub(crate) enum Appended {
     /// All of them.
     Whole,
     /// All but the newline that ends the row.
@@ -1254,7 +1254,10 @@ enum Appended {
 /// far it got. `Err` means the event itself is incomplete in the file, or
 /// absent. `Write::write_all` cannot tell that from a failure on the last
 /// byte, which leaves an event that a reader accepts.
-fn write_row_bytes<W: Write + ?Sized>(file: &mut W, row: &[u8]) -> std::io::Result<Appended> {
+pub(crate) fn write_row_bytes<W: Write + ?Sized>(
+    file: &mut W,
+    row: &[u8],
+) -> std::io::Result<Appended> {
     let mut written = 0;
     let err = loop {
         if written == row.len() {
@@ -1742,6 +1745,7 @@ pub fn record_event(event: LogEvent) {
     let Some(value) = serialize_event(&event) else {
         return;
     };
+    crate::archive::offer(&value);
     observer_bridge::forward(&event);
     crate::export_bridge::forward(&event);
     broadcast_event(&event, &value, current_broadcast_hook());
@@ -1798,6 +1802,7 @@ fn record_tool_event_with_wait(event: LogEvent, payload: ToolLogPayload, mut wai
             warn_stalled_writer(&writer.policy.path, WRITER_STALL_AFTER);
         }
         drop(writer);
+        crate::archive::offer(&frame);
         observer_bridge::forward_to(&rich, observer);
         if let Some(exporter) = exporter {
             exporter.emit(&rich);
