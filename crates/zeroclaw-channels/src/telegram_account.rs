@@ -55,6 +55,7 @@ pub struct DeferredMediaDescriptor {
     kind: DeferredMediaKind,
     file_id: i32,
     limit: u64,
+    duration_secs: Option<u64>,
 }
 impl DeferredMediaDescriptor {
     pub fn photo(file_id: i32, size: i64, expected: i64, width: i32, height: i32) -> Result<Self> {
@@ -62,14 +63,14 @@ impl DeferredMediaDescriptor {
             (1..=2048).contains(&width) && (1..=2048).contains(&height),
             "account photo metadata denied"
         );
-        Self::bounded(DeferredMediaKind::Photo, file_id, size, expected)
+        Self::bounded(DeferredMediaKind::Photo, file_id, size, expected, None)
     }
     pub fn document(file_id: i32, size: i64, expected: i64, mime: &str) -> Result<Self> {
         ensure!(
             matches!(mime, "text/plain" | "text/markdown"),
             "account document type denied"
         );
-        Self::bounded(DeferredMediaKind::Document, file_id, size, expected)
+        Self::bounded(DeferredMediaKind::Document, file_id, size, expected, None)
     }
     pub fn voice_note(
         file_id: i32,
@@ -82,7 +83,13 @@ impl DeferredMediaDescriptor {
             (1..=300).contains(&duration) && mime == "audio/ogg",
             "account voice note metadata denied"
         );
-        Self::bounded(DeferredMediaKind::VoiceNote, file_id, size, expected)
+        Self::bounded(
+            DeferredMediaKind::VoiceNote,
+            file_id,
+            size,
+            expected,
+            Some(duration as u64),
+        )
     }
     pub fn audio_file(
         file_id: i32,
@@ -95,9 +102,21 @@ impl DeferredMediaDescriptor {
             (1..=300).contains(&duration) && mime == "audio/mpeg",
             "account audio file metadata denied"
         );
-        Self::bounded(DeferredMediaKind::AudioFile, file_id, size, expected)
+        Self::bounded(
+            DeferredMediaKind::AudioFile,
+            file_id,
+            size,
+            expected,
+            Some(duration as u64),
+        )
     }
-    fn bounded(kind: DeferredMediaKind, file_id: i32, size: i64, expected: i64) -> Result<Self> {
+    fn bounded(
+        kind: DeferredMediaKind,
+        file_id: i32,
+        size: i64,
+        expected: i64,
+        duration_secs: Option<u64>,
+    ) -> Result<Self> {
         let max = MAX_DEFERRED_MEDIA_BYTES;
         ensure!(
             file_id > 0 && size >= 0 && expected >= 0,
@@ -112,6 +131,7 @@ impl DeferredMediaDescriptor {
             kind,
             file_id,
             limit,
+            duration_secs,
         })
     }
     pub fn kind(self) -> DeferredMediaKind {
@@ -1707,7 +1727,10 @@ impl Channel for TelegramAccountChannel {
                     Some(m)
                         if matches!(m.stage, MediaStage::Ready | MediaStage::Done) && !a.sent =>
                     {
-                        DeferredMediaStatus::Ready(m.descriptor.kind())
+                        DeferredMediaStatus::Ready {
+                            kind: m.descriptor.kind(),
+                            duration_secs: m.descriptor.duration_secs,
+                        }
                     }
                     Some(_) => DeferredMediaStatus::Blocked,
                 })
@@ -2140,7 +2163,10 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 channel.inbound_media_status(&msg).await,
-                DeferredMediaStatus::Ready(DeferredMediaKind::Photo)
+                DeferredMediaStatus::Ready {
+                    kind: DeferredMediaKind::Photo,
+                    duration_secs: None,
+                }
             );
             let cancel = CancellationToken::new();
             let work = channel.materialize_inbound_media(&msg, cancel.clone());
