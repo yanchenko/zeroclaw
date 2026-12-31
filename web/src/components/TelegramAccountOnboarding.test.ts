@@ -16,6 +16,7 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
   const root = '/api/telegram-account/onboarding';
   let phase = 'idle';
   let allowed = false;
+  let libraryInstalled = false;
   const bodies: Array<{path:string; body:Record<string,unknown>}> = [];
   const json = (value: unknown) => new Response(JSON.stringify(value), {headers:{'Content-Type':'application/json'}});
   globalThis.fetch = async (input,init) => {
@@ -34,6 +35,7 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
       bodies.push({path,body});
       switch(path) {
         case root + '/preview':
+          if (!libraryInstalled) return Response.json({code:'telegram_native_library_missing', message:'TDLib library missing'}, {status:409});
           return json({alias:'personal',agent:'agent',native_library:'/trusted/libtdjson.dylib',native_digest:'a'.repeat(64),
             existing:false,resumable:false,saved_credentials:false,existing_api_id:null});
         case root + '/begin': phase='login'; break;
@@ -57,6 +59,10 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
     await flush();
   });
   await submit();
+  assert.equal(tree.root.findByProps({role:'alert'}).children[0], 'Install or restore the configured TDLib library, then try again.');
+  libraryInstalled = true;
+  await submit();
+  assert.equal(tree.root.findAllByProps({role:'alert'}).length, 0);
   const input = (predicate: (props: Record<string,unknown>)=>boolean) => tree.root.findAllByType('input').find(node=>predicate(node.props))!;
   await act(async () => {
     input(p=>p.maxLength===65).props.onChange({target:{value:'@owner_fixture'}});

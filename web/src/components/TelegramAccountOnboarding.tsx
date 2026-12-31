@@ -67,7 +67,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
   const [promptValue, setPromptValue] = useState('');
   const [allowChat, setAllowChat] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<'failed' | 'native_library_missing' | null>(null);
   const [authVersion, setAuthVersion] = useState(0);
   const refreshSequence = useRef(0);
   const authorityGeneration = useRef(0);
@@ -87,7 +87,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
     statusRequest.current = null;
     busyRef.current = false;
     freshRef.current = false;
-    setBusy(false); setFresh(false); setStatus(null); setError(false);
+    setBusy(false); setFresh(false); setStatus(null); setError(null);
     setAgents([]); setAgent(''); setAlias(channelAlias ?? 'personal'); clearInputs();
   }, [clearInputs, channelAlias]);
   const refresh = useCallback(async () => {
@@ -126,7 +126,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
         setStatus(currentStatus => currentStatus ? {
           phase:'unavailable',alias:null,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,chat_consent_after_binding:false,verified_identity:null,
         } : null);
-        setError(true);
+        setError('failed');
       }
     } finally {
       if (statusRequest.current === controller) statusRequest.current = null;
@@ -185,14 +185,15 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
     const generation = authorityGeneration.current;
     busyRef.current = true; freshRef.current = false;
     refreshSequence.current++; statusRequest.current?.abort();
-    setBusy(true); setFresh(false); setError(false);
+    setBusy(true); setFresh(false); setError(null);
     try {
       const result = await work();
       if (generation === authorityGeneration.current) applied?.(result);
     } catch (err) {
       if (generation === authorityGeneration.current) {
         if (forbidden(err)) invalidate();
-        else setError(true);
+        else if (err instanceof ApiError && err.status === 409 && err.envelope.code === 'telegram_native_library_missing') setError('native_library_missing');
+        else setError('failed');
       }
     } finally {
       if (generation === authorityGeneration.current) {
@@ -214,7 +215,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
         {!active && <p className="text-sm text-pc-text-muted">{t('telegram_account.description')}</p>}
       </div>
       <p className={phase === 'confirm_owner' ? 'sr-only' : 'text-sm font-medium'} aria-live="polite">{t('telegram_account.phase.' + phase)}</p>
-      {error && <p role="alert" className="text-sm text-status-error">{t('telegram_account.failed')}</p>}
+      {error && <p role="alert" className="text-sm text-status-error">{t('telegram_account.' + error)}</p>}
       {canStart && !preview && (
         <form className="space-y-3" onSubmit={e => {
           e.preventDefault();
@@ -240,7 +241,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
           if (!Number.isSafeInteger(id) || id < 1 || id > 2147483647 ||
               !/^@?[A-Za-z0-9_]{1,64}$/.test(identity.trim()) ||
               (!preview.saved_credentials && !((preview.resumable && !apiHash) || /^[a-fA-F0-9]{32}$/.test(apiHash)))) {
-            setError(true); return;
+            setError('failed'); return;
           }
           const payload = {
             alias: preview.alias, agent: preview.agent, owner_identity: identity.trim(), api_id: id,

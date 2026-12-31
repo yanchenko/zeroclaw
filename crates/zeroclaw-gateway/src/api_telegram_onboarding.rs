@@ -17,7 +17,9 @@ use axum::{
 use serde::{Deserialize, Deserializer};
 use std::net::{IpAddr, SocketAddr};
 use zeroclaw_config::schema::{Config, TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT, TelegramAccountConfig};
-use zeroclaw_telegram_account_native::{BeginEnrollment, LoginMethod, WebAccountController};
+use zeroclaw_telegram_account_native::{
+    BeginEnrollment, LoginMethod, MissingNativeLibrary, WebAccountController,
+};
 use zeroize::Zeroizing;
 
 type HttpResult<T> = Result<T, StatusCode>;
@@ -136,10 +138,17 @@ async fn preview(
     Json(form): Json<Preview>,
 ) -> HttpResult<Response> {
     let (_id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
-    let result = controller
-        .preview(&guard.current_config(), &form.alias, &form.agent)
-        .map_err(unavailable)?;
-    Ok(no_store(Json(result)))
+    match controller.preview(&guard.current_config(), &form.alias, &form.agent) {
+        Ok(result) => Ok(no_store(Json(result))),
+        Err(error) if error.is::<MissingNativeLibrary>() => Ok(no_store((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "telegram_native_library_missing",
+                "message": "TDLib library missing"
+            })),
+        ))),
+        Err(error) => Err(unavailable(error)),
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -596,8 +605,22 @@ mod tests {
         use tower::ServiceExt;
         use zeroclaw_config::{pairing::PairingGuard, schema::Config};
 
-        fn router_for(paired: bool) -> Router {
+        fn router_for(paired: bool, root: &std::path::Path) -> Router {
             let mut config = Config::default();
+            config.config_path = root.join("config.toml");
+            config.data_dir = root.to_path_buf();
+            config.agents.insert("agent".into(), Default::default());
+            config.channels.telegram_account.insert(
+                "private".into(),
+                TelegramAccountConfig {
+                    native_library: root
+                        .join("missing-tdlib-fixture")
+                        .to_string_lossy()
+                        .into_owned(),
+                    state_directory: root.join("enrollment").to_string_lossy().into_owned(),
+                    ..Default::default()
+                },
+            );
             config.gateway.require_pairing = paired;
             config.gateway.paired_tokens = vec!["zc_fixture".into()];
             let state = AppState {
@@ -633,7 +656,9 @@ mod tests {
             }
             let body = if method == "POST" {
                 builder = builder.header(header::CONTENT_TYPE, "application/json");
-                if suffix == "confirm" {
+                if suffix == "preview" {
+                    Body::from(r#"{"alias":"private","agent":"agent"}"#)
+                } else if suffix == "confirm" {
                     Body::from(
                         r#"{"setup_id":"invalid-fixture","allow_chat":true,"voice_profile":"stale"}"#,
                     )
@@ -649,7 +674,9 @@ mod tests {
                 .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
             router.clone().oneshot(request).await.unwrap()
         }
-        let paired = router_for(true);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let paired = router_for(true, &root);
         let response = send(&paired, "127.0.0.1:1234", "GET", "status", true, None).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
@@ -669,7 +696,7 @@ mod tests {
         );
         assert_eq!(
             send(
-                &router_for(false),
+                &router_for(false, &root),
                 "127.0.0.1:1234",
                 "GET",
                 "status",
@@ -717,6 +744,41 @@ mod tests {
             response.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-store"
         );
+        let response = send(
+            &paired,
+            "127.0.0.1:1234",
+            "POST",
+            "preview",
+            true,
+            Some("http://localhost:42617"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"code":"telegram_native_library_missing","message":"TDLib library missing"})
+        );
+        std::fs::write(root.join("missing-tdlib-fixture"), b"fixture library bytes").unwrap();
+        let response = send(
+            &paired,
+            "127.0.0.1:1234",
+            "POST",
+            "preview",
+            true,
+            Some("http://localhost:42617"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
         // A local reverse proxy is not direct enrollment transport.
         let mut request = Request::builder()
             .uri("/api/telegram-account/onboarding/status")

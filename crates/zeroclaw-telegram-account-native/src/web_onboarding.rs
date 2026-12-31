@@ -153,6 +153,18 @@ struct SetupPlan {
     voice_provider: Option<SpeechToSpeechProviderRef>,
     config_dir: PathBuf,
 }
+/// The configured TDLib library is absent. Other setup failures remain private.
+#[derive(Debug)]
+pub struct MissingNativeLibrary;
+
+impl std::fmt::Display for MissingNativeLibrary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TDLib library missing")
+    }
+}
+
+impl std::error::Error for MissingNativeLibrary {}
+
 fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
     exact_owner(config, alias, agent, true)?;
     ensure!(
@@ -202,7 +214,13 @@ fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
         library.is_absolute(),
         "Telegram native library path must be absolute"
     );
-    let library = library.canonicalize()?;
+    let library = library.canonicalize().map_err(|error| -> anyhow::Error {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            MissingNativeLibrary.into()
+        } else {
+            error.into()
+        }
+    })?;
     let digest = digest_library(&library)?;
     let requested_state = match profile.filter(|p| !p.state_directory.is_empty()) {
         Some(profile) => PathBuf::from(&profile.state_directory),
