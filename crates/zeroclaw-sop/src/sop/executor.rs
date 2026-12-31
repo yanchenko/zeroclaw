@@ -1063,6 +1063,31 @@ async fn drive_headless_run(
                                 ),
                                 ..Default::default()
                             };
+                            let audit_start = {
+                                let guard = engine
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                guard.begin_headless_audit(
+                                    &run_id,
+                                    step.number,
+                                    &agent_alias,
+                                    &context,
+                                )
+                            };
+                            let attempt = match audit_start {
+                                Ok(attempt) => attempt,
+                                Err(error) => {
+                                    ::zeroclaw_log::record!(
+                                        WARN,
+                                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                            .with_attrs(serde_json::json!({"run_id":run_id,"step":step.number,"error":error.to_string()})),
+                                        "SOP headless audit unavailable before execution"
+                                    );
+                                    settle_undriven_run(&engine, &run_id, crate::sop::engine::OrphanedRunSettlement::ExecutionRejected);
+                                    return;
+                                }
+                            };
                             #[cfg(test)]
                             record_step_turn_memory(&run_id, step.number, &overrides);
                             let turn = Box::pin(crate::agent::run(
@@ -1085,7 +1110,7 @@ async fn drive_headless_run(
                             // tool event the step turn emits, so a run-filtered
                             // log query (and an OTLP collector) sees what the
                             // step actually ran, not only its lifecycle rows.
-                            zeroclaw_log::scope!(
+                            let result = zeroclaw_log::scope!(
                                 sop_run_id: run_id.as_str(),
                                 =>
                                 scope_step_call_sink(
@@ -1095,7 +1120,34 @@ async fn drive_headless_run(
                                     ),
                                 )
                             )
-                            .await
+                            .await;
+                            if let Some(attempt_seq) = attempt {
+                                let authority_current = execution_admission
+                                    .as_ref()
+                                    .is_none_or(|admission| admission.revalidate().is_ok());
+                                let recorded = {
+                                    let guard = engine
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    guard.observe_headless_audit(
+                                        &run_id,
+                                        step.number,
+                                        attempt_seq,
+                                        result.as_ref().ok().map(String::as_str),
+                                        authority_current,
+                                    )
+                                };
+                                if let Err(error) = recorded {
+                                    ::zeroclaw_log::record!(
+                                        WARN,
+                                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                            .with_attrs(serde_json::json!({"run_id":run_id,"step":step.number,"error":error.to_string()})),
+                                        "SOP headless audit result unavailable; execution result is not retried"
+                                    );
+                                }
+                            }
+                            result
                         }
                         Err(e) => {
                             ::zeroclaw_log::record!(

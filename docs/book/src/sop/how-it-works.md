@@ -152,3 +152,49 @@ the guarantee is the filesystem's to keep rather than something ZeroClaw can
 force.
 
 For trigger routing and auth details, see [SOP Fan-In](./fan-in/overview.md).
+
+
+## Retained headless audit (local JSONL export)
+
+For a procedure whose visible agent-step inputs and final outputs may be
+retained locally, opt in by exact name:
+
+```toml
+[sop]
+headless_audit_sops = ["my-procedure"]
+```
+
+This default-empty setting records only the task text handed to a headless
+agent turn and its observed final reply or failure status. It requires the
+existing persistent SQLite SOP store. It does not capture provider-private
+reasoning, system prompts, injected context, raw tool payloads, or a full
+provider transcript. Text is scrubbed by the existing credential redactor;
+large source strings are omitted, remaining text is bounded to 2 KiB, and
+truncation is explicit. Treat exported data as private. A run retains at most
+32 audited attempts; after that a limit marker records that ordinary execution
+continues without further text capture. The run store's normal terminal
+retention applies, not a separate retention or storage system.
+
+The local daemon socket exposes bounded pages of the existing SOP ledger.
+Save a private JSONL snapshot only if the export succeeds:
+
+```sh
+umask 077
+zeroclaw sop audit RUN_ID > run.jsonl.tmp && mv run.jsonl.tmp run.jsonl
+```
+
+The first row is a run-state snapshot and records the committed upper event
+cursor. Later rows have the existing store's event sequence, timestamp and
+kind, plus bounded audit data for audited attempts. An observed outcome
+correlates to the sequence of its start. A started attempt without an observed
+outcome is not proof of completion; a failed audit export exits nonzero, and a
+partial temporary file is not a complete export. Earlier rows or unselected
+steps may not contain audit text. An explicitly selected step whose required
+start record cannot be committed is stopped before its agent turn. Failure to
+append an observed result never causes the external effect to be replayed.
+
+This is limited SOP audit evidence, not canonical conversation history or
+arbitrary mid-agent resumption. The accepted session-event/runtime architecture
+(#10526, #9487) owns those future capabilities. The existing SOP queue and gate
+store still own admission, claims and execution transitions; export cannot
+resume or repeat any tool or provider call.

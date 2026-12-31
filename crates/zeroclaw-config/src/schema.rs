@@ -34929,6 +34929,12 @@ pub struct SopConfig {
     #[serde(default)]
     pub max_queued_runs: usize,
 
+    /// Exact SOP names whose headless agent-step input and observed final
+    /// result may be retained as bounded, scrubbed local audit text.
+    /// Empty by default; does not change execution or resume semantics.
+    #[serde(default)]
+    pub headless_audit_sops: Vec<String>,
+
     /// Approval timeout in seconds. When a run waits for approval longer than
     /// this, the configured `approval_timeout_action` is applied (default
     /// `escalate`: re-surface the gate to the out-of-band approver and never
@@ -35327,6 +35333,7 @@ impl Default for SopConfig {
             default_execution_mode: default_sop_execution_mode(),
             max_concurrent_total: default_sop_max_concurrent_total(),
             max_queued_runs: 0,
+            headless_audit_sops: Vec::new(),
             approval_timeout_secs: default_sop_approval_timeout_secs(),
             max_finished_runs: default_sop_max_finished_runs(),
             maintenance_interval_secs: default_sop_maintenance_interval_secs(),

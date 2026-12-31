@@ -10,6 +10,7 @@ pub mod engine;
 pub mod executor;
 pub mod external_content;
 pub mod graph;
+mod headless_audit;
 pub mod metrics;
 mod port;
 pub mod procedural_memory;

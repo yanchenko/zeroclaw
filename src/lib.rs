@@ -1182,6 +1182,11 @@ pub enum SopCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Export one run's retained audit in JSON Lines over owner-local IPC.
+    Audit {
+        /// The run ID to inspect
+        run_id: String,
+    },
     /// Render an SOP's node graph as text
     Graph {
         /// Name of the SOP to render

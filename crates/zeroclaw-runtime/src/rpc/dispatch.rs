@@ -15722,6 +15722,15 @@ impl RpcDispatcher {
             .sop_engine
             .as_ref()
             .ok_or_else(|| rpc_err(INTERNAL_ERROR, "SOP subsystem not enabled"))?;
+        if let Some(audit) = req.audit {
+            let guard = engine
+                .lock()
+                .map_err(|_| rpc_err(INTERNAL_ERROR, "SOP engine lock poisoned"))?;
+            let page = guard
+                .headless_audit_page(&req.run_id, audit.after, audit.through)
+                .map_err(|e| rpc_err(INTERNAL_ERROR, e.to_string()))?;
+            return to_result(page);
+        }
         let (run, active) = crate::sop::run_detail_for(engine, &req.run_id).map_err(|e| {
             let msg = e.to_string();
             let code = if msg.contains("not found") {

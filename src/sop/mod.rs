@@ -258,7 +258,8 @@ pub fn handle_command(command: crate::SopCommands, config: &crate::config::Confi
         crate::SopCommands::Approve { .. }
         | crate::SopCommands::Deny { .. }
         | crate::SopCommands::Pending
-        | crate::SopCommands::Logs { .. } => anyhow::bail!(
+        | crate::SopCommands::Logs { .. }
+        | crate::SopCommands::Audit { .. } => anyhow::bail!(
             "This command talks to the running daemon over the gateway; \
              it is not handled by the local SOP CLI."
         ),

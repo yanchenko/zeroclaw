@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use super::capability::SopCapabilityRegistry;
 use super::load_sops;
@@ -7138,6 +7138,211 @@ impl SopEngine {
     /// Idempotent; releasing a lease that is not held is a no-op.
     pub(crate) fn release_headless_driver(&mut self, run_id: &str) {
         self.headless_drivers.remove(run_id);
+    }
+
+    /// The current operator declaration, not a grant inherited from the
+    /// triggering event. Existing runs keep their own execution authority.
+    fn headless_audit_enabled(&self, sop_name: &str) -> bool {
+        if let Some(capability) = &self.execution_capability {
+            return capability
+                .config_handle()
+                .read()
+                .sop
+                .headless_audit_sops
+                .iter()
+                .any(|name| name == sop_name);
+        }
+        self.config
+            .headless_audit_sops
+            .iter()
+            .any(|name| name == sop_name)
+    }
+
+    fn append_headless_audit(
+        &self,
+        run_id: &str,
+        kind: &str,
+        mut payload: serde_json::Value,
+    ) -> Result<Option<u64>> {
+        use super::headless_audit as audit;
+        let run = self.get_run(run_id).context("headless SOP run absent")?;
+        let append = |store: &dyn SopRunStore, payload| -> Result<Option<u64>> {
+            Ok(Some(store.append_event(&SopEventRecord {
+                run_id: run_id.into(),
+                seq: 0,
+                ts: now_iso8601(),
+                kind: kind.into(),
+                actor: None,
+                reason: None,
+                payload,
+            })?))
+        };
+        if let Some(capability) = &self.execution_capability {
+            // Hold the live opt-in through the write, never waiting on an
+            // occupied store while holding configuration authority.
+            let handle = capability.config_handle();
+            let current = handle.read();
+            let allowed = current
+                .sop
+                .headless_audit_sops
+                .iter()
+                .any(|name| name == &run.sop_name);
+            if kind == audit::STARTED && !allowed {
+                return Ok(None);
+            }
+            if kind == audit::OBSERVED && !allowed && payload.get("output").is_some() {
+                payload["output"] = serde_json::json!({ "omitted": "authority_changed" });
+            }
+            return append(self.store.nonblocking()?.as_ref(), payload);
+        }
+        append(self.store.as_ref(), payload)
+    }
+
+    /// Called only by the leased headless driver, after its prerequisites
+    /// resolved and before the first poll of the actual agent turn.
+    pub(crate) fn begin_headless_audit(
+        &self,
+        run_id: &str,
+        step: u32,
+        agent: &str,
+        input: &str,
+    ) -> Result<Option<u64>> {
+        use super::headless_audit as audit;
+        let run = self
+            .active_runs
+            .get(run_id)
+            .context("headless SOP run absent")?;
+        if !self.headless_audit_enabled(&run.sop_name) {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            self.headless_drivers.contains(run_id)
+                && run.status == SopRunStatus::Running
+                && run.current_step == step
+                && !self.copy_is_stale(run_id)?,
+            "headless SOP audit start is no longer current"
+        );
+        anyhow::ensure!(
+            self.store.backend() == "sqlite",
+            "headless SOP audit requires durable SQLite run storage"
+        );
+        let events = self.run_events(run_id)?;
+        if events
+            .iter()
+            .filter(|event| event.kind == audit::STARTED)
+            .count()
+            >= audit::MAX_ATTEMPTS
+        {
+            // Exhausting the diagnostic budget must not stop the SOP.
+            if !events.iter().any(|event| event.kind == audit::LIMITED)
+                && let Err(error) = self.append_headless_audit(
+                    run_id,
+                    audit::LIMITED,
+                    serde_json::json!({ "max_attempts": audit::MAX_ATTEMPTS }),
+                )
+            {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(serde_json::json!({"run_id":run_id,"error":error.to_string()})),
+                    "Could not record headless SOP audit limit"
+                );
+            }
+            return Ok(None);
+        }
+        self.append_headless_audit(
+            run_id,
+            audit::STARTED,
+            serde_json::json!({ "step": step, "agent": agent, "input": audit::bounded_text(input) }),
+        )
+    }
+
+    /// The agent turn returned; this describes an observed result, not the
+    /// eventual step/SOP status. Never advance, claim, retry, or resume work
+    /// from this diagnostic event. A missing outcome remains unknown.
+    pub(crate) fn observe_headless_audit(
+        &self,
+        run_id: &str,
+        step: u32,
+        attempt_seq: u64,
+        output: Option<&str>,
+        authority_current: bool,
+    ) -> Result<()> {
+        use super::headless_audit as audit;
+        let events = self.run_events(run_id)?;
+        anyhow::ensure!(
+            events.iter().any(|event| event.seq == attempt_seq
+                && event.kind == audit::STARTED
+                && event.payload["step"].as_u64() == Some(u64::from(step))),
+            "headless SOP audit start not found"
+        );
+        if events.iter().any(|event| {
+            event.kind == audit::OBSERVED
+                && event.payload["attempt_seq"].as_u64() == Some(attempt_seq)
+        }) {
+            return Ok(());
+        }
+        let mut payload = serde_json::json!({
+            "step": step, "attempt_seq": attempt_seq,
+            "outcome": if output.is_some() { "completed" } else { "failed" },
+        });
+        if let Some(output) = output {
+            payload["output"] = if authority_current
+                && self
+                    .get_run(run_id)
+                    .is_some_and(|run| self.headless_audit_enabled(&run.sop_name))
+            {
+                audit::bounded_text(output)
+            } else {
+                serde_json::json!({ "omitted": "authority_changed" })
+            };
+        }
+        self.append_headless_audit(run_id, audit::OBSERVED, payload)?;
+        Ok(())
+    }
+
+    /// Owner-local JSONL export page. Existing run transitions remain the
+    /// source of truth; a pinned upper cursor bounds an export even if the
+    /// driver keeps appending. This is not a canonical SessionEvent stream.
+    pub fn headless_audit_page(
+        &self,
+        run_id: &str,
+        after: u64,
+        through: Option<u64>,
+    ) -> Result<serde_json::Value> {
+        use super::headless_audit as audit;
+        anyhow::ensure!(self.get_run(run_id).is_some(), "run '{run_id}' not found");
+        let stored = self
+            .store
+            .load_run(run_id)?
+            .context("SOP persisted run not found")?;
+        let events = self.run_events(run_id)?;
+        let last = events.last().map_or(0, |event| event.seq);
+        let through = through.unwrap_or(last);
+        anyhow::ensure!(
+            after <= through && through <= last,
+            "SOP audit cursor unavailable"
+        );
+        let page: Vec<_> = events
+            .iter()
+            .filter(|event| event.seq > after && event.seq <= through)
+            .take(audit::PAGE_ROWS)
+            .collect();
+        let end = page.last().map_or(after, |event| event.seq);
+        anyhow::ensure!(end > after || after == through, "SOP audit cursor gap");
+        Ok(serde_json::json!({
+            "through": through,
+            "next_after": (end < through).then_some(end),
+            "run": {
+                "run_id": run_id,
+                "sop_name": stored.run.sop_name,
+                "status": stored.run.status.to_string(),
+                "current_step": stored.run.current_step,
+                "total_steps": stored.run.total_steps,
+            },
+            "events": page.into_iter().map(audit::project_event).collect::<Vec<_>>(),
+        }))
     }
 
     /// Ordered event/ledger history for a run (from the durable store).

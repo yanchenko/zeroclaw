@@ -13324,6 +13324,7 @@ Add pricing to the active provider profile or supply a catalog entry."
         Commands::Browse { path } => browse::handle_browse(path, &config),
 
         Commands::Sop { sop_command } => match sop_command {
+            SopCommands::Audit { run_id } => sop_audit_export(&config, &run_id).await,
             // Out-of-band approval verbs talk to the running daemon over the
             // gateway (they must see the daemon's runs, not a throwaway local
             // engine). List/Validate/Show stay local + synchronous.
@@ -15530,6 +15531,82 @@ fn daemon_reports_healthy(snapshot: &serde_json::Value) -> bool {
         .pointer("/components/daemon/status")
         .and_then(serde_json::Value::as_str)
         == Some("ok")
+}
+
+/// An owner-local projection, never a remote HTTP read or a new run store.
+#[cfg(feature = "agent-runtime")]
+async fn sop_audit_export(config: &crate::config::Config, run_id: &str) -> Result<()> {
+    use std::io::Write as _;
+    let mut after = 0;
+    let mut through = None;
+    loop {
+        let page = zeroclaw_runtime::rpc::local::call_local(
+            config,
+            "sops/run-detail",
+            serde_json::json!({"run_id":run_id,"audit":{"after":after,"through":through}}),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("SOP audit export failed: {error}"))?;
+        let upper = page["through"]
+            .as_u64()
+            .context("Missing SOP audit cursor")?;
+        anyhow::ensure!(
+            through.is_none_or(|expected| expected == upper),
+            "SOP audit cursor changed"
+        );
+        let events = page["events"]
+            .as_array()
+            .context("Missing SOP audit events")?;
+        let next = page
+            .get("next_after")
+            .context("Missing SOP audit continuation")?;
+        let mut end = after;
+        for event in events {
+            let sequence = event["seq"]
+                .as_u64()
+                .context("Missing SOP audit event sequence")?;
+            anyhow::ensure!(
+                sequence > end && sequence <= upper && event["run_id"] == run_id,
+                "Invalid SOP audit event sequence"
+            );
+            end = sequence;
+        }
+        let next = if next.is_null() {
+            anyhow::ensure!(end == upper, "Incomplete SOP audit page");
+            None
+        } else {
+            let next = next.as_u64().context("Invalid SOP audit continuation")?;
+            anyhow::ensure!(
+                next > after && next == end && next < upper,
+                "Invalid SOP audit continuation"
+            );
+            Some(next)
+        };
+        {
+            let stdout = std::io::stdout();
+            let mut writer = stdout.lock();
+            if through.is_none() {
+                anyhow::ensure!(page["run"].is_object(), "Missing SOP audit run snapshot");
+                serde_json::to_writer(
+                    &mut writer,
+                    &serde_json::json!({
+                        "schema_version":1,"kind":"run_snapshot","through_seq":upper,"run":page["run"],
+                    }),
+                )?;
+                writeln!(writer)?;
+            }
+            for event in events {
+                serde_json::to_writer(&mut writer, event)?;
+                writeln!(writer)?;
+            }
+            writer.flush()?;
+        }
+        through = Some(upper);
+        let Some(next) = next else {
+            return Ok(());
+        };
+        after = next;
+    }
 }
 
 /// These SOP verbs depend on the gateway's administration routes.

@@ -568,6 +568,18 @@ pub struct SopRunsRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SopRunDetailRequest {
     pub run_id: String,
+    /// Owner-local, bounded audit export instead of the normal run detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<SopRunAuditRead>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SopRunAuditRead {
+    #[serde(default)]
+    pub after: u64,
+    /// Use the first page's upper cursor for the remaining pages.
+    #[serde(default)]
+    pub through: Option<u64>,
 }
 
 /// Request payload for `sops/save` and `sops/create`. The `sop` field is the
