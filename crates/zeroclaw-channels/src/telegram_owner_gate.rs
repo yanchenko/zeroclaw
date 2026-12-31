@@ -1,6 +1,8 @@
 //! Private verified identity and durable text-receipt gate.
 //! Native transport and runtime dispatch are separate consumers.
 
+use tokio_util::sync::CancellationToken;
+
 const INT53_MAX: u64 = (1 << 53) - 1;
 pub(crate) const MAX_EVENT_AGE_SECS: u64 = 30;
 pub(crate) const MAX_TEXT_BYTES: usize = 16 * 1024;
@@ -39,6 +41,7 @@ pub(crate) enum Denied {
     InvalidMessage,
     DuplicateOrPreviouslyAdmitted,
     StoreUnknown,
+    CallAlreadyActive,
     CounterExhausted,
 }
 
@@ -66,13 +69,52 @@ pub(crate) struct AdmittedText {
     text: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CallToken {
+    authority: Authority,
+    generation: u64,
+    td_call_id: i32,
+    unique_call_id: i64,
+}
+
+/// Owned signal for one exact reservation. Cancellation is not a physical
+/// transport write barrier; the actual broker must implement that separately.
+pub(crate) struct CallLease {
+    token: CallToken,
+    closed: CancellationToken,
+}
+impl CallLease {
+    pub(crate) fn token(&self) -> CallToken {
+        self.token
+    }
+    pub(crate) fn generation(&self) -> u64 {
+        self.token.generation
+    }
+    pub(crate) fn call_id(&self) -> i32 {
+        self.token.td_call_id
+    }
+    pub(crate) fn unique_id(&self) -> i64 {
+        self.token.unique_call_id
+    }
+    pub(crate) fn cancellation(&self) -> CancellationToken {
+        self.closed.clone()
+    }
+}
+struct ActiveCall {
+    token: CallToken,
+    closed: CancellationToken,
+}
+
 pub(crate) struct OwnerGate<S: ReceiptStore> {
     enrollment: Enrollment,
     store: S,
     authority: Authority,
     identities_ready: bool,
     chat_consent: bool,
+    voice_consent: bool,
     terminal: bool,
+    active: Option<ActiveCall>,
+    next_generation: u64,
 }
 
 fn valid_id(id: u64) -> bool {
@@ -101,14 +143,24 @@ impl<S: ReceiptStore> OwnerGate<S> {
             },
             identities_ready: false,
             chat_consent: false,
+            voice_consent: false,
             terminal: false,
+            active: None,
+            next_generation: 1,
         })
     }
 
+    fn close_active(&mut self) {
+        if let Some(active) = self.active.take() {
+            active.closed.cancel();
+        }
+    }
     fn terminal_close(&mut self) {
         self.terminal = true;
         self.identities_ready = false;
         self.chat_consent = false;
+        self.voice_consent = false;
+        self.close_active();
     }
     fn advance_revision(&mut self) -> Result<(), Denied> {
         let Some(next) = self.authority.revision.checked_add(1) else {
@@ -122,8 +174,10 @@ impl<S: ReceiptStore> OwnerGate<S> {
         if self.terminal {
             return Err(Denied::Closed);
         }
+        self.close_active();
         self.identities_ready = false;
         self.chat_consent = false;
+        self.voice_consent = false;
         let Some(next) = self.authority.auth_epoch.checked_add(1) else {
             self.terminal_close();
             return Err(Denied::CounterExhausted);
@@ -161,22 +215,25 @@ impl<S: ReceiptStore> OwnerGate<S> {
         if self.identities_ready {
             return Ok(());
         }
+        self.close_active();
         self.advance_revision()?;
         self.identities_ready = true;
         Ok(())
     }
-    pub(crate) fn set_consent(&mut self, chat: bool) -> Result<(), Denied> {
+    pub(crate) fn set_consent(&mut self, chat: bool, voice: bool) -> Result<(), Denied> {
         if self.terminal {
             return Err(Denied::Closed);
         }
         if !self.identities_ready {
             return Err(Denied::NotReady);
         }
-        if chat == self.chat_consent {
+        if (chat, voice) == (self.chat_consent, self.voice_consent) {
             return Ok(());
         }
+        self.close_active();
         self.advance_revision()?;
         self.chat_consent = chat;
+        self.voice_consent = voice;
         Ok(())
     }
 
@@ -186,8 +243,10 @@ impl<S: ReceiptStore> OwnerGate<S> {
         if self.terminal {
             return Err(Denied::Closed);
         }
+        self.close_active();
         self.identities_ready = false;
         self.chat_consent = false;
+        self.voice_consent = false;
         self.advance_revision()?;
         Ok(())
     }
@@ -205,6 +264,16 @@ impl<S: ReceiptStore> OwnerGate<S> {
             return Err(Denied::NotReady);
         }
         Ok(self.authority)
+    }
+    pub(crate) fn check_voice(&self, captured: Authority) -> Result<(), Denied> {
+        self.check_current(captured)?;
+        if !self.voice_consent {
+            return Err(Denied::MissingConsent);
+        }
+        Ok(())
+    }
+    pub(crate) fn consent_flags(&self) -> (bool, bool) {
+        (self.chat_consent, self.voice_consent)
     }
     pub(crate) fn check_chat(&self, captured: Authority) -> Result<(), Denied> {
         self.check_current(captured)?;
@@ -295,6 +364,64 @@ impl<S: ReceiptStore> OwnerGate<S> {
         self.check_chat(admitted.authority)?;
         Ok(admitted.text)
     }
+
+    /// Caller has atomically consumed the exact locally accepted incoming offer.
+    pub(crate) fn reserve_incoming_call(
+        &mut self,
+        captured: Authority,
+        peer_id: u64,
+        td_call_id: i32,
+        unique_call_id: i64,
+    ) -> Result<CallLease, Denied> {
+        self.check_voice(captured)?;
+        if peer_id != self.enrollment.owner_id || td_call_id <= 0 || unique_call_id == 0 {
+            return Err(Denied::WrongPeer);
+        }
+        if self.active.is_some() {
+            return Err(Denied::CallAlreadyActive);
+        }
+        let generation = self.next_generation;
+        let Some(next) = generation.checked_add(1) else {
+            self.terminal_close();
+            return Err(Denied::CounterExhausted);
+        };
+        self.next_generation = next;
+        let token = CallToken {
+            authority: captured,
+            generation,
+            td_call_id,
+            unique_call_id,
+        };
+        let closed = CancellationToken::new();
+        self.active = Some(ActiveCall {
+            token,
+            closed: closed.clone(),
+        });
+        Ok(CallLease { token, closed })
+    }
+    pub(crate) fn has_active_call(&self) -> bool {
+        self.active.is_some()
+    }
+    pub(crate) fn call_is_current(&self, token: CallToken) -> bool {
+        self.check_voice(token.authority).is_ok()
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.token == token && !a.closed.is_cancelled())
+    }
+    pub(crate) fn stop_call(&mut self, token: CallToken) -> bool {
+        if self.active.as_ref().is_some_and(|a| a.token == token) {
+            self.close_active();
+            true
+        } else {
+            false
+        }
+    }
+}
+impl<S: ReceiptStore> Drop for OwnerGate<S> {
+    fn drop(&mut self) {
+        self.close_active();
+    }
 }
 
 pub(crate) struct SqliteStore(rusqlite::Connection);
@@ -372,7 +499,7 @@ mod tests {
         .unwrap();
         g.begin_auth().unwrap();
         g.verify_identity(11, 42, 42, true).unwrap();
-        g.set_consent(true).unwrap();
+        g.set_consent(true, false).unwrap();
         g
     }
     fn meta() -> MessageMeta {
@@ -395,8 +522,8 @@ mod tests {
             chat_id: 42,
             message_id: 7,
         }));
-        g.set_consent(false).unwrap();
-        g.set_consent(true).unwrap();
+        g.set_consent(false, false).unwrap();
+        g.set_consent(true, false).unwrap();
         assert!(matches!(g.bind_text(admitted), Err(Denied::StaleAuthority)));
         let fresh = g.capture().unwrap();
         assert!(matches!(
@@ -422,7 +549,7 @@ mod tests {
             Err(Denied::NotPrivateOrdinaryMessage)
         ));
         assert!(g.store.rows.is_empty());
-        g.set_consent(false).unwrap();
+        g.set_consent(false, false).unwrap();
         let fresh = g.capture().unwrap();
         assert!(matches!(
             g.admit_text(fresh, &meta(), 101, "no grant".into()),
@@ -460,7 +587,7 @@ mod tests {
         let old = g.capture().unwrap();
         g.begin_auth().unwrap();
         g.verify_identity(11, 42, 42, true).unwrap();
-        g.set_consent(true).unwrap();
+        g.set_consent(true, false).unwrap();
         assert!(matches!(
             g.admit_text(old, &meta(), 101, "old".into()),
             Err(Denied::StaleAuthority)
@@ -493,14 +620,14 @@ mod tests {
             let mut g = OwnerGate::new(enrollment, 1, SqliteStore::open(&db).unwrap()).unwrap();
             g.begin_auth().unwrap();
             g.verify_identity(11, 42, 42, true).unwrap();
-            g.set_consent(true).unwrap();
+            g.set_consent(true, false).unwrap();
             let cap = g.capture().unwrap();
             let _admitted = g.admit_text(cap, &meta(), 101, "first".into()).unwrap();
         }
         let mut g = OwnerGate::new(enrollment, 2, SqliteStore::open(&db).unwrap()).unwrap();
         g.begin_auth().unwrap();
         g.verify_identity(11, 42, 42, true).unwrap();
-        g.set_consent(true).unwrap();
+        g.set_consent(true, false).unwrap();
         let cap = g.capture().unwrap();
         assert!(matches!(
             g.admit_text(cap, &meta(), 101, "replay".into()),
@@ -514,7 +641,7 @@ mod tests {
         g.invalidate().unwrap();
         assert_eq!(g.capture(), Err(Denied::NotReady));
         g.verify_identity(11, 42, 42, true).unwrap();
-        g.set_consent(true).unwrap();
+        g.set_consent(true, false).unwrap();
         assert!(matches!(
             g.admit_text(old, &meta(), 101, "old".into()),
             Err(Denied::StaleAuthority)
