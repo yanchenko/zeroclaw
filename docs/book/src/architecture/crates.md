@@ -108,7 +108,11 @@ Each tool is registered via factory and described to the model via Fluent-locali
 
 ### `zeroclaw-memory`
 
-Conversation memory and retrieval. SQLite is the default backend. PostgreSQL (`--features memory-postgres`) and MariaDB/MySQL (`--features memory-mariadb`) are opt-in shared stores for multi-instance deployments; MariaDB recall is keyword-only, with no embeddings or vector search. MariaDB requires 11.4.5+ (CI tests 11.8); MySQL requires 8.0.17+. Optional:
+Conversation memory and retrieval. SQLite is the default backend. PostgreSQL (`--features memory-postgres`) and MariaDB/MySQL (`--features memory-mariadb`) are opt-in shared stores for multi-instance deployments; MariaDB recall is keyword-only, with no embeddings or vector search. MariaDB requires 11.4.5+ (CI tests 11.8); MySQL requires 8.0.17+.
+
+PostgreSQL connection URLs support the driver's `sslmode=require` (TLS required, server CA and hostname verified), `prefer` (the default; plaintext only if the server declines TLS negotiation), and `disable` (explicit plaintext for local development). TLS trust uses bundled public CA roots plus native platform roots. A failed TLS handshake or certificate check does not fall back to plaintext on that connection attempt. In `prefer` mode the driver may still try another configured host or resolved address that declines TLS. Use `require` to guarantee TLS on every connection attempt to managed PostgreSQL. Other sslmode values are rejected by the driver.
+
+Optional:
 
 - Embedding backends (OpenAI, Ollama, local)
 - Vector retrieval over stored conversations (pgvector when on PostgreSQL)
