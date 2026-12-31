@@ -174,9 +174,8 @@ async fn context_with_provider(
     hooks: Option<Arc<zeroclaw_runtime::hooks::HookRunner>>,
     provider: Arc<dyn ModelProvider>,
 ) -> Arc<ChannelRuntimeContext> {
-    let channel: Arc<dyn Channel> = f.channel.clone();
-    let mut ctx = test_runtime_ctx_with_observer(
-        channel.clone(),
+    let ctx = test_runtime_ctx_with_observer(
+        f.channel.clone(),
         provider,
         zeroclaw_config::schema::Config::default(),
         zeroclaw_config::schema::AliasedAgentConfig::default(),
@@ -184,6 +183,14 @@ async fn context_with_provider(
         hooks,
         observer,
     );
+    bind_context(&f, ctx).await
+}
+
+async fn bind_context(
+    f: &AccountFixture,
+    mut ctx: Arc<ChannelRuntimeContext>,
+) -> Arc<ChannelRuntimeContext> {
+    let channel: Arc<dyn Channel> = f.channel.clone();
     // Actual exact composite registration in the dispatcher fixture. The
     // private route guard rejects misses/fallbacks; no production factory yet.
     let key = format!("{KIND}.{ALIAS}");
@@ -236,10 +243,6 @@ async fn dispatch(ctx: Arc<ChannelRuntimeContext>, msgs: Vec<ChannelMessage>) {
 async fn telegram_account_dispatch_enforces_live_instance_tool_exclusions() {
     let dir = crate::telegram_account::private_test_dir();
     let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
-    let message = f.candidate(7, "synthetic private question").await.unwrap();
-    assert_eq!(message.channel, KIND);
-    assert_eq!(message.channel_alias.as_deref(), Some(ALIAS));
-
     let mut config = zeroclaw_config::schema::Config::default();
     config.channels.telegram_account.insert(
         ALIAS.into(),
@@ -271,6 +274,10 @@ async fn telegram_account_dispatch_enforces_live_instance_tool_exclusions() {
         ],
     );
     Arc::get_mut(&mut ctx).unwrap().autonomy_level = AutonomyLevel::Full;
+    let ctx = bind_context(&f, ctx).await;
+    let message = f.candidate(7, "synthetic private question").await.unwrap();
+    assert_eq!(message.channel, KIND);
+    assert_eq!(message.channel_alias.as_deref(), Some(ALIAS));
     let restriction = channel_tool_restriction(&ctx, &message);
     let excluded = channel_turn_excluded_tools(&ctx, &message, &restriction);
     assert!(excluded.iter().any(|name| name == "shell"));
