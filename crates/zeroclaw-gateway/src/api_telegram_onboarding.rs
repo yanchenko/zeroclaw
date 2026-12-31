@@ -394,6 +394,43 @@ async fn voice_consent(
     Ok(no_store(StatusCode::NO_CONTENT))
 }
 
+async fn incoming_review(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    let offer_id = controller
+        .review_incoming(&guard.current_config(), &id)
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(Json(serde_json::json!({"offer_id":offer_id}))))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IncomingDecision {
+    offer_id: String,
+    accept: bool,
+}
+async fn incoming_decision(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<IncomingDecision>,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller
+        .decide_incoming(&guard.current_config(), &id, &form.offer_id, form.accept)
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(StatusCode::NO_CONTENT))
+}
+
 pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) -> Router<AppState> {
     Router::new()
         .route("/api/telegram-account/onboarding/status", get(status))
@@ -406,6 +443,14 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
         .route(
             "/api/telegram-account/onboarding/voice-consent",
             post(voice_consent),
+        )
+        .route(
+            "/api/telegram-account/onboarding/incoming-review",
+            post(incoming_review),
+        )
+        .route(
+            "/api/telegram-account/onboarding/incoming-decision",
+            post(incoming_decision),
         )
         .layer(DefaultBodyLimit::max(16384))
         .layer(Extension(controller))

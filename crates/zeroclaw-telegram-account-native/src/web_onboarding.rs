@@ -20,7 +20,8 @@ use std::{
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_channels::{
-    orchestrator::NativeAccountRegistration, telegram_account::AccountEnrollment,
+    orchestrator::NativeAccountRegistration,
+    telegram_account::{AccountEnrollment, NativeIncomingCallOffer},
 };
 use zeroclaw_config::{
     live::{ConfigRevision, LiveConfigHandle},
@@ -420,6 +421,7 @@ struct Active {
     chat_allowed: bool,
     voice_allowed: bool,
     installed_voice_grant: Option<VoiceGrant>,
+    voice_offer: Option<(String, NativeIncomingCallOffer)>,
     operator_revision: Option<zeroclaw_config::live::ConfigRevision>,
     login_id: String,
     prompts: Option<mpsc::Receiver<LoginPrompt>>,
@@ -512,6 +514,7 @@ impl WebAccountController {
                 let _ = revoke_remembered_voice(&active.config_dir, &active.scope);
                 active.chat_allowed = false;
                 active.voice_allowed = false;
+                active.voice_offer = None;
                 active.pending = None;
                 active.qr = None;
                 active.control.stop();
@@ -606,6 +609,7 @@ impl WebAccountController {
             if active.control.native_transport_stopped() {
                 active.chat_allowed = false;
                 active.voice_allowed = false;
+                active.voice_offer = None;
                 active.pending = None;
                 active.qr = None;
                 phase = "restart_required";
@@ -618,6 +622,7 @@ impl WebAccountController {
                 let durable_voice = revoke_remembered_voice(&active.config_dir, &active.scope);
                 active.chat_allowed = false;
                 active.voice_allowed = false;
+                active.voice_offer = None;
                 if revoked.is_err() || durable.is_err() || voice.is_err() || durable_voice.is_err()
                 {
                     active.control.stop();
@@ -1123,6 +1128,8 @@ impl WebAccountController {
             let chat = revoke_remembered(&active.config_dir, &active.scope);
             let voice = revoke_remembered_voice(&active.config_dir, &active.scope);
             active.chat_allowed = false;
+            active.voice_allowed = false;
+            active.voice_offer = None;
             state.phase = "restart_required";
             ensure!(
                 chat.is_ok() && voice.is_ok(),
@@ -1231,6 +1238,7 @@ impl WebAccountController {
             chat_allowed: false,
             voice_allowed: false,
             installed_voice_grant: None,
+            voice_offer: None,
             operator_revision: None,
             login_id,
             prompts,
@@ -1330,6 +1338,7 @@ impl WebAccountController {
             let revoked = active.control.revoke_voice_consent().await;
             let durable = revoke_remembered_voice(&active.config_dir, &active.scope);
             active.voice_allowed = false;
+            active.voice_offer = None;
             if revoked.is_err() || durable.is_err() {
                 active.control.stop();
                 state.phase = "restart_required";
@@ -1370,11 +1379,13 @@ impl WebAccountController {
             if active.control.revoke_voice_consent().await.is_err() {
                 active.control.stop();
                 active.voice_allowed = false;
+                active.voice_offer = None;
                 let _ = revoke_remembered_voice(&active.config_dir, &active.scope);
                 state.phase = "restart_required";
                 anyhow::bail!("Telegram Voice revocation unverified");
             }
             active.voice_allowed = false;
+            active.voice_offer = None;
         }
         if vault.remember_voice(&mut record, grant).is_err() {
             if revoke_remembered_voice(&active.config_dir, &active.scope).is_err() {
@@ -1382,6 +1393,97 @@ impl WebAccountController {
                 state.phase = "restart_required";
             }
             anyhow::bail!("Telegram remembered Voice grant could not be stored");
+        }
+        Ok(())
+    }
+
+    /// Actual incoming offers are presented only by an explicit paired local
+    /// request. Never poll/mint offer identifiers from ordinary status.
+    pub async fn review_incoming(&self, config: &Config, operator: &str) -> Result<Option<String>> {
+        let mut state = self.0.lock().await;
+        ensure!(
+            matches!(state.phase, "connected" | "needs_consent"),
+            "Telegram identity not verified"
+        );
+        let active = state
+            .active
+            .as_mut()
+            .filter(|active| active.scope.operator == operator)
+            .ok_or_else(|| {
+                anyhow::Error::msg("Telegram managed account absent or operator mismatch")
+            })?;
+        Self::check_current_voice(active, config).await?;
+        // At most one held presentation. A new review retires the previous
+        // nonce even if the underlying native offer is still pending.
+        active.voice_offer = None;
+        let Some(offer) = active.control.incoming_call().await? else {
+            return Ok(None);
+        };
+        let nonce = nonce()?;
+        active.voice_offer = Some((nonce.clone(), offer));
+        Ok(Some(nonce))
+    }
+
+    /// Decide the exact move-only offer once. Native actor rechecks its
+    /// identity, call id, unique id and expiry before accepting/declining.
+    /// Local decline prevents acceptance; it does not promise a native
+    /// remote hang-up for a never-accepted call.
+    pub async fn decide_incoming(
+        &self,
+        config: &Config,
+        operator: &str,
+        offer_id: &str,
+        accept: bool,
+    ) -> Result<()> {
+        let mut state = self.0.lock().await;
+        ensure!(
+            matches!(state.phase, "connected" | "needs_consent"),
+            "Telegram identity not verified"
+        );
+        let active = state
+            .active
+            .as_mut()
+            .filter(|active| active.scope.operator == operator)
+            .ok_or_else(|| {
+                anyhow::Error::msg("Telegram managed account absent or operator mismatch")
+            })?;
+        Self::check_current_voice(active, config).await?;
+        ensure!(
+            active
+                .voice_offer
+                .as_ref()
+                .is_some_and(|(id, _)| id == offer_id),
+            "Telegram incoming offer stale"
+        );
+        let (_, offer) = active
+            .voice_offer
+            .take()
+            .ok_or_else(|| anyhow::Error::msg("Telegram incoming offer absent"))?;
+        if accept {
+            active.control.accept_incoming_call(offer).await
+        } else {
+            active.control.decline_incoming_call(offer).await
+        }
+    }
+
+    async fn check_current_voice(active: &mut Active, config: &Config) -> Result<()> {
+        ensure!(
+            active.voice_allowed && active.installed_voice_grant.is_some(),
+            "Telegram Voice grant absent"
+        );
+        if scope_matches(config, &active.scope).is_err()
+            || current_voice_grant(config, &active.scope, &active.config_dir).await
+                != active.installed_voice_grant
+            || !active.control.identity_available().await
+        {
+            active.voice_offer = None;
+            active.voice_allowed = false;
+            let revoked = active.control.revoke_voice_consent().await;
+            let durable = revoke_remembered_voice(&active.config_dir, &active.scope);
+            if revoked.is_err() || durable.is_err() {
+                active.control.stop();
+            }
+            anyhow::bail!("Telegram Voice grant changed");
         }
         Ok(())
     }
@@ -1419,6 +1521,7 @@ impl WebAccountController {
             active.chat_allowed = true;
         }
         active.voice_allowed = false;
+        active.voice_offer = None;
         if let Some(installed) = active.installed_voice_grant.as_ref()
             && current_voice_grant(&config, &active.scope, &active.config_dir)
                 .await
@@ -1455,6 +1558,7 @@ impl WebAccountController {
         if let Some(active) = state.active.as_mut() {
             active.chat_allowed = false;
             active.voice_allowed = false;
+            active.voice_offer = None;
             active.pending = None;
             active.qr = None;
             state.phase = "restart_required";
@@ -1490,6 +1594,7 @@ impl WebAccountController {
         if active.control.native_transport_stopped() {
             active.chat_allowed = false;
             active.voice_allowed = false;
+            active.voice_offer = None;
             return false;
         }
         let (config, revision) = live.snapshot_with_revision();
@@ -1511,6 +1616,7 @@ impl WebAccountController {
                 let revoked = active.control.revoke_voice_consent().await;
                 let durable = revoke_remembered_voice(&active.config_dir, &active.scope);
                 active.voice_allowed = false;
+                active.voice_offer = None;
                 if revoked.is_err() || durable.is_err() {
                     active.control.stop();
                     state.phase = "restart_required";
@@ -2819,6 +2925,7 @@ mod tests {
                 chat_allowed: false,
                 voice_allowed: false,
                 installed_voice_grant: None,
+                voice_offer: None,
                 operator_revision: None,
                 login_id: "fixture".into(),
                 prompts: None,
