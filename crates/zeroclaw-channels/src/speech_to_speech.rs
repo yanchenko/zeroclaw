@@ -20,6 +20,9 @@ pub mod media;
 pub mod owned_provider;
 use owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession};
 
+#[cfg(feature = "gpt-subscription-rtc")]
+pub mod gpt_subscription_rtc;
+
 use zeroclaw_api::channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage};
 use zeroclaw_config::paths::{normalize_lexical, resolve_under};
 use zeroclaw_config::schema::{ModelKind, SpeechToSpeechConfig};
