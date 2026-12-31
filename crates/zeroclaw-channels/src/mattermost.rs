@@ -4972,7 +4972,7 @@ mod approval_tests {
         let channel = channel_at(&server.uri(), vec![]);
         channel.start_typing("room-a").await.unwrap();
         channel.start_typing("room-b:root-b").await.unwrap();
-        // Refresh belongs to the scoped turn, not the adapter.
+        // The scoped turn owns refresh scheduling.
         tokio::time::sleep(Duration::from_millis(4400)).await;
         channel.stop_typing("room-a").await.unwrap();
         channel.stop_typing("room-b:root-b").await.unwrap();

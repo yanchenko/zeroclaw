@@ -775,7 +775,7 @@ impl DiscordChannel {
         )
     }
 
-    async fn send_typing_once_at(&self, recipient: &str, api_base: &str) -> anyhow::Result<()> {
+    async fn send_typing_at(&self, recipient: &str, api_base: &str) -> anyhow::Result<()> {
         // Interaction sentinels are not channel ids; the deferred "thinking…"
         // state already plays the typing role for slash replies.
         if parse_discord_interaction_target(recipient).is_some() {
@@ -3677,7 +3677,7 @@ impl Channel for DiscordChannel {
     }
 
     async fn start_typing(&self, recipient: &str) -> anyhow::Result<()> {
-        self.send_typing_once_at(recipient, DISCORD_API_BASE).await
+        self.send_typing_at(recipient, DISCORD_API_BASE).await
     }
 
     async fn stop_typing(&self, _recipient: &str) -> anyhow::Result<()> {
@@ -7538,8 +7538,8 @@ mod tests {
             .await;
         let api_base = server.uri();
         let (a, b) = tokio::join!(
-            ch.send_typing_once_at("111", &api_base),
-            ch.send_typing_once_at("222", &api_base),
+            ch.send_typing_at("111", &api_base),
+            ch.send_typing_at("222", &api_base),
         );
         a.unwrap();
         b.unwrap();
@@ -7573,7 +7573,7 @@ mod tests {
             false,
         );
         let api_base = server.uri();
-        ch.send_typing_once_at("interaction:123", &api_base)
+        ch.send_typing_at("interaction:123", &api_base)
             .await
             .unwrap();
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -7584,7 +7584,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        ch.send_typing_once_at("333", &api_base).await.unwrap();
+        ch.send_typing_at("333", &api_base).await.unwrap();
         ch.stop_typing("333").await.unwrap();
         server.verify().await;
     }
