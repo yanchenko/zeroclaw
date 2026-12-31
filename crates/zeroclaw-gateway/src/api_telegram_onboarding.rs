@@ -384,6 +384,36 @@ async fn voice_consent(
     Ok(no_store(StatusCode::NO_CONTENT))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TranscriptConsent {
+    allow_transcript: bool,
+}
+async fn transcript_consent(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<TranscriptConsent>,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller.set_voice_transcript(&guard.current_config(), &id, form.allow_transcript).await.map_err(unavailable)?;
+    Ok(no_store(StatusCode::NO_CONTENT))
+}
+
+async fn transcript(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::GET).await?;
+    let result = controller.voice_transcript(&guard.current_config(), &id).await.map_err(unavailable)?;
+    Ok(no_store(Json(result)))
+}
+
 async fn incoming_review(
     State(state): State<AppState>,
     Extension(controller): Extension<WebAccountController>,
@@ -434,6 +464,8 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
             "/api/telegram-account/onboarding/voice-consent",
             post(voice_consent),
         )
+        .route("/api/telegram-account/onboarding/transcript", get(transcript))
+        .route("/api/telegram-account/onboarding/transcript-consent", post(transcript_consent))
         .route(
             "/api/telegram-account/onboarding/incoming-review",
             post(incoming_review),

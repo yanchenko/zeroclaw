@@ -3,6 +3,10 @@
 //! No account login, raw RPC, native dependency, or configuration factory here.
 
 #[cfg(feature = "channel-speech-to-speech")]
+use crate::speech_to_speech::voice_transcript::{
+    TranscriptPermit, TranscriptSlot, VoiceTranscriptStatus,
+};
+#[cfg(feature = "channel-speech-to-speech")]
 use crate::telegram_owner_gate::valid_id;
 use crate::telegram_owner_gate::{
     AdmittedText, Authority, CallLease, CallToken, Denied, Enrollment, MAX_EVENT_AGE_SECS,
@@ -1131,6 +1135,10 @@ struct TypingIntent {
 
 struct State {
     gate: OwnerGate<SqliteStore>,
+    #[cfg(feature = "channel-speech-to-speech")]
+    transcript: Arc<TranscriptSlot>,
+    #[cfg(feature = "channel-speech-to-speech")]
+    transcript_authority: Option<(Authority, u64)>,
     // Dropped after the gate/connection, keeping receipt ownership until close.
     _database_lease: DatabaseLease,
     enrollment: AccountEnrollment,
@@ -1161,6 +1169,21 @@ struct State {
     seen_native_calls: HashSet<(i32, i64)>,
 }
 impl State {
+    fn clear_voice_transcript(&mut self) {
+        #[cfg(feature = "channel-speech-to-speech")]
+        {
+            self.transcript_authority = None;
+            self.transcript.set_enabled(false);
+        }
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    fn transcript_current(&self) -> bool {
+        self.transcript_authority.is_some_and(|(authority, revision)| {
+            revision == self.native_consent_revision && self.gate.check_voice(authority).is_ok()
+        })
+    }
+
     fn grant_identity(&self) -> Option<(Authority, u64)> {
         self.selective_grant
             .as_ref()
@@ -1215,6 +1238,7 @@ impl State {
             Err(_) => {
                 self.selective_grant = None;
                 self.identity_ticket = None;
+                self.clear_voice_transcript();
                 self.clear_captures();
                 self.gate
                     .invalidate()
@@ -1272,6 +1296,7 @@ impl State {
         Ok(())
     }
     fn apply_consent(&mut self, chat: bool, voice: bool) -> Result<()> {
+        self.clear_voice_transcript();
         self.clear_captures();
         let now = self.selective_now()?;
         self.gate
@@ -1330,6 +1355,8 @@ impl State {
         Ok(())
     }
     fn expire(&mut self, now: Instant) {
+        #[cfg(feature = "channel-speech-to-speech")]
+        self.transcript.prune_expired();
         if self
             .pending_native_call
             .is_some_and(|offer| now >= offer.deadline)
@@ -1483,6 +1510,8 @@ struct Worker {
     stop: CancellationToken,
     #[cfg(feature = "channel-speech-to-speech")]
     selective_clock: Arc<SelectiveClock>,
+    #[cfg(feature = "channel-speech-to-speech")]
+    transcript: Arc<TranscriptSlot>,
     done: Mutex<CloseState>,
 }
 impl Worker {
@@ -1492,6 +1521,10 @@ impl Worker {
         let (done_tx, done_rx) = oneshot::channel();
         let stop = CancellationToken::new();
         let worker_stop = stop.clone();
+        #[cfg(feature = "channel-speech-to-speech")]
+        let transcript = TranscriptSlot::new(stop.clone());
+        #[cfg(feature = "channel-speech-to-speech")]
+        let actor_transcript = transcript.clone();
         let selective_clock = Arc::new(SelectiveClock::default());
         let actor_clock = selective_clock.clone();
         std::thread::Builder::new()
@@ -1507,6 +1540,10 @@ impl Worker {
                     .map_err(|_| anyhow::Error::msg("account enrollment invalid"))?;
                     Ok(State {
                         gate,
+                        #[cfg(feature = "channel-speech-to-speech")]
+                        transcript: actor_transcript,
+                        #[cfg(feature = "channel-speech-to-speech")]
+                        transcript_authority: None,
                         _database_lease: lease,
                         enrollment,
                         alias,
@@ -1553,6 +1590,7 @@ impl Worker {
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                state.clear_voice_transcript();
                 drop(state);
                 let _ = done_tx.send(());
             })?;
@@ -1561,6 +1599,8 @@ impl Worker {
             stop,
             #[cfg(feature = "channel-speech-to-speech")]
             selective_clock,
+            #[cfg(feature = "channel-speech-to-speech")]
+            transcript,
             done: Mutex::new(CloseState::Waiting(done_rx)),
         };
         tokio::time::timeout(COMMAND_TIMEOUT, ready_rx).await???;
@@ -1675,6 +1715,8 @@ impl Worker {
         }
     }
     async fn close(&self) -> Result<()> {
+        #[cfg(feature = "channel-speech-to-speech")]
+        self.transcript.set_enabled(false);
         self.stop.cancel();
         let mut done = self.done.lock().await;
         match &mut *done {
@@ -1700,6 +1742,8 @@ impl Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        #[cfg(feature = "channel-speech-to-speech")]
+        self.transcript.set_enabled(false);
         self.stop.cancel();
     }
 }
@@ -2013,7 +2057,58 @@ impl TelegramAccountChannel {
         self.worker.stop.is_cancelled()
     }
     pub fn seal_native_transport(&self) {
+        #[cfg(feature = "channel-speech-to-speech")]
+        self.worker.transcript.set_enabled(false);
         self.worker.stop.cancel();
+    }
+
+    /// Explicit, process-local retention consent for this actor's exact
+    /// current Voice grant. It applies only to a subsequently admitted call.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub async fn set_voice_transcript_enabled(&self, enabled: bool) -> Result<()> {
+        if !enabled {
+            self.worker.transcript.set_enabled(false);
+            return self.worker.call_before_native_handoff(|s| {
+                s.clear_voice_transcript();
+                Ok(())
+            }).await;
+        }
+        let request = CancellationToken::new();
+        let mut guard = StopOnDrop::new(request.clone());
+        let result = self.worker.call_before_native_handoff(move |s| {
+            ensure!(!request.is_cancelled(), "account transcript request cancelled");
+            let authority = s.gate.capture()
+                .map_err(|_| anyhow::Error::msg("account authority denied"))?;
+            ensure!(s.native_registered && s.route.is_some() && s.gate.check_voice(authority).is_ok(),
+                "account Voice transcript authority denied");
+            s.transcript_authority = Some((authority, s.native_consent_revision));
+            s.transcript.enable_request(request);
+            Ok(())
+        }).await;
+        if result.is_ok() {
+            guard.disarm();
+        }
+        result
+    }
+
+    /// Read the last sealed snapshot only under current actor authority.
+    #[cfg(feature = "channel-speech-to-speech")]
+    pub async fn voice_transcript_status(&self) -> Result<VoiceTranscriptStatus> {
+        let mut status = self.worker.call_before_native_handoff(|s| {
+            if !s.transcript_current() {
+                s.clear_voice_transcript();
+            }
+            Ok(s.transcript.status())
+        }).await?;
+        if !self.worker.transcript.is_enabled() {
+            status.enabled = false;
+        }
+        if !status.enabled || status.last.as_ref().is_some_and(|snapshot|
+            !self.worker.transcript.still_current(&snapshot.call_id)) {
+            status.last = None;
+            status.expires_in_secs = 0;
+        }
+        Ok(status)
     }
 
     /// Start a fresh authorization epoch and mint one-use verification ticket.
@@ -2024,6 +2119,7 @@ impl TelegramAccountChannel {
         let result = self
             .worker
             .call(|s| {
+                s.clear_voice_transcript();
                 s.gate
                     .begin_auth()
                     .map_err(|_| anyhow::Error::msg("account auth closed"))?;
@@ -2121,6 +2217,7 @@ impl TelegramAccountChannel {
         let result = self
             .worker
             .call(|s| {
+                s.clear_voice_transcript();
                 s.identity_ticket = None;
                 s.set_document_permission(None)?;
                 s.set_voice_permission(false)?;
@@ -2568,8 +2665,8 @@ impl TelegramAccountChannel {
     /// Dedicated native owner thread only. Check this actor's exact current
     /// call token before claiming the single local provider/media construction.
     #[cfg(feature = "channel-speech-to-speech")]
-    pub(crate) fn claim_native_voice_media_now(&self, lease: &NativeCallLease) -> Result<()> {
-        self.check_native_voice_media_now(lease)?;
+    pub(crate) fn claim_native_voice_media_now(&self, lease: &NativeCallLease) -> Result<Option<TranscriptPermit>> {
+        let transcript = self.check_native_voice_media_now(lease, true)?;
         ensure!(
             !lease.media_claimed.swap(true, Ordering::AcqRel),
             "native voice lease already claimed"
@@ -2578,7 +2675,7 @@ impl TelegramAccountChannel {
             !lease.cancellation().is_cancelled() && Instant::now() < lease.deadline(),
             "native voice lease revoked"
         );
-        Ok(())
+        Ok(transcript)
     }
 
     /// Revalidate the already allocated pair at the final provider start
@@ -2589,11 +2686,11 @@ impl TelegramAccountChannel {
             lease.media_claimed.load(Ordering::Acquire),
             "native voice media not claimed"
         );
-        self.check_native_voice_media_now(lease)
+        self.check_native_voice_media_now(lease, false).map(|_| ())
     }
 
     #[cfg(feature = "channel-speech-to-speech")]
-    fn check_native_voice_media_now(&self, lease: &NativeCallLease) -> Result<()> {
+    fn check_native_voice_media_now(&self, lease: &NativeCallLease, mint_transcript: bool) -> Result<Option<TranscriptPermit>> {
         let now = Instant::now();
         ensure!(
             now < lease.deadline() && !lease.cancellation().is_cancelled(),
@@ -2604,19 +2701,20 @@ impl TelegramAccountChannel {
             now.checked_add(COMMAND_TIMEOUT)
                 .ok_or_else(|| anyhow::Error::msg("account media authority deadline overflow"))?,
         );
-        self.worker.call_native(deadline, move |s| {
+        let call_stop = lease.cancellation();
+        let transcript = self.worker.call_native(deadline, move |s| {
             s.expire(Instant::now());
             ensure!(
                 s.native_registered && s.route.is_some() && s.gate.call_is_current(authority.0),
                 "native voice actor authority denied"
             );
-            Ok(())
+            Ok(if mint_transcript && s.transcript_current() { s.transcript.permit(call_stop) } else { None })
         })?;
         ensure!(
             !lease.cancellation().is_cancelled() && Instant::now() < lease.deadline(),
             "native voice lease revoked"
         );
-        Ok(())
+        Ok(transcript)
     }
 
     pub async fn stop_native_call(&self, authority: NativeCallAuthority) -> Result<()> {
@@ -2680,6 +2778,7 @@ impl TelegramAccountChannel {
                 );
                 let Some(next) = s.native_consent_revision.checked_add(1) else {
                     s.selective_grant = None;
+                    s.clear_voice_transcript();
                     s.clear_captures();
                     s.gate
                         .invalidate()
@@ -6622,7 +6721,7 @@ mod tests {
         let media_stop = lease.cancellation().child_token();
         let worker = channel.clone();
         std::thread::spawn(move || {
-            worker.claim_native_voice_media_now(&lease).unwrap();
+            let _ = worker.claim_native_voice_media_now(&lease).unwrap();
             let permit = worker
                 .prepare_live_receive_permit(&lease, media_stop.clone())
                 .unwrap()
@@ -6842,7 +6941,7 @@ mod tests {
         let token = lease.authority();
         let worker = channel.clone();
         let lease = std::thread::spawn(move || {
-            worker.claim_native_voice_media_now(&lease).unwrap();
+            let _ = worker.claim_native_voice_media_now(&lease).unwrap();
             assert!(
                 worker
                     .prepare_live_receive_permit(&lease, lease.cancellation())

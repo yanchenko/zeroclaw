@@ -75,6 +75,7 @@ pub(super) struct GrokContract {
     events: HashSet<String>,
     responses: HashSet<String>,
     calls: HashSet<String>,
+    transcript: Option<super::voice_transcript::TranscriptPermit>,
 }
 fn bounded_string<'a>(value: &'a Value, key: &str, limit: usize) -> Result<&'a str> {
     value
@@ -102,8 +103,16 @@ impl GrokContract {
             events: HashSet::new(),
             responses: HashSet::new(),
             calls: HashSet::new(),
+            transcript: None,
         }
     }
+    pub(super) fn attach_transcript(&mut self, transcript: Option<super::voice_transcript::TranscriptPermit>) {
+        if self.ready().is_ok() && let Some(transcript) = &transcript {
+            transcript.ready();
+        }
+        self.transcript = transcript;
+    }
+
     pub(super) fn can_setup(&self) -> bool {
         self.phase == Phase::New && self.session_id.is_some() && self.conversation_id.is_some()
     }
@@ -248,6 +257,9 @@ impl GrokContract {
                 }
                 let transcript = bounded_string(&v, "transcript", MAX_RESULT)?.to_owned();
                 r.transcript = true;
+                if let Some(capture) = &self.transcript && let Ok(id) = bounded_string(&v, "response_id", MAX_ID) {
+                    capture.observe_final(super::voice_transcript::TranscriptRole::Assistant, id, &transcript);
+                }
                 Ok(Event::Transcript(transcript))
             }
             "response.function_call_arguments.done" => {
@@ -303,15 +315,39 @@ impl GrokContract {
             | "response.content_part.added"
             | "response.content_part.done"
             | "response.output_audio.done"
-            | "response.output_audio_transcript.delta"
             | "response.function_call_arguments.delta" => {
                 self.active(bounded_string(&v, "response_id", MAX_ID)?)?;
                 Ok(Event::Ignored)
             }
+            "response.output_audio_transcript.delta" => {
+                self.active(bounded_string(&v, "response_id", MAX_ID)?)?;
+                if let Some(capture) = &self.transcript {
+                    if let Ok(delta) = bounded_string(&v, "delta", MAX_RESULT) {
+                        capture.observe(super::voice_transcript::TranscriptRole::Assistant, delta,
+                            super::voice_transcript::TranscriptUpdate::Fragment);
+                    } else {
+                        capture.mark_gap();
+                    }
+                }
+                Ok(Event::Ignored)
+            }
+            "conversation.item.input_audio_transcription.completed" => {
+                // Retention is observational. An absent or malformed optional
+                // transcription must not fail an otherwise valid voice call.
+                if let Some(capture) = &self.transcript {
+                    match (
+                        bounded_string(&v, "item_id", MAX_ID),
+                        bounded_string(&v, "transcript", MAX_RESULT),
+                    ) {
+                        (Ok(id), Ok(text)) => capture.observe_final(super::voice_transcript::TranscriptRole::Caller, id, text),
+                        _ => capture.mark_gap(),
+                    }
+                }
+                Ok(Event::Ignored)
+            }
             "conversation.item.added"
             | "input_audio_buffer.speech_stopped"
-            | "input_audio_buffer.committed"
-            | "conversation.item.input_audio_transcription.completed" => Ok(Event::Ignored),
+            | "input_audio_buffer.committed" => Ok(Event::Ignored),
             "input_audio_buffer.speech_started" if self.response.is_none() => Ok(Event::Ignored),
             _ => Err(Fault::Invalid),
         }

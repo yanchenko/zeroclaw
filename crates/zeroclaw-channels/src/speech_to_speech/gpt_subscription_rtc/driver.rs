@@ -12,6 +12,7 @@ use crate::speech_to_speech::{
         CapturePacket, CaptureWaiter, CaptureWriteOutcome, OwnedVoiceControl, OwnedVoiceEvent,
         OwnedVoiceSession,
     },
+    voice_transcript::{TranscriptPermit, TranscriptRole, TranscriptUpdate},
     voice_wire_json::parse_unique,
 };
 use anyhow::{Result, ensure};
@@ -109,6 +110,7 @@ struct Protocol {
     pending_user: String,
     user_turn: UserTurn,
     active: Option<String>,
+    transcript: Option<TranscriptPermit>,
 }
 
 impl Protocol {
@@ -119,6 +121,9 @@ impl Protocol {
         })?;
         let kind = event_kind(&value);
         let result = self.data_event(&value);
+        if result.is_ok() {
+            self.observe_transcript(&value);
+        }
         match &result {
             Err(error) => note("protocol_rejected", error_class(error), kind),
             Ok(Some(OwnedVoiceEvent::Ready)) => note("protocol", "ready", kind),
@@ -126,6 +131,41 @@ impl Protocol {
             _ => {}
         }
         result
+    }
+
+    fn observe_transcript(&self, value: &Value) {
+        let Some(transcript) = self.transcript.as_ref().filter(|_| self.session.is_some()) else {
+            return;
+        };
+        match value.get("type").and_then(Value::as_str) {
+            Some("session.started" | "session.updated") => transcript.ready(),
+            Some(kind @ ("input_transcript.added" | "output_transcript.added")) => {
+                let role = if kind == "input_transcript.added" {
+                    TranscriptRole::Caller
+                } else {
+                    TranscriptRole::Assistant
+                };
+                if let Some(text) = value.pointer("/item/text").and_then(Value::as_str) {
+                    transcript.observe(role, text, TranscriptUpdate::Fragment);
+                } else {
+                    transcript.mark_gap();
+                }
+            }
+            Some("turn.done") => {
+                let turn = &value["turn"];
+                let role = match turn["role"].as_str() {
+                    Some("user") => TranscriptRole::Caller,
+                    Some("assistant") => TranscriptRole::Assistant,
+                    _ => return,
+                };
+                if let (Ok(id), Some(text)) = (checked_id(&turn["id"]), turn["transcript"].as_str()) {
+                    transcript.observe_final(role, id, text);
+                } else {
+                    transcript.mark_gap();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn data_event(&mut self, value: &Value) -> Result<Option<OwnedVoiceEvent>> {
@@ -457,11 +497,12 @@ where
     E: FnOnce(String) -> F,
     F: Future<Output = Result<String>>,
 {
+    let transcript = media.transcript.clone();
     broker
         .run_registered_owned_provider(media, move |generation| async move {
             let peer =
                 SubscriptionPeer::connect_with_settings(&generation, exchange, settings).await?;
-            Ok(start(peer, generation))
+            Ok(start(peer, generation, transcript))
         })
         .await
 }
@@ -479,14 +520,14 @@ where
     run_registered_with_settings(broker, media, exchange, super::local_settings()).await
 }
 
-fn start(peer: SubscriptionPeer, generation: CancellationToken) -> OwnedVoiceSession {
+fn start(peer: SubscriptionPeer, generation: CancellationToken, transcript: Option<TranscriptPermit>) -> OwnedVoiceSession {
     let (commands, input) = mpsc::channel(4);
     let (events, output) = mpsc::channel(16);
     {
         let generation = generation.clone();
         ::zeroclaw_spawn::spawn!(async move {
             let _seal = generation.clone().drop_guard();
-            let result = drive(peer, input, events, generation.clone()).await;
+            let result = drive(peer, input, events, generation.clone(), transcript).await;
             generation.cancel();
             match &result {
                 Ok(()) => note("driver_exit", "cancelled_or_consumer_closed", "none"),
@@ -509,8 +550,9 @@ async fn drive(
     mut input: mpsc::Receiver<Command>,
     events: mpsc::Sender<OwnedVoiceEvent>,
     stop: CancellationToken,
+    transcript: Option<TranscriptPermit>,
 ) -> Result<()> {
-    let mut protocol = Protocol::default();
+    let mut protocol = Protocol { transcript, ..Protocol::default() };
     let ready_until = tokio::time::Instant::now() + READY_TIMEOUT;
     loop {
         tokio::select! {

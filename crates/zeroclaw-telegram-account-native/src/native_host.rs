@@ -90,6 +90,20 @@ impl NativeHostControl {
             .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         channel.revoke_native_voice_consent().await
     }
+    #[cfg(feature = "native-calls")]
+    pub async fn set_voice_transcript_enabled(&self, enabled: bool) -> Result<()> {
+        let channel = self.channel.upgrade().ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.set_voice_transcript_enabled(enabled).await
+    }
+
+    #[cfg(feature = "native-calls")]
+    pub async fn voice_transcript_status(&self) -> Result<zeroclaw_channels::speech_to_speech::voice_transcript::VoiceTranscriptStatus> {
+        let channel = self.channel.upgrade().ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.voice_transcript_status().await
+    }
+
     pub async fn incoming_call(&self) -> Result<Option<NativeIncomingCallOffer>> {
         let channel = self
             .channel

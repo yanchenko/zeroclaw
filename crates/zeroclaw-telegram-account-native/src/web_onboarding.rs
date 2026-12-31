@@ -1448,6 +1448,37 @@ impl WebAccountController {
         }
     }
 
+    #[cfg(feature = "native-calls")]
+    pub async fn set_voice_transcript(&self, config: &Config, operator: &str, enabled: bool) -> Result<()> {
+        let mut state = self.0.lock().await;
+        let active = state.active.as_mut().filter(|active| active.scope.operator == operator)
+            .ok_or_else(|| anyhow::Error::msg("Telegram managed account absent or operator mismatch"))?;
+        if enabled {
+            Self::check_current_voice(active, config).await?;
+        }
+        active.control.set_voice_transcript_enabled(enabled).await
+    }
+
+    #[cfg(not(feature = "native-calls"))]
+    pub async fn set_voice_transcript(&self, _config: &Config, _operator: &str, _enabled: bool) -> Result<()> {
+        anyhow::bail!("native Voice unavailable")
+    }
+
+    #[cfg(feature = "native-calls")]
+    pub async fn voice_transcript(&self, config: &Config, operator: &str) -> Result<serde_json::Value> {
+        let mut state = self.0.lock().await;
+        let active = state.active.as_mut().filter(|active| active.scope.operator == operator)
+            .ok_or_else(|| anyhow::Error::msg("Telegram managed account absent or operator mismatch"))?;
+        Self::check_current_voice(active, config).await?;
+        let status = active.control.voice_transcript_status().await?;
+        Ok(serde_json::to_value(status)?)
+    }
+
+    #[cfg(not(feature = "native-calls"))]
+    pub async fn voice_transcript(&self, _config: &Config, _operator: &str) -> Result<serde_json::Value> {
+        anyhow::bail!("native Voice unavailable")
+    }
+
     async fn check_current_voice(active: &mut Active, config: &Config) -> Result<()> {
         ensure!(
             active.voice_allowed && active.installed_voice_grant.is_some(),

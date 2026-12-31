@@ -341,6 +341,7 @@ struct SessionAttachment<'a> {
     channel: &'a SpeechToSpeechChannel,
     id: String,
     stop: Arc<Notify>,
+    transcript: Option<voice_transcript::TranscriptPermit>,
 }
 impl SessionAttachment<'_> {
     fn detach(&self) -> Option<ActiveSession> {
@@ -350,6 +351,9 @@ impl SessionAttachment<'_> {
             // leave queued media/control eligible during replacement.
             if let Some(stop) = active.as_ref().and_then(|entry| entry.media_stop.as_ref()) {
                 stop.cancel();
+            }
+            if let Some(transcript) = &self.transcript {
+                transcript.finish();
             }
             active.take()
         } else {
@@ -548,6 +552,7 @@ impl SpeechToSpeechChannel {
             channel: self,
             id,
             stop,
+            transcript: None,
         })
     }
 
@@ -967,11 +972,15 @@ impl SpeechToSpeechChannel {
                 .as_ref()
                 .filter(|entry| !entry.tx.is_closed())
                 .ok_or_else(|| anyhow::Error::msg("owned listener unavailable"))?;
-            let attachment = self.reserve_session(
+            let mut attachment = self.reserve_session(
                 None,
                 Some(media.stop.clone()),
                 Some(entry.generation.clone()),
             )?;
+            if let Some(transcript) = &media.transcript {
+                transcript.begin(&attachment.id);
+                attachment.transcript = Some(transcript.clone());
+            }
             (entry.tx.clone(), attachment)
         };
         Ok((tx, attachment))
@@ -1062,7 +1071,12 @@ impl SpeechToSpeechChannel {
                 event = provider.events.recv() => {
                     idle = tokio::time::Instant::now() + self.idle_timeout;
                     match event {
-                        Some(OwnedVoiceEvent::Ready) if !ready => ready = true,
+                        Some(OwnedVoiceEvent::Ready) if !ready => {
+                            ready = true;
+                            if let Some(transcript) = &attachment.transcript {
+                                transcript.ready();
+                            }
+                        },
                         Some(OwnedVoiceEvent::Consult { id, prompt }) if ready => {
                             anyhow::ensure!(!id.is_empty() && id.len() <= 512, "invalid media delegation ID");
                             anyhow::ensure!(seen.len() < MAX_DELEGATIONS && seen.insert(id.clone()),
@@ -1081,6 +1095,9 @@ impl SpeechToSpeechChannel {
                             if !interrupted {media.output(&samples)?;}
                         }
                         Some(OwnedVoiceEvent::Interrupted) if ready => {
+                            if let Some(transcript) = &attachment.transcript {
+                                transcript.interrupted();
+                            }
                             media.interrupt();
                             interrupted = true;
                         }
@@ -1270,8 +1287,29 @@ impl SpeechToSpeechChannel {
                                 break Err(anyhow::Error::msg("media provider reopened"));
                             }
                             media_ready = true;
+                            if let Some(transcript) = &attachment.transcript {
+                                transcript.ready();
+                            }
                             if let Some(ready) = user_text_ready.take() {
                                 let _ = ready.send(());
+                            }
+                        }
+                        Some(Event::Transcript { role, text, final_ }) if media_ready => {
+                            if let Some(transcript) = &attachment.transcript {
+                                let role = match role {
+                                    zeroclaw_gemini_live::types::Role::User => voice_transcript::TranscriptRole::Caller,
+                                    zeroclaw_gemini_live::types::Role::Model => voice_transcript::TranscriptRole::Assistant,
+                                };
+                                if interrupted && role == voice_transcript::TranscriptRole::Assistant {
+                                    transcript.mark_gap();
+                                } else {
+                                    let update = if final_ {
+                                        voice_transcript::TranscriptUpdate::FinalFragment
+                                    } else {
+                                        voice_transcript::TranscriptUpdate::Fragment
+                                    };
+                                    transcript.observe(role, &text, update);
+                                }
                             }
                         }
                         Some(Event::OutputAudio(samples)) if media_ready && !interrupted => {
@@ -1281,12 +1319,18 @@ impl SpeechToSpeechChannel {
                             }
                         }
                         Some(Event::Interrupted) if media_ready => {
+                            if let Some(transcript) = &attachment.transcript {
+                                transcript.interrupted();
+                            }
                             if let Some(media) = &media {
                                 media.interrupt();
                             }
                             interrupted = true;
                         }
                         Some(Event::TurnComplete) if media_ready => {
+                            if let Some(transcript) = &attachment.transcript {
+                                transcript.end_assistant();
+                            }
                             if let Some(media) = &media
                                 && let Err(err) = media.finish_turn() {
                                 break Err(err);
