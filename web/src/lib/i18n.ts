@@ -410,7 +410,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
   en: {
     "telegram_account.title": "Telegram account",
-    "telegram_account.description": "Connect an ordinary Telegram account to one verified private human peer. No terminal setup.",
+    "telegram_account.description": "Connect an ordinary Telegram account to one verified human peer in a private chat using your browser.",
     "telegram_account.phase.idle": "Not connected",
     "telegram_account.phase.needs_setup": "Setup or native trust needs attention",
     "telegram_account.phase.connecting": "Connecting to Telegram…",
@@ -8999,7 +8999,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
   ru: {
     "telegram_account.title": "Аккаунт Telegram",
-    "telegram_account.description": "Подключите обычный Telegram-аккаунт к одному проверенному личному чату. Без терминала.",
+    "telegram_account.description": "Подключите обычный аккаунт Telegram к одному проверенному человеку в личном чате через браузер.",
     "telegram_account.phase.idle": "Не подключён",
     "telegram_account.phase.needs_setup": "Требуется настройка или подтверждение библиотеки",
     "telegram_account.phase.connecting": "Подключение к Telegram…",
