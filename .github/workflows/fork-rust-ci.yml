@@ -26,6 +26,8 @@ jobs:
     permissions:
       pull-requests: read
       contents: read
+      statuses: read
+      actions: read
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
       base: ${{ steps.resolve.outputs.base }}
@@ -36,6 +38,8 @@ jobs:
       plan: ${{ steps.resolve.outputs.plan }}
       lanes: ${{ steps.resolve.outputs.lanes }}
       coverage: ${{ steps.resolve.outputs.coverage }}
+      receipt: ${{ steps.resolve.outputs.receipt }}
+      reuse: ${{ steps.resolve.outputs.reuse }}
     steps:
       - id: resolve
         env:
@@ -44,8 +48,8 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import json, os, re, subprocess, time
-          from urllib.parse import urlencode
+          import hashlib, json, os, re, subprocess, time
+          from urllib.parse import quote, urlencode
           repo = os.environ['REPO']
           event = json.load(open(os.environ['GITHUB_EVENT_PATH']))
           def api(path):
@@ -414,14 +418,110 @@ jobs:
           coverage = 'checks + targeted tests' if len(lanes) > 1 else 'format only'
           if tier == 'full':
               coverage = 'full required checks'
+          # The policy commit binds both trusted workflow files and the runner recipe.
+          # The digest is proof only after the exact trusted jobs complete successfully.
+          policy = os.environ.get('GITHUB_WORKFLOW_SHA', '')
+          repo_id = os.environ.get('GITHUB_REPOSITORY_ID', '')
+          workflow_path = '.github/workflows/fork-rust-ci.yml'
+          base_ref, head_ref = p['base']['ref'], p['head']['ref']
+          receipt = ''
+          if (tier == 'fast' and hexsha(policy) and re.fullmatch('[1-9][0-9]*', repo_id)
+                  and os.environ.get('GITHUB_WORKFLOW_REF') == f'{repo}/{workflow_path}@refs/heads/master'
+                  and p['base']['repo'].get('id') == p['head']['repo'].get('id') == int(repo_id)):
+              identity = {'domain':'zeroclaw-fork-fast-receipt-v1', 'repo':repo, 'repo_id':repo_id,
+                          'pr':pr, 'head':sha, 'base':base, 'head_ref':head_ref, 'base_ref':base_ref,
+                          'draft':draft, 'tier':tier, 'policy':policy, 'workflow':workflow_path,
+                          'plan':plan, 'lanes':lanes, 'coverage':coverage}
+              receipt = hashlib.sha256(json.dumps(identity,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+              print(f'FORK_VALIDATION_RECEIPT_V1 {receipt}')
+
+          def receipt_api(path):
+              return json.loads(subprocess.check_output(['gh','api',path],timeout=12,stderr=subprocess.DEVNULL))
+
+          def can_reuse():
+              if (tier != 'fast' or draft is not True or not receipt or event_name != 'workflow_run'
+                  or event['workflow_run'].get('conclusion') != 'success'):
+                  return False
+              # Original PR activity subtype is not available in workflow_run.
+              # Reuse only a terminal success for the exact currently validated input.
+              def current_scope():
+                  q = receipt_api(f'repos/{repo}/pulls/{pr}')
+                  if not (own(q) and q['number'] == pr and q['head']['sha'] == sha and q['base']['sha'] == base
+                          and q['head']['ref'] == head_ref and q['base']['ref'] == base_ref and q['draft'] == draft
+                          and q['head']['repo']['id'] == q['base']['repo']['id'] == int(repo_id)):
+                      return False
+                  for ref, commit in ((head_ref, sha), (base_ref, base)):
+                      row = receipt_api(f'repos/{repo}/git/ref/heads/{quote(ref,safe="")}')
+                      if not (row.get('ref') == f'refs/heads/{ref}' and row['object']['type'] == 'commit' and row['object']['sha'] == commit):
+                          return False
+                  return True
+              def latest_fast():
+                  rows = receipt_api(f'repos/{repo}/commits/{sha}/status?per_page=100')['statuses']
+                  matches = [s for s in rows if s['context'] == 'fork/rust-ci-fast']
+                  return matches[0] if len(matches) == 1 else {}
+              try:
+                  if not current_scope():
+                      return False
+                  status = latest_fast()
+                  description = f'fast success ({base[:8]}): {coverage}; receipt-v1:{receipt}'
+                  if (status.get('state') != 'success' or status.get('description') != description
+                          or type(status.get('id')) is not int or status['id'] <= 0
+                          or (status.get('creator') or {}).get('login') != 'github-actions[bot]'):
+                      return False
+                  target = re.fullmatch(r'https://github\.com/' + re.escape(repo) + r'/actions/runs/([1-9][0-9]{0,19})', status.get('target_url') or '')
+                  if not target:
+                      return False
+                  prior = int(target[1])
+                  workflow = receipt_api(f'repos/{repo}/actions/workflows/{workflow_path.rsplit("/",1)[-1]}')
+                  run = receipt_api(f'repos/{repo}/actions/runs/{prior}')
+                  attempt = run.get('run_attempt')
+                  if not (run['id'] == prior and run['workflow_id'] == workflow['id']
+                          and run['path'] == workflow_path == workflow['path'] and run['head_branch'] == 'master'
+                          and run['head_sha'] == policy and run['event'] in ('workflow_run','workflow_dispatch')
+                          and run['repository']['id'] == run['head_repository']['id'] == int(repo_id)
+                          and run['repository']['full_name'] == run['head_repository']['full_name'] == repo
+                          and run['status'] == 'completed' and run['conclusion'] == 'success'
+                          and type(attempt) is int and attempt > 0):
+                      return False
+                  jobs = receipt_api(f'repos/{repo}/actions/runs/{prior}/attempts/{attempt}/jobs?per_page=100')
+                  if jobs['total_count'] != len(jobs['jobs']):
+                      return False
+                  expected = {'resolve','mark-pending','status', *(f'test ({lane})' for lane in lanes)}
+                  verified = {}
+                  for job in jobs['jobs']:
+                      if job['name'] not in expected:
+                          continue
+                      if not (job['name'] not in verified and job['run_id'] == prior and job['run_attempt'] == attempt
+                              and job['head_sha'] == policy and job['status'] == 'completed' and job['conclusion'] == 'success'):
+                          return False
+                      verified[job['name']] = job['id']
+                  if set(verified) != expected or type(verified['resolve']) is not int or verified['resolve'] <= 0:
+                      return False
+                  # A status alone is spoofable by another workflow. Bind the digest to
+                  # the trusted resolver job, which does not check out branch code.
+                  raw = subprocess.check_output(['gh','api',f'repos/{repo}/actions/jobs/{verified["resolve"]}/logs'],timeout=12,stderr=subprocess.DEVNULL)
+                  if len(raw) > 2097152:
+                      return False
+                  markers = re.findall(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z FORK_VALIDATION_RECEIPT_V1 ([0-9a-f]{64})\r?$',raw.decode('utf-8-sig'),re.MULTILINE)
+                  if markers != [receipt]:
+                      return False
+                  # A later pending/failure or changed PR/ref must still execute.
+                  return receipt_api(f'repos/{repo}/actions/runs/{prior}') == run and latest_fast() == status and current_scope()
+              except Exception as error:
+                  print(f'Validation receipt unavailable ({type(error).__name__}); running normal checks.')
+                  return False
+          reuse = can_reuse()
+          if reuse:
+              print('Reusing exact completed fast validation; existing status unchanged.')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-              for k, v in [('sha',sha), ('base',base), ('merge',merge), ('pr',pr), ('draft',str(draft).lower()), ('tier',tier), ('plan',json.dumps(plan,separators=(',',':'))), ('lanes',json.dumps(lanes,separators=(',',':'))), ('coverage',coverage)]:
+              for k, v in [('sha',sha), ('base',base), ('merge',merge), ('pr',pr), ('draft',str(draft).lower()), ('tier',tier), ('plan',json.dumps(plan,separators=(',',':'))), ('lanes',json.dumps(lanes,separators=(',',':'))), ('coverage',coverage), ('receipt',receipt), ('reuse',str(reuse).lower())]:
                   print(f'{k}={v}', file=out)
           print(f'PR #{pr}: {tier} at head {sha}, base {base}, merge {merge or "not applicable"}; {coverage}')
           print(json.dumps(plan, indent=2))
           PY
   mark-pending:
     needs: resolve
+    if: needs.resolve.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -448,7 +548,7 @@ jobs:
           gh api --method POST "repos/$REPO/statuses/$SHA" -f state=pending -f context="fork/rust-ci-$TIER" -f description="$TIER queued (${BASE:0:8}): $COVERAGE" -f target_url="$RUN_URL"
   test:
     needs: [resolve, mark-pending]
-    if: needs.resolve.outputs.tier == 'fast'
+    if: needs.resolve.outputs.tier == 'fast' && needs.resolve.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -743,7 +843,7 @@ jobs:
       merge_sha: ${{ needs.resolve.outputs.merge }}
   status:
     needs: [resolve, mark-pending, test, full]
-    if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.sha != ''
+    if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.sha != '' && needs.resolve.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -760,6 +860,7 @@ jobs:
           DRAFT: ${{ needs.resolve.outputs.draft }}
           TIER: ${{ needs.resolve.outputs.tier }}
           COVERAGE: ${{ needs.resolve.outputs.coverage }}
+          RECEIPT: ${{ needs.resolve.outputs.receipt }}
           FAST_RESULT: ${{ needs.test.result }}
           FULL_RESULT: ${{ needs.full.result }}
           PENDING_RESULT: ${{ needs.mark-pending.result }}
@@ -785,6 +886,10 @@ jobs:
           case "$result" in
             success) state=success;; failure) state=failure;; *) state=error;;
           esac
+          description="$TIER $result (${BASE:0:8}): $COVERAGE"
+          if [[ "$TIER" == fast && "$state" == success && "$RECEIPT" =~ ^[0-9a-f]{64}$ ]]; then
+            description+="; receipt-v1:$RECEIPT"
+          fi
           gh api --method POST "repos/$REPO/statuses/$SHA" \
             -f state="$state" -f context="fork/rust-ci-$TIER" \
-            -f description="$TIER $result (${BASE:0:8}): $COVERAGE" -f target_url="$RUN_URL"
+            -f description="$description" -f target_url="$RUN_URL"
