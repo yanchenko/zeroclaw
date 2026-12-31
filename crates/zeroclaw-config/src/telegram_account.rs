@@ -225,10 +225,14 @@ fn revoke_removed_bindings_inner(config_path: &Path, old: Option<&str>, new: &st
         return Ok(());
     }
     let new = BindingDocument::parse(new)?;
-    let mut old_policy = Config::default();
-    old_policy.peer_groups = old.peer_groups;
-    let mut new_policy = Config::default();
-    new_policy.peer_groups = new.peer_groups;
+    let old_policy = Config {
+        peer_groups: old.peer_groups,
+        ..Default::default()
+    };
+    let new_policy = Config {
+        peer_groups: new.peer_groups,
+        ..Default::default()
+    };
     for (alias, profile) in old.profiles {
         if profile.account_generation == 0
             || profile.web_vault.as_deref() != Some(TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT)
@@ -266,7 +270,7 @@ fn revoke_removed_bindings_inner(config_path: &Path, old: Option<&str>, new: &st
             revoke_binding(
                 config_path
                     .parent()
-                    .ok_or_else(|| anyhow::anyhow!("Config directory missing"))?,
+                    .ok_or_else(|| anyhow::Error::msg("Config directory missing"))?,
                 &alias,
                 &profile,
                 peer,
