@@ -106,7 +106,7 @@ interface TranscriptStatus {
 interface TranscriptDisplay {
   scope: string;
   enabled: boolean;
-  // Undefined means consent was changed, not that the last call was read.
+  // Undefined marks a consent change; null means a read with no retained transcript.
   last?: TranscriptSnapshot | null;
   summaryRoute?: SummaryRoute | null;
   expiresAt?: number;
@@ -436,8 +436,7 @@ export function TelegramAccountOnboarding() {
     const attempt = {provider_ref: summaryRoute.provider_ref, model: summaryRoute.model, result: null, in_flight: true};
     setTranscriptDisplay({...visibleTranscript, last: {...last, summary_attempt: attempt}});
     const started = performance.now();
-    // Model latency must not suppress ordinary status polling or prevent
-    // clearing capture/revoking Voice. Only this content request is pending.
+    // Keep status polling and capture/Voice controls active while the summary request runs.
     void (async () => {
       try {
         const result = parseTranscript(await apiFetch<unknown>(root + '/transcript-summary', {

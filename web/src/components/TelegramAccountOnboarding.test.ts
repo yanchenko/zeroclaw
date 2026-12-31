@@ -631,7 +631,7 @@ test('last-call summary is one explicit bounded attempt and stale responses stay
     assert.equal(reads,1);
     assert.ok(rendered().includes('openai.personal'));
     assert.ok(rendered().includes('summary-model'));
-    assert.ok(rendered().includes('may incur cost'));
+    assert.ok(rendered().includes('may incur charges'));
     assert.ok(rendered().includes('Partial'));
     const submit=button('Generate summary')!.props.onClick;
     await act(async()=>{submit();submit();await flush();});
