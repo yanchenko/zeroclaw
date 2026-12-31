@@ -10073,7 +10073,7 @@ async fn process_channel_message_with_ingress(
         use zeroclaw_api::channel::{DeferredMediaKind, DeferredMediaStatus};
         match receipt.channel.inbound_media_status(&receipt.message).await {
             DeferredMediaStatus::None => {}
-            DeferredMediaStatus::Ready(kind) => {
+            DeferredMediaStatus::Ready { kind, .. } => {
                 // The existing hook saw caption text only. Do not route bytes
                 // around an installed content filter or a non-vision provider.
                 if ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
@@ -10220,8 +10220,19 @@ async fn transcribe_deferred_account_audio(
     {
         return None;
     }
-    if receipt.channel.inbound_media_status(&receipt.message).await
-        != DeferredMediaStatus::Ready(kind)
+    let status = receipt.channel.inbound_media_status(&receipt.message).await;
+    let DeferredMediaStatus::Ready {
+        kind: current_kind,
+        duration_secs: Some(duration_secs),
+    } = status
+    else {
+        return None;
+    };
+    // Use the same configured limit as other transcription ingress. The
+    // receipt's metadata is checked before asking TDLib to download bytes.
+    if current_kind != kind
+        || duration_secs == 0
+        || duration_secs > config.transcription.max_duration_secs
         || cancel.is_cancelled()
         || ctx.live_config.revision() != revision
     {
@@ -10236,8 +10247,7 @@ async fn transcribe_deferred_account_audio(
         }
         result = receipt.channel.materialize_inbound_media(&receipt.message, cancel.clone()) => result.ok()?,
     };
-    if receipt.channel.inbound_media_status(&receipt.message).await
-        != DeferredMediaStatus::Ready(kind)
+    if receipt.channel.inbound_media_status(&receipt.message).await != status
         || cancel.is_cancelled()
         || lifetime.is_cancelled()
         || ctx.live_config.revision() != revision
@@ -10256,8 +10266,7 @@ async fn transcribe_deferred_account_audio(
         result = manager.transcribe(&attachment.data, &attachment.file_name) => result.ok()?,
     };
     drop(attachment);
-    if receipt.channel.inbound_media_status(&receipt.message).await
-        != DeferredMediaStatus::Ready(kind)
+    if receipt.channel.inbound_media_status(&receipt.message).await != status
         || cancel.is_cancelled()
         || lifetime.is_cancelled()
         || ctx.live_config.revision() != revision
@@ -12036,6 +12045,10 @@ async fn process_channel_message_body(
     let mut document_reference = None;
     if let Some((receipt, kind, lifetime_tx)) = deferred_media {
         use zeroclaw_api::channel::{DeferredMediaKind, DeferredMediaStatus};
+        let expected_status = DeferredMediaStatus::Ready {
+            kind,
+            duration_secs: None,
+        };
         let capabilities = active_model_provider.capabilities_for_model(&route.model);
         let eligible = match kind {
             DeferredMediaKind::Photo => capabilities.vision,
@@ -12049,8 +12062,7 @@ async fn process_channel_message_body(
         };
         if !eligible
             || cancellation_token.is_cancelled()
-            || receipt.channel.inbound_media_status(&receipt.message).await
-                != DeferredMediaStatus::Ready(kind)
+            || receipt.channel.inbound_media_status(&receipt.message).await != expected_status
         {
             return;
         }
@@ -12063,8 +12075,7 @@ async fn process_channel_message_body(
         };
         if cancellation_token.is_cancelled()
             || lifetime.is_cancelled()
-            || receipt.channel.inbound_media_status(&receipt.message).await
-                != DeferredMediaStatus::Ready(kind)
+            || receipt.channel.inbound_media_status(&receipt.message).await != expected_status
             || lifetime_tx.send(lifetime.clone()).is_err()
         {
             return;
