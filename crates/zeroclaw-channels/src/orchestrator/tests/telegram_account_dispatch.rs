@@ -266,6 +266,65 @@ async fn dispatch(ctx: Arc<ChannelRuntimeContext>, msgs: Vec<ChannelMessage>) {
 }
 
 #[tokio::test]
+async fn telegram_account_dispatch_tool_followup_keeps_private_final_reply() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let observer = Arc::new(RecordingObserver::default());
+    let mut ctx = context_with_provider(
+        f.clone(),
+        observer.clone(),
+        None,
+        Arc::new(ToolCallingModelProvider),
+    )
+    .await;
+    let inner = Arc::get_mut(&mut ctx).unwrap();
+    inner.tools_registry = Arc::new(
+        zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+            MockPriceTool,
+        )]),
+    );
+    inner.autonomy_level = AutonomyLevel::Full;
+    inner.security = Arc::new(SecurityPolicy {
+        autonomy: AutonomyLevel::Full,
+        ..Default::default()
+    });
+    inner.approval_manager = Arc::new(ApprovalManager::for_non_interactive(
+        &zeroclaw_config::schema::RiskProfileConfig {
+            level: AutonomyLevel::Full,
+            auto_approve: vec!["mock_price".into()],
+            ..Default::default()
+        },
+    ));
+    inner.show_tool_calls = false;
+    let msg = f.candidate(7, "What is the BTC price?").await.unwrap();
+    assert!(msg.thread_ts.is_none());
+    dispatch(ctx, vec![msg]).await;
+    {
+        let events = observer.events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ObserverEvent::ToolCallStart { tool, .. } if tool == "mock_price"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ObserverEvent::ToolCall { tool, success: true, .. } if tool == "mock_price"))
+                .count(),
+            1
+        );
+    }
+    {
+        let sends = f.sends.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].contains("BTC is currently around"));
+    }
+    f.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn telegram_account_dispatch_single_real_agent_bracket_and_durable_reopen() {
     let dir = crate::telegram_account::private_test_dir();
     let db = dir.path().join("receipts.sqlite");
