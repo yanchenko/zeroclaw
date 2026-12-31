@@ -6124,7 +6124,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             channel.inbound_media_status(&msg).await,
-            DeferredMediaStatus::Ready(DeferredMediaKind::Photo)
+            DeferredMediaStatus::Ready {
+                kind: DeferredMediaKind::Photo,
+                duration_secs: None,
+            }
         );
         assert_eq!(
             channel
