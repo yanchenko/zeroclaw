@@ -34930,9 +34930,9 @@ pub struct SopConfig {
     #[serde(default)]
     pub max_queued_runs: usize,
 
-    /// Exact SOP names whose headless execution metadata is retained as a
-    /// bounded, private diagnostic JSONL beside the durable run store.
-    /// Empty by default; does not alter model/tool payload capture.
+    /// SOP names whose headless runs retain diagnostic events in bounded,
+    /// private JSONL files beside the durable run store. An empty list disables
+    /// retention. Uses the existing model and tool payload capture settings.
     #[serde(default)]
     pub retained_trace_sops: Vec<String>,
 
