@@ -1,4 +1,4 @@
-//! One native SendMessage attempt; local acceptance is not delivery.
+//! One native outbound attempt; local acceptance is not delivery.
 use super::{
     id,
     send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use tdlib_native::{
     Bytes, Int53, Int64,
     api::{
-        functions::SendMessage,
+        functions::{DeleteMessages, EditMessageText, GetMessageProperties, SendMessage},
         types::{
             FormattedText, InputDocument, InputFile, InputMessageContent, InputMessageReplyTo,
             InputVoiceNote, LinkPreviewOptions, MessageSendOptions,
@@ -16,9 +16,9 @@ use tdlib_native::{
     },
 };
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, ClaimedOutboundText, MAX_ACCOUNT_TEXT_BYTES, NativeIdentityEpoch,
-    OutboundMedia, OutboundMediaKind, SubmissionOutcome, TelegramAccountChannel,
-    outbound_voice_duration, valid_outbound_document,
+    AccountDraftAction, AccountEnrollment, ClaimedOutboundText, MAX_ACCOUNT_TEXT_BYTES,
+    NativeIdentityEpoch, OutboundMedia, OutboundMediaKind, SubmissionOutcome,
+    TelegramAccountChannel, outbound_voice_duration, valid_outbound_document,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +47,24 @@ pub(super) struct PreparedSend {
     temp_id: Option<i64>,
     early: BTreeMap<i64, Terminal>,
     outcome: Option<SubmissionOutcome>,
+    draft_server_id: Option<i64>,
+    draft_properties_checked: bool,
 }
+
+fn owner_text_content(text: FormattedText) -> InputMessageContent {
+    InputMessageContent::InputMessageText {
+        text: Some(Box::new(text)),
+        link_preview_options: Some(Box::new(LinkPreviewOptions::LinkPreviewOptions {
+            is_disabled: true,
+            url: String::new(),
+            force_small_media: false,
+            force_large_media: false,
+            show_above_text: false,
+        })),
+        clear_draft: false,
+    }
+}
+
 fn owner_media_content(
     media: OutboundMedia,
     caption: &str,
@@ -146,9 +163,34 @@ impl PreparedSend {
             claim.chat_id() == owner.owner_chat_id
                 && sending_id > 0
                 && claim.text().len() <= MAX_ACCOUNT_TEXT_BYTES
-                && !claim.text().trim().is_empty(),
+                && (!claim.text().trim().is_empty()
+                    || matches!(
+                        claim.draft_action(),
+                        Some(AccountDraftAction::Delete { .. })
+                    )),
             "account claimed send denied"
         );
+        if let Some(
+            AccountDraftAction::Edit { message_id, .. } | AccountDraftAction::Delete { message_id },
+        ) = claim.draft_action()
+        {
+            ensure!(
+                message_id > 0 && Int53::new(message_id).is_some() && claim.media_kind().is_none(),
+                "account draft mutation denied"
+            );
+            return Ok(Self {
+                owner,
+                claim,
+                request: None,
+                upload_dir: None,
+                sending_id,
+                temp_id: None,
+                early: BTreeMap::new(),
+                outcome: None,
+                draft_server_id: None,
+                draft_properties_checked: false,
+            });
+        }
         let zero = Int53::new(0).ok_or_else(|| anyhow::Error::msg("invalid zero TDLib ID"))?;
         let reply_to = claim
             .notice_reply_to()
@@ -174,25 +216,17 @@ impl PreparedSend {
                         temp_id: None,
                         early: BTreeMap::new(),
                         outcome: Some(SubmissionOutcome::Rejected),
+                        draft_server_id: None,
+                        draft_properties_checked: false,
                     });
                 }
             }
         } else {
             (
-                InputMessageContent::InputMessageText {
-                    text: Some(Box::new(FormattedText::FormattedText {
-                        text: claim.text().to_owned(),
-                        entities: vec![],
-                    })),
-                    link_preview_options: Some(Box::new(LinkPreviewOptions::LinkPreviewOptions {
-                        is_disabled: true,
-                        url: String::new(),
-                        force_small_media: false,
-                        force_large_media: false,
-                        show_above_text: false,
-                    })),
-                    clear_draft: false,
-                },
+                owner_text_content(FormattedText::FormattedText {
+                    text: claim.text().to_owned(),
+                    entities: vec![],
+                }),
                 None,
             )
         };
@@ -225,8 +259,126 @@ impl PreparedSend {
             temp_id: None,
             early: BTreeMap::new(),
             outcome: None,
+            draft_server_id: None,
+            draft_properties_checked: false,
         })
     }
+
+    pub(super) fn draft_action(&self) -> Option<AccountDraftAction> {
+        self.claim.draft_action()
+    }
+    pub(super) fn draft_target(&self) -> Option<Int53> {
+        match self.claim.draft_action() {
+            Some(
+                AccountDraftAction::Edit { message_id, .. }
+                | AccountDraftAction::Delete { message_id },
+            ) => Int53::new(message_id),
+            _ => None,
+        }
+    }
+    pub(super) fn draft_properties_request(&self) -> Result<GetMessageProperties> {
+        Ok(GetMessageProperties {
+            chat_id: id(self.owner.owner_chat_id)?,
+            message_id: self
+                .draft_target()
+                .ok_or_else(|| anyhow::Error::msg("account draft target absent"))?,
+        })
+    }
+    pub(super) fn draft_properties_checked(&self) -> bool {
+        self.draft_properties_checked
+    }
+    pub(super) fn matches_draft_deletion(&self, meta: &DeleteMeta) -> bool {
+        meta.is_permanent
+            && !meta.from_cache
+            && id(self.owner.owner_chat_id).ok() == Some(meta.chat_id)
+            && self
+                .draft_target()
+                .is_some_and(|target| meta.message_ids.contains(&target))
+    }
+
+    pub(super) fn accept_draft_properties(&mut self, can_edit: bool, can_delete: bool) -> bool {
+        let allowed = match self.claim.draft_action() {
+            Some(AccountDraftAction::Edit { .. }) => can_edit,
+            Some(AccountDraftAction::Delete { .. }) => can_delete,
+            _ => false,
+        };
+        self.draft_properties_checked = allowed;
+        if !allowed {
+            self.outcome = Some(SubmissionOutcome::Rejected);
+        }
+        allowed
+    }
+    pub(super) fn draft_edit_request(
+        &self,
+        parse: impl FnOnce(String) -> Option<FormattedText>,
+    ) -> Result<EditMessageText> {
+        ensure!(
+            self.draft_properties_checked
+                && matches!(self.draft_action(), Some(AccountDraftAction::Edit { .. })),
+            "account draft edit not prepared"
+        );
+        let original = self.claim.text();
+        let text =
+            super::telegram_formatting::format_owner_text(original, parse).unwrap_or_else(|| {
+                FormattedText::FormattedText {
+                    text: original.to_owned(),
+                    entities: vec![],
+                }
+            });
+        Ok(EditMessageText {
+            chat_id: id(self.owner.owner_chat_id)?,
+            message_id: self
+                .draft_target()
+                .ok_or_else(|| anyhow::Error::msg("account draft target absent"))?,
+            reply_markup: None,
+            input_message_content: Some(Box::new(owner_text_content(text))),
+        })
+    }
+    pub(super) fn draft_delete_request(&self) -> Result<DeleteMessages> {
+        ensure!(
+            self.draft_properties_checked
+                && matches!(self.draft_action(), Some(AccountDraftAction::Delete { .. })),
+            "account draft delete not prepared"
+        );
+        Ok(DeleteMessages {
+            chat_id: id(self.owner.owner_chat_id)?,
+            message_ids: vec![
+                self.draft_target()
+                    .ok_or_else(|| anyhow::Error::msg("account draft target absent"))?,
+            ],
+            revoke: true,
+        })
+    }
+    pub(super) fn draft_edit_result(
+        &mut self,
+        reply: std::result::Result<MessageMeta, tdlib_native::native::Error>,
+    ) {
+        self.outcome = Some(match reply {
+            Ok(meta)
+                if Some(meta.id) == self.draft_target()
+                    && meta.outgoing(self.owner)
+                    && meta.succeeded() =>
+            {
+                SubmissionOutcome::Delivered
+            }
+            Err(tdlib_native::native::Error::Server { .. }) => SubmissionOutcome::Rejected,
+            _ => SubmissionOutcome::Unknown,
+        });
+    }
+    pub(super) fn draft_delete_result(
+        &mut self,
+        reply: std::result::Result<tdlib_native::api::types::Ok, tdlib_native::native::Error>,
+    ) {
+        self.outcome = Some(match reply {
+            Ok(tdlib_native::api::types::Ok::Ok) => SubmissionOutcome::Delivered,
+            Err(tdlib_native::native::Error::Server { .. }) => SubmissionOutcome::Rejected,
+            _ => SubmissionOutcome::Unknown,
+        });
+    }
+    pub(super) fn reject_draft_before_write(&mut self) {
+        self.outcome = Some(SubmissionOutcome::Rejected);
+    }
+
     /// Format only the one pending final text request. Document captions and
     /// voice notes remain exactly as already authorized; no parser call.
     pub(super) fn apply_telegram_formatting(
@@ -259,9 +411,9 @@ impl PreparedSend {
     pub(super) fn take_upload_dir(&mut self) -> Option<tempfile::TempDir> {
         self.upload_dir.take()
     }
-    /// Exact typed direct media SendMessage rejection before any local/early receipt.
-    pub(super) fn reject_initial_media(&mut self) -> bool {
-        if self.media_kind().is_some()
+    /// Exact typed direct media/draft-create rejection before any local/early receipt.
+    pub(super) fn reject_initial_native_rejection(&mut self) -> bool {
+        if (self.media_kind().is_some() || self.draft_action() == Some(AccountDraftAction::Create))
             && self.request.is_none()
             && self.temp_id.is_none()
             && self.early.is_empty()
@@ -309,7 +461,7 @@ impl PreparedSend {
         let temp = message.id.get();
         self.temp_id = Some(temp);
         if let Some(terminal) = self.early.remove(&temp) {
-            self.outcome = Some(terminal.into());
+            self.record_terminal(terminal);
         }
         self.early.clear();
         Ok(())
@@ -319,7 +471,17 @@ impl PreparedSend {
         // Revocation, cancellation or uncertain shutdown supersede an
         // observed native success before the actor's final authority check.
         self.outcome = Some(SubmissionOutcome::Unknown);
+        self.draft_server_id = None;
         self.early.clear();
+    }
+
+    fn record_terminal(&mut self, terminal: Terminal) {
+        if self.draft_action() == Some(AccountDraftAction::Create)
+            && let Terminal::Success(id) = terminal
+        {
+            self.draft_server_id = Some(id);
+        }
+        self.outcome = Some(terminal.into());
     }
 
     fn observe_terminal(&mut self, old: i64, terminal: Terminal) {
@@ -332,7 +494,7 @@ impl PreparedSend {
         }
         if let Some(temp) = self.temp_id {
             if old == temp {
-                self.outcome = Some(terminal.into());
+                self.record_terminal(terminal);
             }
             return;
         }
@@ -350,7 +512,8 @@ impl PreparedSend {
     }
 
     pub(super) fn observe_terminal_meta(&mut self, meta: TerminalMeta) {
-        if self.request.is_some()
+        if self.draft_target().is_some()
+            || self.request.is_some()
             || self.outcome.is_some()
             || id(self.owner.owner_chat_id).ok() != Some(meta.message.chat_id)
         {
@@ -376,7 +539,8 @@ impl PreparedSend {
         self.observe_terminal(meta.old_message_id.get(), terminal);
     }
     pub(super) fn observe_delete_meta(&mut self, meta: DeleteMeta) {
-        if self.request.is_some()
+        if self.draft_target().is_some()
+            || self.request.is_some()
             || self.outcome.is_some()
             || meta.kind != "updateDeleteMessages"
             || id(self.owner.owner_chat_id).ok() != Some(meta.chat_id)
@@ -394,9 +558,17 @@ impl PreparedSend {
         channel: &TelegramAccountChannel,
         epoch: NativeIdentityEpoch,
     ) -> Result<()> {
+        ensure!(
+            self.draft_target().is_none() || self.draft_properties_checked,
+            "account draft properties unverified"
+        );
         channel.validate_native_claim(epoch, &self.claim).await
     }
     pub(super) fn begin_native_handoff(&self) -> Result<()> {
+        ensure!(
+            self.draft_target().is_none() || self.draft_properties_checked,
+            "account draft properties unverified"
+        );
         self.claim.begin_native_handoff()
     }
     pub(super) async fn complete_native(
@@ -405,10 +577,11 @@ impl PreparedSend {
         epoch: NativeIdentityEpoch,
     ) -> Result<SubmissionOutcome> {
         channel
-            .complete_native_claim(
+            .complete_native_claim_with_server_id(
                 epoch,
                 self.claim,
                 self.outcome.unwrap_or(SubmissionOutcome::Unknown),
+                self.draft_server_id,
             )
             .await
     }
@@ -456,6 +629,144 @@ mod tests {
             "is_permanent":false,"from_cache":true
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_draft_mutations_require_confirmed_server_id_and_current_properties() {
+        use zeroclaw_channels::telegram_account::AccountChannelOptions;
+        let mut actor = Actor::open_with_options(AccountChannelOptions {
+            partial_streaming: true,
+            ..Default::default()
+        })
+        .await;
+        let (msg, listener) = actor.bound_text().await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let placeholder = ChannelSend::reply_to(&msg, "...").with_cancellation(cancel.clone());
+        let (draft, ()) = tokio::join!(channel.send_draft(&placeholder), async {
+            let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut submission =
+                crate::native_owner::prepare_send(channel.clone(), ENROLLMENT, epoch, offer, 1)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+            assert_eq!(wire["chat_id"], 42);
+            submission.begin_native_handoff().unwrap();
+            // Terminal success arriving before the local temporary receipt is
+            // still correlated; actor must retain 456, never temporary 123.
+            submission.observe_terminal_meta(success(456));
+            submission.bind_local_meta(local(1)).unwrap();
+            assert_eq!(
+                submission.complete_native(&channel, epoch).await.unwrap(),
+                SubmissionOutcome::Delivered
+            );
+        });
+        let draft = draft.unwrap().unwrap();
+        actor
+            .channel
+            .update_draft("42", &draft, "too soon")
+            .await
+            .unwrap();
+        assert!(actor.outbound.try_recv().is_err());
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let (edited, ()) = tokio::join!(channel.update_draft("42", &draft, "**preview**"), async {
+            let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut submission =
+                crate::native_owner::prepare_send(channel.clone(), ENROLLMENT, epoch, offer, 2)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(submission.take_request().is_none());
+            assert!(submission.draft_edit_request(|_| None).is_err());
+            assert!(submission.accept_draft_properties(true, false));
+            let wire = serde_json::to_value(
+                submission
+                    .draft_edit_request(|html| {
+                        assert_eq!(html, "<b>preview</b>");
+                        None // invalid parser output retains literal text, no extra write
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(wire["chat_id"], 42);
+            assert_eq!(wire["message_id"], 456);
+            assert_eq!(wire["input_message_content"]["text"]["text"], "**preview**");
+            assert_eq!(
+                wire["input_message_content"]["link_preview_options"]["is_disabled"],
+                true
+            );
+            submission.authorize_handoff(&channel, epoch).await.unwrap();
+            submission.begin_native_handoff().unwrap();
+            submission.draft_edit_result(Ok(serde_json::from_value(message(
+                456,
+                serde_json::Value::Null,
+            ))
+            .unwrap()));
+            assert_eq!(
+                submission.complete_native(&channel, epoch).await.unwrap(),
+                SubmissionOutcome::Delivered
+            );
+        });
+        edited.unwrap();
+        // A canceled turn may clean up only its previously confirmed server
+        // ID under the still-current grant, after real property admission.
+        cancel.cancel();
+        let (deleted, ()) = tokio::join!(channel.cancel_draft("42", &draft), async {
+            let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut submission =
+                crate::native_owner::prepare_send(channel.clone(), ENROLLMENT, epoch, offer, 3)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let wire =
+                serde_json::to_value(submission.draft_properties_request().unwrap()).unwrap();
+            assert_eq!(wire["chat_id"], 42);
+            assert_eq!(wire["message_id"], 456);
+            assert!(submission.take_request().is_none());
+            assert!(submission.authorize_handoff(&channel, epoch).await.is_err());
+            assert!(submission.draft_delete_request().is_err());
+            assert!(submission.accept_draft_properties(false, true));
+            let wire = serde_json::to_value(submission.draft_delete_request().unwrap()).unwrap();
+            assert_eq!(wire["chat_id"], 42);
+            assert_eq!(wire["message_ids"], serde_json::json!([456]));
+            assert_eq!(wire["revoke"], true);
+            submission.authorize_handoff(&channel, epoch).await.unwrap();
+            submission.begin_native_handoff().unwrap();
+            // A real DeleteMessages may emit its own permanent deletion
+            // update before the matching Ok, which is not an extra retry.
+            channel
+                .retire_deleted_native_messages(epoch, 42, vec![456])
+                .await
+                .unwrap();
+            submission.draft_delete_result(Ok(tdlib_native::api::types::Ok::Ok));
+            assert_eq!(
+                submission.complete_native(&channel, epoch).await.unwrap(),
+                SubmissionOutcome::Delivered
+            );
+        });
+        deleted.unwrap();
+        assert!(
+            actor
+                .channel
+                .send_final(&ChannelSend::reply_to(&msg, "must not recreate"))
+                .await
+                .is_err()
+        );
+        assert!(actor.outbound.try_recv().is_err());
+        assert!(!actor.channel.native_transport_is_sealed());
+        actor.channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
     }
 
     #[cfg(feature = "native-calls")]

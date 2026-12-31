@@ -1376,6 +1376,30 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         false
     }
 
+    /// Admission for this exact reply; existing draft transports keep their
+    /// static support contract. Receipt-bound transports may fail closed.
+    async fn draft_update_readiness(
+        &self,
+        _message: &SendMessage,
+    ) -> ConversationCapabilityReadiness {
+        if self.supports_draft_updates() {
+            ConversationCapabilityReadiness::Available
+        } else {
+            ConversationCapabilityReadiness::Unsupported
+        }
+    }
+
+    /// Visible previews cannot precede the outbound policy for this adapter.
+    fn draft_previews_require_unhooked_outbound(&self) -> bool {
+        false
+    }
+
+    /// Once a visible draft is confirmed, this adapter may only finalize it
+    /// as text on the same receipt (no attachment/voice replacement).
+    fn draft_requires_text_only(&self) -> bool {
+        false
+    }
+
     /// Whether this channel can post a native poll through [`Channel::send_poll`].
     /// Callers check this before offering one, so a channel without native
     /// polls keeps whatever fallback the caller already had.

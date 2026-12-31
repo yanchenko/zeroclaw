@@ -85,7 +85,7 @@ audio without logging the content.
 canonical runtime binding are reapplied by the actor. Only plain ordinary
 private text and the Unicode representation of regular emoji are supported.
 Beyond the explicit final media extensions below, no file, sticker, sound,
-attachment, group, voice, media, draft, QR, credential persistence, or
+attachment, group, voice, media, QR, credential persistence, or
 arbitrary RPC is provided.
 
 One final reply can claim one exact actor receipt. Outbound text uses the
@@ -94,7 +94,13 @@ with link previews disabled. Only validated, bounded UTF-16 formatting
 entities and HTTP(S) links are accepted; unsupported or invalid formatting
 keeps the original literal text in the same typed SendMessage. This creates
 no other network request or retry. Document captions and voice notes remain
-unchanged. The native owner starts
+unchanged. The optional, trusted text-only Partial mode is off by default.
+It owns the same original final-reply receipt, creates one message, and edits
+or deletes only its confirmed server ID after exact message properties and
+current actor authority. It is unavailable on a route capable of staged final
+documents or voice replies, and never retries an ambiguous write or creates a
+replacement final message. This source-level host option does not itself
+expose or enable a web configuration setting. The native owner starts
 handoff only after a genuinely idle receive and an exact current actor
 claim. Both local pending receipt and terminal server metadata are required
 for a successful reply; ambiguous or conflicting results are Unknown, never
