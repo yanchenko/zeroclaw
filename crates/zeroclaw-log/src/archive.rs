@@ -462,13 +462,23 @@ fn write_archive_inner(
 mod tests {
     use super::*;
 
+    fn private_tempdir() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        tmp
+    }
+
     fn event(route: &ArchiveRoute, body: &str) {
         offer(&json!({"attributes":{"archive_route_id":route.id()},"message":body}));
     }
 
     #[test]
     fn saturated_archive_cannot_hide_later_attempts_behind_a_complete_footer() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let path = tmp.path().join("run.jsonl");
         let first = ArchiveRoute::open(&path, 4096, |value| Some(value.clone())).unwrap();
         event(&first, "first");
@@ -498,7 +508,7 @@ mod tests {
 
     #[test]
     fn retiring_last_route_closes_writer_even_if_an_old_offer_holds_its_state() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let path = tmp.path().join("run.jsonl");
         let first = ArchiveRoute::open(&path, 8192, |value| Some(value.clone())).unwrap();
         let shared = ArchiveRoute::open(&path, 8192, |value| Some(value.clone())).unwrap();
