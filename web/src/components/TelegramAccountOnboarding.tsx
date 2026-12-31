@@ -265,7 +265,7 @@ export function TelegramAccountOnboarding() {
             <div>{preview.native_library}</div><div className="font-mono text-xs">SHA-256: {preview.native_digest}</div>
           </div>
           <label className="flex gap-2 text-sm"><input type="checkbox" checked={trust} onChange={e => setTrust(e.target.checked)} />{t('telegram_account.trust')}</label>
-          <div className="flex gap-2"><Button type="submit" disabled={busy || !trust}>{t('telegram_account.connect')}</Button><Button variant="ghost" disabled={busy} onClick={() => { setPreview(null); setApiHash(''); setDbKey(''); setTrust(false); }}>{t('telegram_account.back')}</Button></div>
+          <div className="flex gap-2"><Button type="submit" disabled={busy || !trust}>{t('telegram_account.connect')}</Button><Button variant="ghost" disabled={busy} onClick={() => { setPreview(null); setApiHash(''); setDbKey(''); setTrust(false); }}>{t('common.back')}</Button></div>
         </form>
       )}
       {fresh && phase === 'qr' && status.qr_matrix && (
@@ -304,7 +304,7 @@ export function TelegramAccountOnboarding() {
         <Button variant="ghost" disabled={busy} onClick={() => {
           setPromptValue(''); setAllowChat(false);
           void action(() => post('/cancel', { setup_id: status.setup_id }));
-        }}>{t('telegram_account.cancel')}</Button>
+        }}>{t('common.cancel')}</Button>
       )}
       {active && candidate && (
         <div className="space-y-2">

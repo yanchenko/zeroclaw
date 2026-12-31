@@ -133,7 +133,7 @@ test('local QR default renders newest matrix and clears before password input', 
   assert.equal(tree.root.findAllByType('svg').length,0);
   assert.equal(input(p=>p.type==='password').props.value,'');
   await act(async()=>{input(p=>p.type==='password').props.onChange({target:{value:'synthetic-secret'}});});
-  await act(async()=>{tree.root.findAllByType('button').find(n=>n.children.includes('Cancel setup'))!.props.onClick();await flush();});
+  await act(async()=>{tree.root.findAllByType('button').find(n=>n.children.includes('Cancel'))!.props.onClick();await flush();});
   assert.deepEqual(bodies[1],{setup_id:'setup2'});
   assert.equal(tree.root.findAllByType('input').filter(n=>n.props.type==='password').length,0);
   assert.equal(tree.root.findAllByType('svg').length,0);
