@@ -804,7 +804,10 @@ async fn telegram_account_dispatch_partial_invisible_fallback_allows_document_bu
                 ]
             );
             assert!(documents.is_empty());
-            assert_eq!(bot.sent_messages.lock().await.as_slice(), ["final answer"]);
+            assert_eq!(
+                bot.sent_messages.lock().await.as_slice(),
+                ["other:final answer"]
+            );
         } else {
             assert!(tool_result.contains("existing receipt"), "{tool_result}");
             assert_eq!(
