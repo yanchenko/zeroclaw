@@ -437,7 +437,22 @@ jobs:
                   ('zeroclaw-channels', 'lib', 'ogg_opus::tests::'),
                   ('zeroclaw-channels', 'lib', 'matrix::tests::outbound_voice_duration'),
               })
+          # The discovery tool has no standalone unit tests. Its real Bot API
+          # and ordinary-account integration fixtures exercise the exact scoped
+          # tool call. Reuse the existing broad selections where possible; the
+          # sticker-specific Bot selection is narrower and needs the exact test.
+          if 'crates/zeroclaw-tools/src/channel_capabilities.rs' in files:
+              tests.discard(('zeroclaw-tools', 'lib', 'channel_capabilities::'))
+              pkgs.add('zeroclaw-channels')
+              profiles.add('channel-capability-discovery')
+              if (('telegram-bot' not in profiles or 'telegram-stickers' in profiles)
+                      and ('zeroclaw-channels', 'lib', 'telegram::tests::telegram_native_poll_') not in tests):
+                  tests.add(('zeroclaw-channels', 'lib', 'telegram::tests::telegram_native_poll_private_peer_policy_uses_one_snapshot_and_rechecks_denial'))
+              if 'account' not in profiles:
+                  tests.add(('zeroclaw-channels', 'lib', 'telegram_account::tests::ordinary_account_poll_readiness_is_exact_known_block_or_unknown'))
           covered = {t[0] for t in tests}
+          if 'channel-capability-discovery' in profiles:
+              covered.update(('zeroclaw-tools', 'zeroclaw-channels'))
           # These leaf helpers have no unit tests; their real consumer contracts
           # live in runtime. Retain the producer checks and select the owner
           # target even when a profile has replaced ordinary module tests.
@@ -745,6 +760,7 @@ jobs:
               if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-live-rtc; add_feature gpt-subscription-rtc; add_feature grok-live-ws; add_feature grok-subscription-ws; fi
               if has_profile account || has_profile final-sticker; then add_feature channel-telegram-account; fi
               if has_profile telegram-bot || has_profile final-sticker || { has_profile telegram-text && ! has_profile account; }; then enabled+=(channel-telegram); fi
+              if has_profile channel-capability-discovery; then add_feature channel-telegram; add_feature channel-telegram-account; fi
               if has_profile account-voice-note; then enabled+=(channel-matrix); fi
               if has_profile typing-wechat; then add_feature channel-wechat; fi
               if has_profile typing-mattermost; then add_feature channel-mattermost; fi
