@@ -395,7 +395,7 @@ impl OwnedProvider {
                 Some(OwnedVoiceTerminal::Failed(reason)) => {
                     anyhow::bail!("media provider failed: {reason}")
                 }
-                None => Ok(()),
+                Some(OwnedVoiceTerminal::Completed) | None => Ok(()),
             },
             #[cfg(feature = "gemini-live-api")]
             Self::Gemini(_) => Ok(()),

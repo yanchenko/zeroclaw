@@ -94,7 +94,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> GrokSession<S> {
             // socket generation; cancellation and the absolute deadline are
             // also observed while waiting on physical-consumption receipts.
             let result = map_events_inner(&mut handle, &events, deadline).await;
-            publish_terminal(&terminal, &handle.control.stop, &result);
+            publish_terminal(
+                &terminal,
+                &handle.control.stop,
+                &result.map(|()| OwnedVoiceTerminal::Closed),
+            );
             handle.close();
             // The actor has the same token and never makes a blocking native
             // call. Fail closed even if an async transport ignores cancellation.
@@ -205,7 +209,11 @@ mod tests {
         let (input, events) = mpsc::channel(16);
         (
             GrokHandle {
-                control: GrokControl { commands, stop },
+                control: GrokControl {
+                    commands,
+                    stop,
+                    terminal: Arc::new(OnceLock::new()),
+                },
                 events,
             },
             input,
