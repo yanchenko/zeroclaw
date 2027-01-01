@@ -7081,6 +7081,10 @@ mod tests {
                 .unwrap();
             let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
             assert_eq!(claim.draft_action(), Some(AccountDraftAction::Create));
+            assert_eq!(
+                claim.text(),
+                zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-progress-received")
+            );
             channel.validate_native_claim(epoch, &claim).await.unwrap();
             claim.begin_native_handoff().unwrap();
             assert_eq!(
@@ -7158,6 +7162,9 @@ mod tests {
                 .is_err()
         );
         assert!(channel.cancel_draft("42", &draft).await.is_err());
+        let _ = channel
+            .update_draft_lifecycle("42", &draft, zeroclaw_api::channel::ProgressEvent::FinalizingResponse)
+            .await;
         assert!(outbound.try_recv().is_err());
         channel.close().await.unwrap();
         listener.await.unwrap().unwrap();
