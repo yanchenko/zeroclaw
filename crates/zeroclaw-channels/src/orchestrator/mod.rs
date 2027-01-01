@@ -9759,30 +9759,14 @@ fn speech_ingress_matches(
     let original = &receipt.message;
     if !source_strict
         || !target_strict
-        || original.id != message.id
-        || original.sender != message.sender
-        || original.channel != message.channel
-        || original.channel_alias != message.channel_alias
-        || original.reply_target != message.reply_target
-        || original.timestamp != message.timestamp
+        || !crate::speech_ingress::same_receipt_identity(original, message)
         || !target.is_some_and(|channel| Arc::ptr_eq(channel, &receipt.channel))
     {
         return false;
     }
     // Per-delegation adapters authorize a plain, sender-scoped broker task,
     // not an early dispatcher control or a hook-manufactured platform event.
-    message.explicitly_addressed
-        && !message.passive_context
-        && message.conversation_scope == zeroclaw_api::channel::ChannelConversationScope::Sender
-        && message.platform_sender_id.is_none()
-        && message.thread_ts.is_none()
-        && message.interruption_scope_id.is_none()
-        && message.attachments.is_empty()
-        && message.subject.is_none()
-        && message.internal_sop_event.is_none()
-        && message.references.is_empty()
-        && message.merged_message_ids.is_empty()
-        && !message.voice_origin
+    crate::speech_ingress::is_plain_sender_scoped(message)
         && !message.content.trim().is_empty()
         && !is_stop_command(&message.content)
         && parse_runtime_command(&message.channel, &message.content).is_none()

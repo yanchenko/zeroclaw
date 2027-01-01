@@ -265,18 +265,6 @@ struct MediaReceipt {
     stage: MediaReceiptStage,
 }
 
-impl MediaReceipt {
-    fn matches(&self, message: &ChannelMessage) -> bool {
-        let original = &self.message;
-        original.id == message.id
-            && original.sender == message.sender
-            && original.channel == message.channel
-            && original.channel_alias == message.channel_alias
-            && original.reply_target == message.reply_target
-            && original.timestamp == message.timestamp
-    }
-}
-
 struct ActiveSession {
     id: String,
     // Owned calls reserve a generation before establishing their provider.
@@ -797,9 +785,9 @@ impl SpeechToSpeechChannel {
     /// `tx` as an ordinary inbound `ChannelMessage` and immediately acks the
     /// call back to the model (fire-and-forget — the model just needs to
     /// know the relay was accepted so it can keep the caller company while
-    /// the agent works; the actual reply comes back later via `send()`,
-    /// wired up in a later task). Other events (transcript, audio, etc.) are
-    /// otherwise ignored — they only serve to reset the idle timer below.
+    /// the agent works; the actual reply comes back later via `send()`).
+    /// In this legacy driver other events (transcript, audio, etc.) only
+    /// reset the idle timer; owned media uses `run_registered_media_session`.
     ///
     /// Three paths close the session, raced via `select!`:
     ///   1. **Model-initiated:** `Event::ToolCall{name:"end_session"}` — ack
@@ -1399,7 +1387,10 @@ fn current_media_receipt<'a>(
     if active.media_stop.as_ref()?.is_cancelled() {
         return None;
     }
-    active.media_receipt.as_mut().filter(|r| r.matches(message))
+    active
+        .media_receipt
+        .as_mut()
+        .filter(|r| crate::speech_ingress::same_receipt_identity(&r.message, message))
 }
 
 async fn media_cancelled(stop: Option<&CancellationToken>) {
@@ -1455,18 +1446,7 @@ impl Channel for SpeechToSpeechChannel {
         };
         if receipt.stage != MediaReceiptStage::Offered
             || receipt.message.content != message.content
-            || !message.explicitly_addressed
-            || message.passive_context
-            || message.conversation_scope != ChannelConversationScope::Sender
-            || message.platform_sender_id.is_some()
-            || message.thread_ts.is_some()
-            || message.interruption_scope_id.is_some()
-            || !message.attachments.is_empty()
-            || message.subject.is_some()
-            || message.internal_sop_event.is_some()
-            || !message.references.is_empty()
-            || !message.merged_message_ids.is_empty()
-            || message.voice_origin
+            || !crate::speech_ingress::is_plain_sender_scoped(message)
         {
             return Ok(false);
         }
@@ -1587,8 +1567,8 @@ mod tests {
 
     /// Map a `SpeechToSpeechConfig` onto the `zeroclaw-gemini-live` `ClientConfig`
     /// this test drives `Session::connect_with_transport` with. Production
-    /// wiring (real `api_key`/`proxy`, reconnect budget) lands with the
-    /// `listen()` integration in a later task; this is test-only plumbing.
+    /// media hosts supply their admitted connector; this fixture only maps
+    /// the legacy test configuration.
     fn client_config(cfg: &SpeechToSpeechConfig) -> ClientConfig {
         let model = match cfg.model_kind {
             ModelKind::NativeAudio => Model::NativeAudio,
