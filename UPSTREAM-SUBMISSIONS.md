@@ -98,6 +98,37 @@ independence of a review by itself, or prevent deliberate local forgery or
 a direct GitHub write outside the workflow. Authentication comes from the
 actual task-message provenance checked by the coordinator.
 
+## CI-first Rust validation on the Dot cloud computer
+
+For ZeroClaw work on the Dot's cloud computer, **do not run local Rust
+compilation or linking** (including `cargo build`, `cargo check`,
+`cargo test`, `cargo clippy`, `rustc`, and wrappers that invoke them).
+Use the fork's GitHub Actions runners for RED/GREEN and build evidence.
+A warm local Cargo cache, a queued runner, or a suspected quick failure is
+not an exception. A separately requested local runtime/device build is an
+explicit, scoped exception, not the default for PR development.
+
+- Prepare the smallest coherent source or test-only checkpoint, run cheap
+  noncompiling checks (diff, source review, formatter check), then publish
+  the exact reviewed commit as a normal fork branch/Draft under the rules
+  above. Verify the actual CI resolver selects the intended test on the
+  current head/base. An expected RED is not proven until the intended
+  assertion fails, rather than a compiler or infrastructure failure.
+- For subsequent GREEN and independent review, reuse the exact hosted
+  result; do not duplicate a Rust build locally. If CI fails or does not
+  select the test, inspect the logs and correct the checkpoint/selection
+  within scope rather than retrying local compilation or bypassing checks.
+- Lightweight frontend-only checks and browser verification remain allowed
+  when needed; reuse existing generated OpenAPI artifacts rather than
+  compiling the Rust generator locally. Do not store substantial worktrees,
+  dependency installs, or build caches in RAM-backed `/tmp`; use disk-backed
+  workspace storage, check available space, and remove only confirmed
+  regenerable artifacts after publication/evidence preservation. Do not
+  delete unpublished source or change user-device workflows.
+- The coordinator must provide this rule to each new/resumed coding agent,
+  and reject plans proposing unrequested local Rust builds before dispatch.
+  This is a workflow safeguard, not an OS-enforced command ban.
+
 ## Fork PR readiness lifecycle
 
 1. Keep new or resumed implementation PRs in Draft. **Before starting
