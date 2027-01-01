@@ -244,6 +244,8 @@ pub struct ExistingSessionParameters {
     #[cfg(feature = "web-onboarding")]
     library_digest: Option<[u8; 32]>,
     #[cfg(feature = "web-onboarding")]
+    installed_trust: bool,
+    #[cfg(feature = "web-onboarding")]
     qr: Option<QrDisplay>,
 }
 impl ExistingSessionParameters {
@@ -287,6 +289,8 @@ impl ExistingSessionParameters {
             #[cfg(feature = "web-onboarding")]
             library_digest: None,
             #[cfg(feature = "web-onboarding")]
+            installed_trust: false,
+            #[cfg(feature = "web-onboarding")]
             qr: None,
         })
     }
@@ -294,6 +298,12 @@ impl ExistingSessionParameters {
     #[cfg(feature = "web-onboarding")]
     pub fn with_library_digest(mut self, digest: [u8; 32]) -> Self {
         self.library_digest = Some(digest);
+        self
+    }
+
+    #[cfg(feature = "web-onboarding")]
+    pub(super) fn require_installed_trust(mut self) -> Self {
+        self.installed_trust = true;
         self
     }
 
@@ -312,7 +322,13 @@ impl ExistingSessionParameters {
 
     #[cfg(feature = "web-onboarding")]
     fn verify_library_digest(&self) -> Result<()> {
-        if let Some(expected) = self.library_digest {
+        if self.installed_trust {
+            let verified = super::native_trust::verify_installed_trust(&self.library)?;
+            ensure!(
+                self.library_digest == Some(verified),
+                "Telegram native library trust changed before load"
+            );
+        } else if let Some(expected) = self.library_digest {
             ensure!(
                 digest_library(&self.library)? == expected,
                 "Telegram native library trust changed before load"

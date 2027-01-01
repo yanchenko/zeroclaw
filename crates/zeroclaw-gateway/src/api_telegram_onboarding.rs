@@ -19,7 +19,7 @@ use std::net::{IpAddr, SocketAddr};
 use zeroclaw_config::schema::{Config, TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT, TelegramAccountConfig};
 use zeroclaw_telegram_account_native::{
     AccountOwnerRequired, AuthenticateEnrollment, BeginEnrollment, ConfigureCredentials,
-    LoginMethod, MissingNativeLibrary, WebAccountController,
+    LoginMethod, MissingNativeLibrary, NativeInstallationTrustRequired, WebAccountController,
 };
 use zeroize::Zeroizing;
 
@@ -165,6 +165,25 @@ async fn preview(
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct NativeStatusQuery {
+    alias: String,
+}
+async fn native_status(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<NativeStatusQuery>,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller
+        .native_library_status(&guard.current_config(), &form.alias, &id)
+        .map(|status| no_store(Json(status)))
+        .map_err(unavailable)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CredentialStatusQuery {
     alias: String,
     agent: String,
@@ -256,6 +275,12 @@ async fn authenticate(
     {
         Ok(()) => Ok(no_store(StatusCode::NO_CONTENT)),
         Err(error) if error.is::<AccountOwnerRequired>() => Ok(owner_required()),
+        Err(error) if error.is::<NativeInstallationTrustRequired>() => Ok(no_store((
+            StatusCode::CONFLICT,
+            Json(
+                serde_json::json!({"code":"telegram_native_trust_required","message":"TDLib installation is not independently trusted"}),
+            ),
+        ))),
         Err(error) => Err(unavailable(error)),
     }
 }
@@ -536,6 +561,10 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
         .route(
             "/api/telegram-account/onboarding/credentials",
             post(configure_credentials),
+        )
+        .route(
+            "/api/telegram-account/onboarding/native/status",
+            post(native_status),
         )
         .route(
             "/api/telegram-account/onboarding/credentials/status",

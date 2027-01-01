@@ -446,6 +446,14 @@ pub struct ConfigureCredentials {
     pub trusted_library_digest: String,
 }
 
+/// Read-only native artifact diagnostics. A hash by itself is not trust.
+#[derive(Serialize)]
+pub struct NativeLibraryStatus {
+    pub path: String,
+    pub sha256: Option<String>,
+    pub trusted: bool,
+}
+
 /// Exact operator-facing credential preparation state; a stored checkpoint
 /// never asserts the native session is currently authenticated.
 #[derive(Serialize)]
@@ -798,6 +806,33 @@ impl WebAccountController {
         }
         empty_status(phase)
     }
+    pub fn native_library_status(
+        &self,
+        config: &Config,
+        alias: &str,
+        operator: &str,
+    ) -> Result<NativeLibraryStatus> {
+        ensure!(
+            operator_still_allowed(config, operator),
+            "Telegram local setup operator unavailable"
+        );
+        ensure!(
+            config.channels.telegram_account.contains_key(alias),
+            "Telegram account draft absent"
+        );
+        let requested = config.telegram_account_native_library_path(alias);
+        let library = requested.canonicalize().unwrap_or(requested);
+        let digest = digest_library(&library).ok();
+        let trusted = super::native_trust::verify_installed_trust(&library)
+            .ok()
+            .is_some_and(|verified| digest == Some(verified));
+        Ok(NativeLibraryStatus {
+            path: library.to_string_lossy().into_owned(),
+            sha256: digest.as_ref().map(hex_digest),
+            trusted,
+        })
+    }
+
     pub fn credential_status(
         &self,
         config: &Config,
@@ -955,6 +990,10 @@ impl WebAccountController {
             super::enrollment::PeerIdentity::parse(&form.owner_identity)?;
         } else {
             ensure!(
+                super::native_trust::verify_installed_trust(&plan.library)? == plan.digest,
+                "Telegram installed native library changed"
+            );
+            ensure!(
                 plan.existing.is_none()
                     && !plan.preview.saved_credentials
                     && plan.existing_enabled == Some(false),
@@ -1004,6 +1043,11 @@ impl WebAccountController {
             Zeroizing::new(key.to_vec()),
         )?
         .with_library_digest(plan.digest);
+        let parameters = if auth_only {
+            parameters.require_installed_trust()
+        } else {
+            parameters
+        };
         let (parameters, qr) = match form.login_method {
             LoginMethod::Qr => {
                 let (display, reader) = QrDisplay::subscription();
@@ -2209,6 +2253,49 @@ mod tests {
         .unwrap();
         let current = plan(&cfg, "private", "agent").unwrap();
         assert!(original.same_binding(&current));
+    }
+
+    #[tokio::test]
+    async fn untrusted_native_artifact_reports_hash_but_cannot_claim_native_lease() {
+        let (_dir, cfg) = fixture();
+        let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+        let controller = WebAccountController::default();
+        let preview = controller.preview(&cfg, "private", None).unwrap();
+        let diagnostic = controller
+            .native_library_status(&cfg, "private", "shared-operator")
+            .unwrap();
+        assert_eq!(
+            diagnostic.sha256.as_deref(),
+            Some(preview.native_digest.as_str())
+        );
+        assert!(!diagnostic.trusted);
+        assert!(
+            controller
+                .native_library_status(&cfg, "private", "not-paired")
+                .is_err()
+        );
+        controller
+            .configure_credentials(
+                &live.handle(),
+                ConfigureCredentials {
+                    alias: "private".into(),
+                    agent: "agent".into(),
+                    operator: "shared-operator".into(),
+                    api_id: 1,
+                    api_hash: Zeroizing::new("0123456789abcdef0123456789abcdef".into()),
+                    trusted_library_digest: preview.native_digest.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(controller.begin_authentication(&live.handle(), AuthenticateEnrollment {
+            alias: "private".into(), agent: "agent".into(), operator: "shared-operator".into(),
+            trusted_library_digest: preview.native_digest, login_method: LoginMethod::Qr,
+        }).await, Err(error) if error.is::<super::super::native_trust::NativeInstallationTrustRequired>())
+        );
+        assert!(!controller.0.lock().await.native_claimed);
+        assert!(!cfg.channels.telegram_account["private"].enabled);
     }
 
     #[test]
