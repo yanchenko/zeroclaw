@@ -211,7 +211,17 @@ fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
         private_dir(&requested_state, false)?
     } else {
         ensure!(existing.is_none(), "Telegram existing private state absent");
-        requested_state
+        let parent = requested_state
+            .parent()
+            .ok_or_else(|| anyhow::Error::msg("Telegram state parent absent"))?;
+        let name = requested_state
+            .file_name()
+            .ok_or_else(|| anyhow::Error::msg("Telegram state name absent"))?;
+        if parent.exists() {
+            parent.canonicalize()?.join(name)
+        } else {
+            requested_state
+        }
     };
     let saved_credentials = if state.exists() {
         Vault::open(config_dir(config)?, &state, alias)?.record_exists()?
@@ -659,6 +669,25 @@ impl WebAccountController {
         }
     }
 
+    /// The native auth-only lease can expire while no browser is polling
+    /// and no config publication occurs. Retire only this exact idle draft;
+    /// an in-progress peer discovery owns its own terminal result.
+    async fn watch_authenticated_expiry(self, setup_id: String, native_cancel: CancellationToken) {
+        native_cancel.cancelled().await;
+        let mut state = self.0.lock().await;
+        if state.phase == "authenticated_unbound"
+            && state
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.setup_id == setup_id)
+        {
+            if let Some(draft) = state.draft.take() {
+                draft.cancel.cancel();
+            }
+            state.phase = "restart_required";
+        }
+    }
+
     /// Only the exact current controller owner sees enrollment or prompts.
     pub async fn status(&self, live: &LiveConfigHandle, operator: &str) -> SetupStatus {
         let mut state = self.0.lock().await;
@@ -857,7 +886,7 @@ impl WebAccountController {
             operator_still_allowed(config, &form.operator),
             "Telegram local setup operator unavailable"
         );
-        let plan = plan(config, &form.alias, &form.agent)?;
+        let mut plan = plan(config, &form.alias, &form.agent)?;
         ensure!(
             plan.preview.native_digest == form.trusted_library_digest,
             "Telegram native trust confirmation stale"
@@ -912,6 +941,9 @@ impl WebAccountController {
                     pending.authenticated_self_id,
                 )
             };
+        // The exact canonical path used by TDLib and the vault is also
+        // the stable plan scope for subsequent publication checks.
+        plan.state = state_dir.clone();
         let parameters = ExistingSessionParameters::new(
             plan.library.clone(),
             state_dir.join("tdlib"),
@@ -1005,8 +1037,12 @@ impl WebAccountController {
                         }
                         if auth_only {
                             // No protected EnrollmentScope, actor or consent exists yet.
+                            let expiry = task_controller
+                                .clone()
+                                .watch_authenticated_expiry(task_id.clone(), auth.cancellation());
                             draft.authenticated = Some(auth);
                             state.phase = "authenticated_unbound";
+                            ::zeroclaw_spawn::spawn!(expiry);
                             return;
                         }
                         auth

@@ -369,6 +369,10 @@ impl AuthenticatedEnrollment {
     pub(super) fn self_id(&self) -> u64 {
         self.self_id
     }
+    pub(super) fn cancellation(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
     pub(super) fn is_current(&self) -> bool {
         self.peer.is_some() && !self.cancel.is_cancelled()
     }
@@ -420,6 +424,34 @@ impl Drop for AuthenticatedEnrollment {
         if self.thread.is_some() {
             self.cancel.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn synthetic_authenticated_enrollment(
+    self_id: u64,
+    cancel: CancellationToken,
+) -> AuthenticatedEnrollment {
+    let (peer, peer_rx) = sync_mpsc::sync_channel::<PeerIdentity>(1);
+    let (discovered, candidate) = oneshot::channel();
+    let (command, command_rx) = sync_mpsc::sync_channel::<Activation>(1);
+    let (done, result) = oneshot::channel();
+    let worker_cancel = cancel.clone();
+    let thread = std::thread::spawn(move || {
+        let _channels = (peer_rx, discovered, command_rx);
+        while !worker_cancel.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = done.send(Err(anyhow::Error::msg("synthetic authentication closed")));
+    });
+    AuthenticatedEnrollment {
+        self_id,
+        peer: Some(peer),
+        candidate: Some(candidate),
+        command: Some(command),
+        cancel,
+        result: Some(result),
+        thread: Some(thread),
     }
 }
 
