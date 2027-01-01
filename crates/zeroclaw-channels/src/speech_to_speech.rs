@@ -20,19 +20,19 @@ use tokio_util::sync::CancellationToken;
 mod gemini_owned;
 #[cfg(any(feature = "gpt-live-api", feature = "gpt-live-subscription"))]
 pub mod gpt_live_rtc;
-#[cfg(feature = "grok-live-api")]
+#[cfg(feature = "grok-live-transport")]
 mod grok_live_contract;
-#[cfg(feature = "grok-live-api")]
+#[cfg(feature = "grok-live-transport")]
 pub(crate) mod grok_live_ws;
 pub mod media;
 pub mod owned_provider;
 #[cfg(any(
     feature = "gpt-live-api",
     feature = "gpt-live-subscription",
-    feature = "grok-live-api"
+    feature = "grok-live-transport"
 ))]
 mod voice_wire_json;
-#[cfg(feature = "grok-live-api")]
+#[cfg(feature = "grok-live-transport")]
 mod websocket_upgrade_guard;
 #[cfg(feature = "gemini-live-api")]
 use gemini_owned::GeminiOwnedSession;
@@ -49,9 +49,9 @@ use zeroclaw_api::channel::{Channel, ChannelConversationScope, ChannelMessage, S
 use zeroclaw_config::paths::{normalize_lexical, resolve_under};
 #[cfg(feature = "gemini-live-api")]
 use zeroclaw_config::providers::SpeechToSpeechProviderEntry;
-#[cfg(any(feature = "gemini-live-api", feature = "grok-live-api"))]
+#[cfg(any(feature = "gemini-live-api", feature = "grok-live-transport"))]
 use zeroclaw_config::providers::SpeechToSpeechProviderRef;
-#[cfg(any(feature = "gemini-live-api", feature = "grok-live-api"))]
+#[cfg(any(feature = "gemini-live-api", feature = "grok-live-transport"))]
 use zeroclaw_config::schema::Config;
 #[cfg(feature = "gemini-live-api")]
 use zeroclaw_config::schema::ModelKind;
@@ -123,14 +123,14 @@ pub fn build_broker_setup(cfg: &SpeechToSpeechConfig, persona: &str) -> SetupCon
     }
 }
 
-#[cfg(any(feature = "gemini-live-api", feature = "grok-live-api"))]
+#[cfg(any(feature = "gemini-live-api", feature = "grok-live-transport"))]
 struct BrokerTool {
     name: &'static str,
     description: &'static str,
     parameters: serde_json::Value,
 }
 
-#[cfg(any(feature = "gemini-live-api", feature = "grok-live-api"))]
+#[cfg(any(feature = "gemini-live-api", feature = "grok-live-transport"))]
 fn broker_tools() -> Vec<BrokerTool> {
     vec![
         BrokerTool {
@@ -1347,6 +1347,25 @@ impl SpeechToSpeechChannel {
         deadline: std::time::Instant,
     ) -> Result<()> {
         grok_live_ws::run_named_api(self, media, config, selected, persona, deadline).await
+    }
+
+    /// Start the exact Grok subscription sign-in selected by the trusted host.
+    /// The binding is captured at consent; credential rotation requires reacceptance.
+    #[cfg(feature = "grok-live-subscription")]
+    pub async fn run_registered_named_grok_subscription(
+        &self,
+        media: media::AdmittedCallMedia,
+        config: &Config,
+        selected: &SpeechToSpeechProviderRef,
+        auth: &zeroclaw_providers::auth::AuthService,
+        binding: &zeroclaw_providers::auth::grok_voice_subscription::GrokVoiceConsentBinding,
+        persona: &str,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        grok_live_ws::subscription::run_named_subscription(
+            self, media, config, selected, auth, binding, persona, deadline,
+        )
+        .await
     }
 
     /// Drive one already admitted call through the exact supervised broker

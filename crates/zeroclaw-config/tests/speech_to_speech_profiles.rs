@@ -284,3 +284,34 @@ auth_profile = "openai-codex:office"
         assert!(profile.subscription_profile().is_none());
     }
 }
+
+#[test]
+fn grok_subscription_profile_uses_distinct_named_oauth_reference() {
+    use zeroclaw_config::providers::{SpeechToSpeechProviderEntry, SpeechToSpeechProviderRef};
+    let cfg: Config = toml::from_str(
+        r#"[providers.speech_to_speech.grok_live_subscription.default]
+auth_profile = "xai:voice"
+[providers.speech_to_speech.grok_live.default]
+api_key = "fixture-api-key"
+"#,
+    )
+    .unwrap();
+    let selected = SpeechToSpeechProviderRef::new("grok_live_subscription.default");
+    let Some(SpeechToSpeechProviderEntry::GrokLiveSubscription(profile)) =
+        cfg.providers.speech_to_speech.find(&selected)
+    else {
+        panic!("expected exact subscription family");
+    };
+    assert_eq!(profile.auth_profile.as_deref(), Some("xai:voice"));
+    assert!(!Config::prop_is_secret(
+        "providers.speech_to_speech.grok_live_subscription.default.auth_profile"
+    ));
+    for invalid in [
+        "api_key = \"not-permitted\"",
+        "model = \"grok-voice-latest\"",
+        "voice = \"eve\"",
+    ] {
+        let raw = format!("[providers.speech_to_speech.grok_live_subscription.default]\n{invalid}");
+        assert!(toml::from_str::<Config>(&raw).is_err(), "{invalid}");
+    }
+}

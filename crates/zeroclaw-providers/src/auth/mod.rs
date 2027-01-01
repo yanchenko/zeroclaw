@@ -6,6 +6,8 @@ pub mod gemini_oauth;
 pub mod gpt_api_voice;
 #[cfg(feature = "gpt-live-subscription")]
 pub mod gpt_subscription_voice;
+#[cfg(feature = "grok-live-subscription")]
+pub mod grok_voice_subscription;
 pub mod oauth_common;
 pub mod openai_oauth;
 pub mod profiles;

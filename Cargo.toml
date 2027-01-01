@@ -518,6 +518,7 @@ gpt-live-api = ["speech-to-speech-core", "zeroclaw-channels/gpt-live-api", "zero
 gpt-live-subscription = ["speech-to-speech-core", "zeroclaw-channels/gpt-live-subscription", "zeroclaw-gateway?/gpt-live-subscription"]
 grok-live-ws = ["grok-live-api"]
 grok-live-api = ["speech-to-speech-core", "zeroclaw-channels/grok-live-api", "zeroclaw-gateway?/grok-live-api"]
+grok-live-subscription = ["speech-to-speech-core", "zeroclaw-channels/grok-live-subscription", "zeroclaw-gateway?/grok-live-subscription"]
 channel-line = ["zeroclaw-channels/channel-line"]
 # Feishu uses the same channel implementation as Lark; `use_feishu = true`
 # selects Feishu endpoints at runtime.

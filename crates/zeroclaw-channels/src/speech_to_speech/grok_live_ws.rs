@@ -1,8 +1,10 @@
 //! Fixed-host Grok voice transport for explicitly selected credentials.
 //! No automatic fallback or retry. Requires actual tracked media ownership.
-#[cfg(test)]
+#[cfg(all(test, feature = "grok-live-api"))]
 mod guarded_tls;
 mod owned;
+#[cfg(feature = "grok-live-subscription")]
+pub(super) mod subscription;
 use super::grok_live_contract::{Event, Fault, GrokContract};
 use super::owned_provider::{
     CapturePacket, CaptureWaiter, CaptureWriteOutcome, OwnedVoiceTerminal,
@@ -24,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_websockets::{ClientBuilder, Limits, Message, WebSocketStream};
 #[cfg(test)]
 use zeroclaw_config::providers::GrokLiveSpeechProviderConfig;
+#[cfg(feature = "grok-live-api")]
 use zeroclaw_config::providers::{GrokLiveModel, GrokLiveVoice};
 
 const HOST: &str = "api.grok.com";
@@ -36,6 +39,10 @@ fn voice_ws_url(model: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GrokFault {
     InvalidKey,
+    #[cfg(feature = "grok-live-subscription")]
+    SubscriptionRefused,
+    #[cfg(feature = "grok-live-subscription")]
+    GrantRejected,
     ProxyRequired,
     Protocol,
     Limit,
@@ -59,6 +66,10 @@ fn publish_terminal(
             Err(GrokFault::Limit) => OwnedVoiceTerminal::Failed("grok_limit"),
             Err(GrokFault::Busy) => OwnedVoiceTerminal::Failed("grok_busy"),
             Err(GrokFault::Timeout) => OwnedVoiceTerminal::Failed("grok_timeout"),
+            #[cfg(feature = "grok-live-subscription")]
+            Err(GrokFault::SubscriptionRefused) => {
+                OwnedVoiceTerminal::Failed("grok_subscription_refused")
+            }
             Err(_) => OwnedVoiceTerminal::Failed("grok_transport"),
         };
         let _ = terminal.set(outcome);
@@ -104,6 +115,7 @@ enum GrokEvent {
     },
 }
 
+#[cfg(feature = "grok-live-api")]
 impl GrokSession<TlsStream<TcpStream>> {
     async fn connect<F, Fut>(
         access: GrokApiAccess<'_, F>,
@@ -116,30 +128,29 @@ impl GrokSession<TlsStream<TcpStream>> {
         F: FnOnce() -> Fut + Send,
         Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
     {
-        Self::connect_with(access, generation, instructions, stop, deadline, async {
-            let roots =
-                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| GrokFault::Transport)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-            let tcp = TcpStream::connect((HOST, 443))
-                .await
-                .map_err(|_| GrokFault::Transport)?;
-            TlsConnector::from(Arc::new(config))
-                .connect(
-                    rustls::pki_types::ServerName::try_from(HOST)
-                        .map_err(|_| GrokFault::Transport)?,
-                    tcp,
-                )
-                .await
-                .map_err(|_| GrokFault::Transport)
-        })
-        .await
+        Self::connect_with(access, generation, instructions, stop, deadline, dial_tls()).await
     }
+}
+
+async fn dial_tls() -> Result<TlsStream<TcpStream>> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| GrokFault::Transport)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tcp = TcpStream::connect((HOST, 443))
+        .await
+        .map_err(|_| GrokFault::Transport)?;
+    TlsConnector::from(Arc::new(config))
+        .connect(
+            rustls::pki_types::ServerName::try_from(HOST).map_err(|_| GrokFault::Transport)?,
+            tcp,
+        )
+        .await
+        .map_err(|_| GrokFault::Transport)
 }
 
 fn protocol_fault(fault: Fault) -> GrokFault {
@@ -152,6 +163,7 @@ fn protocol_fault(fault: Fault) -> GrokFault {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
+    #[cfg(feature = "grok-live-api")]
     async fn connect_with<F, Fut>(
         access: GrokApiAccess<'_, F>,
         generation: u64,
@@ -809,6 +821,7 @@ pub(crate) async fn registered_grok_loopback(
 }
 
 /// Credentials for one selected official API profile, checked after dial and before upgrade.
+#[cfg(feature = "grok-live-api")]
 struct GrokApiAccess<'a, F> {
     key: &'a str,
     model: &'a str,
@@ -816,6 +829,7 @@ struct GrokApiAccess<'a, F> {
     authorize: F,
 }
 
+#[cfg(feature = "grok-live-api")]
 pub(super) async fn run_named_api(
     broker: &super::SpeechToSpeechChannel,
     media: super::media::AdmittedCallMedia,
@@ -857,7 +871,24 @@ pub(super) async fn run_named_api(
     .await
 }
 
+fn validate_admitted_media(
+    media: &super::media::AdmittedCallMedia,
+    generation: u64,
+    deadline: std::time::Instant,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(media.is_tracked(), "Grok requires tracked playback");
+    anyhow::ensure!(
+        generation != 0
+            && std::time::Instant::now() < deadline
+            && deadline.saturating_duration_since(std::time::Instant::now())
+                <= Duration::from_secs(15 * 60),
+        "Grok call deadline invalid"
+    );
+    Ok(())
+}
+
 /// Connect the selected official API key after media admission.
+#[cfg(feature = "grok-live-api")]
 async fn run_registered_voice_checked<F, Fut>(
     broker: &crate::speech_to_speech::SpeechToSpeechChannel,
     media: crate::speech_to_speech::media::AdmittedCallMedia,
@@ -870,14 +901,7 @@ where
     F: FnOnce() -> Fut + Send,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
 {
-    anyhow::ensure!(media.is_tracked(), "Grok requires tracked playback");
-    anyhow::ensure!(
-        generation != 0
-            && std::time::Instant::now() < deadline
-            && deadline.saturating_duration_since(std::time::Instant::now())
-                <= Duration::from_secs(15 * 60),
-        "Grok call deadline invalid"
-    );
+    validate_admitted_media(&media, generation, deadline)?;
     broker
         .run_registered_owned_provider(media, move |stop| async move {
             let session =

@@ -88,6 +88,23 @@ credential modes. During the initial integration, overlapping responses
 or interrupted provider turns terminate the session; interruption without
 ending the call remains an acceptance gap.
 
+### Grok Voice (subscription sign-in)
+
+Build with `grok-live-subscription` and select an existing xAI OAuth profile:
+
+```toml
+[providers.speech_to_speech.grok_live_subscription.default]
+auth_profile = "xai:default"
+```
+
+The trusted call host captures consent for the exact selected access token.
+Rotation or replacement requires new consent. The host selects a direct
+connection; this mode uses the existing xAI sign-in to request an ephemeral
+realtime grant, never an API key. Availability and usage terms depend on xAI's
+account eligibility; mint refusal stops the call without retry or fallback.
+The initial connector uses Grok Voice 3.0 and Eve, with the same interruption
+and tracked-consumption limits as the official API mode.
+
 ## Minimal working example
 
 The smallest config that loads clean has four section headers: a provider entry, an agent that references it, and a risk profile the agent gates against. Configure them through the gateway, zerocode, or `zeroclaw config set`; the [config reference](../reference/config.md#providers) has the full field index.
