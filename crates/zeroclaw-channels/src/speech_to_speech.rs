@@ -16,29 +16,38 @@ use async_trait::async_trait;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "gemini-live-api")]
 mod gemini_owned;
-#[cfg(feature = "gpt-live-rtc")]
+#[cfg(feature = "gpt-live-api")]
 pub mod gpt_live_rtc;
 pub mod media;
 pub mod owned_provider;
-#[cfg(feature = "gpt-live-rtc")]
+#[cfg(feature = "gpt-live-api")]
 mod voice_wire_json;
+#[cfg(feature = "gemini-live-api")]
 use gemini_owned::GeminiOwnedSession;
 use owned_provider::{
     CaptureWriteOutcome, OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession, OwnedVoiceTerminal,
 };
 
+#[cfg(feature = "gemini-live-api")]
 const GEMINI_PROXY_SERVICE: &str = "model_provider.gemini";
+#[cfg(feature = "gemini-live-api")]
 const GEMINI_ENDPOINT: &str = "wss://generativelanguage.googleapis.com/";
 
 use zeroclaw_api::channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage};
 use zeroclaw_config::paths::{normalize_lexical, resolve_under};
+#[cfg(feature = "gemini-live-api")]
 use zeroclaw_config::providers::{SpeechToSpeechProviderEntry, SpeechToSpeechProviderRef};
-use zeroclaw_config::schema::{Config, ModelKind, SpeechToSpeechConfig};
+use zeroclaw_config::schema::SpeechToSpeechConfig;
+#[cfg(feature = "gemini-live-api")]
+use zeroclaw_config::schema::{Config, ModelKind};
+#[cfg(feature = "gemini-live-api")]
 use zeroclaw_gemini_live::session::{
     ClientConfig, ClientTextSender, ControlOutcome, ControlReceipt, Event, Expiry, Session,
     SessionError,
 };
+#[cfg(feature = "gemini-live-api")]
 use zeroclaw_gemini_live::types::{FunctionDecl, Model, SetupConfig};
 
 /// Build the Gemini Live `SetupConfig` for a broker session.
@@ -53,6 +62,7 @@ use zeroclaw_gemini_live::types::{FunctionDecl, Model, SetupConfig};
 /// agent-side tool directly. `persona` is the fully-assembled broker system
 /// prompt (scenario/persona text is the caller's responsibility, mirroring
 /// `SetupConfig::system_instruction`'s contract).
+#[cfg(feature = "gemini-live-api")]
 pub fn build_broker_setup(cfg: &SpeechToSpeechConfig, persona: &str) -> SetupConfig {
     let model = match cfg.model_kind {
         ModelKind::NativeAudio => Model::NativeAudio,
@@ -121,6 +131,7 @@ pub fn build_broker_setup(cfg: &SpeechToSpeechConfig, persona: &str) -> SetupCon
 /// The per-`model_kind` default voice used when `cfg.voice` is unset —
 /// spec §3: `Autonoe` for native-audio, a Kore-class voice for
 /// half-cascade.
+#[cfg(feature = "gemini-live-api")]
 fn default_voice(model_kind: ModelKind) -> &'static str {
     match model_kind {
         ModelKind::NativeAudio => "Autonoe",
@@ -133,6 +144,7 @@ fn default_voice(model_kind: ModelKind) -> &'static str {
 /// around `zeroclaw_gemini_live::wire::build_setup` — see
 /// `setup_exposes_only_consult_and_end_session` for the invariant this
 /// exists to prove.
+#[cfg(feature = "gemini-live-api")]
 pub fn broker_tool_names(setup: &SetupConfig) -> Vec<String> {
     let v = zeroclaw_gemini_live::wire::build_setup(setup);
     v["setup"]["tools"]
@@ -258,7 +270,7 @@ pub fn resolve_persona(cfg: &SpeechToSpeechConfig, workspace_dir: &Path) -> Resu
 /// Delivery of non-audio controls is settled per control, not guessed from a
 /// backlog: every `ClientText` and `ToolResponse` carries a receipt the
 /// transport driver resolves to written, discarded, or failed (see
-/// [`zeroclaw_gemini_live::ControlOutcome`]). `send()` reports that verdict to its
+/// `zeroclaw_gemini_live::ControlOutcome`). `send()` reports that verdict to its
 /// caller, so a reply the connection swallowed is a visible delivery failure
 /// rather than a success the agent never learns to doubt. Nothing is replayed
 /// blindly: exactly-once across a broken connection is not on offer, and an
@@ -284,12 +296,14 @@ struct MediaReceipt {
 
 #[derive(Clone)]
 enum ReplySender {
+    #[cfg(feature = "gemini-live-api")]
     LegacyGemini(ClientTextSender),
     Owned(OwnedReplySender),
 }
 
 #[derive(Clone)]
 enum OwnedReplySender {
+    #[cfg(feature = "gemini-live-api")]
     Gemini(ClientTextSender),
     External(Arc<dyn OwnedVoiceControl>),
 }
@@ -303,7 +317,9 @@ impl OwnedReplySender {
         generation: CancellationToken,
         turn: Option<CancellationToken>,
     ) -> Result<()> {
+        let _ = &generation;
         match self {
+            #[cfg(feature = "gemini-live-api")]
             Self::Gemini(sender) => {
                 gemini_owned::send_reply(sender, reply, deadline, generation, turn).await
             }
@@ -315,6 +331,7 @@ impl OwnedReplySender {
 /// An owned Gemini session needs no extra pump or command queue. Other
 /// providers supply their existing normalized event/control handles.
 enum OwnedProvider {
+    #[cfg(feature = "gemini-live-api")]
     Gemini(GeminiOwnedSession),
     External(OwnedVoiceSession),
 }
@@ -323,6 +340,7 @@ enum OwnedProvider {
 /// supervisor's select. Its queue admission can await under backpressure.
 enum OwnedProviderEvent {
     Voice(OwnedVoiceEvent),
+    #[cfg(feature = "gemini-live-api")]
     Acknowledge(String),
 }
 
@@ -338,12 +356,14 @@ impl OwnedProvider {
                 }
                 None => Ok(()),
             },
+            #[cfg(feature = "gemini-live-api")]
             Self::Gemini(_) => Ok(()),
         }
     }
 
     fn reply_sender(&self) -> OwnedReplySender {
         match self {
+            #[cfg(feature = "gemini-live-api")]
             Self::Gemini(session) => OwnedReplySender::Gemini(session.reply_sender()),
             Self::External(session) => OwnedReplySender::External(session.control.clone()),
         }
@@ -353,7 +373,9 @@ impl OwnedProvider {
         &mut self,
         broker: &SpeechToSpeechChannel,
     ) -> Result<Option<OwnedProviderEvent>> {
+        let _ = broker;
         match self {
+            #[cfg(feature = "gemini-live-api")]
             Self::Gemini(session) => session.next_event(broker).await,
             Self::External(session) => {
                 Ok(session.events.recv().await.map(OwnedProviderEvent::Voice))
@@ -367,28 +389,37 @@ impl OwnedProvider {
         deadline: std::time::Instant,
     ) -> Result<CaptureWriteOutcome> {
         match self {
+            #[cfg(feature = "gemini-live-api")]
             Self::Gemini(session) => session.send_capture(samples, deadline).await,
             Self::External(session) => session.control.send_capture(samples, deadline).await,
         }
     }
 
     async fn acknowledge_tool(&mut self, broker: &SpeechToSpeechChannel, id: &str) -> Result<()> {
+        let _ = (broker, id);
         match self {
+            #[cfg(feature = "gemini-live-api")]
             Self::Gemini(session) => session.acknowledge(broker, id).await,
             Self::External(_) => Ok(()),
         }
     }
 
     async fn acknowledge_end(&mut self, broker: &SpeechToSpeechChannel) -> Result<()> {
+        let _ = broker;
         match self {
+            #[cfg(feature = "gemini-live-api")]
             Self::Gemini(session) => session.acknowledge_end(broker).await,
             Self::External(_) => Ok(()),
         }
     }
 
     async fn finish(self, broker: &SpeechToSpeechChannel) {
-        if let Self::Gemini(session) = self {
-            session.finish(broker).await;
+        match self {
+            #[cfg(feature = "gemini-live-api")]
+            Self::Gemini(session) => session.finish(broker).await,
+            Self::External(_) => {
+                let _ = broker;
+            }
         }
     }
 }
@@ -405,6 +436,7 @@ struct ActiveSession {
     /// replayed — the call they answer belonged to the dead connection — but
     /// reported with the id so an operator can correlate a model turn that
     /// never got its answer.
+    #[cfg(feature = "gemini-live-api")]
     lost_tool_acks: Vec<String>,
 }
 
@@ -482,6 +514,7 @@ const MEDIA_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The driver's verdict on the oldest acknowledgement in flight. Pends forever
 /// when nothing is in flight, so it never wins a `select!` by default.
+#[cfg(feature = "gemini-live-api")]
 async fn oldest_ack(
     acks: &mut [(String, ControlReceipt)],
 ) -> std::result::Result<ControlOutcome, SessionError> {
@@ -504,8 +537,8 @@ pub struct SpeechToSpeechChannel {
     owned_agent: Option<String>,
     owned_listener: Mutex<Option<OwnedListener>>,
     /// The text-send handle for whichever session is currently live on this
-    /// alias, if any. Populated by [`Self::attach_session`] (called by
-    /// [`Self::run_session`] for the session it drives), consumed by
+    /// alias, if any. Populated by `Self::attach_session` (called by
+    /// `Self::run_session` for the session it drives), consumed by
     /// [`Channel::send`] to relay the agent's settled reply back in as a
     /// paraphrase turn.
     ///
@@ -521,7 +554,7 @@ pub struct SpeechToSpeechChannel {
     /// How long `run_session` waits for a new session event before treating
     /// the call as abandoned and closing it as an idle-timeout backstop.
     /// Defaults to [`DEFAULT_IDLE_TIMEOUT`]; overridden only by tests via
-    /// [`Self::with_idle_timeout`] so they can force the branch quickly.
+    /// `Self::with_idle_timeout` so they can force the branch quickly.
     idle_timeout: Duration,
 }
 
@@ -555,7 +588,7 @@ impl SpeechToSpeechChannel {
     /// idle-timeout close path quickly instead of waiting out the real
     /// [`DEFAULT_IDLE_TIMEOUT`]. Production always uses the default set in
     /// [`Self::new`].
-    #[cfg(test)]
+    #[cfg(all(test, feature = "gemini-live-api"))]
     fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
         self.idle_timeout = idle_timeout;
         self
@@ -578,8 +611,10 @@ impl SpeechToSpeechChannel {
 
     /// Reserve the alias for this exact call. The returned attachment owns
     /// its immutable identity and stop signal, including on task cancellation.
+    #[cfg(feature = "gemini-live-api")]
     fn attach_session(&self, session: &Session) -> Result<SessionAttachment<'_>> {
         self.reserve_session(
+            #[cfg(feature = "gemini-live-api")]
             Some(ReplySender::LegacyGemini(session.text_sender())),
             None,
             None,
@@ -609,6 +644,7 @@ impl SpeechToSpeechChannel {
             media_stop,
             listener_generation,
             media_receipt: None,
+            #[cfg(feature = "gemini-live-api")]
             lost_tool_acks: Vec::new(),
         });
         Ok(SessionAttachment {
@@ -667,7 +703,7 @@ impl SpeechToSpeechChannel {
     /// The identity of the call currently attached to this alias, if any.
     /// Messages carry it so history and reply routing follow the call rather
     /// than the alias.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "gemini-live-api"))]
     fn session_id(&self) -> Option<String> {
         self.session().as_ref().map(|s| s.id.clone())
     }
@@ -681,6 +717,7 @@ impl SpeechToSpeechChannel {
 
     /// Record a tool acknowledgement the driver never wrote, with the reason,
     /// so the loss is correlated to the model turn still waiting for it.
+    #[cfg(feature = "gemini-live-api")]
     fn note_lost_ack(&self, id: &str, reason: &str) {
         let session_id = {
             let mut guard = self.session();
@@ -710,6 +747,7 @@ impl SpeechToSpeechChannel {
     /// Not a loss: the frame may have reached the model, so it does not join
     /// `lost_tool_acks` and the call is not reported as leaving that turn
     /// unanswered — but it is not a delivery to assume either.
+    #[cfg(feature = "gemini-live-api")]
     fn note_unknown_ack(&self, id: &str) {
         ::zeroclaw_log::record!(
             WARN,
@@ -726,6 +764,7 @@ impl SpeechToSpeechChannel {
 
     /// Record the driver's verdict on one acknowledgement: a written one needs
     /// nothing more, anything else is a model turn left waiting.
+    #[cfg(feature = "gemini-live-api")]
     fn settle_ack(&self, id: &str, outcome: Result<ControlOutcome, SessionError>) {
         match outcome {
             Ok(ControlOutcome::Written) => {}
@@ -745,6 +784,7 @@ impl SpeechToSpeechChannel {
 
     /// Turn the driver's verdict on one reply into what [`Channel::send`]
     /// tells its caller.
+    #[cfg(feature = "gemini-live-api")]
     fn reply_verdict(&self, outcome: Result<ControlOutcome, SessionError>) -> Result<()> {
         match outcome {
             Ok(ControlOutcome::Written) => Ok(()),
@@ -788,6 +828,7 @@ impl SpeechToSpeechChannel {
     /// keep the rest for the next pass. Polling rather than awaiting is the
     /// point: the event loop must keep draining events even while the driver
     /// is reconnecting, or the two deadlock waiting on each other.
+    #[cfg(feature = "gemini-live-api")]
     fn settle_acks(&self, acks: &mut Vec<(String, ControlReceipt)>) {
         acks.retain_mut(|(id, receipt)| match receipt.try_outcome() {
             None => true,
@@ -798,6 +839,7 @@ impl SpeechToSpeechChannel {
         });
     }
 
+    #[cfg(feature = "gemini-live-api")]
     async fn drain_acks(&self, mut acks: Vec<(String, ControlReceipt)>) {
         let deadline = tokio::time::Instant::now() + CONTROL_ACK_TIMEOUT;
         while !acks.is_empty() {
@@ -819,6 +861,9 @@ impl SpeechToSpeechChannel {
     }
 
     fn report_ended(&self, ended: Option<ActiveSession>) {
+        #[cfg(not(feature = "gemini-live-api"))]
+        let _ = ended;
+        #[cfg(feature = "gemini-live-api")]
         if let Some(active) = ended
             && !active.lost_tool_acks.is_empty()
         {
@@ -839,7 +884,7 @@ impl SpeechToSpeechChannel {
     /// has no caller to return an error to, so production reports the losses
     /// in the teardown record (which reads the field directly) and tests
     /// assert on them through this accessor.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "gemini-live-api"))]
     fn lost_tool_acks(&self) -> Vec<String> {
         self.session()
             .as_ref()
@@ -861,10 +906,10 @@ impl SpeechToSpeechChannel {
     /// reject a reply addressed to a call that has already ended: the
     /// orchestrator echoes `reply_target` back as `SendMessage::recipient`.
     /// This is the single source of truth for that identity:
-    /// [`Self::consult_message`] and [`Self::history_key_for_transcript`]
+    /// [`Self::consult_message`] and `Self::history_key_for_transcript`
     /// both build through it, which is what guarantees a future transcript
     /// handler and the consult turn of the same call land in the same
-    /// conversation history (see [`Self::history_key_for_sender`]).
+    /// conversation history (see `Self::history_key_for_sender`).
     fn scoped_message(
         &self,
         session: Option<&str>,
@@ -918,10 +963,10 @@ impl SpeechToSpeechChannel {
     /// the shared-key contract PR1 establishes: whatever routes a message
     /// through `scoped_message` for this alias — the consult turn today, a
     /// transcript handler in a later PR — lands in this same history
-    /// bucket. See [`Self::history_key_for_transcript`] for the transcript
+    /// bucket. See `Self::history_key_for_transcript` for the transcript
     /// side of that guarantee, proven equal in
     /// `transcript_binds_to_consult_history_key`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "gemini-live-api"))]
     fn history_key_for_sender(&self) -> String {
         crate::orchestrator::conversation_history_key(&self.scoped_message(
             self.session_id().as_deref(),
@@ -932,14 +977,14 @@ impl SpeechToSpeechChannel {
 
     /// The conversation-history key a broker transcript for this alias
     /// would resolve to, computed the same way
-    /// [`Self::history_key_for_sender`] is: through
+    /// `Self::history_key_for_sender` is: through
     /// [`Self::scoped_message`]'s shared identity fields. PR1 scope: no
     /// transcript is actually routed into any history store yet (`Event::
     /// Transcript` handling and the store itself land with the audio-WS
     /// PR) — this exists only to prove the derived key is identical to the
     /// consult turn's, so that later wiring is pure plumbing, not a scoping
     /// decision.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "gemini-live-api"))]
     fn history_key_for_transcript(&self) -> String {
         crate::orchestrator::conversation_history_key(&self.scoped_message(
             self.session_id().as_deref(),
@@ -971,6 +1016,7 @@ impl SpeechToSpeechChannel {
     /// `recv_event` returning `None` once reconnects are exhausted) also
     /// ends the loop gracefully. On any break, the active-session handle is
     /// cleared so a stale `send()` cannot relay into a dead session.
+    #[cfg(feature = "gemini-live-api")]
     pub async fn run_session(
         &self,
         mut session: Session,
@@ -1097,6 +1143,7 @@ impl SpeechToSpeechChannel {
     /// and must authorize the current profile and media owner; the profile
     /// alone is not activation or permission. Standalone channel configuration
     /// remains separate. This connector does not support an applicable proxy.
+    #[cfg(feature = "gemini-live-api")]
     pub async fn run_registered_named_gemini(
         &self,
         media: media::AdmittedCallMedia,
@@ -1134,6 +1181,7 @@ impl SpeechToSpeechChannel {
     /// The named selection uses the same exact media reservation and session
     /// driver as the real direct connector; the transport is injectable for
     /// the registered-dispatcher integration test.
+    #[cfg(feature = "gemini-live-api")]
     pub(crate) async fn run_registered_named_gemini_with_connector<C, F>(
         &self,
         media: media::AdmittedCallMedia,
@@ -1203,6 +1251,7 @@ impl SpeechToSpeechChannel {
     /// listener. The connector is invoked only after the listener and call
     /// generation are reserved, and must return a single-connection Session.
     /// Provider selection and authorization belong to the trusted transport.
+    #[cfg(feature = "gemini-live-api")]
     pub async fn run_registered_media_session<C, F>(
         &self,
         media: media::AdmittedCallMedia,
@@ -1340,6 +1389,7 @@ impl SpeechToSpeechChannel {
                     event = provider.next_event(self) => {
                         idle = tokio::time::Instant::now() + self.idle_timeout;
                         let event = match event? {
+                            #[cfg(feature = "gemini-live-api")]
                             Some(OwnedProviderEvent::Acknowledge(id)) => {
                                 tokio::select! {
                                     biased;
@@ -1585,6 +1635,7 @@ impl SpeechToSpeechChannel {
                 }
                 anyhow::bail!("invalid media delegation state")
             }
+            #[cfg(feature = "gemini-live-api")]
             Some((ReplySender::LegacyGemini(sender), _, None, _)) => {
                 // Keep one budget for queue admission and the connection
                 // driver's verdict, including while it reconnects.
@@ -1640,6 +1691,7 @@ impl SpeechToSpeechChannel {
                     },
                 }
             }
+            #[cfg(feature = "gemini-live-api")]
             Some((ReplySender::LegacyGemini(_), _, Some(stop), _)) => {
                 stop.cancel();
                 anyhow::bail!("invalid media delegation state")
@@ -1815,7 +1867,7 @@ impl Channel for SpeechToSpeechChannel {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gemini-live-api"))]
 mod tests {
     // Tests spawn detached driver tasks directly and do not need the
     // attribution-span propagation `zeroclaw_spawn::spawn!` provides in

@@ -17572,7 +17572,7 @@ fn collect_configured_channels_with_authority(
             feature = "channel-sendblue",
             feature = "channel-signal",
             feature = "channel-slack",
-            feature = "channel-speech-to-speech",
+            feature = "gemini-live-api",
             feature = "channel-telegram",
             feature = "channel-twitter",
             feature = "channel-voice-call",
@@ -19313,7 +19313,7 @@ fn collect_configured_channels_with_authority(
         );
     }
 
-    #[cfg(feature = "channel-speech-to-speech")]
+    #[cfg(feature = "gemini-live-api")]
     for (alias, s2s) in &config.channels.speech_to_speech {
         if !active_channel_aliases.contains(&format!("speech_to_speech.{alias}")) {
             continue;
@@ -19330,7 +19330,7 @@ fn collect_configured_channels_with_authority(
         });
     }
 
-    #[cfg(not(feature = "channel-speech-to-speech"))]
+    #[cfg(not(feature = "gemini-live-api"))]
     if !config.channels.speech_to_speech.is_empty() {
         ::zeroclaw_log::record!(
             WARN,
@@ -24505,10 +24505,12 @@ fixture output",
     mod debounce_batches;
     mod history_breadcrumb;
     mod max_iteration_history;
-    #[cfg(feature = "channel-speech-to-speech")]
+    #[cfg(feature = "gemini-live-api")]
     mod owned_gemini_integration;
-    #[cfg(feature = "gpt-live-rtc")]
+    #[cfg(feature = "gpt-live-api")]
     mod owned_gpt_api_integration;
+    #[cfg(feature = "speech-to-speech-core")]
+    mod owned_voice_integration;
     mod turn_delegate_cancellation;
 
     #[test]
@@ -27605,7 +27607,7 @@ temperature = 0.3
         assert!(!prompt.contains("addressable handle on this channel"));
     }
 
-    #[cfg(feature = "channel-speech-to-speech")]
+    #[cfg(feature = "gemini-live-api")]
     #[test]
     fn speech_route_requires_exact_registered_speech_alias() {
         let gemini: Arc<dyn Channel> = Arc::new(
@@ -27635,7 +27637,7 @@ temperature = 0.3
         }
     }
 
-    #[cfg(feature = "channel-speech-to-speech")]
+    #[cfg(feature = "gemini-live-api")]
     #[tokio::test]
     async fn speech_route_unknown_alias_does_not_dispatch_to_configured_owner() {
         let gemini: Arc<dyn Channel> = Arc::new(
@@ -62879,7 +62881,7 @@ This is an example JSON object for profile settings."#;
         );
     }
 
-    #[cfg(feature = "channel-speech-to-speech")]
+    #[cfg(feature = "gemini-live-api")]
     #[test]
     fn build_channel_map_includes_enabled_speech_to_speech() {
         let mut config = Config::default();

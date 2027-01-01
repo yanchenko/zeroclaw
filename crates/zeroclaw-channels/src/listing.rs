@@ -3,6 +3,17 @@
 use zeroclaw_config::schema::ChannelsConfig;
 use zeroclaw_config::traits::ChannelInfo;
 
+/// Named speech-to-speech modes available in this binary. Configuration for
+/// omitted modes remains serializable, but is not an available connector.
+pub fn compiled_speech_provider_modes() -> &'static [&'static str] {
+    &[
+        #[cfg(feature = "gemini-live-api")]
+        "gemini_live",
+        #[cfg(feature = "gpt-live-api")]
+        "gpt_live",
+    ]
+}
+
 struct ChannelCompileSpec {
     /// Display name from `ChannelsConfig::channels()`, when the channel lives
     /// in the schema channel inventory. ACP is configured under `[acp]`, so it
@@ -186,7 +197,7 @@ const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
     ChannelCompileSpec {
         schema_name: Some("Speech-to-Speech"),
         type_keys: &["speech_to_speech", "speech-to-speech"],
-        compiled: cfg!(feature = "channel-speech-to-speech"),
+        compiled: cfg!(feature = "gemini-live-api"),
     },
     ChannelCompileSpec {
         schema_name: Some("MQTT"),
@@ -476,5 +487,21 @@ mod tests {
                 "schema channel type `{channel_type}` is missing from CHANNEL_COMPILE_SPECS"
             );
         }
+    }
+}
+
+
+#[cfg(test)]
+mod speech_provider_mode_tests {
+    #[test]
+    fn availability_matches_own_build_features() {
+        assert_eq!(
+            super::compiled_speech_provider_modes().contains(&"gemini_live"),
+            cfg!(feature = "gemini-live-api"),
+        );
+        assert_eq!(
+            super::compiled_speech_provider_modes().contains(&"gpt_live"),
+            cfg!(feature = "gpt-live-api"),
+        );
     }
 }
