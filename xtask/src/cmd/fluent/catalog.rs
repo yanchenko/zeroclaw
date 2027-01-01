@@ -57,6 +57,90 @@ fn line_for_offset(src: &str, offset: usize) -> usize {
     src[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1
 }
 
+/// Decode the static subset used by the dashboard's synchronous string lookup.
+/// Variables, selectors, references and attributes need a different runtime
+/// API; never silently flatten them or expose syntax as UI text.
+pub fn web_entries(src: &str) -> anyhow::Result<Vec<(String, String)>> {
+    let resource = parser::parse(src)
+        .map_err(|(_, errors)| anyhow::anyhow!("invalid web Fluent catalog: {errors:?}"))?;
+    let mut result = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in resource.body {
+        let message = match entry {
+            ast::Entry::Message(message) => message,
+            ast::Entry::Comment(_) | ast::Entry::GroupComment(_) | ast::Entry::ResourceComment(_) => {
+                continue;
+            }
+            _ => anyhow::bail!("unsupported web Fluent entry"),
+        };
+        let id = message.id.name;
+        anyhow::ensure!(
+            id.strip_prefix("web-").is_some_and(|key| {
+                key.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && key.bytes().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_'))
+            }),
+            "invalid web Fluent message ID {id}"
+        );
+        anyhow::ensure!(seen.insert(id), "duplicate web Fluent message ID {id}");
+        anyhow::ensure!(
+            message.attributes.is_empty(),
+            "web Fluent attributes unsupported: {id}"
+        );
+        let pattern = message
+            .value
+            .ok_or_else(|| anyhow::anyhow!("missing web Fluent value: {id}"))?;
+        let mut value = String::new();
+        for element in pattern.elements {
+            match element {
+                ast::PatternElement::TextElement { value: text } => value.push_str(text),
+                ast::PatternElement::Placeable {
+                    expression:
+                        ast::Expression::Inline(ast::InlineExpression::StringLiteral { value: literal }),
+                } => fluent_syntax::unicode::unescape_unicode(&mut value, literal)?,
+                _ => anyhow::bail!("unsupported web Fluent expression: {id}"),
+            }
+        }
+        anyhow::ensure!(!value.trim().is_empty(), "empty web Fluent value: {id}");
+        result.push((id.to_owned(), value));
+    }
+    anyhow::ensure!(!result.is_empty(), "empty web Fluent catalog");
+    Ok(result)
+}
+
+/// Build literal FTL values, escaping syntax and significant whitespace.
+/// Validate through the same parser to avoid emitting an invalid catalog.
+pub fn encode_web_entries(entries: &[(String, String)]) -> anyhow::Result<String> {
+    use std::fmt::Write as _;
+    let mut result = String::new();
+    for (key, value) in entries {
+        write!(result, "{key} = ")?;
+        if value.trim() == value
+            && !value.contains(['{', '}', '\n', '\r'])
+            && !value.starts_with(['.', '[', '*'])
+        {
+            writeln!(result, "{value}")?;
+        } else {
+            result.push_str("{ \"");
+            for ch in value.chars() {
+                match ch {
+                    '\\' | '"' => {
+                        result.push('\\');
+                        result.push(ch);
+                    }
+                    ch if ch.is_control() => write!(result, "\\u{:04X}", ch as u32)?,
+                    ch => result.push(ch),
+                }
+            }
+            result.push_str("\" }\n");
+        }
+    }
+    anyhow::ensure!(
+        web_entries(&result)?.as_slice() == entries,
+        "web Fluent encoding changed literal content"
+    );
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
