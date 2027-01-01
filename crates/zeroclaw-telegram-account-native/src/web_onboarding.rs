@@ -1793,6 +1793,47 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn login_only_requires_prepared_credentials_and_access_requires_authenticated_setup() {
+        let (_dir, cfg) = fixture();
+        let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+        let controller = WebAccountController::default();
+        let preview = controller.preview(&cfg, "private", None).unwrap();
+        assert!(
+            controller
+                .begin_authentication(
+                    &live.handle(),
+                    AuthenticateEnrollment {
+                        alias: "private".into(),
+                        agent: "agent".into(),
+                        operator: "shared-operator".into(),
+                        trusted_library_digest: preview.native_digest,
+                        login_method: LoginMethod::Qr,
+                    }
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            controller
+                .select_access(&live.handle(), "shared-operator", "missing-setup", "42")
+                .await
+                .is_err()
+        );
+        assert!(!controller.0.lock().await.native_claimed);
+        let status = controller.status(&live.handle(), "shared-operator").await;
+        assert!(
+            status.authenticated_self_id.is_none()
+                && status.candidate.is_none()
+                && !status.chat_allowed
+        );
+        assert!(
+            cfg.telegram_account_bound_peer("private")
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn preview_uses_only_existing_explicit_enabled_account_route() {
         let (_dir, cfg) = fixture();
