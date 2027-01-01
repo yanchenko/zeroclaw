@@ -63,6 +63,37 @@ impl StickerSelection {
     pub fn emoji(&self) -> &str {
         &self.emoji
     }
+
+    pub fn matches_named_pack(&self, name: &str) -> bool {
+        self.pack.eq_ignore_ascii_case(name)
+    }
+
+    /// Select exactly one eligible sticker with the requested emoji. The
+    /// adapter supplies an emoji only for candidates with valid platform
+    /// metadata, regular type and no premium requirement.
+    pub fn select_unique_eligible<T>(
+        &self,
+        candidates: impl Iterator<Item = T>,
+        eligible_emoji: impl Fn(&T) -> Option<&str>,
+    ) -> Result<T, NamedStickerMatchError> {
+        let mut candidates =
+            candidates.filter(|candidate| eligible_emoji(candidate) == Some(self.emoji()));
+        let selected = candidates
+            .next()
+            .ok_or(NamedStickerMatchError::Unavailable)?;
+        if candidates.next().is_some() {
+            return Err(NamedStickerMatchError::Ambiguous);
+        }
+        Ok(selected)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NamedStickerMatchError {
+    #[error("Telegram sticker emoji unavailable in this set")]
+    Unavailable,
+    #[error("Telegram sticker emoji is ambiguous in this set")]
+    Ambiguous,
 }
 
 /// Trusted, turn-owned current policy fence carried to the irreversible native

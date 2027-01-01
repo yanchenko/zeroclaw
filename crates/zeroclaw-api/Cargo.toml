@@ -29,6 +29,7 @@ uuid = { version = "1.22", default-features = false, features = ["serde"] }
 [features]
 default = ["schema-export"]
 schema-export = ["dep:schemars"]
+test-util = []
 
 [dev-dependencies]
 parking_lot = "0.12"
