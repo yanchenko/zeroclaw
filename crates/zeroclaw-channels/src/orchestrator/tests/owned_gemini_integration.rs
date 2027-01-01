@@ -1,6 +1,6 @@
 //! Real dispatcher and Gemini fake wire transport; no network.
-use super::*;
 use super::owned_voice_integration::RevokedConsultProvider;
+use super::*;
 use crate::speech_to_speech::{SpeechToSpeechChannel, media::admitted_call_media};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;

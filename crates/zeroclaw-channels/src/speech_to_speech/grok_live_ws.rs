@@ -609,6 +609,8 @@ impl GrokControl {
         match self.send_capture(samples, deadline).await? {
             CaptureWriteOutcome::Written => Ok(()),
             CaptureWriteOutcome::DroppedBeforeWrite => Err(GrokFault::Timeout),
+            // Grok returns only a physical write or a proved drop.
+            CaptureWriteOutcome::QueuedGuarded => Err(GrokFault::Protocol),
         }
     }
     /// Success is local WebSocket write completion, not provider ACK.
