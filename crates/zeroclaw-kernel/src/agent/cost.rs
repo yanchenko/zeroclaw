@@ -736,6 +736,13 @@ pub fn check_tool_loop_budget() -> Option<BudgetCheck> {
         })
 }
 
+/// The exact credential and current admission for a protected background
+/// auxiliary request. Ordinary explicit/manual requests supply no authority.
+pub struct ProtectedAuxiliaryCall<'a> {
+    pub codex_account: Option<&'a zeroclaw_providers::auth::ExactCodexAccount>,
+    pub current: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
 /// One explicitly selected, model-only auxiliary request. Reuse the normal
 /// budget and physical-attempt settlement without creating an agent turn,
 /// history, context-window fill, tools, or a resilient fallback route.
@@ -746,10 +753,11 @@ pub async fn accounted_auxiliary_chat(
     provider_ref: &str,
     model: &str,
     messages: &[zeroclaw_api::model_provider::ChatMessage],
+    authority: Option<ProtectedAuxiliaryCall<'_>>,
 ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
     use zeroclaw_api::model_provider::{ChatRequest, GenerationAttemptBudget, ToolRoundPolicy};
     use zeroclaw_providers::dispatch::{AccountedChatScope, with_exact_dispatch_route};
-    use zeroclaw_providers::{ProviderDispatch, create_model_provider_from_ref_with_model};
+    use zeroclaw_providers::{ProviderDispatch, create_model_provider_from_ref_with_model_pinned};
 
     let entry = config
         .providers
@@ -772,7 +780,13 @@ pub async fn accounted_auxiliary_chat(
             None,
             TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(context), async {
                 crate::agent::turn::provider_call::enforce_tool_loop_budget()?;
-                let selected = create_model_provider_from_ref_with_model(config, provider_ref)?;
+                let selected = create_model_provider_from_ref_with_model_pinned(
+                    config,
+                    provider_ref,
+                    authority
+                        .as_ref()
+                        .and_then(|authority| authority.codex_account),
+                )?;
                 anyhow::ensure!(
                     selected.model.as_deref() == Some(model),
                     "auxiliary model changed"
@@ -780,7 +794,10 @@ pub async fn accounted_auxiliary_chat(
                 let dispatch = ProviderDispatch::from_ref(selected.provider.as_ref());
                 let scope = AccountedChatScope::new();
                 let mut unsettled = SettleIfDropped::new(&scope);
-                let budget = GenerationAttemptBudget::new(1);
+                let budget = match authority {
+                    Some(authority) => GenerationAttemptBudget::guarded(1, authority.current),
+                    None => GenerationAttemptBudget::new(1),
+                };
                 let result = scope
                     .scope(with_exact_dispatch_route(
                         provider_ref.to_owned(),
@@ -868,7 +885,8 @@ mod tests {
                 Some(tracker.clone()),
                 "openai.summary",
                 "fixture-model",
-                &messages
+                &messages,
+                None,
             )
             .await
             .is_err()
@@ -889,7 +907,8 @@ mod tests {
                 Some(tracker.clone()),
                 "openai.missing",
                 "fixture-model",
-                &messages
+                &messages,
+                None,
             )
             .await
             .is_err()
@@ -901,7 +920,8 @@ mod tests {
                 Some(tracker.clone()),
                 "openai.summary",
                 "other-model",
-                &messages
+                &messages,
+                None,
             )
             .await
             .is_err()
@@ -913,6 +933,7 @@ mod tests {
             "openai.summary",
             "fixture-model",
             &messages,
+            None,
         )
         .await
         .unwrap();
@@ -928,7 +949,8 @@ mod tests {
                 Some(tracker),
                 "openai.summary",
                 "fixture-model",
-                &messages
+                &messages,
+                None,
             )
             .await
             .is_err()
@@ -960,7 +982,8 @@ mod tests {
                 Some(tracker),
                 "openai.summary",
                 "fixture-model",
-                &messages
+                &messages,
+                None,
             )
             .await
             .is_err()

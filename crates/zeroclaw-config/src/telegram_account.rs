@@ -51,6 +51,9 @@ pub fn clear_grant_marker(root: &Path) -> Result<()> {
 pub fn clear_voice_grant_marker(root: &Path) -> Result<()> {
     clear_named_grant_marker(root, "voice-grant")
 }
+pub fn clear_summary_grant_marker(root: &Path) -> Result<()> {
+    clear_named_grant_marker(root, "summary-grant")
+}
 fn clear_named_grant_marker(root: &Path, name: &str) -> Result<()> {
     let root = private_dir(root, false)?;
     match fs::remove_file(root.join(name)) {

@@ -447,6 +447,11 @@ impl GrokContract {
         let call = self.call.take()?;
         self.response = None;
         if call.end {
+            // output_sent, completed and physical playback drain were all
+            // checked above for the exact typed end_session.
+            if let Some(transcript) = &self.transcript {
+                transcript.mark_graceful_end();
+            }
             self.close();
             return None;
         }
@@ -784,6 +789,15 @@ mod tests {
         assert!(s.microphone(&vec![0; MIC_BYTES]).is_err());
         let mut s = GrokContract::new(1);
         ready(&mut s);
+        let slot = super::super::voice_transcript::TranscriptSlot::new(
+            tokio_util::sync::CancellationToken::new(),
+        );
+        slot.set_enabled(true);
+        let capture = slot
+            .permit(tokio_util::sync::CancellationToken::new())
+            .unwrap();
+        capture.begin("fixture-end");
+        s.attach_transcript(Some(capture.clone()));
         response(&mut s, "r", "start");
         assert_eq!(
             receive(&mut s, tool("r", "end", "f", "end_session", "{}")).unwrap(),
@@ -795,8 +809,10 @@ mod tests {
         assert_eq!(output["item"]["call_id"], "end");
         s.output_sent(1, "end").unwrap();
         done(&mut s, "r");
+        assert!(!capture.graceful_end_observed());
         s.playback_drained(1, "r").unwrap();
         assert!(s.continuation().is_none());
+        assert!(capture.graceful_end_observed());
         assert!(s.microphone(&vec![0; MIC_BYTES]).is_err());
     }
 

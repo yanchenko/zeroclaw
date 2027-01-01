@@ -1266,7 +1266,11 @@ impl SpeechToSpeechChannel {
                                         result = tokio::time::timeout(CONTROL_ACK_TIMEOUT, receipt.wait()) => result,
                                     };
                                     match settled {
-                                        Ok(Ok(ControlOutcome::Written)) => {},
+                                        Ok(Ok(ControlOutcome::Written)) => {
+                                            if let Some(transcript) = &attachment.transcript {
+                                                transcript.mark_graceful_end();
+                                            }
+                                        },
                                         Ok(outcome) => self.settle_ack(&id, outcome),
                                         Err(_) => match receipt.expire() {
                                             Expiry::Decided(outcome) => self.settle_ack(&id, Ok(outcome)),
@@ -2135,6 +2139,48 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!ch.inbound_authority_current(&message).await.unwrap());
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn owned_gemini_intentional_end_marks_only_acknowledged_provider_close() {
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"end_session","id":"end-recap","args":{}}]}}"#.to_vec());
+        let sent = fake.sent.clone();
+        let owner = CancellationToken::new();
+        let slot = voice_transcript::TranscriptSlot::new(owner.clone());
+        slot.set_enabled(true);
+        let capture = slot.permit(owner.clone()).unwrap();
+        let (_endpoint, mut media) = media::admitted_call_media("desk", &owner).unwrap();
+        media.transcript = Some(capture.clone());
+        let channel = Arc::new(SpeechToSpeechChannel::new_owned("desk", "owner").unwrap());
+        let (tx, _rx) = mpsc::channel(1);
+        let listener = {
+            let channel = channel.clone();
+            tokio::spawn(async move { channel.listen(tx).await })
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !channel.registered_media_ready() {
+                tokio::task::yield_now().await;
+            }
+            channel
+                .run_registered_media_session(media, || {
+                    Session::connect_once_with_transport(client_config(&cfg()), fake)
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(
+            sent.lock()
+                .unwrap()
+                .iter()
+                .any(|wire| wire.contains("end-recap"))
+        );
+        assert!(capture.graceful_end_observed());
         listener.abort();
         assert!(listener.await.unwrap_err().is_cancelled());
     }

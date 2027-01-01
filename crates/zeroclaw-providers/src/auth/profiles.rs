@@ -233,6 +233,7 @@ pub(crate) enum OAuthAccessSnapshot {
     MissingAccessToken,
     ExternalReference,
     Access {
+        profile_id: String,
         account_id: Option<String>,
         tokens: Box<TokenSet>,
     },
@@ -312,6 +313,7 @@ impl AuthProfilesStore {
         let expires_at = parse_optional_datetime(p.expires_at.as_deref())
             .map_err(|_| anyhow::Error::msg("invalid expiry on the selected profile"))?;
         Ok(Some(OAuthAccessSnapshot::Access {
+            profile_id,
             account_id: p.account_id.clone(),
             tokens: Box::new(TokenSet {
                 access_token,

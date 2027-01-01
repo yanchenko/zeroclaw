@@ -16,7 +16,7 @@ native-projection = [
 ]
 web-onboarding = ["native-projection", "dep:qrcode", "dep:sha2", "dep:getrandom", "dep:zeroclaw-spawn"]
 # Explicit local ABI3 shim; never enabled in a default binary.
-native-calls = ["native-projection", "dep:tgcalls-native", "tgcalls-native/native", "zeroclaw-channels/channel-speech-to-speech", "dep:zeroclaw-gemini-live"]
+native-calls = ["native-projection", "dep:tgcalls-native", "tgcalls-native/native", "zeroclaw-channels/channel-speech-to-speech", "dep:zeroclaw-gemini-live", "dep:zeroclaw-providers"]
 grok-subscription-ws = ["native-calls", "zeroclaw-channels/grok-subscription-ws", "dep:zeroclaw-providers"]
 gpt-subscription-rtc = ["native-calls", "zeroclaw-channels/gpt-subscription-rtc", "dep:zeroclaw-providers"]
 

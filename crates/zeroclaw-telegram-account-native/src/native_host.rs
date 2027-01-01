@@ -101,6 +101,19 @@ impl NativeHostControl {
         channel.revoke_native_voice_consent().await
     }
     #[cfg(feature = "native-calls")]
+    pub async fn set_auto_summary(
+        &self,
+        route: Option<zeroclaw_channels::speech_to_speech::voice_transcript::AutoSummaryRoute>,
+    ) -> Result<()> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.set_auto_summary(route).await
+    }
+
+    #[cfg(feature = "native-calls")]
     pub async fn set_voice_transcript_enabled(&self, enabled: bool) -> Result<()> {
         let channel = self
             .channel

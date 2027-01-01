@@ -27,6 +27,95 @@ const ANTHROPIC_PROVIDER: &str = "anthropic";
 const GEMINI_PROVIDER: &str = "gemini";
 const XAI_PROVIDER: &str = "xai";
 const DEFAULT_PROFILE_NAME: &str = "default";
+/// Nonsecret identity of the selected local Codex account. It is stable
+/// across replacement access tokens for the same account.
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ExactCodexAccount {
+    pub profile_id: String,
+    pub account_digest: [u8; 32],
+}
+
+pub(crate) fn is_codex_auxiliary(config: &Config, reference: &str) -> bool {
+    let Some((family, _)) = reference.split_once('.') else {
+        return false;
+    };
+    config
+        .providers
+        .models
+        .find_exact_auxiliary_model(reference)
+        .is_some_and(|entry| {
+            let kind = entry
+                .kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+                .unwrap_or(family);
+            matches!(kind, "openai-codex" | "openai_codex" | "codex")
+                || (family == "openai" && kind == family && entry.requires_openai_auth)
+        })
+}
+
+/// Resolve only model routes whose credentials are explicit and stable for
+/// protected background requests. Codex uses the same local account proof
+/// as native voice and never refreshes or falls back to another credential.
+pub async fn exact_auxiliary_account(
+    config: &Config,
+    reference: &str,
+) -> Result<(Option<ExactCodexAccount>, bool)> {
+    let entry = config
+        .providers
+        .models
+        .find_exact_auxiliary_model(reference)
+        .ok_or_else(|| anyhow::Error::msg("Exact Summary Provider unavailable"))?;
+    let (family, alias) = reference
+        .split_once('.')
+        .ok_or_else(|| anyhow::Error::msg("Exact Summary Provider unavailable"))?;
+    let kind = entry
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or(family);
+    if is_codex_auxiliary(config, reference) {
+        let options = crate::provider_runtime_options_for_alias(config, family, alias);
+        anyhow::ensure!(
+            entry.extra_headers.is_empty()
+                && crate::openai_codex::resolve_responses_url(&options)
+                    .is_ok_and(|url| crate::openai_codex::is_default_responses_url(&url)),
+            "Exact Codex summary requires the official endpoint and headers"
+        );
+        let (profile_id, account, tokens) =
+            gpt_subscription_voice::verified_access(&AuthService::from_config(config), None, false)
+                .await?;
+        let ready = gpt_subscription_voice::access_fresh(&tokens);
+        return Ok((
+            Some(ExactCodexAccount {
+                profile_id,
+                account_digest: gpt_subscription_voice::account_digest(&account),
+            }),
+            ready,
+        ));
+    }
+    // These base-configuration factories are the exact direct-key routes.
+    // OAuth-managed Gemini/Qwen and arbitrary external credential resolvers
+    // need their own exact account proof before background recap is allowed.
+    let direct_key = family == kind
+        && matches!(
+            kind,
+            "openai" | "openrouter" | "deepseek" | "xai" | "custom"
+        )
+        && entry
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty());
+    let local = family == kind && matches!(kind, "ollama" | "llamacpp");
+    anyhow::ensure!(
+        direct_key || local,
+        "Summary Provider has no exact protected credential route"
+    );
+    Ok((None, true))
+}
+
 const OPENAI_REFRESH_SKEW_SECS: u64 = 90;
 const OPENAI_REFRESH_FAILURE_BACKOFF_SECS: u64 = 10;
 const OAUTH_REFRESH_MAX_ATTEMPTS: std::num::NonZeroUsize =

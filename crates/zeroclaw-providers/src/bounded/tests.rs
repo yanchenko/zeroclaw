@@ -198,6 +198,46 @@ fn leaf(marker: &str) -> Box<dyn ModelProvider> {
 }
 
 #[tokio::test]
+async fn protected_generation_rechecks_authority_after_http_request_preparation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fixture = server(vec![Reply::json(200, "{}")]).await;
+    let client = super::client(reqwest::Client::builder(), None).unwrap();
+    let current = Arc::new(AtomicBool::new(true));
+    let proof = current.clone();
+    let budget =
+        GenerationAttemptBudget::guarded(1, Arc::new(move || proof.load(Ordering::Acquire)));
+    let prepared = client
+        .post(&fixture.url)
+        .json(&serde_json::json!({"fixture":"request"}));
+    assert!(budget.ensure_available().is_ok());
+    current.store(false, Ordering::Release);
+    let error = super::send(prepared, Some(&budget), None)
+        .await
+        .unwrap_err();
+    assert!(error.is::<GenerationAttemptBudgetExhausted>());
+    assert!(fixture.requests.lock().is_empty());
+    current.store(true, Ordering::Release);
+    assert!(
+        super::send(client.post(&fixture.url), Some(&budget), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        fixture.requests.lock().is_empty(),
+        "retired request cannot regain authority"
+    );
+    let regular = GenerationAttemptBudget::new(1);
+    assert!(
+        super::send(client.post(&fixture.url), Some(&regular), None)
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(fixture.requests.lock().len(), 1);
+}
+
+#[tokio::test]
 async fn retries_share_budget_and_do_not_reach_a_third_candidate_or_backoff() {
     let server = server(vec![
         Reply::json(500, "first failure"),
