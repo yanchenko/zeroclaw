@@ -60,6 +60,9 @@ No synthetic capability declaration substitutes for real ingress or adapter test
 
 ## Voice-provider implementation map
 
+**Build boundary (target).** Telegram Account text support compiles without tgcalls or speech-to-speech providers. A separate opt-in native-call feature enables Telegram audio transport and the shared broker, not a specific provider. Calls require an explicitly selected, compiled provider mode. Verify text-only and call-enabled builds independently; see the [voice-provider RFC](./VOICE-PROVIDER-RFC-DRAFT.md) for provider selection.
+
+
 Historical voice source slices: GPT Live subscription transport [#37](https://github.com/yanchenko/zeroclaw/pull/37) → shared-broker driver [#38](https://github.com/yanchenko/zeroclaw/pull/38); OpenAI API-key voice [#88](https://github.com/yanchenko/zeroclaw/pull/88); text during GPT Live calls [#72](https://github.com/yanchenko/zeroclaw/pull/72). Shared broker/config foundation [#36](https://github.com/yanchenko/zeroclaw/pull/36), [#41](https://github.com/yanchenko/zeroclaw/pull/41), and Telegram native-provider binding [#48](https://github.com/yanchenko/zeroclaw/pull/48), [#78](https://github.com/yanchenko/zeroclaw/pull/78). The provider-first restack, including Drafts [#110](https://github.com/yanchenko/zeroclaw/pull/110) and [#111](https://github.com/yanchenko/zeroclaw/pull/111), is tracked in the [voice roadmap](./VOICE-PROVIDER-ROADMAP.md) and [RFC](./VOICE-PROVIDER-RFC-DRAFT.md). These are separate from the approved text-channel parity slice and not a tested integrated branch.
 
 ## Exact-head verification ledger
