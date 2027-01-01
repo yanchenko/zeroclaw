@@ -238,7 +238,9 @@ fn fill_web_ftl_file(
             let (_, original) = chunk
                 .iter()
                 .find(|(requested, _)| requested == key)
-                .ok_or_else(|| anyhow::anyhow!("unexpected web translation key {key}"))?;
+                .ok_or_else(|| {
+                    anyhow::Error::msg(format!("unexpected web translation key {key}"))
+                })?;
             validate_web_translation(original, value)?;
         }
         let encoded = if force {

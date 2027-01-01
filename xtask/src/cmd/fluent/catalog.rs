@@ -61,8 +61,9 @@ fn line_for_offset(src: &str, offset: usize) -> usize {
 /// Variables, selectors, references and attributes need a different runtime
 /// API; never silently flatten them or expose syntax as UI text.
 pub fn web_entries(src: &str) -> anyhow::Result<Vec<(String, String)>> {
-    let resource = parser::parse(src)
-        .map_err(|(_, errors)| anyhow::anyhow!("invalid web Fluent catalog: {errors:?}"))?;
+    let resource = parser::parse(src).map_err(|(_, errors)| {
+        anyhow::Error::msg(format!("invalid web Fluent catalog: {errors:?}"))
+    })?;
     let mut result = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for entry in resource.body {
@@ -95,7 +96,7 @@ pub fn web_entries(src: &str) -> anyhow::Result<Vec<(String, String)>> {
         );
         let pattern = message
             .value
-            .ok_or_else(|| anyhow::anyhow!("missing web Fluent value: {id}"))?;
+            .ok_or_else(|| anyhow::Error::msg(format!("missing web Fluent value: {id}")))?;
         let mut value = String::new();
         for element in pattern.elements {
             match element {
