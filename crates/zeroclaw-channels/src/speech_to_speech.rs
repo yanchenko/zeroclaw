@@ -1085,7 +1085,7 @@ mod tests {
         // in which the reply is enqueued. It announces when the driver is
         // inside it, because before that the driver is still in its backoff
         // sleep, where a queued control is discarded by design.
-        let (session, second_sent, release_tx, entered_rx) = gated_reconnect_session().await;
+        let (session, second_sent, release_tx, entered_rx) = gated_reconnect_session(None).await;
         let ch = Arc::new(SpeechToSpeechChannel::new("desk".to_string()));
         let (tx, _rx) = mpsc::channel(8);
         let (driver, target) = drive(&ch, session, tx).await;
@@ -1133,7 +1133,9 @@ mod tests {
     /// The gated-reconnect scaffolding of the test above: a session whose
     /// reconnector parks until `release` fires and announces on `entered`
     /// when the driver is inside it, plus the reopened transport's `sent`.
-    async fn gated_reconnect_session() -> (
+    async fn gated_reconnect_session(
+        initial_frame: Option<&[u8]>,
+    ) -> (
         Session,
         Arc<Mutex<Vec<String>>>,
         tokio::sync::oneshot::Sender<()>,
@@ -1141,6 +1143,9 @@ mod tests {
     ) {
         let mut first = FakeTransport::new(false);
         first.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        if let Some(frame) = initial_frame {
+            first.push_data(frame.to_vec());
+        }
         first.push_close(1011, "server restart");
         let mut second = FakeTransport::new(true);
         second.push_data(br#"{"setupComplete":{}}"#.to_vec());
@@ -1175,7 +1180,7 @@ mod tests {
         // reply undelivered, and that report has to be final: when the
         // connection comes back the driver must skip the reply, not speak an
         // answer the agent has already been told was lost.
-        let (session, second_sent, release_tx, entered_rx) = gated_reconnect_session().await;
+        let (session, second_sent, release_tx, entered_rx) = gated_reconnect_session(None).await;
         let ch = Arc::new(SpeechToSpeechChannel::new("desk".to_string()));
         let (tx, _rx) = mpsc::channel(8);
         let (driver, target) = drive(&ch, session, tx).await;
@@ -1220,7 +1225,7 @@ mod tests {
         // them, so `send()` is commonly dropped mid-wait. The queued reply
         // must be withdrawn by that drop alone, or the reopened connection
         // speaks an answer whose caller is already gone.
-        let (session, second_sent, release_tx, entered_rx) = gated_reconnect_session().await;
+        let (session, second_sent, release_tx, entered_rx) = gated_reconnect_session(None).await;
         let ch = Arc::new(SpeechToSpeechChannel::new("desk".to_string()));
         let (tx, _rx) = mpsc::channel(8);
         let (driver, target) = drive(&ch, session, tx).await;
@@ -1275,13 +1280,47 @@ mod tests {
         driver.await.unwrap().unwrap();
     }
 
+    async fn fill_provider_queue(filler: &ClientTextSender) -> Vec<ControlReceipt> {
+        // Fill the queue to its bound. Capacity is the crate's business, so
+        // find the edge instead of naming it: push until one enqueue parks.
+        // These receipts are held, not dropped, so nothing frees a slot.
+        // Bounded: if a change ever lets the driver drain while it is parked,
+        // an unbounded loop would spin and CI would report a timeout with no
+        // diagnostic instead of naming the broken premise.
+        let mut held = Vec::new();
+        let mut full = false;
+        for _ in 0..4096 {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(1),
+                filler.send_client_text("filler"),
+            )
+            .await
+            {
+                Ok(outcome) => held.push(outcome.expect("the queue must still be open")),
+                // That enqueue parked: the queue is full, and cancelling it
+                // leaves nothing behind (no command was accepted).
+                Err(_) => {
+                    full = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            full && held.len() > 1,
+            "the test only means anything with the queue actually full, got {} queued",
+            held.len()
+        );
+
+        held
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_reply_that_waits_for_queue_room_fails_inside_the_same_budget() {
         // The budget has to cover getting into the queue, not just the wait
         // for the write: with the queue full the reply has no deadline of its
         // own, and the orchestrator's relay would park there for as long as
         // the queue stayed full.
-        let (session, _second_sent, _release_tx, entered_rx) = gated_reconnect_session().await;
+        let (session, _second_sent, _release_tx, entered_rx) = gated_reconnect_session(None).await;
         let filler = session.text_sender();
         let ch = Arc::new(SpeechToSpeechChannel::new("desk".to_string()));
         let (tx, _rx) = mpsc::channel(8);
@@ -1292,35 +1331,7 @@ mod tests {
         entered_rx
             .await
             .expect("the driver must enter the reconnect");
-        // Fill the queue to its bound. Capacity is the crate's business, so
-        // find the edge instead of naming it: push until one enqueue parks.
-        // These receipts are held, not dropped, so nothing frees a slot.
-        // Bounded: if a change ever lets the driver drain while it is parked,
-        // an unbounded loop would spin and CI would report a timeout with no
-        // diagnostic instead of naming the broken premise.
-        let mut _held = Vec::new();
-        let mut full = false;
-        for _ in 0..4096 {
-            match tokio::time::timeout(
-                std::time::Duration::from_millis(1),
-                filler.send_client_text("filler"),
-            )
-            .await
-            {
-                Ok(outcome) => _held.push(outcome.expect("the queue must still be open")),
-                // That enqueue parked: the queue is full, and cancelling it
-                // leaves nothing behind (no command was accepted).
-                Err(_) => {
-                    full = true;
-                    break;
-                }
-            }
-        }
-        assert!(
-            full && _held.len() > 1,
-            "the test only means anything with the queue actually full, got {} queued",
-            _held.len()
-        );
+        let _held = fill_provider_queue(&filler).await;
 
         let err = tokio::time::timeout(
             CONTROL_ACK_TIMEOUT * 3,
@@ -1537,6 +1548,162 @@ mod tests {
             "a reply addressed to the previous call must never reach this one, got {:?}",
             second_sent.lock().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn an_overlapping_call_cannot_replace_the_live_call() {
+        let mut first = FakeTransport::new(true);
+        first.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        let first_session =
+            Session::connect_with_transport(client_config(&cfg()), first, no_reconnect())
+                .await
+                .unwrap();
+        let ch = Arc::new(SpeechToSpeechChannel::new("desk"));
+        let (tx, _rx) = mpsc::channel(8);
+        let (driver, target) = drive(&ch, first_session, tx.clone()).await;
+        let first_id = ch.session_id().expect("first attached");
+
+        let mut second = FakeTransport::new(true);
+        second.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        let second_session =
+            Session::connect_with_transport(client_config(&cfg()), second, no_reconnect())
+                .await
+                .unwrap();
+
+        let rejected =
+            tokio::time::timeout(Duration::from_secs(2), ch.run_session(second_session, tx))
+                .await
+                .expect("overlapping call must be rejected promptly");
+        assert!(rejected.is_err());
+        assert_eq!(ch.session_id().as_deref(), Some(first_id.as_str()));
+        assert_eq!(ch.reply_target_for(&first_id), target);
+
+        ch.stop().await;
+        driver.await.unwrap().unwrap();
+        assert!(ch.session().is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_while_idle_cannot_stop_the_next_call() {
+        let ch = Arc::new(SpeechToSpeechChannel::new("desk"));
+        ch.stop().await;
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        fake.push_data(
+            br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"c1","args":{"prompt":"new call"}}]}}"#
+                .to_vec(),
+        );
+        let session = Session::connect_with_transport(client_config(&cfg()), fake, no_reconnect())
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let driver = {
+            let ch = Arc::clone(&ch);
+            tokio::spawn(async move { ch.run_session(session, tx).await })
+        };
+        let message = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("new call must deliver its consult")
+            .expect("new call must not close");
+        assert_eq!(message.content, "new call");
+        let id = ch.session_id().expect("new call attached");
+        assert_eq!(message.reply_target, ch.reply_target_for(&id));
+        ch.stop().await;
+        driver.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn aborted_run_session_releases_its_attachment() {
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        let session = Session::connect_with_transport(client_config(&cfg()), fake, no_reconnect())
+            .await
+            .unwrap();
+        let ch = Arc::new(SpeechToSpeechChannel::new("desk"));
+        let (tx, _rx) = mpsc::channel(8);
+        let (driver, _) = drive(&ch, session, tx).await;
+        driver.abort();
+        assert!(driver.await.unwrap_err().is_cancelled());
+        assert!(
+            ch.session().is_none(),
+            "aborted call must not own the alias"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_releases_call_while_consult_admission_is_backpressured() {
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        fake.push_data(
+            br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"c1","args":{"prompt":"blocked consult"}}]}}"#
+                .to_vec(),
+        );
+        let taken = fake.taken.clone();
+        let session = Session::connect_with_transport(client_config(&cfg()), fake, no_reconnect())
+            .await
+            .unwrap();
+        let ch = SpeechToSpeechChannel::new("desk");
+        let (tx, mut rx) = mpsc::channel(1);
+        let permit = tx.clone().reserve_owned().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while taken.load(std::sync::atomic::Ordering::Relaxed) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut driver = Box::pin(ch.run_session(session, tx));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(driver.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(ch.session_id().is_some());
+        ch.stop().await;
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("stop must not wait for dispatcher capacity")
+            .unwrap();
+        assert!(ch.session_id().is_none());
+        assert!(rx.try_recv().is_err());
+        drop(permit);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_releases_call_while_ack_admission_is_backpressured() {
+        let (session, second_sent, release, entered) = gated_reconnect_session(Some(
+            br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"blocked-ack","args":{"prompt":"real consult"}}]}}"#,
+        )).await;
+        let filler = session.text_sender();
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        // The prior ToolCall is buffered before reconnect can start. Driver
+        // cannot consume any command while the factory is gated.
+        let held = fill_provider_queue(&filler).await;
+        let ch = SpeechToSpeechChannel::new("desk");
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut driver = Box::pin(ch.run_session(session, tx));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(driver.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let consult = rx
+            .try_recv()
+            .expect("actual consult must be admitted before ACK can wait");
+        assert_eq!(consult.content, "real consult");
+        assert!(ch.session_id().is_some());
+        ch.stop().await;
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("stop must not wait for provider queue")
+            .unwrap();
+        assert!(ch.session_id().is_none());
+        assert!(second_sent.lock().unwrap().is_empty());
+        drop(held);
+        drop(release);
     }
 
     #[tokio::test]
