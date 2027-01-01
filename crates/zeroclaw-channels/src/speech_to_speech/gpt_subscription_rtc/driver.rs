@@ -12,6 +12,7 @@ use crate::speech_to_speech::{
         CapturePacket, CaptureWaiter, CaptureWriteOutcome, OwnedVoiceControl, OwnedVoiceEvent,
         OwnedVoiceSession,
     },
+    voice_transcript::{TranscriptPermit, TranscriptRole, TranscriptUpdate},
     voice_wire_json::parse_unique,
 };
 use anyhow::{Result, ensure};
@@ -109,6 +110,7 @@ struct Protocol {
     pending_user: String,
     user_turn: UserTurn,
     active: Option<String>,
+    transcript: Option<TranscriptPermit>,
 }
 
 impl Protocol {
@@ -119,6 +121,9 @@ impl Protocol {
         })?;
         let kind = event_kind(&value);
         let result = self.data_event(&value);
+        if result.is_ok() {
+            self.observe_transcript(&value);
+        }
         match &result {
             Err(error) => note("protocol_rejected", error_class(error), kind),
             Ok(Some(OwnedVoiceEvent::Ready)) => note("protocol", "ready", kind),
@@ -126,6 +131,42 @@ impl Protocol {
             _ => {}
         }
         result
+    }
+
+    fn observe_transcript(&self, value: &Value) {
+        let Some(transcript) = self.transcript.as_ref().filter(|_| self.session.is_some()) else {
+            return;
+        };
+        match value.get("type").and_then(Value::as_str) {
+            Some("session.started" | "session.updated") => transcript.ready(),
+            Some(kind @ ("input_transcript.added" | "output_transcript.added")) => {
+                let role = if kind == "input_transcript.added" {
+                    TranscriptRole::Caller
+                } else {
+                    TranscriptRole::Assistant
+                };
+                if let Some(text) = value.pointer("/item/text").and_then(Value::as_str) {
+                    transcript.observe(role, text, TranscriptUpdate::Fragment);
+                } else {
+                    transcript.mark_gap();
+                }
+            }
+            Some("turn.done") => {
+                let turn = &value["turn"];
+                let role = match turn["role"].as_str() {
+                    Some("user") => TranscriptRole::Caller,
+                    Some("assistant") => TranscriptRole::Assistant,
+                    _ => return,
+                };
+                if let (Ok(id), Some(text)) = (checked_id(&turn["id"]), turn["transcript"].as_str())
+                {
+                    transcript.observe_final_extending_prefix(role, id, text);
+                } else {
+                    transcript.mark_gap();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn data_event(&mut self, value: &Value) -> Result<Option<OwnedVoiceEvent>> {
@@ -457,11 +498,12 @@ where
     E: FnOnce(String) -> F,
     F: Future<Output = Result<String>>,
 {
+    let transcript = media.transcript.clone();
     broker
         .run_registered_owned_provider(media, move |generation| async move {
             let peer =
                 SubscriptionPeer::connect_with_settings(&generation, exchange, settings).await?;
-            Ok(start(peer, generation))
+            Ok(start(peer, generation, transcript))
         })
         .await
 }
@@ -479,14 +521,18 @@ where
     run_registered_with_settings(broker, media, exchange, super::local_settings()).await
 }
 
-fn start(peer: SubscriptionPeer, generation: CancellationToken) -> OwnedVoiceSession {
+fn start(
+    peer: SubscriptionPeer,
+    generation: CancellationToken,
+    transcript: Option<TranscriptPermit>,
+) -> OwnedVoiceSession {
     let (commands, input) = mpsc::channel(4);
     let (events, output) = mpsc::channel(16);
     {
         let generation = generation.clone();
         ::zeroclaw_spawn::spawn!(async move {
             let _seal = generation.clone().drop_guard();
-            let result = drive(peer, input, events, generation.clone()).await;
+            let result = drive(peer, input, events, generation.clone(), transcript).await;
             generation.cancel();
             match &result {
                 Ok(()) => note("driver_exit", "cancelled_or_consumer_closed", "none"),
@@ -509,8 +555,12 @@ async fn drive(
     mut input: mpsc::Receiver<Command>,
     events: mpsc::Sender<OwnedVoiceEvent>,
     stop: CancellationToken,
+    transcript: Option<TranscriptPermit>,
 ) -> Result<()> {
-    let mut protocol = Protocol::default();
+    let mut protocol = Protocol {
+        transcript,
+        ..Protocol::default()
+    };
     let ready_until = tokio::time::Instant::now() + READY_TIMEOUT;
     loop {
         tokio::select! {
@@ -591,6 +641,50 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpt_transcript_observation_replaces_deltas_with_provider_final_without_delegation() {
+        use crate::speech_to_speech::voice_transcript::TranscriptSlot;
+        let slot = TranscriptSlot::new(CancellationToken::new());
+        slot.set_enabled(true);
+        let capture = slot.permit(CancellationToken::new()).unwrap();
+        capture.begin("gpt-fixture");
+        let mut protocol = Protocol {
+            transcript: Some(capture.clone()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            protocol
+                .data(r#"{"type":"session.started","session":{"id":"session"}}"#)
+                .unwrap(),
+            Some(OwnedVoiceEvent::Ready)
+        ));
+        for raw in [
+            r#"{"type":"input_transcript.added","item":{"id":"i","type":"input_transcript","text":"caller "}}"#,
+            r#"{"type":"turn.done","turn":{"id":"t1","role":"user","transcript":"caller complete"}}"#,
+            r#"{"type":"output_transcript.added","item":{"id":"o","type":"output_transcript","text":"assistant "}}"#,
+            r#"{"type":"turn.done","turn":{"id":"t2","role":"assistant","transcript":"assistant complete"}}"#,
+            r#"{"type":"turn.done","turn":{"id":"t2","role":"assistant","transcript":"assistant complete"}}"#,
+            r#"{"type":"output_transcript.added","item":{"id":"o2","type":"output_transcript","text":"next "}}"#,
+            r#"{"type":"input_transcript.added","item":{"id":"i2","type":"input_transcript","text":"second "}}"#,
+            // The earlier assistant final arrives after a new assistant delta.
+            // Its turn ID is not the new delta's item ID.
+            r#"{"type":"turn.done","turn":{"id":"late-old","role":"assistant","transcript":"earlier speech"}}"#,
+            r#"{"type":"turn.done","turn":{"id":"t3","role":"user","transcript":"second caller"}}"#,
+            r#"{"type":"turn.done","turn":{"id":"t4","role":"assistant","transcript":"next answer"}}"#,
+        ] {
+            assert!(protocol.data(raw).unwrap().is_none());
+        }
+        capture.finish();
+        let snapshot = slot.last().unwrap();
+        assert_eq!(snapshot.turns.len(), 4);
+        assert_eq!(snapshot.turns[0].text, "caller complete");
+        assert_eq!(snapshot.turns[1].text, "assistant complete");
+        assert_eq!(snapshot.turns[2].text, "next answer");
+        assert_eq!(snapshot.turns[3].text, "second caller");
+        assert!(snapshot.turns.iter().all(|turn| turn.finalized));
+        assert!(snapshot.gap); // the ambiguous old final was not attributed to the new turn
+    }
 
     #[tokio::test]
     async fn gpt_capture_expiry_while_driver_stalled_drops_unclaimed_without_closing() {

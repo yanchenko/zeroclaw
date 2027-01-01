@@ -74,11 +74,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> GrokSession<S> {
     /// already-admitted absolute call deadline. No additional login or
     /// network fallback. The broker must provide actual tracked transport
     /// receipts; missing receipts close rather than continue the response.
-    pub fn into_owned(self, session_deadline: std::time::Instant) -> Result<OwnedVoiceSession> {
+    pub fn into_owned(
+        mut self,
+        session_deadline: std::time::Instant,
+        transcript: Option<crate::speech_to_speech::voice_transcript::TranscriptPermit>,
+    ) -> Result<OwnedVoiceSession> {
         let deadline = Instant::from_std(session_deadline);
         if self.stop.is_cancelled() || Instant::now() >= deadline {
             return Err(GrokFault::Closed);
         }
+        self.protocol.attach_transcript(transcript);
         let (handle, task) = self.start();
         let generation = handle.control.stop.clone();
         let control = Arc::new(OwnedGrokControl {

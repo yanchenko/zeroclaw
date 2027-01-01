@@ -19,6 +19,8 @@ use std::{
 };
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
+#[cfg(feature = "native-calls")]
+use zeroclaw_channels::speech_to_speech::voice_transcript::VoiceTranscriptCaptureStatus;
 use zeroclaw_channels::{
     orchestrator::NativeAccountRegistration,
     telegram_account::{AccountEnrollment, NativeIncomingCallOffer},
@@ -465,6 +467,8 @@ pub struct SetupStatus {
     pub voice_allowed: bool,
     pub voice_available: bool,
     pub voice_restart_required: bool,
+    #[cfg(feature = "native-calls")]
+    pub transcript: Option<VoiceTranscriptCaptureStatus>,
 }
 
 // The public dashboard needs an exact opaque generation, including values
@@ -702,6 +706,8 @@ impl WebAccountController {
                 voice_allowed: false,
                 voice_available: false,
                 voice_restart_required: false,
+                #[cfg(feature = "native-calls")]
+                transcript: None,
             };
         }
         if let Some(active) = state.active.as_mut() {
@@ -778,6 +784,13 @@ impl WebAccountController {
                     .send_replace(result.voice_allowed.then_some(revision));
                 result.voice_available = result.voice_allowed;
                 result.voice_restart_required = current.is_some() && !result.voice_allowed;
+                #[cfg(feature = "native-calls")]
+                if result.voice_allowed {
+                    result.transcript = active.control.voice_transcript_capture_status().await.ok();
+                    if active.generation.is_cancelled() || live.revision() != revision {
+                        result.transcript = None;
+                    }
+                }
             } else {
                 active.voice_verified_revision.send_replace(None);
             }
@@ -1557,6 +1570,65 @@ impl WebAccountController {
         }
     }
 
+    #[cfg(feature = "native-calls")]
+    pub async fn set_voice_transcript(
+        &self,
+        config: &Config,
+        operator: &str,
+        enabled: bool,
+    ) -> Result<()> {
+        let mut state = self.0.lock().await;
+        let active = state
+            .active
+            .as_mut()
+            .filter(|active| active.scope.operator == operator)
+            .ok_or_else(|| {
+                anyhow::Error::msg("Telegram managed account absent or operator mismatch")
+            })?;
+        if enabled {
+            Self::check_current_voice(active, config).await?;
+        }
+        active.control.set_voice_transcript_enabled(enabled).await
+    }
+
+    #[cfg(not(feature = "native-calls"))]
+    pub async fn set_voice_transcript(
+        &self,
+        _config: &Config,
+        _operator: &str,
+        _enabled: bool,
+    ) -> Result<()> {
+        anyhow::bail!("native Voice unavailable")
+    }
+
+    #[cfg(feature = "native-calls")]
+    pub async fn voice_transcript(
+        &self,
+        config: &Config,
+        operator: &str,
+    ) -> Result<serde_json::Value> {
+        let mut state = self.0.lock().await;
+        let active = state
+            .active
+            .as_mut()
+            .filter(|active| active.scope.operator == operator)
+            .ok_or_else(|| {
+                anyhow::Error::msg("Telegram managed account absent or operator mismatch")
+            })?;
+        Self::check_current_voice(active, config).await?;
+        let status = active.control.voice_transcript_status().await?;
+        Ok(serde_json::to_value(status)?)
+    }
+
+    #[cfg(not(feature = "native-calls"))]
+    pub async fn voice_transcript(
+        &self,
+        _config: &Config,
+        _operator: &str,
+    ) -> Result<serde_json::Value> {
+        anyhow::bail!("native Voice unavailable")
+    }
+
     async fn check_current_voice(active: &mut Active, config: &Config) -> Result<()> {
         ensure!(
             active.voice_allowed && active.installed_voice_grant.is_some(),
@@ -1844,6 +1916,8 @@ fn empty_status(phase: &'static str) -> SetupStatus {
         voice_allowed: false,
         voice_available: false,
         voice_restart_required: false,
+        #[cfg(feature = "native-calls")]
+        transcript: None,
     }
 }
 
@@ -2230,6 +2304,35 @@ mod tests {
         let status = fresh.status(&live.handle(), "shared-operator").await;
         assert!(status.chat_allowed && status.voice_allowed && status.voice_available);
         assert!(!status.voice_restart_required);
+        assert!(
+            fresh
+                .set_voice_transcript(&config, "other-operator", true)
+                .await
+                .is_err()
+        );
+        assert!(
+            fresh
+                .voice_transcript(&config, "other-operator")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fresh
+                .voice_transcript(&config, "shared-operator")
+                .await
+                .unwrap()["enabled"],
+            false
+        );
+        fresh
+            .set_voice_transcript(&config, "shared-operator", true)
+            .await
+            .unwrap();
+        let transcript = fresh
+            .voice_transcript(&config, "shared-operator")
+            .await
+            .unwrap();
+        assert_eq!(transcript["enabled"], true);
+        assert!(transcript["last"].is_null());
         let transport = super::super::voice_call::VoiceTransport::new(factory);
         assert!(transport.managed_answer_current());
         // Same selected alias, changed profile: a status refresh validates scope
@@ -2441,6 +2544,12 @@ mod tests {
 
         // The selected profile can change independent of the Config revision.
         store("account-b").await;
+        assert!(
+            fresh
+                .voice_transcript(&config, "shared-operator")
+                .await
+                .is_err()
+        );
         assert!(fresh.operator_current(&live.handle()).await);
         assert!(lease.cancellation().is_cancelled());
         assert!(

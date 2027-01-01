@@ -120,6 +120,7 @@ pub struct AdmittedCallMedia {
     playback: Arc<PlaybackState>,
     pub(super) stop: CancellationToken,
     pub(super) native_route: Option<Arc<()>>,
+    pub(super) transcript: Option<super::voice_transcript::TranscriptPermit>,
     #[cfg(any(test, feature = "channel-telegram-account"))]
     pub(super) native_generation: Option<u64>,
     #[cfg(any(test, feature = "channel-telegram-account"))]
@@ -189,6 +190,7 @@ fn admitted_media(
             playback,
             stop,
             native_route: None,
+            transcript: None,
             #[cfg(any(test, feature = "channel-telegram-account"))]
             native_generation: None,
             #[cfg(any(test, feature = "channel-telegram-account"))]

@@ -36,6 +36,7 @@ interface Status {
   voice_allowed?: boolean;
   voice_available?: boolean;
   voice_restart_required?: boolean;
+  transcript?: { enabled: boolean; last_call_id: string | null } | null;
   chat_consent_after_binding: boolean;
   verified_identity: string | null;
 }
@@ -56,6 +57,75 @@ function validCandidate(candidate: Candidate | null): candidate is Candidate {
 
 function namedGptProvider(candidate: Candidate): boolean {
   return typeof candidate.voice_provider === 'string' && /^gpt_live\.[a-z0-9][a-z0-9_-]{0,62}$/.test(candidate.voice_provider);
+}
+
+interface TranscriptTurn {
+  role: 'caller' | 'assistant';
+  text: string;
+  finalized: boolean;
+  sequence: number;
+}
+interface TranscriptSnapshot {
+  call_id: string;
+  turns: TranscriptTurn[];
+  gap: boolean;
+  interrupted: boolean;
+  missing_caller: boolean;
+  missing_assistant: boolean;
+  coverage_unknown: boolean;
+}
+interface TranscriptStatus {
+  enabled: boolean;
+  last: TranscriptSnapshot | null;
+  expires_in_secs: number;
+}
+interface TranscriptDisplay {
+  scope: string;
+  last: TranscriptSnapshot | null;
+}
+function transcriptScope(status: Status | null): string | null {
+  if (!status || !['connected', 'needs_consent'].includes(status.phase) ||
+      !validCandidate(status.candidate) || !namedGptProvider(status.candidate) ||
+      status.voice_allowed !== true || status.voice_available !== true ||
+      status.voice_restart_required !== false) return null;
+  const candidate = status.candidate;
+  const generation = candidate.account_generation;
+  const capture = status.transcript;
+  if (typeof generation !== 'string' || !/^[1-9][0-9]{0,19}$/.test(generation) ||
+      (generation.length === 20 && generation > '18446744073709551615') ||
+      !capture || typeof capture.enabled !== 'boolean' ||
+      (capture.last_call_id !== null && (!capture.enabled || typeof capture.last_call_id !== 'string' ||
+        !capture.last_call_id || capture.last_call_id.length > 128))) return null;
+  return JSON.stringify([candidate.alias, candidate.agent, generation, candidate.self_id,
+    candidate.owner_id, candidate.owner_chat_id, candidate.voice_provider, capture.enabled, capture.last_call_id]);
+}
+function parseTranscript(value: unknown): TranscriptStatus {
+  if (!value || typeof value !== 'object') throw new Error('invalid transcript');
+  const result = value as TranscriptStatus;
+  if (typeof result.enabled !== 'boolean' || !Number.isSafeInteger(result.expires_in_secs) ||
+      result.expires_in_secs < 0 || result.expires_in_secs > 1800) throw new Error('invalid transcript');
+  if (result.last === null) {
+    if (result.expires_in_secs !== 0) throw new Error('invalid transcript expiry');
+    return result;
+  }
+  const last = result.last;
+  if (!result.enabled || result.expires_in_secs === 0 || !last || typeof last !== 'object' ||
+      typeof last.call_id !== 'string' || !last.call_id || last.call_id.length > 128 ||
+      !Array.isArray(last.turns) || last.turns.length > 256 ||
+      [last.gap, last.interrupted, last.missing_caller, last.missing_assistant, last.coverage_unknown]
+        .some(flag => typeof flag !== 'boolean')) throw new Error('invalid transcript');
+  let previous = -1;
+  let bytes = 0;
+  const encoder = new TextEncoder();
+  for (const turn of last.turns) {
+    if (!turn || !['caller', 'assistant'].includes(turn.role) ||
+        typeof turn.text !== 'string' || typeof turn.finalized !== 'boolean' ||
+        !Number.isSafeInteger(turn.sequence) || turn.sequence <= previous) throw new Error('invalid transcript turn');
+    previous = turn.sequence;
+    bytes += encoder.encode(turn.text).length;
+    if (bytes > 65536) throw new Error('invalid transcript size');
+  }
+  return result;
 }
 
 /** Local paired-dashboard wizard. Only the server can authorize a setup ID,
@@ -84,12 +154,26 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
   const busyRef = useRef(false);
   const freshRef = useRef(false);
   const statusSnapshot = useRef<Status | null>(null);
+  const transcriptScopeRef = useRef<string | null>(null);
+  const transcriptRequest = useRef<AbortController | null>(null);
+  const transcriptTimer = useRef<number | null>(null);
+  const [transcriptDisplay, setTranscriptDisplay] = useState<TranscriptDisplay | null>(null);
 
+
+  const clearTranscript = useCallback(() => {
+    transcriptScopeRef.current = null;
+    transcriptRequest.current?.abort();
+    transcriptRequest.current = null;
+    if (transcriptTimer.current !== null) window.clearTimeout(transcriptTimer.current);
+    transcriptTimer.current = null;
+    setTranscriptDisplay(null);
+  }, []);
 
   const clearInputs = useCallback(() => {
     setPreview(null); setApiId(''); setApiHash('');
     setPromptValue(''); setTrust(false); setAllowChat(false); setIdentity(''); setLoginMethod('qr');
-  }, []);
+    clearTranscript();
+  }, [clearTranscript]);
   const invalidate = useCallback(() => {
     authorityGeneration.current++;
     setAuthVersion(authorityGeneration.current);
@@ -122,6 +206,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
         clearInputs();
         setStatus({phase:'unavailable',alias:null,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,chat_consent_after_binding:false,verified_identity:null});
       } else {
+        if (transcriptScopeRef.current !== null && transcriptScopeRef.current !== transcriptScope(next)) clearTranscript();
         statusSnapshot.current = next;
         setStatus(next);
       }
@@ -146,7 +231,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
     } finally {
       if (statusRequest.current === controller) statusRequest.current = null;
     }
-  }, [clearInputs, invalidate, channelAlias]);
+  }, [clearInputs, clearTranscript, invalidate, channelAlias]);
   useEffect(() => {
     void refresh();
     const lost = () => invalidate();
@@ -161,9 +246,19 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
       if (event.key === 'zeroclaw_token' || event.key === null) replaced();
     };
     window.addEventListener('storage', storageChanged);
+    const visibilityChanged = () => {
+      if (document.visibilityState !== 'visible') clearTranscript();
+    };
+    document.addEventListener('visibilitychange', visibilityChanged);
     return () => {
       authorityGeneration.current++; refreshSequence.current++; statusRequest.current?.abort();
       freshRef.current = false; statusSnapshot.current = null;
+      transcriptScopeRef.current = null;
+      transcriptRequest.current?.abort();
+      transcriptRequest.current = null;
+      if (transcriptTimer.current !== null) window.clearTimeout(transcriptTimer.current);
+      transcriptTimer.current = null;
+      document.removeEventListener('visibilitychange', visibilityChanged);
       window.removeEventListener(AUTH_EVENTS.unauthorized, lost);
       window.removeEventListener(AUTH_EVENTS.reauth, lost);
       window.removeEventListener(AUTH_EVENTS.accessLost, lost);
@@ -172,7 +267,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
       window.removeEventListener(AUTH_EVENTS.resumed, replaced);
       window.removeEventListener('storage', storageChanged);
     };
-  }, [refresh, invalidate]);
+  }, [refresh, invalidate, clearTranscript]);
   const available = status !== null;
   useEffect(() => {
     if (!available) return;
@@ -196,15 +291,19 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
   useEffect(() => { setAllowChat(false); }, [status?.setup_id, status?.candidate?.alias, status?.candidate?.agent,
     status?.candidate?.self_id, status?.candidate?.owner_id, status?.candidate?.owner_chat_id]);
 
-  const action = async <T,>(work: () => Promise<T>, applied?: (value: T) => void) => {
+  const action = async <T,>(work: () => Promise<T>, applied?: (value: T) => void, afterRefresh?: (value: T) => void) => {
     if (busyRef.current || !freshRef.current) return;
     const generation = authorityGeneration.current;
+    let settled: { value: T } | undefined;
     busyRef.current = true; freshRef.current = false;
     refreshSequence.current++; statusRequest.current?.abort();
     setBusy(true); setFresh(false); setError(null);
     try {
       const result = await work();
-      if (generation === authorityGeneration.current) applied?.(result);
+      if (generation === authorityGeneration.current) {
+        applied?.(result);
+        if (afterRefresh) settled = {value: result};
+      }
     } catch (err) {
       if (generation === authorityGeneration.current) {
         if (forbidden(err)) invalidate();
@@ -215,6 +314,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
       if (generation === authorityGeneration.current) {
         busyRef.current = false; setBusy(false);
         await refresh();
+        if (settled && generation === authorityGeneration.current && freshRef.current) afterRefresh?.(settled.value);
       }
     }
   };
@@ -239,7 +339,40 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
     // not act on the new active scope. The gateway still checks authority.
     if (statusSnapshot.current !== status || !freshRef.current || busyRef.current ||
         (allow ? !canAllowVoice : !canRevokeVoice)) return;
+    clearTranscript();
     void action(() => post('/voice-consent', { allow_voice: allow }));
+  };
+  const currentTranscriptScope = active ? transcriptScope(status) : null;
+  const captureStatus = currentTranscriptScope ? status.transcript : null;
+  const visibleTranscript = transcriptDisplay?.scope === currentTranscriptScope ? transcriptDisplay : null;
+  const canUseTranscript = () => !!currentTranscriptScope && statusSnapshot.current === status && freshRef.current && !busyRef.current;
+  const changeTranscriptConsent = (allow: boolean) => {
+    if (!canUseTranscript() || !captureStatus || captureStatus.enabled === allow) return;
+    clearTranscript();
+    void action(() => post('/transcript-consent', {allow_transcript: allow}));
+  };
+  const readTranscript = () => {
+    if (!canUseTranscript() || !currentTranscriptScope || !captureStatus?.last_call_id) return;
+    const scope = currentTranscriptScope;
+    clearTranscript();
+    transcriptScopeRef.current = scope;
+    const controller = new AbortController();
+    transcriptRequest.current = controller;
+    // Subtract both network and refresh time from the server's remaining
+    // whole seconds. Never extend the original call retention in this view.
+    const started = performance.now();
+    void action(async () => parseTranscript(await apiFetch<unknown>(root + '/transcript', {
+      cache: 'no-store', signal: controller.signal,
+    })), undefined, result => {
+      if (transcriptRequest.current !== controller || controller.signal.aborted ||
+          transcriptScopeRef.current !== scope || transcriptScope(statusSnapshot.current) !== scope) return;
+      transcriptRequest.current = null;
+      if (result.last?.call_id !== captureStatus.last_call_id) return;
+      const remaining = started + result.expires_in_secs * 1000 - performance.now();
+      const last = remaining > 0 ? result.last : null;
+      setTranscriptDisplay({scope, last});
+      if (last) transcriptTimer.current = window.setTimeout(clearTranscript, remaining);
+    });
   };
   return (
     <Card className="p-5 space-y-4 max-w-3xl">
@@ -369,6 +502,33 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
             {canAllowVoice && <p className="text-xs text-pc-text-muted">{t('telegram_account.voice.request_help')}</p>}
             {canAllowVoice && <Button disabled={busy} aria-label={t('telegram_account.voice.allow')} onClick={() => changeVoiceConsent(true)}>{t('entity_toggle.enable')}</Button>}
             {canRevokeVoice && <Button variant="ghost" disabled={busy} aria-label={t('telegram_account.voice.revoke')} onClick={() => changeVoiceConsent(false)}>{t('entity_toggle.disable')}</Button>}
+            {captureStatus && <div className="space-y-2 border-t border-pc-border pt-3">
+              <p className="font-medium">{t('telegram_account.transcript.title')}</p>
+              <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.help')}</p>
+              <p aria-live="polite">{t(captureStatus.enabled ? 'telegram_account.transcript.enabled' : 'telegram_account.transcript.disabled')}</p>
+              <div className="flex flex-wrap gap-2">
+                <Button variant={captureStatus.enabled ? 'ghost' : 'primary'} disabled={busy}
+                  aria-label={t(captureStatus.enabled ? 'telegram_account.transcript.clear' : 'telegram_account.transcript.enable')}
+                  onClick={() => changeTranscriptConsent(!captureStatus.enabled)}>
+                  {t(captureStatus.enabled ? 'entity_toggle.disable' : 'entity_toggle.enable')}
+                </Button>
+                {captureStatus.last_call_id && <Button variant="ghost" disabled={busy} onClick={readTranscript}>{t('telegram_account.transcript.view')}</Button>}
+              </div>
+              {visibleTranscript?.last === null && <p>{t('telegram_account.transcript.none')}</p>}
+              {visibleTranscript?.last && <div className="space-y-2">
+                <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.coverage')}</p>
+                {visibleTranscript.last.gap && <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.gap')}</p>}
+                {visibleTranscript.last.interrupted && <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.interrupted')}</p>}
+                {visibleTranscript.last.missing_caller && <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.missing_caller')}</p>}
+                {visibleTranscript.last.missing_assistant && <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.missing_assistant')}</p>}
+                <ol className="space-y-2 max-h-96 overflow-auto">
+                  {visibleTranscript.last.turns.map(turn => <li key={turn.sequence} className="rounded-md border border-pc-border p-2">
+                    <p className="text-xs font-medium">{t(turn.role === 'caller' ? 'telegram_account.transcript.caller' : 'telegram_account.transcript.assistant')}{!turn.finalized && <> · {t('telegram_account.transcript.partial')}</>}</p>
+                    <p className="whitespace-pre-wrap break-words">{turn.text}</p>
+                  </li>)}
+                </ol>
+              </div>}
+            </div>}
           </div> : <p className="text-xs text-pc-text-muted">{t('telegram_account.voice_later')}</p>}
         </div>
       )}

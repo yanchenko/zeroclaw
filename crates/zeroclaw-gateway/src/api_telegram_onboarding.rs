@@ -430,6 +430,42 @@ async fn voice_consent(
     Ok(no_store(StatusCode::NO_CONTENT))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TranscriptConsent {
+    allow_transcript: bool,
+}
+async fn transcript_consent(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<TranscriptConsent>,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller
+        .set_voice_transcript(&guard.current_config(), &id, form.allow_transcript)
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(StatusCode::NO_CONTENT))
+}
+
+async fn transcript(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::GET).await?;
+    let result = controller
+        .voice_transcript(&guard.current_config(), &id)
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(Json(result)))
+}
+
 async fn incoming_review(
     State(state): State<AppState>,
     Extension(controller): Extension<WebAccountController>,
@@ -479,6 +515,14 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
         .route(
             "/api/telegram-account/onboarding/voice-consent",
             post(voice_consent),
+        )
+        .route(
+            "/api/telegram-account/onboarding/transcript",
+            get(transcript),
+        )
+        .route(
+            "/api/telegram-account/onboarding/transcript-consent",
+            post(transcript_consent),
         )
         .route(
             "/api/telegram-account/onboarding/incoming-review",
@@ -750,6 +794,8 @@ mod tests {
                     )
                 } else if suffix == "voice-consent" {
                     Body::from(r#"{"allow_voice":true}"#)
+                } else if suffix == "transcript-consent" {
+                    Body::from(r#"{"allow_transcript":true}"#)
                 } else if suffix == "incoming-decision" {
                     Body::from(r#"{"offer_id":"fixture","accept":true}"#)
                 } else {
@@ -951,7 +997,19 @@ mod tests {
             response.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-store"
         );
-        for suffix in ["incoming-review", "incoming-decision"] {
+        for (peer, paired_token, expected) in [
+            ("127.0.0.1:1234", true, StatusCode::CONFLICT),
+            ("127.0.0.1:1234", false, StatusCode::UNAUTHORIZED),
+            ("192.0.2.7:1234", true, StatusCode::FORBIDDEN),
+        ] {
+            let response = send(&paired, peer, "GET", "transcript", paired_token, None).await;
+            assert_eq!(response.status(), expected);
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+        }
+        for suffix in ["incoming-review", "incoming-decision", "transcript-consent"] {
             let refused = send(
                 &paired,
                 "127.0.0.1:1234",

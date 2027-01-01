@@ -799,6 +799,7 @@ pub(crate) async fn registered_grok_loopback(
     io: tokio::io::DuplexStream,
     deadline: std::time::Instant,
 ) -> anyhow::Result<()> {
+    let transcript = media.transcript.clone();
     broker
         .run_registered_owned_provider(media, move |stop| async move {
             GrokSession::handshake(
@@ -811,7 +812,7 @@ pub(crate) async fn registered_grok_loopback(
             )
             .await
             .map_err(|e| anyhow::Error::msg(format!("Grok test handshake: {e:?}")))?
-            .into_owned(deadline)
+            .into_owned(deadline, transcript)
             .map_err(|e| anyhow::Error::msg(format!("Grok test attach: {e:?}")))
         })
         .await
@@ -837,6 +838,7 @@ pub async fn run_registered_subscription(
                 <= Duration::from_secs(15 * 60),
         "Grok call deadline invalid"
     );
+    let transcript = media.transcript.clone();
     broker
         .run_registered_owned_provider(media, move |stop| async move {
             let session = GrokSession::connect_subscription(
@@ -851,7 +853,7 @@ pub async fn run_registered_subscription(
             .map_err(|e| {
                 anyhow::Error::msg(format!("Grok subscription connection unavailable: {e:?}"))
             })?;
-            session.into_owned(deadline).map_err(|e| {
+            session.into_owned(deadline, transcript).map_err(|e| {
                 anyhow::Error::msg(format!("Grok subscription attachment unavailable: {e:?}"))
             })
         })

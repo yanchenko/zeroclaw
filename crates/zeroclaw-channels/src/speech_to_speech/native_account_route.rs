@@ -110,8 +110,8 @@ impl NativeVoiceRoute {
         lease: &NativeCallLease,
     ) -> Result<(MediaEndpoint, AdmittedCallMedia)> {
         ensure!(self.is_ready(), "native voice dispatcher unavailable");
-        self.actor.claim_native_voice_media_now(lease)?;
-        let (endpoint, media) = media::admitted_native_call_media(
+        let transcript = self.actor.claim_native_voice_media_now(lease)?;
+        let (endpoint, mut media) = media::admitted_native_call_media(
             self.actor.alias(),
             &lease.cancellation(),
             self.mode,
@@ -119,6 +119,7 @@ impl NativeVoiceRoute {
             lease.generation(),
         )?;
         ensure!(!endpoint.is_closed(), "native voice media revoked");
+        media.transcript = transcript;
         Ok((endpoint, media))
     }
     /// Keep original final actor validation after native engine construction
