@@ -23,7 +23,7 @@ const sizes: Record<ButtonSize, string> = {
 };
 
 const variants: Record<ButtonVariant, string> = {
-  // Accent fill with the fixed foreground-on-accent color.
+  // Accent fill with its preset-specific foreground-on-accent color.
   primary:
     'bg-pc-accent border-transparent text-pc-fg-on-accent hover:bg-pc-accent-light ' +
     'active:brightness-95',

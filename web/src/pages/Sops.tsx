@@ -1626,7 +1626,7 @@ function ManualRunPanel({ name, sop }: { name: string; sop: Sop | null }) {
           type="button"
           onClick={onRun}
           disabled={running}
-          className="inline-flex items-center gap-1 rounded border border-pc-border bg-pc-accent px-3 py-1 text-sm font-medium text-pc-fg-on-accent hover:opacity-90 disabled:opacity-40"
+          className="inline-flex items-center gap-1 rounded border border-pc-border bg-pc-accent px-3 py-1 text-sm font-medium text-pc-fg-on-accent enabled:hover:bg-pc-accent-light disabled:opacity-40"
         >
           {running ? <Loader2 className="size-4 animate-spin" aria-hidden /> : null}
           {t('sops.run')}
