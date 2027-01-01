@@ -187,7 +187,7 @@ test('a restored private binding enables Chat only after verification', async ()
   const consent=tree.root.findAllByType('button').find(n=>n.props['aria-label']==='Enable chat')!;
   assert.equal(consent.props.disabled,false);
   await act(async()=>{consent.props.onClick();await flush();});
-  assert.deepEqual(calls,[{path:root+'/confirm',body:{setup_id:'setup-fixture',allow_chat:false}},{path:root+'/consent',body:{allow_chat:true}}]);
+  assert.deepEqual(calls,[{path:root+'/confirm',body:{setup_id:'setup-fixture',allow_chat:false,proactive_text_allowed:false}},{path:root+'/consent',body:{allow_chat:true,proactive_text_allowed:false}}]);
   await act(async()=>tree.unmount());
 });
 

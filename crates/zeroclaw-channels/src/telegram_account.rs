@@ -2557,6 +2557,7 @@ impl TelegramAccountChannel {
                         text,
                         media: None,
                         permission: None,
+                        voice_config: None,
                         cancel: offer_cancel,
                         deadline: Instant::now() + COMMAND_TIMEOUT,
                         completion,
@@ -4585,7 +4586,7 @@ impl TelegramAccountChannel {
                     let Some((nonce, action)) = update.body.split_once(' ') else {
                         return Ok(None);
                     };
-                    let destination = update.chat_id.to_string();
+                    let destination = update.chat_id.get().to_string();
                     let route = s.route.as_ref();
                     let selected = s.active.values_mut().find_map(|active| {
                         if !active.control_eligible() || active.captured != captured {
@@ -6091,7 +6092,7 @@ impl Channel for TelegramAccountChannel {
         use zeroclaw_api::channel::{CapabilityImplementation::*, ChannelCapabilityDeclaration};
         Some(ChannelCapabilityDeclaration {
             native_poll: Unsupported,
-            outbound_text: Unsupported,
+            outbound_text: Implemented,
             final_text_reply: Implemented,
             free_form_ask: Unsupported,
             draft_updates: Implemented,
@@ -6099,21 +6100,13 @@ impl Channel for TelegramAccountChannel {
             reaction_remove: Unsupported,
             outbound_attachments: Unsupported,
             final_reply_attachment: Implemented,
-            final_reply_sticker: Unsupported,
-            bound_text_question: Unsupported,
-            turn_approval: Unsupported,
-            sop_approval: Unsupported,
+            final_reply_sticker: Implemented,
+            bound_text_question: Implemented,
+            turn_approval: Implemented,
+            sop_approval: Implemented,
             typing_indicator: Implemented,
             automatic_ack: Unsupported,
         })
-    }
-
-    fn supports_outbound_send(&self) -> bool {
-        false
-    }
-
-    fn supports_free_form_ask(&self) -> bool {
-        false
     }
 
     /// TDLib permits native polls in private chats only with bots or Saved
@@ -6849,12 +6842,6 @@ impl Channel for TelegramAccountChannel {
     }
     fn supports_outbound_send(&self) -> bool {
         !self.worker.stop.is_cancelled() && *self.worker.proactive_ready.borrow()
-    }
-    fn supports_free_form_ask(&self) -> bool {
-        false
-    }
-    async fn request_choice(&self, _: &str, _: &[String], _: Duration) -> Result<Option<String>> {
-        anyhow::bail!("account native questions unsupported")
     }
     fn supports_draft_updates(&self) -> bool {
         // Only the explicit presentation mode enables previews. An actual
