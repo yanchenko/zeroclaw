@@ -132,7 +132,8 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
       // pre-mutation or pre-authorization response.
       const next = await apiFetch<Status>(root + '/status', { cache: 'no-store', signal: controller.signal });
       if (!current()) return;
-      if (!next || !Object.hasOwn(phaseKeys, next.phase)) throw new Error('invalid setup status');
+      if (!next || !Object.prototype.hasOwnProperty.call(phaseKeys, next.phase) ||
+          (next.prompt !== null && !Object.prototype.hasOwnProperty.call(promptKeys, next.prompt))) throw new Error('invalid setup status');
       const otherAlias = channelAlias && (next.alias !== null || next.setup_id || next.candidate) && next.alias !== channelAlias;
       if (next.phase === 'unavailable' || otherAlias) {
         clearInputs();
