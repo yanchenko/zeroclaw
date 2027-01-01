@@ -7,18 +7,73 @@ pub mod testing;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::sop::types::SopRunStatus;
 use zeroclaw_config::schema::{SopConfig, SopRunStoreBackend};
 
 pub use model::{
     ClaimToken, PersistedRun, ProposalKind, ProposalRecord, ProposalStatus, RetentionPolicy,
-    SOP_STORE_VERSION, SopEventRecord,
+    SOP_STORE_VERSION, SopEventRecord, WebhookQueueAdmission, WebhookReceipt,
 };
 pub use sqlite::SqliteRunStore;
 
+/// A process-local lease protecting an indexed archive from pruning until
+/// its potentially detached blocking open resolves. After process restart
+/// no such open remains, so missing files may be reconciled normally.
+pub struct DiagnosticArchiveReservation {
+    path: PathBuf,
+    _pending: Arc<()>,
+}
+
+fn pending_archive_opens() -> &'static Mutex<HashMap<PathBuf, Weak<()>>> {
+    static PENDING: OnceLock<Mutex<HashMap<PathBuf, Weak<()>>>> = OnceLock::new();
+    PENDING.get_or_init(Mutex::default)
+}
+
+impl DiagnosticArchiveReservation {
+    fn new(path: PathBuf) -> Self {
+        let mut pending = pending_archive_opens()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.retain(|_, lease| lease.strong_count() != 0);
+        let lease = pending
+            .get(&path)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let lease = Arc::new(());
+                pending.insert(path.clone(), Arc::downgrade(&lease));
+                lease
+            });
+        Self {
+            path,
+            _pending: lease,
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn opening(path: &Path) -> bool {
+        pending_archive_opens()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+            .is_some_and(|lease| lease.strong_count() != 0)
+    }
+}
+
 pub trait SopRunStore: Send + Sync {
+    /// Record archive ownership only for an existing durable run. A volatile
+    /// store cannot promise retention cleanup across restart.
+    fn register_diagnostic_archive(
+        &self,
+        _run_id: &str,
+    ) -> Result<Option<DiagnosticArchiveReservation>, StoreError> {
+        Ok(None)
+    }
+
     /// A view sharing this store's data that refuses lock/writer contention.
     /// Used only while an RPC holds current authority through a synchronous
     /// effect. Unknown backends fail closed instead of silently waiting.
@@ -26,6 +81,38 @@ pub trait SopRunStore: Send + Sync {
         Err(StoreError::Backend(crate::i18n::get_required_cli_string(
             "sop-store-nonblocking-unavailable",
         )))
+    }
+
+    // Durable webhook admission is deliberately unsupported by volatile stores.
+    fn is_webhook_queue_run(&self, _run_id: &str) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+    fn webhook_receipt(&self, _key_hash: &str) -> Result<Option<WebhookReceipt>, StoreError> {
+        Ok(None)
+    }
+    fn accept_queued_webhook(
+        &self,
+        _run: &PersistedRun,
+        _receipt: &WebhookReceipt,
+        _max_queued: usize,
+    ) -> Result<WebhookQueueAdmission, StoreError> {
+        Err(StoreError::Backend(
+            "durable webhook queue unavailable".into(),
+        ))
+    }
+    fn queued_webhooks(&self) -> Result<Vec<(WebhookReceipt, PersistedRun)>, StoreError> {
+        Ok(Vec::new())
+    }
+    fn claim_queued_webhook(
+        &self,
+        _running: &PersistedRun,
+        _prior_revision: u64,
+        _per_sop_cap: usize,
+        _global_cap: usize,
+    ) -> Result<bool, StoreError> {
+        Err(StoreError::Backend(
+            "durable webhook queue unavailable".into(),
+        ))
     }
 
     // ── run state (persistence-resume, state-machine) ──

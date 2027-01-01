@@ -25,7 +25,8 @@ move it). The current layout is:
 │   │   ├── sessions.db         # default chat/session backend
 │   │   └── acp-sessions.db     # ACP protocol sessions
 │   ├── cron/jobs.db            # scheduled job state
-│   ├── sop/runs.db             # optional durable SOP run state
+│   ├── sop/runs.db             # durable SOP run state by default
+│   ├── sop/runs.trace/         # opt-in, bounded per-run diagnostic JSONL
 │   ├── control_plane.db        # task supervision records
 │   ├── state/
 │   │   ├── runtime-trace.jsonl # persisted logs
@@ -57,7 +58,7 @@ new runtime state should be described in terms of `<install>/data/`,
 | ACP sessions | ACP protocol session store | `data/sessions/acp-sessions.db` | `AcpSessionStore` opened at daemon boot and in RPC context | WAL-backed SQLite store, separate from chat sessions | ACP `session/load` and `session/resume` operate on this protocol store, not the chat session backend. |
 | Live RPC/TUI sessions | RPC `SessionStore` | none by itself | `crates/zeroclaw-runtime/src/rpc/session.rs` in-memory map | Process-local; session history persists only through the chat or ACP backend | Live session handles, uploads, cancel tokens, owners, and overrides are runtime state. |
 | Cron jobs | Declarative config membership plus cron SQLite store | `data/cron/jobs.db` | `zeroclaw-runtime::cron` scheduler/store | Read paths do not create `jobs.db`; scheduler owns due/lock state | Declarative jobs are reconciled from config, while run metadata and locks live in the cron DB. |
-| SOP runs | `SopEngine` plus `SopRunStore` | None by default; `data/sop/runs.db` when durable SQLite initialization succeeds | SOP engine active/finished run caches | The durable store owns admission claims and persisted revisions; the engine restores active and terminal state on startup | Store initialization failure logs a warning and falls back to memory. Memory-backed audit records are not the run-lifecycle source of truth. |
+| SOP runs | `SopEngine` plus `SopRunStore` | `data/sop/runs.db` by default when durable SQLite initialization succeeds; opt-in bounded diagnostics in sibling `runs.trace/` | SOP engine active/finished run caches; generic log archive writer owns file append | The durable store owns admission claims and persisted revisions; the engine restores active and terminal state on startup. Indexed diagnostic archive cleanup follows the actual durable run prune. | Store initialization failure logs a warning and falls back to memory. Diagnostic JSONL is not canonical session history or a run-lifecycle source of truth. |
 | Background task supervision | Durable task control plane | `data/control_plane.db` | observer/producer handles plus the daemon-only recovery owner and reaper | Owner PID plus process-start identity prevents recovery from reclaiming live work; heartbeat timeout applies only to producers that emit heartbeats | Background delegates require a task row and atomically settle status, output reference, and error there. A process-local supervisor retries failed terminal writes with capped backoff. Their originating agent alias scopes new-row result and cancellation access; terminal pre-route rows retain exact-ID read compatibility only. Subagent registration remains best-effort and leaves route absent. Background delegate rows record the launching tool-loop session key as principal and refresh a heartbeat while running, leaving only the parent field absent; subagent rows leave heartbeat, parent, and principal fields absent. Goal APIs exist, but end-to-end goal execution is not yet wired. |
 | Background delegate output | Delegate output artifact | `<workspace>/delegate_results/<task-id>.json` | delegate tool cancellation registry and running future | Output files survive restart; live cancellation handles do not | Current artifacts contain task identity and output but no lifecycle status, error, or timestamps. Reads take lifecycle state from the task row; legacy status-bearing files are fallback-only when no row exists. |
 | Runtime logs | `zeroclaw-log` event schema and subscriber layer | `data/state/runtime-trace.jsonl` when persistence is enabled | broadcast hook, JSONL writer, `/api/logs` reader, `Observer` bridge | Rolling/full/none persistence is config-controlled; dashboard SSE receives events even when JSONL is disabled | Logs are evidence and observability, not the source of user config or session state. |
@@ -154,7 +155,7 @@ the instance.
 - ACP session store: `crates/zeroclaw-infra/src/acp_session_store.rs`
 - RPC live sessions: `crates/zeroclaw-runtime/src/rpc/session.rs`
 - Cron persistence: `crates/zeroclaw-runtime/src/cron/store.rs`
-- SOP persistence: `crates/zeroclaw-runtime/src/sop/store/`
+- SOP persistence: `crates/zeroclaw-sop/src/sop/store/`
 - Background task and goal supervision: `crates/zeroclaw-runtime/src/control_plane/`
 - Background delegation results: `crates/zeroclaw-runtime/src/tools/delegate.rs`
 - Logs: `crates/zeroclaw-log/`

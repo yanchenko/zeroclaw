@@ -13,6 +13,7 @@ pub mod graph;
 pub mod metrics;
 mod port;
 pub mod procedural_memory;
+pub mod queue;
 pub mod route;
 pub mod rundata;
 pub mod schema;
@@ -20,6 +21,7 @@ pub mod scope;
 pub mod step_contract;
 pub mod store;
 pub mod tools;
+mod trace_archive;
 pub mod trigger_registry;
 pub mod trigger_source;
 pub mod types;
@@ -35,7 +37,7 @@ mod session_prompt_turn_tests;
 #[cfg(test)]
 mod turn_reassembly_tests;
 
-pub(crate) use port::default_sop_runtime_port;
+pub use port::default_sop_runtime_port;
 pub use tools::{sop_advance, sop_approve, sop_execute, sop_list, sop_status, sop_workshop};
 
 pub use approval::ApprovalDecision;
@@ -201,7 +203,9 @@ pub fn build_sop_engine_with_capability(
     // startup, so fall back to in-memory with a loud log. The run store is anchored
     // at the daemon data dir, so a durable store lands at `<data_dir>/sop/runs.db`
     // unless `[sop] run_state_dir` overrides it.
+    let mut store_open_failed = false;
     let store = store::build_run_store(&config, data_dir).unwrap_or_else(|e| {
+        store_open_failed = true;
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -230,6 +234,7 @@ pub fn build_sop_engine_with_capability(
     capabilities.register(capability::LlmGenerateCapability::new(llm_adapter));
     let mut engine = SopEngine::new(config)
         .with_store(store)
+        .with_queue_store_open_failed(store_open_failed)
         .with_metrics(SopMetricsCollector::shared())
         .with_run_notifier(run_tx)
         .with_approval_broker(approval_broker)
@@ -292,7 +297,7 @@ pub fn resolve_sops_dir(install_root: &Path, config_dir: Option<&str>) -> PathBu
 
 /// Resolve `<sops_dir>/<name>`, accepting only a single normal path
 /// component so caller-controlled names cannot escape the SOP root.
-pub(crate) fn resolve_sop_dir(sops_dir: &Path, name: &str) -> Result<PathBuf> {
+pub fn resolve_sop_dir(sops_dir: &Path, name: &str) -> Result<PathBuf> {
     let mut components = Path::new(name).components();
     let single_normal = matches!(
         (components.next(), components.next()),

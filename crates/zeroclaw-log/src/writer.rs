@@ -1243,7 +1243,7 @@ fn write_row(
 
 /// How far a row's bytes got into the file.
 #[derive(Debug)]
-enum Appended {
+pub(crate) enum Appended {
     /// All of them.
     Whole,
     /// All but the newline that ends the row.
@@ -1254,7 +1254,10 @@ enum Appended {
 /// far it got. `Err` means the event itself is incomplete in the file, or
 /// absent. `Write::write_all` cannot tell that from a failure on the last
 /// byte, which leaves an event that a reader accepts.
-fn write_row_bytes<W: Write + ?Sized>(file: &mut W, row: &[u8]) -> std::io::Result<Appended> {
+pub(crate) fn write_row_bytes<W: Write + ?Sized>(
+    file: &mut W,
+    row: &[u8],
+) -> std::io::Result<Appended> {
     let mut written = 0;
     let err = loop {
         if written == row.len() {
@@ -1742,6 +1745,7 @@ pub fn record_event(event: LogEvent) {
     let Some(value) = serialize_event(&event) else {
         return;
     };
+    crate::archive::offer(&value);
     observer_bridge::forward(&event);
     crate::export_bridge::forward(&event);
     broadcast_event(&event, &value, current_broadcast_hook());
@@ -1798,6 +1802,7 @@ fn record_tool_event_with_wait(event: LogEvent, payload: ToolLogPayload, mut wai
             warn_stalled_writer(&writer.policy.path, WRITER_STALL_AFTER);
         }
         drop(writer);
+        crate::archive::offer(&frame);
         observer_bridge::forward_to(&rich, observer);
         if let Some(exporter) = exporter {
             exporter.emit(&rich);
@@ -2707,6 +2712,99 @@ mod tests {
             worker_dead,
             shared: Arc::new(WriterShared::new()),
         }));
+    }
+
+    #[test]
+    fn scoped_archive_reuses_plain_and_rich_normalized_events_without_ephemerals() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = crate::archive::private_tempdir();
+        install_writer(tmp.path(), 100);
+        let path = tmp.path().join("selected.jsonl");
+        let writer = crate::archive::ArchiveWriter::open(&path, 128 * 1024).unwrap();
+        let route = writer.route(|value| Some(value.clone()));
+        let mut plain = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        plain.attributes = serde_json::json!({"archive_route_id":route.id(),"data":"plain"});
+        plain.ephemeral_attributes = serde_json::json!({"pair_code":"never-retain-ephemeral"});
+        let plain_id = plain.id.clone();
+        record_event(plain);
+        let mut rich = LogEvent::new(Severity::Info, "test", EventCategory::Tool);
+        rich.attributes = serde_json::json!({"archive_route_id":route.id()});
+        let rich_id = rich.id.clone();
+        let payload = ToolLogPayload::capture(
+            "example",
+            "example",
+            || serde_json::json!({"input":"normalized-rich"}),
+        );
+        record_tool_event(rich, payload);
+        let mut huge = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        huge.attributes =
+            serde_json::json!({"archive_route_id":route.id(),"data":"x".repeat(20 * 1024)});
+        let huge_id = huge.id.clone();
+        record_event(huge);
+        let unrelated = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        let unrelated_id = unrelated.id.clone();
+        record_event(unrelated);
+        let retired = route.id().to_owned();
+        route.finish(false);
+        let mut late = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        late.attributes = serde_json::json!({"archive_route_id":retired});
+        let late_id = late.id.clone();
+        record_event(late);
+
+        let next_route = writer.route(|value| Some(value.clone()));
+        let mut next = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        next.attributes = serde_json::json!({"archive_route_id":next_route.id()});
+        let next_id = next.id.clone();
+        record_event(next);
+        next_route.finish(false);
+        assert!(writer.finish(true).wait(Duration::from_secs(5)));
+        flush_for_test().unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        let rows: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["archive_status"] == "segment_started")
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["archive_status"] == "segment_closed")
+                .count(),
+            1
+        );
+        let ids: Vec<_> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        assert_eq!(ids, [plain_id.as_str(), rich_id.as_str(), next_id.as_str()]);
+        assert!(
+            !ids.contains(&unrelated_id.as_str())
+                && !ids.contains(&late_id.as_str())
+                && !ids.contains(&huge_id.as_str())
+        );
+        assert!(!text.contains("never-retain-ephemeral"));
+        assert_eq!(
+            rows.iter().find(|row| row["id"] == rich_id).unwrap()["attributes"]["input"],
+            "normalized-rich"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row["archive_status"] == "segment_closed"
+                    && row["dropped"].as_u64().unwrap_or(0) >= 1)
+        );
+        assert!(rows.iter().any(
+            |row| row["archive_status"] == "segment_closed" && row["terminal_observed"] == true
+        ));
+        let global: Vec<Value> = fs::read_to_string(tmp.path().join("state").join(LOG_FILE))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for id in [plain_id, rich_id, huge_id, unrelated_id, late_id, next_id] {
+            assert_eq!(global.iter().filter(|row| row["id"] == id).count(), 1);
+        }
     }
 
     #[test]

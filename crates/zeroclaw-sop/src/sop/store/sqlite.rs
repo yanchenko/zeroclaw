@@ -1,6 +1,6 @@
 //! Durable SQLite-backed [`SopRunStore`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::{Duration, Utc};
@@ -8,8 +8,12 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::model::{
     ClaimToken, PersistedRun, ProposalRecord, ProposalStatus, RetentionPolicy, SopEventRecord,
+    WebhookQueueAdmission, WebhookReceipt,
 };
-use super::{RETAINED_TERMINAL_ROLLBACK_HOLDER, SopRunStore, StoreError, pending_capacity_member};
+use super::{
+    DiagnosticArchiveReservation, RETAINED_TERMINAL_ROLLBACK_HOLDER, SopRunStore, StoreError,
+    pending_capacity_member,
+};
 
 /// Default claim lease. The concurrency tick renews via `heartbeat_claim`;
 /// the reaper reclaims claims past this without a heartbeat.
@@ -50,6 +54,15 @@ CREATE TABLE IF NOT EXISTS sop_claims (
     json          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sop_claims_sop ON sop_claims(sop_name);
+CREATE TABLE IF NOT EXISTS sop_webhook_receipts (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    key_hash TEXT NOT NULL UNIQUE,
+    run_id TEXT NOT NULL UNIQUE,
+    json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sop_trace_archives (
+    run_id TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS sop_proposals (
     id     TEXT PRIMARY KEY,
     status TEXT NOT NULL,
@@ -119,32 +132,149 @@ fn guard_terminal(
     Ok(())
 }
 
+/// Shared claim insertion. Caller must hold an IMMEDIATE write transaction
+/// and perform the appropriate run-status/revision guard first.
+fn insert_claim_under_caps(
+    tx: &rusqlite::Transaction<'_>,
+    run_id: &str,
+    sop_name: &str,
+    per_sop_cap: usize,
+    global_cap: usize,
+) -> Result<Option<ClaimToken>, StoreError> {
+    // Already claimed?
+    let claimed: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM sop_claims WHERE run_id=?1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    if claimed.is_some() {
+        return Ok(None);
+    }
+    // The caller holds an IMMEDIATE transaction: both caps and the INSERT
+    // use one database-wide write serialization boundary.
+    let per_sop: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM sop_claims WHERE sop_name=?1",
+            params![sop_name],
+            |r| r.get(0),
+        )
+        .map_err(sql_err)?;
+    if per_sop as usize >= per_sop_cap {
+        return Ok(None);
+    }
+    let total: i64 = tx
+        .query_row("SELECT COUNT(*) FROM sop_claims", [], |r| r.get(0))
+        .map_err(sql_err)?;
+    if total as usize >= global_cap {
+        return Ok(None);
+    }
+    let now = Utc::now();
+    let token = ClaimToken {
+        run_id: run_id.to_string(),
+        sop_name: sop_name.to_string(),
+        claimed_at: now.to_rfc3339(),
+        lease_expires: (now + Duration::seconds(DEFAULT_CLAIM_LEASE_SECS)).to_rfc3339(),
+        holder: format!("pid-{}", std::process::id()),
+    };
+    let json = serde_json::to_string(&token)?;
+    tx.execute(
+        "INSERT INTO sop_claims (run_id, sop_name, lease_expires, json) VALUES (?1, ?2, ?3, ?4)",
+        params![token.run_id, token.sop_name, token.lease_expires, json],
+    )
+    .map_err(sql_err)?;
+    Ok(Some(token))
+}
+
 /// Durable run store. Selected by `build_run_store` when `persist_runs = true`
 /// with the default `"sqlite"` backend.
 pub struct SqliteRunStore {
     conn: Arc<Mutex<Connection>>,
     nonblocking: bool,
+    durable: bool,
+    archive_dir: Option<PathBuf>,
 }
 
 impl SqliteRunStore {
     /// Open (creating if absent) a database at `path`.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open(path).map_err(sql_err)?;
-        Self::init(conn)
+        // Canonical physical database identity also shares opening leases
+        // across replacement store generations and path aliases.
+        let archive_dir = path
+            .canonicalize()
+            .ok()
+            .map(|path| path.with_extension("trace"));
+        Self::init(conn, true, archive_dir)
     }
 
     /// In-memory database (tests + the no-durability fallback).
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory().map_err(sql_err)?;
-        Self::init(conn)
+        Self::init(conn, false, None)
     }
 
-    fn init(conn: Connection) -> Result<Self, StoreError> {
+    fn init(
+        conn: Connection,
+        durable: bool,
+        archive_dir: Option<PathBuf>,
+    ) -> Result<Self, StoreError> {
         conn.execute_batch(SCHEMA).map_err(sql_err)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             nonblocking: false,
+            durable,
+            archive_dir,
         })
+    }
+
+    /// Reconcile only archives registered to actual durable run rows. An
+    /// index entry survives the run prune until the private file is removed.
+    fn prune_diagnostic_archives(&self) -> Result<(), StoreError> {
+        let Some(dir) = &self.archive_dir else {
+            return Ok(());
+        };
+        let pending = {
+            let db = self.lock()?;
+            let mut statement = db
+                .prepare(
+                    "SELECT run_id FROM sop_trace_archives a WHERE NOT EXISTS
+                 (SELECT 1 FROM sop_runs r WHERE r.run_id=a.run_id) LIMIT 128",
+                )
+                .map_err(sql_err)?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(sql_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
+        };
+        for run_id in pending {
+            if !crate::sop::trace_archive::valid_run_id(&run_id) {
+                continue;
+            }
+            let path = dir.join(format!("{run_id}.jsonl"));
+            if DiagnosticArchiveReservation::opening(&path) {
+                continue;
+            }
+            let removed = match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                    zeroclaw_log::archive::remove_if_closed(&path).unwrap_or(false)
+                }
+                _ => false,
+            };
+            if removed {
+                self.lock()?
+                    .execute(
+                        "DELETE FROM sop_trace_archives WHERE run_id=?1 AND NOT EXISTS
+                     (SELECT 1 FROM sop_runs WHERE run_id=?1)",
+                        params![run_id],
+                    )
+                    .map_err(sql_err)?;
+            }
+        }
+        Ok(())
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
@@ -170,10 +300,201 @@ impl SqliteRunStore {
 }
 
 impl SopRunStore for SqliteRunStore {
+    fn register_diagnostic_archive(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<DiagnosticArchiveReservation>, StoreError> {
+        let Some(dir) = &self.archive_dir else {
+            return Ok(None);
+        };
+        if !crate::sop::trace_archive::valid_run_id(run_id) {
+            return Ok(None);
+        }
+        // Reserve before registration, including across independent SQLite
+        // connections owned by a replacement runtime generation.
+        let reservation = DiagnosticArchiveReservation::new(dir.join(format!("{run_id}.jsonl")));
+        let db = self.lock()?;
+        db.execute(
+            "INSERT OR IGNORE INTO sop_trace_archives(run_id)
+             SELECT run_id FROM sop_runs WHERE run_id=?1",
+            params![run_id],
+        )
+        .map_err(sql_err)?;
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sop_runs WHERE run_id=?1)",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .map_err(sql_err)?;
+        Ok(exists.then_some(reservation))
+    }
+
+    fn is_webhook_queue_run(&self, run_id: &str) -> Result<bool, StoreError> {
+        let db = self.lock()?;
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sop_webhook_receipts WHERE run_id=?1)",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .map_err(sql_err)
+    }
+    fn webhook_receipt(&self, key_hash: &str) -> Result<Option<WebhookReceipt>, StoreError> {
+        let db = self.lock()?;
+        let json: Option<String> = db
+            .query_row(
+                "SELECT json FROM sop_webhook_receipts WHERE key_hash=?1",
+                params![key_hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        json.map(|raw| serde_json::from_str(&raw))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    fn accept_queued_webhook(
+        &self,
+        run: &PersistedRun,
+        receipt: &WebhookReceipt,
+        max_queued: usize,
+    ) -> Result<WebhookQueueAdmission, StoreError> {
+        use super::super::types::SopRunStatus;
+        if !self.durable
+            || max_queued == 0
+            || run.run.status != SopRunStatus::Queued
+            || run.run_id() != receipt.run_id
+            || run.run.sop_name != receipt.sop_name
+        {
+            return Err(StoreError::Backend(
+                "invalid durable webhook admission".into(),
+            ));
+        }
+        let mut db = self.lock()?;
+        let tx = write_transaction(&mut db)?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT json FROM sop_webhook_receipts WHERE key_hash=?1",
+                params![receipt.key_hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if let Some(raw) = existing {
+            let existing: WebhookReceipt = serde_json::from_str(&raw)?;
+            return Ok(if existing.request_hash == receipt.request_hash {
+                WebhookQueueAdmission::Existing(existing)
+            } else {
+                WebhookQueueAdmission::Conflict
+            });
+        }
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM sop_runs WHERE terminal=0 AND json_extract(json,'$.run.status')='queued'", [], |r| r.get(0)).map_err(sql_err)?;
+        if count as usize >= max_queued {
+            return Ok(WebhookQueueAdmission::Full);
+        }
+        tx.execute("INSERT INTO sop_runs (run_id, revision, terminal, last_progress_at, json) VALUES (?1,?2,0,?3,?4)", params![run.run_id(), run.revision as i64, run.last_progress_at, serde_json::to_string(run)?]).map_err(sql_err)?;
+        tx.execute(
+            "INSERT INTO sop_webhook_receipts (key_hash,run_id,json) VALUES (?1,?2,?3)",
+            params![
+                receipt.key_hash,
+                receipt.run_id,
+                serde_json::to_string(receipt)?
+            ],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "INSERT INTO sop_events (run_id,ts,kind,payload) VALUES (?1,?2,'run_queued','{}')",
+            params![run.run_id(), run.last_progress_at],
+        )
+        .map_err(sql_err)?;
+        // Keep live receipts and a bounded window of completed/pruned receipts.
+        tx.execute("DELETE FROM sop_webhook_receipts WHERE run_id NOT IN (SELECT run_id FROM sop_runs) AND seq NOT IN (SELECT seq FROM sop_webhook_receipts WHERE run_id NOT IN (SELECT run_id FROM sop_runs) ORDER BY seq DESC LIMIT 4096)", []).map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(WebhookQueueAdmission::Accepted(receipt.clone()))
+    }
+
+    fn queued_webhooks(&self) -> Result<Vec<(WebhookReceipt, PersistedRun)>, StoreError> {
+        if !self.durable {
+            return Ok(Vec::new());
+        }
+        let db = self.lock()?;
+        let mut stmt = db.prepare("SELECT q.json,r.json FROM sop_webhook_receipts q JOIN sop_runs r ON q.run_id=r.run_id WHERE r.terminal=0 AND json_extract(r.json,'$.run.status')='queued' ORDER BY q.seq").map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(sql_err)?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (receipt, run) = row.map_err(sql_err)?;
+            entries.push((serde_json::from_str(&receipt)?, serde_json::from_str(&run)?));
+        }
+        Ok(entries)
+    }
+
+    fn claim_queued_webhook(
+        &self,
+        running: &PersistedRun,
+        prior_revision: u64,
+        per_sop_cap: usize,
+        global_cap: usize,
+    ) -> Result<bool, StoreError> {
+        use super::super::types::SopRunStatus;
+        if !self.durable
+            || running.run.status != SopRunStatus::Running
+            || running.revision != prior_revision.saturating_add(1)
+        {
+            return Err(StoreError::Backend(
+                "invalid queued webhook transition".into(),
+            ));
+        }
+        let mut db = self.lock()?;
+        let tx = write_transaction(&mut db)?;
+        let existing: Option<String> = tx.query_row("SELECT r.json FROM sop_runs r JOIN sop_webhook_receipts q ON r.run_id=q.run_id WHERE r.run_id=?1 AND r.terminal=0 AND r.revision=?2", params![running.run_id(),prior_revision as i64], |r| r.get(0)).optional().map_err(sql_err)?;
+        let Some(existing) = existing else {
+            return Ok(false);
+        };
+        let existing: PersistedRun = serde_json::from_str(&existing)?;
+        if existing.run.status != SopRunStatus::Queued
+            || existing.run.sop_name != running.run.sop_name
+        {
+            return Ok(false);
+        }
+        if insert_claim_under_caps(
+            &tx,
+            running.run_id(),
+            &running.run.sop_name,
+            per_sop_cap,
+            global_cap,
+        )?
+        .is_none()
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE sop_runs SET revision=?1,last_progress_at=?2,json=?3 WHERE run_id=?4",
+            params![
+                running.revision as i64,
+                running.last_progress_at,
+                serde_json::to_string(running)?,
+                running.run_id()
+            ],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "INSERT INTO sop_events (run_id,ts,kind,payload) VALUES (?1,?2,'run_dequeued','{}')",
+            params![running.run_id(), running.last_progress_at],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(true)
+    }
+
     fn nonblocking(&self) -> Result<Arc<dyn SopRunStore>, StoreError> {
         Ok(Arc::new(Self {
             conn: Arc::clone(&self.conn),
             nonblocking: true,
+            durable: self.durable,
+            archive_dir: self.archive_dir.clone(),
         }))
     }
 
@@ -486,9 +807,10 @@ impl SopRunStore for SqliteRunStore {
         per_sop_cap: usize,
         global_cap: usize,
     ) -> Result<Option<ClaimToken>, StoreError> {
-        let g = self.lock()?;
+        let mut g = self.lock()?;
+        let tx = write_transaction(&mut g)?;
         // A terminal run is not re-claimable.
-        let terminal: Option<i64> = g
+        let terminal: Option<i64> = tx
             .query_row(
                 "SELECT terminal FROM sop_runs WHERE run_id=?1",
                 params![run_id],
@@ -499,52 +821,23 @@ impl SopRunStore for SqliteRunStore {
         if terminal == Some(1) {
             return Ok(None);
         }
-        // Already claimed?
-        let claimed: Option<i64> = g
+        let existing: Option<String> = tx
             .query_row(
-                "SELECT 1 FROM sop_claims WHERE run_id=?1",
+                "SELECT json FROM sop_runs WHERE run_id=?1 AND terminal=0",
                 params![run_id],
                 |r| r.get(0),
             )
             .optional()
             .map_err(sql_err)?;
-        if claimed.is_some() {
-            return Ok(None);
+        if let Some(existing) = existing {
+            let record: PersistedRun = serde_json::from_str(&existing)?;
+            if record.run.status == super::super::types::SopRunStatus::Queued {
+                return Ok(None);
+            }
         }
-        // Both caps are enforced while the connection lock is held, so the
-        // read-counts + insert are atomic within the process (mirrors the engine
-        // `can_start`). A cap of 0 admits nothing.
-        let per_sop: i64 = g
-            .query_row(
-                "SELECT COUNT(*) FROM sop_claims WHERE sop_name=?1",
-                params![sop_name],
-                |r| r.get(0),
-            )
-            .map_err(sql_err)?;
-        if per_sop as usize >= per_sop_cap {
-            return Ok(None);
-        }
-        let total: i64 = g
-            .query_row("SELECT COUNT(*) FROM sop_claims", [], |r| r.get(0))
-            .map_err(sql_err)?;
-        if total as usize >= global_cap {
-            return Ok(None);
-        }
-        let now = Utc::now();
-        let token = ClaimToken {
-            run_id: run_id.to_string(),
-            sop_name: sop_name.to_string(),
-            claimed_at: now.to_rfc3339(),
-            lease_expires: (now + Duration::seconds(DEFAULT_CLAIM_LEASE_SECS)).to_rfc3339(),
-            holder: format!("pid-{}", std::process::id()),
-        };
-        let json = serde_json::to_string(&token)?;
-        g.execute(
-            "INSERT INTO sop_claims (run_id, sop_name, lease_expires, json) VALUES (?1, ?2, ?3, ?4)",
-            params![token.run_id, token.sop_name, token.lease_expires, json],
-        )
-        .map_err(sql_err)?;
-        Ok(Some(token))
+        let token = insert_claim_under_caps(&tx, run_id, sop_name, per_sop_cap, global_cap)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(token)
     }
 
     fn renew_claim_for_restore(
@@ -819,6 +1112,16 @@ impl SopRunStore for SqliteRunStore {
                 )
                 .map_err(sql_err)?;
         }
+        drop(g);
+        if let Err(error) = self.prune_diagnostic_archives() {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(serde_json::json!({"error":error.to_string()})),
+                "SOP diagnostic archive cleanup deferred"
+            );
+        }
         Ok(dropped)
     }
 
@@ -870,6 +1173,124 @@ mod tests {
         PersistedRun::new(r, last_progress.to_string(), SopTriggerSource::Manual)
     }
 
+    #[test]
+    fn trace_archive_retention_follows_actual_durable_run_pruning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteRunStore::open(&tmp.path().join("runs.db")).unwrap();
+        let dir = store.archive_dir.clone().unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for (id, time) in [
+            ("run-old", "2026-01-01T00:00:00Z"),
+            ("run-new", "2026-02-01T00:00:00Z"),
+        ] {
+            let active = run(id, SopRunStatus::Running, time);
+            store.save_run(&active).unwrap();
+            assert!(store.register_diagnostic_archive(id).unwrap().is_some());
+            let mut terminal = run(id, SopRunStatus::Completed, time);
+            terminal.revision = 1;
+            store.finish_run(id, &terminal).unwrap();
+            let file = dir.join(format!("{id}.jsonl"));
+            let route = zeroclaw_log::archive::ArchiveRoute::open(&file, 128 * 1024, |value| {
+                Some(value.clone())
+            })
+            .unwrap();
+            assert!(route.finish(true).wait(std::time::Duration::from_secs(5)));
+        }
+        let active = run("run-active", SopRunStatus::Running, "2026-03-01T00:00:00Z");
+        store.save_run(&active).unwrap();
+        assert!(
+            store
+                .register_diagnostic_archive("run-active")
+                .unwrap()
+                .is_some()
+        );
+        let active_file = dir.join("run-active.jsonl");
+        let route = zeroclaw_log::archive::ArchiveRoute::open(&active_file, 128 * 1024, |value| {
+            Some(value.clone())
+        })
+        .unwrap();
+        assert!(route.finish(false).wait(std::time::Duration::from_secs(5)));
+        assert_eq!(
+            store
+                .prune(&RetentionPolicy {
+                    max_terminal: 1,
+                    keep_secs: None
+                })
+                .unwrap(),
+            1
+        );
+        assert!(!dir.join("run-old.jsonl").exists());
+        assert!(dir.join("run-new.jsonl").exists());
+        assert!(active_file.exists());
+        // An unindexed lookalike was never owned by this run store.
+        let unrelated = dir.join("run-unindexed.jsonl");
+        let route = zeroclaw_log::archive::ArchiveRoute::open(&unrelated, 128 * 1024, |value| {
+            Some(value.clone())
+        })
+        .unwrap();
+        assert!(route.finish(false).wait(std::time::Duration::from_secs(5)));
+        store
+            .prune(&RetentionPolicy {
+                max_terminal: 1,
+                keep_secs: None,
+            })
+            .unwrap();
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn pruned_run_keeps_archive_index_while_detached_open_is_pending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("runs.db");
+        let store = SqliteRunStore::open(&db_path).unwrap();
+        let dir = store.archive_dir.clone().unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let id = "run-late";
+        let active = run(id, SopRunStatus::Running, "2025-01-01T00:00:00Z");
+        store.save_run(&active).unwrap();
+        let pending = store.register_diagnostic_archive(id).unwrap().unwrap();
+        let file = dir.join("run-late.jsonl");
+        let late_file = file.clone();
+        let (go, blocked) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            blocked.recv().unwrap();
+            let route =
+                zeroclaw_log::archive::ArchiveRoute::open(&late_file, 128 * 1024, |value| {
+                    Some(value.clone())
+                })
+                .unwrap();
+            drop(pending);
+            assert!(route.finish(false).wait(std::time::Duration::from_secs(5)));
+        });
+        // A driver aborted at a reload deadline can settle before its
+        // blocking archive open returns. The next generation prunes.
+        let mut terminal = run(id, SopRunStatus::Completed, "2025-01-01T00:00:00Z");
+        terminal.revision = 1;
+        store.finish_run(id, &terminal).unwrap();
+        let reloaded = SqliteRunStore::open(&db_path).unwrap();
+        let retention = RetentionPolicy {
+            max_terminal: 0,
+            keep_secs: Some(1),
+        };
+        assert_eq!(reloaded.prune(&retention).unwrap(), 1);
+        assert!(!file.exists());
+        go.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(file.exists());
+        reloaded.prune(&retention).unwrap();
+        assert!(!file.exists());
+    }
+
     fn ev(run_id: &str, kind: &str) -> SopEventRecord {
         SopEventRecord {
             run_id: run_id.to_string(),
@@ -880,6 +1301,75 @@ mod tests {
             reason: None,
             payload: json!({}),
         }
+    }
+
+    #[test]
+    fn webhook_queue_claims_are_atomic_across_connections_and_cancel_is_final() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("queue.db");
+        let a = SqliteRunStore::open(&path).unwrap();
+        let b = SqliteRunStore::open(&path).unwrap();
+        let mut one = run("one", SopRunStatus::Queued, "2026-01-01T00:00:00Z");
+        let mut two = run("two", SopRunStatus::Queued, "2026-01-01T00:00:00Z");
+        for r in [&mut one, &mut two] {
+            r.run.trigger_event.source = SopTriggerSource::Webhook;
+            r.trigger_source = SopTriggerSource::Webhook;
+        }
+        let receipt = |r: &PersistedRun| WebhookReceipt {
+            key_hash: r.run_id().to_string(),
+            request_hash: "input".into(),
+            sop_name: r.run.sop_name.clone(),
+            run_id: r.run_id().to_string(),
+            definition_hash: "definition".into(),
+            authority_hash: "authority".into(),
+        };
+        assert!(matches!(
+            a.accept_queued_webhook(&one, &receipt(&one), 2).unwrap(),
+            WebhookQueueAdmission::Accepted(_)
+        ));
+        assert!(matches!(
+            b.accept_queued_webhook(&two, &receipt(&two), 2).unwrap(),
+            WebhookQueueAdmission::Accepted(_)
+        ));
+        let mut conflict = receipt(&one);
+        conflict.request_hash = "different".into();
+        assert!(matches!(
+            b.accept_queued_webhook(&one, &conflict, 2).unwrap(),
+            WebhookQueueAdmission::Conflict
+        ));
+        let mut running_one = one.clone();
+        running_one.revision = 1;
+        running_one.run.status = SopRunStatus::Running;
+        let mut running_two = two.clone();
+        running_two.revision = 1;
+        running_two.run.status = SopRunStatus::Running;
+        let barrier = std::sync::Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let x = scope.spawn(|| {
+                barrier.wait();
+                a.claim_queued_webhook(&running_one, 0, 1, 1).unwrap()
+            });
+            let y = scope.spawn(|| {
+                barrier.wait();
+                b.claim_queued_webhook(&running_two, 0, 1, 1).unwrap()
+            });
+            (x.join().unwrap(), y.join().unwrap())
+        });
+        assert_ne!(first, second);
+        assert_eq!(a.claim_counts("deploy").unwrap(), (1, 1));
+        let (mut cancelled, attempt) = if first {
+            (two, running_two)
+        } else {
+            (one, running_one)
+        };
+        cancelled.revision = 1;
+        cancelled.run.status = SopRunStatus::Cancelled;
+        b.finish_run(cancelled.run_id(), &cancelled).unwrap();
+        assert!(!a.claim_queued_webhook(&attempt, 0, 2, 2).unwrap());
+        assert_eq!(
+            b.load_run(cancelled.run_id()).unwrap().unwrap().run.status,
+            SopRunStatus::Cancelled
+        );
     }
 
     #[test]

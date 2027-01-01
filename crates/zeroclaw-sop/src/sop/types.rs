@@ -733,6 +733,8 @@ pub struct SopEvent {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SopRunStatus {
+    /// Durably accepted, not yet holding an execution claim.
+    Queued,
     Pending,
     Running,
     /// An operator requested cancellation while work was in flight. The run
@@ -750,6 +752,7 @@ pub enum SopRunStatus {
 impl fmt::Display for SopRunStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Queued => write!(f, "queued"),
             Self::Pending => write!(f, "pending"),
             Self::Running => write!(f, "running"),
             Self::CancelRequested => write!(f, "cancel_requested"),
