@@ -12,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_api::attribution::{Attributable, Role};
 use zeroclaw_api::channel::{
     Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage,
-    ChannelModelPickerRequest, DraftProgress, PollRequest, ProgressEvent, RoomCreationOptions,
-    SendMessage,
+    ChannelModelPickerRequest, DraftProgress, FinalStickerPolicy, PollRequest, ProgressEvent,
+    RoomCreationOptions, SendMessage, StickerSelection,
 };
 use zeroclaw_config::schema::{DEFAULT_REPLY_QUEUE_DEPTH, HasReplyPacing, PACING_RECIPIENT_CAP};
 
@@ -30,6 +30,7 @@ enum PacedOp {
     Send(SendMessage),
     /// A completed assistant response. Dispatches to `inner.send_final`.
     SendFinal(SendMessage),
+    SendSticker(SendMessage, StickerSelection, FinalStickerPolicy),
     SendPoll {
         poll: PollRequest,
         cancellation: Option<CancellationToken>,
@@ -49,7 +50,9 @@ impl PacedOp {
     /// The recipient key this op paces against.
     fn recipient(&self) -> &str {
         match self {
-            Self::Send(message) | Self::SendFinal(message) => &message.recipient,
+            Self::Send(message) | Self::SendFinal(message) | Self::SendSticker(message, _, _) => {
+                &message.recipient
+            }
             Self::SendPoll { poll, .. } => &poll.recipient,
             Self::FinalizeDraft { recipient, .. } => recipient,
         }
@@ -58,7 +61,9 @@ impl PacedOp {
     /// Character count of the payload, for the overflow-drop log.
     fn payload_chars(&self) -> usize {
         match self {
-            Self::Send(message) | Self::SendFinal(message) => message.content.chars().count(),
+            Self::Send(message) | Self::SendFinal(message) | Self::SendSticker(message, _, _) => {
+                message.content.chars().count()
+            }
             Self::SendPoll { poll, .. } => {
                 poll.question.chars().count()
                     + poll
@@ -71,11 +76,20 @@ impl PacedOp {
         }
     }
 
+    fn requires_confirmation(&self) -> bool {
+        matches!(self, Self::SendPoll { .. } | Self::SendSticker(..))
+    }
+
     /// Dispatch to the correct inner-channel method for this op.
     async fn dispatch(self, inner: &Arc<dyn Channel>) -> Result<()> {
         match self {
             Self::Send(message) => inner.send(&message).await,
             Self::SendFinal(message) => inner.send_final(&message).await,
+            Self::SendSticker(message, selection, policy_current) => {
+                inner
+                    .send_final_sticker(&message, selection, policy_current)
+                    .await
+            }
             Self::SendPoll {
                 poll,
                 cancellation: Some(cancellation),
@@ -116,8 +130,8 @@ struct PendingSend {
 }
 
 impl PendingSend {
-    fn is_cancelled_poll(&self) -> bool {
-        matches!(self.op, PacedOp::SendPoll { .. }) && self.reply.is_closed()
+    fn is_cancelled_action(&self) -> bool {
+        self.op.requires_confirmation() && self.reply.is_closed()
     }
 }
 
@@ -267,7 +281,7 @@ impl PacedChannel {
             }
             // A cancelled poll no longer needs a slot. Scan only on pressure.
             if state.queue.len() >= self.queue_depth {
-                state.queue.retain(|pending| !pending.is_cancelled_poll());
+                state.queue.retain(|pending| !pending.is_cancelled_action());
             }
 
             let ready = !expires_with_caller
@@ -275,7 +289,7 @@ impl PacedChannel {
                 && !state.worker_running
                 && !state.in_flight()
                 && now >= state.next_allowed_at;
-            if ready && !matches!(op, PacedOp::SendPoll { .. }) {
+            if ready && !op.requires_confirmation() {
                 state.next_allowed_at = now + self.min_interval;
                 let dispatching = Arc::new(());
                 state.in_flight = Arc::downgrade(&dispatching);
@@ -295,8 +309,13 @@ impl PacedChannel {
                     "paced channel queue full: dropping newest outbound message"
                 );
                 // The poll tool treats Ok as confirmation that the poll was posted.
-                if matches!(op, PacedOp::SendPoll { .. }) {
-                    anyhow::bail!("paced channel queue full: native poll was not sent");
+                if op.requires_confirmation() {
+                    match &op {
+                        PacedOp::SendPoll { .. } => {
+                            anyhow::bail!("paced channel queue full: native poll was not sent")
+                        }
+                        _ => anyhow::bail!("paced channel queue full: native sticker was not sent"),
+                    }
                 }
                 dropped = Some(op);
                 (None, None)
@@ -418,7 +437,7 @@ impl PacedChannel {
                         state.worker_running = false;
                         return;
                     };
-                    if pending.is_cancelled_poll() {
+                    if pending.is_cancelled_action() {
                         continue;
                     }
                     state.next_allowed_at = now + min_interval;
@@ -466,6 +485,30 @@ impl Channel for PacedChannel {
     async fn send_final(&self, message: &SendMessage) -> Result<()> {
         self.paced_dispatch(PacedOp::SendFinal(message.clone()))
             .await
+    }
+
+    async fn final_reply_sticker_readiness(
+        &self,
+        recipient: &str,
+        receipt: &str,
+    ) -> zeroclaw_api::channel::ConversationCapabilityReadiness {
+        self.inner
+            .final_reply_sticker_readiness(recipient, receipt)
+            .await
+    }
+
+    async fn send_final_sticker(
+        &self,
+        message: &SendMessage,
+        selection: StickerSelection,
+        policy_current: FinalStickerPolicy,
+    ) -> Result<()> {
+        self.paced_dispatch(PacedOp::SendSticker(
+            message.clone(),
+            selection,
+            policy_current,
+        ))
+        .await
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {

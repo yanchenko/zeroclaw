@@ -41,8 +41,8 @@ pub(crate) fn assert_discovery_report(report: &Value, account: bool, poll_readin
         (
             "final_reply_sticker",
             "current_reply",
-            "unsupported",
-            "unsupported",
+            "implemented",
+            "implemented",
         ),
         (
             "bound_text_question",

@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zeroclaw_api::channel::{
     Channel, ChannelMessage, ChannelModelPickerRequest, ConversationCapabilityReadiness,
-    ListenerHealth, NativePollNotSent, PollRequest, PollVoteReply, ProgressEvent, SendMessage,
+    FinalStickerPolicy, ListenerHealth, NativePollNotSent, PollRequest, PollVoteReply,
+    ProgressEvent, SendMessage, StickerSelection,
 };
 use zeroclaw_config::schema::{
     Config, DEFAULT_MULTI_MESSAGE_DELAY_MS, StreamMode, TELEGRAM_OFFICIAL_API_BASE_URL,
@@ -1325,7 +1326,9 @@ fn incoming_message_body(message: &serde_json::Value) -> Option<(String, bool)> 
         .or_else(|| incoming_checklist_text(message).map(|text| (text, true)))
 }
 
-fn incoming_sticker_text(sticker: &serde_json::Value) -> Option<String> {
+fn regular_sticker_format(
+    sticker: &serde_json::Value,
+) -> Option<crate::telegram_sticker::StickerFormat> {
     use crate::telegram_sticker::StickerFormat;
 
     if sticker.get("type")?.as_str()? != "regular"
@@ -1336,15 +1339,19 @@ fn incoming_sticker_text(sticker: &serde_json::Value) -> Option<String> {
     {
         return None;
     }
-    let format = match (
+    match (
         sticker.get("is_animated")?.as_bool()?,
         sticker.get("is_video")?.as_bool()?,
     ) {
-        (false, false) => StickerFormat::Static,
-        (true, false) => StickerFormat::Animated,
-        (false, true) => StickerFormat::Video,
-        (true, true) => return None,
-    };
+        (false, false) => Some(StickerFormat::Static),
+        (true, false) => Some(StickerFormat::Animated),
+        (false, true) => Some(StickerFormat::Video),
+        (true, true) => None,
+    }
+}
+
+fn incoming_sticker_text(sticker: &serde_json::Value) -> Option<String> {
+    let format = regular_sticker_format(sticker)?;
     let emoji = match sticker.get("emoji") {
         Some(value) => Some(value.as_str()?),
         None => None,
@@ -6323,7 +6330,11 @@ impl TelegramChannel {
     }
 
     /// No raw API errors or identifiers are exposed in capability results.
-    async fn poll_probe(&self, method: &str, args: serde_json::Value) -> Option<serde_json::Value> {
+    async fn bot_api_result(
+        &self,
+        method: &str,
+        args: serde_json::Value,
+    ) -> Option<serde_json::Value> {
         let response = self
             .http_client()
             .post(self.api_url(method))
@@ -6339,6 +6350,86 @@ impl TelegramChannel {
         (data.get("ok").and_then(|v| v.as_bool()) == Some(true))
             .then(|| data.get("result").cloned())
             .flatten()
+    }
+
+    /// First slice: private numeric current ingress only. The existing
+    /// allowlist admits that exact private peer without an extra preflight on
+    /// ordinary text turns; group/topic and unknown routes are not advertised.
+    fn final_sticker_chat(&self, recipient: &str, receipt: &str) -> Option<i64> {
+        let (chat, thread) = Self::poll_destination(recipient)?;
+        if chat <= 0 || thread.is_some() || self.supports_draft_updates() {
+            return None;
+        }
+        let prefix = format!("telegram_{chat}_");
+        receipt
+            .strip_prefix(&prefix)?
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)?;
+        let peers = self.normalized_peer_set();
+        let identity = chat.to_string();
+        if crate::allowlist::is_identity_denied_by(&peers, &[&identity], |entry, user| {
+            entry == user
+        }) || !(crate::allowlist::is_identity_allowed(
+            &peers,
+            &[&identity],
+            crate::allowlist::Match::Sensitive,
+        ) || self.is_trusted_dm_user_id(chat))
+        {
+            return None;
+        }
+        Some(chat)
+    }
+
+    /// A named deny can refer to a username instead of the numeric chat ID.
+    /// Only an explicit send needs the remote lookup in that case.
+    async fn sticker_peer_current(&self, chat: i64) -> bool {
+        let id = chat.to_string();
+        let peers = self.normalized_peer_set();
+        let needs_username = peers.iter().any(|entry| {
+            entry
+                .strip_prefix(crate::allowlist::DENY_PREFIX)
+                .is_some_and(|name| name != "*" && name.parse::<i64>().is_err())
+        });
+        let username = if needs_username {
+            let Some(info) = self
+                .bot_api_result("getChat", serde_json::json!({"chat_id":chat}))
+                .await
+            else {
+                return false;
+            };
+            if info.get("id").and_then(|v| v.as_i64()) != Some(chat)
+                || info.get("type").and_then(|v| v.as_str()) != Some("private")
+            {
+                return false;
+            }
+            Self::normalize_identity(
+                info.get("username")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+            )
+        } else {
+            String::new()
+        };
+        let peers = self.normalized_peer_set();
+        // A username deny introduced after the optional lookup must not be
+        // bypassed. Decline rather than do a second probe in the send path.
+        if !needs_username
+            && peers.iter().any(|entry| {
+                entry
+                    .strip_prefix(crate::allowlist::DENY_PREFIX)
+                    .is_some_and(|name| name != "*" && name.parse::<i64>().is_err())
+            })
+        {
+            return false;
+        }
+        let identities = [id.as_str(), username.as_str()];
+        !crate::allowlist::is_identity_denied_by(&peers, &identities, |entry, user| entry == user)
+            && (crate::allowlist::is_identity_allowed(
+                &peers,
+                &identities,
+                crate::allowlist::Match::Sensitive,
+            ) || self.is_trusted_dm_user_id(chat))
     }
 
     fn poll_destination(recipient: &str) -> Option<(i64, Option<i64>)> {
@@ -6367,7 +6458,7 @@ impl TelegramChannel {
             return Blocked;
         }
         let Some(chat) = self
-            .poll_probe("getChat", serde_json::json!({"chat_id":chat_id}))
+            .bot_api_result("getChat", serde_json::json!({"chat_id":chat_id}))
             .await
         else {
             return Unknown;
@@ -6436,7 +6527,7 @@ impl TelegramChannel {
             id
         };
         let Some(member) = self
-            .poll_probe(
+            .bot_api_result(
                 "getChatMember",
                 serde_json::json!({"chat_id": chat_id, "user_id": bot_id}),
             )
@@ -11650,7 +11741,7 @@ impl Channel for TelegramChannel {
             reaction_remove: Unsupported,
             outbound_attachments: Unsupported,
             final_reply_attachment: Unsupported,
-            final_reply_sticker: Unsupported,
+            final_reply_sticker: Implemented,
             bound_text_question: Unsupported,
             turn_approval: Implemented,
             sop_approval: Implemented,
@@ -11769,6 +11860,114 @@ impl Channel for TelegramChannel {
                     .and_then(|v| v.as_str())
                     .is_some_and(|id| !id.is_empty()),
             telegram_cli_string("channel-telegram-poll-result-unconfirmed")
+        );
+        Ok(())
+    }
+
+    async fn final_reply_sticker_readiness(
+        &self,
+        recipient: &str,
+        receipt: &str,
+    ) -> ConversationCapabilityReadiness {
+        if self.final_sticker_chat(recipient, receipt).is_some() {
+            ConversationCapabilityReadiness::Available
+        } else {
+            ConversationCapabilityReadiness::Unsupported
+        }
+    }
+
+    async fn send_final_sticker(
+        &self,
+        message: &SendMessage,
+        selection: StickerSelection,
+        policy_current: FinalStickerPolicy,
+    ) -> anyhow::Result<()> {
+        let receipt = message
+            .in_reply_to
+            .as_deref()
+            .context("Telegram sticker reply receipt absent")?;
+        let chat = self
+            .final_sticker_chat(&message.recipient, receipt)
+            .context("Telegram sticker reply is unavailable for this conversation")?;
+        let current = || {
+            policy_current()
+                && message.suppress_voice
+                && !message.force_voice
+                && message.attachments.is_empty()
+                && message.merged_in_reply_to.is_empty()
+                && message.content.trim() == selection.emoji()
+                && !message
+                    .cancellation_token
+                    .as_ref()
+                    .is_some_and(|token| token.is_cancelled())
+        };
+        anyhow::ensure!(current(), "Telegram sticker reply changed or cancelled");
+        let set = self
+            .bot_api_result(
+                "getStickerSet",
+                serde_json::json!({"name":selection.pack()}),
+            )
+            .await
+            .context("Telegram sticker set unavailable")?;
+        anyhow::ensure!(
+            set.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|name| selection.matches_named_pack(name))
+                && set.get("sticker_type").and_then(|v| v.as_str()) == Some("regular"),
+            "Telegram regular sticker set unavailable"
+        );
+        let sticker = selection.select_unique_eligible(
+            set.get("stickers")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten(),
+            |sticker| {
+                regular_sticker_format(sticker)?;
+                if sticker
+                    .get("premium_animation")
+                    .is_some_and(|value| !value.is_null())
+                {
+                    return None;
+                }
+                sticker.get("emoji").and_then(|value| value.as_str())
+            },
+        )?;
+        let file = sticker
+            .get("file_id")
+            .and_then(|v| v.as_str())
+            .context("Telegram sticker reference unavailable")?;
+        let unique = sticker
+            .get("file_unique_id")
+            .and_then(|v| v.as_str())
+            .context("Telegram sticker reference unavailable")?;
+        anyhow::ensure!(
+            current() && self.sticker_peer_current(chat).await && current(),
+            "Telegram sticker permission changed or cancelled"
+        );
+        let response = self
+            .http_client()
+            .post(self.api_url("sendSticker"))
+            .json(&serde_json::json!({"chat_id":chat,"sticker":file}))
+            .timeout(self.inline_api_timeout)
+            .send_without_url()
+            .await?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "Telegram sticker delivery failed"
+        );
+        let data: serde_json::Value = response.json_without_token(&self.bot_token).await?;
+        anyhow::ensure!(
+            data.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                && data.pointer("/result/chat/id").and_then(|v| v.as_i64()) == Some(chat)
+                && data
+                    .pointer("/result/message_id")
+                    .and_then(|v| v.as_i64())
+                    .is_some_and(|id| id > 0)
+                && data
+                    .pointer("/result/sticker/file_unique_id")
+                    .and_then(|v| v.as_str())
+                    == Some(unique),
+            "Telegram sticker delivery unconfirmed"
         );
         Ok(())
     }
@@ -12926,6 +13125,149 @@ mod tests {
             },
         );
         LiveConfigAuthority::new(config)
+    }
+
+    #[tokio::test]
+    async fn telegram_final_sticker_resolves_exact_set_then_sends_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+        use zeroclaw_api::telegram_sticker_test_cases::{CASES, Candidate, EMOJI, PACK, SUCCESS};
+        for (mode, case) in CASES.iter().map(|case| (case.name, case)).chain(
+            ["revoked", "policy_revoked", "wrong_receipt"]
+                .into_iter()
+                .map(|mode| (mode, &SUCCESS)),
+        ) {
+            let should_send = case.expected.is_some()
+                && !matches!(mode, "revoked" | "policy_revoked" | "wrong_receipt");
+            let server = MockServer::start().await;
+            let allowed = Arc::new(AtomicBool::new(true));
+            let peers = Arc::clone(&allowed);
+            let channel = TelegramChannel::new(
+                "fixture-token".into(),
+                "fixture",
+                Arc::new(move || {
+                    if peers.load(Ordering::SeqCst) {
+                        vec!["123".into()]
+                    } else {
+                        vec![]
+                    }
+                }),
+                false,
+            )
+            .with_api_base(server.uri())
+            .with_streaming(StreamMode::Off, 0);
+            let receipt = if mode == "wrong_receipt" {
+                "telegram_999_42"
+            } else {
+                "telegram_123_42"
+            };
+            let mut inbound =
+                ChannelMessage::new(receipt, "123", "123", "send me a sticker", "telegram", 1);
+            inbound.channel_alias = Some("fixture".into());
+            let message = SendMessage::reply_to(&inbound, EMOJI).suppress_voice();
+            let stickers: Vec<_> = case
+                .candidates
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, candidate)| {
+                    let mut sticker = serde_json::json!({
+                        "type": if candidate == Candidate::NonRegular {"mask"} else {"regular"},
+                        "file_id": format!("opaque-file-{index}"),
+                        "file_unique_id": format!("stable-id-{index}"),
+                        "width":512,"height":512,"is_animated":false,"is_video":false,
+                        "emoji":candidate.emoji(),
+                    });
+                    if candidate == Candidate::Premium {
+                        sticker["premium_animation"] =
+                            serde_json::json!({"file_id":"premium-animation"});
+                    }
+                    sticker
+                })
+                .collect();
+            let set = serde_json::json!({"ok":true,"result":{
+                "name":case.returned_pack,
+                "sticker_type":if case.regular_set {"regular"} else {"mask"},
+                "stickers":stickers
+            }});
+            let revoke = Arc::clone(&allowed);
+            let mut config = Config::default();
+            config
+                .channels
+                .telegram
+                .insert("fixture".into(), TelegramConfig::default());
+            let live = zeroclaw_config::live::LiveConfig::new(config);
+            let authorizer = live.handle();
+            let policy_current: FinalStickerPolicy = Arc::new(move || {
+                !authorizer
+                    .read()
+                    .channels
+                    .excluded_tools_for("telegram", Some("fixture"))
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|tool| tool == "send_via")
+            });
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/getStickerSet$"))
+                .and(body_json(serde_json::json!({"name":PACK})))
+                .respond_with(move |_: &Request| {
+                    if mode == "revoked" {
+                        revoke.store(false, Ordering::SeqCst);
+                    }
+                    if mode == "policy_revoked" {
+                        let mut config = live.snapshot();
+                        config
+                            .channels
+                            .telegram
+                            .get_mut("fixture")
+                            .unwrap()
+                            .excluded_tools = vec!["send_via".into()];
+                        live.publish(live.next_revision().unwrap(), config).unwrap();
+                    }
+                    ResponseTemplate::new(200).set_body_json(set.clone())
+                })
+                .expect(if mode == "wrong_receipt" { 0 } else { 1 })
+                .mount(&server)
+                .await;
+            let selected = case.expected.unwrap_or_default();
+            Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/sendSticker$")).and(body_json(serde_json::json!({"chat_id":123,"sticker":format!("opaque-file-{selected}")})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":{"chat":{"id":123},"message_id":43,"sticker":{"file_unique_id":format!("stable-id-{selected}")}}})))
+                .expect(usize::from(should_send)).mount(&server).await;
+            assert_eq!(
+                channel.final_reply_sticker_readiness("123", receipt).await
+                    == ConversationCapabilityReadiness::Available,
+                mode != "wrong_receipt"
+            );
+            let result = channel
+                .send_final_sticker(
+                    &message,
+                    StickerSelection::new(PACK, EMOJI).unwrap(),
+                    policy_current,
+                )
+                .await;
+            assert_eq!(result.is_ok(), should_send, "{mode}");
+            match mode {
+                "ambiguous" => assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Telegram sticker emoji is ambiguous in this set",
+                ),
+                "wrong_emoji" | "premium_only" | "nonregular_only" => assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Telegram sticker emoji unavailable in this set",
+                ),
+                _ => {}
+            }
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                if mode == "wrong_receipt" {
+                    0
+                } else {
+                    1 + usize::from(should_send)
+                },
+                "{mode}",
+            );
+        }
     }
 
     #[tokio::test]
