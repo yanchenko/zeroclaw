@@ -20553,19 +20553,35 @@ impl Config {
         }))
     }
 
-    fn telegram_account_owner(&self, alias: &str) -> Result<&str> {
-        let key = format!("telegram_account.{alias}");
-        let mut claimants = self.agents.iter().filter(|(_, cfg)| {
-            cfg.enabled && cfg.channels.iter().any(|route| route.as_str() == key)
-        });
-        let (owner, _) = claimants
-            .next()
-            .ok_or_else(|| anyhow::Error::msg("Telegram managed profile owner absent"))?;
+    /// Resolve the sole enabled explicit route for a private Account.
+    /// This never uses the ordinary channel router's legacy fallback.
+    pub fn telegram_account_owner(&self, alias: &str) -> Result<&str> {
         anyhow::ensure!(
-            claimants.next().is_none(),
-            "Telegram managed profile owner ambiguous"
+            !alias.is_empty()
+                && alias.len() <= 64
+                && alias
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "Telegram setup alias invalid"
         );
-        Ok(owner.as_str())
+        let key = format!("telegram_account.{alias}");
+        let mut owner = None;
+        for (agent, profile) in self.agents.iter().filter(|(_, profile)| profile.enabled) {
+            for route in &profile.channels {
+                let route = route.as_str();
+                if route == "telegram_account"
+                    || route.starts_with("telegram_account.")
+                    || route.starts_with("telegram_account:")
+                {
+                    anyhow::ensure!(
+                        route == key && owner.is_none(),
+                        "Telegram setup owner collision"
+                    );
+                    owner = Some(agent.as_str());
+                }
+            }
+        }
+        owner.ok_or_else(|| anyhow::Error::msg("Telegram managed profile owner absent"))
     }
 }
 

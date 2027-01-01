@@ -425,6 +425,7 @@ const translations: Record<Locale, Record<string, string>> = {
     "telegram_account.phase.needs_reverification": "Verify the Telegram identity again to enable text.",
     "telegram_account.phase.peer_unavailable": "Could not verify this contact. Restart ZeroClaw and try their @username or a numeric user ID already known to the account.",
     "telegram_account.failed": "The operation was refused or could not complete. Check the current setup state.",
+    "telegram_account.owner_required": "Create the Telegram Account channel if needed, assign it to exactly one enabled agent under Agents > Channels, then try again.",
     "telegram_account.native_library_missing": "Install or restore the configured TDLib library, then try again.",
     "telegram_account.alias": "Account name",
     "telegram_account.agent": "Agent",

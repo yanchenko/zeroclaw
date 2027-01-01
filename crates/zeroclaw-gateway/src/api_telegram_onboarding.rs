@@ -18,7 +18,7 @@ use serde::{Deserialize, Deserializer};
 use std::net::{IpAddr, SocketAddr};
 use zeroclaw_config::schema::{Config, TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT, TelegramAccountConfig};
 use zeroclaw_telegram_account_native::{
-    BeginEnrollment, LoginMethod, MissingNativeLibrary, WebAccountController,
+    AccountOwnerRequired, BeginEnrollment, LoginMethod, MissingNativeLibrary, WebAccountController,
 };
 use zeroize::Zeroizing;
 
@@ -123,11 +123,22 @@ async fn status(
     let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::GET).await?;
     Ok(no_store(Json(controller.status(&state.config, &id).await)))
 }
+fn owner_required() -> Response {
+    no_store((
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "code": "telegram_account_owner_required",
+            "message": "Telegram account agent binding required"
+        })),
+    ))
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Preview {
     alias: String,
-    agent: String,
+    // Legacy clients may echo the expected route; this is not a selection.
+    #[serde(default)]
+    agent: Option<String>,
 }
 async fn preview(
     State(state): State<AppState>,
@@ -138,8 +149,9 @@ async fn preview(
     Json(form): Json<Preview>,
 ) -> HttpResult<Response> {
     let (_id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
-    match controller.preview(&guard.current_config(), &form.alias, &form.agent) {
+    match controller.preview(&guard.current_config(), &form.alias, form.agent.as_deref()) {
         Ok(result) => Ok(no_store(Json(result))),
+        Err(error) if error.is::<AccountOwnerRequired>() => Ok(owner_required()),
         Err(error) if error.is::<MissingNativeLibrary>() => Ok(no_store((
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -174,7 +186,7 @@ async fn begin(
     let Json(form) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
     // Zeroize every write-only form secret even when authorization fails.
     let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
-    controller
+    let result = controller
         .begin(
             &state.config,
             BeginEnrollment {
@@ -188,8 +200,12 @@ async fn begin(
                 login_method: form.login_method,
             },
         )
-        .await
-        .map_err(unavailable)?;
+        .await;
+    match result {
+        Ok(()) => {}
+        Err(error) if error.is::<AccountOwnerRequired>() => return Ok(owner_required()),
+        Err(error) => return Err(unavailable(error)),
+    }
     Ok(no_store(StatusCode::NO_CONTENT))
 }
 #[derive(Deserialize)]
@@ -257,43 +273,29 @@ fn confirmed_config(
 ) -> anyhow::Result<(Config, ConfigWriteSet)> {
     let mut config = before.clone();
     let profile_path = format!("channels.telegram_account.{}", scope.alias);
-    let route_path = format!("agents.{}.channels", scope.agent);
-    let key = format!("telegram_account.{}", scope.alias);
+    anyhow::ensure!(
+        before.telegram_account_owner(&scope.alias)? == scope.agent,
+        "Telegram account agent binding changed"
+    );
     let profile = confirmed_profile(scope, before.channels.telegram_account.get(&scope.alias));
     config
         .channels
         .telegram_account
         .insert(scope.alias.clone(), profile);
-    let agent = config
-        .agents
-        .get_mut(&scope.agent)
-        .ok_or_else(|| anyhow::Error::msg("Telegram account agent absent"))?;
-    if !agent.channels.iter().any(|r| r.as_str() == key) {
-        agent.channels.push(key.into());
-        config.mark_dirty(&route_path);
-    }
     config.mark_dirty(&profile_path);
     let group = zeroclaw_channels::orchestrator::bind_verified_telegram_account_peer(
         &mut config,
         &scope.alias,
         scope.owner_id,
     )?;
-    let mut writes = ConfigWriteSet::by_effect(
-        before,
-        &config,
-        [profile_path.as_str(), route_path.as_str()],
-    );
+    let mut writes = ConfigWriteSet::by_effect(before, &config, [profile_path.as_str()]);
     if let Some(group) = group {
         let (path, verb) =
             crate::api_config::channel_bind_write(&group, !before.peer_groups.contains_key(&group));
         config.mark_dirty(&path);
         // Authorize the whole group only if the shared writer created it.
         // Existing groups need only the same external_peers update as Bind.
-        writes = ConfigWriteSet::by_effect(
-            before,
-            &config,
-            [profile_path.as_str(), route_path.as_str(), path.as_str()],
-        );
+        writes = ConfigWriteSet::by_effect(before, &config, [profile_path.as_str(), path.as_str()]);
         if let Some(verb) = verb {
             writes = writes.with(path, verb);
         }
@@ -489,10 +491,22 @@ mod tests {
             .telegram_account
             .insert("local".into(), existing);
         assert!(confirmed_config(&before, &scope).is_err());
-        assert!(crate::api_sections::build_agent_options(&before).channels.contains(&"telegram_account.local".into()));
-        before.agents.get_mut("owner").unwrap().channels.push("telegram_account.local".into());
+        assert!(
+            crate::api_sections::build_agent_options(&before)
+                .channels
+                .contains(&"telegram_account.local".into())
+        );
+        before
+            .agents
+            .get_mut("owner")
+            .unwrap()
+            .channels
+            .push("telegram_account.local".into());
         let (bound, _) = confirmed_config(&before, &scope).unwrap();
-        assert_eq!(bound.agents["owner"].channels, before.agents["owner"].channels);
+        assert_eq!(
+            bound.agents["owner"].channels,
+            before.agents["owner"].channels
+        );
         assert_eq!(
             bound.telegram_account_bound_peer("local").unwrap(),
             Some(42)
@@ -613,7 +627,13 @@ mod tests {
             let mut config = Config::default();
             config.config_path = root.join("config.toml");
             config.data_dir = root.to_path_buf();
-            config.agents.insert("agent".into(), zeroclaw_config::schema::AliasedAgentConfig { channels: vec!["telegram_account.private".into()], ..Default::default() });
+            config.agents.insert(
+                "agent".into(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    channels: vec!["telegram_account.private".into()],
+                    ..Default::default()
+                },
+            );
             config.channels.telegram_account.insert(
                 "private".into(),
                 TelegramAccountConfig {

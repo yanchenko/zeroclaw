@@ -38,46 +38,32 @@ fn nonce() -> Result<String> {
 fn hex_digest(digest: &[u8; 32]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
-fn valid_alias(alias: &str) -> bool {
-    !alias.is_empty()
-        && alias.len() <= 64
-        && alias
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
 fn config_dir(config: &Config) -> Result<&Path> {
     config
         .config_path
         .parent()
         .ok_or_else(|| anyhow::Error::msg("Telegram config directory absent"))
 }
-fn exact_owner(config: &Config, alias: &str, agent: &str, may_add: bool) -> Result<()> {
-    ensure!(
-        valid_alias(alias) && config.agents.get(agent).is_some_and(|agent| agent.enabled),
-        "Telegram setup alias or enabled agent invalid"
-    );
-    let key = format!("telegram_account.{alias}");
-    let mut count = 0;
-    for (owner, profile) in config.agents.iter().filter(|(_, profile)| profile.enabled) {
-        for route in &profile.channels {
-            let route = route.as_str();
-            if route == "telegram_account"
-                || route.starts_with("telegram_account.")
-                || route.starts_with("telegram_account:")
-            {
-                ensure!(
-                    route == key && owner == agent,
-                    "Telegram setup owner collision"
-                );
-                count += 1;
-            }
-        }
+/// The account must already be explicitly assigned through Agent Channels.
+#[derive(Debug)]
+pub struct AccountOwnerRequired;
+impl std::fmt::Display for AccountOwnerRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Telegram account agent binding required")
     }
-    ensure!(
-        count == 1 || (may_add && count == 0),
-        "Telegram setup owner absent or ambiguous"
-    );
-    Ok(())
+}
+impl std::error::Error for AccountOwnerRequired {}
+
+fn exact_owner<'a>(config: &'a Config, alias: &str, expected: Option<&str>) -> Result<&'a str> {
+    let owner = config
+        .telegram_account_owner(alias)
+        .map_err(|_| AccountOwnerRequired)?;
+    if !config.channels.telegram_account.contains_key(alias)
+        || expected.is_some_and(|agent| agent != owner)
+    {
+        return Err(AccountOwnerRequired.into());
+    }
+    Ok(owner)
 }
 fn operator_still_allowed(config: &Config, operator: &str) -> bool {
     if !config.gateway.require_pairing {
@@ -121,7 +107,7 @@ fn revoke_remembered_voice(config_dir: &Path, scope: &EnrollmentScope) -> Result
 }
 
 fn scope_matches(config: &Config, scope: &EnrollmentScope) -> Result<()> {
-    exact_owner(config, &scope.alias, &scope.agent, false)?;
+    exact_owner(config, &scope.alias, Some(&scope.agent))?;
     scope.validate_config(config)?;
     ensure!(
         operator_still_allowed(config, &scope.operator),
@@ -166,7 +152,7 @@ impl std::fmt::Display for MissingNativeLibrary {
 impl std::error::Error for MissingNativeLibrary {}
 
 fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
-    exact_owner(config, alias, agent, true)?;
+    exact_owner(config, alias, Some(agent))?;
     ensure!(
         config
             .channels
@@ -433,7 +419,13 @@ impl Default for WebAccountController {
     }
 }
 impl WebAccountController {
-    pub fn preview(&self, config: &Config, alias: &str, agent: &str) -> Result<SetupPreview> {
+    pub fn preview(
+        &self,
+        config: &Config,
+        alias: &str,
+        expected_agent: Option<&str>,
+    ) -> Result<SetupPreview> {
+        let agent = exact_owner(config, alias, expected_agent)?;
         Ok(plan(config, alias, agent)?.preview)
     }
     /// Retire a draft if its exact owner/configuration binding is no longer
@@ -1564,7 +1556,13 @@ mod tests {
             },
         );
         assert!(operator_still_allowed(&cfg, "other-operator"));
-        cfg.agents.insert("agent".into(), AliasedAgentConfig { channels: vec!["telegram_account.private".into()], ..Default::default() });
+        cfg.agents.insert(
+            "agent".into(),
+            AliasedAgentConfig {
+                channels: vec!["telegram_account.private".into()],
+                ..Default::default()
+            },
+        );
         cfg.channels.telegram_account.insert(
             "private".into(),
             TelegramAccountConfig {
@@ -1580,23 +1578,53 @@ mod tests {
     fn preview_uses_only_existing_explicit_enabled_account_route() {
         let (_dir, cfg) = fixture();
         let controller = WebAccountController::default();
-        assert_eq!(controller.preview(&cfg, "private", None).unwrap().agent, "agent");
-        assert_eq!(controller.preview(&cfg, "private", Some("agent")).unwrap().agent, "agent");
+        assert_eq!(
+            controller.preview(&cfg, "private", None).unwrap().agent,
+            "agent"
+        );
+        assert_eq!(
+            controller
+                .preview(&cfg, "private", Some("agent"))
+                .unwrap()
+                .agent,
+            "agent"
+        );
         assert!(controller.preview(&cfg, "private", Some("other")).is_err());
-        for routes in [vec![], vec!["telegram_account"], vec!["telegram_account:private"], vec!["telegram_account.other"], vec!["telegram_account.private", "telegram_account.private"], vec!["telegram_account.private", "telegram_account.other"]] {
+        for routes in [
+            vec![],
+            vec!["telegram_account"],
+            vec!["telegram_account:private"],
+            vec!["telegram_account.other"],
+            vec!["telegram_account.private", "telegram_account.private"],
+            vec!["telegram_account.private", "telegram_account.other"],
+        ] {
             let mut changed = cfg.clone();
-            changed.agents.get_mut("agent").unwrap().channels = routes.into_iter().map(Into::into).collect();
+            changed.agents.get_mut("agent").unwrap().channels =
+                routes.into_iter().map(Into::into).collect();
             assert!(controller.preview(&changed, "private", None).is_err());
         }
         let mut changed = cfg.clone();
         changed.agents.get_mut("agent").unwrap().enabled = false;
         assert!(controller.preview(&changed, "private", None).is_err());
         changed.agents.get_mut("agent").unwrap().enabled = true;
-        changed.agents.insert("other".into(), AliasedAgentConfig { channels: vec!["telegram_account.private".into()], ..Default::default() });
+        changed.agents.insert(
+            "other".into(),
+            AliasedAgentConfig {
+                channels: vec!["telegram_account.private".into()],
+                ..Default::default()
+            },
+        );
         assert!(controller.preview(&changed, "private", None).is_err());
         changed.agents.get_mut("agent").unwrap().channels.clear();
-        assert_eq!(controller.preview(&changed, "private", None).unwrap().agent, "other");
-        assert!(controller.preview(&changed, "private", Some("agent")).is_err());
+        assert_eq!(
+            controller.preview(&changed, "private", None).unwrap().agent,
+            "other"
+        );
+        assert!(
+            controller
+                .preview(&changed, "private", Some("agent"))
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1605,12 +1633,31 @@ mod tests {
         let controller = WebAccountController::default();
         let preview = controller.preview(&cfg, "private", None).unwrap();
         cfg.agents.get_mut("agent").unwrap().channels.clear();
-        cfg.agents.insert("other".into(), AliasedAgentConfig { channels: vec!["telegram_account.private".into()], ..Default::default() });
-        assert!(controller.begin(&zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(), BeginEnrollment {
-            alias: preview.alias, agent: preview.agent, operator: "shared-operator".into(), owner_identity: "fixture_owner".into(),
-            api_id: 1, api_hash: Zeroizing::new("0123456789abcdef0123456789abcdef".into()), trusted_library_digest: preview.native_digest,
-            login_method: LoginMethod::Qr
-        }).await.is_err());
+        cfg.agents.insert(
+            "other".into(),
+            AliasedAgentConfig {
+                channels: vec!["telegram_account.private".into()],
+                ..Default::default()
+            },
+        );
+        assert!(
+            controller
+                .begin(
+                    &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
+                    BeginEnrollment {
+                        alias: preview.alias,
+                        agent: preview.agent,
+                        operator: "shared-operator".into(),
+                        owner_identity: "fixture_owner".into(),
+                        api_id: 1,
+                        api_hash: Zeroizing::new("0123456789abcdef0123456789abcdef".into()),
+                        trusted_library_digest: preview.native_digest,
+                        login_method: LoginMethod::Qr
+                    }
+                )
+                .await
+                .is_err()
+        );
         assert!(!controller.0.lock().await.native_claimed);
         assert!(!cfg.data_dir.join("enrollment").exists());
     }
@@ -1804,43 +1851,56 @@ mod tests {
 
     #[tokio::test]
     async fn published_scope_changes_cancel_pending_qr_without_status_poll() {
-        let (_dir, cfg) = fixture();
-        let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
-        let (mut draft, _tx) = draft(&cfg);
-        let cancel = draft.cancel.clone();
-        let (_qr_tx, qr) = watch::channel(Some(vec!["010".to_string()]));
-        draft.qr = Some(qr);
-        draft.config_revision = Some(live.published_revision());
-        let controller = WebAccountController::default();
-        {
-            let mut state = controller.0.lock().await;
-            state.native_claimed = true;
-            state.phase = "connecting";
-            state.draft = Some(draft);
+        for reassign in [false, true] {
+            let (_dir, cfg) = fixture();
+            let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+            let (mut draft, _tx) = draft(&cfg);
+            let cancel = draft.cancel.clone();
+            let (_qr_tx, qr) = watch::channel(Some(vec!["010".to_string()]));
+            draft.qr = Some(qr);
+            draft.config_revision = Some(live.published_revision());
+            let controller = WebAccountController::default();
+            {
+                let mut state = controller.0.lock().await;
+                state.native_claimed = true;
+                state.phase = "connecting";
+                state.draft = Some(draft);
+            }
+            let watch = controller.clone().watch_draft(
+                live.handle(),
+                "setup-fixture".into(),
+                cancel.clone(),
+                live.published_revision(),
+            );
+            let watcher = ::zeroclaw_spawn::spawn!(watch);
+            let own = controller.status(&live.handle(), "shared-operator").await;
+            assert!(own.qr_matrix.is_some());
+            let mut changed = cfg;
+            if reassign {
+                changed.agents.get_mut("agent").unwrap().channels.clear();
+                changed.agents.insert(
+                    "other".into(),
+                    AliasedAgentConfig {
+                        channels: vec!["telegram_account.private".into()],
+                        ..Default::default()
+                    },
+                );
+            } else {
+                changed.agents.get_mut("agent").unwrap().enabled = false;
+            }
+            live.publish(live.next_revision().unwrap(), changed)
+                .unwrap();
+            // No status/answer/confirm call drives cancellation.
+            tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
+                .await
+                .unwrap();
+            watcher.await.unwrap();
+            let status = controller.status(&live.handle(), "shared-operator").await;
+            assert_eq!(status.phase, "restart_required");
+            assert!(
+                status.qr_matrix.is_none() && status.prompt.is_none() && status.candidate.is_none()
+            );
         }
-        let watch = controller.clone().watch_draft(
-            live.handle(),
-            "setup-fixture".into(),
-            cancel.clone(),
-            live.published_revision(),
-        );
-        let watcher = ::zeroclaw_spawn::spawn!(watch);
-        let own = controller.status(&live.handle(), "shared-operator").await;
-        assert!(own.qr_matrix.is_some());
-        let mut changed = cfg;
-        changed.agents.get_mut("agent").unwrap().enabled = false;
-        live.publish(live.next_revision().unwrap(), changed)
-            .unwrap();
-        // No status/answer/confirm call drives cancellation.
-        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
-            .await
-            .unwrap();
-        watcher.await.unwrap();
-        let status = controller.status(&live.handle(), "shared-operator").await;
-        assert_eq!(status.phase, "restart_required");
-        assert!(
-            status.qr_matrix.is_none() && status.prompt.is_none() && status.candidate.is_none()
-        );
     }
 
     #[tokio::test]
@@ -2013,6 +2073,17 @@ mod tests {
             // reuse the old provider's protected scope or consent.
             assert!(old.scope.validate_config(&current).is_err());
             let setup = plan(&current, "private", "agent").unwrap();
+            let mut reassign = current.clone();
+            reassign.agents.get_mut("agent").unwrap().channels.clear();
+            reassign.agents.insert(
+                "other".into(),
+                AliasedAgentConfig {
+                    channels: vec!["telegram_account.private".into()],
+                    ..Default::default()
+                },
+            );
+            assert!(plan(&reassign, "private", "other").is_err());
+            assert!(vault.remembered(&vault.read().unwrap()));
             let mut form = BeginEnrollment {
                 alias: "private".into(),
                 agent: "agent".into(),
