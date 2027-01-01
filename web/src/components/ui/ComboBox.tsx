@@ -178,6 +178,7 @@ export function ComboBox({
           ref={listRef}
           id={listboxId}
           role="listbox"
+          tabIndex={-1}
           className="absolute z-30 mt-1 max-h-60 w-full overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-surface p-1 shadow-[var(--pc-shadow-md)]"
         >
           {filtered.length === 0 ? (
