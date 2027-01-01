@@ -1557,6 +1557,12 @@ pub(super) fn capture_fixture(
     capture_actor_text(&source, channel, window, crate::test_support::now())
 }
 
+// Workspace-only test source, shared with the Bot API tests. The native
+// crate is unpublished; this adds no public test API or runtime dependency.
+#[cfg(all(test, unix))]
+#[path = "../../zeroclaw-channels/src/telegram_inbound_contract.rs"]
+mod inbound_contract;
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1730,21 +1736,15 @@ mod tests {
         let channel = actor.channel.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let listener = ::zeroclaw_spawn::spawn!(async move { channel.listen(tx).await });
-        for (id, format, emoji, expected) in [
-            (
-                7,
-                "stickerFormatWebp",
-                "😀",
-                "[Static sticker; associated emoji: 😀]",
-            ),
-            (
-                8,
-                "stickerFormatTgs",
-                "❤️",
-                "[Animated sticker (TGS); associated emoji: ❤️]",
-            ),
-            (9, "stickerFormatWebm", "", "[Video sticker (WebM)]"),
-        ] {
+        use super::inbound_contract::{self, StickerFormat};
+        for (index, case) in inbound_contract::STICKER_CASES.into_iter().enumerate() {
+            let id = index + 7;
+            let format = match case.format {
+                StickerFormat::Static => "stickerFormatWebp",
+                StickerFormat::Animated => "stickerFormatTgs",
+                StickerFormat::Video => "stickerFormatWebm",
+            };
+            let emoji = case.emoji.unwrap_or("");
             let channel = actor.channel.clone();
             let epoch = actor.epoch;
             let (receipt, update) = std::thread::spawn(move || {
@@ -1789,9 +1789,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(message.content, expected);
-            assert_eq!(message.reply_target, "42");
-            assert!(message.attachments.is_empty());
+            inbound_contract::assert_inbound_message(case.name, &message, case.expected);
             assert!(actor.channel.admit_inbound(&message).await.unwrap());
         }
         actor.channel.close().await.unwrap();
@@ -1850,12 +1848,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            message.content,
-            r#"[Checklist] {"title":"Packing","tasks":[{"id":1,"text":"Passport","done":false},{"id":2,"text":"Tickets","done":true}]}"#
+        inbound_contract::assert_inbound_message(
+            inbound_contract::CHECKLIST_NAME,
+            &message,
+            inbound_contract::CHECKLIST_EXPECTED,
         );
-        assert_eq!(message.reply_target, "42");
-        assert!(message.attachments.is_empty());
         assert!(actor.channel.admit_inbound(&message).await.unwrap());
         actor.channel.close().await.unwrap();
         listener.abort();

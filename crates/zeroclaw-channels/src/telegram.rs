@@ -13001,6 +13001,10 @@ impl UpdateDisposition {
 }
 
 #[cfg(test)]
+#[path = "telegram_inbound_contract.rs"]
+mod inbound_contract;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fmt::Write as _;
@@ -20548,23 +20552,14 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let mut retry = None;
         ch.voice_chats.lock().unwrap().insert("42".into());
-        for (id, animated, video, emoji, expected) in [
-            (
-                1,
-                false,
-                false,
-                Some("😀"),
-                "[Static sticker; associated emoji: 😀]",
-            ),
-            (
-                2,
-                true,
-                false,
-                Some("❤️"),
-                "[Animated sticker (TGS); associated emoji: ❤️]",
-            ),
-            (3, false, true, None, "[Video sticker (WebM)]"),
-        ] {
+        use super::inbound_contract::{self, StickerFormat};
+        for (index, case) in inbound_contract::STICKER_CASES.into_iter().enumerate() {
+            let id = index + 1;
+            let (animated, video) = match case.format {
+                StickerFormat::Static => (false, false),
+                StickerFormat::Animated => (true, false),
+                StickerFormat::Video => (false, true),
+            };
             let mut update = serde_json::json!({
                 "update_id": id,
                 "message": {
@@ -20579,7 +20574,7 @@ mod tests {
                     }
                 }
             });
-            if let Some(emoji) = emoji {
+            if let Some(emoji) = case.emoji {
                 update["message"]["sticker"]["emoji"] = emoji.into();
             }
             assert!(matches!(
@@ -20589,9 +20584,7 @@ mod tests {
             let message = rx
                 .try_recv()
                 .expect("sticker must dispatch as channel content");
-            assert_eq!(message.content, expected);
-            assert_eq!(message.reply_target, "42");
-            assert!(message.attachments.is_empty());
+            inbound_contract::assert_inbound_message(case.name, &message, case.expected);
             assert!(ch.voice_chats.lock().unwrap().contains("42"));
 
             // Existing sender and message scope, not the sticker's emoji, grants access.
@@ -20654,6 +20647,21 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        use super::inbound_contract;
+        let tasks: Vec<_> = inbound_contract::CHECKLIST_TASKS
+            .iter()
+            .map(|task| {
+                let mut wire = serde_json::json!({"id": task.id, "text": task.text});
+                if task.done {
+                    wire["completion_date"] = now.into();
+                    wire["completed_by_user"] = serde_json::json!({
+                        "id": inbound_contract::CHECKLIST_COMPLETER_ID, "is_bot": false,
+                        "first_name": "Completer secret", "username": "ignored_completer"
+                    });
+                }
+                wire
+            })
+            .collect();
         let update = serde_json::json!({
             "update_id": 1,
             "message": {
@@ -20661,11 +20669,7 @@ mod tests {
                 "from": {"id":42,"is_bot":false,"first_name":"Alice","username":"alice"},
                 "chat": {"id":42,"type":"private","first_name":"Alice"},
                 "checklist": {
-                    "title":"Packing", "tasks":[
-                        {"id":1,"text":"Passport"},
-                        {"id":2,"text":"Tickets","completion_date":now,
-                         "completed_by_user":{"id":991,"is_bot":false,"first_name":"Completer secret","username":"ignored_completer"}}
-                    ]
+                    "title": inbound_contract::CHECKLIST_TITLE, "tasks": tasks
                 }
             }
         });
@@ -20674,12 +20678,11 @@ mod tests {
             UpdateOutcome::Advanced
         ));
         let message = rx.try_recv().unwrap();
-        assert_eq!(
-            message.content,
-            r#"[Checklist] {"title":"Packing","tasks":[{"id":1,"text":"Passport","done":false},{"id":2,"text":"Tickets","done":true}]}"#
+        inbound_contract::assert_inbound_message(
+            inbound_contract::CHECKLIST_NAME,
+            &message,
+            inbound_contract::CHECKLIST_EXPECTED,
         );
-        assert_eq!(message.reply_target, "42");
-        assert!(message.attachments.is_empty());
         assert!(ch.voice_chats.lock().unwrap().contains("42"));
 
         for (pointer, value) in [
