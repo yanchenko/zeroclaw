@@ -15696,10 +15696,13 @@ async fn dispatch_protected_account_sop_gate(
                 let live_config = live.read();
                 let alias = zeroclaw_config::cron_delivery::telegram_account_delivery_alias(&key)
                     .context("protected gate route invalid")?;
-                let profile = live_config.telegram_account_web_profile(alias, &effect_agent)?;
+                live_config.telegram_account_web_profile(alias, &effect_agent)?;
+                let bound_peer = live_config
+                    .telegram_account_bound_peer(alias)?
+                    .context("protected gate owner binding unavailable")?;
                 anyhow::ensure!(
-                    recipient == profile.owner_chat_id.to_string()
-                        && sender == profile.owner_id.to_string()
+                    recipient == bound_peer.to_string()
+                        && sender == bound_peer.to_string()
                         && platform_sender.as_deref() == Some(sender.as_str()),
                     "protected gate owner mismatch"
                 );
@@ -19358,18 +19361,16 @@ pub fn protected_sop_gate_owner<'a>(
 ) -> Result<&'a str> {
     let alias = zeroclaw_config::cron_delivery::telegram_account_delivery_alias(key)
         .context("protected SOP gate requires an exact text route")?;
-    let (owner, profile) = config
+    let owner = config
         .agents
         .keys()
-        .find_map(|agent| {
-            config
-                .telegram_account_web_profile(alias, agent)
-                .ok()
-                .map(|profile| (agent, profile))
-        })
+        .find(|agent| config.telegram_account_web_profile(alias, agent).is_ok())
         .context("protected SOP gate owner unavailable")?;
+    let bound_peer = config
+        .telegram_account_bound_peer(alias)?
+        .context("protected SOP gate owner binding unavailable")?;
     anyhow::ensure!(
-        target == profile.owner_chat_id.to_string(),
+        target == bound_peer.to_string(),
         "protected SOP gate target is not the enrolled owner"
     );
     Ok(owner.as_str())
@@ -23696,9 +23697,12 @@ pub async fn deliver_announcement_addressed_for_agent(
                 "Telegram Account delivery requires an exact telegram_account.<alias> text route",
             )?;
         let agent = agent.context("Telegram Account delivery requires an owning agent")?;
-        let profile = config.telegram_account_web_profile(alias, agent)?;
+        config.telegram_account_web_profile(alias, agent)?;
+        let bound_peer = config
+            .telegram_account_bound_peer(alias)?
+            .context("Telegram Account delivery requires its exact private owner binding")?;
         anyhow::ensure!(
-            target == profile.owner_chat_id.to_string() && thread_id.is_none(),
+            target == bound_peer.to_string() && thread_id.is_none(),
             "Telegram Account delivery requires its exact private owner"
         );
         let ch = registry_snapshot
