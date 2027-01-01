@@ -207,6 +207,14 @@ or pushing; the ordinary local mode is not a tag-cut fallback.
 
 ### Refresh and pin translations
 
+App catalogs live in the main repository; inspect dashboard coverage with
+`cargo fluent stats --catalog web` and validate with
+`cargo fluent check --catalog web`, `cargo fluent scan --catalog web` and
+`cargo web check`. When a dedicated translation refresh is intended, run
+`cargo fluent fill` with the configured provider and desired locale/catalog
+before checking and committing those files. The docs wrapper below does not
+silently translate dashboard strings.
+
 After `bump-version.sh` sets the release version, refresh the docs translation
 catalogues and pin them to the matching tag. If the catalogues were prepared
 separately, inspect coverage and validate them before cutting the tag:
