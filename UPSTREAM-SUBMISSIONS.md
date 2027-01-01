@@ -50,7 +50,11 @@ this project, including internal Draft PRs in the fork.
 3. Ready means ready for review, not ready for merge. Start and monitor the
    complete Quality Gate for that exact head/base on becoming Ready (verify
    automatic dispatch; manually trigger the existing full-tier workflow if
-   needed). Do not merge without the applicable full gate green and required
+   needed). Do not wait for the full gate before starting the readiness work on other
+   independent PRs: prepare and validate them in parallel, promote each after
+   its fast gate, and review full-gate outcomes together in a later pass.
+   Limit concurrent work when Actions queues or shared resources become a
+   bottleneck. Do not merge without the applicable full gate green and required
    approvals. If further substantive changes are needed, return to Draft
    before beginning work and repeat the readiness criteria on the new revision.
 4. Apply these criteria to every open fork PR individually. Record specific
