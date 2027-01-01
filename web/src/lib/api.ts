@@ -164,6 +164,22 @@ function invalidateInFlightGet(path: string, includeQueries = false): void {
   }
 }
 
+/** The credential identity of a request, independent of OIDC token refresh. */
+type RequestAuth = { mode: AuthMode; credential: string | null };
+
+function requestAuth(): RequestAuth {
+  const mode = getAuthMode();
+  return {
+    mode,
+    credential: mode === "oidc" ? (getOidcSession()?.principal_id ?? null) : getToken(),
+  };
+}
+
+function isCurrentAuth(auth: RequestAuth): boolean {
+  const current = requestAuth();
+  return current.mode === auth.mode && current.credential === auth.credential;
+}
+
 /**
  * Route a 401. Pairing clears the token and signs out, as always. A signed-in
  * session asks for re-authentication when it expired (keeping the page);
@@ -171,8 +187,11 @@ function invalidateInFlightGet(path: string, includeQueries = false): void {
  * `routeSessionRefusal`). Returns only when this tab still holds a session of
  * the same account, so the refusal was for one it has since replaced.
  */
-async function routeUnauthorized(mode: AuthMode, body: string): Promise<void> {
-  if (mode === "oidc") {
+async function routeUnauthorized(auth: RequestAuth, body: string): Promise<void> {
+  // A refusal belongs to the credential that sent the request, not a newer
+  // token or account that may have become current while reading the response.
+  if (!isCurrentAuth(auth)) throw new UnauthorizedError();
+  if (auth.mode === "oidc") {
     const outcome = await routeSessionRefusal(body);
     if (outcome === "resumed") return;
     throw outcome === "reauth" ? new SessionExpiredError() : new UnauthorizedError();
@@ -209,8 +228,8 @@ async function apiFetchOnce<T>(
   options: RequestInit,
   retried: boolean,
 ): Promise<T> {
-  const mode = getAuthMode();
-  const token = getToken();
+  const auth = requestAuth();
+  const { mode, credential } = auth;
   const url = `${apiOrigin}${basePath}${path}`;
   const method = (options.method ?? "GET").toUpperCase();
   // Only idempotent, body-less GETs are safe to coalesce. Skip coalescing when
@@ -223,7 +242,7 @@ async function apiFetchOnce<T>(
   // a response fetched for another.
   const coalesceKey =
     method === "GET" && !options.body && !options.headers && !options.signal
-      ? `${mode === "oidc" ? `oidc:${getOidcSession()?.principal_id ?? ""}` : (token ?? "")} ${url}`
+      ? `${mode === "oidc" ? `oidc:${credential ?? ""}` : (credential ?? "")} ${url}`
       : null;
 
   const doFetch = async (): Promise<RawResult> => {
@@ -264,8 +283,11 @@ async function apiFetchOnce<T>(
     result = await doFetch();
   }
 
+  // fetch can resolve at the response headers; consuming its body may still
+  // be aborted. Do not route its refusal or return a result after cancellation.
+  options.signal?.throwIfAborted();
   if (result.status === 401) {
-    await routeUnauthorized(mode, result.text);
+    await routeUnauthorized(auth, result.text);
     // Still signed in as the same account: the refusal was for a session this
     // tab no longer holds. A read is sent once more on the current session;
     // anything else fails as an action, without signing out.
@@ -280,7 +302,7 @@ async function apiFetchOnce<T>(
     if (reason && NOT_AVAILABLE_REASONS.has(reason)) {
       throw new OperatorRequiredError(reason);
     }
-    if (reason === "csrf" && !retried && (await recoverFromCsrfRefusal())) {
+    if (reason === "csrf" && !retried && isCurrentAuth(auth) && (await recoverFromCsrfRefusal())) {
       return apiFetchOnce<T>(path, options, true);
     }
   }
@@ -830,7 +852,7 @@ export async function putPersonalityFile(
   agent?: string,
 ): Promise<PersonalityPutResult> {
   const url = `/api/personality/${encodeURIComponent(filename)}${agentQuery(agent)}`;
-  const mode = getAuthMode();
+  const auth = requestAuth();
   const headers = authHeaders("PUT", { "Content-Type": "application/json" });
   const response = await fetchThroughRestart(`${apiOrigin}${basePath}${url}`, {
     method: "PUT",
@@ -841,7 +863,7 @@ export async function putPersonalityFile(
     }),
   });
   if (response.status === 401) {
-    await routeUnauthorized(mode, await response.text().catch(() => ""));
+    await routeUnauthorized(auth, await response.text().catch(() => ""));
     throw new UnauthorizedError();
   }
   if (response.status === 409) {
