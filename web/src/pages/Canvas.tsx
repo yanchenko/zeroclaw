@@ -81,6 +81,7 @@ export default function Canvas() {
     reloadTimerRef.current = null;
     const previous = wsRef.current;
     wsRef.current = null;
+    setConnected(false);
     previous?.close();
 
     const token = getToken();
@@ -89,13 +90,14 @@ export default function Canvas() {
 
     let opened = false;
     ws.onopen = () => {
+      if (wsRef.current !== ws) return;
       opened = true;
       setConnected(true);
     };
     ws.onclose = (event: CloseEvent) => {
-      setConnected(false);
       // A socket this page replaced or closed on unmount needs nothing more.
       if (wsRef.current !== ws) return;
+      setConnected(false);
       if (routeSessionClose(event.code)) {
         haltedCanvasRef.current = id;
       } else if (event.code === 1001) {
@@ -107,7 +109,6 @@ export default function Canvas() {
         reloadTimerRef.current = setTimeout(() => connectWs(id, true), 1000);
       }
     };
-    ws.onerror = () => setConnected(false);
 
     ws.onmessage = (event) => {
       try {
