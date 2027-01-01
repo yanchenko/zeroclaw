@@ -321,6 +321,32 @@ impl SetupPlan {
     }
 }
 
+fn read_pending_scope(
+    plan: &SetupPlan,
+    operator: &str,
+    api_id: Option<i32>,
+    api_hash: &str,
+) -> Result<PendingCredentials> {
+    let path = private_dir(&plan.state, false)?;
+    let vault = Vault::open(&plan.config_dir, &path, &plan.preview.alias)?;
+    let pending = vault.read_pending()?;
+    ensure!(
+        pending.alias == plan.preview.alias
+            && pending.agent == plan.preview.agent
+            && pending.operator == operator
+            && pending.voice_provider == plan.voice_provider
+            && api_id.is_none_or(|expected| expected == pending.api_id)
+            && pending.library_digest == plan.digest
+            && pending
+                .native_library
+                .as_ref()
+                .is_none_or(|path| path == &plan.library)
+            && (api_hash.is_empty() || api_hash == pending.api_hash),
+        "Telegram pending setup scope mismatch"
+    );
+    Ok(pending)
+}
+
 /// Prepare or resume the exact pending credential scope without loading TDLib
 /// or enabling the channel. The encrypted recovery key is durable first.
 fn prepare_pending(
@@ -340,20 +366,7 @@ fn prepare_pending(
         true,
     )?;
     if plan.state.exists() {
-        let path = private_dir(&plan.state, false)?;
-        let vault = Vault::open(&plan.config_dir, &path, &plan.preview.alias)?;
-        let pending = vault.read_pending()?;
-        ensure!(
-            pending.alias == plan.preview.alias
-                && pending.agent == plan.preview.agent
-                && pending.operator == operator
-                && pending.voice_provider == plan.voice_provider
-                && pending.api_id == api_id
-                && pending.library_digest == plan.digest
-                && (api_hash.is_empty() || api_hash == pending.api_hash),
-            "Telegram pending setup scope mismatch"
-        );
-        return Ok(pending);
+        return read_pending_scope(plan, operator, Some(api_id), api_hash);
     }
     ensure!(
         api_id > 0 && api_hash.len() == 32 && api_hash.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -376,11 +389,41 @@ fn prepare_pending(
         api_id,
         generation,
         library_digest: plan.digest,
+        authenticated_self_id: None,
+        native_library: Some(plan.library.clone()),
         api_hash: api_hash.into(),
         database_key: new_database_key()?.to_vec(),
     };
     Vault::open(&plan.config_dir, &path, &plan.preview.alias)?.write_pending(&pending)?;
     Ok(pending)
+}
+
+fn record_authenticated_self(
+    plan: &SetupPlan,
+    operator: &str,
+    api_id: i32,
+    api_hash: &str,
+    generation: u64,
+    self_id: u64,
+) -> Result<()> {
+    ensure!(
+        (1..=(1u64 << 53) - 1).contains(&self_id),
+        "Telegram authenticated identity invalid"
+    );
+    // Only update the existing protected pending scope; never create a new
+    // credential record at a missing/replaced path after native authentication.
+    let mut pending = read_pending_scope(plan, operator, Some(api_id), api_hash)?;
+    ensure!(
+        pending.generation == generation
+            && pending
+                .authenticated_self_id
+                .is_none_or(|expected| expected == self_id),
+        "Telegram authenticated pending account changed"
+    );
+    pending.authenticated_self_id = Some(self_id);
+    pending.native_library = Some(plan.library.clone());
+    let state = private_dir(&plan.state, false)?;
+    Vault::open(&plan.config_dir, &state, &plan.preview.alias)?.write_pending(&pending)
 }
 
 /// Write-only application credentials prepared independently of account login.
@@ -2151,6 +2194,8 @@ mod tests {
             api_id: 1,
             generation: 1,
             library_digest: plan.digest,
+            authenticated_self_id: None,
+            native_library: Some(plan.library.clone()),
             api_hash: "0123456789abcdef0123456789abcdef".into(),
             database_key: vec![7; 32],
         };

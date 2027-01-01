@@ -192,6 +192,14 @@ pub(super) struct PendingCredentials {
     pub api_id: i32,
     pub generation: u64,
     pub library_digest: [u8; 32],
+    /// A verified authentication checkpoint is not an enrollment or grant.
+    /// Every resume must re-read GetMe on the exact native session.
+    #[serde(default)]
+    pub authenticated_self_id: Option<u64>,
+    /// Old pending records pin the digest only; new records also pin the
+    /// canonical library path. Never silently accept a changed digest.
+    #[serde(default)]
+    pub native_library: Option<PathBuf>,
     pub api_hash: String,
     pub database_key: Vec<u8>,
 }
