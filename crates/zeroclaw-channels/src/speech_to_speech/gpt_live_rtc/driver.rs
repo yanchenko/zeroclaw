@@ -863,7 +863,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        json!({"type":"session.started","event_id":"started","session":{"id":session,"model":"gpt-live-1.2","expires_at":now+300,"delegation":{"type":"client"}}})
+        json!({"type":"session.started","event_id":"started","session":{"id":session,"model":"gpt-live-1.2","expires_at":now+900,"delegation":{"type":"client"}}})
     }
     fn api_input(id: &str, start: u64, end: u64, text: &str) -> Value {
         json!({"type":"session.input_transcript.delta","event_id":id,"delta":text,"start_ms":start,"end_ms":end})
@@ -1014,10 +1014,46 @@ mod tests {
     }
 
     #[test]
+    fn official_api_assistant_dialogue_does_not_displace_observed_caller() {
+        let mut p = api_protocol();
+        p.data_event(&api_started("live_fixture")).unwrap();
+        p.data_event(&api_input("caller", 1, 10, "Please check the schedule."))
+            .unwrap();
+        // The latest caller request remains relevant after lengthy
+        // assistant speech. Delivery can be uneven across speakers, so
+        // also include one output fragment beyond the delegation offset.
+        let output = " Я могу обсудить детали вашего расписания после проверки.";
+        let count = MAX_TEXT / output.len() + 2;
+        for i in 0..count {
+            let start = i as u64 * 3000 + 20;
+            let mut event = api_input(&format!("assistant-{i}"), start, start + 2999, output);
+            event["type"] = json!("session.output_transcript.delta");
+            p.data_event(&event).unwrap();
+        }
+        let offset = count as u64 * 3000 + 20;
+        let mut future = api_input("future", offset + 1, offset + 100, "future assistant speech");
+        future["type"] = json!("session.output_transcript.delta");
+        p.data_event(&future).unwrap();
+        let Some(OwnedVoiceEvent::Consult { id, prompt }) =
+            p.data_event(&api_delegation("check-schedule", offset)).unwrap()
+        else {
+            panic!("consult not routed");
+        };
+        assert_eq!(id, "check-schedule");
+        assert!(prompt.contains("Please check the schedule."));
+        assert!(prompt.contains(output));
+        assert!(!prompt.contains("future assistant speech"));
+        assert!(prompt.contains("omitted or truncated"));
+    }
+
+    #[test]
     fn official_api_raw_oversized_delta_still_rejected() {
         let mut p = api_protocol();
         p.data_event(&api_started("live_fixture")).unwrap();
-        assert!(p.data_event(&api_input("oversized", 1, 2, &"a".repeat(MAX_TEXT + 1))).is_err());
+        assert!(
+            p.data_event(&api_input("oversized", 1, 2, &"a".repeat(MAX_TEXT + 1)))
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1025,10 +1061,13 @@ mod tests {
         use super::super::{ApiSessionMetadata, GptLivePeer, answer_peer, local_settings};
         use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
         let owner = CancellationToken::new();
-        let answer = answer_peer().await;
+        let mut answer = answer_peer().await;
         let remote = answer.peer.clone();
         let (channel_tx, mut channel_rx) = mpsc::channel(1);
         let (message_tx, mut message_rx) = mpsc::channel(4);
+        let earlier = " Мы обсуждали погоду, прогулки, море и планы на завтра.";
+        let count = MAX_TEXT / earlier.len() + 2;
+        let offset = count as u64 * 3000;
         remote.on_data_channel(Box::new(move |channel| {
             assert_eq!(channel.label(),"oai-events");
             let message_tx=message_tx.clone();
@@ -1039,10 +1078,10 @@ mod tests {
                     let value:Value=serde_json::from_slice(&message.data).unwrap();
                     if value["type"]=="session.commentary.append" {
                         close_channel.send_text(json!({"type":"session.commentary.appended","event_id":"ack",
-                            "client_event_id":value["event_id"],"start_ms":61,"end_ms":80}).to_string()).await.unwrap();
+                            "client_event_id":value["event_id"],"start_ms":offset+61,"end_ms":offset+80}).to_string()).await.unwrap();
                     }
                     if value["type"]=="session.close" {
-                        close_channel.send_text(json!({"type":"session.closed","event_id":"closed","reason":"close_requested","session":{"id":"live_fixture"},"usage":{"seconds":12}}).to_string()).await.unwrap();
+                        close_channel.send_text(json!({"type":"session.closed","event_id":"closed","reason":"close_requested","session":{"id":"live_fixture"},"usage":{"seconds":offset/1000+1}}).to_string()).await.unwrap();
                     }
                     tx.send(value).await.unwrap();
                 })
@@ -1095,34 +1134,43 @@ mod tests {
         // A long non-delegating dialogue is normal. Drain each admitted
         // activity before sending the next fragment so this exercises the
         // transcript budget rather than bounded transport queue overflow.
-        let earlier = " Мы обсуждали погоду, прогулки, море и планы на завтра.";
-        let count = MAX_TEXT / earlier.len() + 2;
         for i in 0..count {
-            let start = i as u64 * 1000 + 1;
-            let mut delta = api_input(&format!("dialogue-{i}"), start, start + 999, earlier);
+            let start = i as u64 * 3000 + 1;
+            let mut delta = api_input(&format!("dialogue-{i}"), start, start + 2999, earlier);
             if i % 2 == 1 {
                 delta["type"] = json!("session.output_transcript.delta");
             }
             channel.send_text(delta.to_string()).await.unwrap();
             assert!(matches!(
                 tokio::time::timeout(Duration::from_secs(3), session.events.recv())
-                    .await.unwrap(),
+                    .await
+                    .unwrap(),
                 Some(OwnedVoiceEvent::Activity)
             ));
         }
         assert!(!owner.is_cancelled());
         assert_eq!(
-            session.control.send_capture([100; 320], Instant::now() + Duration::from_secs(2))
-                .await.unwrap(),
+            session
+                .control
+                .send_capture(
+                    std::array::from_fn(|i| if i % 32 < 16 { 5_000 } else { -5_000 }),
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .await
+                .unwrap(),
             CaptureWriteOutcome::Written
         );
+        let (n, pcm) = tokio::time::timeout(Duration::from_secs(3), answer.capture.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 320);
+        assert!(pcm.iter().any(|&sample| sample != 0));
         answer.send_audio().await;
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(3), session.events.recv())
-                .await.unwrap(),
-            Some(OwnedVoiceEvent::Audio(samples)) if !samples.is_empty()
-        ));
-        let offset = count as u64 * 1000;
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_secs(3), session.events.recv())
+                .await.unwrap(), Some(OwnedVoiceEvent::Audio(samples)) if samples.len() == 480 && samples.iter().any(|&sample| sample != 0))
+        );
         channel
             .send_text(api_input("utterance", offset + 1, offset + 50, "what is the time").to_string())
             .await
@@ -1178,7 +1226,7 @@ mod tests {
         channel
             .send_text(
                 json!({"type":"session.closed","event_id":"remote-close","reason":"remote_hangup",
-            "session":{"id":"live_fixture"},"usage":{"seconds":12}})
+            "session":{"id":"live_fixture"},"usage":{"seconds":offset/1000+1}})
                 .to_string(),
             )
             .await
