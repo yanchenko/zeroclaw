@@ -5,7 +5,7 @@ pub(crate) fn assert_discovery_report(report: &Value, account: bool, poll_readin
     // Operation, scope, Bot implementation, Account implementation.
     for (operation, scope, bot, native) in [
         ("native_poll", "conversation", "implemented", "unsupported"),
-        ("outbound_text", "standalone", "implemented", "unsupported"),
+        ("outbound_text", "standalone", "implemented", "implemented"),
         (
             "final_text_reply",
             "current_reply",
@@ -29,7 +29,7 @@ pub(crate) fn assert_discovery_report(report: &Value, account: bool, poll_readin
         (
             "outbound_attachments",
             "standalone",
-            "unsupported",
+            "implemented",
             "unsupported",
         ),
         (
@@ -41,22 +41,22 @@ pub(crate) fn assert_discovery_report(report: &Value, account: bool, poll_readin
         (
             "final_reply_sticker",
             "current_reply",
-            "unsupported",
-            "unsupported",
+            "implemented",
+            "implemented",
         ),
         (
             "bound_text_question",
             "current_turn",
             "unsupported",
-            "unsupported",
+            "implemented",
         ),
         (
             "turn_approval",
             "current_turn",
             "implemented",
-            "unsupported",
+            "implemented",
         ),
-        ("sop_approval", "sop_route", "implemented", "unsupported"),
+        ("sop_approval", "sop_route", "implemented", "implemented"),
         (
             "typing_indicator",
             "runtime_managed",
