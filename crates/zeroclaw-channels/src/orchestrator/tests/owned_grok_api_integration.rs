@@ -34,6 +34,7 @@ async fn owned_grok_real_socket_requires_exact_tracked_consumption() {
         let (setup_sent,setup_ready)=tokio::sync::oneshot::channel();
         let (marker_ready,marker_available)=tokio::sync::oneshot::channel();
         let (no_early,proof)=tokio::sync::oneshot::channel();
+        let (continuation_sent,continued)=tokio::sync::oneshot::channel();
         let peer=::zeroclaw_spawn::spawn!(async move {
             let (_,mut ws)=ServerBuilder::new().accept(server).await.unwrap();
             let wire=|v:Value| Message::text(v.to_string());
@@ -56,14 +57,27 @@ async fn owned_grok_real_socket_requires_exact_tracked_consumption() {
         assert!(tokio::time::timeout(Duration::from_millis(20),ws.next()).await.is_err()); no_early.send(()).unwrap();
             let next:Value=serde_json::from_str(ws.next().await.unwrap().unwrap().as_text().unwrap()).unwrap();
         assert_eq!(next["type"],"response.create");
+            continuation_sent.send(()).unwrap();
+            let input:Value=serde_json::from_str(ws.next().await.unwrap().unwrap().as_text().unwrap()).unwrap();
+            assert_eq!(input["type"],"input_audio_buffer.append");
+            let bytes=STANDARD.decode(input["audio"].as_str().unwrap()).unwrap();
+            assert_eq!(bytes.len(),640);
+            assert!(bytes.iter().any(|x|*x!=0));
         });
-        let driver={let call=call.clone();
+        let mut driver={let call=call.clone();
             ::zeroclaw_spawn::spawn!(async move {registered_grok_loopback(&call,media,client,deadline).await})};
         setup_ready.await.unwrap();
         let capture_deadline=std::time::Instant::now()+Duration::from_millis(100);
         assert_eq!(bridge.capture_remote(1,[700;480],capture_deadline),CaptureDisposition::Buffered);
         assert_eq!(bridge.capture_remote(2,[700;480],capture_deadline),CaptureDisposition::Submitted);
-        let msg=pending.recv().await.unwrap();let(tx,rx)=mpsc::channel(1);tx.send(msg).await.unwrap();drop(tx);
+        let msg=pending.recv().await.unwrap();
+        // The consult is now admitted; keep its dispatcher reply pending
+        // while ordinary fresh silence reaches the same owned media driver.
+        let capture_deadline=std::time::Instant::now()+Duration::from_millis(500);
+        assert_eq!(bridge.capture_remote(3,[0;480],capture_deadline),CaptureDisposition::Buffered);
+        assert_eq!(bridge.capture_remote(4,[0;480],capture_deadline),CaptureDisposition::Submitted);
+        assert!(tokio::time::timeout(Duration::from_millis(40), &mut driver).await.is_err());
+        let(tx,rx)=mpsc::channel(1);tx.send(msg).await.unwrap();drop(tx);
         let dispatcher=::zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx,router,1));dispatcher.await.unwrap();
         let mut tick=0u64;
         let mut accepted=0u64;
@@ -88,6 +102,12 @@ async fn owned_grok_real_socket_requires_exact_tracked_consumption() {
         proof.await.unwrap();
         // Synthetic ordered consumer sequence, not real native playout or remote hearing.
         assert!(bridge.confirm_consumed(receipt,accepted));
+        // Wait for the peer to observe the continuation before submitting
+        // the next capture; that same socket must still accept fresh audio.
+        continued.await.unwrap();
+        let capture_deadline=std::time::Instant::now()+Duration::from_millis(500);
+        assert_eq!(bridge.capture_remote(5,[900;480],capture_deadline),CaptureDisposition::Buffered);
+        assert_eq!(bridge.capture_remote(6,[900;480],capture_deadline),CaptureDisposition::Submitted);
         peer.await.unwrap();
         owner.cancel();
         let _=driver.await.unwrap();

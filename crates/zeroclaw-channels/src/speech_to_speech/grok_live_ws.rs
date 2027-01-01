@@ -1197,6 +1197,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grok_capture_during_consult_is_dropped_without_sealing_socket() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let (client, mut server) = ready_pair(8192).await;
+        let (mut handle, task) = client.start();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for event in [
+            json!({"type":"response.created","event_id":"r","response":{"id":"r"}}),
+            json!({"type":"response.function_call_arguments.done","event_id":"f","response_id":"r","call_id":"call","name":"consult_agent","arguments":"{\"prompt\":\"hello\"}"}),
+            json!({"type":"response.done","event_id":"d","response":{"id":"r","status":"completed"}}),
+        ] {
+            server.send(Message::text(event.to_string())).await.unwrap();
+        }
+        assert!(matches!(
+            timeout_at(deadline, handle.event()).await.unwrap(),
+            Some(GrokEvent::Consult { call_id, .. }) if call_id == "call"
+        ));
+        assert!(matches!(
+            timeout_at(deadline, handle.event()).await.unwrap(),
+            Some(GrokEvent::ResponseDone(id)) if id == "r"
+        ));
+
+        for samples in [[0; 320], [8; 320]] {
+            assert_eq!(
+                handle
+                    .control
+                    .send_capture(samples, deadline)
+                    .await
+                    .unwrap(),
+                CaptureWriteOutcome::DroppedBeforeWrite
+            );
+            assert!(!handle.control.stop.is_cancelled());
+        }
+        handle
+            .complete("call".into(), "exact reply".into(), deadline, None)
+            .await
+            .unwrap();
+        let reply = timeout_at(deadline, server.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(reply.as_text().unwrap()).unwrap();
+        assert_eq!(reply["type"], "conversation.item.create");
+        assert_eq!(reply["item"]["call_id"], "call");
+        assert_eq!(reply["item"]["output"], r#"{"result":"exact reply"}"#);
+
+        // Even after output is written, the exact turn is still pending
+        // until the host confirms its drain. No capture may sneak onto wire.
+        assert_eq!(
+            handle
+                .control
+                .send_capture([10; 320], deadline)
+                .await
+                .unwrap(),
+            CaptureWriteOutcome::DroppedBeforeWrite
+        );
+        handle.playback_drained("r".into(), deadline).await.unwrap();
+        let continuation = timeout_at(deadline, server.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let continuation: Value = serde_json::from_str(continuation.as_text().unwrap()).unwrap();
+        assert_eq!(continuation["type"], "response.create");
+
+        assert_eq!(
+            handle
+                .control
+                .send_capture([9; 320], deadline)
+                .await
+                .unwrap(),
+            CaptureWriteOutcome::Written
+        );
+        let input = timeout_at(deadline, server.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let input: Value = serde_json::from_str(input.as_text().unwrap()).unwrap();
+        assert_eq!(input["type"], "input_audio_buffer.append");
+        assert_eq!(
+            STANDARD.decode(input["audio"].as_str().unwrap()).unwrap(),
+            [9, 0].repeat(320)
+        );
+        assert!(!handle.control.stop.is_cancelled());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), server.next())
+                .await
+                .is_err()
+        );
+        handle.close();
+        assert!(timeout_at(deadline, task).await.unwrap().unwrap().is_ok());
+    }
+
+    #[tokio::test]
     async fn grok_capture_claimed_by_real_socket_expires_and_seals_generation() {
         let (client, server) = ready_pair(128).await;
         let (handle, task) = client.start();
