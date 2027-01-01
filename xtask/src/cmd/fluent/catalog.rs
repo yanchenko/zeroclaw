@@ -215,6 +215,8 @@ mod web_tests {
             "web-example = { \" \" }\n",
             "web-example = hi\n    .tooltip = hint\n",
             "bad-key = unsupported namespace\n",
+            "web-common--cancel = ambiguous key\n",
+            "web-common-cancel- = empty final segment\n",
             "web-example = { broken\n",
         ] {
             assert!(web_entries(source).is_err(), "accepted {source:?}");
