@@ -213,7 +213,7 @@ impl NativeLiveTextIngress {
             update,
             completion: LiveTextCompletion {
                 tx: Some(completion),
-                source: Some(LiveNoticeSource::Unclaimed(receipt)),
+                source: Some(LiveNoticeSource::Unclaimed(Box::new(receipt))),
                 unsettled: LiveTextOutcome::Rejected,
             },
         };

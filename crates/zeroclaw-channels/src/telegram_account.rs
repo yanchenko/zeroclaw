@@ -1199,7 +1199,7 @@ pub struct LiveInputNotice {
 
 #[cfg(feature = "channel-speech-to-speech")]
 pub(crate) enum LiveNoticeSource {
-    Unclaimed(SelectiveTextReceipt),
+    Unclaimed(Box<SelectiveTextReceipt>),
     Claimed(LiveNoticeTicket),
 }
 
@@ -1235,7 +1235,7 @@ impl LiveInputNotice {
     /// genuine current-at-capture live receipt, never arbitrary text.
     pub fn unsupported(receipt: SelectiveTextReceipt) -> Self {
         Self {
-            source: LiveNoticeSource::Unclaimed(receipt),
+            source: LiveNoticeSource::Unclaimed(Box::new(receipt)),
             kind: LiveNoticeKind::Unsupported,
         }
     }
@@ -1244,7 +1244,7 @@ impl LiveInputNotice {
     /// projected, and no ordinary-agent fallback is authorized.
     pub fn unsupported_media(receipt: SelectiveTextReceipt) -> Self {
         Self {
-            source: LiveNoticeSource::Unclaimed(receipt),
+            source: LiveNoticeSource::Unclaimed(Box::new(receipt)),
             kind: LiveNoticeKind::UnsupportedMedia,
         }
     }
@@ -1252,7 +1252,7 @@ impl LiveInputNotice {
     /// Exact captured input that could not be offered to its original call.
     pub fn not_offered(receipt: SelectiveTextReceipt) -> Self {
         Self {
-            source: LiveNoticeSource::Unclaimed(receipt),
+            source: LiveNoticeSource::Unclaimed(Box::new(receipt)),
             kind: LiveNoticeKind::NotOffered,
         }
     }
@@ -1279,7 +1279,7 @@ pub(crate) struct ClaimedLiveUserText {
 #[cfg(feature = "channel-speech-to-speech")]
 pub(crate) enum LiveUserTextClaim {
     Claimed(ClaimedLiveUserText),
-    Unoffered(SelectiveTextReceipt),
+    Unoffered(Box<SelectiveTextReceipt>),
     Denied,
 }
 
@@ -4150,7 +4150,7 @@ impl TelegramAccountChannel {
     pub(crate) async fn claim_live_user_text(
         &self,
         authority: NativeCallAuthority,
-        receipt: SelectiveTextReceipt,
+        receipt: Box<SelectiveTextReceipt>,
         update: TextUpdate,
     ) -> Result<LiveUserTextClaim> {
         ensure!(
@@ -7662,7 +7662,7 @@ mod tests {
         };
         assert!(matches!(
             channel
-                .claim_live_user_text(lease.authority(), receipt, update)
+                .claim_live_user_text(lease.authority(), Box::new(receipt), update)
                 .await
                 .unwrap(),
             LiveUserTextClaim::Claimed(_)
@@ -8552,7 +8552,7 @@ mod tests {
             .join()
             .unwrap();
         let LiveUserTextClaim::Claimed(claimed) = channel
-            .claim_live_user_text(lease.authority(), claimed_receipt, claimed_update)
+            .claim_live_user_text(lease.authority(), Box::new(claimed_receipt), claimed_update)
             .await
             .unwrap()
         else {
