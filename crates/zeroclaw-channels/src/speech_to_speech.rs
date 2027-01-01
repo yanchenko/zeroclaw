@@ -1436,7 +1436,11 @@ impl SpeechToSpeechChannel {
             current.media_receipt.is_none() && !prompt.trim().is_empty() && prompt.len() <= 16_384,
             "invalid or overlapping media delegation"
         );
-        let Some(stop) = current.media_stop.as_ref().map(CancellationToken::child_token) else {
+        let Some(stop) = current
+            .media_stop
+            .as_ref()
+            .map(CancellationToken::child_token)
+        else {
             return Ok(None);
         };
         let msg = self.consult_message(session_id, prompt);
@@ -1696,10 +1700,8 @@ impl SpeechToSpeechChannel {
                             "wrong or stale media delegation"
                         );
                         receipt.stage = MediaReceiptStage::Relaying;
-                        provider_delegation = Some((
-                            receipt.provider_delegation.clone(),
-                            receipt.stop.clone(),
-                        ));
+                        provider_delegation =
+                            Some((receipt.provider_delegation.clone(), receipt.stop.clone()));
                     }
                     // An empty recipient means the caller did not route by
                     // reply target at all (internal notices); those still go
