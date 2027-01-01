@@ -9229,6 +9229,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn telegram_account_list_displays_installed_default_without_changing_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config
+            .channels
+            .telegram_account
+            .insert("personal".into(), Default::default());
+        config.channels.telegram_account.insert(
+            "custom".into(),
+            zeroclaw_config::schema::TelegramAccountConfig {
+                native_library: tmp.path().join("custom.so").to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        );
+        let default = tmp.path().join("lib").join(if cfg!(target_os = "macos") {
+            "libtdjson.dylib"
+        } else {
+            "libtdjson.so"
+        });
+        std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+        let state = test_state(config);
+        let list = || {
+            handle_list(
+                State(state.clone()),
+                Query(ListQuery {
+                    prefix: Some("channels.telegram_account".into()),
+                }),
+            )
+        };
+        // Without an installed file, the wizard still requires installation.
+        let (status, missing) = response_json(list().await).await;
+        assert_eq!(status, StatusCode::OK);
+        let entry = |json: &serde_json::Value, alias: &str| {
+            let path = format!("channels.telegram_account.{alias}.native_library");
+            json["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["path"] == path)
+                .unwrap()
+                .clone()
+        };
+        let missing = entry(&missing, "personal");
+        assert!(matches!(missing["value"].as_str(), Some("" | "<unset>")));
+        assert!(missing.get("effective_default").is_none());
+        std::fs::write(&default, b"fixture").unwrap();
+        let (_, installed) = response_json(list().await).await;
+        let effective = entry(&installed, "personal");
+        assert_eq!(
+            effective["effective_default"],
+            default.canonicalize().unwrap().to_str().unwrap()
+        );
+        assert!(matches!(effective["value"].as_str(), Some("" | "<unset>")));
+        assert_eq!(effective["populated"], missing["populated"]);
+        assert_eq!(
+            entry(&installed, "custom")["value"],
+            tmp.path().join("custom.so").to_str().unwrap()
+        );
+        assert!(
+            entry(&installed, "custom")
+                .get("effective_default")
+                .is_none()
+        );
+        assert!(
+            state.config.read().channels.telegram_account["personal"]
+                .native_library
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn speech_auth_options_list_only_connected_oauth_profiles_for_each_provider() {
         use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
 
