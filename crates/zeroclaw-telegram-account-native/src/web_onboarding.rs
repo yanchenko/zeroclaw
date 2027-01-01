@@ -1926,6 +1926,10 @@ mod tests {
             api_hash: Zeroizing::new(secret.into()),
             trusted_library_digest: preview.native_digest.clone(),
         };
+        let before = controller
+            .credential_status(&cfg, "private", "agent", "shared-operator")
+            .unwrap();
+        assert!(!before.configured && before.api_id.is_none());
         let hash = "0123456789abcdef0123456789abcdef";
         assert!(
             controller
@@ -1943,6 +1947,19 @@ mod tests {
         assert_eq!(pending.api_id, 1);
         assert_eq!(pending.api_hash, hash);
         assert_eq!(pending.operator, "shared-operator");
+        let status = controller
+            .credential_status(&cfg, "private", "agent", "shared-operator")
+            .unwrap();
+        assert!(status.configured);
+        assert_eq!(status.api_id, Some(1));
+        assert!(!status.authenticated_checkpoint);
+        assert!(!serde_json::to_string(&status).unwrap().contains(hash));
+        assert!(
+            controller
+                .credential_status(&cfg, "private", "agent", "other-operator")
+                .is_err()
+        );
+
         assert!(!vault.record_exists().unwrap());
         assert!(!controller.0.lock().await.native_claimed);
         assert!(!cfg.channels.telegram_account["private"].enabled);
