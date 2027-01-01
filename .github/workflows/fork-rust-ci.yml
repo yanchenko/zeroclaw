@@ -801,17 +801,14 @@ jobs:
           if (canonical) requireScript("test");
           const lint = declared("lint");
           if (lint) requireScript("lint");
-          const contexts = !canonical && declared("pretest:contexts");
-          if (!canonical && (contexts || pretest.includes("npm run pretest:contexts"))) {
+          if (!canonical && (declared("pretest:contexts") || pretest.includes("npm run pretest:contexts"))) {
             requireScript("pretest:contexts");
           }
-          console.log([canonical ? "canonical" : "legacy", lint ? "lint" : "none",
-                       contexts ? "contexts" : "none"].join(" "));
+          console.log([canonical ? "canonical" : "legacy", lint ? "lint" : "none"].join(" "));
           JS
           )
-          read -r suite lint contexts extra <<<"$selection"
-          [[ "$suite" =~ ^(canonical|legacy)$ && "$lint" =~ ^(lint|none)$ &&
-             "$contexts" =~ ^(contexts|none)$ && -z "$extra" ]]
+          read -r suite lint extra <<<"$selection"
+          [[ "$suite" =~ ^(canonical|legacy)$ && "$lint" =~ ^(lint|none)$ && -z "$extra" ]]
           (cd web && npm ci --ignore-scripts)
           if [[ "$lint" == lint ]]; then (cd web && npm run lint); fi
           cargo web check
@@ -825,10 +822,9 @@ jobs:
           if [[ "$suite" == canonical ]]; then
             (cd web && npm test)
           else
-            # Preserve the old hosted coverage and the DOM pretest that
-            # the old hosted job omitted. Do not repeat the whole pretest
-            # lifecycle: notably, turnStream already runs under test:logic.
-            if [[ "$contexts" == contexts ]]; then (cd web && npm run pretest:contexts); fi
+            # npm run test:contexts already invokes pretest:contexts.
+            # Preserve the old hosted coverage without invoking that hook
+            # twice or repeating the whole npm test lifecycle.
             for task in test:logic test:permissions test:config-draft-save-all test:contexts test:sops test:sop-editor test:voice test:auth test:canvas; do
               (cd web && npm run "$task")
             done
