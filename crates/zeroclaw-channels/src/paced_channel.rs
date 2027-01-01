@@ -537,6 +537,21 @@ impl Channel for PacedChannel {
         self.inner.supports_draft_updates()
     }
 
+    async fn draft_update_readiness(
+        &self,
+        message: &SendMessage,
+    ) -> zeroclaw_api::channel::ConversationCapabilityReadiness {
+        self.inner.draft_update_readiness(message).await
+    }
+
+    fn draft_previews_require_unhooked_outbound(&self) -> bool {
+        self.inner.draft_previews_require_unhooked_outbound()
+    }
+
+    fn draft_requires_text_only(&self) -> bool {
+        self.inner.draft_requires_text_only()
+    }
+
     /// Must be forwarded explicitly: the trait default is `false`, so without
     /// this a paced channel would be refused attachments its inner channel can
     /// deliver. Paced sends carry the whole message, attachments included.

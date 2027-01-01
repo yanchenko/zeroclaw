@@ -17,7 +17,7 @@ pub(crate) fn assert_discovery_report(report: &Value, account: bool, poll_readin
             "draft_updates",
             "runtime_managed",
             "implemented",
-            "unsupported",
+            "implemented",
         ),
         (
             "explicit_reaction_add",

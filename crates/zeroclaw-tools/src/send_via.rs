@@ -129,6 +129,7 @@ pub struct TurnRoutingState {
     routes: Vec<TurnRoutingEntry>,
     origin: Option<FinalReplyOrigin>,
     staged: Option<StagedFinalAttachment>,
+    text_only_draft: Option<String>,
     closed: bool,
 }
 impl std::ops::Deref for TurnRoutingState {
@@ -141,6 +142,15 @@ impl TurnRoutingState {
     pub fn with_final_origin(origin: FinalReplyOrigin) -> Self {
         Self {
             origin: Some(origin),
+            ..Self::default()
+        }
+    }
+
+    /// Actual confirmed text-only draft on the originating channel. An
+    /// explicit late voice request cannot replace that same receipt.
+    pub fn with_text_only_draft(channel_key: String) -> Self {
+        Self {
+            text_only_draft: Some(channel_key),
             ..Self::default()
         }
     }
@@ -1302,11 +1312,22 @@ impl Tool for SendViaTool {
         // handle into TURN_ROUTING, so concurrent turns sharing this one tool
         // never see each other's routes. Outside a scoped turn the instruction
         // is ignored (no orchestrator reads it back).
+        let mut text_only_rejected = false;
         let queued = TURN_ROUTING
             .try_with(|handle| {
                 if let Some(handle) = handle {
                     let mut state = handle.lock().unwrap_or_else(|e| e.into_inner());
                     if state.closed || state.staged.is_some() {
+                        return false;
+                    }
+                    if state.text_only_draft.as_ref().is_some_and(|key| {
+                        // Explicit re-addressing of the same adapter would
+                        // discard the exact receipt; modality-only text is safe.
+                        resolved_channel.as_deref() == Some(key.as_str())
+                            || (resolved_channel.is_none()
+                                && matches!(resolved_modality, OutputModality::Voice))
+                    }) {
+                        text_only_rejected = true;
                         return false;
                     }
                     state.routes.push(entry);
@@ -1323,7 +1344,8 @@ impl Tool for SendViaTool {
                 output: ToolOutput::json(json!({
                     "target": resolved_channel.as_deref().unwrap_or("<originating>"),
                     "status": if has_turn_routing() { "rejected" } else { "ignored" },
-                    "reason": if has_turn_routing() { crate::i18n::get_required_tool_string("tool-send-via-final-attachment-error-staged-route") }
+                    "reason": if text_only_rejected { crate::i18n::get_required_tool_string("tool-send-via-error-text-only-draft") }
+                        else if has_turn_routing() { crate::i18n::get_required_tool_string("tool-send-via-final-attachment-error-staged-route") }
                         else { "routing is only available while handling a channel turn".to_string() }
                 })),
                 error: None,
@@ -1770,6 +1792,64 @@ mod tests {
         let entries = routing.lock().unwrap();
         assert_eq!(entries.len(), 1);
         assert!(matches!(entries[0].modality, OutputModality::Voice));
+    }
+
+    #[tokio::test]
+    async fn routing_confirmed_text_only_draft_rejects_late_same_route_voice() {
+        let native = Arc::new(StubChannel::new("telegram_account.private"));
+        let other = Arc::new(StubChannel::new("telegram.bot"));
+        let groups = HashMap::from([
+            (
+                "native".to_string(),
+                pg_with_peers("telegram_account.private", &["owner"], &["42"]),
+            ),
+            (
+                "bot".to_string(),
+                pg_with_peers("telegram.bot", &["owner"], &["other"]),
+            ),
+        ]);
+        let (tool, routing) = make_tool(
+            vec![
+                ("telegram_account.private", native),
+                ("telegram.bot", other),
+            ],
+            groups,
+        );
+        *routing.lock().unwrap() =
+            TurnRoutingState::with_text_only_draft("telegram_account.private".into());
+        for args in [
+            json!({"modality":"voice"}),
+            json!({"target":"native", "modality":"voice"}),
+            json!({"target":"native", "modality":"text"}),
+        ] {
+            let result = tool.execute(args).await.unwrap();
+            assert!(!result.success);
+            let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+            assert_eq!(
+                out["reason"].as_str().unwrap(),
+                crate::i18n::get_required_tool_string("tool-send-via-error-text-only-draft"),
+                "{out}"
+            );
+            assert!(routing.lock().unwrap().is_empty());
+        }
+        assert!(
+            tool.execute(json!({"modality":"text"}))
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(
+            tool.execute(json!({"target":"bot", "modality":"voice"}))
+                .await
+                .unwrap()
+                .success
+        );
+        let entries = routing.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].channel.is_none());
+        assert!(matches!(entries[0].modality, OutputModality::Text));
+        assert_eq!(entries[1].channel.as_deref(), Some("telegram.bot"));
+        assert!(matches!(entries[1].modality, OutputModality::Voice));
     }
 
     #[tokio::test]

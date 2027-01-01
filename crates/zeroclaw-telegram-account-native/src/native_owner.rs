@@ -27,7 +27,8 @@ use tdlib_native::{
             GetMessage, GetUser, GetUserFullInfo, ReadFilePart, SendChatAction,
         },
         types::{
-            Chat, ChatAction, Data, File, Message, Ok as TdOk, ReactionType, User, UserFullInfo,
+            Chat, ChatAction, Data, File, Message, MessageProperties, Ok as TdOk, ReactionType,
+            User, UserFullInfo,
         },
     },
     native::{ClientId, Error, Native, Pending, ProjectedEvent, ProjectedReply, ProjectedUpdate},
@@ -38,10 +39,10 @@ use tokio::{
     task::JoinHandle,
 };
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, ClaimedDeferredMedia, DeferredMediaDescriptor, DeferredMediaOffer,
-    IdentityTicket, NativeIdentityEpoch, NativeReactionOffer, OutboundMediaKind, OutboundText,
-    SelectiveMediaReceipt, SelectiveTextReceipt, SubmissionOutcome, TelegramAccountChannel,
-    TextUpdate, VerifiedIdentity,
+    AccountDraftAction, AccountEnrollment, ClaimedDeferredMedia, DeferredMediaDescriptor,
+    DeferredMediaOffer, IdentityTicket, NativeIdentityEpoch, NativeReactionOffer,
+    OutboundMediaKind, OutboundText, SelectiveMediaReceipt, SelectiveTextReceipt,
+    SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 
 #[cfg(feature = "native-calls")]
@@ -290,13 +291,58 @@ impl NativeReaction {
     }
 }
 
+/// Read-only property discovery and the exact mutation share the existing
+/// single native outbound lane. Only the latter crosses the actor/FFI handoff.
+enum DraftMutationPhase {
+    Properties(Pending<MessageProperties>),
+    Ready,
+    Edit(Pending<Message>),
+    Delete(Pending<TdOk>),
+}
+#[derive(serde::Deserialize)]
+struct DraftProperties {
+    can_be_edited: bool,
+    can_be_deleted_for_all_users: bool,
+}
+
 struct NativeSend {
     pending: Option<Pending<Message>>,
+    mutation: Option<DraftMutationPhase>,
     submission: PreparedSend,
     epoch: NativeIdentityEpoch,
 }
 impl NativeSend {
     fn reply(&mut self, reply: ProjectedReply<'_>, retired: &BTreeSet<i64>) {
+        if let Some(phase) = self.mutation.take() {
+            self.mutation = match phase {
+                DraftMutationPhase::Properties(pending) if reply.matches(&pending) => {
+                    let properties = (reply.kind() == "messageProperties")
+                        .then(|| reply.project::<_, DraftProperties>(&pending).ok())
+                        .flatten();
+                    if self.submission.accept_draft_properties(
+                        properties.as_ref().is_some_and(|p| p.can_be_edited),
+                        properties
+                            .as_ref()
+                            .is_some_and(|p| p.can_be_deleted_for_all_users),
+                    ) {
+                        Some(DraftMutationPhase::Ready)
+                    } else {
+                        None
+                    }
+                }
+                DraftMutationPhase::Edit(pending) if reply.matches(&pending) => {
+                    self.submission
+                        .draft_edit_result(reply.project::<_, MessageMeta>(&pending));
+                    None
+                }
+                DraftMutationPhase::Delete(pending) if reply.matches(&pending) => {
+                    self.submission.draft_delete_result(reply.decode(&pending));
+                    None
+                }
+                other => Some(other),
+            };
+            return;
+        }
         if !self
             .pending
             .as_ref()
@@ -310,7 +356,7 @@ impl NativeSend {
         if reply.kind() != "message" {
             if reply.kind() == "error"
                 && matches!(reply.decode(&pending), Err(Error::Server { .. }))
-                && self.submission.reject_initial_media()
+                && self.submission.reject_initial_native_rejection()
             {
                 return;
             }
@@ -340,6 +386,17 @@ impl NativeSend {
             }
             "updateDeleteMessages" => {
                 let mut meta = update.project::<DeleteMeta>()?;
+                if self.submission.matches_draft_deletion(&meta) {
+                    match &self.mutation {
+                        Some(DraftMutationPhase::Properties(_) | DraftMutationPhase::Ready) => {
+                            self.submission.reject_draft_before_write()
+                        }
+                        Some(DraftMutationPhase::Edit(_)) => self.submission.unknown(),
+                        // A successful DeleteMessages commonly produces this
+                        // update before its own exact Ok; await that reply.
+                        Some(DraftMutationPhase::Delete(_)) | None => {}
+                    }
+                }
                 meta.message_ids.retain(|id| !retired.contains(&id.get()));
                 self.submission.observe_delete_meta(meta);
             }
@@ -412,6 +469,11 @@ pub(super) async fn prepare_send(
     if submission.outcome() == Some(SubmissionOutcome::Rejected) {
         submission.reject_before_handoff(&channel, epoch).await?;
         return Ok(None);
+    }
+    if submission.draft_target().is_some() {
+        // Properties are read first. The exact current actor authorization
+        // must happen after the correlated response, not before it.
+        return Ok(Some(submission));
     }
     if submission.authorize_handoff(&channel, epoch).await.is_err() {
         // No native handoff has occurred: retire the exact command, never
@@ -596,7 +658,7 @@ enum Decision {
     LiveNotice(mpsc::OwnedPermit<LiveOutcome>, LiveInputNotice),
     Voice(CallEvent),
     Media(SelectiveMediaReceipt, DeferredMediaDescriptor, String),
-    DeletedMedia(u64, Vec<u64>),
+    DeletedMessages(u64, Vec<u64>),
     MediaDownloaded(Option<usize>),
     MediaData(Option<(Box<RawValue>, usize)>),
 }
@@ -839,6 +901,12 @@ impl NativeOwner {
         if let Some(pending) = send.pending.take() {
             self.native.retire(pending);
         }
+        match send.mutation.take() {
+            Some(DraftMutationPhase::Properties(pending)) => self.native.retire(pending),
+            Some(DraftMutationPhase::Edit(pending)) => self.native.retire(pending),
+            Some(DraftMutationPhase::Delete(pending)) => self.native.retire(pending),
+            Some(DraftMutationPhase::Ready) | None => {}
+        }
         if let Some(temp) = send.submission.temp_id()
             && (self.retired_temp.len() >= RETIRED_TEMP_CAPACITY || !self.retired_temp.insert(temp))
         {
@@ -1066,6 +1134,82 @@ impl NativeOwner {
                 let Some(mut submission) = prepared? else {
                     return Ok(Some(PollOutcome::Progress));
                 };
+                if submission.draft_target().is_some() {
+                    let mut send = NativeSend {
+                        pending: None,
+                        mutation: None,
+                        submission,
+                        epoch,
+                    };
+                    if !send.submission.draft_properties_checked() {
+                        if send.submission.cancelled_or_expired() {
+                            self.begin_completion(send, true);
+                            return Ok(Some(PollOutcome::Progress));
+                        }
+                        match self
+                            .native
+                            .send(self.client, &send.submission.draft_properties_request()?)
+                        {
+                            Ok(pending) => {
+                                send.mutation = Some(DraftMutationPhase::Properties(pending));
+                                self.send = Some(SendPhase::Native(Box::new(send)));
+                            }
+                            Err(_) => {
+                                send.submission.reject_draft_before_write();
+                                self.begin_completion(send, false);
+                            }
+                        }
+                        return Ok(Some(PollOutcome::Progress));
+                    }
+                    // A correlated property response was followed by a fresh
+                    // async actor authorization. Render locally, then cross
+                    // the same irreversible physical handoff as every send.
+                    enum Write {
+                        Edit(tdlib_native::api::functions::EditMessageText),
+                        Delete(tdlib_native::api::functions::DeleteMessages),
+                    }
+                    let write = match send.submission.draft_action() {
+                        Some(AccountDraftAction::Edit { .. }) => {
+                            Write::Edit(send.submission.draft_edit_request(|html| {
+                                self.native.parse_telegram_html(html).ok()
+                            })?)
+                        }
+                        Some(AccountDraftAction::Delete { .. }) => {
+                            Write::Delete(send.submission.draft_delete_request()?)
+                        }
+                        _ => anyhow::bail!("native draft mutation absent"),
+                    };
+                    if send.submission.begin_native_handoff().is_err() {
+                        self.begin_completion(send, true);
+                        return Ok(Some(PollOutcome::Progress));
+                    }
+                    self.send = Some(SendPhase::Native(Box::new(send)));
+                    let stage = match write {
+                        Write::Edit(request) => self
+                            .native
+                            .send(self.client, &request)
+                            .map(DraftMutationPhase::Edit),
+                        Write::Delete(request) => self
+                            .native
+                            .send(self.client, &request)
+                            .map(DraftMutationPhase::Delete),
+                    };
+                    match stage {
+                        Ok(stage) => {
+                            let Some(SendPhase::Native(send)) = self.send.as_mut() else {
+                                anyhow::bail!("native draft mutation absent");
+                            };
+                            send.mutation = Some(stage);
+                        }
+                        Err(_) => {
+                            let Some(SendPhase::Native(send)) = self.send.take() else {
+                                anyhow::bail!("native draft mutation absent");
+                            };
+                            self.begin_completion(*send, true);
+                        }
+                    }
+                    return Ok(Some(PollOutcome::Progress));
+                }
                 // Local fixed-mode parsing has no network receipt. The exact actor
                 // authority is still rechecked at the sole FFI handoff.
                 submission
@@ -1075,6 +1219,7 @@ impl NativeOwner {
                     .ok_or_else(|| anyhow::Error::msg("native send request absent"))?;
                 let send = NativeSend {
                     pending: None,
+                    mutation: None,
                     submission,
                     epoch,
                 };
@@ -1099,6 +1244,23 @@ impl NativeOwner {
                         self.begin_completion(*send, true);
                     }
                 }
+                return Ok(Some(PollOutcome::Progress));
+            }
+            Some(SendPhase::Native(send))
+                if matches!(send.mutation, Some(DraftMutationPhase::Ready)) =>
+            {
+                let NativeSend {
+                    submission, epoch, ..
+                } = *send;
+                let channel = self.channel.clone();
+                let task = OwnerTask::spawn(&self.runtime, async move {
+                    if submission.authorize_handoff(&channel, epoch).await.is_err() {
+                        submission.complete_native(&channel, epoch).await?;
+                        return Ok(None);
+                    }
+                    Ok(Some(submission))
+                });
+                self.send = Some(SendPhase::Preparing { epoch, task });
                 return Ok(Some(PollOutcome::Progress));
             }
             Some(phase) => {
@@ -1481,7 +1643,7 @@ impl NativeOwner {
                                         .into_iter()
                                         .filter_map(|id| u64::try_from(id.get()).ok())
                                         .collect();
-                                    return Ok(Decision::DeletedMedia(chat_id, ids));
+                                    return Ok(Decision::DeletedMessages(chat_id, ids));
                                 }
                             }
                             Ok(Decision::Noop)
@@ -1679,11 +1841,11 @@ impl NativeOwner {
                         .submit_selective_media(receipt, descriptor, caption),
                 );
             }
-            Decision::DeletedMedia(chat_id, ids) => {
+            Decision::DeletedMessages(chat_id, ids) => {
                 if let Some(epoch) = self.verified {
                     self.runtime.block_on(
                         self.channel
-                            .retire_deleted_native_media(epoch, chat_id, ids),
+                            .retire_deleted_native_messages(epoch, chat_id, ids),
                     )?;
                 }
             }

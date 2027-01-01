@@ -1265,7 +1265,6 @@ mod tests {
 
     #[tokio::test]
     async fn audio_projection_only_captures_ordinary_owner_voice_or_audio_metadata() {
-        use zeroclaw_api::channel::Channel;
         use zeroclaw_channels::telegram_account::AccountChannelOptions;
         let actor = Actor::open_with_options(AccountChannelOptions {
             voice_notes: true,

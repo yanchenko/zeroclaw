@@ -49,6 +49,9 @@ pub struct AccountChannelOptions {
     pub audio_files: bool,
     pub outbound_documents: bool,
     pub outbound_voice_notes: bool,
+    /// Opt-in one-message text previews. A route that may produce final media
+    /// remains final-only; this cannot replace attachment or voice delivery.
+    pub partial_streaming: bool,
 }
 impl AccountChannelOptions {
     fn allows(self, kind: DeferredMediaKind) -> bool {
@@ -628,9 +631,22 @@ pub enum SubmissionOutcome {
     Rejected,
     Unknown,
 }
+/// Only the actor chooses a confirmed outgoing server ID. The external draft
+/// handle is the original opaque inbound receipt, never a TDLib ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountDraftAction {
+    Create,
+    Edit { message_id: i64, finalize: bool },
+    Delete { message_id: i64 },
+}
 #[derive(Clone)]
 enum OutboundPurpose {
     AgentFinal(String),
+    AgentDraft {
+        id: String,
+        revision: u64,
+        action: AccountDraftAction,
+    },
     #[cfg(feature = "channel-speech-to-speech")]
     LiveNotice(u64),
 }
@@ -679,6 +695,13 @@ impl OutboundHandoff {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
+    }
+
+    fn is_unoffered(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::EXPIRED
+    }
+    fn is_claimed(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::CLAIMED
     }
 
     fn retire_unoffered(&self, unknown_if_claimed: bool) -> bool {
@@ -744,9 +767,16 @@ impl ClaimedOutboundText {
     /// ordinary agent final replies retain their existing behavior.
     pub fn notice_reply_to(&self) -> Option<u64> {
         match &self.purpose {
-            OutboundPurpose::AgentFinal(_) => None,
+            OutboundPurpose::AgentFinal(_) | OutboundPurpose::AgentDraft { .. } => None,
             #[cfg(feature = "channel-speech-to-speech")]
             OutboundPurpose::LiveNotice(message_id) => Some(*message_id),
+        }
+    }
+
+    pub fn draft_action(&self) -> Option<AccountDraftAction> {
+        match &self.purpose {
+            OutboundPurpose::AgentDraft { action, .. } => Some(*action),
+            _ => None,
         }
     }
 
@@ -895,7 +925,69 @@ struct Pending {
     original: ChannelMessage,
     deadline: Instant,
 }
+const DRAFT_PREVIEW_INTERVAL: Duration = Duration::from_secs(1);
+struct ConfirmedDraft {
+    message_id: i64,
+    last_text: String,
+    last_update: Instant,
+}
+struct PendingDraftAction {
+    action: AccountDraftAction,
+    handoff: Arc<OutboundHandoff>,
+}
+struct ActiveDraft {
+    cancel: Option<CancellationToken>,
+    revision: u64,
+    pending: Option<PendingDraftAction>,
+    confirmed: Option<ConfirmedDraft>,
+    edits_blocked: bool,
+    closed: bool,
+}
+impl ActiveDraft {
+    fn matches(
+        &self,
+        revision: u64,
+        action: AccountDraftAction,
+        handoff: &Arc<OutboundHandoff>,
+    ) -> bool {
+        !self.closed
+            && self.revision == revision
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.action == action && Arc::ptr_eq(&p.handoff, handoff))
+    }
+
+    // A caller can cancel while an operation is still queued. The shared
+    // physical handoff marker proves it never reached FFI; only cleanup of a
+    // prior confirmed ID remains possible. Unknown is never retired here.
+    fn retire_unoffered(&mut self) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.handoff.is_unoffered())
+        {
+            let Some(pending) = self.pending.take() else {
+                return;
+            };
+            match pending.action {
+                AccountDraftAction::Edit { .. } => self.edits_blocked = true,
+                AccountDraftAction::Create | AccountDraftAction::Delete { .. } => {
+                    self.closed = true
+                }
+            }
+        }
+    }
+}
+
+enum DraftMutation {
+    Preview(String),
+    Finalize(String),
+    Cancel,
+}
+
 struct Active {
+    draft: Option<ActiveDraft>,
     media: Option<ActiveMedia>,
     captured: Authority,
     native_message_id: u64,
@@ -908,6 +1000,30 @@ struct Active {
     claimed: bool,
     handed_off: bool,
     voice_preparation: Option<DropGuard>,
+}
+impl Active {
+    /// A released invisible draft retains its original cancellation token.
+    fn reply_unspent(&self) -> bool {
+        !self.sent
+            && self.draft.as_ref().is_none_or(|draft| {
+                !draft
+                    .cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+            })
+    }
+
+    /// The exact create was proven not visible. Keep a closed draft marker to
+    /// prohibit a second create, but release the single ordinary final receipt.
+    fn release_invisible_draft(&mut self) {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.closed = true;
+            draft.pending = None;
+        }
+        self.sent = false;
+        self.claimed = false;
+        self.handed_off = false;
+    }
 }
 /// A single wall-time high-water shared by the dedicated actor and the
 /// optional locally prepared live receive permit. Read the previous value
@@ -2629,9 +2745,9 @@ impl TelegramAccountChannel {
         }
         result
     }
-    /// A permanent deletion in the verified owner chat retires only the
-    /// matching media captures, including an already-materialized receipt.
-    pub async fn retire_deleted_native_media(
+    /// A permanent deletion in the verified owner chat retires only matching
+    /// incoming media and server-confirmed outgoing drafts.
+    pub async fn retire_deleted_native_messages(
         &self,
         epoch: NativeIdentityEpoch,
         chat_id: u64,
@@ -2651,6 +2767,27 @@ impl TelegramAccountChannel {
                         .as_ref()
                         .is_some_and(|media| message_ids.contains(&media.message_id))
                 });
+                for active in s.active.values_mut() {
+                    let Some(draft) = active.draft.as_mut() else {
+                        continue;
+                    };
+                    if !draft.confirmed.as_ref().is_some_and(|c| {
+                        u64::try_from(c.message_id)
+                            .ok()
+                            .is_some_and(|id| message_ids.contains(&id))
+                    }) {
+                        continue;
+                    }
+                    if let Some(pending) = draft.pending.as_ref()
+                        && !pending.handoff.retire_unoffered(false)
+                        && matches!(pending.action, AccountDraftAction::Delete { .. })
+                    {
+                        // This may be the physical delete's own update,
+                        // before the correlated Ok. No other action can run.
+                        continue;
+                    }
+                    draft.closed = true;
+                }
                 Ok(())
             })
             .await
@@ -3100,6 +3237,19 @@ impl TelegramAccountChannel {
                     OutboundPurpose::AgentFinal(id) => s.active.get(id).is_some_and(|a| {
                         a.bound && a.sent && !a.claimed && a.captured == offer.captured
                     }),
+                    OutboundPurpose::AgentDraft {
+                        id,
+                        revision,
+                        action,
+                    } => s.active.get(id).is_some_and(|a| {
+                        a.bound
+                            && a.sent
+                            && !a.claimed
+                            && a.captured == offer.captured
+                            && a.draft
+                                .as_ref()
+                                .is_some_and(|d| d.matches(*revision, *action, &offer.handoff))
+                    }),
                     #[cfg(feature = "channel-speech-to-speech")]
                     OutboundPurpose::LiveNotice(_) => s.route.is_some(),
                 };
@@ -3118,6 +3268,9 @@ impl TelegramAccountChannel {
                         .as_ref()
                         .is_some_and(CancellationToken::is_cancelled);
                 if !allowed {
+                    if matches!(&offer.purpose, OutboundPurpose::AgentDraft { .. }) {
+                        offer.handoff.retire_unoffered(false);
+                    }
                     let _ = offer.completion.send(SubmissionOutcome::Rejected);
                     return Err(anyhow::Error::msg("account outbound claim denied"));
                 }
@@ -3131,7 +3284,7 @@ impl TelegramAccountChannel {
                     None => None,
                 };
                 let deadline = match &offer.purpose {
-                    OutboundPurpose::AgentFinal(id) => {
+                    OutboundPurpose::AgentFinal(id) | OutboundPurpose::AgentDraft { id, .. } => {
                         let active = s
                             .active
                             .get_mut(id)
@@ -3209,6 +3362,30 @@ impl TelegramAccountChannel {
                         );
                         active.handed_off = true;
                     }
+                    OutboundPurpose::AgentDraft {
+                        id,
+                        revision,
+                        action,
+                    } => {
+                        let active = s
+                            .active
+                            .get_mut(&id)
+                            .ok_or_else(|| anyhow::Error::msg("account draft receipt absent"))?;
+                        ensure!(
+                            active.captured == captured
+                                && active.bound
+                                && active.sent
+                                && active.claimed
+                                && !active.handed_off
+                                && active
+                                    .draft
+                                    .as_ref()
+                                    .is_some_and(|d| d.matches(revision, action, &handoff))
+                                && handoff.authorize(),
+                            "account draft handoff denied"
+                        );
+                        active.handed_off = true;
+                    }
                     #[cfg(feature = "channel-speech-to-speech")]
                     OutboundPurpose::LiveNotice(_) => {
                         ensure!(
@@ -3250,6 +3427,19 @@ impl TelegramAccountChannel {
         claim: ClaimedOutboundText,
         outcome: SubmissionOutcome,
     ) -> Result<SubmissionOutcome> {
+        self.complete_native_claim_with_server_id(identity, claim, outcome, None)
+            .await
+    }
+
+    /// A successful draft creation carries only the server-confirmed outgoing
+    /// ID correlated to this exact native submission; never a temporary ID.
+    pub async fn complete_native_claim_with_server_id(
+        &self,
+        identity: NativeIdentityEpoch,
+        claim: ClaimedOutboundText,
+        outcome: SubmissionOutcome,
+        server_id: Option<i64>,
+    ) -> Result<SubmissionOutcome> {
         if claim.handoff.retire_unoffered(false) {
             let _ = claim.completion.send(SubmissionOutcome::Rejected);
             return Ok(SubmissionOutcome::Rejected);
@@ -3269,22 +3459,273 @@ impl TelegramAccountChannel {
                                 && a.claimed
                                 && a.handed_off
                         }),
+                        OutboundPurpose::AgentDraft {
+                            id,
+                            revision,
+                            action,
+                        } => s.active.get(id).is_some_and(|a| {
+                            a.captured == claim.captured
+                                && a.bound
+                                && a.sent
+                                && a.claimed
+                                && a.handed_off
+                                && a.draft
+                                    .as_ref()
+                                    .is_some_and(|d| d.matches(*revision, *action, &claim.handoff))
+                        }),
                         #[cfg(feature = "channel-speech-to-speech")]
                         OutboundPurpose::LiveNotice(_) => s.route.is_some(),
                     };
-                let verdict = if allowed {
+                let mut verdict = if allowed {
                     outcome
                 } else {
                     SubmissionOutcome::Unknown
                 };
-                Ok(if claim.completion.send(verdict).is_ok() {
-                    verdict
-                } else {
-                    SubmissionOutcome::Unknown
-                })
+                let rejected_create = allowed
+                    && verdict == SubmissionOutcome::Rejected
+                    && matches!(
+                        &claim.purpose,
+                        OutboundPurpose::AgentDraft {
+                            action: AccountDraftAction::Create,
+                            ..
+                        }
+                    );
+                if allowed && let OutboundPurpose::AgentDraft { id, action, .. } = &claim.purpose {
+                    let draft = s
+                        .active
+                        .get_mut(id)
+                        .and_then(|a| a.draft.as_mut())
+                        .ok_or_else(|| anyhow::Error::msg("account draft receipt absent"))?;
+                    // A known invisible create retains its exact handoff
+                    // marker until the original waiting caller retires it.
+                    if !rejected_create {
+                        draft.pending = None;
+                    }
+                    match (action, verdict) {
+                        (AccountDraftAction::Create, SubmissionOutcome::Delivered) => {
+                            if let Some(message_id) =
+                                server_id.filter(|id| *id > 0 && *id < (1i64 << 53))
+                            {
+                                draft.confirmed = Some(ConfirmedDraft {
+                                    message_id,
+                                    last_text: claim.text.clone(),
+                                    last_update: Instant::now(),
+                                });
+                            } else {
+                                verdict = SubmissionOutcome::Unknown;
+                                draft.closed = true;
+                            }
+                        }
+                        (
+                            AccountDraftAction::Edit { finalize, .. },
+                            SubmissionOutcome::Delivered,
+                        ) => {
+                            let confirmed = draft.confirmed.as_mut().ok_or_else(|| {
+                                anyhow::Error::msg("account draft server ID absent")
+                            })?;
+                            confirmed.last_text = claim.text.clone();
+                            confirmed.last_update = Instant::now();
+                            draft.closed = *finalize;
+                        }
+                        (AccountDraftAction::Delete { .. }, SubmissionOutcome::Delivered) => {
+                            draft.closed = true
+                        }
+                        (AccountDraftAction::Edit { .. }, SubmissionOutcome::Rejected) => {
+                            draft.edits_blocked = true
+                        }
+                        _ => draft.closed = true,
+                    }
+                }
+                if claim.completion.send(verdict).is_err() {
+                    if rejected_create
+                        && let OutboundPurpose::AgentDraft { id, .. } = &claim.purpose
+                        && let Some(draft) = s.active.get_mut(id).and_then(|a| a.draft.as_mut())
+                    {
+                        // The caller never acquired the definite outcome; no
+                        // ordinary fallback may consume this receipt now.
+                        draft.pending = None;
+                    }
+                    return Ok(SubmissionOutcome::Unknown);
+                }
+                Ok(verdict)
             })
             .await
     }
+
+    async fn release_invisible_draft_create(
+        &self,
+        id: &str,
+        handoff: &Arc<OutboundHandoff>,
+        cancel: &Option<CancellationToken>,
+    ) -> bool {
+        let id = id.to_owned();
+        let handoff = handoff.clone();
+        let cancel = cancel.clone();
+        self.worker
+            .call_before_native_handoff(move |s| {
+                s.expire(Instant::now());
+                let allowed = !cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+                    && s.active
+                        .get(&id)
+                        .is_some_and(|a| a.bound && s.gate.check_chat(a.captured).is_ok());
+                if !allowed {
+                    return Ok(false);
+                }
+                let Some(active) = s.active.get_mut(&id) else {
+                    return Ok(false);
+                };
+                if !active.sent {
+                    // Queue admission never reserved a create. Record the
+                    // one attempted preview so only the ordinary final may
+                    // use this receipt; do not accept repeat draft requests.
+                    if active.draft.is_some() || !handoff.is_unoffered() { return Ok(false); }
+                    active.draft = Some(ActiveDraft { cancel, revision: 0, pending: None, confirmed: None, edits_blocked: false, closed: true });
+                    return Ok(true);
+                }
+                let safe = active.draft.as_ref().is_some_and(|draft| {
+                    draft.revision == 0 && draft.confirmed.is_none()
+                        && draft.pending.as_ref().is_some_and(|pending| pending.action == AccountDraftAction::Create
+                            && Arc::ptr_eq(&pending.handoff, &handoff))
+                        && !draft.cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+                        // Closed + exact retained physically claimed create
+                        // is exclusively a definitive correlated rejection
+                        // actually sent to this caller. Unknown drops proof.
+                        && (handoff.is_unoffered() || (draft.closed && handoff.is_claimed()))
+                });
+                if safe {
+                    active.release_invisible_draft();
+                }
+                Ok(safe)
+            })
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn mutate_draft(&self, recipient: &str, id: &str, mutation: DraftMutation) -> Result<()> {
+        ensure!(
+            recipient == self.owner_chat_id.to_string() && self.supports_draft_updates(),
+            "account draft route denied"
+        );
+        let id = id.to_owned();
+        let handoff = Arc::new(OutboundHandoff::default());
+        let offer_handoff = handoff.clone();
+        let outbound = self.outgoing_tx.clone();
+        let (completion, receipt) = oneshot::channel();
+        let enqueued = self
+            .worker
+            .call_before_native_handoff(move |s| {
+                s.expire(Instant::now());
+                let allowed = s
+                    .active
+                    .get(&id)
+                    .is_some_and(|a| a.bound && a.sent && s.gate.check_chat(a.captured).is_ok());
+                ensure!(allowed, "account draft authority denied");
+                let active = s
+                    .active
+                    .get_mut(&id)
+                    .ok_or_else(|| anyhow::Error::msg("account draft receipt absent"))?;
+                let draft = active
+                    .draft
+                    .as_mut()
+                    .ok_or_else(|| anyhow::Error::msg("account draft absent"))?;
+                draft.retire_unoffered();
+                ensure!(
+                    !draft.closed && draft.pending.is_none(),
+                    "account draft unavailable"
+                );
+                let confirmed = draft
+                    .confirmed
+                    .as_ref()
+                    .ok_or_else(|| anyhow::Error::msg("account draft delivery unconfirmed"))?;
+                let finalize = matches!(&mutation, DraftMutation::Finalize(_));
+                let (text, action, cancel) = match mutation {
+                    DraftMutation::Cancel => (
+                        String::new(),
+                        AccountDraftAction::Delete {
+                            message_id: confirmed.message_id,
+                        },
+                        None,
+                    ),
+                    DraftMutation::Preview(text) | DraftMutation::Finalize(text) => {
+                        ensure!(
+                            !draft
+                                .cancel
+                                .as_ref()
+                                .is_some_and(CancellationToken::is_cancelled),
+                            "account draft cancelled"
+                        );
+                        ensure!(
+                            !text.trim().is_empty() && text.len() <= MAX_ACCOUNT_TEXT_BYTES,
+                            "account draft text denied"
+                        );
+                        if text == confirmed.last_text {
+                            if finalize {
+                                draft.closed = true;
+                            }
+                            return Ok(None);
+                        }
+                        ensure!(!draft.edits_blocked, "account draft editing unavailable");
+                        if !finalize && confirmed.last_update.elapsed() < DRAFT_PREVIEW_INTERVAL {
+                            return Ok(None);
+                        }
+                        (
+                            text,
+                            AccountDraftAction::Edit {
+                                message_id: confirmed.message_id,
+                                finalize,
+                            },
+                            draft.cancel.clone(),
+                        )
+                    }
+                };
+                let revision = draft
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::Error::msg("account draft revision exhausted"))?;
+                let deadline = active.deadline.min(Instant::now() + COMMAND_TIMEOUT);
+                outbound
+                    .try_send(OutboundText {
+                        handoff: offer_handoff.clone(),
+                        purpose: OutboundPurpose::AgentDraft {
+                            id,
+                            revision,
+                            action,
+                        },
+                        captured: active.captured,
+                        text,
+                        media: None,
+                        permission: None,
+                        cancel: cancel.clone(),
+                        deadline,
+                        completion,
+                    })
+                    .map_err(|_| anyhow::Error::msg("account outbound queue full"))?;
+                draft.revision = revision;
+                draft.pending = Some(PendingDraftAction {
+                    action,
+                    handoff: offer_handoff,
+                });
+                active.claimed = false;
+                active.handed_off = false;
+                Ok(Some(cancel))
+            })
+            .await;
+        match enqueued {
+            Ok(Some(cancel)) => {
+                self.wait_outbound(receipt, cancel, handoff, COMMAND_TIMEOUT)
+                    .await
+            }
+            Ok(None) => Ok(()),
+            Err(error) => {
+                if !handoff.retire_unoffered(true) {
+                    self.worker.stop.cancel();
+                    anyhow::bail!("account draft outcome unknown");
+                }
+                Err(error)
+            }
+        }
+    }
+
     fn outbound_receipt(&self, message: &SendMessage) -> Result<String> {
         if !message.attachments.is_empty() {
             ensure!(
@@ -3356,7 +3797,7 @@ impl TelegramAccountChannel {
                         .is_some_and(CancellationToken::is_cancelled)
                         && s.voice_allowed
                         && s.active.get(&id).is_some_and(|a| a.bound
-                            && !a.sent
+                            && a.reply_unspent()
                             && s.gate.check_chat(a.captured).is_ok()),
                     "account voice synthesis denied"
                 );
@@ -3565,7 +4006,7 @@ impl Channel for TelegramAccountChannel {
             outbound_text: Unsupported,
             final_text_reply: Implemented,
             free_form_ask: Unsupported,
-            draft_updates: Unsupported,
+            draft_updates: Implemented,
             explicit_reaction_add: Implemented,
             reaction_remove: Unsupported,
             outbound_attachments: Unsupported,
@@ -3691,6 +4132,7 @@ impl Channel for TelegramAccountChannel {
                 s.active.insert(
                     msg.id,
                     Active {
+                        draft: None,
                         media: p.media.map(|descriptor| ActiveMedia {
                             message_id: p.meta.message_id,
                             descriptor,
@@ -4000,6 +4442,216 @@ impl Channel for TelegramAccountChannel {
     async fn send(&self, _: &SendMessage) -> Result<()> {
         anyhow::bail!("account generic send unsupported")
     }
+    fn supports_draft_updates(&self) -> bool {
+        // Document permission may be restored mid-turn; an enabled final
+        // document route or a real TTS manager therefore remains final-only.
+        self.options.partial_streaming
+            && self.final_reply_attachment_max_bytes().is_none()
+            && self.voice_tts.is_none()
+    }
+    fn draft_previews_require_unhooked_outbound(&self) -> bool {
+        true
+    }
+    fn draft_requires_text_only(&self) -> bool {
+        true
+    }
+
+    async fn draft_update_readiness(
+        &self,
+        message: &SendMessage,
+    ) -> ConversationCapabilityReadiness {
+        use ConversationCapabilityReadiness as R;
+        if !self.options.partial_streaming {
+            return R::Unsupported;
+        }
+        if !self.supports_draft_updates() || message.force_voice || !message.attachments.is_empty()
+        {
+            return R::Blocked;
+        }
+        let Ok(id) = self.outbound_receipt(message) else {
+            return R::Blocked;
+        };
+        if message
+            .cancellation_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return R::Blocked;
+        }
+        self.worker
+            .call_before_native_handoff(move |s| {
+                s.expire(Instant::now());
+                let Some(active) = s.active.get(&id) else {
+                    return Ok(R::Unknown);
+                };
+                Ok(
+                    if active.bound
+                        && !active.sent
+                        && active.draft.is_none()
+                        && s.gate.check_chat(active.captured).is_ok()
+                    {
+                        R::Available
+                    } else {
+                        R::Blocked
+                    },
+                )
+            })
+            .await
+            .unwrap_or(R::Unknown)
+    }
+
+    async fn send_draft(&self, message: &SendMessage) -> Result<Option<String>> {
+        if !self.supports_draft_updates() {
+            return Ok(None);
+        }
+        ensure!(
+            !message.force_voice
+                && message.attachments.is_empty()
+                && !message.content.trim().is_empty(),
+            "account draft requires text-only reply"
+        );
+        let id = self.outbound_receipt(message)?;
+        let handle = id.clone();
+        let text = message.content.clone();
+        let cancel = message.cancellation_token.clone();
+        let cancel_before = cancel.clone();
+        let handoff = Arc::new(OutboundHandoff::default());
+        let offer_handoff = handoff.clone();
+        let outbound = self.outgoing_tx.clone();
+        let (completion, receipt) = oneshot::channel();
+        let enqueued = self
+            .worker
+            .call_before_native_handoff(move |s| {
+                s.expire(Instant::now());
+                ensure!(
+                    !cancel_before
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled),
+                    "account draft cancelled"
+                );
+                let allowed = s.active.get(&id).is_some_and(|a| {
+                    a.bound && !a.sent && a.draft.is_none() && s.gate.check_chat(a.captured).is_ok()
+                });
+                ensure!(allowed, "account draft authority denied");
+                let active = s
+                    .active
+                    .get_mut(&id)
+                    .ok_or_else(|| anyhow::Error::msg("account draft receipt absent"))?;
+                let action = AccountDraftAction::Create;
+                let revision = 0;
+                let deadline = active.deadline.min(Instant::now() + COMMAND_TIMEOUT);
+                outbound
+                    .try_send(OutboundText {
+                        handoff: offer_handoff.clone(),
+                        purpose: OutboundPurpose::AgentDraft {
+                            id,
+                            revision,
+                            action,
+                        },
+                        captured: active.captured,
+                        text,
+                        media: None,
+                        permission: None,
+                        cancel: cancel_before.clone(),
+                        deadline,
+                        completion,
+                    })
+                    .map_err(|_| anyhow::Error::msg("account outbound queue full"))?;
+                // Consume the existing one-shot final receipt before the actor
+                // can claim the queued create. Generic final fallback cannot post
+                // another message even if the create result later becomes unknown.
+                active.sent = true;
+                active.draft = Some(ActiveDraft {
+                    cancel: cancel_before,
+                    revision,
+                    pending: Some(PendingDraftAction {
+                        action,
+                        handoff: offer_handoff,
+                    }),
+                    confirmed: None,
+                    edits_blocked: false,
+                    closed: false,
+                });
+                Ok(())
+            })
+            .await;
+        if let Err(error) = enqueued {
+            if !handoff.retire_unoffered(true) {
+                self.worker.stop.cancel();
+                anyhow::bail!("account draft outcome unknown");
+            }
+            if self
+                .release_invisible_draft_create(&handle, &handoff, &cancel)
+                .await
+            {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        match self
+            .wait_outbound(receipt, cancel.clone(), handoff.clone(), COMMAND_TIMEOUT)
+            .await
+        {
+            Ok(()) => Ok(Some(handle)),
+            Err(error) => {
+                if self
+                    .release_invisible_draft_create(&handle, &handoff, &cancel)
+                    .await
+                {
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn update_draft(&self, recipient: &str, draft_id: &str, text: &str) -> Result<()> {
+        self.mutate_draft(recipient, draft_id, DraftMutation::Preview(text.to_owned()))
+            .await
+    }
+    async fn finalize_draft(
+        &self,
+        recipient: &str,
+        draft_id: &str,
+        text: &str,
+        _suppress_voice: bool,
+    ) -> Result<()> {
+        self.mutate_draft(
+            recipient,
+            draft_id,
+            DraftMutation::Finalize(text.to_owned()),
+        )
+        .await
+        .map_err(|_| {
+            zeroclaw_api::channel::FinalizeUndelivered {
+                reason: "account draft finalization not confirmed".into(),
+            }
+            .into()
+        })
+    }
+    async fn finalize_draft_with_modality(
+        &self,
+        recipient: &str,
+        draft_id: &str,
+        text: &str,
+        suppress_voice: bool,
+        force_voice: bool,
+    ) -> Result<()> {
+        if force_voice && !suppress_voice {
+            return Err(zeroclaw_api::channel::FinalizeUndelivered {
+                reason: "account draft can only be finalized as text".into(),
+            }
+            .into());
+        }
+        self.finalize_draft(recipient, draft_id, text, suppress_voice)
+            .await
+    }
+    async fn cancel_draft(&self, recipient: &str, draft_id: &str) -> Result<()> {
+        self.mutate_draft(recipient, draft_id, DraftMutation::Cancel)
+            .await
+    }
+
     fn final_reply_attachment_max_bytes(&self) -> Option<u64> {
         self.options
             .outbound_documents
@@ -4089,7 +4741,7 @@ impl Channel for TelegramAccountChannel {
                     a.bound
                         && s.gate.check_chat(a.captured).is_ok()
                         && match reservation.as_ref() {
-                            None => !a.sent,
+                            None => a.reply_unspent(),
                             Some((captured, _, lifetime)) => {
                                 a.sent
                                     && !a.claimed
@@ -4922,6 +5574,327 @@ mod tests {
                     .is_err()
             );
             channel.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn account_partial_streaming_uses_one_confirmed_server_id_and_exact_receipt() {
+        use ConversationCapabilityReadiness as R;
+        let dir = private_test_dir();
+        let (channel, mut outbound, epoch) = enrolled_with_options(
+            dir.path().join("receipts.sqlite"),
+            AccountChannelOptions {
+                partial_streaming: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let (msg, listener) = bound_text(&channel, epoch).await;
+        let initial = SendMessage::reply_to(&msg, "...");
+        assert_eq!(channel.draft_update_readiness(&initial).await, R::Available);
+        let mut forged = initial.clone();
+        forged.in_reply_to = Some("another receipt".into());
+        assert_ne!(channel.draft_update_readiness(&forged).await, R::Available);
+        assert_ne!(
+            channel
+                .draft_update_readiness(&initial.clone().force_voice())
+                .await,
+            R::Available
+        );
+        let (draft, ()) = tokio::join!(channel.send_draft(&initial), async {
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+            assert_eq!(claim.draft_action(), Some(AccountDraftAction::Create));
+            channel.validate_native_claim(epoch, &claim).await.unwrap();
+            claim.begin_native_handoff().unwrap();
+            assert_eq!(
+                channel
+                    .complete_native_claim_with_server_id(
+                        epoch,
+                        claim,
+                        SubmissionOutcome::Delivered,
+                        Some(456)
+                    )
+                    .await
+                    .unwrap(),
+                SubmissionOutcome::Delivered
+            );
+        });
+        let draft = draft.unwrap().unwrap();
+        assert_eq!(draft, msg.id);
+        assert!(channel.send_draft(&initial).await.is_err());
+        assert!(
+            channel
+                .send_final(&SendMessage::reply_to(&msg, "duplicate"))
+                .await
+                .is_err()
+        );
+        assert!(
+            channel
+                .update_draft("99", &draft, "wrong peer")
+                .await
+                .is_err()
+        );
+        assert!(
+            channel
+                .update_draft("42", "456", "raw server id")
+                .await
+                .is_err()
+        );
+        channel
+            .update_draft("42", &draft, "too soon")
+            .await
+            .unwrap();
+        assert!(outbound.try_recv().is_err());
+        // Finalization bypasses preview throttling but may only edit the confirmed ID.
+        let (finalized, ()) = tokio::join!(
+            channel.finalize_draft("42", &draft, "final answer", false),
+            async {
+                let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+                assert_eq!(
+                    claim.draft_action(),
+                    Some(AccountDraftAction::Edit {
+                        message_id: 456,
+                        finalize: true
+                    })
+                );
+                assert_eq!(claim.text(), "final answer");
+                channel.validate_native_claim(epoch, &claim).await.unwrap();
+                claim.begin_native_handoff().unwrap();
+                assert_eq!(
+                    channel
+                        .complete_native_claim(epoch, claim, SubmissionOutcome::Delivered)
+                        .await
+                        .unwrap(),
+                    SubmissionOutcome::Delivered
+                );
+            }
+        );
+        finalized.unwrap();
+        assert!(
+            channel
+                .update_draft("42", &draft, "late edit")
+                .await
+                .is_err()
+        );
+        assert!(channel.cancel_draft("42", &draft).await.is_err());
+        assert!(outbound.try_recv().is_err());
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_draft_proven_no_visible_create_releases_one_final_only() {
+        use ConversationCapabilityReadiness as R;
+        for (offered, unknown, cancelled) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            let dir = private_test_dir();
+            let (channel, mut outbound, epoch) = enrolled_with_options(
+                dir.path().join("receipts.sqlite"),
+                AccountChannelOptions {
+                    partial_streaming: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let (msg, listener) = bound_text(&channel, epoch).await;
+            let cancel = CancellationToken::new();
+            let placeholder = SendMessage::reply_to(&msg, "...").with_cancellation(cancel.clone());
+            let (draft, ()) = tokio::join!(channel.send_draft(&placeholder), async {
+                let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+                assert_eq!(claim.draft_action(), Some(AccountDraftAction::Create));
+                if offered {
+                    channel.validate_native_claim(epoch, &claim).await.unwrap();
+                    claim.begin_native_handoff().unwrap();
+                }
+                if cancelled {
+                    cancel.cancel();
+                }
+                let outcome = if unknown {
+                    SubmissionOutcome::Unknown
+                } else {
+                    SubmissionOutcome::Rejected
+                };
+                assert_eq!(
+                    channel
+                        .complete_native_claim(epoch, claim, outcome)
+                        .await
+                        .unwrap(),
+                    outcome
+                );
+            });
+            let response = SendMessage::reply_to(&msg, "ordinary final");
+            if unknown || cancelled {
+                assert!(draft.is_err());
+                assert!(channel.send_final(&response).await.is_err());
+                assert_eq!(channel.native_transport_is_sealed(), unknown);
+            } else {
+                assert!(draft.unwrap().is_none());
+                assert!(!channel.native_transport_is_sealed());
+                assert_ne!(
+                    channel.draft_update_readiness(&placeholder).await,
+                    R::Available
+                );
+                assert!(channel.send_draft(&placeholder).await.is_err());
+                let (finalized, ()) = tokio::join!(channel.send_final(&response), async {
+                    let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+                    assert_eq!(claim.draft_action(), None);
+                    channel.validate_native_claim(epoch, &claim).await.unwrap();
+                    claim.begin_native_handoff().unwrap();
+                    channel
+                        .complete_native_claim(epoch, claim, SubmissionOutcome::Delivered)
+                        .await
+                        .unwrap();
+                });
+                finalized.unwrap();
+                assert!(channel.send_final(&response).await.is_err());
+            }
+            assert!(outbound.try_recv().is_err());
+            channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn account_draft_permanent_delete_retires_only_confirmed_target_before_ffi() {
+        let dir = private_test_dir();
+        let (channel, mut outbound, epoch) = enrolled_with_options(
+            dir.path().join("receipts.sqlite"),
+            AccountChannelOptions {
+                partial_streaming: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let (msg, listener) = bound_text(&channel, epoch).await;
+        let placeholder = SendMessage::reply_to(&msg, "...");
+        let (draft, ()) = tokio::join!(channel.send_draft(&placeholder), async {
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+            channel.validate_native_claim(epoch, &claim).await.unwrap();
+            claim.begin_native_handoff().unwrap();
+            channel
+                .complete_native_claim_with_server_id(
+                    epoch,
+                    claim,
+                    SubmissionOutcome::Delivered,
+                    Some(456),
+                )
+                .await
+                .unwrap();
+        });
+        let draft = draft.unwrap().unwrap();
+        let (finalized, ()) = tokio::join!(
+            channel.finalize_draft("42", &draft, "final answer", false),
+            async {
+                let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+                channel
+                    .retire_deleted_native_messages(epoch, 41, vec![456])
+                    .await
+                    .unwrap();
+                channel
+                    .retire_deleted_native_messages(epoch, 42, vec![457])
+                    .await
+                    .unwrap();
+                channel.validate_native_claim(epoch, &claim).await.unwrap();
+                channel
+                    .retire_deleted_native_messages(epoch, 42, vec![456])
+                    .await
+                    .unwrap();
+                assert!(claim.begin_native_handoff().is_err());
+                assert_eq!(
+                    channel
+                        .complete_native_claim(epoch, claim, SubmissionOutcome::Rejected)
+                        .await
+                        .unwrap(),
+                    SubmissionOutcome::Rejected
+                );
+            }
+        );
+        assert!(
+            finalized
+                .unwrap_err()
+                .downcast_ref::<zeroclaw_api::channel::FinalizeUndelivered>()
+                .is_some()
+        );
+        assert!(!channel.native_transport_is_sealed());
+        assert!(
+            channel
+                .send_final(&SendMessage::reply_to(&msg, "must not recreate"))
+                .await
+                .is_err()
+        );
+        assert!(outbound.try_recv().is_err());
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_partial_streaming_remains_off_or_unavailable_for_final_media_routes() {
+        use ConversationCapabilityReadiness as R;
+        for options in [
+            AccountChannelOptions::default(),
+            AccountChannelOptions {
+                partial_streaming: true,
+                outbound_documents: true,
+                ..Default::default()
+            },
+        ] {
+            let dir = private_test_dir();
+            let (channel, mut outbound, epoch) =
+                enrolled_with_options(dir.path().join("receipts.sqlite"), options).await;
+            let (msg, listener) = bound_text(&channel, epoch).await;
+            let response = SendMessage::reply_to(&msg, "...");
+            assert_ne!(
+                channel.draft_update_readiness(&response).await,
+                R::Available
+            );
+            assert!(channel.send_draft(&response).await.unwrap().is_none());
+            assert!(outbound.try_recv().is_err());
+            // Readiness denial must not consume the one ordinary final receipt.
+            let (finalized, ()) = tokio::join!(channel.send_final(&response), async {
+                let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+                assert_eq!(claim.draft_action(), None);
+                channel.validate_native_claim(epoch, &claim).await.unwrap();
+                claim.begin_native_handoff().unwrap();
+                channel
+                    .complete_native_claim(epoch, claim, SubmissionOutcome::Delivered)
+                    .await
+                    .unwrap();
+            });
+            finalized.unwrap();
+            channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
         }
     }
 

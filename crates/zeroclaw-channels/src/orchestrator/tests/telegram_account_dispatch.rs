@@ -1,8 +1,8 @@
 //! Shared dispatcher tests with real listener, SQLite and epoch-bound synthetic native transport.
 use super::*;
 use crate::telegram_account::{
-    AccountChannelOptions, AccountEnrollment, DeferredMediaDescriptor, NativeIdentityEpoch,
-    SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
+    AccountChannelOptions, AccountDraftAction, AccountEnrollment, DeferredMediaDescriptor,
+    NativeIdentityEpoch, SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 use std::sync::Mutex as StdMutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +12,9 @@ const KIND: &str = "telegram_account";
 struct AccountFixture {
     channel: Arc<TelegramAccountChannel>,
     sends: Arc<StdMutex<Vec<String>>>,
+    draft_actions: Arc<StdMutex<Vec<AccountDraftAction>>>,
+    preview_delivered: Arc<tokio::sync::Notify>,
+    reject_next_draft_create: Arc<std::sync::atomic::AtomicBool>,
     epoch: NativeIdentityEpoch,
     registration: NativeAccountRegistration,
     incoming: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<ChannelMessage>>,
@@ -102,6 +105,12 @@ impl AccountFixture {
         let weak = Arc::downgrade(&channel);
         let sends = Arc::new(StdMutex::new(Vec::new()));
         let sink = sends.clone();
+        let draft_actions = Arc::new(StdMutex::new(Vec::new()));
+        let actions = draft_actions.clone();
+        let preview_delivered = Arc::new(tokio::sync::Notify::new());
+        let preview = preview_delivered.clone();
+        let reject_next_draft_create = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reject_create = reject_next_draft_create.clone();
         ::zeroclaw_spawn::spawn!(async move {
             while let Some(offer) = outbound.recv().await {
                 let Some(channel) = weak.upgrade() else {
@@ -109,6 +118,18 @@ impl AccountFixture {
                 };
                 if let Ok(command) = channel.claim_outbound_for(epoch, offer).await {
                     assert_eq!(command.chat_id(), 42);
+                    if command.draft_action() == Some(AccountDraftAction::Create)
+                        && reject_create.swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        assert_eq!(
+                            channel
+                                .complete_native_claim(epoch, command, SubmissionOutcome::Rejected)
+                                .await
+                                .unwrap(),
+                            SubmissionOutcome::Rejected
+                        );
+                        continue;
+                    }
                     if channel.validate_native_claim(epoch, &command).await.is_ok() {
                         command.begin_native_handoff().unwrap();
                         assert!(
@@ -119,10 +140,28 @@ impl AccountFixture {
                         );
                         // Synthetic final native success, never a local ACK.
                         sink.lock().unwrap().push(command.text().to_owned());
+                        let action = command.draft_action();
+                        if let Some(action) = action {
+                            actions.lock().unwrap().push(action);
+                        }
                         channel
-                            .complete_native_claim(epoch, command, SubmissionOutcome::Delivered)
+                            .complete_native_claim_with_server_id(
+                                epoch,
+                                command,
+                                SubmissionOutcome::Delivered,
+                                (action == Some(AccountDraftAction::Create)).then_some(456),
+                            )
                             .await
                             .unwrap();
+                        if matches!(
+                            action,
+                            Some(AccountDraftAction::Edit {
+                                finalize: false,
+                                ..
+                            })
+                        ) {
+                            preview.notify_one();
+                        }
                     }
                 }
             }
@@ -133,6 +172,9 @@ impl AccountFixture {
         let f = Self {
             channel,
             sends,
+            draft_actions,
+            preview_delivered,
+            reject_next_draft_create,
             epoch,
             registration,
             incoming: tokio::sync::Mutex::new(incoming),
@@ -231,9 +273,8 @@ async fn context_with_provider(
     hooks: Option<Arc<zeroclaw_runtime::hooks::HookRunner>>,
     provider: Arc<dyn ModelProvider>,
 ) -> Arc<ChannelRuntimeContext> {
-    let channel: Arc<dyn Channel> = f.channel.clone();
-    let mut ctx = test_runtime_ctx_with_observer(
-        channel.clone(),
+    let ctx = test_runtime_ctx_with_observer(
+        f.channel.clone(),
         provider,
         zeroclaw_config::schema::Config::default(),
         zeroclaw_config::schema::AliasedAgentConfig::default(),
@@ -241,6 +282,14 @@ async fn context_with_provider(
         hooks,
         observer,
     );
+    bind_context(&f, ctx).await
+}
+
+async fn bind_context(
+    f: &AccountFixture,
+    mut ctx: Arc<ChannelRuntimeContext>,
+) -> Arc<ChannelRuntimeContext> {
+    let channel: Arc<dyn Channel> = f.channel.clone();
     // Actual exact composite registration in the dispatcher fixture. The
     // private route guard rejects misses/fallbacks; no production factory yet.
     let key = format!("{KIND}.{ALIAS}");
@@ -404,14 +453,167 @@ async fn telegram_account_explicit_reaction_tool_is_owner_and_ingress_scoped() {
     }
 }
 
+struct AccountStreamingProvider(Arc<tokio::sync::Notify>);
+impl zeroclaw_api::attribution::Attributable for AccountStreamingProvider {
+    fn role(&self) -> zeroclaw_api::attribution::Role {
+        DummyModelProvider.role()
+    }
+    fn alias(&self) -> &str {
+        "account-streaming-fixture"
+    }
+}
+#[async_trait::async_trait]
+impl ModelProvider for AccountStreamingProvider {
+    async fn chat_with_system(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+        _: Option<f64>,
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("account streaming fixture requires streaming")
+    }
+    fn supports_streaming(&self) -> bool {
+        true
+    }
+    fn stream_chat(
+        &self,
+        _: zeroclaw_api::model_provider::ChatRequest<'_>,
+        _: &str,
+        _: Option<f64>,
+        _: zeroclaw_api::model_provider::StreamOptions,
+    ) -> futures_util::stream::BoxStream<
+        'static,
+        zeroclaw_api::model_provider::StreamResult<zeroclaw_api::model_provider::StreamEvent>,
+    > {
+        use futures_util::StreamExt as _;
+        use zeroclaw_api::model_provider::{StreamChunk, StreamEvent};
+        let first_delivered = self.0.clone();
+        Box::pin(
+            futures_util::stream::once(async {
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                Ok(StreamEvent::TextDelta(StreamChunk::delta(
+                    "First visible sentence. ",
+                )))
+            })
+            .chain(futures_util::stream::once(async move {
+                first_delivered.notified().await;
+                Ok(StreamEvent::TextDelta(StreamChunk::delta(
+                    "Final sentence.",
+                )))
+            }))
+            .chain(futures_util::stream::once(async { Ok(StreamEvent::Final) })),
+        )
+    }
+}
+
+#[tokio::test]
+async fn telegram_account_dispatch_streams_one_confirmed_message_then_finalizes_same_id() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(
+        AccountFixture::open_with_options(
+            &dir.path().join("receipts.sqlite"),
+            AccountChannelOptions {
+                partial_streaming: true,
+                ..Default::default()
+            },
+        )
+        .await,
+    );
+    let ctx = context_with_provider(
+        f.clone(),
+        Arc::new(RecordingObserver::default()),
+        None,
+        Arc::new(AccountStreamingProvider(f.preview_delivered.clone())),
+    )
+    .await;
+    let msg = f.candidate(7, "synthetic private question").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(8), dispatch(ctx, vec![msg]))
+        .await
+        .unwrap();
+    let actions = f.draft_actions.lock().unwrap();
+    assert_eq!(actions[0], AccountDraftAction::Create);
+    assert_eq!(
+        actions[1],
+        AccountDraftAction::Edit {
+            message_id: 456,
+            finalize: false
+        }
+    );
+    assert!(actions[1..].iter().all(|action| matches!(
+        action,
+        AccountDraftAction::Edit {
+            message_id: 456,
+            ..
+        }
+    )));
+    let sends = f.sends.lock().unwrap();
+    assert_eq!(sends.len(), actions.len());
+    assert!(sends[1].contains("First visible sentence.") && !sends[1].contains("Final sentence."));
+    assert!(sends.last().unwrap().contains("Final sentence."));
+}
+
+#[tokio::test]
+async fn telegram_account_dispatch_known_unoffered_preview_falls_back_to_one_final() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(
+        AccountFixture::open_with_options(
+            &dir.path().join("receipts.sqlite"),
+            AccountChannelOptions {
+                partial_streaming: true,
+                ..Default::default()
+            },
+        )
+        .await,
+    );
+    f.reject_next_draft_create
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
+    let msg = f.candidate(7, "synthetic private question").await.unwrap();
+    dispatch(ctx, vec![msg]).await;
+    assert!(
+        !f.reject_next_draft_create
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+    assert!(f.draft_actions.lock().unwrap().is_empty());
+    assert_eq!(f.sends.lock().unwrap().as_slice(), ["ok"]);
+}
+
+#[tokio::test]
+async fn telegram_account_dispatch_hook_keeps_partial_mode_final_only() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(
+        AccountFixture::open_with_options(
+            &dir.path().join("receipts.sqlite"),
+            AccountChannelOptions {
+                partial_streaming: true,
+                ..Default::default()
+            },
+        )
+        .await,
+    );
+    let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+    hooks.register(Box::new(Rewrite {
+        change_route: false,
+        change_id: false,
+        change_platform_identity: false,
+    }));
+    let ctx = context(
+        f.clone(),
+        Arc::new(RecordingObserver::default()),
+        Some(Arc::new(hooks)),
+    )
+    .await;
+    let msg = f.candidate(7, "synthetic private question").await.unwrap();
+    dispatch(ctx, vec![msg]).await;
+    assert!(f.draft_actions.lock().unwrap().is_empty());
+    assert_eq!(f.sent_count(), 1);
+}
+
 #[tokio::test]
 async fn telegram_account_dispatch_enforces_live_instance_tool_exclusions() {
     let dir = crate::telegram_account::private_test_dir();
     let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
-    let message = f.candidate(7, "synthetic private question").await.unwrap();
-    assert_eq!(message.channel, KIND);
-    assert_eq!(message.channel_alias.as_deref(), Some(ALIAS));
-
     let mut config = zeroclaw_config::schema::Config::default();
     config.channels.telegram_account.insert(
         ALIAS.into(),
@@ -443,6 +645,10 @@ async fn telegram_account_dispatch_enforces_live_instance_tool_exclusions() {
         ],
     );
     Arc::get_mut(&mut ctx).unwrap().autonomy_level = AutonomyLevel::Full;
+    let ctx = bind_context(&f, ctx).await;
+    let message = f.candidate(7, "synthetic private question").await.unwrap();
+    assert_eq!(message.channel, KIND);
+    assert_eq!(message.channel_alias.as_deref(), Some(ALIAS));
     let restriction = channel_tool_restriction(&ctx, &message);
     let excluded = channel_turn_excluded_tools(&ctx, &message, &restriction);
     assert!(excluded.iter().any(|name| name == "shell"));
@@ -1702,7 +1908,7 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
         let (tx, inbound) = tokio::sync::mpsc::channel(2);
         tx.send(msg).await.unwrap();
         let dispatch =
-            run_message_dispatch_loop_until_cancelled(inbound, router, 2, generation.clone());
+            run_message_dispatch_loop_until_cancelled(inbound, router, 2, generation.clone(), None);
         let mut rx = f.take_native_media_receiver().await.unwrap();
         if native_tools && reader {
             let native = async {
@@ -1723,7 +1929,7 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
                     if let Some(delete) = retire_after_read {
                         provider.read_started.notified().await;
                         if delete {
-                            f.retire_deleted_native_media(f.epoch, 42, vec![7])
+                            f.retire_deleted_native_messages(f.epoch, 42, vec![7])
                                 .await
                                 .unwrap();
                         } else {
@@ -2221,13 +2427,14 @@ async fn assert_native_stop_releases_active_turn(
         None,
     );
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let dispatch = ::zeroclaw_spawn::spawn!(run_message_dispatch_loop_until_cancelled(
+    let dispatch_future = run_message_dispatch_loop_until_cancelled(
         rx,
         router,
         1,
         generation.clone(),
         Some(native.clone()),
-    ));
+    );
+    let dispatch = ::zeroclaw_spawn::spawn!(dispatch_future);
     tx.send(msg).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while provider.in_flight.load(Ordering::SeqCst) == 0 {
@@ -2724,7 +2931,8 @@ async fn telegram_account_photo_revoke_or_delete_does_not_cancel_dispatch_genera
         let mut offers = f.take_native_media_receiver().await.unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         let generation = CancellationToken::new();
-        let dispatch = run_message_dispatch_loop_until_cancelled(rx, router, 2, generation.clone());
+        let dispatch =
+            run_message_dispatch_loop_until_cancelled(rx, router, 2, generation.clone(), None);
         let native = async {
             tx.send(photo).await.unwrap();
             let offer = offers.recv().await.unwrap();
@@ -2734,7 +2942,7 @@ async fn telegram_account_photo_revoke_or_delete_does_not_cancel_dispatch_genera
             f.complete_native_media(f.epoch, claim, data).await.unwrap();
             provider.started.notified().await;
             if delete {
-                f.retire_deleted_native_media(f.epoch, 42, vec![7])
+                f.retire_deleted_native_messages(f.epoch, 42, vec![7])
                     .await
                     .unwrap();
             } else {
@@ -2774,10 +2982,10 @@ async fn telegram_account_delete_retires_only_matching_pending_photo() {
         .await
         .unwrap();
     let text = f.candidate(9, "text still present").await.unwrap();
-    f.retire_deleted_native_media(f.epoch, 41, vec![7])
+    f.retire_deleted_native_messages(f.epoch, 41, vec![7])
         .await
         .unwrap();
-    f.retire_deleted_native_media(f.epoch, 42, vec![7, 9])
+    f.retire_deleted_native_messages(f.epoch, 42, vec![7, 9])
         .await
         .unwrap();
     assert!(!f.admit_inbound(&deleted).await.unwrap());
