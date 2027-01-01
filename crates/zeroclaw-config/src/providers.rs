@@ -977,6 +977,31 @@ macro_rules! define_speech_to_speech_providers {
     };
 }
 
+/// Billing and authentication choice for a named voice profile.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceAuthMode {
+    #[default]
+    Subscription,
+    ApiKey,
+}
+
+impl VoiceAuthMode {
+    fn is_subscription(&self) -> bool {
+        *self == Self::Subscription
+    }
+
+    pub fn accepts_credentials(self, auth_profile: Option<&str>, api_key: Option<&str>) -> bool {
+        match self {
+            Self::Subscription => api_key.is_none_or(str::is_empty),
+            Self::ApiKey => auth_profile.is_none_or(str::is_empty),
+        }
+    }
+}
+
 define_speech_to_speech_providers! {
     (gemini_live, GeminiLive, GeminiLiveSpeechProviderConfig,
         "providers.speech_to_speech.gemini_live", {
@@ -996,10 +1021,19 @@ define_speech_to_speech_providers! {
     }),
     (grok_live, GrokLive, GrokLiveSpeechProviderConfig,
         "providers.speech_to_speech.grok_live", {
-            /// Account used for voice calls.
+            /// Subscription access or usage billed to your API key.
+            #[serde(default, skip_serializing_if = "VoiceAuthMode::is_subscription")]
+            pub auth_mode: VoiceAuthMode,
+            /// Account used for subscription voice calls.
             #[serde(default)]
             #[credential_class = "external_auth_store"]
             pub auth_profile: Option<String>,
+            /// API key for usage-billed voice calls.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[secret]
+            #[credential_class = "encrypted_secret"]
+            #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+            pub api_key: Option<String>,
     }),
 }
 
@@ -1030,6 +1064,44 @@ impl GptLiveSpeechProviderConfig {
 impl GrokLiveSpeechProviderConfig {
     pub const SUBSCRIPTION_MODEL: &'static str = "grok-voice-3.0";
     pub const SUBSCRIPTION_VOICE: &'static str = "eve";
+    pub const API_VOICES: &'static [&'static str] = &[
+        "altair", "ara", "atlas", "aurora", "carina", "castor", "celeste", "cosmo", "eve", "helix",
+        "helios", "iris", "kepler", "leo", "liora", "lumen", "luna", "lux", "naksh", "orion",
+        "perseus", "rex", "rigel", "sal", "sirius", "ursa", "zagan", "zenith",
+    ];
+
+    pub fn subscription_profile(&self) -> Option<&str> {
+        (self.auth_mode == VoiceAuthMode::Subscription
+            && self
+                .auth_mode
+                .accepts_credentials(self.auth_profile.as_deref(), self.api_key.as_deref()))
+        .then_some(self.auth_profile.as_deref())
+        .flatten()
+    }
+
+    pub fn api_key(&self) -> Option<&str> {
+        let key = self.api_key.as_deref()?;
+        (self.auth_mode == VoiceAuthMode::ApiKey
+            && self
+                .auth_mode
+                .accepts_credentials(self.auth_profile.as_deref(), Some(key))
+            && !key.is_empty()
+            && key.len() <= 4096
+            && key.bytes().all(|byte| byte.is_ascii_graphic())
+            && self
+                .model
+                .as_deref()
+                .is_none_or(|model| model == Self::SUBSCRIPTION_MODEL)
+            && self
+                .voice
+                .as_deref()
+                .is_none_or(|voice| Self::API_VOICES.contains(&voice)))
+        .then_some(key)
+    }
+
+    pub fn api_voice(&self) -> &str {
+        self.voice.as_deref().unwrap_or(Self::SUBSCRIPTION_VOICE)
+    }
 }
 
 /// Top-level wrapper for every configured provider category.

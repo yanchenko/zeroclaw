@@ -336,42 +336,72 @@ impl NativeAccountHost {
             }
             #[cfg(feature = "grok-subscription-ws")]
             Some(SpeechToSpeechProviderEntry::GrokLive(profile)) => {
+                use super::tgcalls_engine::GrokVoiceCredential;
                 use zeroclaw_channels::speech_to_speech::grok_subscription_ws::{
-                    direct_subscription_available, supports_subscription_profile,
+                    direct_voice_available, supports_subscription_profile,
                 };
+                use zeroclaw_config::providers::VoiceAuthMode;
                 use zeroclaw_providers::auth::AuthService;
                 ensure!(
-                    confirm_grok_subscription_entitlement && direct_subscription_available(),
-                    "Grok subscription entitlement or direct transport unavailable"
+                    direct_voice_available(),
+                    "Grok direct transport unavailable"
                 );
-                let name = profile
-                    .auth_profile
-                    .as_deref()
-                    .filter(|name| {
-                        supports_subscription_profile(
-                            profile.model.as_deref(),
-                            profile.voice.as_deref(),
-                            name,
-                        )
-                    })
-                    .ok_or_else(|| {
-                        anyhow::Error::msg("eligible named Grok subscription profile required")
-                    })?
-                    .to_owned();
-                let auth = AuthService::from_config(config);
-                ensure!(
-                    auth.list_profile_ids().await?.iter().any(|id| id == &name),
-                    "named Grok authentication profile unavailable"
-                );
+                let credential = match profile.auth_mode {
+                    VoiceAuthMode::Subscription => {
+                        ensure!(
+                            confirm_grok_subscription_entitlement,
+                            "Grok subscription entitlement required"
+                        );
+                        let name = profile
+                            .subscription_profile()
+                            .filter(|name| {
+                                supports_subscription_profile(
+                                    profile.model.as_deref(),
+                                    profile.voice.as_deref(),
+                                    name,
+                                )
+                            })
+                            .ok_or_else(|| {
+                                anyhow::Error::msg(
+                                    "eligible named Grok subscription profile required",
+                                )
+                            })?
+                            .to_owned();
+                        let auth = AuthService::from_config(config);
+                        ensure!(
+                            auth.list_profile_ids().await?.iter().any(|id| id == &name),
+                            "named Grok authentication profile unavailable"
+                        );
+                        GrokVoiceCredential::Subscription {
+                            auth,
+                            profile: name,
+                            expected_binding: expected_grok_binding,
+                        }
+                    }
+                    VoiceAuthMode::ApiKey => {
+                        ensure!(
+                            !confirm_grok_subscription_entitlement
+                                && expected_grok_binding.is_none(),
+                            "Grok API key requires explicit API authorization"
+                        );
+                        GrokVoiceCredential::ApiKey {
+                            key: profile
+                                .api_key()
+                                .ok_or_else(|| {
+                                    anyhow::Error::msg("eligible Grok API key required")
+                                })?
+                                .to_owned(),
+                            voice: profile.api_voice().to_owned(),
+                        }
+                    }
+                };
                 let route = self.register_voice_route(PlaybackMode::Tracked)?;
                 Ok(super::tgcalls_engine::registered_grok_voice(
                     route,
                     Handle::current(),
-                    auth,
-                    name,
+                    credential,
                     DEFAULT_BROKER_PERSONA.into(),
                     authorize,
-                    expected_grok_binding,
                 ))
             }
             _ => anyhow::bail!("named provider unsupported by this native host"),
@@ -995,6 +1025,7 @@ mod tests {
                 auth_profile: Some("xai:fixture".into()),
                 model: Some("grok-voice-3.0".into()),
                 voice: Some("eve".into()),
+                ..Default::default()
             },
         );
         assert!(

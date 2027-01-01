@@ -137,3 +137,71 @@ voice = "legacy-voice"
     assert_eq!(channel.model, "legacy-model");
     assert_eq!(channel.voice.as_deref(), Some("legacy-voice"));
 }
+
+#[tokio::test]
+async fn grok_api_voice_preserves_subscription_shape_and_only_persists_encrypted_key() {
+    use zeroclaw_config::providers::{GrokLiveSpeechProviderConfig, VoiceAuthMode};
+
+    let subscription = GrokLiveSpeechProviderConfig {
+        model: Some("grok-voice-3.0".into()),
+        voice: Some("eve".into()),
+        auth_profile: Some("xai:fixture".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_string(&subscription).unwrap(),
+        r#"{"model":"grok-voice-3.0","voice":"eve","auth_profile":"xai:fixture"}"#
+    );
+    assert_eq!(subscription.subscription_profile(), Some("xai:fixture"));
+    assert!(subscription.api_key().is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config {
+        config_path: dir.path().join("config.toml"),
+        data_dir: dir.path().join("workspace"),
+        ..Default::default()
+    };
+    let mut paid = GrokLiveSpeechProviderConfig {
+        auth_mode: VoiceAuthMode::ApiKey,
+        voice: Some("ara".into()),
+        api_key: Some("fixture-project-key".into()),
+        ..Default::default()
+    };
+    assert_eq!(paid.api_key(), Some("fixture-project-key"));
+    assert!(paid.subscription_profile().is_none());
+    paid.auth_profile = subscription.auth_profile;
+    assert!(paid.api_key().is_none());
+    config
+        .providers
+        .speech_to_speech
+        .grok_live
+        .insert("call".into(), paid.clone());
+    assert!(config.validate().is_err());
+    paid.auth_profile = None;
+    config
+        .providers
+        .speech_to_speech
+        .grok_live
+        .insert("call".into(), paid);
+    assert!(config.validate().is_ok());
+    assert!(Config::prop_is_secret(
+        "providers.speech_to_speech.grok_live.call.api_key"
+    ));
+    config.save().await.unwrap();
+    let raw = std::fs::read_to_string(&config.config_path).unwrap();
+    assert!(!raw.contains("fixture-project-key"));
+    let saved: Config = toml::from_str(&raw).unwrap();
+    let encrypted = saved.providers.speech_to_speech.grok_live["call"]
+        .api_key
+        .as_deref()
+        .unwrap();
+    assert!(zeroclaw_config::secrets::SecretStore::is_encrypted(
+        encrypted
+    ));
+    assert_eq!(
+        zeroclaw_config::secrets::SecretStore::new(dir.path(), true)
+            .decrypt(encrypted)
+            .unwrap(),
+        "fixture-project-key"
+    );
+}

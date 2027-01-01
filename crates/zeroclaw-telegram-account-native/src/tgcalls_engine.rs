@@ -626,25 +626,37 @@ where
     )
 }
 
-/// Grok requires the exact explicitly authorized subscription profile and
-/// tracked native playback on this registration. No project key fallback.
+#[cfg(feature = "grok-subscription-ws")]
+#[derive(Clone)]
+pub(super) enum GrokVoiceCredential {
+    Subscription {
+        auth: zeroclaw_providers::auth::AuthService,
+        profile: String,
+        expected_binding: Option<[u8; 32]>,
+    },
+    ApiKey {
+        key: String,
+        voice: String,
+    },
+}
+
+/// Grok uses the explicitly authorized credential and tracked native playback.
 #[cfg(feature = "grok-subscription-ws")]
 pub(super) fn registered_grok_voice(
     route: NativeVoiceRoute,
     runtime: tokio::runtime::Handle,
-    auth: zeroclaw_providers::auth::AuthService,
-    profile: String,
+    credential: GrokVoiceCredential,
     instructions: String,
     authorize: ProviderAuthorization,
-    expected_binding: Option<[u8; 32]>,
 ) -> VoiceEngineFactory {
     use zeroclaw_channels::speech_to_speech::grok_subscription_ws::{
-        GrokSubscriptionAccess, direct_subscription_available, run_registered_subscription_checked,
+        GrokSubscriptionAccess, GrokVoiceAccess, direct_voice_available,
+        run_registered_voice_checked,
     };
     let readiness = route.clone();
     let preparation = route.clone();
     registered_tgcalls_voice_factory(
-        move || readiness.is_ready() && direct_subscription_available(),
+        move || readiness.is_ready() && direct_voice_available(),
         move |lease| {
             let (endpoint, media, permit) = preparation.admit_unsupported_media_now(lease)?;
             Ok(PreparedInput::registered(
@@ -656,7 +668,7 @@ pub(super) fn registered_grok_voice(
         move |lease, PreparedMedia { endpoint, media }| {
             route.recheck_prepared_media_now(lease, &media)?;
             ensure!(
-                direct_subscription_available(),
+                direct_voice_available(),
                 "native Grok voice does not support the required proxy"
             );
             let generation = lease.generation();
@@ -664,8 +676,7 @@ pub(super) fn registered_grok_voice(
                 .checked_add(Duration::from_secs(15 * 60))
                 .ok_or_else(|| anyhow::Error::msg("native Grok session deadline overflow"))?;
             let broker = route.broker().clone();
-            let auth = auth.clone();
-            let profile = profile.clone();
+            let credential = credential.clone();
             let instructions = instructions.clone();
             let authorize = authorize.clone();
             ensure!(
@@ -678,15 +689,28 @@ pub(super) fn registered_grok_voice(
             {
                 let _enter = runtime.enter();
                 let _task = ::zeroclaw_spawn::spawn!(async move {
-                    let _ = run_registered_subscription_checked(
+                    let authorize = move || authorize();
+                    let access = match &credential {
+                        GrokVoiceCredential::Subscription {
+                            auth,
+                            profile,
+                            expected_binding,
+                        } => GrokVoiceAccess::Subscription(GrokSubscriptionAccess {
+                            auth,
+                            profile,
+                            expected_binding: *expected_binding,
+                            authorize,
+                        }),
+                        GrokVoiceCredential::ApiKey { key, voice } => GrokVoiceAccess::ApiKey {
+                            key,
+                            voice,
+                            authorize,
+                        },
+                    };
+                    let _ = run_registered_voice_checked(
                         &broker,
                         media,
-                        GrokSubscriptionAccess {
-                            auth: &auth,
-                            profile: &profile,
-                            expected_binding,
-                            authorize: move || authorize(),
-                        },
+                        access,
                         generation,
                         &instructions,
                         deadline,

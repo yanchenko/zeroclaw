@@ -209,6 +209,9 @@ pub struct ListEntry {
     /// values are currently available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enum_variants: Option<Vec<String>>,
+    /// Catalog for fields whose options depend on the selected voice auth mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enum_variants_by_auth_mode: Option<std::collections::BTreeMap<&'static str, Vec<String>>>,
     /// Onboard section name derived from the path's first segment via
     /// `Section::from_path`. `None` for paths that aren't part of any wizard
     /// section. The dashboard groups list entries by this for per-section
@@ -324,7 +327,7 @@ fn lookup_prop_field(
         .prop_fields()
         .into_iter()
         .find(|info| info.name == path)
-        .map(field_visibility::describe_named_speech_field)
+        .map(|field| field_visibility::describe_named_speech_field(config, field))
         .or_else(|| {
             zeroclaw_config::schema::Config::prop_is_secret(path).then(|| {
                 zeroclaw_config::traits::PropFieldInfo {
@@ -2292,7 +2295,7 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
             None => true,
         })
         .filter(|info| !field_visibility::is_excluded(&info.name, &excluded))
-        .map(field_visibility::describe_named_speech_field)
+        .map(|field| field_visibility::describe_named_speech_field(&config, field))
         .map(|info| {
             let populated = info.display_value != zeroclaw_config::traits::UNSET_DISPLAY;
             let is_sensitive = info.is_secret || info.derived_from_secret;
@@ -2317,12 +2320,33 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
                 is_secret: is_sensitive,
                 is_env_overridden,
                 enum_variants,
+                enum_variants_by_auth_mode: None,
                 section,
                 tab: info.tab.label(),
                 multiline: info.multiline,
             }
         })
         .collect();
+
+    use zeroclaw_config::providers::GrokLiveSpeechProviderConfig;
+    for entry in &mut entries {
+        let Some((_, "voice")) = entry
+            .path
+            .strip_prefix("providers.speech_to_speech.grok_live.")
+            .and_then(|rest| rest.split_once('.'))
+        else {
+            continue;
+        };
+        let subscription = vec![GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE.into()];
+        let api_key = GrokLiveSpeechProviderConfig::API_VOICES
+            .iter()
+            .map(|voice| (*voice).to_owned())
+            .collect::<Vec<_>>();
+        entry.enum_variants_by_auth_mode = Some(std::collections::BTreeMap::from([
+            ("subscription", subscription),
+            ("api_key", api_key),
+        ]));
+    }
 
     let auth_provider = |path: &str| match path
         .strip_prefix("providers.speech_to_speech.")
@@ -9098,7 +9122,7 @@ mod tests {
     #[tokio::test]
     async fn named_voice_settings_expose_subscription_catalogs() {
         use zeroclaw_config::providers::{
-            GptLiveSpeechProviderConfig, GrokLiveSpeechProviderConfig,
+            GptLiveSpeechProviderConfig, GrokLiveSpeechProviderConfig, VoiceAuthMode,
         };
 
         let tmp = tempfile::tempdir().unwrap();
@@ -9113,6 +9137,15 @@ mod tests {
             .speech_to_speech
             .grok_live
             .insert("call".into(), Default::default());
+        config.providers.speech_to_speech.grok_live.insert(
+            "paid".into(),
+            GrokLiveSpeechProviderConfig {
+                auth_mode: VoiceAuthMode::ApiKey,
+                api_key: Some("fixture-paid-key".into()),
+                voice: Some("ara".into()),
+                ..Default::default()
+            },
+        );
         let state = test_state(config);
         let prefix = "providers.speech_to_speech";
         let (status, json) = response_json(
@@ -9155,6 +9188,27 @@ mod tests {
             assert_eq!(entry["enum_variants"], expected);
             assert_eq!(entry["populated"], false);
         }
+        let entries = json["entries"].as_array().unwrap();
+        let voice = entries
+            .iter()
+            .find(|entry| entry["path"] == "providers.speech_to_speech.grok_live.paid.voice")
+            .unwrap();
+        assert_eq!(
+            voice["enum_variants"],
+            serde_json::json!(GrokLiveSpeechProviderConfig::API_VOICES)
+        );
+        assert_eq!(
+            voice["enum_variants_by_auth_mode"]["subscription"],
+            serde_json::json!([GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE])
+        );
+        let key = entries
+            .iter()
+            .find(|entry| entry["path"] == "providers.speech_to_speech.grok_live.paid.api_key")
+            .unwrap();
+        assert_eq!(key["is_secret"], true);
+        assert_eq!(key["populated"], true);
+        assert!(key.get("value").is_none());
+        assert!(!json.to_string().contains("fixture-paid-key"));
     }
 
     #[test]
@@ -9183,6 +9237,7 @@ mod tests {
             is_secret: true,
             is_env_overridden: false,
             enum_variants: None,
+            enum_variants_by_auth_mode: None,
             section: Some("providers.models"),
             tab: "",
             multiline: false,

@@ -37,6 +37,7 @@ interface Status {
   voice_available?: boolean;
   voice_eligible?: boolean;
   voice_confirmation?: string | null;
+  voice_uses_api_key?: boolean;
   voice_restart_required?: boolean;
   chat_consent_after_binding: boolean;
   verified_identity: string | null;
@@ -248,7 +249,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
         (allow ? !canAllowVoice : !canRevokeVoice)) return;
     void action(() => post('/voice-consent', allow ? {
       allow_voice: true, provider, voice_confirmation: status.voice_confirmation,
-      confirm_provider: gemini || grok,
+      confirm_provider: gemini || grok || status.voice_uses_api_key === true,
     } : { allow_voice: false }));
   };
   return (
@@ -376,7 +377,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
             <p aria-live="polite">{t(voiceAllowed ? 'telegram_account.voice.allowed' :
               voicePending ? 'telegram_account.voice.restart_required' :
               canAllowVoice ? 'telegram_account.voice.not_allowed' : 'telegram_account.voice.unavailable')}</p>
-            {canAllowVoice && <p className="text-xs text-pc-text-muted">{t(gemini ? 'telegram_account.voice.gemini_help' : grok ? 'telegram_account.voice.grok_help' : 'telegram_account.voice.request_help')}</p>}
+            {canAllowVoice && <p className="text-xs text-pc-text-muted">{t(gemini ? 'telegram_account.voice.gemini_help' : status.voice_uses_api_key ? 'telegram_account.voice.api_key_help' : grok ? 'telegram_account.voice.grok_help' : 'telegram_account.voice.request_help')}</p>}
             {canAllowVoice && <Button disabled={busy} aria-label={t('telegram_account.voice.allow')} onClick={() => changeVoiceConsent(true)}>{t('entity_toggle.enable')}</Button>}
             {canRevokeVoice && <Button variant="ghost" disabled={busy} aria-label={t('telegram_account.voice.revoke')} onClick={() => changeVoiceConsent(false)}>{t('entity_toggle.disable')}</Button>}
           </div> : <p className="text-xs text-pc-text-muted">{t('telegram_account.voice_later')}</p>}
