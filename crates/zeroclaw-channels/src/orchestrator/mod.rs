@@ -12741,7 +12741,12 @@ async fn process_channel_message_body(
         // the raw classifier reason is never surfaced verbatim.
         let notice_outcome = if let Some(channel) = target_channel
             .as_ref()
-            .filter(|channel| channel.supports_outbound_send())
+            // Telegram Account standalone text authorization is not
+            // authority to replace a receipt-bound no-reply outcome.
+            .filter(|channel| {
+                channel.supports_outbound_send()
+                    && !is_telegram_account_namespace(&msg.channel)
+            })
             && let Some(notice_key) = kind.notice_key()
         {
             let notice_text = zeroclaw_runtime::i18n::get_required_cli_string(notice_key);
@@ -18190,13 +18195,23 @@ fn channel_map_for_agent(
         .values()
         .all(|agent| agent.channels.is_empty())
     {
-        return available.clone();
+        return available
+            .iter()
+            .filter(|(key, _)| !is_telegram_account_namespace(key))
+            .map(|(key, channel)| (key.clone(), Arc::clone(channel)))
+            .collect();
     }
 
     let mut selected = HashMap::new();
     for binding in &agent.channels {
         let binding = binding.as_str();
         for (key, channel) in available {
+            // This generic map is used by local RPC and background agents,
+            // not the exact protected native registration. Only the
+            // owner-scoped tool map and explicit cron route admit this channel.
+            if is_telegram_account_namespace(key) {
+                continue;
+            }
             let matches = key == binding
                 || (!binding.contains('.')
                     && key
@@ -18247,12 +18262,16 @@ pub fn live_channel_map_for_agent(
 }
 
 pub fn live_channel_map() -> HashMap<String, Arc<dyn zeroclaw_api::channel::Channel>> {
-    CRON_CHANNEL_REGISTRY
+    let mut channels = CRON_CHANNEL_REGISTRY
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_deref()
         .cloned()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // The generic approval map cannot establish the protected owner grant
+    // for an account or perform correlated native approvals.
+    channels.retain(|key, _| !is_telegram_account_namespace(key));
+    channels
 }
 
 /// Return the daemon-owned live channels visible to one trusted local RPC
@@ -18295,10 +18314,10 @@ pub fn register_channels_for_tools(
     names
 }
 
-/// Populate the existing per-agent reaction handle without exposing an
-/// enrolled private account to another agent. Exact current ingress is then
-/// checked by that account's explicit reaction hook.
-fn populate_reaction_tool_channels(
+/// Populate per-agent tool handles without exposing an enrolled private
+/// account to another agent. The account still authorizes every exact
+/// reaction receipt or independently consented standalone send.
+fn populate_owner_scoped_tool_channels(
     map: &mut HashMap<String, Arc<dyn Channel>>,
     channels: &HashMap<String, Arc<dyn Channel>>,
     native: Option<&NativeAccountRegistration>,
@@ -21864,7 +21883,7 @@ async fn start_channels_with_registration(
         // Wire this agent's reaction / ask_user / channel room / escalate tool handles
         // into the shared `channels_by_name` map.
         {
-            populate_reaction_tool_channels(
+            populate_owner_scoped_tool_channels(
                 &mut reaction_handle_ch.write(),
                 channels_by_name.as_ref(),
                 native_account
@@ -21874,12 +21893,17 @@ async fn start_channels_with_registration(
             );
         }
         if let Some(ref handle) = ask_user_handle_ch {
-            let mut map = handle.write();
-            for (name, ch) in channels_by_name.as_ref() {
-                if !is_native_account_voice_namespace(name) {
-                    map.insert(name.clone(), Arc::clone(ch));
-                }
-            }
+            // This handle also serves SendViaTool. Reuse the exact enrolled
+            // owner registration fence rather than granting every agent
+            // access via the shared live map.
+            populate_owner_scoped_tool_channels(
+                &mut handle.write(),
+                channels_by_name.as_ref(),
+                native_account
+                    .as_ref()
+                    .map(|(registration, _)| registration),
+                agent_alias,
+            );
         }
         if let Some(ref handle) = channel_room_handle_ch {
             let mut map = handle.write();
@@ -21900,7 +21924,8 @@ async fn start_channels_with_registration(
         if let Some(ref handle) = escalate_handle_ch {
             let mut map = handle.write();
             for (name, ch) in channels_by_name.as_ref() {
-                if !is_native_account_voice_namespace(name) {
+                if !is_native_account_voice_namespace(name) && !is_telegram_account_namespace(name)
+                {
                     map.insert(name.clone(), Arc::clone(ch));
                 }
             }
@@ -22292,6 +22317,24 @@ pub async fn deliver_announcement_addressed(
     output: &str,
     addressing: zeroclaw_api::channel::PeerAddressing,
 ) -> anyhow::Result<()> {
+    deliver_announcement_addressed_for_agent(
+        config, channel, target, thread_id, unfurl, output, addressing, None,
+    )
+    .await
+}
+
+/// Delivery from a persisted owning agent. Unattributed callers may still
+/// deliver through existing ordinary channels, never a protected account.
+pub async fn deliver_announcement_addressed_for_agent(
+    config: &zeroclaw_config::schema::Config,
+    channel: &str,
+    target: &str,
+    thread_id: Option<String>,
+    unfurl: zeroclaw_api::channel::LinkUnfurl,
+    output: &str,
+    addressing: zeroclaw_api::channel::PeerAddressing,
+    agent: Option<&str>,
+) -> anyhow::Result<()> {
     use zeroclaw_api::channel::SendMessage;
 
     let safe_output = redact_channel_outbound_leaks(
@@ -22317,6 +22360,39 @@ pub async fn deliver_announcement_addressed(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    if zeroclaw_config::cron_delivery::is_private_account_delivery_namespace(channel.trim()) {
+        let alias = zeroclaw_config::cron_delivery::telegram_account_delivery_alias(channel)
+            .context(
+                "Telegram Account delivery requires an exact telegram_account.<alias> text route",
+            )?;
+        let agent = agent.context("Telegram Account delivery requires an owning agent")?;
+        let profile = config.telegram_account_web_profile(alias, agent)?;
+        anyhow::ensure!(
+            target == profile.owner_chat_id.to_string() && thread_id.is_none(),
+            "Telegram Account delivery requires its exact private owner"
+        );
+        let ch = registry_snapshot
+            .as_deref()
+            .and_then(|registry| registry.get(channel))
+            .filter(|ch| {
+                ch.name() == TELEGRAM_ACCOUNT_KIND
+                    && ch.alias() == alias
+                    && ch.requires_individual_ingress()
+                    && ch.role()
+                        == zeroclaw_api::attribution::Role::Channel(
+                            zeroclaw_api::attribution::ChannelKind::TelegramAccount,
+                        )
+            })
+            .context("Telegram Account delivery requires its live registered account")?;
+        anyhow::ensure!(
+            ch.supports_outbound_send(),
+            "Telegram Account proactive delivery is not ready"
+        );
+        return ch
+            .send_from_agent(agent, &make_msg(ch.as_ref(), &safe_output)?)
+            .await;
+    }
+
     if let Some(registry) = registry_snapshot
         && let Some(ch) = registry.get(channel.to_ascii_lowercase().as_str())
     {

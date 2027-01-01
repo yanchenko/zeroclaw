@@ -5,7 +5,7 @@ pub(crate) fn assert_discovery_report(report: &Value, account: bool, poll_readin
     // Operation, scope, Bot implementation, Account implementation.
     for (operation, scope, bot, native) in [
         ("native_poll", "conversation", "implemented", "unsupported"),
-        ("outbound_text", "standalone", "implemented", "unsupported"),
+        ("outbound_text", "standalone", "implemented", "implemented"),
         (
             "final_text_reply",
             "current_reply",

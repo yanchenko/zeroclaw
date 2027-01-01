@@ -230,6 +230,8 @@ struct Confirmation {
     setup_id: String,
     allow_chat: bool,
     #[serde(default)]
+    proactive_text_allowed: bool,
+    #[serde(default)]
     capabilities: Option<TelegramAccountCapabilities>,
 }
 /// Project the validated non-secret enrollment scope. Preserve operator
@@ -269,11 +271,12 @@ async fn confirm(
     };
     let before = guard.current_config();
     let scope = match controller
-        .confirm(
+        .confirm_with_proactive(
             &before,
             &id,
             &form.setup_id,
             form.allow_chat,
+            form.proactive_text_allowed,
             form.capabilities,
         )
         .await
@@ -356,6 +359,8 @@ async fn cancel(
 #[serde(deny_unknown_fields)]
 struct Consent {
     allow_chat: bool,
+    #[serde(default)]
+    proactive_text_allowed: bool,
 }
 async fn consent(
     State(state): State<AppState>,
@@ -367,7 +372,12 @@ async fn consent(
 ) -> HttpResult<Response> {
     let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
     controller
-        .set_chat(&guard.current_config(), &id, form.allow_chat)
+        .set_chat_with_proactive(
+            &guard.current_config(),
+            &id,
+            form.allow_chat,
+            form.proactive_text_allowed,
+        )
         .await
         .map_err(unavailable)?;
     Ok(no_store(StatusCode::NO_CONTENT))
@@ -419,6 +429,12 @@ mod tests {
         let legacy: Confirmation =
             serde_json::from_str(r#"{"setup_id":"fixture","allow_chat":false}"#).unwrap();
         assert!(legacy.capabilities.is_none());
+        assert!(!legacy.proactive_text_allowed);
+        let legacy: Consent = serde_json::from_str(r#"{"allow_chat":true}"#).unwrap();
+        assert!(!legacy.proactive_text_allowed);
+        let explicit: Consent =
+            serde_json::from_str(r#"{"allow_chat":true,"proactive_text_allowed":true}"#).unwrap();
+        assert!(explicit.proactive_text_allowed);
         assert!(
             serde_json::from_str::<Confirmation>(
                 r#"{"setup_id":"fixture","allow_chat":false,"capabilities":{"voice":true}}"#

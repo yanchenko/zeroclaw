@@ -52,13 +52,19 @@ impl NativeHostControl {
             .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
         channel.prepare_native_chat_consent().await
     }
-    pub async fn grant_chat_consent(&self, ticket: NativeConsentTicket) -> Result<()> {
+    pub async fn grant_chat_consent(
+        &self,
+        ticket: NativeConsentTicket,
+        proactive_text_allowed: bool,
+    ) -> Result<()> {
         ensure!(!self.cancel.is_cancelled(), "native host stopped");
         let channel = self
             .channel
             .upgrade()
             .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
-        channel.grant_native_chat_consent(ticket).await
+        channel
+            .grant_native_chat_consent_with_proactive(ticket, proactive_text_allowed)
+            .await
     }
     pub async fn revoke_chat_consent(&self) -> Result<()> {
         let channel = self

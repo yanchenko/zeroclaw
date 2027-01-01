@@ -281,7 +281,7 @@ impl Tool for CronAddTool {
                         "channel": {
                             "type": "string",
                             "pattern": cron::cron_delivery_channel_pattern(),
-                            "description": "Channel to deliver output to: either a channel type ('telegram') or a configured instance's composite key ('telegram.work'). Supported types: telegram, discord, slack, mattermost, matrix, xmpp, qq, whatsapp, webhook, lark, feishu, dingtalk, wechat, signal, email, nostr. From a chat turn this resolves to that conversation's own channel instance; pass the composite key to deliver elsewhere."
+                            "description": "Channel to deliver output to: either a channel type ('telegram') or a configured instance's composite key ('telegram.work'). Supported types: telegram, discord, slack, mattermost, matrix, xmpp, qq, whatsapp, webhook, lark, feishu, dingtalk, wechat, signal, email, nostr. From a chat turn this resolves to that conversation's own channel instance; pass the composite key to deliver elsewhere. Telegram Account supports only an exact telegram_account.<alias> text route to the enrolled owner, with proactive delivery enabled on the live account."
                         },
                         "to": {
                             "type": "string",
@@ -1582,6 +1582,11 @@ mod tests {
         assert!(channel.is_match("telegram.pa_telegram"));
 
         // Guidance is still machine-readable: unknown types stay rejected.
+        assert!(channel.is_match("telegram_account.private"));
+        assert!(!channel.is_match("telegram_account"));
+        assert!(!channel.is_match("telegram_account."));
+        assert!(!channel.is_match("telegram_account.private.extra"));
+        assert!(!channel.is_match("telegram_account_voice.private"));
         assert!(!channel.is_match("sms"));
         assert!(!channel.is_match("telegram."));
         assert!(!channel.is_match("telegram.work.extra"));

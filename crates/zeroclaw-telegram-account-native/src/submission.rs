@@ -632,6 +632,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proactive_text_requires_opt_in_and_exact_confirmed_native_submission() {
+        let mut actor = Actor::open().await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let body = "**literal** [IMAGE:/private.png]";
+        let message = ChannelSend::new(body, "42");
+        assert!(!channel.supports_outbound_send());
+        assert!(channel.send(&message).await.is_err());
+        let ticket = channel.prepare_native_chat_consent().await.unwrap();
+        channel
+            .grant_native_chat_consent_with_proactive(ticket, true)
+            .await
+            .unwrap();
+        assert!(channel.supports_outbound_send());
+        for target in ["43", "042", "-42", "@42", "11"] {
+            assert!(channel.send(&ChannelSend::new(body, target)).await.is_err());
+        }
+        assert!(actor.outbound.try_recv().is_err());
+        let (sent, ()) = tokio::join!(channel.send(&message), async {
+            let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut submission =
+                crate::native_owner::prepare_send(channel.clone(), ENROLLMENT, epoch, offer, 1)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+            assert_eq!(wire["chat_id"], 42);
+            assert_eq!(wire["input_message_content"]["text"]["text"], body);
+            assert!(wire["reply_to"].is_null());
+            submission.begin_native_handoff().unwrap();
+            assert!(submission.begin_native_handoff().is_err());
+            submission.observe_terminal_meta(success(456));
+            submission.bind_local_meta(local(1)).unwrap();
+            assert_eq!(
+                submission.complete_native(&channel, epoch).await.unwrap(),
+                SubmissionOutcome::Delivered
+            );
+        });
+        sent.unwrap();
+        assert!(actor.outbound.try_recv().is_err());
+        // A later opt-out makes even an already queued command unofferable,
+        // including when another fresh grant restores the same chat.
+        let (sent, ()) = tokio::join!(channel.send(&message), async {
+            let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            channel.revoke_native_chat_consent().await.unwrap();
+            let ticket = channel.prepare_native_chat_consent().await.unwrap();
+            channel
+                .grant_native_chat_consent_with_proactive(ticket, true)
+                .await
+                .unwrap();
+            assert!(
+                crate::native_owner::prepare_send(channel.clone(), ENROLLMENT, epoch, offer, 2)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        });
+        assert!(sent.is_err());
+        assert!(actor.outbound.try_recv().is_err());
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn proactive_text_cancellation_and_revocation_retire_exact_native_handoff() {
+        for phase in ["queued", "prepared", "offered"] {
+            let mut actor = Actor::open().await;
+            let channel = actor.channel.clone();
+            let epoch = actor.epoch;
+            let ticket = channel.prepare_native_chat_consent().await.unwrap();
+            channel
+                .grant_native_chat_consent_with_proactive(ticket, true)
+                .await
+                .unwrap();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let message = ChannelSend::new("notification", "42").with_cancellation(cancel.clone());
+            let (sent, ()) = tokio::join!(channel.send(&message), async {
+                let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if phase == "queued" {
+                    cancel.cancel();
+                    assert!(
+                        crate::native_owner::prepare_send(
+                            channel.clone(),
+                            ENROLLMENT,
+                            epoch,
+                            offer,
+                            1
+                        )
+                        .await
+                        .unwrap()
+                        .is_none()
+                    );
+                    return;
+                }
+                let mut submission =
+                    crate::native_owner::prepare_send(channel.clone(), ENROLLMENT, epoch, offer, 1)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert!(submission.take_request().is_some());
+                if phase == "prepared" {
+                    channel.revoke_native_chat_consent().await.unwrap();
+                    assert!(submission.begin_native_handoff().is_err());
+                    assert_eq!(
+                        submission.complete_native(&channel, epoch).await.unwrap(),
+                        SubmissionOutcome::Rejected
+                    );
+                } else {
+                    submission.begin_native_handoff().unwrap();
+                    channel.revoke_native_chat_consent().await.unwrap();
+                    submission.observe_terminal_meta(success(456));
+                    submission.bind_local_meta(local(1)).unwrap();
+                    assert_eq!(
+                        submission.complete_native(&channel, epoch).await.unwrap(),
+                        SubmissionOutcome::Unknown
+                    );
+                }
+            });
+            assert!(sent.is_err(), "{phase}");
+            assert!(actor.outbound.try_recv().is_err());
+            channel.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn native_draft_mutations_require_confirmed_server_id_and_current_properties() {
         use zeroclaw_channels::telegram_account::AccountChannelOptions;
         let mut actor = Actor::open_with_options(AccountChannelOptions {

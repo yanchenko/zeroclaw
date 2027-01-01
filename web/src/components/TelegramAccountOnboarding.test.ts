@@ -15,6 +15,7 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
   const root = '/api/telegram-account/onboarding';
   let phase = 'idle';
   let allowed = false;
+  let proactive = false;
   const bodies: Array<{path:string; body:Record<string,unknown>}> = [];
   const json = (value: unknown) => new Response(JSON.stringify(value), {headers:{'Content-Type':'application/json'}});
   globalThis.fetch = async (input,init) => {
@@ -25,7 +26,7 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
       return json({phase,setup_id: ['login','confirm_owner'].includes(phase) ? 'setup1':null,
         qr_matrix:null, prompt: phase === 'login' ? 'code':null, prompt_id:phase === 'login' ? 'prompt1':null,
         candidate: ['confirm_owner','connected'].includes(phase) ? {alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42}:null,
-        verified_username: phase === 'confirm_owner' ? '@owner_fixture':null, chat_allowed: allowed,
+        verified_username: phase === 'confirm_owner' ? '@owner_fixture':null, chat_allowed: allowed, proactive_text_allowed: proactive,
         voice_allowed:false,voice_available:false});
     }
     if (init?.method === 'POST') {
@@ -37,8 +38,8 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
             existing:false,resumable:false,saved_credentials:false,existing_api_id:null});
         case root + '/begin': phase='login'; break;
         case root + '/answer': phase='confirm_owner'; break;
-        case root + '/confirm': phase='connected'; allowed=body.allow_chat === true; break;
-        case root + '/consent': allowed=body.allow_chat === true; break;
+        case root + '/confirm': phase='connected'; allowed=body.allow_chat === true; proactive=allowed && body.proactive_text_allowed === true; break;
+        case root + '/consent': allowed=body.allow_chat === true; proactive=allowed && body.proactive_text_allowed === true; break;
         default: throw new Error('unexpected local fixture route');
       }
       return new Response(null,{status:204});
@@ -84,10 +85,18 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
   });
   assert.equal(phase,'connected');
   assert.deepEqual(bodies.find(b=>b.path===root+'/answer')!.body,{setup_id:'setup1',prompt_id:'prompt1',value:'12345'});
-  assert.deepEqual(bodies.find(b=>b.path===root+'/confirm')!.body,{setup_id:'setup1',allow_chat:true});
+  assert.deepEqual(bodies.find(b=>b.path===root+'/confirm')!.body,{setup_id:'setup1',allow_chat:true,proactive_text_allowed:false});
   assert.deepEqual([...stored.values()],['fixture-paired-device']);
+  const notifications = () => tree.root.findAllByType('input').filter(n=>n.props.type==='checkbox')[1]!;
+  assert.equal(notifications().props.checked,false);
+  await act(async () => { notifications().props.onChange({target:{checked:true}}); await flush(); });
+  assert.deepEqual(bodies.filter(b=>b.path===root+'/consent').at(-1)!.body,{allow_chat:true,proactive_text_allowed:true});
+  assert.equal(notifications().props.checked,true);
+  await act(async () => { notifications().props.onChange({target:{checked:false}}); await flush(); });
+  assert.deepEqual(bodies.filter(b=>b.path===root+'/consent').at(-1)!.body,{allow_chat:true,proactive_text_allowed:false});
   await act(async () => { input(p=>p.type==='checkbox').props.onChange({target:{checked:false}}); await flush(); });
-  assert.deepEqual(bodies.find(b=>b.path===root+'/consent')!.body,{allow_chat:false});
+  assert.deepEqual(bodies.filter(b=>b.path===root+'/consent').at(-1)!.body,{allow_chat:false,proactive_text_allowed:false});
+  assert.equal(notifications().props.disabled,true);
   assert.equal(allowed,false);
   await act(async () => tree.unmount());
 });
@@ -165,9 +174,10 @@ test('Chat-only confirmation ignores obsolete Voice offer fields and never sends
   let tree!:ReactTestRenderer;
   await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
   assert.equal(tree.root.findAllByType('select').length,0);
-  assert.equal(tree.root.findByType('input').props.checked,false);
+  assert.equal(tree.root.findAllByType('input')[0]!.props.checked,false);
+  assert.equal(tree.root.findAllByType('input')[1]!.props.disabled,true);
   await act(async()=>{tree.root.findAllByType('button').find(n=>n.children.includes('Finish setup'))!.props.onClick();await flush();});
-  assert.deepEqual(calls,[{path:root+'/confirm',body:{setup_id:'setup-fixture',allow_chat:false}}]);
+  assert.deepEqual(calls,[{path:root+'/confirm',body:{setup_id:'setup-fixture',allow_chat:false,proactive_text_allowed:false}}]);
   assert.equal(tree.root.findAllByType('button').some(n=>n.children.includes('Review incoming call')),false);
   assert.equal(tree.root.findAllByType('select').length,0);
   await act(async()=>{intervalCallback?.();await flush();});

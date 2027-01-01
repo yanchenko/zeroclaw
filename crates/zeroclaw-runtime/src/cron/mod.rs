@@ -167,6 +167,16 @@ pub fn validate_delivery_config(delivery: Option<&DeliveryConfig>) -> Result<()>
         bail!("delivery.channel is required for announce mode");
     }
 
+    // Private native accounts are never inferred from a bare type, an alias
+    // belonging to voice, or a malformed composite route. The live adapter
+    // rechecks the exact enrollment and grant at delivery time.
+    if let Some(raw_channel) = delivery.channel.as_deref()
+        && zeroclaw_config::cron_delivery::is_private_account_delivery_namespace(raw_channel.trim())
+        && zeroclaw_config::cron_delivery::telegram_account_delivery_alias(raw_channel).is_none()
+    {
+        bail!("Telegram Account delivery requires an exact telegram_account.<alias> text route");
+    }
+
     let has_target = delivery
         .to
         .as_deref()
@@ -765,6 +775,35 @@ mod delay_range_tests {
 mod validate_delivery_tests {
     use super::*;
     use crate::cron::types::DeliveryConfig;
+
+    #[test]
+    fn validate_delivery_requires_exact_account_text_route() {
+        let mut delivery = DeliveryConfig {
+            mode: "announce".into(),
+            channel: Some("telegram_account.private".into()),
+            to: Some("42".into()),
+            thread_id: None,
+            best_effort: false,
+            unfurl_links: None,
+            unfurl_media: None,
+        };
+        validate_delivery_config(Some(&delivery)).unwrap();
+        for invalid in [
+            "telegram_account",
+            "telegram_account.",
+            "telegram_account.private.extra",
+            "TELEGRAM_ACCOUNT.private",
+            "telegram_account:private",
+            "telegram_account_voice.private",
+            " telegram_account.private",
+        ] {
+            delivery.channel = Some(invalid.into());
+            assert!(
+                validate_delivery_config(Some(&delivery)).is_err(),
+                "{invalid}"
+            );
+        }
+    }
 
     #[test]
     fn validate_delivery_accepts_webhook_with_thread_id() {
