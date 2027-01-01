@@ -86,7 +86,7 @@ export class ErrorBoundary extends Component<
               Something went wrong
             </h2>
             <p
-              className="text-sm mb-4 text-pc-text-muted"
+              className="text-sm mb-4 text-pc-fg-muted"
             >
               A render error occurred. Check the browser console for details.
             </p>
@@ -159,7 +159,7 @@ function AppContent() {
           <div
             className="size-10 loading-ring"
           />
-          <p className="text-sm text-pc-text-muted">
+          <p className="text-sm text-pc-fg-muted">
             Connecting...
           </p>
         </div>

@@ -128,7 +128,7 @@ export default function AddEntityDialog({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3">
-          <h2 className="text-base font-semibold text-pc-text">
+          <h2 className="text-base font-semibold text-pc-fg">
             {t("add_entity.add_to_prefix")}
             {section.label}
           </h2>
@@ -169,13 +169,13 @@ export default function AddEntityDialog({
                   setType(null);
                   setError(null);
                 }}
-                className="self-start flex items-center gap-1 text-xs text-pc-text-muted hover:text-pc-text"
+                className="self-start flex items-center gap-1 text-xs text-pc-fg-muted hover:text-pc-fg"
               >
                 <ArrowLeft className="size-3.5" />
                 {t("add_entity.choose_different_type")} ({type})
               </button>
             )}
-            <p className="text-xs text-pc-text-secondary leading-relaxed">
+            <p className="text-xs text-pc-fg-secondary leading-relaxed">
               {t("add_entity.alias_help")}
             </p>
             <div className="flex items-center gap-2">

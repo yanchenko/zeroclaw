@@ -151,7 +151,7 @@ export default function RunDetail() {
         actions={
           <Link
             to="/runs"
-            className="inline-flex items-center gap-1 rounded border border-pc-border px-2 py-1 text-sm text-pc-text hover:bg-pc-elevated"
+            className="inline-flex items-center gap-1 rounded border border-pc-border px-2 py-1 text-sm text-pc-fg hover:bg-pc-elevated"
           >
             <ArrowLeft className="size-4" aria-hidden /> {t('run_detail.back')}
           </Link>
@@ -169,7 +169,7 @@ export default function RunDetail() {
           <Badge tone={runStatusBadge(overlay.status)}>
             {t(`sops.run_status.${overlay.status}`)}
           </Badge>
-          <span className="tabular-nums text-sm text-pc-text-secondary">
+          <span className="tabular-nums text-sm text-pc-fg-secondary">
             {t('run_detail.progress')} {overlay.current_step}/{overlay.total_steps}
           </span>
           <Link
@@ -189,7 +189,7 @@ export default function RunDetail() {
                     type="button"
                     disabled={deciding}
                     onClick={() => handleDecide(true)}
-                    className="inline-flex items-center gap-1 rounded bg-pc-accent px-3 py-1.5 text-sm font-medium text-[#0b1220] hover:opacity-90 disabled:opacity-40"
+                    className="inline-flex items-center gap-1 rounded bg-pc-accent px-3 py-1.5 text-sm font-medium text-pc-fg-on-accent enabled:hover:bg-pc-accent-light disabled:opacity-40"
                   >
                     {deciding ? (
                       <Loader2 className="size-4 animate-spin" aria-hidden />
@@ -235,7 +235,7 @@ export default function RunDetail() {
         </Card>
       ) : !error ? (
         <div className="flex items-center justify-center py-16">
-          <Loader2 className="size-5 animate-spin text-pc-text-muted" aria-hidden />
+          <Loader2 className="size-5 animate-spin text-pc-fg-muted" aria-hidden />
         </div>
       ) : null}
 

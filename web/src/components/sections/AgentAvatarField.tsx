@@ -68,7 +68,7 @@ export default function AgentAvatarField({ id, value, onChange }: {
     <div className="space-y-2">
       <input type="text" id={id} value={value} disabled={busy} onChange={e => onChange(e.target.value)}
         className="input-electric w-full px-3 py-2 text-sm" placeholder="avatar.png" />
-      {operator && <label className="block text-xs text-pc-text-secondary">
+      {operator && <label className="block text-xs text-pc-fg-secondary">
         {t('agent.avatar_upload')}
         <input className="block mt-1 w-full file:me-2 file:cursor-pointer file:text-pc-accent" type="file"
           disabled={busy} accept="image/png,image/jpeg,image/webp" onChange={e => {

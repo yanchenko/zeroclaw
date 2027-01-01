@@ -153,7 +153,7 @@ function DiagnosticsPanel({ graph }: { graph: SopGraph }) {
   if (graph.diagnostics.length === 0) return null;
   return (
     <Card className="mt-4">
-      <div className="mb-2 font-medium text-pc-text">{t('sops.diagnostics')}</div>
+      <div className="mb-2 font-medium text-pc-fg">{t('sops.diagnostics')}</div>
       <ul className="space-y-1 text-sm">
         {graph.diagnostics.map((d, i) => (
           <li key={i} className="flex items-start gap-2">
@@ -162,8 +162,8 @@ function DiagnosticsPanel({ graph }: { graph: SopGraph }) {
             ) : (
               <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning" aria-hidden />
             )}
-            <span className="text-pc-text">
-              <span className="text-pc-text-muted">
+            <span className="text-pc-fg">
+              <span className="text-pc-fg-muted">
                 {t('sops.step')} {d.step}:
               </span>{' '}
               {d.message}
@@ -175,7 +175,7 @@ function DiagnosticsPanel({ graph }: { graph: SopGraph }) {
   );
 }
 
-const INPUT_CLS = 'w-full rounded border border-pc-border bg-pc-surface px-2 py-1 text-pc-text';
+const INPUT_CLS = 'w-full rounded border border-pc-border bg-pc-surface px-2 py-1 text-pc-fg';
 
 function StepBodyEditor({
   value,
@@ -187,7 +187,7 @@ function StepBodyEditor({
   const [focused, setFocused] = useState(false);
   return (
     <div>
-      <span className="mb-1 block text-pc-text-muted text-sm">
+      <span className="mb-1 block text-pc-fg-muted text-sm">
         <HelpTip text={sopFieldHelp('SopStep', 'body')}>{t('sops.step_body_label')}</HelpTip>
       </span>
       <MarkdownEditor
@@ -216,11 +216,11 @@ function Field({
 }) {
   return (
     <label className="block text-sm">
-      <span className="mb-1 block text-pc-text-muted">
+      <span className="mb-1 block text-pc-fg-muted">
         {help ? <HelpTip text={help}>{label}</HelpTip> : label}
       </span>
       {children}
-      {hint ? <p className="mt-1 text-xs text-pc-text-faint">{hint}</p> : null}
+      {hint ? <p className="mt-1 text-xs text-pc-fg-faint">{hint}</p> : null}
     </label>
   );
 }
@@ -333,7 +333,7 @@ function StepEditor({
     >
       <div className="mb-2 flex items-center gap-2">
         <HelpTip text={sopFieldHelp('SopStep', 'number')}>
-          <span className="inline-flex size-6 items-center justify-center rounded bg-pc-accent text-xs font-semibold text-[#0b1220]">
+          <span className="inline-flex size-6 items-center justify-center rounded bg-pc-accent text-xs font-semibold text-pc-fg-on-accent">
             {step.number}
           </span>
         </HelpTip>
@@ -343,12 +343,12 @@ function StepEditor({
           onChange={(e) => onChange({ title: e.target.value })}
           placeholder={t('sops.step_title_placeholder')}
           title={sopFieldHelp('SopStep', 'title') ?? undefined}
-          className="flex-1 rounded border border-pc-border bg-pc-surface px-2 py-1 text-sm text-pc-text"
+          className="flex-1 rounded border border-pc-border bg-pc-surface px-2 py-1 text-sm text-pc-fg"
         />
         <select
           value={step.kind ?? 'execute'}
           onChange={(e) => onChange({ kind: e.target.value as SopStep['kind'] })}
-          className="rounded border border-pc-border bg-pc-surface px-1.5 py-1 text-xs text-pc-text"
+          className="rounded border border-pc-border bg-pc-surface px-1.5 py-1 text-xs text-pc-fg"
           aria-label={t('sops.step_kind')}
           title={sopFieldHelp('SopStep', 'kind') ?? undefined}
         >
@@ -362,7 +362,7 @@ function StepEditor({
           type="button"
           onClick={() => onMove(-1)}
           disabled={index === 0}
-          className="rounded px-1.5 py-1 text-pc-text-muted hover:bg-pc-elevated disabled:opacity-30"
+          className="rounded px-1.5 py-1 text-pc-fg-muted hover:bg-pc-elevated disabled:opacity-30"
           aria-label={t('sops.move_up')}
         >
           ↑
@@ -371,7 +371,7 @@ function StepEditor({
           type="button"
           onClick={() => onMove(1)}
           disabled={index === count - 1}
-          className="rounded px-1.5 py-1 text-pc-text-muted hover:bg-pc-elevated disabled:opacity-30"
+          className="rounded px-1.5 py-1 text-pc-fg-muted hover:bg-pc-elevated disabled:opacity-30"
           aria-label={t('sops.move_down')}
         >
           ↓
@@ -392,13 +392,13 @@ function StepEditor({
         />
       </div>
       <div className="mb-2">
-        <span className="mb-1 block text-pc-text-muted text-sm">
+        <span className="mb-1 block text-pc-fg-muted text-sm">
           <HelpTip text={sopFieldHelp('SopStep', 'agent')}>{t('sops.step_agent_label')}</HelpTip>
         </span>
         <select
           value={step.agent ?? ''}
           onChange={(e) => onChange({ agent: e.target.value === '' ? null : e.target.value })}
-          className="w-full rounded border border-pc-border bg-pc-surface px-2 py-1 text-sm text-pc-text"
+          className="w-full rounded border border-pc-border bg-pc-surface px-2 py-1 text-sm text-pc-fg"
         >
           <option value="">
             {t('sops.step_agent_inherit')}
@@ -413,7 +413,7 @@ function StepEditor({
       </div>
       <div className="mb-2 space-y-2 text-xs">
         <div>
-          <span className="mb-1 block text-pc-text-muted">
+          <span className="mb-1 block text-pc-fg-muted">
             <HelpTip text={sopFieldHelp('SopStep', 'suggested_tools')}>
               {t('sops.step_tools_label')}
             </HelpTip>
@@ -423,7 +423,7 @@ function StepEditor({
             onChange={(next) => onChange({ suggested_tools: next })}
           />
         </div>
-        <label className="flex items-center gap-1 text-pc-text-muted">
+        <label className="flex items-center gap-1 text-pc-fg-muted">
           <input
             type="checkbox"
             checked={step.requires_confirmation ?? false}
@@ -531,7 +531,7 @@ function StepEditor({
       </div>
       <div className="mt-2 rounded border border-pc-border p-2">
         <div className="mb-1 flex items-center justify-between">
-          <span className="text-xs font-medium text-pc-text">
+          <span className="text-xs font-medium text-pc-fg">
             <HelpTip text={sopFieldHelp('StepRouting', 'switch')}>{t('sops.switch_ports')}</HelpTip>
           </span>
           <button
@@ -541,14 +541,14 @@ function StepEditor({
                 switch: [...(routing.switch ?? []), { name: `port ${(routing.switch?.length ?? 0) + 1}`, when: undefined, goto: undefined }],
               })
             }
-            className="rounded border border-pc-border px-2 py-0.5 text-xs text-pc-text hover:bg-pc-elevated"
+            className="rounded border border-pc-border px-2 py-0.5 text-xs text-pc-fg hover:bg-pc-elevated"
           >
             <Plus className="mr-1 inline size-3" aria-hidden />
             {t('sops.add_port')}
           </button>
         </div>
         {(routing.switch ?? []).length === 0 ? (
-          <div className="text-xs text-pc-text-faint">{t('sops.no_ports')}</div>
+          <div className="text-xs text-pc-fg-faint">{t('sops.no_ports')}</div>
         ) : (
           (routing.switch ?? []).map((rule, ri) => {
             const setRule = (patch: Partial<typeof rule>) => {
@@ -563,21 +563,21 @@ function StepEditor({
                   value={rule.name}
                   onChange={(e) => setRule({ name: e.target.value })}
                   placeholder={t('sops.port_name')}
-                  className="rounded border border-pc-border bg-pc-surface px-1.5 py-0.5 text-xs text-pc-text"
+                  className="rounded border border-pc-border bg-pc-surface px-1.5 py-0.5 text-xs text-pc-fg"
                 />
                 <input
                   type="text"
                   value={rule.when ?? ''}
                   onChange={(e) => setRule({ when: e.target.value || undefined })}
                   placeholder={t('sops.port_when')}
-                  className="rounded border border-pc-border bg-pc-surface px-1.5 py-0.5 text-xs text-pc-text"
+                  className="rounded border border-pc-border bg-pc-surface px-1.5 py-0.5 text-xs text-pc-fg"
                 />
                 <input
                   type="number"
                   value={rule.goto ?? ''}
                   onChange={(e) => setRule({ goto: e.target.value ? parseInt(e.target.value, 10) : undefined })}
                   placeholder="→"
-                  className="rounded border border-pc-border bg-pc-surface px-1.5 py-0.5 text-xs text-pc-text"
+                  className="rounded border border-pc-border bg-pc-surface px-1.5 py-0.5 text-xs text-pc-fg"
                 />
                 <button
                   type="button"
@@ -689,7 +689,7 @@ function TriggerFieldInput({
       };
       return (
         <fieldset className="block text-sm">
-          <legend className="mb-1 block text-pc-text-muted">
+          <legend className="mb-1 block text-pc-fg-muted">
             {help ? (
               <HelpTip text={help}>{triggerFieldLabel(name)}</HelpTip>
             ) : (
@@ -700,7 +700,7 @@ function TriggerFieldInput({
             {options.map((opt) => (
               <label
                 key={opt}
-                className="inline-flex items-center gap-1.5 rounded border border-pc-border px-2 py-1 text-xs text-pc-text"
+                className="inline-flex items-center gap-1.5 rounded border border-pc-border px-2 py-1 text-xs text-pc-fg"
               >
                 <input
                   type="checkbox"
@@ -711,7 +711,7 @@ function TriggerFieldInput({
               </label>
             ))}
           </div>
-          {hint ? <p className="mt-1 text-xs text-pc-text-faint">{hint}</p> : null}
+          {hint ? <p className="mt-1 text-xs text-pc-fg-faint">{hint}</p> : null}
         </fieldset>
       );
     }
@@ -823,7 +823,7 @@ function ConditionBuilder({
         <button
           type="button"
           onClick={() => setRaw(false)}
-          className="text-xs text-pc-text-muted underline hover:text-pc-accent"
+          className="text-xs text-pc-fg-muted underline hover:text-pc-accent"
         >
           {t('sops.condition_use_builder')}
         </button>
@@ -833,14 +833,14 @@ function ConditionBuilder({
 
   return (
     <fieldset className="space-y-2">
-      <legend className="mb-1 block text-sm text-pc-text-muted">
+      <legend className="mb-1 block text-sm text-pc-fg-muted">
         <HelpTip text={sopFieldHelp('SopTrigger', 'condition')}>
           {t('sops.trigger_condition')}
         </HelpTip>
       </legend>
       <div className="grid grid-cols-[1.4fr_auto_1.4fr] items-end gap-2">
         {isDirect ? (
-          <div className="text-xs text-pc-text-faint">{t('sops.condition_direct_payload')}</div>
+          <div className="text-xs text-pc-fg-faint">{t('sops.condition_direct_payload')}</div>
         ) : isOpen ? (
           <Field label={t('sops.condition_field')}>
             <input
@@ -920,7 +920,7 @@ function ConditionBuilder({
         <button
           type="button"
           onClick={() => setRaw(true)}
-          className="text-xs text-pc-text-muted underline hover:text-pc-accent"
+          className="text-xs text-pc-fg-muted underline hover:text-pc-accent"
         >
           {t('sops.condition_use_raw')}
         </button>
@@ -1032,7 +1032,7 @@ function TriggerEditor({
         <button
           type="button"
           onClick={onRemove}
-          className="mt-5 inline-flex items-center rounded border border-pc-border p-1 text-pc-text-muted hover:bg-pc-elevated"
+          className="mt-5 inline-flex items-center rounded border border-pc-border p-1 text-pc-fg-muted hover:bg-pc-elevated"
           aria-label={t('sops.remove_trigger')}
         >
           <Trash2 className="size-3.5" aria-hidden />
@@ -1045,7 +1045,7 @@ function TriggerEditor({
           onChange={(patch) => onChange({ ...trigger, ...patch })}
         />
       ) : source === MANUAL_SOURCE ? (
-        <p className="text-xs text-pc-text-muted">{t('sops.trigger_manual_hint')}</p>
+        <p className="text-xs text-pc-fg-muted">{t('sops.trigger_manual_hint')}</p>
       ) : (
         <div className="space-y-2">
           {boundFields.map((field) => (
@@ -1108,20 +1108,20 @@ function StepListRow({
       }`}
     >
       <button type="button" onClick={onSelect} className="flex min-w-0 flex-1 items-center gap-2 text-left">
-        <span className="inline-flex size-5 shrink-0 items-center justify-center rounded bg-pc-accent text-[11px] font-semibold text-[#0b1220]">
+        <span className="inline-flex size-5 shrink-0 items-center justify-center rounded bg-pc-accent text-[11px] font-semibold text-pc-fg-on-accent">
           {step.number}
         </span>
-        <span className="truncate text-sm text-pc-text">{step.title || t('sops.untitled')}</span>
+        <span className="truncate text-sm text-pc-fg">{step.title || t('sops.untitled')}</span>
         {step.kind === 'checkpoint' ? <Badge tone="warn">⏸</Badge> : null}
         {step.calls && step.calls.length > 0 ? (
-          <span className="shrink-0 text-[11px] text-pc-text-muted">⚙ {step.calls.length}</span>
+          <span className="shrink-0 text-[11px] text-pc-fg-muted">⚙ {step.calls.length}</span>
         ) : null}
       </button>
       <button
         type="button"
         onClick={() => onMove(-1)}
         disabled={index === 0}
-        className="rounded px-1 text-pc-text-muted hover:bg-pc-elevated disabled:opacity-30"
+        className="rounded px-1 text-pc-fg-muted hover:bg-pc-elevated disabled:opacity-30"
         aria-label={t('sops.move_up')}
       >
         ↑
@@ -1130,7 +1130,7 @@ function StepListRow({
         type="button"
         onClick={() => onMove(1)}
         disabled={index === count - 1}
-        className="rounded px-1 text-pc-text-muted hover:bg-pc-elevated disabled:opacity-30"
+        className="rounded px-1 text-pc-fg-muted hover:bg-pc-elevated disabled:opacity-30"
         aria-label={t('sops.move_down')}
       >
         ↓
@@ -1186,7 +1186,7 @@ function DecisionEditor({
 
   return (
     <div className="space-y-2 rounded border border-pc-border p-2">
-      <label className="flex items-center gap-2 text-sm font-medium text-pc-text">
+      <label className="flex items-center gap-2 text-sm font-medium text-pc-fg">
         <input
           type="checkbox"
           checked={decision != null}
@@ -1251,7 +1251,7 @@ function DecisionEditor({
             help={help('modes')}
             hint={deterministic ? t('sops.decision_modes_deterministic') : null}
           >
-            <div className="flex flex-wrap gap-3 text-sm text-pc-text">
+            <div className="flex flex-wrap gap-3 text-sm text-pc-fg">
               {sopDecisionModes.map((mode) => (
                 <label key={mode} className="flex items-center gap-1">
                   <input
@@ -1350,12 +1350,12 @@ function DraftSidebar({
   return (
     <Card className="space-y-3">
       <div className="flex items-center justify-between">
-        <div className="font-medium text-pc-text">{t('sops.editor_title')}</div>
+        <div className="font-medium text-pc-fg">{t('sops.editor_title')}</div>
         <div className="flex gap-2">
           <button
             type="button"
             onClick={onCancel}
-            className="inline-flex items-center gap-1 rounded border border-pc-border px-2 py-1 text-sm text-pc-text hover:bg-pc-elevated"
+            className="inline-flex items-center gap-1 rounded border border-pc-border px-2 py-1 text-sm text-pc-fg hover:bg-pc-elevated"
           >
             <X className="size-4" aria-hidden /> {t('sops.cancel')}
           </button>
@@ -1363,7 +1363,7 @@ function DraftSidebar({
             type="button"
             onClick={onSave}
             disabled={saving}
-            className="inline-flex items-center gap-1 rounded bg-pc-accent px-2 py-1 text-sm text-[#0b1220] hover:bg-pc-accent-light disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded bg-pc-accent px-2 py-1 text-sm text-pc-fg-on-accent hover:bg-pc-accent-light disabled:opacity-50"
           >
             {saving ? (
               <Loader2 className="size-4 animate-spin" aria-hidden />
@@ -1430,17 +1430,17 @@ function DraftSidebar({
       </SelectField>
       <div className="space-y-2">
         <div className="flex items-center justify-between">
-          <span className="text-sm font-medium text-pc-text">{t('sops.triggers')}</span>
+          <span className="text-sm font-medium text-pc-fg">{t('sops.triggers')}</span>
           <button
             type="button"
             onClick={onAddTrigger}
-            className="inline-flex items-center gap-1 rounded border border-pc-border px-2 py-1 text-xs text-pc-text hover:bg-pc-elevated"
+            className="inline-flex items-center gap-1 rounded border border-pc-border px-2 py-1 text-xs text-pc-fg hover:bg-pc-elevated"
           >
             <Plus className="size-3.5" aria-hidden /> {t('sops.add_trigger')}
           </button>
         </div>
         {draft.triggers.length === 0 ? (
-          <p className="text-xs text-pc-text-muted">{t('sops.trigger_none')}</p>
+          <p className="text-xs text-pc-fg-muted">{t('sops.trigger_none')}</p>
         ) : (
           draft.triggers.map((trigger, i) => (
             <TriggerEditor
@@ -1457,17 +1457,17 @@ function DraftSidebar({
       </div>
       <div className="space-y-2">
         <div className="flex items-center justify-between">
-          <span className="text-sm font-medium text-pc-text">{t('sops.steps')}</span>
+          <span className="text-sm font-medium text-pc-fg">{t('sops.steps')}</span>
           <button
             type="button"
             onClick={onAddStep}
-            className="inline-flex items-center gap-1 rounded border border-pc-border px-2 py-1 text-xs text-pc-text hover:bg-pc-elevated"
+            className="inline-flex items-center gap-1 rounded border border-pc-border px-2 py-1 text-xs text-pc-fg hover:bg-pc-elevated"
           >
             <Plus className="size-3.5" aria-hidden /> {t('sops.add_step')}
           </button>
         </div>
         {draft.steps.length === 0 ? (
-          <p className="text-xs text-pc-text-muted">{t('sops.no_steps')}</p>
+          <p className="text-xs text-pc-fg-muted">{t('sops.no_steps')}</p>
         ) : (
           draft.steps.map((s, i) => (
             <StepListRow
@@ -1509,7 +1509,7 @@ function StepInspector({
   if (!step) {
     return (
       <Card>
-        <p className="text-sm text-pc-text-muted">{t('sops.inspector_empty')}</p>
+        <p className="text-sm text-pc-fg-muted">{t('sops.inspector_empty')}</p>
       </Card>
     );
   }
@@ -1619,14 +1619,14 @@ function ManualRunPanel({ name, sop }: { name: string; sop: Sop | null }) {
         onChange={(e) => setPayload(e.target.value)}
         placeholder={t('sops.run_payload_placeholder')}
         rows={4}
-        className="w-full rounded border border-pc-border bg-pc-surface px-2 py-1 font-mono text-xs text-pc-text"
+        className="w-full rounded border border-pc-border bg-pc-surface px-2 py-1 font-mono text-xs text-pc-fg"
       />
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
           onClick={onRun}
           disabled={running}
-          className="inline-flex items-center gap-1 rounded border border-pc-border bg-pc-accent px-3 py-1 text-sm font-medium text-[#0b1220] hover:opacity-90 disabled:opacity-40"
+          className="inline-flex items-center gap-1 rounded border border-pc-border bg-pc-accent px-3 py-1 text-sm font-medium text-pc-fg-on-accent enabled:hover:bg-pc-accent-light disabled:opacity-40"
         >
           {running ? <Loader2 className="size-4 animate-spin" aria-hidden /> : null}
           {t('sops.run')}
@@ -1670,7 +1670,7 @@ export function SopsList() {
         actions={
           <Link
             to="/sops/new"
-            className="inline-flex items-center gap-1 rounded bg-pc-accent px-3 py-1.5 text-sm text-[#0b1220] hover:bg-pc-accent-light"
+            className="inline-flex items-center gap-1 rounded bg-pc-accent px-3 py-1.5 text-sm text-pc-fg-on-accent hover:bg-pc-accent-light"
           >
             <Plus className="size-4" aria-hidden /> {t('sops.new')}
           </Link>
@@ -1682,11 +1682,11 @@ export function SopsList() {
         </Card>
       ) : loading ? (
         <Card>
-          <Loader2 className="size-5 animate-spin text-pc-text-muted" aria-hidden />
+          <Loader2 className="size-5 animate-spin text-pc-fg-muted" aria-hidden />
         </Card>
       ) : sops.length === 0 ? (
         <Card>
-          <div className="text-pc-text-muted">{t('sops.empty')}</div>
+          <div className="text-pc-fg-muted">{t('sops.empty')}</div>
         </Card>
       ) : (
         <Card className="p-2">
@@ -1695,11 +1695,11 @@ export function SopsList() {
               <li key={s.name}>
                 <Link
                   to={`/sops/${encodeURIComponent(s.name)}`}
-                  className="block rounded px-3 py-2 text-sm text-pc-text hover:bg-pc-elevated"
+                  className="block rounded px-3 py-2 text-sm text-pc-fg hover:bg-pc-elevated"
                 >
                   <div className="font-medium">{s.name}</div>
                   {s.description ? (
-                    <div className="truncate text-xs text-pc-text-muted">{s.description}</div>
+                    <div className="truncate text-xs text-pc-fg-muted">{s.description}</div>
                   ) : null}
                 </Link>
               </li>
@@ -1783,13 +1783,13 @@ export function SopView() {
               type="button"
               onClick={() => setLayer((l) => (l === 'visual' ? 'fields' : 'visual'))}
               disabled={!graph}
-              className="rounded border border-pc-border px-2 py-1 text-sm text-pc-text hover:bg-pc-elevated disabled:opacity-40"
+              className="rounded border border-pc-border px-2 py-1 text-sm text-pc-fg hover:bg-pc-elevated disabled:opacity-40"
             >
               {layer === 'visual' ? t('sops.layer_fields') : t('sops.layer_visual')}
             </button>
             <Link
               to={`/sops/${encodeURIComponent(name)}/edit`}
-              className="rounded border border-pc-border px-2 py-1 text-sm text-pc-text hover:bg-pc-elevated"
+              className="rounded border border-pc-border px-2 py-1 text-sm text-pc-fg hover:bg-pc-elevated"
             >
               {t('sops.edit')}
             </Link>
@@ -1803,7 +1803,7 @@ export function SopView() {
           </div>
         </div>
         {loading ? (
-          <Loader2 className="size-5 animate-spin text-pc-text-muted" aria-hidden />
+          <Loader2 className="size-5 animate-spin text-pc-fg-muted" aria-hidden />
         ) : graph ? (
           <>
             {layer === 'visual' && viewSop ? (
@@ -2199,7 +2199,7 @@ export function SopEditor() {
     return (
       <div className="p-6">
         <Card>
-          <Loader2 className="size-5 animate-spin text-pc-text-muted" aria-hidden />
+          <Loader2 className="size-5 animate-spin text-pc-fg-muted" aria-hidden />
         </Card>
       </div>
     );

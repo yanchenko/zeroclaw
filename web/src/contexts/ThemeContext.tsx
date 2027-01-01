@@ -161,28 +161,35 @@ function loadStored(): StoredTheme {
 
 // ── Provider ─────────────────────────────────────────────────────────────────
 
+// Pair the foreground with each effective accent preset, including its hover fill.
 const accents: Record<AccentColor, Record<string, string>> = {
   cyan: {
+    '--color-pc-fg-on-accent': '#0b1220',
     '--pc-accent': '#22d3ee', '--pc-accent-light': '#67e8f9',
     '--pc-accent-dim': 'rgba(34,211,238,0.3)', '--pc-accent-glow': 'rgba(34,211,238,0.1)', '--pc-accent-rgb': '34,211,238',
   },
   violet: {
+    '--color-pc-fg-on-accent': '#000000',
     '--pc-accent': '#8b5cf6', '--pc-accent-light': '#a78bfa',
     '--pc-accent-dim': 'rgba(139,92,246,0.3)', '--pc-accent-glow': 'rgba(139,92,246,0.1)', '--pc-accent-rgb': '139,92,246',
   },
   emerald: {
+    '--color-pc-fg-on-accent': '#0b1220',
     '--pc-accent': '#10b981', '--pc-accent-light': '#34d399',
     '--pc-accent-dim': 'rgba(16,185,129,0.3)', '--pc-accent-glow': 'rgba(16,185,129,0.1)', '--pc-accent-rgb': '16,185,129',
   },
   amber: {
+    '--color-pc-fg-on-accent': '#0b1220',
     '--pc-accent': '#f59e0b', '--pc-accent-light': '#fbbf24',
     '--pc-accent-dim': 'rgba(245,158,11,0.3)', '--pc-accent-glow': 'rgba(245,158,11,0.1)', '--pc-accent-rgb': '245,158,11',
   },
   rose: {
+    '--color-pc-fg-on-accent': '#0b1220',
     '--pc-accent': '#f43f5e', '--pc-accent-light': '#fb7185',
     '--pc-accent-dim': 'rgba(244,63,94,0.3)', '--pc-accent-glow': 'rgba(244,63,94,0.1)', '--pc-accent-rgb': '244,63,94',
   },
   blue: {
+    '--color-pc-fg-on-accent': '#0b1220',
     '--pc-accent': '#3b82f6', '--pc-accent-light': '#60a5fa',
     '--pc-accent-dim': 'rgba(59,130,246,0.3)', '--pc-accent-glow': 'rgba(59,130,246,0.1)', '--pc-accent-rgb': '59,130,246',
   },

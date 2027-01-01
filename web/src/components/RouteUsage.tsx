@@ -53,8 +53,8 @@ function BudgetRow({ label, spentUsd, bar, resetsAt, models }: {
   return (
     <div className="flex flex-col gap-1">
       <p className="flex justify-between gap-2">
-        <span className="text-pc-text-secondary">{label}</span>
-        <span className="text-pc-text">{spent}</span>
+        <span className="text-pc-fg-secondary">{label}</span>
+        <span className="text-pc-fg">{spent}</span>
       </p>
       {bar && (
         <div
@@ -63,13 +63,13 @@ function BudgetRow({ label, spentUsd, bar, resetsAt, models }: {
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={Math.round(bar.percent)}
-          className="h-1.5 overflow-hidden rounded-full bg-[var(--pc-hover)]"
+          className="h-1.5 overflow-hidden rounded-full bg-pc-hover"
         >
           <div className={`h-full ${BAR_TONE[bar.tone]}`} style={{ width: `${bar.percent}%` }} />
         </div>
       )}
-      {summary !== null && <p className="text-pc-text-secondary break-words">{summary}</p>}
-      <p className="text-pc-text-secondary">
+      {summary !== null && <p className="text-pc-fg-secondary break-words">{summary}</p>}
+      <p className="text-pc-fg-secondary">
         {t('agent.route_usage_resets').replace('{time}', () => reset)}
       </p>
     </div>
@@ -79,8 +79,8 @@ function BudgetRow({ label, spentUsd, bar, resetsAt, models }: {
 function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex flex-wrap justify-between gap-2 break-words">
-      <dt className="text-pc-text-secondary">{label}</dt>
-      <dd className="text-pc-text">{value}</dd>
+      <dt className="text-pc-fg-secondary">{label}</dt>
+      <dd className="text-pc-fg">{value}</dd>
     </div>
   );
 }
@@ -132,19 +132,19 @@ function LocalUsage({ state, liveUsage, showBudget }: {
 
   return (
     <div className="flex flex-col gap-2 border-t border-pc-border pt-2">
-      <h2 className="text-sm font-semibold text-pc-text">
+      <h2 className="text-sm font-semibold text-pc-fg">
         {t('agent.route_usage_conversation')}
       </h2>
       <div role="status" aria-live="polite" className="flex flex-col gap-2">
         {state.kind === 'loading' && (
-          <p className="text-pc-text-secondary">{t('agent.route_usage_loading')}</p>
+          <p className="text-pc-fg-secondary">{t('agent.route_usage_loading')}</p>
         )}
         {state.kind === 'error' && (
           <p className="text-status-error">{t('agent.route_usage_failed')}</p>
         )}
         {usage && (
           <>
-            {!recorded && <p className="text-pc-text-secondary">{t('agent.route_usage_page_only')}</p>}
+            {!recorded && <p className="text-pc-fg-secondary">{t('agent.route_usage_page_only')}</p>}
             <dl className="flex flex-col gap-0.5">
               <Stat label={t('agent.route_usage_input')} value={usage.inputTokens.toLocaleString()} />
               <Stat label={t('agent.route_usage_output')} value={usage.outputTokens.toLocaleString()} />
@@ -165,10 +165,10 @@ function LocalUsage({ state, liveUsage, showBudget }: {
             )}
           </>
         )}
-        {data && !usage && <p className="text-pc-text-secondary">{t('agent.route_usage_empty')}</p>}
+        {data && !usage && <p className="text-pc-fg-secondary">{t('agent.route_usage_empty')}</p>}
         {data && showBudget && (data.budget?.tracking ? (
           <>
-            <h3 className="font-medium text-pc-text">{t('agent.route_usage_metered_heading')}</h3>
+            <h3 className="font-medium text-pc-fg">{t('agent.route_usage_metered_heading')}</h3>
             <BudgetRow
               label={t('agent.route_usage_daily')}
               spentUsd={data.cost.daily_cost_usd}
@@ -185,7 +185,7 @@ function LocalUsage({ state, liveUsage, showBudget }: {
             />
           </>
         ) : (
-          <p className="text-pc-text-secondary">{t('agent.route_usage_tracking_off')}</p>
+          <p className="text-pc-fg-secondary">{t('agent.route_usage_tracking_off')}</p>
         ))}
         {Number.isInteger(rejected) && rejected > 0 && (
           <p className="text-status-warning">
@@ -193,7 +193,7 @@ function LocalUsage({ state, liveUsage, showBudget }: {
           </p>
         )}
       </div>
-      <p className="text-pc-text-secondary">{t('agent.route_usage_disclaimer')}</p>
+      <p className="text-pc-fg-secondary">{t('agent.route_usage_disclaimer')}</p>
     </div>
   );
 }
@@ -313,7 +313,7 @@ export default function RouteUsage({
         }}
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
-        className="flex max-w-full items-center gap-1.5 px-2 h-7 rounded-md text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary transition-colors hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+        className="flex max-w-full items-center gap-1.5 px-2 h-7 rounded-md text-xs font-medium border border-pc-border bg-pc-elevated text-pc-fg-secondary transition-colors hover:text-pc-fg hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus"
       >
         <Gauge className="size-3 shrink-0" aria-hidden="true" />
         <span className="truncate">{t('agent.route_usage')}</span>
@@ -323,14 +323,14 @@ export default function RouteUsage({
         <section
           id={panelId}
           aria-label={title}
-          className="absolute start-0 @xl/chat-header:start-auto @xl/chat-header:end-0 mt-1.5 z-50 w-80 max-w-[100cqw] max-h-[min(68dvh,33rem)] overflow-y-auto rounded-md border border-pc-border bg-pc-elevated p-3 text-xs shadow-[var(--pc-shadow-md)] flex flex-col gap-2"
+          className="absolute start-0 @xl/chat-header:start-auto @xl/chat-header:end-0 mt-1.5 z-50 w-80 max-w-[100cqw] max-h-[min(68dvh,33rem)] overflow-y-auto rounded-md border border-pc-border bg-pc-elevated p-3 text-xs shadow-pc-md flex flex-col gap-2"
         >
           <div className="flex items-center justify-between gap-2">
-            <p className="min-w-0 [overflow-wrap:anywhere] text-pc-text">
+            <p className="min-w-0 [overflow-wrap:anywhere] text-pc-fg">
               {t('agent.route_usage_primary')
                 .replace('{route}', () => route.primaryLabel || t('agent.route_usage_unknown'))}
               {route.promptRouted && (
-                <span className="ms-1.5 inline-block rounded border border-pc-border px-1 text-pc-text-secondary">
+                <span className="ms-1.5 inline-block rounded border border-pc-border px-1 text-pc-fg-secondary">
                   {t('agent.route_usage_prompt_routed')}
                 </span>
               )}
@@ -352,7 +352,7 @@ export default function RouteUsage({
             </Button>
           </div>
           {(route.isFallback || route.promptRouted) && route.servingLabel && (
-            <p className={`[overflow-wrap:anywhere] rounded border border-pc-border px-2 py-1 ${route.isFallback ? 'text-status-warning' : 'text-pc-text-secondary'}`}>
+            <p className={`[overflow-wrap:anywhere] rounded border border-pc-border px-2 py-1 ${route.isFallback ? 'text-status-warning' : 'text-pc-fg-secondary'}`}>
               {t('agent.route_usage_served_by').replace('{route}', () => route.servingLabel ?? '')}
             </p>
           )}
@@ -363,7 +363,7 @@ export default function RouteUsage({
           )}
           {showCodex && <CodexUsage state={quota} busy={busy} />}
           {awaitingRoute ? (
-            <p role="status" className="text-pc-text-secondary">{t('agent.route_usage_loading')}</p>
+            <p role="status" className="text-pc-fg-secondary">{t('agent.route_usage_loading')}</p>
           ) : (
             <LocalUsage
               state={local.state}

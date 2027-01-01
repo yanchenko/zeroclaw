@@ -45,6 +45,12 @@ component-specific size, spacing, layout, and accessibility local. Extract
 genuinely repeated styles into a shared utility, and reserve inline styles for
 dynamic values.
 
+Name color tokens by their semantic role, not the literal color or CSS
+property. Use the existing `@theme` aliases: for example, `pc-fg-muted`
+describes a subdued foreground, while the utility prefix chooses the CSS
+property (`text-pc-fg-muted` or `bg-pc-fg-muted`). Keep the underlying
+`--pc-*` theme variables stable and avoid parallel aliases.
+
 Run `npm run check:styles` from `web/` after changing styles. CI checks
 CSS variable references in declarations and common literal style values, plus
 named design-token utilities, against the compiled stylesheet. Optional

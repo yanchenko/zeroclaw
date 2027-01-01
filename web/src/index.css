@@ -15,20 +15,31 @@
   --color-pc-code: var(--pc-bg-code);
   --color-pc-border: var(--pc-border);
   --color-pc-border-strong: var(--pc-border-strong);
-  --color-pc-text: var(--pc-text-primary);
-  --color-pc-text-secondary: var(--pc-text-secondary);
-  --color-pc-text-muted: var(--pc-text-muted);
-  --color-pc-text-faint: var(--pc-text-faint);
+  --color-pc-fg: var(--pc-text-primary);
+  --color-pc-fg-secondary: var(--pc-text-secondary);
+  --color-pc-fg-muted: var(--pc-text-muted);
+  --color-pc-fg-faint: var(--pc-text-faint);
   --color-pc-accent: var(--pc-accent);
   --color-pc-accent-light: var(--pc-accent-light);
   --color-pc-accent-dim: var(--pc-accent-dim);
   --color-pc-accent-glow: var(--pc-accent-glow);
+
+  /* Fixed foreground on accent fills */
+  --color-pc-fg-on-accent: #0b1220;
 
   /* Status colors (fixed across themes) */
   --color-status-success: #00e68a;
   --color-status-warning: #ffaa00;
   --color-status-error: #ff4466;
   --color-status-info: #0080ff;
+}
+
+/* Keep runtime interaction and elevation references in the generated utilities. */
+@theme inline {
+  --color-pc-focus: var(--pc-focus);
+  --color-pc-hover: var(--pc-hover);
+  --shadow-pc-sm: var(--pc-shadow-sm);
+  --shadow-pc-md: var(--pc-shadow-md);
 }
 
 :root {
@@ -315,7 +326,7 @@ code, kbd, pre {
 }
 
 @utility form-label {
-  @apply text-[11px] font-medium uppercase tracking-wider text-pc-text-faint;
+  @apply text-[11px] font-medium uppercase tracking-wider text-pc-fg-faint;
 }
 
 /* Card */

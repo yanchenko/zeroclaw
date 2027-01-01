@@ -78,10 +78,10 @@ export function AccountMenu({
           }}
         >
           <div className="mb-3">
-            <div className="text-sm font-semibold truncate text-pc-text">
+            <div className="text-sm font-semibold truncate text-pc-fg">
               {name}
             </div>
-            <div className="mt-0.5 text-pc-text-muted">
+            <div className="mt-0.5 text-pc-fg-muted">
               {t('auth.account.signed_in_with').replace('{provider}', provider)}
               {session.admin && <> · {t('auth.account.admin')}</>}
             </div>
@@ -95,7 +95,7 @@ export function AccountMenu({
             <LogOut className="size-[18px] shrink-0" />
             {t('auth.sign_out')}
           </Button>
-          <p className="mt-2 leading-relaxed text-pc-text-muted">
+          <p className="mt-2 leading-relaxed text-pc-fg-muted">
             {t('auth.account.sign_out_note').replace('{provider}', provider)}
           </p>
           {error && (

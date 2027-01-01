@@ -39,7 +39,7 @@ const OUTCOME_OPTIONS = ['', 'success', 'failure', 'unknown'];
 // inputs/selects calm and consistent without repeating the long class list.
 const CONTROL_CLASS =
   'px-2 py-1 text-xs rounded-md border border-pc-border ' +
-  'bg-pc-input text-pc-text placeholder:text-pc-text-faint ' +
+  'bg-pc-input text-pc-fg placeholder:text-pc-fg-faint ' +
   'focus-visible:outline-none focus-visible:border-pc-accent ' +
   'focus-visible:ring-1 focus-visible:ring-pc-accent';
 
@@ -87,8 +87,8 @@ function severityClasses(severityNumber: number): { text: string; chip: string }
     };
   }
   return {
-    text: 'text-pc-text-muted',
-    chip: 'text-pc-text-muted border-pc-border bg-pc-elevated',
+    text: 'text-pc-fg-muted',
+    chip: 'text-pc-fg-muted border-pc-border bg-pc-elevated',
   };
 }
 
@@ -505,7 +505,7 @@ export default function Logs() {
           placeholder="event.action"
           className={`${CONTROL_CLASS} w-[160px]`}
         />
-        <label className="flex items-center gap-1.5 text-[11px] cursor-pointer text-pc-text-muted">
+        <label className="flex items-center gap-1.5 text-[11px] cursor-pointer text-pc-fg-muted">
           <input
             type="checkbox"
             checked={filter.hideInternal}
@@ -516,7 +516,7 @@ export default function Logs() {
           />
           {t('logs.hide_internal')}
         </label>
-        <label className="flex items-center gap-1.5 text-[11px] cursor-pointer text-pc-text-muted">
+        <label className="flex items-center gap-1.5 text-[11px] cursor-pointer text-pc-fg-muted">
           <input
             type="checkbox"
             checked={filter.sinceDaemonStart}
@@ -530,7 +530,7 @@ export default function Logs() {
         <button
           type="button"
           onClick={() => setFiltersOpen((value) => !value)}
-          className="flex items-center gap-1 text-[11px] px-2 py-1 rounded-md border border-pc-border bg-pc-surface text-pc-text-muted transition-colors hover:bg-pc-elevated/60 hover:text-pc-text"
+          className="flex items-center gap-1 text-[11px] px-2 py-1 rounded-md border border-pc-border bg-pc-surface text-pc-fg-muted transition-colors hover:bg-pc-elevated/60 hover:text-pc-fg"
         >
           {filtersOpen ? (
             <ChevronUp className="size-3" />
@@ -546,19 +546,19 @@ export default function Logs() {
           {activeFieldKeys.map((key) => (
             <span
               key={key}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-pc-border bg-pc-base text-[10px] font-mono text-pc-text"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-pc-border bg-pc-base text-[10px] font-mono text-pc-fg"
             >
-              <span className="text-pc-text-faint">{key}=</span>
+              <span className="text-pc-fg-faint">{key}=</span>
               <input
                 type="text"
                 value={filter.fieldEq[key] ?? ''}
                 onChange={(event) => setFieldEq(key, event.target.value)}
-                className="bg-transparent outline-none w-[100px] text-[10px] font-mono text-pc-text"
+                className="bg-transparent outline-none w-[100px] text-[10px] font-mono text-pc-fg"
               />
               <button
                 type="button"
                 onClick={() => setFieldEq(key, '')}
-                className="text-pc-text-faint hover:text-pc-text transition-colors"
+                className="text-pc-fg-faint hover:text-pc-fg transition-colors"
                 aria-label={`${t('logs.remove_filter_prefix')}${key}${t('logs.remove_filter_suffix')}`}
               >
                 <X className="size-3" />
@@ -575,7 +575,7 @@ export default function Logs() {
               }}
               onBlur={() => setAddingField(false)}
               defaultValue=""
-              className="px-2 py-1 text-[10px] rounded-md border border-pc-border bg-pc-base text-pc-text"
+              className="px-2 py-1 text-[10px] rounded-md border border-pc-border bg-pc-base text-pc-fg"
             >
               <option value="" disabled>
                 {t('logs.pick_a_key')}
@@ -591,7 +591,7 @@ export default function Logs() {
               type="button"
               onClick={() => setAddingField(true)}
               disabled={inactiveAttributionKeys.length === 0}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-pc-border bg-pc-base text-[10px] text-pc-text-muted transition-colors hover:text-pc-text disabled:opacity-40 disabled:cursor-not-allowed"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-pc-border bg-pc-base text-[10px] text-pc-fg-muted transition-colors hover:text-pc-fg disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Plus className="size-3" /> {t('logs.add_filter')}
             </button>
@@ -616,8 +616,8 @@ export default function Logs() {
 
       <div className="flex-1 overflow-y-auto p-4 space-y-1 min-h-0">
         {events.length === 0 && !loading ? (
-          <div className="flex flex-col items-center justify-center h-full text-pc-text-muted">
-            <Activity className="size-10 mb-3 text-pc-text-faint" />
+          <div className="flex flex-col items-center justify-center h-full text-pc-fg-muted">
+            <Activity className="size-10 mb-3 text-pc-fg-faint" />
             <p className="text-sm">{t('logs.no_events')}</p>
           </div>
         ) : (
@@ -665,12 +665,12 @@ function FilterableValue({
 }) {
   return (
     <span>
-      <span className="text-pc-text-faint">{attrKey}=</span>
+      <span className="text-pc-fg-faint">{attrKey}=</span>
       <button
         type="button"
         onClick={onClick}
         title={`${t('logs.filter_where_prefix')}${attrKey} = ${value}`}
-        className="rounded-sm px-0.5 -mx-0.5 text-pc-text-muted transition-colors hover:bg-pc-accent/10 hover:text-pc-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-pc-accent cursor-pointer"
+        className="rounded-sm px-0.5 -mx-0.5 text-pc-fg-muted transition-colors hover:bg-pc-accent/10 hover:text-pc-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-pc-accent cursor-pointer"
       >
         {value}
       </button>
@@ -696,7 +696,7 @@ function LogRow({
   return (
     <div className="rounded-md px-3 py-2 border border-pc-border bg-pc-code text-xs font-mono">
       <div className="flex items-start gap-3">
-        <span className="whitespace-nowrap mt-0.5 text-[10px] text-pc-text-faint">
+        <span className="whitespace-nowrap mt-0.5 text-[10px] text-pc-fg-faint">
           {formatTimestamp(event['@timestamp'])}
         </span>
         <span
@@ -707,7 +707,7 @@ function LogRow({
         {/* category.action — the action segment is click-to-filter, populating
             the dedicated event.action filter. Category stays plain to avoid
             implying a filter that doesn't exist as a top-level control. */}
-        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] border border-pc-border bg-pc-base text-pc-text-muted flex-shrink-0">
+        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] border border-pc-border bg-pc-base text-pc-fg-muted flex-shrink-0">
           {event.event.category}.
           <button
             type="button"
@@ -726,7 +726,7 @@ function LogRow({
           )}
           {attributionEntries.length > 0 && (
             <div
-              className={`${hasMessage ? 'mt-1' : ''} flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-pc-text-muted`}
+              className={`${hasMessage ? 'mt-1' : ''} flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-pc-fg-muted`}
             >
               {attributionEntries.map(([key, value]) => (
                 <FilterableValue
@@ -738,7 +738,7 @@ function LogRow({
               ))}
               {typeof attribution.duration_ms === 'number' && (
                 <span>
-                  <span className="text-pc-text-faint">duration_ms=</span>
+                  <span className="text-pc-fg-faint">duration_ms=</span>
                   {attribution.duration_ms}
                 </span>
               )}
@@ -746,10 +746,10 @@ function LogRow({
           )}
           {event.attributes && Object.keys(event.attributes).length > 0 && (
             <details className="mt-1">
-              <summary className="cursor-pointer text-[10px] text-pc-text-faint">
+              <summary className="cursor-pointer text-[10px] text-pc-fg-faint">
                 {t('logs.attributes')} ({Object.keys(event.attributes).length})
               </summary>
-              <pre className="mt-1 p-2 rounded text-[10px] overflow-x-auto border border-pc-border bg-pc-base text-pc-text-muted">
+              <pre className="mt-1 p-2 rounded text-[10px] overflow-x-auto border border-pc-border bg-pc-base text-pc-fg-muted">
                 {JSON.stringify(event.attributes, null, 2)}
               </pre>
             </details>
