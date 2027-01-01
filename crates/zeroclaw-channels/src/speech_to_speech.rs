@@ -1479,6 +1479,21 @@ impl Channel for SpeechToSpeechChannel {
             .is_some_and(|r| r.stage == MediaReceiptStage::Admitted))
     }
 
+    fn inbound_authority_cancellation(
+        &self,
+        message: &ChannelMessage,
+    ) -> Option<CancellationToken> {
+        let mut active = self.session();
+        let receipt = current_media_receipt(&mut active, message)?;
+        if receipt.stage != MediaReceiptStage::Admitted {
+            return None;
+        }
+        // This receipt and stop token belong to the same locked generation.
+        // A child preserves the direction of cancellation: /stop must not
+        // cancel another media owner by cancelling its agent turn token.
+        Some(active.as_ref()?.media_stop.as_ref()?.child_token())
+    }
+
     async fn inbound_runtime_bound(
         &self,
         message: &ChannelMessage,

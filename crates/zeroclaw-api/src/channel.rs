@@ -1147,6 +1147,17 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     async fn inbound_authority_current(&self, _message: &ChannelMessage) -> anyhow::Result<bool> {
         Ok(false)
     }
+    /// Exact admitted ingress lifetime, if the transport owns a cancellable
+    /// session. Return a child of that authority so cancelling a turn never
+    /// cancels its owning session. Strict speech ingress requires this token;
+    /// existing channels keep their ordinary runtime cancellation.
+    fn inbound_authority_cancellation(
+        &self,
+        _message: &ChannelMessage,
+    ) -> Option<CancellationToken> {
+        None
+    }
+
     /// Records only that shared processing returned, not action or delivery success.
     async fn inbound_returned(&self, _message: &ChannelMessage) -> anyhow::Result<()> {
         Ok(())

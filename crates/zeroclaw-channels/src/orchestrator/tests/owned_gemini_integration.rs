@@ -72,6 +72,12 @@ impl Channel for RevokingVoiceAdmission {
     async fn inbound_authority_current(&self, message: &ChannelMessage) -> anyhow::Result<bool> {
         self.0.inbound_authority_current(message).await
     }
+    fn inbound_authority_cancellation(
+        &self,
+        message: &ChannelMessage,
+    ) -> Option<CancellationToken> {
+        self.0.inbound_authority_cancellation(message)
+    }
     async fn inbound_runtime_bound(
         &self,
         message: &ChannelMessage,
@@ -148,7 +154,13 @@ async fn assert_strict_voice_route_refused(case: RefusedVoiceRoute) {
         )
     } else {
         // A registered adapter is not an explicit owner route.
-        AgentRouter::single(ctx)
+        AgentRouter::multi(
+            HashMap::from([("fixture-owner".into(), ctx)]),
+            HashMap::new(),
+            None,
+            None,
+            None,
+        )
     };
 
     let (from_call, mut pending) = mpsc::channel(1);
@@ -293,7 +305,17 @@ async fn ordinary_hook_cannot_invent_an_unregistered_speech_envelope() {
         drop(tx);
         tokio::time::timeout(
             Duration::from_secs(5),
-            run_message_dispatch_loop(rx, AgentRouter::single(ctx), 1),
+            run_message_dispatch_loop(
+                rx,
+                AgentRouter::multi(
+                    HashMap::from([("test-agent".into(), ctx)]),
+                    HashMap::from([("webhook".into(), "test-agent".into())]),
+                    None,
+                    None,
+                    None,
+                ),
+                1,
+            ),
         )
         .await
         .unwrap();
@@ -367,4 +389,180 @@ async fn owned_gemini_media_dispatcher_relays_exact_agent_result() {
         assert_eq!(calls.len(), 1);
         assert!(format!("{:?}", calls[0]).contains("owner-media-fact-841"));
     }).await.unwrap();
+}
+
+/// The first delegated text turn is parked before it can offer a tool. A
+/// second call must still use the same registered dispatcher after it ends.
+#[derive(Default)]
+struct RevokedConsultProvider {
+    calls: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    dropped: tokio::sync::Notify,
+}
+
+struct ParkedConsult<'a>(&'a tokio::sync::Notify);
+
+impl Drop for ParkedConsult<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for RevokedConsultProvider {
+    async fn chat_with_system(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+        _: Option<f64>,
+    ) -> anyhow::Result<String> {
+        Ok("REPLY".into())
+    }
+
+    async fn chat_with_history(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        if let Some(verdict) =
+            answer_reply_intent_precheck(self, messages, model, temperature).await
+        {
+            return verdict;
+        }
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _parked = ParkedConsult(&self.dropped);
+            self.entered.notify_one();
+            self.release.notified().await;
+            return Ok(tool_call_payload());
+        }
+        Ok("replacement-call-result".into())
+    }
+}
+
+impl zeroclaw_api::attribution::Attributable for RevokedConsultProvider {
+    fn role(&self) -> zeroclaw_api::attribution::Role {
+        zeroclaw_api::attribution::Role::Provider(zeroclaw_api::attribution::ProviderKind::Model(
+            zeroclaw_api::attribution::ModelProviderKind::Custom,
+        ))
+    }
+
+    fn alias(&self) -> &str {
+        "RevokedConsultProvider"
+    }
+}
+
+#[tokio::test]
+async fn owned_gemini_hangup_cancels_bound_consult_and_next_call_works() {
+    use crate::speech_to_speech::build_broker_setup;
+    use zeroclaw_gemini_live::session::{ClientConfig, Session};
+    use zeroclaw_gemini_live::transport::FakeTransport;
+    use zeroclaw_gemini_live::types::Model;
+
+    fn connector_config() -> ClientConfig {
+        ClientConfig {
+            model: Model::NativeAudio,
+            api_key: String::new(),
+            proxy: None,
+            setup: build_broker_setup(&Default::default(), "test broker"),
+            max_reconnect_attempts: Some(0),
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let call =
+            Arc::new(SpeechToSpeechChannel::new_owned("gemini-media", "fixture-owner").unwrap());
+        let provider = Arc::new(RevokedConsultProvider::default());
+        let executions = Arc::new(AtomicUsize::new(0));
+        let channel: Arc<dyn Channel> = call.clone();
+        let mut ctx = test_runtime_ctx_with_observer_and_tools(
+            channel.clone(),
+            provider.clone(),
+            Default::default(),
+            Default::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(RecoveryCountingTool(executions.clone()))],
+        );
+        let inner = Arc::get_mut(&mut ctx).unwrap();
+        inner.agent_alias = Arc::new("fixture-owner".into());
+        inner.channels_by_name =
+            Arc::new(HashMap::from([("speech_to_speech.gemini-media".into(), channel)]));
+        let router = AgentRouter::multi(
+            HashMap::from([("fixture-owner".into(), ctx)]),
+            HashMap::from([("speech_to_speech.gemini-media".into(), "fixture-owner".into())]),
+            None,
+            None,
+            None,
+        );
+        let (tx, rx) = mpsc::channel(2);
+        let dispatcher = ::zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx, router, 1));
+        let listener = {
+            let call = call.clone();
+            ::zeroclaw_spawn::spawn!(async move { call.listen(tx).await })
+        };
+        while !call.registered_media_ready() {
+            tokio::task::yield_now().await;
+        }
+
+        let owner = CancellationToken::new();
+        let (endpoint, media) = admitted_call_media("gemini-media", &owner).unwrap();
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"first-call","args":{"prompt":"perform the operation"}}]}}"#.to_vec());
+        let first_sent = fake.sent.clone();
+        let driver = {
+            let call = call.clone();
+            ::zeroclaw_spawn::spawn!(async move {
+                call.run_registered_media_session(media, || {
+                    Session::connect_once_with_transport(connector_config(), fake)
+                })
+                .await
+            })
+        };
+        // The registered agent has bound the receipt and started the actual
+        // provider await. Cancel through the media owner's real hangup token.
+        provider.entered.notified().await;
+        owner.cancel();
+        provider.dropped.notified().await;
+        driver.await.unwrap().unwrap();
+        assert!(endpoint.is_closed());
+        // No late tool response is possible once the original provider
+        // future is dropped; releasing its gate cannot resurrect the turn.
+        provider.release.notify_one();
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+        assert!(!first_sent.lock().unwrap().iter().any(|frame| frame.contains("replacement-call-result")));
+
+        let next_owner = CancellationToken::new();
+        let (next_endpoint, next_media) = admitted_call_media("gemini-media", &next_owner).unwrap();
+        let mut next_fake = FakeTransport::new(true);
+        next_fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        next_fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"next-call","args":{"prompt":"new call"}}]}}"#.to_vec());
+        let next_sent = next_fake.sent.clone();
+        let next_driver = {
+            let call = call.clone();
+            ::zeroclaw_spawn::spawn!(async move {
+                call.run_registered_media_session(next_media, || {
+                    Session::connect_once_with_transport(connector_config(), next_fake)
+                })
+                .await
+            })
+        };
+        while !next_sent.lock().unwrap().iter().any(|frame| frame.contains("replacement-call-result")) {
+            tokio::task::yield_now().await;
+        }
+        next_owner.cancel();
+        next_driver.await.unwrap().unwrap();
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+        dispatcher.await.unwrap();
+        assert!(next_endpoint.is_closed());
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    })
+    .await
+    .unwrap();
 }

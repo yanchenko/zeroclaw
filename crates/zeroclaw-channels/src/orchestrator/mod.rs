@@ -1650,7 +1650,25 @@ async fn route_inbound_slot(
             receipt.control_returned("authority_revoked").await;
             return;
         }
-        run_inbound_message_hook(&ctx, turn.msg).await
+        if let Some(registration) = &turn.registration
+            && turn
+                .ingress_receipt
+                .as_ref()
+                .is_some_and(IngressReceipt::strict_speech)
+        {
+            tokio::select! {
+                biased;
+                _ = registration.cancellation.cancelled() => {
+                    if let Some(receipt) = &turn.ingress_receipt {
+                        receipt.control_returned("authority_revoked").await;
+                    }
+                    return;
+                }
+                hooked = run_inbound_message_hook(&ctx, turn.msg) => hooked,
+            }
+        } else {
+            run_inbound_message_hook(&ctx, turn.msg).await
+        }
     };
     let Some(hooked) = hooked else {
         if let Some(receipt) = &turn.ingress_receipt {
@@ -13841,6 +13859,7 @@ async fn register_inbound_turn(
     in_flight: &Arc<Mutex<HashMap<String, Vec<InFlightSenderTaskState>>>>,
     task_sequence: &Arc<AtomicU64>,
     generation_cancel: &CancellationToken,
+    authority_cancellation: Option<CancellationToken>,
 ) -> Option<TurnRegistration> {
     if msg.channel == "cli" || msg.passive_context {
         return None;
@@ -13854,7 +13873,30 @@ async fn register_inbound_turn(
     // keys a different history.
     let debounce_key =
         message_debounce_key(runtime_conversation_history_key(ctx.as_ref(), msg), msg);
-    let cancellation = generation_cancel.child_token();
+    // Owned calls use a child of the exact media authority, so hangup
+    // synchronously cancels the same token the normal agent loop observes.
+    // Preserve dispatcher shutdown as a second cancellation source. The
+    // one bounded relay belongs to this registration and is aborted on drop.
+    let (cancellation, generation_bridge) = match authority_cancellation {
+        Some(cancellation) => {
+            if generation_cancel.is_cancelled() {
+                cancellation.cancel();
+            }
+            let bridge = {
+                let generation = generation_cancel.clone();
+                let cancellation = cancellation.clone();
+                ::zeroclaw_spawn::spawn!(async move {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => {}
+                        _ = generation.cancelled() => cancellation.cancel(),
+                    }
+                })
+            };
+            (cancellation, Some(bridge))
+        }
+        None => (generation_cancel.child_token(), None),
+    };
     let completion = Arc::new(InFlightTaskCompletion::new());
     let task_id = task_sequence.fetch_add(1, Ordering::Relaxed);
 
@@ -13916,6 +13958,7 @@ async fn register_inbound_turn(
         scope_key,
         task_id,
         cancellation,
+        generation_bridge,
         completion,
         superseded: previous,
         in_flight: Arc::clone(in_flight),
@@ -13928,6 +13971,7 @@ struct TurnRegistration {
     scope_key: String,
     task_id: u64,
     cancellation: CancellationToken,
+    generation_bridge: Option<tokio::task::JoinHandle<()>>,
     completion: Arc<InFlightTaskCompletion>,
     /// The in-flight turn this one interrupted, if `interrupt_on_new_message`
     /// is enabled for the channel. Awaited before this turn starts, together
@@ -13940,6 +13984,9 @@ struct TurnRegistration {
 
 impl Drop for TurnRegistration {
     fn drop(&mut self) {
+        if let Some(bridge) = self.generation_bridge.take() {
+            bridge.abort();
+        }
         {
             let mut active = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(states) = active.get_mut(&self.scope_key) {
@@ -14787,6 +14834,20 @@ async fn run_message_dispatch_loop_until_cancelled(
         let strict_voice = ingress_receipt
             .as_ref()
             .is_some_and(IngressReceipt::strict_speech);
+        let authority_cancellation = if let Some(receipt) = &ingress_receipt
+            && strict_voice
+        {
+            let Some(token) = receipt
+                .channel
+                .inbound_authority_cancellation(&receipt.message)
+            else {
+                receipt.control_returned("authority_revoked").await;
+                continue;
+            };
+            Some(token)
+        } else {
+            None
+        };
         // Gate answers (button-click markers / `approve <ref>` text replies)
         // resolve a PARKED run and must never start one, so they are consumed
         // BEFORE agent ownership lookup. A configured approval route may be
@@ -15119,6 +15180,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                         &in_flight_by_sender,
                         &task_sequence,
                         &cancel,
+                        authority_cancellation,
                     )
                     .await;
                     // This turn owns the bucket it just opened: the reserved
@@ -15190,8 +15252,15 @@ async fn run_message_dispatch_loop_until_cancelled(
 
         // Hook execution and final routing are detached and globally bounded,
         // so the loop remains free to receive `/stop` and interruptions.
-        let registration =
-            register_inbound_turn(&ctx, &msg, &in_flight_by_sender, &task_sequence, &cancel).await;
+        let registration = register_inbound_turn(
+            &ctx,
+            &msg,
+            &in_flight_by_sender,
+            &task_sequence,
+            &cancel,
+            authority_cancellation,
+        )
+        .await;
         // Registering with interruption enabled cancels the turn this one
         // supersedes. A message that bypasses debounce (a runtime command such
         // as `/new`, or a channel with no window) can supersede a turn that is
@@ -27566,40 +27635,6 @@ temperature = 0.3
     }
 
     #[cfg(feature = "channel-speech-to-speech")]
-    #[tokio::test]
-    async fn speech_route_missing_speech_alias_never_reaches_legacy_single_agent() {
-        let gemini: Arc<dyn Channel> = Arc::new(
-            crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
-        );
-        let provider = Arc::new(ContentRecordingProvider {
-            seen: std::sync::Mutex::new(Vec::new()),
-        });
-        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
-            gemini.clone(),
-            provider.clone(),
-            Config::default(),
-            zeroclaw_config::schema::AliasedAgentConfig::default(),
-            "test-provider",
-            None,
-        );
-        Arc::get_mut(&mut ctx).unwrap().channels_by_name = Arc::new(HashMap::from([
-            ("speech_to_speech".into(), gemini.clone()),
-            ("speech_to_speech.gemini".into(), gemini),
-        ]));
-        let (tx, rx) = tokio::sync::mpsc::channel(2);
-        let mut message = channel_message("speech_to_speech", Some("gpt-disabled"));
-        message.explicitly_addressed = true;
-        message.content = "consult for an unregistered voice alias".into();
-        tx.send(message).await.unwrap();
-        drop(tx);
-        run_message_dispatch_loop(rx, AgentRouter::single(ctx), 1).await;
-        assert!(
-            provider.seen.lock().unwrap().is_empty(),
-            "unregistered voice alias reached the model"
-        );
-    }
-
-    #[cfg(feature = "channel-speech-to-speech")]
     #[test]
     fn speech_route_dot_qualified_channel_is_not_an_envelope() {
         let gemini: Arc<dyn Channel> = Arc::new(
@@ -27620,7 +27655,7 @@ temperature = 0.3
 
     #[cfg(feature = "channel-speech-to-speech")]
     #[tokio::test]
-    async fn speech_route_dot_qualified_channel_never_reaches_legacy_single_agent() {
+    async fn speech_route_malformed_envelopes_do_not_dispatch_to_configured_owner() {
         let gemini: Arc<dyn Channel> = Arc::new(
             crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
         );
@@ -27635,21 +27670,42 @@ temperature = 0.3
             "test-provider",
             None,
         );
-        Arc::get_mut(&mut ctx).unwrap().channels_by_name = Arc::new(HashMap::from([
+        let inner = Arc::get_mut(&mut ctx).unwrap();
+        inner.agent_alias = Arc::new("voice-owner".into());
+        inner.channels_by_name = Arc::new(HashMap::from([
             ("speech_to_speech".into(), gemini.clone()),
             ("speech_to_speech.gemini".into(), gemini),
         ]));
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let mut message = channel_message("speech_to_speech.gemini", None);
-        message.explicitly_addressed = true;
-        message.content = "consult with a composite channel name".into();
-        tx.send(message).await.unwrap();
-        drop(tx);
-        run_message_dispatch_loop(rx, AgentRouter::single(ctx), 1).await;
-        assert!(
-            provider.seen.lock().unwrap().is_empty(),
-            "composite voice channel reached the model"
+        let router = AgentRouter::multi(
+            HashMap::from([("voice-owner".into(), ctx)]),
+            HashMap::from([("speech_to_speech.gemini".into(), "voice-owner".into())]),
+            None,
+            None,
+            None,
         );
+        // Adversarial envelopes are deliberately constructed here; the normal
+        // broker always emits an exact alias. Use the production multi-router.
+        let (tx, rx) = tokio::sync::mpsc::channel(3);
+        for (channel, alias, content) in [
+            (
+                "speech_to_speech",
+                Some("gpt-disabled"),
+                "malformed-missing",
+            ),
+            ("speech_to_speech.gemini", None, "malformed-qualified"),
+            ("speech_to_speech", Some("gemini"), "valid-voice-consult"),
+        ] {
+            let mut message = channel_message(channel, alias);
+            message.id = content.into();
+            message.explicitly_addressed = true;
+            message.content = content.into();
+            tx.send(message).await.unwrap();
+        }
+        drop(tx);
+        run_message_dispatch_loop(rx, router, 1).await;
+        let seen = provider.seen.lock().unwrap();
+        assert!(seen.iter().any(|text| text.contains("valid-voice-consult")));
+        assert!(!seen.iter().any(|text| text.contains("malformed-")));
     }
 
     #[test]
@@ -33198,6 +33254,7 @@ api_key = "anthropic-key"
                 scope_key: "fixture".into(),
                 task_id: 1,
                 cancellation,
+                generation_bridge: None,
                 completion: completion.clone(),
                 superseded: None,
                 in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -52237,6 +52294,7 @@ api_key = "other-key"
             scope_key: "scope".into(),
             task_id: 1,
             cancellation,
+            generation_bridge: None,
             completion: Arc::clone(&completion),
             superseded: None,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -57115,6 +57173,7 @@ api_key = "other-key"
             scope_key,
             task_id: 1,
             cancellation: worker_token.clone(),
+            generation_bridge: None,
             completion: Arc::new(InFlightTaskCompletion::new()),
             superseded: Some(InFlightSenderTaskState {
                 task_id: 0,
