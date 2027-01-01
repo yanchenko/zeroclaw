@@ -13377,10 +13377,21 @@ impl RpcDispatcher {
         })
     }
 
+    fn config_map_key_type_available(&self, path: &str) -> bool {
+        path.strip_prefix("providers.speech_to_speech.")
+            .is_none_or(|mode| self.ctx.compiled_speech_provider_modes.contains(&mode))
+    }
+
     async fn handle_config_map_key_create(&self, params: &Value) -> RpcResult {
         let req: ConfigMapKeyCreateParams = parse_params(params)?;
         let key_path = format!("{}.{}", req.path, req.key);
         self.selector_config_write(Method::ConfigMapKeyCreate, &key_path)?;
+        if !self.config_map_key_type_available(&req.path) {
+            return Err(rpc_err(
+                INVALID_PARAMS,
+                "speech-to-speech provider mode is not compiled into this binary",
+            ));
+        }
         let _agent_config_reservation = (req.path == "agents")
             .then(|| self.ctx.agent_lifecycle.reserve_config_mutation(&req.key))
             .transpose()
@@ -13940,6 +13951,7 @@ impl RpcDispatcher {
         use zeroclaw_config::schema::Config;
         let templates: Vec<ConfigTemplateEntry> = Config::map_key_sections()
             .into_iter()
+            .filter(|template| self.config_map_key_type_available(template.path))
             .map(Into::into)
             .collect();
         to_result(ConfigTemplatesResult { templates })
@@ -14580,6 +14592,9 @@ impl RpcDispatcher {
 
         // Hide cost.rates subtree.
         roots.retain(|k| !k.starts_with("cost.rates"));
+        if self.ctx.compiled_speech_provider_modes.is_empty() {
+            roots.remove(Section::SpeechToSpeechProviders.as_str());
+        }
 
         // Sort: onboarding sections in canonical order first, rest alpha.
         let mut ordered: Vec<String> = roots.into_iter().collect();
@@ -19960,6 +19975,114 @@ mod tests {
         assert!(!ctx.config.read().users.contains_key("bob"));
         assert!(!tmp.path().join("config.toml").exists());
         assert_eq!(ctx.auth.generation(), generation);
+    }
+
+    #[tokio::test]
+    async fn speech_provider_picker_and_create_follow_daemon_compiled_modes() {
+        const SECTION: &str = "providers.speech_to_speech";
+        const PATH: &str = "providers.speech_to_speech.gemini_live";
+        let builds: [&'static [&'static str]; 2] = [&[], &["gemini_live"]];
+        for modes in builds {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = roster_config_in(&tmp, 4242);
+            config.providers.speech_to_speech.gemini_live.insert(
+                "stored".into(),
+                zeroclaw_config::providers::GeminiLiveSpeechProviderConfig {
+                    voice: Some("Kore".into()),
+                    ..Default::default()
+                },
+            );
+            config.save().await.unwrap();
+            let disk_before = std::fs::read(&config.config_path).unwrap();
+            let live_before = toml::Value::try_from(&config).unwrap();
+            let mut ctx = enforcement_ctx(config);
+            Arc::get_mut(&mut ctx).unwrap().compiled_speech_provider_modes = modes;
+            let revision_before = ctx.config.revision();
+            let (mut operator, mut rx) = local_operator(&ctx).await;
+
+            // ConfigManager's section and type lists are populated directly
+            // from these two RPC results.
+            let sections = rpc(&mut operator, &mut rx, 1, "config/sections", json!({})).await;
+            assert_eq!(
+                sections["result"]["sections"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s["key"] == SECTION),
+                !modes.is_empty()
+            );
+            let templates = rpc(&mut operator, &mut rx, 2, "config/templates", json!({})).await;
+            let templates = templates["result"]["templates"].as_array().unwrap();
+            let speech_paths: Vec<_> = templates
+                .iter()
+                .filter_map(|entry| entry["path"].as_str())
+                .filter_map(|path| path.strip_prefix("providers.speech_to_speech."))
+                .collect();
+            assert_eq!(speech_paths, modes);
+            assert!(templates.iter().any(|entry| entry["path"] == "agents"));
+
+            let created = rpc(
+                &mut operator,
+                &mut rx,
+                3,
+                "config/map-key-create",
+                json!({"path": PATH, "key": "selected"}),
+            )
+            .await;
+            if modes.is_empty() {
+                assert_eq!(created["error"]["code"], json!(INVALID_PARAMS), "{created}");
+                assert_eq!(ctx.config.revision(), revision_before);
+                assert_eq!(
+                    toml::Value::try_from(&*ctx.config.read()).unwrap(),
+                    live_before
+                );
+                assert_eq!(
+                    std::fs::read(&ctx.config.read().config_path).unwrap(),
+                    disk_before
+                );
+            } else {
+                assert_eq!(created["result"]["created"], true, "{created}");
+                assert_ne!(ctx.config.revision(), revision_before);
+                let config = ctx.config.read();
+                assert!(config.providers.speech_to_speech.gemini_live.contains_key("selected"));
+                assert_ne!(std::fs::read(&config.config_path).unwrap(), disk_before);
+            }
+
+            // Existing profiles remain accessible and removable regardless of
+            // build, including after downgrading to a binary with no voice mode.
+            let keys = rpc(
+                &mut operator,
+                &mut rx,
+                4,
+                "config/map-keys",
+                json!({"path": PATH}),
+            )
+            .await;
+            let keys = keys["result"]["keys"].as_array().unwrap();
+            assert!(keys.contains(&json!("stored")));
+            let stored = rpc(
+                &mut operator,
+                &mut rx,
+                5,
+                "config/get",
+                json!({"prop": format!("{PATH}.stored.voice")}),
+            )
+            .await;
+            assert_eq!(stored["result"]["value"], "Kore", "{stored}");
+            let deleted = rpc(
+                &mut operator,
+                &mut rx,
+                6,
+                "config/map-key-delete",
+                json!({"path": PATH, "key": "stored"}),
+            )
+            .await;
+            assert_eq!(deleted["result"]["deleted"], true, "{deleted}");
+            let config = ctx.config.read();
+            assert!(!config.providers.speech_to_speech.gemini_live.contains_key("stored"));
+            let on_disk = std::fs::read_to_string(&config.config_path).unwrap();
+            assert!(!on_disk.contains("[providers.speech_to_speech.gemini_live.stored]"));
+        }
     }
 
     #[tokio::test]
@@ -47380,6 +47503,7 @@ mod tests {
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: Some(control),
             channel_available: |_| false,
+            compiled_speech_provider_modes: &[],
             config_commit_pause: None,
             sessions,
             session_backend: None,
@@ -53702,6 +53826,7 @@ mod tests {
             agent_lifecycle: test_authority.agent_lifecycle(),
             channel_generation_control: None,
             channel_available: |_| false,
+            compiled_speech_provider_modes: &[],
             sessions: Arc::clone(&sessions),
             session_backend: None,
             gateway_sessions: None,
@@ -53759,6 +53884,7 @@ mod tests {
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
             channel_available: |_| false,
+            compiled_speech_provider_modes: &[],
             session_backend: None,
             gateway_sessions: None,
             memory: None,
@@ -53951,6 +54077,7 @@ mod tests {
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
             channel_available: |_| false,
+            compiled_speech_provider_modes: &[],
             session_backend: None,
             gateway_sessions: None,
             memory: None,
