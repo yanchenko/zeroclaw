@@ -36,6 +36,10 @@ this project, including internal Draft PRs in the fork.
   Keep fixture provenance and historical CI links in the fork review record; if
   a direct attachment cannot be uploaded, resolve that before submission rather
   than substituting a fork link.
+  For before/after comparisons, crop both screenshots identically to the smallest
+  meaningful region that shows the bug and its fix, without altering their
+  content; place them side by side in a two-column Before / After table in the
+  PR description. Keep enough surrounding context to understand the interaction.
   Describe the relevant reproducible regression behavior and actual extra
   browser/device or manual verification directly; include required visual
   evidence links and material current coverage gaps. Do not hide unresolved
