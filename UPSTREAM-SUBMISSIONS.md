@@ -23,9 +23,16 @@ this project, including internal Draft PRs in the fork.
   diff, applicable template, linked dependencies and actual CI evidence. Review
   the description independently of the implementation/review history. Reject
   mixed-task details, stale status, unsupported claims and unnecessary prose;
-  fix them before publishing. A Draft may honestly say checks are pending.
-  When current CI completes or the head changes, refresh the material testing
-  evidence without copying logs or claiming a full gate from a fast check.
+  fix them before publishing. Keep the applicable PR template and its required
+  fields. Do not duplicate routine current-head CI status or links already
+  visible in the PR Checks tab (including ordinary pending/green checks or
+  check counts). State the actual test scope and actionable verification;
+  retain distinct historical or off-PR evidence only when it matters (e.g.
+  a fork-only regression reproduction, browser/device coverage, a material
+  failure or coverage gap). Do not hide unresolved checks, infer a full gate
+  from a fast check, or remove a template-required answer. Refresh the body
+  only when its material evidence or scope changes, not merely because routine
+  current-head CI finishes.
   CI evidence and links (including the upstream submission link and retirement
   evidence) are substantive edits. A reviewer may review just the affected
   evidence when the source and remaining wording are unchanged, but must return
@@ -295,7 +302,7 @@ or CI check. No new build or CI run is needed merely to review the body.
    convention during independent review. No receipt, task identity, or
    preflight history belongs in the public description.
 5. After submission, continue the existing tracking procedure below. Use the
-   same gate for public description changes once new CI evidence arrives.
+   same gate for public description changes when material evidence changes.
 
 To test the fork-only checker itself:
 `(cd preflight && python3 -m unittest -v)`.
