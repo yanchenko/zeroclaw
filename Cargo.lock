@@ -11673,7 +11673,7 @@ dependencies = [
 [[package]]
 name = "tgcalls-native"
 version = "0.1.0"
-source = "git+https://github.com/yanchenko/tgcalls-native?rev=7df0e81382fb9939fb37fe28537a6bd4ce0e03d2#7df0e81382fb9939fb37fe28537a6bd4ce0e03d2"
+source = "git+https://github.com/yanchenko/tgcalls-native?rev=5dc8b6b76a9653e6dc5893428469ed8831e34b85#5dc8b6b76a9653e6dc5893428469ed8831e34b85"
 dependencies = [
  "tgcalls-native-sys",
 ]
@@ -11681,7 +11681,7 @@ dependencies = [
 [[package]]
 name = "tgcalls-native-sys"
 version = "0.1.0"
-source = "git+https://github.com/yanchenko/tgcalls-native?rev=7df0e81382fb9939fb37fe28537a6bd4ce0e03d2#7df0e81382fb9939fb37fe28537a6bd4ce0e03d2"
+source = "git+https://github.com/yanchenko/tgcalls-native?rev=5dc8b6b76a9653e6dc5893428469ed8831e34b85#5dc8b6b76a9653e6dc5893428469ed8831e34b85"
 
 [[package]]
 name = "thiserror"
@@ -16330,7 +16330,6 @@ dependencies = [
  "directories",
  "encoding_rs",
  "futures-util",
- "glob",
  "hex",
  "hmac 0.12.1",
  "hostname",
@@ -16349,14 +16348,11 @@ dependencies = [
  "rusqlite",
  "rustls",
  "rustls-pemfile",
- "schemars 1.2.3",
  "scopeguard",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "shellexpand",
  "strum",
- "strum_macros",
  "sysinfo",
  "tar",
  "tempfile",
@@ -16367,7 +16363,6 @@ dependencies = [
  "tokio-tungstenite 0.29.0",
  "tokio-util",
  "toml 1.1.2+spec-1.1.0",
- "toml_edit 0.25.12+spec-1.1.0",
  "urlencoding",
  "uuid",
  "webpki-roots 1.0.10",
@@ -16382,7 +16377,6 @@ dependencies = [
  "zeroclaw-infra",
  "zeroclaw-kernel",
  "zeroclaw-log",
- "zeroclaw-macros",
  "zeroclaw-memory",
  "zeroclaw-observability",
  "zeroclaw-plugins",
@@ -16392,7 +16386,7 @@ dependencies = [
  "zeroclaw-security",
  "zeroclaw-service",
  "zeroclaw-skills",
- "zeroclaw-sop-graph",
+ "zeroclaw-sop",
  "zeroclaw-spawn",
  "zeroclaw-tls",
  "zeroclaw-tool-call-parser",
@@ -16501,6 +16495,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-sop"
+version = "0.9.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "cron",
+ "glob",
+ "hex",
+ "parking_lot",
+ "rand 0.10.4",
+ "rusqlite",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shellexpand",
+ "strum",
+ "strum_macros",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
+ "toml_edit 0.25.12+spec-1.1.0",
+ "uuid",
+ "wiremock",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-i18n",
+ "zeroclaw-infra",
+ "zeroclaw-kernel",
+ "zeroclaw-log",
+ "zeroclaw-macros",
+ "zeroclaw-memory",
+ "zeroclaw-providers",
+ "zeroclaw-security",
+ "zeroclaw-sop-graph",
+ "zeroclaw-spawn",
+ "zeroclaw-tools",
+]
+
+[[package]]
 name = "zeroclaw-sop-graph"
 version = "0.9.2"
 dependencies = [
@@ -16524,7 +16560,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-telegram-account-native"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

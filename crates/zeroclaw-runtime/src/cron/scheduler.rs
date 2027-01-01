@@ -2270,9 +2270,12 @@ fn validated_delivery_owner<'a>(
             );
             anyhow::Error::msg("Telegram Account delivery requires a job owner")
         })?;
-        let profile = config.telegram_account_web_profile(alias, owner)?;
+        config.telegram_account_web_profile(alias, owner)?;
+        let enrolled_peer = config
+            .telegram_account_bound_peer(alias)?
+            .ok_or_else(|| anyhow::Error::msg("Telegram Account delivery requires its exact configured peer"))?;
         anyhow::ensure!(
-            target == profile.owner_chat_id.to_string() && job.delivery.thread_id.is_none(),
+            target == enrolled_peer.to_string() && job.delivery.thread_id.is_none(),
             "Telegram Account delivery requires the enrolled owner chat without a thread"
         );
     }
