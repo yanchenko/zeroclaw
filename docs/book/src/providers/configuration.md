@@ -2,6 +2,31 @@
 
 Every model provider lives at `[providers.models.<type>.<alias>]`. `<type>` is a canonical family slot (see the [Catalog](./catalog.md#all-slots) for every slot with its endpoint). `<alias>` is your operator-assigned instance name, pick any descriptive name (`home`, `work`, `cn`, `gpt5`, ...).
 
+## Named speech-to-speech providers
+
+Build with the optional `gemini-live-api` feature (the existing `channel-speech-to-speech` flag remains an alias). Configure Gemini Live under `providers.speech_to_speech.gemini_live.<alias>`:
+
+```toml
+[providers.speech_to_speech.gemini_live.default]
+api_key = "YOUR_GEMINI_KEY"
+model_kind = "native_audio"
+```
+
+`model`, `voice`, and `temperature` are optional. Set `model_kind = "half_cascade"`
+for half-cascade models; `language` accepts a BCP-47 locale for this mode only.
+Defaults match the standalone Gemini broker. The API key uses the existing
+config secret store.
+
+An admitted media host supplies PCM audio and the broker persona, and selects
+a profile such as `gemini_live.default` through
+`SpeechToSpeechChannel::run_registered_named_gemini`. Unknown profiles and
+missing or blank keys fail before connecting, without fallback. The direct
+owned connector rejects an applicable configured or environment proxy.
+
+Existing `channels.speech_to_speech` configuration remains supported. Gemini
+Live receives caller audio, transcripts and prompts; provider retention and
+[usage charges](../channels/voice.md#speech-to-speech-broker-gemini-live) apply.
+
 ## Minimal working example
 
 The smallest config that loads clean has four section headers: a provider entry, an agent that references it, and a risk profile the agent gates against. Configure them through the gateway, zerocode, or `zeroclaw config set`; the [config reference](../reference/config.md#providers) has the full field index.

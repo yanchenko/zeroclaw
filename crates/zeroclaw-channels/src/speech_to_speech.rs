@@ -18,11 +18,16 @@ use tokio_util::sync::CancellationToken;
 
 pub mod media;
 
+const GEMINI_PROXY_SERVICE: &str = "model_provider.gemini";
+const GEMINI_ENDPOINT: &str = "wss://generativelanguage.googleapis.com/";
+
 use zeroclaw_api::channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage};
 use zeroclaw_config::paths::{normalize_lexical, resolve_under};
-use zeroclaw_config::schema::{ModelKind, SpeechToSpeechConfig};
+use zeroclaw_config::providers::{SpeechToSpeechProviderEntry, SpeechToSpeechProviderRef};
+use zeroclaw_config::schema::{Config, ModelKind, SpeechToSpeechConfig};
 use zeroclaw_gemini_live::session::{
-    ClientTextSender, ControlOutcome, ControlReceipt, Event, Expiry, Session, SessionError,
+    ClientConfig, ClientTextSender, ControlOutcome, ControlReceipt, Event, Expiry, Session,
+    SessionError,
 };
 use zeroclaw_gemini_live::types::{FunctionDecl, Model, SetupConfig};
 
@@ -855,6 +860,113 @@ impl SpeechToSpeechChannel {
         );
         let attachment = self.attach_session(&session)?;
         self.drive_session(session, tx, None, attachment).await
+    }
+
+    /// Start one exact named Gemini Live profile on an already admitted
+    /// host-owned media pair. The host supplies the resolved broker persona
+    /// and must authorize the current profile and media owner; the profile
+    /// alone is not activation or permission. Standalone channel configuration
+    /// remains separate. This connector does not support an applicable proxy.
+    pub async fn run_registered_named_gemini(
+        &self,
+        media: media::AdmittedCallMedia,
+        config: &Config,
+        selected: &SpeechToSpeechProviderRef,
+        persona: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !zeroclaw_config::schema::websocket_requires_proxy(
+                GEMINI_PROXY_SERVICE,
+                GEMINI_ENDPOINT
+            ),
+            "named Gemini Live does not support the required proxy"
+        );
+        self.run_registered_named_gemini_with_connector(
+            media,
+            config,
+            selected,
+            persona,
+            |client| async move {
+                // Recheck the runtime/environment policy at the actual
+                // connection boundary, without passing a credential-bearing URL.
+                if zeroclaw_config::schema::websocket_requires_proxy(
+                    GEMINI_PROXY_SERVICE,
+                    GEMINI_ENDPOINT,
+                ) {
+                    return Err(SessionError::Closed);
+                }
+                Session::connect_once(client).await
+            },
+        )
+        .await
+    }
+
+    /// The named selection uses the same exact media reservation and session
+    /// driver as the real direct connector; the transport is injectable for
+    /// the registered-dispatcher integration test.
+    pub(crate) async fn run_registered_named_gemini_with_connector<C, F>(
+        &self,
+        media: media::AdmittedCallMedia,
+        config: &Config,
+        selected: &SpeechToSpeechProviderRef,
+        persona: &str,
+        connect: C,
+    ) -> Result<()>
+    where
+        C: FnOnce(ClientConfig) -> F,
+        F: Future<Output = Result<Session, SessionError>>,
+    {
+        anyhow::ensure!(
+            !(config.proxy.enabled
+                && config.proxy.has_any_proxy_url()
+                && (config.proxy.scope == zeroclaw_config::schema::ProxyScope::Environment
+                    || config.proxy.should_apply_to_service(GEMINI_PROXY_SERVICE))),
+            "named Gemini Live does not support the required proxy"
+        );
+        let Some(SpeechToSpeechProviderEntry::GeminiLive(profile)) =
+            config.providers.speech_to_speech.find(selected)
+        else {
+            anyhow::bail!("exact Gemini Live profile required");
+        };
+        let key = profile
+            .api_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+            .ok_or_else(|| anyhow::Error::msg("named Gemini Live API key required"))?;
+        anyhow::ensure!(
+            profile
+                .model
+                .as_deref()
+                .is_none_or(|model| !model.trim().is_empty())
+                && profile
+                    .voice
+                    .as_deref()
+                    .is_none_or(|voice| !voice.trim().is_empty())
+                && profile.temperature.is_none_or(f32::is_finite),
+            "invalid named Gemini Live model or voice setting"
+        );
+        let setup = build_broker_setup(
+            &SpeechToSpeechConfig {
+                model_kind: profile.model_kind,
+                model: profile.model.clone().unwrap_or_default(),
+                voice: profile.voice.clone(),
+                language: profile.language.clone(),
+                temperature: profile.temperature,
+                ..Default::default()
+            },
+            persona,
+        );
+        let client = ClientConfig {
+            model: setup.model,
+            api_key: key.to_owned(),
+            proxy: None,
+            setup,
+            max_reconnect_attempts: Some(0),
+        };
+        // The external call may only begin after the registered-media
+        // reserve checks owner/generation, with no other route or provider.
+        self.run_registered_media_session(media, move || connect(client))
+            .await
     }
 
     /// Drive one already admitted call through the exact supervised broker

@@ -510,7 +510,8 @@ channel-webhook = ["zeroclaw-channels/channel-webhook"]
 channel-acp-server = ["zeroclaw-channels/channel-acp-server", "zeroclaw-gateway?/channel-acp-server"]
 channel-whatsapp-cloud = ["zeroclaw-channels/channel-whatsapp-cloud", "zeroclaw-gateway?/channel-whatsapp-cloud"]
 channel-voice-call = ["zeroclaw-channels/channel-voice-call"]
-channel-speech-to-speech = ["zeroclaw-channels/channel-speech-to-speech"]
+channel-speech-to-speech = ["gemini-live-api"]
+gemini-live-api = ["zeroclaw-channels/gemini-live-api", "zeroclaw-gateway?/gemini-live-api"]
 channel-line = ["zeroclaw-channels/channel-line"]
 # Feishu uses the same channel implementation as Lark; `use_feishu = true`
 # selects Feishu endpoints at runtime.
