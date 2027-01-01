@@ -281,18 +281,18 @@ fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
 /// Voice grant. Its protected scope is only changed after fresh confirmation.
 fn saved_repair_record(
     plan: &SetupPlan,
-    form: &BeginEnrollment,
+    operator: &str,
     existing: AccountEnrollment,
 ) -> Result<VaultRecord> {
     let state = private_dir(&plan.state, false)?;
-    let vault = Vault::open(&plan.config_dir, &state, &form.alias)?;
+    let vault = Vault::open(&plan.config_dir, &state, &plan.preview.alias)?;
     let old = vault.read()?;
     ensure!(
         old.scope.enrollment() == existing
-            && old.scope.alias == form.alias
-            && old.scope.agent == form.agent
-            && old.scope.operator == form.operator
-            && old.scope.api_id == form.api_id
+            && old.scope.alias == plan.preview.alias
+            && old.scope.agent == plan.preview.agent
+            && old.scope.operator == operator
+            && Some(old.scope.api_id) == plan.preview.existing_api_id
             && old.scope.state_directory == state
             && old.scope.native_library == plan.library
             && old.scope.native_digest == plan.digest,
@@ -347,10 +347,7 @@ fn read_pending_scope(
             && pending.voice_provider == plan.voice_provider
             && api_id.is_none_or(|expected| expected == pending.api_id)
             && pending.library_digest == plan.digest
-            && pending
-                .native_library
-                .as_ref()
-                .is_none_or(|path| path == &plan.library)
+            && pending.native_library == plan.library
             && (api_hash.is_empty() || api_hash == pending.api_hash),
         "Telegram pending setup scope mismatch"
     );
@@ -400,7 +397,7 @@ fn prepare_pending(
         generation,
         library_digest: plan.digest,
         authenticated_self_id: None,
-        native_library: Some(plan.library.clone()),
+        native_library: plan.library.clone(),
         api_hash: api_hash.into(),
         database_key: new_database_key()?.to_vec(),
     };
@@ -431,7 +428,6 @@ fn record_authenticated_self(
         "Telegram authenticated pending account changed"
     );
     pending.authenticated_self_id = Some(self_id);
-    pending.native_library = Some(plan.library.clone());
     let state = private_dir(&plan.state, false)?;
     Vault::open(&plan.config_dir, &state, &plan.preview.alias)?.write_pending(&pending)
 }
@@ -472,17 +468,6 @@ pub struct AuthenticateEnrollment {
     pub login_method: LoginMethod,
 }
 
-/// Transient write-only form data. No Debug/Serialize implementation.
-pub struct BeginEnrollment {
-    pub alias: String,
-    pub agent: String,
-    pub operator: String,
-    pub owner_identity: String,
-    pub api_id: i32,
-    pub api_hash: Zeroizing<String>,
-    pub trusted_library_digest: String,
-    pub login_method: LoginMethod,
-}
 #[derive(Clone, Copy, Default, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginMethod {
@@ -935,66 +920,10 @@ impl WebAccountController {
         prepare_pending(&plan, &form.operator, form.api_id, &form.api_hash)?;
         Ok(())
     }
-    pub async fn begin(&self, live: &LiveConfigHandle, form: BeginEnrollment) -> Result<()> {
-        self.begin_flow(live, form, false).await
-    }
-
     pub async fn begin_authentication(
         &self,
         live: &LiveConfigHandle,
         form: AuthenticateEnrollment,
-    ) -> Result<()> {
-        let api_id = {
-            let config = live.read();
-            ensure!(
-                operator_still_allowed(&config, &form.operator),
-                "Telegram local setup operator unavailable"
-            );
-            let plan = plan(&config, &form.alias, &form.agent)?;
-            ensure!(
-                (plan.existing.is_some() && plan.preview.saved_credentials)
-                    || (plan.existing.is_none()
-                        && !plan.preview.saved_credentials
-                        && plan.existing_enabled == Some(false)),
-                "Telegram authentication requires a disabled draft or saved exact enrollment"
-            );
-            ensure!(
-                plan.preview.native_digest == form.trusted_library_digest,
-                "Telegram native trust confirmation stale"
-            );
-            if plan.existing.is_some() {
-                let record = Vault::open(&plan.config_dir, &plan.state, &form.alias)?.read()?;
-                ensure!(
-                    record.scope.operator == form.operator && record.scope.agent == form.agent,
-                    "Telegram saved enrollment scope mismatch"
-                );
-                record.scope.api_id
-            } else {
-                read_pending_scope(&plan, &form.operator, None, "")?.api_id
-            }
-        };
-        self.begin_flow(
-            live,
-            BeginEnrollment {
-                alias: form.alias,
-                agent: form.agent,
-                operator: form.operator,
-                owner_identity: String::new(),
-                api_id,
-                api_hash: Zeroizing::new(String::new()),
-                trusted_library_digest: form.trusted_library_digest,
-                login_method: form.login_method,
-            },
-            true,
-        )
-        .await
-    }
-
-    async fn begin_flow(
-        &self,
-        live: &LiveConfigHandle,
-        form: BeginEnrollment,
-        auth_only: bool,
     ) -> Result<()> {
         let mut state = self.0.lock().await;
         let (config, revision) = live.snapshot_with_revision();
@@ -1013,62 +942,44 @@ impl WebAccountController {
             "Telegram native trust confirmation stale"
         );
         ensure!(
-            form.api_id > 0
-                && ((form.api_hash.len() == 32
-                    && form.api_hash.bytes().all(|b| b.is_ascii_hexdigit()))
-                    || ((plan.preview.resumable || plan.preview.saved_credentials)
-                        && form.api_hash.is_empty())),
-            "Telegram application credentials invalid"
+            (plan.existing.is_some() && plan.preview.saved_credentials)
+                || (plan.existing.is_none()
+                    && !plan.preview.saved_credentials
+                    && plan.existing_enabled == Some(false)),
+            "Telegram authentication requires a disabled draft or saved exact enrollment"
         );
-        if !auth_only {
-            super::enrollment::PeerIdentity::parse(&form.owner_identity)?;
+        // The only source of application credentials is the protected
+        // pending or saved scope; login never accepts another secret or peer.
+        let pending = if plan.existing.is_none() {
+            Some(read_pending_scope(&plan, &form.operator, None, "")?)
         } else {
-            ensure!(
-                (plan.existing.is_some() && plan.preview.saved_credentials)
-                    || (plan.existing.is_none()
-                        && !plan.preview.saved_credentials
-                        && plan.existing_enabled == Some(false)),
-                "Telegram authentication requires a disabled draft or saved exact enrollment"
-            );
-        }
-        if let Some(expected) = plan.preview.existing_api_id {
-            ensure!(
-                expected == form.api_id,
-                "Existing Telegram API ID must be preserved"
-            );
-        }
-        // Scope checks do not mutate the vault; perform them before the
-        // expensive native verification, and never write a new pending scope
-        // or acquire native ownership unless the installation is trusted.
-        if plan.existing.is_none() && plan.state.exists() {
-            read_pending_scope(&plan, &form.operator, Some(form.api_id), &form.api_hash)?;
-        }
+            None
+        };
         ensure!(
             super::native_trust::verify_installed_trust(&plan.library)? == plan.digest,
             "Telegram installed native library changed"
         );
-        let (state_dir, key, generation, api_hash, expected_self_id) =
+        let (state_dir, key, generation, api_id, api_hash, expected_self_id) =
             if let Some(existing) = plan.existing {
-                ensure!(
-                    form.api_hash.is_empty(),
-                    "Telegram managed repair uses stored credentials"
-                );
-                let old = saved_repair_record(&plan, &form, existing)?;
+                let old = saved_repair_record(&plan, &form.operator, existing)?;
                 (
                     old.scope.state_directory.clone(),
                     Zeroizing::new(old.database_key.clone()),
                     existing.account_generation,
+                    old.scope.api_id,
                     Zeroizing::new(old.api_hash.clone()),
                     Some(existing.self_id),
                 )
             } else {
-                let pending = prepare_pending(&plan, &form.operator, form.api_id, &form.api_hash)?;
+                let pending = pending
+                    .ok_or_else(|| anyhow::Error::msg("Telegram pending credentials absent"))?;
                 let path = private_dir(&plan.state, false)?;
                 private_dir(&path.join("tdlib"), true)?;
                 (
                     path,
                     Zeroizing::new(pending.database_key.clone()),
                     pending.generation,
+                    pending.api_id,
                     Zeroizing::new(pending.api_hash.clone()),
                     pending.authenticated_self_id,
                 )
@@ -1079,7 +990,7 @@ impl WebAccountController {
         let parameters = ExistingSessionParameters::new(
             plan.library.clone(),
             state_dir.join("tdlib"),
-            form.api_id,
+            api_id,
             Zeroizing::new(api_hash.to_string()),
             Zeroizing::new(key.to_vec()),
         )?
@@ -1098,16 +1009,15 @@ impl WebAccountController {
         let task_controller = self.clone();
         let task_cancel = cancel.clone();
         let task_id = setup_id.clone();
-        let identity = form.owner_identity.clone();
         state.native_claimed = true;
         state.phase = "connecting";
         state.draft = Some(Draft {
             setup_id,
             operator: form.operator,
-            owner_identity: form.owner_identity,
+            owner_identity: String::new(),
             plan,
             config_revision: Some(revision),
-            api_id: form.api_id,
+            api_id,
             api_hash,
             database_key: key,
             cancel,
@@ -1126,8 +1036,7 @@ impl WebAccountController {
             self.clone()
                 .watch_draft(live.clone(), task_id.clone(), task_cancel.clone(), revision);
         ::zeroclaw_spawn::spawn!(watcher);
-        // This task owns the exact setup through either legacy combined login
-        // or the new authenticated-unbound phase.
+        // This task owns the exact setup through authenticated login.
         let task_live = live.clone();
         ::zeroclaw_spawn::spawn!(async move {
             // SAFETY: exact digest was confirmed and checked before native load.
@@ -1141,7 +1050,7 @@ impl WebAccountController {
                 )
             }
             .await;
-            let authenticated = {
+            {
                 let mut state = task_controller.0.lock().await;
                 let (config, revision) = task_live.snapshot_with_revision();
                 Self::recheck_draft(&mut state, &config, revision, false);
@@ -1168,17 +1077,13 @@ impl WebAccountController {
                             state.phase = "restart_required";
                             return;
                         }
-                        if auth_only {
-                            // No protected EnrollmentScope, actor or consent exists yet.
-                            let expiry = task_controller
-                                .clone()
-                                .watch_authenticated_expiry(task_id.clone(), auth.cancellation());
-                            draft.authenticated = Some(auth);
-                            state.phase = "authenticated_unbound";
-                            ::zeroclaw_spawn::spawn!(expiry);
-                            return;
-                        }
-                        auth
+                        // No actor or consent exists until separate peer proof.
+                        let expiry = task_controller
+                            .clone()
+                            .watch_authenticated_expiry(task_id.clone(), auth.cancellation());
+                        draft.authenticated = Some(auth);
+                        state.phase = "authenticated_unbound";
+                        ::zeroclaw_spawn::spawn!(expiry);
                     }
                     _ => {
                         draft.cancel.cancel();
@@ -1187,11 +1092,7 @@ impl WebAccountController {
                         return;
                     }
                 }
-            };
-            let candidate = authenticated.select(&identity).await;
-            task_controller
-                .finish_peer_discovery(&task_live, &task_id, candidate)
-                .await;
+            }
         });
         Ok(())
     }
@@ -2755,7 +2656,7 @@ mod tests {
             generation: 1,
             library_digest: plan.digest,
             authenticated_self_id: None,
-            native_library: Some(plan.library.clone()),
+            native_library: plan.library.clone(),
             api_hash: "0123456789abcdef0123456789abcdef".into(),
             database_key: vec![7; 32],
         };

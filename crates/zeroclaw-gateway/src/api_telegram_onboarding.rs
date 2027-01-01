@@ -18,8 +18,8 @@ use serde::{Deserialize, Deserializer};
 use std::net::{IpAddr, SocketAddr};
 use zeroclaw_config::schema::{Config, TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT, TelegramAccountConfig};
 use zeroclaw_telegram_account_native::{
-    AccountOwnerRequired, AuthenticateEnrollment, BeginEnrollment, ConfigureCredentials,
-    LoginMethod, MissingNativeLibrary, NativeInstallationTrustRequired, WebAccountController,
+    AccountOwnerRequired, AuthenticateEnrollment, ConfigureCredentials, LoginMethod,
+    MissingNativeLibrary, NativeInstallationTrustRequired, WebAccountController,
 };
 use zeroize::Zeroizing;
 
@@ -351,57 +351,6 @@ async fn select_access(
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Begin {
-    alias: String,
-    agent: String,
-    owner_identity: String,
-    api_id: i32,
-    #[serde(deserialize_with = "secret")]
-    api_hash: Zeroizing<String>,
-    trusted_library_digest: String,
-    #[serde(default)]
-    login_method: LoginMethod,
-}
-async fn begin(
-    State(state): State<AppState>,
-    Extension(controller): Extension<WebAccountController>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    principal: RequestPrincipal,
-    form: Result<Json<Begin>, axum::extract::rejection::JsonRejection>,
-) -> HttpResult<Response> {
-    let Json(form) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
-    // Zeroize every write-only form secret even when authorization fails.
-    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
-    if let Err(error) =
-        controller.verify_web_installation(&guard.current_config(), &form.alias, Some(&form.agent))
-    {
-        return native_preflight_error(error);
-    }
-    let result = controller
-        .begin(
-            &state.config,
-            BeginEnrollment {
-                alias: form.alias,
-                agent: form.agent,
-                operator: id,
-                owner_identity: form.owner_identity,
-                api_id: form.api_id,
-                api_hash: form.api_hash,
-                trusted_library_digest: form.trusted_library_digest,
-                login_method: form.login_method,
-            },
-        )
-        .await;
-    match result {
-        Ok(()) => {}
-        Err(error) if error.is::<AccountOwnerRequired>() => return Ok(owner_required()),
-        Err(error) => return Err(unavailable(error)),
-    }
-    Ok(no_store(StatusCode::NO_CONTENT))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Answer {
     setup_id: String,
     prompt_id: String,
@@ -606,7 +555,6 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
     Router::new()
         .route("/api/telegram-account/onboarding/status", get(status))
         .route("/api/telegram-account/onboarding/preview", post(preview))
-        .route("/api/telegram-account/onboarding/begin", post(begin))
         .route(
             "/api/telegram-account/onboarding/credentials",
             post(configure_credentials),
