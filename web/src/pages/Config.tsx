@@ -1,4 +1,5 @@
 import { TelegramAccountOnboarding } from "@/components/TelegramAccountOnboarding";
+import { TelegramAccountNativeStatus } from "@/components/TelegramAccountNativeStatus";
 import HttpCredentials from "@/components/sections/HttpCredentials";
 import PluginTlsCredentials from "../components/sections/PluginTlsCredentials";
 // Schema-driven config editor. Bare /config opens the section navigator, with
@@ -17,7 +18,7 @@ import PluginTlsCredentials from "../components/sections/PluginTlsCredentials";
 // SectionPicker + FieldForm components. Per-section composition is limited to
 // routing and filtering around those shared surfaces, not duplicate schema data.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, Check, ChevronRight, MessageSquare, Pencil, Plus, Sparkles, Trash2, X } from "lucide-react";
 import { suggestConfigAlias } from "../lib/configAlias";
@@ -313,13 +314,6 @@ export default function Config() {
       // Pre-scoped operator-bind tab on a pairing channel's own page, so you
       // can authorize a user (no /bind message) right where you configured it.
       const channelExtraTabs: SectionTabSpec[] = [];
-      if (activeSection.key === "channels" && typeParam === "telegram_account") {
-        for (const [key, label] of [["credentials", t("telegram_account.tab.credentials")], ["access", t("telegram_account.tab.access")], ["native", t("telegram_account.tab.native")]] as const) {
-          channelExtraTabs.push({ key, label, render: () => (
-            <TelegramAccountOnboarding key={key} channelAlias={aliasParam} view={key} onBound={fetchDrift} />
-          ) });
-        }
-      }
       if (activeSection.key === "channels" && typeParam === "xmpp") {
         channelExtraTabs.push({
           key: "allowed_users",
@@ -345,6 +339,13 @@ export default function Config() {
         });
       }
 
+      if (activeSection.key === "channels" && typeParam === "telegram_account") {
+        channelExtraTabs.push({
+          key: "native", label: t("telegram_account.tab.native"),
+          render: () => <TelegramAccountNativeStatus channelAlias={aliasParam} />,
+        });
+      }
+
       return (
         <div className="flex flex-col gap-3 flex-1 min-h-0">
           <Button
@@ -366,6 +367,9 @@ export default function Config() {
             extraTabs={
               channelExtraTabs.length > 0 ? channelExtraTabs : undefined
             }
+            behaviorSupplement={activeSection.key === "channels" && typeParam === "telegram_account"
+              ? <TelegramAccountOnboarding channelAlias={aliasParam} view="access" onBound={fetchDrift} />
+              : undefined}
           />
         </div>
       );
@@ -1084,6 +1088,7 @@ function WireTabForm({
   onSaved,
   drift,
   extraTabs,
+  behaviorSupplement,
 }: {
   prefix: string;
   title: string;
@@ -1091,6 +1096,7 @@ function WireTabForm({
   onSaved: () => void;
   drift: DriftEntry[];
   extraTabs?: SectionTabSpec[];
+  behaviorSupplement?: ReactNode;
 }) {
   const [entries, setEntries] = useState<ListResponseEntry[] | null>(null);
 
@@ -1110,7 +1116,11 @@ function WireTabForm({
   const tabs = wireTabSpecs(configFormEntries(entries, prefix), prefix, ctx);
 
   if (tabs || extraTabs) {
-    const all = [...(tabs ?? []), ...(extraTabs ?? [])];
+    const all = [...(tabs ?? []), ...(extraTabs ?? [])].map(tab =>
+      tab.key === "behavior" && behaviorSupplement
+        ? { ...tab, render: () => <>{tab.render()}{behaviorSupplement}</> }
+        : tab
+    );
     return <SectionTabs tabs={all} />;
   }
 

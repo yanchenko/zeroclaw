@@ -181,14 +181,12 @@ pub(super) struct Vault {
 }
 #[cfg(feature = "web-onboarding")]
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct PendingCredentials {
     pub alias: String,
-    pub agent: String,
     /// Resume is bound to the same local principal; an old unbound pending
     /// record cannot be treated as authority for saved credentials.
     pub operator: String,
-    #[serde(default)]
-    pub voice_provider: Option<SpeechToSpeechProviderRef>,
     pub api_id: i32,
     pub generation: u64,
     pub library_digest: [u8; 32],
