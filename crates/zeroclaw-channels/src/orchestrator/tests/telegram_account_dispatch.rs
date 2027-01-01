@@ -544,7 +544,11 @@ async fn telegram_account_bound_tool_approval_reaches_model_tool_once_in_final_a
         let dir = crate::telegram_account::private_test_dir();
         let f = Arc::new(AccountFixture::open_with_options(
             &dir.path().join("receipts.sqlite"),
-            AccountChannelOptions { partial_streaming: partial, ..Default::default() },
+            AccountChannelOptions {
+                partial_streaming: partial,
+                photos: !partial && !configured_backchannel,
+                ..Default::default()
+            },
         ).await);
         let calls = Arc::new(AtomicUsize::new(0));
         let model = Arc::new(AccountApprovalModel(AtomicUsize::new(0)));
@@ -593,6 +597,17 @@ async fn telegram_account_bound_tool_approval_reaches_model_tool_once_in_final_a
             f.submit_owner_text(9, 42, "zc-approval-unknown yes").await.unwrap();
             f.submit_owner_text(10, 42, &format!("{nonce} always")).await.unwrap();
             f.submit_owner_text(11, 42, &format!("{nonce} yes extra")).await.unwrap();
+            if !partial {
+                // The actual owner token inside an inbound photo caption is
+                // ordinary caption text. It cannot answer a parked approval.
+                let bytes = crate::util::jpeg_test_header(0xc0, 16, 16, false);
+                let descriptor = DeferredMediaDescriptor::photo(
+                    17, bytes.len() as i64, bytes.len() as i64, 16, 16,
+                ).unwrap();
+                let caption = format!("{nonce} yes");
+                let received = f.photo_candidate(14, &caption, descriptor).await.unwrap();
+                assert_eq!(received.content, caption);
+            }
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             f.submit_owner_text(12, 42, &format!("{nonce} yes")).await.unwrap();
             // Replay of the same native receipt or the same retired nonce cannot

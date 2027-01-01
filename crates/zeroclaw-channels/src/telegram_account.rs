@@ -4201,7 +4201,13 @@ impl Channel for TelegramAccountChannel {
             || text.len() > MAX_ACCOUNT_TEXT_BYTES
             || request.tool_name.chars().chain(request.arguments_summary.chars()).any(|c| {
                 (c.is_control() && c != '\n')
-                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                    || matches!(
+                        c,
+                        '\u{061c}'
+                            | '\u{200e}'..='\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                    )
             })
         {
             return Ok(fail(ApprovalSource::Unavailable));
