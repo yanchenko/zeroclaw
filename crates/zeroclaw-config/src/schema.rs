@@ -40765,6 +40765,46 @@ enabled = true
     }
 
     #[test]
+    async fn disabled_agent_draft_can_be_completed_but_not_enabled_early() {
+        let mut config = staged_agent_repair_config();
+        config.agents.get_mut("worker").unwrap().enabled = false;
+        config.validate().unwrap();
+        let before = toml::to_string(&config.agents).unwrap();
+        let dirty_before = config.dirty_paths.clone();
+        for (field, value) in [
+            ("enabled", "true"),
+            ("model_provider", "openai.missing"),
+            ("risk_profile", "missing"),
+        ] {
+            assert!(
+                config
+                    .set_prop_persistent_validated(&format!("agents.worker.{field}"), value)
+                    .is_err(),
+                "{field}"
+            );
+            assert_eq!(toml::to_string(&config.agents).unwrap(), before);
+            assert_eq!(config.dirty_paths, dirty_before);
+        }
+        config
+            .set_prop_persistent_validated("agents.worker.model_provider", "openai.primary")
+            .unwrap();
+        assert!(config.validate().is_ok());
+        assert!(
+            config
+                .set_prop_persistent_validated("agents.worker.enabled", "true")
+                .is_err()
+        );
+        config
+            .set_prop_persistent_validated("agents.worker.risk_profile", "standard")
+            .unwrap();
+        config
+            .set_prop_persistent_validated("agents.worker.enabled", "true")
+            .unwrap();
+        config.validate().unwrap();
+        assert!(config.agents["worker"].is_dispatchable());
+    }
+
+    #[test]
     async fn set_prop_persistent_validated_allows_provider_first_agent_repair() {
         let mut config = staged_agent_repair_config();
 

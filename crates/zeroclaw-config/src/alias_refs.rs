@@ -3377,6 +3377,25 @@ mod tests {
     }
 
     #[test]
+    fn operator_alias_creation_and_implicit_authoring_leave_activatable_entries_disabled() {
+        let mut cfg = empty_config();
+        for (section, path) in [
+            ("agents", "agents.draft.enabled"),
+            ("channels.plugin", "channels.plugin.draft.enabled"),
+        ] {
+            assert!(create_map_key_checked(&mut cfg, section, "draft").unwrap());
+            assert_eq!(cfg.get_prop(path).unwrap(), "false");
+            cfg.set_prop(path, "true").unwrap();
+            assert!(!create_map_key_checked(&mut cfg, section, "draft").unwrap());
+            assert_eq!(cfg.get_prop(path).unwrap(), "true");
+        }
+        assert!(!cfg.ensure_map_key_for_path("agents.implicit.model_provider"));
+        assert!(!cfg.agents["implicit"].enabled);
+        assert!(!cfg.ensure_map_key_for_path("channels.plugin.implicit.package"));
+        assert!(!cfg.channels.plugin["implicit"].enabled);
+    }
+
+    #[test]
     fn ensure_map_key_for_path_refuses_reserved_default_agent() {
         let mut cfg = empty_config();
         // A set-prop on a nonexistent `agents.default` must NOT auto-vivify the

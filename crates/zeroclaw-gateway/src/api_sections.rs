@@ -2081,7 +2081,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn channel_picker_keeps_typed_draft_defaults_and_existing_enabled_alias() {
+    async fn channel_picker_creates_disabled_drafts_and_keeps_existing_enabled_alias() {
         use http_body_util::BodyExt;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -2103,6 +2103,7 @@ mod tests {
         for (channel, alias, created) in [
             ("telegram", "draft", true),
             ("discord", "draft", true),
+            ("plugin", "draft", true),
             ("telegram", "existing", false),
         ] {
             let response = handle_section_select(
@@ -2126,6 +2127,7 @@ mod tests {
         let live = state.config.read().clone();
         assert!(!live.channels.telegram["draft"].enabled);
         assert!(!live.channels.discord["draft"].enabled);
+        assert!(!live.channels.plugin["draft"].enabled);
         assert!(live.channels.telegram["existing"].enabled);
         assert!(live.validate().is_ok());
         let raw = tokio::fs::read_to_string(&live.config_path).await.unwrap();
@@ -2139,9 +2141,84 @@ mod tests {
             Some(false)
         );
         assert_eq!(
+            disk["channels"]["plugin"]["draft"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
             disk["channels"]["telegram"]["existing"]["enabled"].as_bool(),
             Some(true)
         );
+    }
+
+    #[tokio::test]
+    async fn agent_picker_creates_disabled_draft_even_with_provider_and_profiles() {
+        use http_body_util::BodyExt;
+        use zeroclaw_config::schema::Config;
+
+        for provisioned in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg: Config = if provisioned {
+                toml::from_str(
+                    r#"
+                        [providers.models.openai.primary]
+                        model = "gpt-test"
+
+                        [risk_profiles.standard]
+                        level = "supervised"
+
+                        [agents.existing]
+                        enabled = true
+                        model_provider = "openai.primary"
+                        risk_profile = "standard"
+                    "#,
+                )
+                .unwrap()
+            } else {
+                Config::default()
+            };
+            cfg.config_path = tmp.path().join("config.toml");
+            cfg.data_dir = tmp.path().to_path_buf();
+            cfg.force_save().await.unwrap();
+            let state = section_test_state(cfg);
+            let aliases = if provisioned {
+                vec![("draft", true), ("existing", false)]
+            } else {
+                vec![("draft", true)]
+            };
+            for (alias, created) in aliases {
+                let response = handle_section_select(
+                    State(state.clone()),
+                    None,
+                    axum::extract::Path(SectionItemPath {
+                        section: "agents".into(),
+                        key: alias.into(),
+                    }),
+                    None,
+                )
+                .await;
+                assert_eq!(response.status(), axum::http::StatusCode::OK);
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(json["created"], created);
+                assert_eq!(json["fields_prefix"], format!("agents.{alias}"));
+            }
+            let live = state.config.read().clone();
+            assert!(!live.agents["draft"].enabled);
+            assert!(!live.agents["draft"].is_dispatchable());
+            assert!(live.validate().is_ok());
+            let raw = tokio::fs::read_to_string(&live.config_path).await.unwrap();
+            let disk: toml::Value = toml::from_str(&raw).unwrap();
+            assert_eq!(disk["agents"]["draft"]["enabled"].as_bool(), Some(false));
+            if provisioned {
+                assert_eq!(
+                    live.agents["draft"].model_provider.as_str(),
+                    "openai.primary"
+                );
+                assert_eq!(live.agents["draft"].risk_profile.as_str(), "standard");
+                assert!(live.agents["existing"].enabled);
+                assert_eq!(disk["agents"]["existing"]["enabled"].as_bool(), Some(true));
+            }
+        }
     }
 
     #[tokio::test]

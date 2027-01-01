@@ -52284,6 +52284,44 @@ mod tests {
     // ── config/set-many ─────────────────────────────────────────
 
     #[tokio::test]
+    async fn config_set_many_requires_valid_channel_activation_before_publish() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_secret_test_config(&tmp);
+        config.channels.telegram.insert(
+            "draft".into(),
+            zeroclaw_config::schema::TelegramConfig::default(),
+        );
+        config.force_save().await.unwrap();
+        let disk = std::fs::read(&config.config_path).unwrap();
+        let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
+
+        let error = dispatcher
+            .handle_config_set_many(&json!({"sets": [
+                {"prop": "channels.telegram.draft.enabled", "value": true},
+            ]}))
+            .await
+            .expect_err("invalid activation must refuse the whole batch");
+        assert_eq!(error.code, INVALID_PARAMS);
+        assert!(error.message.contains("channels.telegram.draft.bot_token"));
+        assert!(!dispatcher.ctx.config.read().channels.telegram["draft"].enabled);
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            std::fs::read(&dispatcher.ctx.config.read().config_path).unwrap(),
+            disk
+        );
+
+        dispatcher
+            .handle_config_set_many(&json!({"sets": [
+                {"prop": "channels.telegram.draft.enabled", "value": true},
+                {"prop": "channels.telegram.draft.bot_token", "value": "synthetic-token"},
+            ]}))
+            .await
+            .expect("complete final batch may activate");
+        assert!(dispatcher.ctx.config.read().channels.telegram["draft"].enabled);
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn config_set_many_respects_alias_deletion_and_channel_retirement() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut config = make_secret_test_config(&tmp);

@@ -3863,6 +3863,7 @@ mod tests {
         let (dir, _applied) = apply_to_temp(submission).await;
         let reloaded = reload(&dir);
         let agent = reloaded.agents.get("bot").expect("agent persisted");
+        assert!(agent.is_dispatchable());
         let bound: Vec<String> = agent.channels.iter().map(|c| c.to_string()).collect();
         assert!(
             bound.iter().any(|c| c.contains("tg")),
