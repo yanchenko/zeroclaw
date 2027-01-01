@@ -952,16 +952,26 @@ impl WebAccountController {
             );
             let plan = plan(&config, &form.alias, &form.agent)?;
             ensure!(
-                plan.existing.is_none()
-                    && !plan.preview.saved_credentials
-                    && plan.existing_enabled == Some(false),
-                "Telegram authentication requires disabled unbound draft"
+                (plan.existing.is_some() && plan.preview.saved_credentials)
+                    || (plan.existing.is_none()
+                        && !plan.preview.saved_credentials
+                        && plan.existing_enabled == Some(false)),
+                "Telegram authentication requires a disabled draft or saved exact enrollment"
             );
             ensure!(
                 plan.preview.native_digest == form.trusted_library_digest,
                 "Telegram native trust confirmation stale"
             );
-            read_pending_scope(&plan, &form.operator, None, "")?.api_id
+            if plan.existing.is_some() {
+                let record = Vault::open(&plan.config_dir, &plan.state, &form.alias)?.read()?;
+                ensure!(
+                    record.scope.operator == form.operator && record.scope.agent == form.agent,
+                    "Telegram saved enrollment scope mismatch"
+                );
+                record.scope.api_id
+            } else {
+                read_pending_scope(&plan, &form.operator, None, "")?.api_id
+            }
         };
         self.begin_flow(
             live,
@@ -1014,10 +1024,11 @@ impl WebAccountController {
             super::enrollment::PeerIdentity::parse(&form.owner_identity)?;
         } else {
             ensure!(
-                plan.existing.is_none()
-                    && !plan.preview.saved_credentials
-                    && plan.existing_enabled == Some(false),
-                "Telegram authentication requires disabled unbound draft"
+                (plan.existing.is_some() && plan.preview.saved_credentials)
+                    || (plan.existing.is_none()
+                        && !plan.preview.saved_credentials
+                        && plan.existing_enabled == Some(false)),
+                "Telegram authentication requires a disabled draft or saved exact enrollment"
             );
         }
         if let Some(expected) = plan.preview.existing_api_id {
