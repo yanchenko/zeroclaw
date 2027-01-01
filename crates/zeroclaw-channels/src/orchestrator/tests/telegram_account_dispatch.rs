@@ -16,6 +16,7 @@ struct AccountFixture {
     delivered_documents: Arc<StdMutex<Vec<zeroclaw_api::media::MediaAttachment>>>,
     draft_actions: Arc<StdMutex<Vec<AccountDraftAction>>>,
     preview_delivered: Arc<tokio::sync::Notify>,
+    approval_delivered: Arc<tokio::sync::Notify>,
     reject_next_draft_create: Arc<std::sync::atomic::AtomicBool>,
     epoch: NativeIdentityEpoch,
     registration: NativeAccountRegistration,
@@ -106,6 +107,8 @@ impl AccountFixture {
         let actions = draft_actions.clone();
         let preview_delivered = Arc::new(tokio::sync::Notify::new());
         let preview = preview_delivered.clone();
+        let approval_delivered = Arc::new(tokio::sync::Notify::new());
+        let approval = approval_delivered.clone();
         let reject_next_draft_create = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reject_create = reject_next_draft_create.clone();
         ::zeroclaw_spawn::spawn!(async move {
@@ -153,6 +156,7 @@ impl AccountFixture {
                             documents.lock().unwrap().push(document);
                         }
                         let action = command.draft_action();
+                        let approval_prompt = command.is_approval_prompt();
                         if let Some(action) = action {
                             actions.lock().unwrap().push(action);
                         }
@@ -165,6 +169,9 @@ impl AccountFixture {
                             )
                             .await
                             .unwrap();
+                        if approval_prompt {
+                            approval.notify_one();
+                        }
                         if matches!(
                             action,
                             Some(AccountDraftAction::Edit {
@@ -187,6 +194,7 @@ impl AccountFixture {
             delivered_documents,
             draft_actions,
             preview_delivered,
+            approval_delivered,
             reject_next_draft_create,
             epoch,
             registration,
@@ -213,6 +221,18 @@ impl AccountFixture {
         key: u64,
         body: &str,
     ) -> anyhow::Result<ChannelMessage> {
+        self.submit_private_text(peer, key, peer, body).await?;
+        Ok(tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.incoming.lock().await.recv(),
+        ).await?.unwrap())
+    }
+
+    async fn submit_owner_text(&self, key: u64, sender: u64, body: &str) -> anyhow::Result<()> {
+        self.submit_private_text(42, key, sender, body).await
+    }
+
+    async fn submit_private_text(&self, peer: u64, key: u64, sender: u64, body: &str) -> anyhow::Result<()> {
         let now = wall();
         let channel = self.channel.clone();
         let epoch = self.epoch;
@@ -229,7 +249,7 @@ impl AccountFixture {
                 receipt,
                 TextUpdate {
                     chat_id: ChatId::from_private(peer).unwrap(),
-                    sender_id: peer,
+                    sender_id: sender,
                     message_id: key,
                     sent_at_secs: now,
                     ordinary_private_human: true,
@@ -237,13 +257,7 @@ impl AccountFixture {
                     body: body.into(),
                 },
             )
-            .await?;
-        Ok(tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.incoming.lock().await.recv(),
-        )
-        .await?
-        .unwrap())
+            .await
     }
     async fn group_candidate(
         &self,
@@ -585,6 +599,153 @@ async fn telegram_account_explicit_reaction_tool_is_owner_and_ingress_scoped() {
         }
         assert!(native.try_recv().is_err());
         f.close().await.unwrap();
+    }
+}
+
+struct AccountApprovalModel(AtomicUsize);
+impl zeroclaw_api::attribution::Attributable for AccountApprovalModel {
+    fn role(&self) -> zeroclaw_api::attribution::Role {
+        DummyModelProvider.role()
+    }
+    fn alias(&self) -> &str {
+        "account-approval-fixture"
+    }
+}
+#[async_trait::async_trait]
+impl ModelProvider for AccountApprovalModel {
+    async fn chat_with_system(
+        &self, _: Option<&str>, _: &str, _: &str, _: Option<f64>,
+    ) -> anyhow::Result<String> {
+        Ok("done".into())
+    }
+    fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
+        zeroclaw_api::model_provider::ProviderCapabilities {
+            native_tool_calling: true,
+            ..Default::default()
+        }
+    }
+    fn supports_streaming(&self) -> bool { true }
+    fn supports_streaming_tool_events(&self) -> bool { true }
+
+    async fn chat(
+        &self, _: zeroclaw_providers::ChatRequest<'_>, _: &str, _: Option<f64>,
+    ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+        let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+        Ok(zeroclaw_providers::ChatResponse {
+            text: if first { None } else { Some("finished approved turn".into()) },
+            tool_calls: if first { vec![approval_tool_call()] } else { vec![] },
+            usage: None,
+            reasoning_content: None,
+        })
+    }
+    fn stream_chat(
+        &self, _: zeroclaw_api::model_provider::ChatRequest<'_>, _: &str, _: Option<f64>,
+        _: zeroclaw_api::model_provider::StreamOptions,
+    ) -> futures_util::stream::BoxStream<'static, zeroclaw_api::model_provider::StreamResult<zeroclaw_api::model_provider::StreamEvent>> {
+        use futures_util::StreamExt as _;
+        use zeroclaw_api::model_provider::{StreamChunk, StreamEvent};
+        let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+        futures_util::stream::iter([
+            Ok(if first { StreamEvent::ToolCall(approval_tool_call()) } else { StreamEvent::TextDelta(StreamChunk::delta("finished approved turn")) }),
+            Ok(StreamEvent::Final),
+        ]).boxed()
+    }
+}
+fn approval_tool_call() -> zeroclaw_providers::ToolCall {
+    zeroclaw_providers::ToolCall {
+        id: "account-approval-1".into(),
+        name: "shell".into(),
+        arguments: r#"{"command":"pwd"}"#.into(),
+        extra_content: None,
+    }
+}
+
+struct ApprovedShellProbe(Arc<AtomicUsize>);
+impl zeroclaw_api::attribution::Attributable for ApprovedShellProbe {
+    fn role(&self) -> zeroclaw_api::attribution::Role { NamedMockTool("shell").role() }
+    fn alias(&self) -> &str { "shell" }
+}
+#[async_trait::async_trait]
+impl Tool for ApprovedShellProbe {
+    fn name(&self) -> &str { "shell" }
+    fn description(&self) -> &str { "observe approved shell invocation without executing a command" }
+    fn parameters_schema(&self) -> serde_json::Value { serde_json::json!({"type":"object","properties":{"command":{"type":"string"}}}) }
+    async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        assert_eq!(args["approved"], true);
+        self.0.fetch_add(1, Ordering::SeqCst);
+        NamedMockTool("shell").execute(args).await
+    }
+}
+
+#[tokio::test]
+async fn telegram_account_bound_tool_approval_reaches_model_tool_once_in_final_and_partial_modes() {
+    for (partial, configured_backchannel) in [(false, false), (true, false), (false, true)] {
+        let dir = crate::telegram_account::private_test_dir();
+        let f = Arc::new(AccountFixture::open_with_options(
+            &dir.path().join("receipts.sqlite"),
+            AccountChannelOptions { partial_streaming: partial, ..Default::default() },
+        ).await);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let model = Arc::new(AccountApprovalModel(AtomicUsize::new(0)));
+        let mut agent_cfg = zeroclaw_config::schema::AliasedAgentConfig::default();
+        agent_cfg.precheck.enabled = false;
+        let risk = zeroclaw_config::schema::RiskProfileConfig {
+            level: AutonomyLevel::Supervised,
+            always_ask: vec!["shell".into()],
+            approval_route: configured_backchannel.then(|| zeroclaw_config::autonomy::ApprovalRoute {
+                approver_channel: format!("{KIND}.{ALIAS}"),
+                approver_recipient: Some("42".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        agent_cfg.risk_profile = "approval-fixture".into();
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.agents.insert("test-agent".into(), agent_cfg.clone());
+        config.risk_profiles.insert("approval-fixture".into(), risk.clone());
+        let mut ctx = test_runtime_ctx_with_observer_and_tools(
+            f.channel.clone(), model, config, agent_cfg, "test-provider",
+            None, Arc::new(NoopObserver), vec![Box::new(ApprovedShellProbe(calls.clone()))],
+        );
+        Arc::get_mut(&mut ctx).unwrap().approval_manager = Arc::new(channel_approval_manager(&risk));
+        let ctx = bind_context(&f, ctx).await;
+        let msg = f.candidate(7, "show the working directory").await.unwrap();
+        let dispatch = dispatch(ctx, vec![msg]);
+        if configured_backchannel {
+            // An exact same owner alias/recipient chosen as an explicit route
+            // is still not the initiating channel receipt wrapper.
+            tokio::time::timeout(Duration::from_secs(8), dispatch).await.unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!f.sends.lock().unwrap().iter().any(|text| text.contains("zc-approval-")));
+            continue;
+        }
+        let respond = async {
+            f.approval_delivered.notified().await;
+            let prompt = f.sends.lock().unwrap().iter()
+                .find(|text| text.contains("zc-approval-")).unwrap().clone();
+            let nonce = prompt.split('[').nth(1).unwrap().split(']').next().unwrap();
+            assert!(nonce.starts_with("zc-approval-"));
+            assert!(prompt.contains(&format!("{nonce} yes")));
+            assert!(!prompt.contains(&format!("{nonce} always")));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(f.submit_owner_text(8, 99, &format!("{nonce} yes")).await.is_err());
+            f.submit_owner_text(9, 42, "zc-approval-unknown yes").await.unwrap();
+            f.submit_owner_text(10, 42, &format!("{nonce} always")).await.unwrap();
+            f.submit_owner_text(11, 42, &format!("{nonce} yes extra")).await.unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            f.submit_owner_text(12, 42, &format!("{nonce} yes")).await.unwrap();
+            // Replay of the same native receipt or the same retired nonce cannot
+            // enter history or trigger another execution.
+            f.submit_owner_text(12, 42, &format!("{nonce} yes")).await.unwrap();
+            f.submit_owner_text(13, 42, &format!("{nonce} yes")).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(dispatch, respond); }).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(f.sends.lock().unwrap().last().unwrap().contains("finished approved turn"));
+        assert!(f.incoming.lock().await.try_recv().is_err());
+        if partial {
+            assert!(!f.draft_actions.lock().unwrap().is_empty());
+        }
     }
 }
 
