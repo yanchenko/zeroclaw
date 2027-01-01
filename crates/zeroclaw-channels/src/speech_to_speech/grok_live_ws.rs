@@ -287,14 +287,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
         Ok(event)
     }
 
-    /// Signed 16 kHz mono PCM for one 20ms capture frame. The caller supplies
-    /// its original deadline; stale or cancelled frames are never retried.
-    async fn capture(&mut self, samples: [i16; 320], deadline: Instant) -> Result<()> {
-        let pcm: Vec<_> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
-        let event = self.protocol.microphone(&pcm).map_err(protocol_fault)?;
-        self.send_wire(event, deadline).await
-    }
-
     fn event(&mut self, event: Event) -> Result<Option<GrokEvent>> {
         Ok(match event {
             Event::Ignored => self
@@ -400,14 +392,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
             match work {
                 Work::Command(None) => return Ok(()),
                 Work::Command(Some(Command::Capture(packet, deadline, mut reply))) => {
-                    // Only a frame that has never been claimed by the actual
-                    // writer can expire without revoking the generation.
-                    if Instant::now() >= deadline || packet.admission.is_expired() {
+                    // Decide whether the protocol admits this 20ms PCM frame
+                    // before claiming it for the writer. A pending consultation
+                    // refuses capture; no bytes have been offered to the socket.
+                    let pcm: Vec<_> = packet.frame.into_iter().flat_map(i16::to_le_bytes).collect();
+                    let event = self.protocol.microphone(&pcm);
+                    if Instant::now() >= deadline
+                        || packet.admission.is_expired()
+                        || matches!(&event, Err(Fault::Busy))
+                    {
                         if !packet.admission.expire_unwritten() {
                             return Err(GrokFault::Closed);
                         }
                         let _ = reply.send(Ok(CaptureWriteOutcome::DroppedBeforeWrite));
                         continue;
+                    }
+                    let event = event.map_err(protocol_fault)?;
+                    if self.stop.is_cancelled()
+                        || reply.is_closed()
+                        || self
+                            .pending_turn
+                            .as_ref()
+                            .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err(GrokFault::Closed);
                     }
                     if !packet.admission.claim() {
                         if !packet.admission.is_expired() {
@@ -419,13 +427,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
                     let verdict = tokio::select! {
                         biased;
                         _ = reply.closed() => return Err(GrokFault::Closed),
-                        r = self.capture(packet.frame, deadline) => r,
+                        r = self.send_wire(event, deadline) => r,
                     };
                     let _ = reply.send(verdict.map(|()| CaptureWriteOutcome::Written));
-                    match verdict {
-                        Ok(()) | Err(GrokFault::Busy) => {}
-                        Err(error) => return Err(error),
-                    }
+                    verdict?;
                 }
                 Work::Command(Some(Command::Complete(
                     call,
