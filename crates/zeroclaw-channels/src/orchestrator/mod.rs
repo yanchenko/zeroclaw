@@ -23051,33 +23051,38 @@ async fn start_channels_with_registration(
     }
     // Keep the SOP snapshot and registry publication under the same engine
     // lock: a concurrent park either belongs to startup recovery or observes
-    // the newly published native route, never a gap between the two.
+    // the newly published native route, never a gap between the two. Keep the
+    // non-Send mutex guard inside this synchronous lexical scope.
     #[cfg(any(test, feature = "channel-telegram-account"))]
-    let native_recovery_engine = native_account.as_ref().and(router.sop_engine.as_ref());
-    #[cfg(any(test, feature = "channel-telegram-account"))]
-    let native_recovery_guard = native_recovery_engine.and_then(|engine| engine.lock().ok());
-    #[cfg(any(test, feature = "channel-telegram-account"))]
-    let native_gate_recovery = native_account
-        .as_ref()
-        .and_then(|(registration, native_cancel)| {
-            let engine = native_recovery_engine?.clone();
-            let key = registration.key();
-            let target = registration.projection.reply_target.clone();
-            let candidates = native_recovery_guard
-                .as_ref()?
-                .protected_gate_recovery_candidates(&key, &target);
-            Some((
-                registration.channel.clone(),
-                engine,
-                key,
-                target,
-                candidates,
-                native_cancel.clone(),
-            ))
-        });
+    let ((_, cron_channel_registry_lease), native_gate_recovery) = {
+        let native_recovery_engine = native_account.as_ref().and(router.sop_engine.as_ref());
+        let native_recovery_guard = native_recovery_engine.and_then(|engine| engine.lock().ok());
+        let native_gate_recovery =
+            native_account
+                .as_ref()
+                .and_then(|(registration, native_cancel)| {
+                    let engine = native_recovery_engine?.clone();
+                    let key = registration.key();
+                    let target = registration.projection.reply_target.clone();
+                    let candidates = native_recovery_guard
+                        .as_ref()?
+                        .protected_gate_recovery_candidates(&key, &target);
+                    Some((
+                        registration.channel.clone(),
+                        engine,
+                        key,
+                        target,
+                        candidates,
+                        native_cancel.clone(),
+                    ))
+                });
+        (
+            publish_cron_channel_registry(&prepared_channels),
+            native_gate_recovery,
+        )
+    };
+    #[cfg(not(any(test, feature = "channel-telegram-account")))]
     let (_, cron_channel_registry_lease) = publish_cron_channel_registry(&prepared_channels);
-    #[cfg(any(test, feature = "channel-telegram-account"))]
-    drop(native_recovery_guard);
     // Published only now that this instance is committed: an instance that
     // is cancelled before this point never replaces, and so never removes,
     // the owners a still-serving predecessor published.
