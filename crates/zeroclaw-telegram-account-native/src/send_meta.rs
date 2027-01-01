@@ -4,7 +4,6 @@ use serde::{
     de::{self, IgnoredAny, SeqAccess, Visitor},
 };
 use tdlib_native::Int53;
-use zeroclaw_channels::telegram_account::AccountEnrollment;
 
 #[derive(Deserialize)]
 pub(super) struct MessageMeta {
@@ -32,12 +31,12 @@ struct Sending {
     error: Option<IgnoredAny>,
 }
 impl MessageMeta {
-    pub(super) fn outgoing(&self, owner: AccountEnrollment) -> bool {
+    pub(super) fn outgoing(&self, chat_id: Int53, self_id: Int53) -> bool {
         self.kind == "message"
             && self.id.get() > 0
-            && super::id(owner.owner_chat_id).ok() == Some(self.chat_id)
+            && self.chat_id == chat_id
             && self.sender_id.kind == "messageSenderUser"
-            && super::id(owner.self_id).ok() == Some(self.sender_id.user_id)
+            && self.sender_id.user_id == self_id
             && self.is_outgoing
             && self.scheduling_state.is_none()
             && self.paid_message_star_count.get() == 0
@@ -100,23 +99,19 @@ fn bounded_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Int53>, D::
 #[cfg(test)]
 mod tests {
     use super::*;
-    const OWNER: AccountEnrollment = AccountEnrollment {
-        account_generation: 1,
-        self_id: 11,
-        owner_id: 42,
-        owner_chat_id: 42,
-    };
     #[test]
     fn selective_send_metadata_does_not_decode_body_and_checks_exact_shape() {
         let raw = r#"{"@type":"message","id":7,"chat_id":42,"sender_id":{"@type":"messageSenderUser","user_id":11},"is_outgoing":true,"sending_state":{"@type":"messageSendingStatePending","sending_id":13},"paid_message_star_count":0,"content":{"ignored":1e9999}}"#;
         let meta = serde_json::from_str::<MessageMeta>(raw).unwrap();
-        assert!(meta.outgoing(OWNER) && meta.pending(13));
+        let chat_id = Int53::new(42).unwrap();
+        let self_id = Int53::new(11).unwrap();
+        assert!(meta.outgoing(chat_id, self_id) && meta.pending(13));
         assert!(!meta.pending(14) && !meta.succeeded());
         let wrong = raw.replace("\"user_id\":11", "\"user_id\":42");
         assert!(
             !serde_json::from_str::<MessageMeta>(&wrong)
                 .unwrap()
-                .outgoing(OWNER)
+                .outgoing(chat_id, self_id)
         );
         let missing = raw.replace("\"is_outgoing\":true,", "");
         assert!(serde_json::from_str::<MessageMeta>(&missing).is_err());
@@ -127,7 +122,7 @@ mod tests {
         assert!(
             !serde_json::from_str::<MessageMeta>(&paid)
                 .unwrap()
-                .outgoing(OWNER)
+                .outgoing(chat_id, self_id)
         );
         let large = format!(
             r#"{{"@type":"updateDeleteMessages","chat_id":42,"message_ids":[{}],"is_permanent":false,"from_cache":true}}"#,
