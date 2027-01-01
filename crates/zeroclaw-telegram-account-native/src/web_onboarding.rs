@@ -2301,6 +2301,13 @@ mod tests {
         );
         assert!(!controller.0.lock().await.native_claimed);
         assert!(!cfg.channels.telegram_account["private"].enabled);
+        let stale = controller.preview(&cfg, "private", None).unwrap();
+        assert!(matches!(controller.begin(&live.handle(), BeginEnrollment {
+            alias: "private".into(), agent: "agent".into(), operator: "shared-operator".into(),
+            owner_identity: "42".into(), api_id: 1, api_hash: Zeroizing::new(String::new()),
+            trusted_library_digest: stale.native_digest, login_method: LoginMethod::Qr,
+        }).await, Err(error) if error.is::<super::super::native_trust::NativeInstallationTrustRequired>()));
+        assert!(!controller.0.lock().await.native_claimed);
     }
 
     #[test]

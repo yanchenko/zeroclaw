@@ -969,11 +969,17 @@ mod tests {
             Some("http://localhost:42617"),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-store"
         );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+            "telegram_native_trust_required"
+        );
+        assert!(!root.join("enrollment").exists());
 
         // A local reverse proxy is not direct enrollment transport.
         let mut request = Request::builder()
