@@ -17,6 +17,8 @@ mod submission;
 mod tgcalls_engine;
 mod voice_call;
 #[cfg(feature = "web-onboarding")]
+mod native_trust;
+#[cfg(feature = "web-onboarding")]
 mod web_onboarding;
 #[cfg(feature = "web-onboarding")]
 mod web_vault;
