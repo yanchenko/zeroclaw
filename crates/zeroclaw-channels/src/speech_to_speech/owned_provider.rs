@@ -25,6 +25,8 @@ pub enum OwnedVoiceEvent {
     },
     Audio(Vec<i16>),
     Interrupted,
+    /// A tracked response cancellation requires a physical purge receipt.
+    TrackedInterrupted { purged: tokio::sync::oneshot::Sender<()> },
     TurnComplete,
     /// One-use receipt from the exact host PCM consumption boundary.
     TurnCompleteTracked {
