@@ -829,7 +829,7 @@ mod tests {
             }
             let body = if method == "POST" {
                 builder = builder.header(header::CONTENT_TYPE, "application/json");
-                if matches!(suffix, "preview" | "credentials/status") {
+                if matches!(suffix, "preview" | "credentials/status" | "native/status") {
                     Body::from(r#"{"alias":"private"}"#)
                 } else if suffix == "credentials" {
                     Body::from(
@@ -964,7 +964,75 @@ mod tests {
                 "{suffix}"
             );
         }
+        let response = send(
+            &paired,
+            "127.0.0.1:1234",
+            "POST",
+            "native/status",
+            true,
+            Some("http://localhost:42617"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let diagnostic: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(diagnostic["missing"], true);
+        assert_eq!(diagnostic["trusted"], false);
+        assert_eq!(diagnostic["sha256"], serde_json::Value::Null);
+        assert_eq!(
+            diagnostic["path"],
+            root.join("missing-tdlib-fixture")
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert_eq!(
+            send(
+                &paired,
+                "127.0.0.1:1234",
+                "POST",
+                "native/status",
+                false,
+                Some("http://localhost:42617")
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(
+                &paired,
+                "127.0.0.1:1234",
+                "POST",
+                "native/status",
+                true,
+                Some("http://localhost:9999")
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
         std::fs::write(root.join("missing-tdlib-fixture"), b"fixture library bytes").unwrap();
+        let response = send(
+            &paired,
+            "127.0.0.1:1234",
+            "POST",
+            "native/status",
+            true,
+            Some("http://localhost:42617"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let diagnostic: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(diagnostic["missing"], false);
+        assert_eq!(diagnostic["trusted"], false);
+        // A non-administrator-declared artifact must not be hashed even for diagnostics.
+        assert_eq!(diagnostic["sha256"], serde_json::Value::Null);
+
         let response = send(
             &paired,
             "127.0.0.1:1234",
