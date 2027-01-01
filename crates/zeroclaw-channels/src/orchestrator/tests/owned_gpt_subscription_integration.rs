@@ -5,6 +5,7 @@ use crate::speech_to_speech::{
     SpeechToSpeechChannel,
     gpt_live_rtc::{answer_peer, driver::run_registered_named_gpt_subscription_loopback},
     media::admitted_call_media,
+    voice_transcript::TranscriptRole,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -87,7 +88,7 @@ async fn owned_gpt_subscription_local_rtc_dispatches_consecutive_delegations_and
                     for raw in [
                         r#"{"type":"session.started","session":{"id":"fixture-session"}}"#,
                         r#"{"type":"input_transcript.added","item":{"id":"t1","type":"input_transcript","text":"observed first question"}}"#,
-                        r#"{"type":"turn.done","turn":{"id":"turn1","role":"user","transcript":"observed first question"}}"#,
+                        r#"{"type":"turn.done","turn":{"id":"turn1","role":"user","transcript":"observed first question?"}}"#,
                         r#"{"type":"delegation.created","item":{"id":"d1","type":"delegation","target":"client","content":[{"type":"input_text","text":"generated first not authority"}]}}"#,
                     ] {
                         opened.send_text(raw).await.unwrap();
@@ -111,6 +112,11 @@ async fn owned_gpt_subscription_local_rtc_dispatches_consecutive_delegations_and
                     // Do not wait for a test-only broker clearance signal.
                     if first_reply {
                         for raw in [
+                            // Item fragments lack the unique completed turn identity.
+                            r#"{"type":"output_transcript.added","item":{"id":"o1","type":"output_transcript","text":"unassociated fragment"}}"#,
+                            r#"{"type":"turn.done","turn":{"id":"assistant-turn","role":"assistant","transcript":"observed assistant answer"}}"#,
+                            r#"{"type":"turn.done","turn":{"id":"assistant-turn","role":"assistant","transcript":"duplicate optional completion"}}"#,
+                            r#"{"type":"turn.done","turn":{"id":"invalid-assistant","role":"assistant"}}"#,
                             r#"{"type":"input_transcript.added","item":{"id":"t2","type":"input_transcript","text":"observed second question"}}"#,
                             r#"{"type":"turn.done","turn":{"id":"turn2","role":"user","transcript":"observed second question"}}"#,
                             r#"{"type":"delegation.created","item":{"id":"d2","type":"delegation","target":"client","content":[{"type":"input_text","text":"generated second not authority"}]}}"#,
@@ -153,7 +159,8 @@ async fn owned_gpt_subscription_local_rtc_dispatches_consecutive_delegations_and
         );
 
         let owner = CancellationToken::new();
-        let (endpoint, media) = admitted_call_media("gpt_fixture", &owner).unwrap();
+        let (endpoint, mut media) = admitted_call_media("gpt_fixture", &owner).unwrap();
+        let mut observation = media.observe_transcript().unwrap();
         let (tx, rx) = mpsc::channel(2);
         let dispatcher = ::zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx, router, 1));
         let listener = {
@@ -225,8 +232,21 @@ async fn owned_gpt_subscription_local_rtc_dispatches_consecutive_delegations_and
         })
         .await
         .unwrap();
+        assert!(observation.take_snapshot().is_none());
         owner.cancel();
         driver.await.unwrap().unwrap();
+        let snapshot = observation.take_snapshot().expect("sealed transcript");
+        assert!(snapshot.gap);
+        assert!(snapshot.coverage_unknown);
+        let turns = snapshot.turns.iter()
+            .map(|row| (row.role, row.text.as_str(), row.finalized))
+            .collect::<Vec<_>>();
+        assert_eq!(turns, [
+            (TranscriptRole::Caller, "observed first question?", true),
+            (TranscriptRole::Assistant, "observed assistant answer", true),
+            (TranscriptRole::Caller, "observed second question", true),
+        ]);
+        assert!(observation.take_snapshot().is_none());
         listener.abort();
         assert!(listener.await.unwrap_err().is_cancelled());
         dispatcher.await.unwrap();

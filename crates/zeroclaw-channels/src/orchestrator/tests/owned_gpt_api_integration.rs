@@ -5,6 +5,7 @@ use crate::speech_to_speech::{
     SpeechToSpeechChannel,
     gpt_live_rtc::{answer_peer, driver::run_registered_named_gpt_loopback},
     media::admitted_call_media,
+    voice_transcript::TranscriptRole,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
@@ -63,6 +64,9 @@ async fn owned_gpt_api_selected_profile_dispatches_consecutive_delegations_and_m
                     sent.send(decoded).await.unwrap();
                     if first_reply {
                         for event in [
+                            // Valid but too late for the current delegation watermark:
+                            // the observation must expose the omission, not invent a turn.
+                            serde_json::json!({"type":"session.output_transcript.delta","event_id":"late-a","start_ms":105,"end_ms":109,"delta":"late output"}),
                             serde_json::json!({"type":"session.input_transcript.delta","event_id":"t2","start_ms":130,"end_ms":200,"delta":"observed second question"}),
                             serde_json::json!({"type":"session.delegation.created","event_id":"e2","offset_ms":210,
                                 "delegation":{"id":"d2","type":"delegation","target":"client"},"task":"generated second not authority"}),
@@ -105,7 +109,8 @@ async fn owned_gpt_api_selected_profile_dispatches_consecutive_delegations_and_m
         );
 
         let owner = CancellationToken::new();
-        let (endpoint, media) = admitted_call_media("gpt_fixture", &owner).unwrap();
+        let (endpoint, mut media) = admitted_call_media("gpt_fixture", &owner).unwrap();
+        let mut observation = media.observe_transcript().unwrap();
         let (tx, rx) = mpsc::channel(2);
         let dispatcher = ::zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx, router, 1));
         let listener = {
@@ -185,8 +190,22 @@ voice = "cedar"
         })
         .await
         .unwrap();
+        assert!(observation.take_snapshot().is_none());
         owner.cancel();
         driver.await.unwrap().unwrap();
+        let snapshot = observation.take_snapshot().expect("sealed transcript");
+        assert!(snapshot.gap);
+        assert!(snapshot.coverage_unknown);
+        let turns = snapshot.turns.iter()
+            .map(|row| (row.role, row.text.as_str(), row.finalized))
+            .collect::<Vec<_>>();
+        assert_eq!(turns, [
+            (TranscriptRole::Caller, "observed first question", false),
+            (TranscriptRole::Assistant, "Which day?", false),
+            (TranscriptRole::Caller, "Thursday", false),
+            (TranscriptRole::Caller, "observed second question", false),
+        ]);
+        assert!(observation.take_snapshot().is_none());
         listener.abort();
         assert!(listener.await.unwrap_err().is_cancelled());
         dispatcher.await.unwrap();

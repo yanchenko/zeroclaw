@@ -230,7 +230,7 @@ pub(in crate::speech_to_speech) async fn run_named_subscription(
     );
     validate_admitted_media(&media, 1, deadline)?;
     broker
-        .run_registered_owned_provider(media, move |stop| async move {
+        .run_registered_observed_provider(media, move |stop, observer| async move {
             let session = connect_subscription_with(
                 auth,
                 auth_profile,
@@ -243,7 +243,7 @@ pub(in crate::speech_to_speech) async fn run_named_subscription(
             )
             .await
             .map_err(|e| anyhow::Error::msg(format!("Grok subscription unavailable: {e:?}")))?;
-            session.into_owned(deadline).map_err(|e| {
+            session.into_owned(deadline, observer).map_err(|e| {
                 anyhow::Error::msg(format!("Grok subscription attachment unavailable: {e:?}"))
             })
         })

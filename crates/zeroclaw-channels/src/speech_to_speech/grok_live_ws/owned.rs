@@ -74,13 +74,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> GrokSession<S> {
     /// already-admitted absolute call deadline. No additional login or
     /// network fallback. The broker must provide actual tracked transport
     /// receipts; missing receipts close rather than continue the response.
-    pub fn into_owned(self, session_deadline: std::time::Instant) -> Result<OwnedVoiceSession> {
+    pub fn into_owned(
+        self,
+        session_deadline: std::time::Instant,
+        observer: Option<TranscriptObserver>,
+    ) -> Result<OwnedVoiceSession> {
         let deadline = Instant::from_std(session_deadline);
         if self.stop.is_cancelled() || Instant::now() >= deadline {
             return Err(GrokFault::Closed);
         }
+        // The handshake has already validated session.updated, and the
+        // admitted generation and deadline were checked above.
+        if let Some(observer) = &observer {
+            observer.ready();
+        }
         let terminal = Arc::new(OnceLock::new());
-        let (mut handle, task) = self.start_with_terminal(terminal.clone());
+        let (mut handle, task) = self.start_with_terminal(terminal.clone(), observer);
         let generation = handle.control.stop.clone();
         let control = Arc::new(OwnedGrokControl {
             inner: handle.control.clone(),
@@ -163,9 +172,8 @@ async fn map_events_inner(
                     prompt,
                 })?;
             }
-            // The canonical broker has no transcript event yet. The consult
-            // prompt is its sole delegated caller message; don't duplicate
-            // the provider's transcript in another dispatcher or store.
+            // The socket observes optional transcripts independently.
+            // Preserve the existing activity signal, not a caller message.
             GrokEvent::Transcript(text) => {
                 drop(text);
                 send(OwnedVoiceEvent::Activity)?;

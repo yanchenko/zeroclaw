@@ -14,6 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 pub mod pcm48k;
 
+use super::voice_transcript::{self, TranscriptObservation, TranscriptObserver};
+
 /// Capture expires from local transport admission time, not from write.
 pub const CAPTURE_AGE: Duration = Duration::from_millis(100);
 // Bound buffered *future playout*, not total response or call duration.
@@ -119,6 +121,7 @@ pub struct AdmittedCallMedia {
     pub(super) capture: mpsc::Receiver<Capture>,
     playback: Arc<PlaybackState>,
     pub(super) stop: CancellationToken,
+    transcript: Option<TranscriptObserver>,
 }
 
 /// Called only by an already admitted transport owner, with its current
@@ -169,6 +172,7 @@ fn admitted_media(
             capture: input,
             playback,
             stop,
+            transcript: None,
         },
     ))
 }
@@ -310,6 +314,22 @@ impl Drop for MediaEndpoint {
 }
 
 impl AdmittedCallMedia {
+    /// Explicit host opt-in before this unique admitted half is driven.
+    /// Admission, provider readiness and consent belong to the trusted host.
+    pub fn observe_transcript(&mut self) -> Result<TranscriptObservation> {
+        ensure!(
+            self.transcript.is_none() && !self.stop.is_cancelled(),
+            "transcript observation unavailable"
+        );
+        let (observer, observation) = voice_transcript::capture(&self.stop);
+        self.transcript = Some(observer);
+        Ok(observation)
+    }
+
+    pub(super) fn transcript_observer(&self) -> Option<TranscriptObserver> {
+        self.transcript.clone()
+    }
+
     pub(super) fn is_tracked(&self) -> bool {
         self.playback.mode == PlaybackMode::Tracked
     }
@@ -403,6 +423,72 @@ impl AdmittedCallMedia {
 impl Drop for AdmittedCallMedia {
     fn drop(&mut self) {
         self.stop.cancel();
+        if let Some(observer) = &self.transcript {
+            observer.seal();
+        }
         self.interrupt();
+    }
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::*;
+    use voice_transcript::{TranscriptRole, TranscriptUpdate};
+
+    #[test]
+    fn admitted_media_observation_defaults_off_and_retires_exact_generation() {
+        let owner = CancellationToken::new();
+        let (_endpoint, mut first) = admitted_call_media("desk", &owner).unwrap();
+        assert!(first.transcript.is_none());
+        let mut first_observation = first.observe_transcript().unwrap();
+        assert!(first.observe_transcript().is_err());
+        let stale = first.transcript.as_ref().unwrap().clone();
+        stale.observe(
+            TranscriptRole::Caller,
+            "before ready",
+            TranscriptUpdate::FinalFragment,
+        );
+        stale.ready();
+        stale.observe(
+            TranscriptRole::Caller,
+            "first call",
+            TranscriptUpdate::FinalFragment,
+        );
+        assert!(first_observation.take_snapshot().is_none());
+        first.stop.cancel();
+        stale.observe(
+            TranscriptRole::Assistant,
+            "after revoke",
+            TranscriptUpdate::FinalFragment,
+        );
+        drop(first);
+
+        let (_replacement_endpoint, mut second) = admitted_call_media("desk", &owner).unwrap();
+        assert!(second.transcript.is_none());
+        let mut second_observation = second.observe_transcript().unwrap();
+        let observer = second.transcript.as_ref().unwrap();
+        observer.ready();
+        observer.observe(
+            TranscriptRole::Assistant,
+            "replacement",
+            TranscriptUpdate::FinalFragment,
+        );
+        stale.observe(
+            TranscriptRole::Assistant,
+            "stale callback",
+            TranscriptUpdate::FinalFragment,
+        );
+        assert!(!second.stop.is_cancelled());
+        drop(second);
+
+        let first_snapshot = first_observation.take_snapshot().unwrap();
+        assert_eq!(first_snapshot.turns.len(), 1);
+        assert_eq!(first_snapshot.turns[0].text, "first call");
+        assert!(first_snapshot.missing_assistant);
+        assert!(first_observation.take_snapshot().is_none());
+        let second_snapshot = second_observation.take_snapshot().unwrap();
+        assert_eq!(second_snapshot.turns.len(), 1);
+        assert_eq!(second_snapshot.turns[0].text, "replacement");
+        assert!(second_snapshot.missing_caller);
     }
 }

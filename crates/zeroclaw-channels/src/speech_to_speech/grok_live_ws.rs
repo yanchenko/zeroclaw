@@ -9,6 +9,7 @@ use super::grok_live_contract::{Event, Fault, GrokContract};
 use super::owned_provider::{
     CapturePacket, CaptureWaiter, CaptureWriteOutcome, OwnedVoiceTerminal,
 };
+use super::voice_transcript::{TranscriptObserver, TranscriptRole, TranscriptUpdate};
 use super::websocket_upgrade_guard::BoundedUpgradeIo;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
@@ -302,7 +303,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
 
     fn event(&mut self, event: Event) -> Result<Option<GrokEvent>> {
         Ok(match event {
-            Event::Ignored => self
+            Event::Ignored | Event::ObservationGap => self
                 .protocol
                 .completed_response()
                 .filter(|id| self.reported_done.as_deref() != Some(*id))
@@ -318,6 +319,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
                     .collect(),
             )),
             Event::Transcript(s) => Some(GrokEvent::Transcript(s)),
+            Event::CallerCommitted | Event::CallerTranscript(_) => None,
             Event::Consult {
                 response_id,
                 call_id,
@@ -340,12 +342,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
     where
         S: Send + 'static,
     {
-        self.start_with_terminal(Arc::new(OnceLock::new()))
+        self.start_with_terminal(Arc::new(OnceLock::new()), None)
     }
 
     fn start_with_terminal(
         mut self,
         terminal: Arc<OnceLock<OwnedVoiceTerminal>>,
+        observer: Option<TranscriptObserver>,
     ) -> (GrokHandle, tokio::task::JoinHandle<Result<()>>)
     where
         S: Send + 'static,
@@ -358,7 +361,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
             // Retain the mailbox until the terminal outcome is published and
             // the generation sealed. A fresh queued capture cannot observe a
             // closed mailbox before the actor records its exact exit.
-            let result = self.drive(&mut rx, &events).await;
+            let result = self.drive(&mut rx, &events, observer.as_ref()).await;
             publish_terminal(&task_terminal, &self.stop, &result);
             self.stop.cancel();
             result.map(|_| ())
@@ -380,6 +383,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
         &mut self,
         commands: &mut mpsc::Receiver<Command>,
         events: &mpsc::Sender<GrokEvent>,
+        observer: Option<&TranscriptObserver>,
     ) -> Result<OwnedVoiceTerminal> {
         enum Work {
             Incoming(Option<std::result::Result<Message, tokio_websockets::Error>>),
@@ -525,6 +529,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
                             .protocol
                             .receive(text.as_bytes())
                             .map_err(protocol_fault)?;
+                        // Observe validated provider-reported finals, apart
+                        // from media/control. Caller text is observation-only;
+                        // no transcript can imply remote hearing.
+                        if let Some(observer) = observer {
+                            match &event {
+                                Event::Transcript(text) => observer.observe(
+                                    TranscriptRole::Assistant,
+                                    text,
+                                    TranscriptUpdate::FinalSnapshot,
+                                ),
+                                Event::CallerTranscript(text) => observer.observe(
+                                    TranscriptRole::Caller,
+                                    text,
+                                    TranscriptUpdate::FinalSnapshot,
+                                ),
+                                Event::ObservationGap => observer.gap(),
+                                _ => {}
+                            }
+                            if matches!(
+                                event,
+                                Event::CallerCommitted
+                                    | Event::CallerTranscript(_)
+                                    | Event::ObservationGap
+                            ) {
+                                observer.set_caller_pending(self.protocol.has_pending_caller());
+                            }
+                        }
                         if let Some(event) = self.event(event)? {
                             // Bounded queue; a stuck consumer closes rather than
                             // retaining audio, permission or stale agent requests.
@@ -801,7 +832,7 @@ pub(crate) async fn registered_grok_loopback(
     deadline: std::time::Instant,
 ) -> anyhow::Result<()> {
     broker
-        .run_registered_owned_provider(media, move |stop| async move {
+        .run_registered_observed_provider(media, move |stop, observer| async move {
             GrokSession::handshake(
                 io,
                 HeaderValue::from_static("Bearer synthetic"),
@@ -814,7 +845,7 @@ pub(crate) async fn registered_grok_loopback(
             )
             .await
             .map_err(|e| anyhow::Error::msg(format!("Grok test handshake: {e:?}")))?
-            .into_owned(deadline)
+            .into_owned(deadline, observer)
             .map_err(|e| anyhow::Error::msg(format!("Grok test attach: {e:?}")))
         })
         .await
@@ -903,14 +934,14 @@ where
 {
     validate_admitted_media(&media, generation, deadline)?;
     broker
-        .run_registered_owned_provider(media, move |stop| async move {
+        .run_registered_observed_provider(media, move |stop, observer| async move {
             let session =
                 GrokSession::connect(access, generation, instructions, stop, deadline.into())
                     .await
                     .map_err(|e| {
                         anyhow::Error::msg(format!("Grok voice connection unavailable: {e:?}"))
                     })?;
-            session.into_owned(deadline).map_err(|e| {
+            session.into_owned(deadline, observer).map_err(|e| {
                 anyhow::Error::msg(format!("Grok voice attachment unavailable: {e:?}"))
             })
         })
