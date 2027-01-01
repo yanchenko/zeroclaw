@@ -214,3 +214,157 @@ async fn owned_grok_real_socket(final_available: bool, invalid_caller: bool, omi
         assert!(format!("{:?}",calls[0]).contains("grok-owner-fact-932"));
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn owned_grok_end_session_succeeds_only_after_tracked_consumption() {
+    owned_grok_end_session_case(true).await;
+}
+
+#[tokio::test]
+async fn owned_grok_remote_close_before_end_drain_is_failure() {
+    owned_grok_end_session_case(false).await;
+}
+
+async fn owned_grok_end_session_case(graceful: bool) {
+    use crate::speech_to_speech::{
+        grok_live_ws::registered_grok_loopback,
+        media::{admitted_tracked_call_media, pcm48k::{CaptureDisposition, Pcm48kBridge}},
+    };
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use std::num::NonZeroU64;
+    use tokio_websockets::{Message, ServerBuilder};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let call =
+            Arc::new(SpeechToSpeechChannel::new_owned("grok_fixture", "fixture-owner").unwrap());
+        let owner = CancellationToken::new();
+        let (endpoint, media) = admitted_tracked_call_media("grok_fixture", &owner).unwrap();
+        let mut bridge = Pcm48kBridge::new(endpoint);
+        let (from_call, mut pending) = mpsc::channel(1);
+        let listener = {
+            let call = call.clone();
+            ::zeroclaw_spawn::spawn!(async move { call.listen(from_call).await })
+        };
+        while !call.registered_media_ready() {
+            tokio::task::yield_now().await;
+        }
+
+        let (client, server) = tokio::io::duplex(32 * 1024);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let (setup_sent, setup_ready) = tokio::sync::oneshot::channel();
+        let (reply_seen, output_written) = tokio::sync::oneshot::channel();
+        let (marker_ready, marker_available) = tokio::sync::oneshot::channel();
+        let (no_early, proof) = tokio::sync::oneshot::channel();
+        let peer = ::zeroclaw_spawn::spawn!(async move {
+            let (_, mut ws) = ServerBuilder::new().accept(server).await.unwrap();
+            let wire = |v: Value| Message::text(v.to_string());
+            ws.send(wire(json!({"type":"session.created","event_id":"s","session":{"id":"s"}}))).await.unwrap();
+            ws.send(wire(json!({"type":"conversation.created","event_id":"c","conversation":{"id":"c"}}))).await.unwrap();
+            let update: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().as_text().unwrap()).unwrap();
+            let mut session = update["session"].clone();
+            session["id"] = json!("s");
+            ws.send(wire(json!({"type":"session.updated","event_id":"ready","session":session}))).await.unwrap();
+            setup_sent.send(()).unwrap();
+            let input: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().as_text().unwrap()).unwrap();
+            assert_eq!(input["type"], "input_audio_buffer.append");
+            let bytes = STANDARD.decode(input["audio"].as_str().unwrap()).unwrap();
+            assert_eq!(bytes.len(), 640);
+            assert!(bytes.iter().any(|x| *x != 0));
+            for event in [
+                json!({"type":"response.created","event_id":"r","response":{"id":"r"}}),
+                json!({"type":"response.output_audio.delta","event_id":"a","response_id":"r","delta":STANDARD.encode([7u8,0].repeat(480))}),
+                json!({"type":"response.function_call_arguments.done","event_id":"f","response_id":"r","call_id":"end","name":"end_session","arguments":"{}"}),
+                json!({"type":"response.done","event_id":"d","response":{"id":"r","status":"completed"}}),
+            ] {
+                ws.send(wire(event)).await.unwrap();
+            }
+            let reply: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().as_text().unwrap()).unwrap();
+            assert_eq!(reply["type"], "conversation.item.create");
+            assert_eq!(reply["item"]["type"], "function_call_output");
+            assert_eq!(reply["item"]["call_id"], "end");
+            assert_eq!(
+                serde_json::from_str::<Value>(reply["item"]["output"].as_str().unwrap()).unwrap(),
+                json!({"result":"ended"})
+            );
+            reply_seen.send(()).unwrap();
+            marker_available.await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(20), ws.next()).await.is_err());
+            no_early.send(()).unwrap();
+            if !graceful {
+                // Remote hangup is not the locally completed end transition.
+                ws.send(Message::close(None, "")).await.unwrap();
+            } else if let Some(Ok(message)) = ws.next().await {
+                assert!(message.is_close(), "unexpected post-end wire message");
+            }
+        });
+        let mut driver = {
+            let call = call.clone();
+            ::zeroclaw_spawn::spawn!(async move {
+                registered_grok_loopback(&call, media, client, deadline).await
+            })
+        };
+        setup_ready.await.unwrap();
+        let capture_deadline = std::time::Instant::now() + Duration::from_millis(500);
+        assert_eq!(
+            bridge.capture_remote(1, [700; 480], capture_deadline),
+            CaptureDisposition::Buffered
+        );
+        assert_eq!(
+            bridge.capture_remote(2, [700; 480], capture_deadline),
+            CaptureDisposition::Submitted
+        );
+        output_written.await.unwrap();
+        let mut tick = 0u64;
+        let mut accepted = 0u64;
+        let mut signal = false;
+        let receipt = loop {
+            tick += 1;
+            let frame = bridge.playback_local(tick);
+            if let Some(offer) = bridge.take_current_tracked(frame)
+                && offer.needs_native_enqueue()
+            {
+                signal |= offer.samples.iter().any(|x| *x != 0);
+                accepted += 1;
+                if let Some(receipt) = offer.mark_enqueued(NonZeroU64::new(accepted).unwrap()) {
+                    break receipt;
+                }
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(signal);
+        assert!(accepted >= 4);
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut driver).await.is_err());
+        marker_ready.send(()).unwrap();
+        proof.await.unwrap();
+        if graceful {
+            // Wake both the drain and capture paths before yielding. Either
+            // may win scheduling; neither may produce an extra wire append.
+            assert!(bridge.confirm_consumed(receipt, accepted));
+            let capture_deadline = std::time::Instant::now() + Duration::from_millis(500);
+            assert_eq!(
+                bridge.capture_remote(3, [700; 480], capture_deadline),
+                CaptureDisposition::Buffered
+            );
+            assert_eq!(
+                bridge.capture_remote(4, [700; 480], capture_deadline),
+                CaptureDisposition::Submitted
+            );
+        }
+        let outcome = driver.await.unwrap();
+        if graceful {
+            outcome.expect("locally completed end_session must be successful");
+        } else {
+            assert_eq!(outcome.unwrap_err().to_string(), "media provider closed");
+        }
+        peer.await.unwrap();
+        assert!(bridge.is_closed());
+        assert!(!owner.is_cancelled());
+        assert!(pending.try_recv().is_err(), "end_session must not delegate to agent");
+        listener.abort();
+        let _ = listener.await;
+    })
+    .await
+    .unwrap();
+}

@@ -9706,6 +9706,20 @@ impl IngressReceipt {
     fn strict_speech(&self) -> bool {
         self.channel.name() == "speech_to_speech" && self.channel.requires_individual_ingress()
     }
+    fn sop_effect_guard<'a>(
+        &'a self,
+        cancellation: &CancellationToken,
+    ) -> Result<Box<dyn zeroclaw_runtime::sop::dispatch::SopEffectGuard + 'a>, String> {
+        let guard = self
+            .channel
+            .inbound_effect_guard(&self.message)
+            .ok_or_else(|| "speech ingress authority expired".to_string())?;
+        if cancellation.is_cancelled() {
+            return Err("speech ingress authority expired".into());
+        }
+        Ok(Box::new(guard))
+    }
+
     async fn control_returned(&self, control: &str) {
         if let Err(error) = self
             .channel
@@ -9842,6 +9856,7 @@ async fn process_channel_message_with_ingress(
         delivery_message_id,
         inbound_content,
         turn_lease,
+        receipt.as_ref().filter(|receipt| receipt.strict_speech()),
     )
     .await;
     if !cancelled.is_cancelled()
@@ -9867,6 +9882,7 @@ async fn process_channel_message_with_delivery_id_inner(
     delivery_message_id: String,
     inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
+    strict_receipt: Option<&IngressReceipt>,
 ) {
     if cancellation_token.is_cancelled() {
         return;
@@ -9895,6 +9911,7 @@ async fn process_channel_message_with_delivery_id_inner(
                 delivery_message_id,
                 inbound_content,
                 turn_lease,
+                strict_receipt,
             )
             .await;
         }
@@ -11073,6 +11090,7 @@ async fn process_channel_message_body(
     delivery_message_id: String,
     inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
+    strict_receipt: Option<&IngressReceipt>,
 ) {
     ::zeroclaw_log::record!(
         INFO,
@@ -11128,24 +11146,34 @@ async fn process_channel_message_body(
             Some(alias) if !alias.is_empty() => format!("{}/{}", msg.channel, alias),
             _ => msg.channel.clone(),
         };
-        {
-            let mut ingress = zeroclaw_runtime::sop::dispatch::SopIngress::new(
-                ctx.sop_engine.as_ref(),
-                ctx.sop_audit.as_deref(),
-            );
-            if let Some(sink) = ctx.sop_driver_sink.as_ref() {
-                ingress = ingress.with_driver_sink(sink);
-            }
-            ingress
+        let mut ingress = zeroclaw_runtime::sop::dispatch::SopIngress::new(
+            ctx.sop_engine.as_ref(),
+            ctx.sop_audit.as_deref(),
+        );
+        if let Some(sink) = ctx.sop_driver_sink.as_ref() {
+            ingress = ingress.with_driver_sink(sink);
         }
-        .dispatch(
-            zeroclaw_runtime::sop::types::SopTriggerSource::Channel,
-            Some(&topic),
-            Some(&msg.content),
-            None,
-            None,
-        )
-        .await;
+        if let Some(receipt) = strict_receipt {
+            let authorize = |_: &zeroclaw_runtime::sop::Sop| {
+                receipt.sop_effect_guard(&cancellation_token)
+            };
+            ingress
+                .dispatch_channel_authorized(&topic, &msg.content, &cancellation_token, &authorize)
+                .await;
+            if cancellation_token.is_cancelled() {
+                return;
+            }
+        } else {
+            ingress
+                .dispatch(
+                    zeroclaw_runtime::sop::types::SopTriggerSource::Channel,
+                    Some(&topic),
+                    Some(&msg.content),
+                    None,
+                    None,
+                )
+                .await;
+        }
     }
 
     let history_key = runtime_conversation_history_key(ctx.as_ref(), &msg);
