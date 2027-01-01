@@ -181,7 +181,6 @@ pub(super) struct Vault {
 }
 #[cfg(feature = "web-onboarding")]
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct PendingCredentials {
     pub alias: String,
     /// Resume is bound to the same local principal; an old unbound pending
