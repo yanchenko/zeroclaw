@@ -2058,6 +2058,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn old_pending_without_exact_native_path_requires_explicit_reenrollment() {
+        let (_dir, cfg) = fixture();
+        let plan = plan(&cfg, "private", "agent").unwrap();
+        let hash = "0123456789abcdef0123456789abcdef";
+        let pending = prepare_pending(&plan, "shared-operator", 1, hash).unwrap();
+        let mut legacy = serde_json::to_value(&pending).unwrap();
+        legacy.as_object_mut().unwrap().remove("native_library");
+        let old = zeroclaw_config::secrets::SecretStore::new(&plan.config_dir, true)
+            .encrypt_required(&serde_json::to_string(&legacy).unwrap())
+            .unwrap();
+        let path = plan.state.join("web-vault-pending.enc");
+        std::fs::write(&path, &old).unwrap();
+        let controller = WebAccountController::default();
+        assert!(matches!(
+            controller.credential_status(&cfg, "private", "agent", "shared-operator"),
+            Err(error) if error.is::<PendingSetupIncompatible>()
+        ));
+        let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+        assert!(
+            controller
+                .configure_credentials(
+                    &live.handle(),
+                    ConfigureCredentials {
+                        alias: "private".into(),
+                        agent: "agent".into(),
+                        operator: "shared-operator".into(),
+                        api_id: 1,
+                        api_hash: Zeroizing::new(hash.into()),
+                        trusted_library_digest: plan.preview.native_digest,
+                    }
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), old);
+        assert!(!controller.0.lock().await.native_claimed);
+        assert!(!cfg.channels.telegram_account["private"].enabled);
+    }
+
+    #[tokio::test]
     async fn authenticated_pending_identity_is_durable_without_owner_grant_and_cannot_change() {
         let (_dir, cfg) = fixture();
         let plan = plan(&cfg, "private", "agent").unwrap();
