@@ -3,7 +3,6 @@ use parking_lot::RwLock;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-#[cfg(test)]
 use zeroclaw_api::channel::ConversationCapabilityReadiness;
 use zeroclaw_api::channel::{Channel, NativePollNotSent, PollRequest, PollVoteReply, SendMessage};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
@@ -301,6 +300,25 @@ impl Tool for PollTool {
         };
 
         let recipient_id = recipient.unwrap_or_default();
+
+        // An explicitly unsupported native transport may still have a known
+        // recipient denial. Do not mistake that denial for a dismissed form.
+        if channel.capability_declaration().is_some_and(|declaration| {
+            declaration.native_poll == zeroclaw_api::channel::CapabilityImplementation::Unsupported
+        }) && matches!(
+            channel.native_poll_readiness(&recipient_id).await,
+            Some(
+                ConversationCapabilityReadiness::Blocked | ConversationCapabilityReadiness::Unknown
+            )
+        ) {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_tool_string(
+                    "tool-poll-readiness-unavailable",
+                )),
+            });
+        }
 
         let interactive_timeout =
             std::time::Duration::from_secs(duration_minutes.saturating_mul(60));
