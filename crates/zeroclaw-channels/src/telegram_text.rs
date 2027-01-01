@@ -153,7 +153,7 @@ pub(super) fn char_at(text: &str, index: usize) -> Option<char> {
 }
 
 /// Convert Markdown to Telegram HTML format.
-/// Telegram HTML supports: <b>, <i>, <u>, <s>, <code>, <pre>, <a href="...">
+/// Telegram HTML supports: `<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<pre>`, `<a href="...">`
 /// This mirrors OpenClaw's markdownToTelegramHtml approach.
 pub fn markdown_to_telegram_html(text: &str) -> String {
     let text = wrap_markdown_tables(text, 0);
