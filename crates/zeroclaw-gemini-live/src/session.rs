@@ -155,7 +155,9 @@ pub enum Event {
         args: serde_json::Value,
     },
     /// The server cancelled the identified previously issued tool calls.
-    ToolCallCancelled { ids: Vec<String> },
+    ToolCallCancelled {
+        ids: Vec<String>,
+    },
 }
 
 /// An error from establishing or driving a [`Session`].
@@ -909,9 +911,7 @@ fn absorb(se: ServerEvent, handle: &mut Option<String>, opening: &mut Option<Eve
         ServerEvent::ToolCall { name, id, args } => {
             Absorbed::Emit(Event::ToolCall { name, id, args })
         }
-        ServerEvent::ToolCallCancelled { ids } => {
-            Absorbed::Emit(Event::ToolCallCancelled { ids })
-        }
+        ServerEvent::ToolCallCancelled { ids } => Absorbed::Emit(Event::ToolCallCancelled { ids }),
         ServerEvent::ResumptionUpdate {
             new_handle,
             resumable,
