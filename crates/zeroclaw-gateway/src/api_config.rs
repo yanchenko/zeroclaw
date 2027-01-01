@@ -2749,9 +2749,11 @@ pub async fn handle_map_key(
         && !zeroclaw_channels::listing::compiled_speech_provider_modes().contains(&mode)
     {
         return error_response(
-            ConfigApiError::new(ConfigApiCode::ValidationFailed,
-                "speech-to-speech provider mode is not compiled into this binary")
-                .with_path(&path),
+            ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                "speech-to-speech provider mode is not compiled into this binary",
+            )
+            .with_path(&path),
         );
     }
     let _cfg_guard = match state.begin_config_commit().await {
