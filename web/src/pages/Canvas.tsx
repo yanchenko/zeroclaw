@@ -286,19 +286,19 @@ export default function Canvas() {
 
     disarmClear();
     const owner = displayOwnerRef.current;
-    const socket = wsRef.current;
+    const frameSocket = owner.lastFrameSocket;
     const clearVersion = owner.clearVersion;
     try {
       await apiFetch(`/api/canvas/${encodeURIComponent(canvasId)}`, {
         method: 'DELETE',
       });
-      if (displayOwnerRef.current !== owner || owner.clearVersion !== clearVersion) return;
-      const activeSocket = wsRef.current;
-      // An active feed delivers the ordered clear frame; a replacement feed
-      // with a snapshot owns its newer display. Only fall back to the HTTP
-      // result when disconnected or reconnecting left the old display intact.
-      if (activeSocket?.readyState === WebSocket.OPEN &&
-          (activeSocket === socket || owner.lastFrameSocket === activeSocket)) return;
+      // An observed clear frame has already reset the display. If a
+      // replacement feed supplied a frame meanwhile, keep that presentation
+      // even if its socket has since closed. Otherwise the HTTP result can
+      // clear the old display; an open socket alone does not imply a snapshot.
+      if (displayOwnerRef.current !== owner ||
+          owner.clearVersion !== clearVersion ||
+          owner.lastFrameSocket !== frameSocket) return;
       setCurrentFrame(null);
       setHistory([]);
     } catch (err) {
