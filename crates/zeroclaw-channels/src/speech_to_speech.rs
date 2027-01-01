@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "gemini-live-api")]
 mod gemini_owned;
-#[cfg(feature = "gpt-live-api")]
+#[cfg(any(feature = "gpt-live-api", feature = "gpt-live-subscription"))]
 pub mod gpt_live_rtc;
 #[cfg(feature = "grok-live-api")]
 mod grok_live_contract;
@@ -26,7 +26,11 @@ mod grok_live_contract;
 pub(crate) mod grok_live_ws;
 pub mod media;
 pub mod owned_provider;
-#[cfg(any(feature = "gpt-live-api", feature = "grok-live-api"))]
+#[cfg(any(
+    feature = "gpt-live-api",
+    feature = "gpt-live-subscription",
+    feature = "grok-live-api"
+))]
 mod voice_wire_json;
 #[cfg(feature = "grok-live-api")]
 mod websocket_upgrade_guard;

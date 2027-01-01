@@ -1827,6 +1827,10 @@ mod tests {
         assert!(!cfg!(feature = "gemini-live-api") || compiled.contains(&"gemini_live"));
         assert!(!cfg!(feature = "gpt-live-api") || compiled.contains(&"gpt_live"));
         assert!(!cfg!(feature = "grok-live-api") || compiled.contains(&"grok_live"));
+        assert_eq!(
+            cfg!(feature = "gpt-live-subscription"),
+            compiled.contains(&"gpt_live_subscription")
+        );
         let (status, sections) = request(Method::GET, "/api/config/sections", None).await;
         assert_eq!(status, StatusCode::OK);
         let sections: ConfigSectionsResult = serde_json::from_value(sections).unwrap();

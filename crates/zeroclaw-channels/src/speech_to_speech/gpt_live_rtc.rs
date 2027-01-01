@@ -1,4 +1,4 @@
-//! WebRTC media and control transport for one official GPT Live API session.
+//! Shared WebRTC media and control transport for a single GPT Live session.
 
 use std::{
     future::Future,
@@ -144,14 +144,15 @@ async fn receive_audio(
 }
 
 impl GptLivePeer {
-    async fn connect_with_metadata<E, F>(
+    async fn connect_with_metadata<E, F, M>(
         owner: &CancellationToken,
         exchange: E,
         settings: SettingEngine,
-    ) -> Result<(Self, ApiSessionMetadata)>
+    ) -> Result<(Self, M)>
     where
         E: FnOnce(String) -> F,
-        F: Future<Output = Result<(String, ApiSessionMetadata)>>,
+        F: Future<Output = Result<(String, M)>>,
+        M: PeerMetadata,
     {
         ensure!(!owner.is_cancelled(), "voice owner revoked");
         let stop = owner.child_token();
@@ -183,13 +184,11 @@ impl GptLivePeer {
         }
     }
 
-    async fn negotiate<E, F>(
-        lifetime: PeerLifetime,
-        exchange: E,
-    ) -> Result<(Self, ApiSessionMetadata)>
+    async fn negotiate<E, F, M>(lifetime: PeerLifetime, exchange: E) -> Result<(Self, M)>
     where
         E: FnOnce(String) -> F,
-        F: Future<Output = Result<(String, ApiSessionMetadata)>>,
+        F: Future<Output = Result<(String, M)>>,
+        M: PeerMetadata,
     {
         let peer = lifetime.peer.clone();
         let stop = lifetime.stop.clone();
@@ -338,13 +337,13 @@ impl GptLivePeer {
             !answer.is_empty() && answer.len() <= MAX_SDP && !stop.is_cancelled(),
             "voice answer unavailable"
         );
-        {
+        if let Some(session_id) = metadata.api_session_id() {
             let (terminal, receipt) = oneshot::channel();
             *terminal_observer
                 .lock()
                 .map_err(|_| anyhow::Error::msg("voice API finalization unavailable"))? =
                 Some(ApiTerminalObserver {
-                    session_id: metadata.session_id.clone(),
+                    session_id: session_id.to_owned(),
                     terminal: Some(terminal),
                     latest_seconds: None,
                 });
@@ -496,9 +495,35 @@ async fn guarded_write<T, E>(
     result
 }
 
+trait PeerMetadata {
+    fn api_session_id(&self) -> Option<&str>;
+}
+#[cfg(any(feature = "gpt-live-api", test))]
 struct ApiSessionMetadata {
     session_id: String,
     model: String,
+}
+#[cfg(any(feature = "gpt-live-api", test))]
+impl PeerMetadata for ApiSessionMetadata {
+    fn api_session_id(&self) -> Option<&str> {
+        Some(&self.session_id)
+    }
+}
+#[cfg(feature = "gpt-live-subscription")]
+struct SubscriptionSessionMetadata {
+    call_id: String,
+}
+#[cfg(feature = "gpt-live-subscription")]
+impl PeerMetadata for SubscriptionSessionMetadata {
+    fn api_session_id(&self) -> Option<&str> {
+        None
+    }
+}
+#[cfg(test)]
+impl PeerMetadata for () {
+    fn api_session_id(&self) -> Option<&str> {
+        None
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -1029,7 +1054,7 @@ mod tests {
             &owner,
             |_| {
                 calls.fetch_add(1, Ordering::Relaxed);
-                async { Err(anyhow::Error::msg("session refused")) }
+                async { Err::<(String, ()), _>(anyhow::Error::msg("session refused")) }
             },
             local_settings(),
         )
@@ -1041,7 +1066,7 @@ mod tests {
             &owner,
             |_| {
                 calls.fetch_add(1, Ordering::Relaxed);
-                async { Err(anyhow::Error::msg("must not execute")) }
+                async { Err::<(String, ()), _>(anyhow::Error::msg("must not execute")) }
             },
             local_settings(),
         )

@@ -1235,6 +1235,68 @@ impl GrokLiveSpeechProviderConfig {
     }
 }
 
+/// Experimental GPT subscription profile, never a project API key.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub enum GptLiveSubscriptionModel {
+    #[default]
+    #[serde(rename = "gpt-live-1.1-codex")]
+    Codex,
+}
+impl GptLiveSubscriptionModel {
+    pub const fn as_str(self) -> &'static str {
+        "gpt-live-1.1-codex"
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, zeroclaw_macros::ConfigEnum,
+)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub enum GptLiveSubscriptionVoice {
+    Sol,
+    Arbor,
+    Breeze,
+    Cove,
+    Ember,
+    Juniper,
+    Maple,
+    Spruce,
+    Vale,
+}
+
+/// Explicit locally authorized existing account; configuration alone does not authorize voice.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.speech_to_speech.gpt_live_subscription"]
+pub struct GptLiveSubscriptionSpeechProviderConfig {
+    /// Historical subscription voice model.
+    #[serde(default)]
+    pub model: GptLiveSubscriptionModel,
+    /// Optional subscription voice.
+    #[serde(default)]
+    pub voice: Option<GptLiveSubscriptionVoice>,
+    /// Explicit full name of an existing local OAuth account.
+    #[serde(default)]
+    #[credential_class = "external_auth_store"]
+    pub auth_profile: Option<String>,
+}
+impl GptLiveSubscriptionSpeechProviderConfig {
+    pub fn subscription_profile(&self) -> Option<&str> {
+        let profile = self.auth_profile.as_deref()?;
+        let name = profile.strip_prefix("openai-codex:")?;
+        (!name.is_empty()
+            && name.len() <= 128
+            && !name.contains(':')
+            && !name.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .then_some(profile)
+    }
+}
+
 /// Named provider profiles do not activate a channel or authorize a call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -1249,6 +1311,9 @@ pub struct SpeechToSpeechProviders {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub grok_live: HashMap<String, GrokLiveSpeechProviderConfig>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub gpt_live_subscription: HashMap<String, GptLiveSubscriptionSpeechProviderConfig>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1256,17 +1321,26 @@ pub enum SpeechToSpeechProviderEntry<'a> {
     GeminiLive(&'a GeminiLiveSpeechProviderConfig),
     GptLive(&'a GptLiveSpeechProviderConfig),
     GrokLive(&'a GrokLiveSpeechProviderConfig),
+    GptLiveSubscription(&'a GptLiveSubscriptionSpeechProviderConfig),
 }
 
 impl SpeechToSpeechProviders {
     #[must_use]
     pub fn slot_names() -> &'static [&'static str] {
-        &["gemini_live", "gpt_live", "grok_live"]
+        &[
+            "gemini_live",
+            "gpt_live",
+            "grok_live",
+            "gpt_live_subscription",
+        ]
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.gemini_live.is_empty() && self.gpt_live.is_empty() && self.grok_live.is_empty()
+        self.gemini_live.is_empty()
+            && self.gpt_live.is_empty()
+            && self.grok_live.is_empty()
+            && self.gpt_live_subscription.is_empty()
     }
 
     pub fn iter_aliases(&self) -> impl Iterator<Item = (&'static str, &str)> {
@@ -1282,6 +1356,11 @@ impl SpeechToSpeechProviders {
                 self.grok_live
                     .keys()
                     .map(|alias| ("grok_live", alias.as_str())),
+            )
+            .chain(
+                self.gpt_live_subscription
+                    .keys()
+                    .map(|alias| ("gpt_live_subscription", alias.as_str())),
             )
     }
 
@@ -1308,6 +1387,10 @@ impl SpeechToSpeechProviders {
                 .grok_live
                 .get(alias)
                 .map(SpeechToSpeechProviderEntry::GrokLive),
+            "gpt_live_subscription" => self
+                .gpt_live_subscription
+                .get(alias)
+                .map(SpeechToSpeechProviderEntry::GptLiveSubscription),
             _ => None,
         }
     }

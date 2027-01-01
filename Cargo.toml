@@ -515,6 +515,7 @@ speech-to-speech-core = ["zeroclaw-channels/speech-to-speech-core", "zeroclaw-ga
 gemini-live-api = ["speech-to-speech-core", "zeroclaw-channels/gemini-live-api", "zeroclaw-gateway?/gemini-live-api"]
 gpt-live-rtc = ["gpt-live-api"]
 gpt-live-api = ["speech-to-speech-core", "zeroclaw-channels/gpt-live-api", "zeroclaw-gateway?/gpt-live-api"]
+gpt-live-subscription = ["speech-to-speech-core", "zeroclaw-channels/gpt-live-subscription", "zeroclaw-gateway?/gpt-live-subscription"]
 grok-live-ws = ["grok-live-api"]
 grok-live-api = ["speech-to-speech-core", "zeroclaw-channels/grok-live-api", "zeroclaw-gateway?/grok-live-api"]
 channel-line = ["zeroclaw-channels/channel-line"]

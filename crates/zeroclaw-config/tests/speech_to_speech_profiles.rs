@@ -219,3 +219,68 @@ fn grok_named_api_requires_exact_supported_credentials() {
     };
     assert!(profile.api_credentials().is_none());
 }
+
+#[test]
+fn gpt_subscription_profiles_are_typed_and_do_not_alias_the_api_mode() {
+    use zeroclaw_config::providers::{GptLiveSubscriptionModel, GptLiveSubscriptionVoice};
+    let raw = r#"
+[providers.speech_to_speech.gpt_live.office]
+api_key = "fixture-paid-key"
+[providers.speech_to_speech.gpt_live_subscription.office]
+model = "gpt-live-1.1-codex"
+voice = "sol"
+auth_profile = "openai-codex:office"
+"#;
+    let config: Config = toml::from_str(raw).unwrap();
+    assert!(Config::unknown_provider_families(raw).is_empty());
+    let reloaded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+    let Some(SpeechToSpeechProviderEntry::GptLiveSubscription(profile)) = reloaded
+        .providers
+        .speech_to_speech
+        .find(&SpeechToSpeechProviderRef::new(
+            "gpt_live_subscription.office",
+        ))
+    else {
+        panic!("expected subscription family");
+    };
+    assert_eq!(profile.model, GptLiveSubscriptionModel::Codex);
+    assert_eq!(profile.voice, Some(GptLiveSubscriptionVoice::Sol));
+    assert_eq!(profile.subscription_profile(), Some("openai-codex:office"));
+    assert!(
+        reloaded
+            .providers
+            .speech_to_speech
+            .find(&SpeechToSpeechProviderRef::new(
+                "gpt_live_subscription.default"
+            ))
+            .is_none()
+    );
+    let auth_field_name = "providers.speech_to_speech.gpt_live_subscription.office.auth_profile";
+    assert_eq!(
+        reloaded
+            .prop_fields()
+            .iter()
+            .find(|field| field.name == auth_field_name)
+            .unwrap()
+            .credential_class,
+        Some(CredentialSurfaceClass::ExternalAuthStore)
+    );
+    for invalid in [
+        "api_key = \"not-permitted\"",
+        "model = \"gpt-live-1.2\"",
+        "voice = \"marin\"",
+    ] {
+        let raw = format!("[providers.speech_to_speech.gpt_live_subscription.office]\n{invalid}");
+        assert!(toml::from_str::<Config>(&raw).is_err(), "{invalid}");
+    }
+    for invalid in [
+        "owner",
+        "openai-codex:",
+        "openai-codex:owner:other",
+        "other:owner",
+    ] {
+        let mut profile = profile.clone();
+        profile.auth_profile = Some(invalid.into());
+        assert!(profile.subscription_profile().is_none());
+    }
+}
