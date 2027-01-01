@@ -1465,8 +1465,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
           <div className="flex items-center justify-between gap-3 flex-wrap">
             {title ? (
               <h2
-                className="text-lg font-semibold"
-                style={{ color: "var(--pc-text-primary)" }}
+                className="text-lg font-semibold text-pc-text"
               >
                 {title}
               </h2>
@@ -1521,7 +1520,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
             style={{ color: "var(--pc-text-muted)" }}
           >
             {t("fieldform.no_fields_under")}{" "}
-            <code style={{ color: "var(--pc-text-faint)" }}>{prefix}</code>.
+            <code className="text-pc-text-faint">{prefix}</code>.
           </div>
         ) : (
           <form
@@ -1534,15 +1533,14 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
           >
             {visibleEntries.length === 0 ? (
               <div
-                className="px-4 py-6 text-sm text-center"
-                style={{ color: "var(--pc-text-muted)" }}
+                className="px-4 py-6 text-sm text-center text-pc-text-muted"
               >
                 {filter.trim().length === 0 ? (
                   <>{t("fieldform.no_configurable_settings")}</>
                 ) : (
                   <>
                     {t("fieldform.no_fields_match")}{" "}
-                    <code style={{ color: "var(--pc-text-faint)" }}>
+                    <code className="text-pc-text-faint">
                       {filter}
                     </code>
                     .
@@ -1592,8 +1590,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
             style={{ borderColor: "var(--pc-border)" }}
           >
             <h3
-              className="text-sm font-semibold mb-3"
-              style={{ color: "var(--pc-text-primary)" }}
+              className="text-sm font-semibold mb-3 text-pc-text"
             >
               {t("fieldform.tool_permissions_title")}
             </h3>
@@ -1650,22 +1647,22 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
                     {invalidNumberDraftMessage(invalidPath)}
                   </span>
                 ) : topError ? (
-                  <span style={{ color: "var(--color-status-error)" }}>
+                  <span className="text-status-error">
                     ⚠ {topError}
                   </span>
                 ) : savedAt && unsavedCount === 0 ? (
-                  <span style={{ color: "var(--color-status-success)" }}>
+                  <span className="text-status-success">
                     ✓ {savedAt}
                   </span>
                 ) : unsavedCount > 0 ? (
-                  <span style={{ color: "var(--pc-text-secondary)" }}>
+                  <span className="text-pc-text-secondary">
                     {unsavedCount}{" "}
                     {unsavedCount === 1
                       ? t("fieldform.unsaved_change")
                       : t("fieldform.unsaved_changes")}
                   </span>
                 ) : (
-                  <span style={{ color: "var(--pc-text-faint)" }}>
+                  <span className="text-pc-text-faint">
                     {t("fieldform.no_unsaved_changes")}
                   </span>
                 )}
@@ -1757,8 +1754,7 @@ function SecretMapBlock({
   return (
     <div className="px-4 py-3">
       <div
-        className="block text-sm font-medium font-sans break-words"
-        style={{ color: "var(--pc-text-primary)" }}
+        className="block text-sm font-medium font-sans break-words text-pc-text"
         title={`${entry.path}${entry.type_hint ? ` — ${entry.type_hint}` : ""}`}
       >
         {humanizeFieldLabel(entry.path)}
@@ -1768,13 +1764,12 @@ function SecretMapBlock({
         </span>
       </div>
       <code
-        className="block text-[11px] font-mono break-all mt-0.5"
-        style={{ color: "var(--pc-text-faint)" }}
+        className="block text-[11px] font-mono break-all mt-0.5 text-pc-text-faint"
       >
         {entry.path}
       </code>
       {description && (
-        <p className="text-xs mt-0.5" style={{ color: "var(--pc-text-secondary)" }}>
+        <p className="text-xs mt-0.5 text-pc-text-secondary">
           {description}
         </p>
       )}
@@ -1784,7 +1779,7 @@ function SecretMapBlock({
         style={{ borderColor: "var(--pc-border)" }}
       >
         {existingKeys.length === 0 ? (
-          <p className="px-4 py-2 text-xs" style={{ color: "var(--pc-text-muted)" }}>
+          <p className="px-4 py-2 text-xs text-pc-text-muted">
             {t("fieldform.secret_map_empty")}
           </p>
         ) : (
@@ -2100,14 +2095,12 @@ function FieldRow({
       <div className="px-4 py-3 flex items-center justify-between gap-3 opacity-70">
         <div className="min-w-0 flex-1">
           <code
-            className="text-xs font-mono line-through break-all"
-            style={{ color: "var(--pc-text-muted)" }}
+            className="text-xs font-mono line-through break-all text-pc-text-muted"
           >
             {entry.path}
           </code>
           <p
-            className="text-xs mt-0.5"
-            style={{ color: "var(--pc-text-muted)" }}
+            className="text-xs mt-0.5 text-pc-text-muted"
           >
             {t("fieldform.staged_for_removal")}
           </p>
@@ -2130,8 +2123,7 @@ function FieldRow({
       <div className="flex items-start justify-between gap-3">
         <div className="flex-1 min-w-0">
           <label
-            className="block text-sm font-medium font-sans break-words"
-            style={{ color: "var(--pc-text-primary)" }}
+            className="block text-sm font-medium font-sans break-words text-pc-text"
             htmlFor={entry.path}
             title={`${entry.path}${entry.type_hint ? ` — ${entry.type_hint}` : ""}`}
           >
@@ -2154,15 +2146,13 @@ function FieldRow({
               the field is still unambiguously identifiable, but the humanized
               leaf above is now the primary label. */}
           <code
-            className="block text-[11px] font-mono break-all mt-0.5"
-            style={{ color: "var(--pc-text-faint)" }}
+            className="block text-[11px] font-mono break-all mt-0.5 text-pc-text-faint"
           >
             {entry.path}
           </code>
           {description && (
             <p
-              className="text-xs mt-0.5"
-              style={{ color: "var(--pc-text-secondary)" }}
+              className="text-xs mt-0.5 text-pc-text-secondary"
             >
               {description}
             </p>
@@ -2267,7 +2257,7 @@ function FieldRow({
               className="input-electric w-full px-3 py-2 text-sm"
               placeholder={t("fieldform.model_input_unreachable_placeholder")}
             />
-            <p className="text-xs" style={{ color: "var(--pc-text-muted)" }}>
+            <p className="text-xs text-pc-text-muted">
               {t("fieldform.model_catalog_unreachable_help")}{" "}
               <code>{modelFallbackExample(entry.path)}</code>).
             </p>
@@ -2283,7 +2273,7 @@ function FieldRow({
               placeholder={t("fieldform.fetching_models_placeholder")}
               disabled
             />
-            <p className="text-xs" style={{ color: "var(--pc-text-muted)" }}>
+            <p className="text-xs text-pc-text-muted">
               {t("fieldform.fetching_models_help")}
             </p>
           </>
@@ -2494,8 +2484,7 @@ function FieldRow({
 
         {error && (
           <p
-            className="mt-1 text-sm"
-            style={{ color: "var(--color-status-error)" }}
+            className="mt-1 text-sm text-status-error"
           >
             <span className="font-mono text-xs">{error.code}</span>:{" "}
             {error.message}
@@ -2551,7 +2540,7 @@ function ArrayFieldEditor({
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs" style={{ color: "var(--pc-text-faint)" }}>
+        <span className="text-xs text-pc-text-faint">
           {rows.length}{" "}
           {rows.length === 1
             ? t("fieldform.entry")
@@ -2607,8 +2596,7 @@ function ArrayFieldEditor({
         <>
           {rows.length === 0 ? (
             <p
-              className="text-xs italic px-1 py-2"
-              style={{ color: "var(--pc-text-faint)" }}
+              className="text-xs italic px-1 py-2 text-pc-text-faint"
             >
               {t("fieldform.no_entries_add_one")}
             </p>
@@ -2737,7 +2725,7 @@ function ObjectArrayEditor({
   if (!elementProps || elementProps.length === 0) {
     return (
       <div className="space-y-1.5">
-        <p className="text-xs" style={{ color: "var(--pc-text-muted)" }}>
+        <p className="text-xs text-pc-text-muted">
           {t("fieldform.element_shape_unavailable")}
         </p>
         <textarea
@@ -2755,7 +2743,7 @@ function ObjectArrayEditor({
   return (
     <div className="space-y-2" id={inputId}>
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs" style={{ color: "var(--pc-text-faint)" }}>
+        <span className="text-xs text-pc-text-faint">
           {rows.length}{" "}
           {rows.length === 1 ? t("fieldform.entry") : t("fieldform.entries")}
         </span>
@@ -2769,8 +2757,7 @@ function ObjectArrayEditor({
       </div>
       {rows.length === 0 ? (
         <p
-          className="text-xs italic px-1 py-2"
-          style={{ color: "var(--pc-text-faint)" }}
+          className="text-xs italic px-1 py-2 text-pc-text-faint"
         >
           {t("fieldform.no_entries_create_one")}
         </p>
@@ -2787,14 +2774,12 @@ function ObjectArrayEditor({
             >
               <div className="flex items-center justify-between">
                 <span
-                  className="text-xs font-mono"
-                  style={{ color: "var(--pc-text-faint)" }}
+                  className="text-xs font-mono text-pc-text-faint"
                 >
                   [{rowIdx}]
                   {typeof row.name === "string" && row.name.length > 0 && (
                     <span
-                      className="ml-2"
-                      style={{ color: "var(--pc-text-secondary)" }}
+                      className="ml-2 text-pc-text-secondary"
                     >
                       {row.name}
                     </span>
@@ -2844,14 +2829,12 @@ function ObjectArrayField({
   return (
     <div>
       <label
-        className="block text-xs font-mono"
-        style={{ color: "var(--pc-text-secondary)" }}
+        className="block text-xs font-mono text-pc-text-secondary"
       >
         {meta.key}
         {meta.optional && (
           <span
-            className="ml-1.5 text-[10px]"
-            style={{ color: "var(--pc-text-faint)" }}
+            className="ml-1.5 text-[10px] text-pc-text-faint"
           >
             {t("fieldform.optional_label")}
           </span>
@@ -2859,8 +2842,7 @@ function ObjectArrayField({
       </label>
       {meta.description && (
         <p
-          className="text-[11px] mt-0.5"
-          style={{ color: "var(--pc-text-muted)" }}
+          className="text-[11px] mt-0.5 text-pc-text-muted"
         >
           {meta.description}
         </p>
@@ -2995,7 +2977,7 @@ function KeyValueChipEditor({
   return (
     <div className="space-y-1.5 mt-1">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs" style={{ color: "var(--pc-text-faint)" }}>
+        <span className="text-xs text-pc-text-faint">
           {pairs.length}{" "}
           {pairs.length === 1 ? t("fieldform.entry") : t("fieldform.entries")}
         </span>
@@ -3079,8 +3061,7 @@ function KeyValueChipEditor({
         <>
           {pairs.length === 0 ? (
             <p
-              className="text-[11px] italic"
-              style={{ color: "var(--pc-text-faint)" }}
+              className="text-[11px] italic text-pc-text-faint"
             >
               {t("fieldform.no_entries")}
             </p>
@@ -3095,7 +3076,7 @@ function KeyValueChipEditor({
                     className="input-electric flex-1 px-2 py-1 text-sm font-mono"
                     placeholder={t("fieldform.key_placeholder")}
                   />
-                  <span style={{ color: "var(--pc-text-faint)" }}>=</span>
+                  <span className="text-pc-text-faint">=</span>
                   <input
                     type="text"
                     value={v}
@@ -3152,11 +3133,11 @@ function DriftDiff({ drift }: { drift: DriftEntry }) {
     >
       <span>
         {t("fieldform.drift_in_memory")}{" "}
-        <code style={{ color: "var(--pc-text-secondary)" }}>{inMem}</code>
+        <code className="text-pc-text-secondary">{inMem}</code>
       </span>
       <span>
         {t("fieldform.drift_on_disk")}{" "}
-        <code style={{ color: "var(--pc-text-secondary)" }}>{onDisk}</code>
+        <code className="text-pc-text-secondary">{onDisk}</code>
       </span>
     </div>
   );
