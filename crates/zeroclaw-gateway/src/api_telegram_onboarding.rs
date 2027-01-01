@@ -19,7 +19,8 @@ use std::net::{IpAddr, SocketAddr};
 use zeroclaw_config::schema::{Config, TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT, TelegramAccountConfig};
 use zeroclaw_telegram_account_native::{
     AccountOwnerRequired, AuthenticateEnrollment, ConfigureCredentials, LoginMethod,
-    MissingNativeLibrary, NativeInstallationTrustRequired, WebAccountController,
+    MissingNativeLibrary, NativeInstallationTrustRequired, PendingSetupIncompatible,
+    WebAccountController,
 };
 use zeroize::Zeroizing;
 
@@ -153,6 +154,14 @@ fn native_preflight_error(error: anyhow::Error) -> HttpResult<Response> {
             })),
         )));
     }
+    if error.is::<PendingSetupIncompatible>() {
+        return Ok(no_store((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "telegram_pending_incompatible", "message": "Telegram existing pending setup cannot be resumed"
+            })),
+        )));
+    }
     Err(unavailable(error))
 }
 #[derive(Deserialize)]
@@ -233,8 +242,7 @@ async fn credential_status(
     }
     match controller.credential_status(&guard.current_config(), &form.alias, &form.agent, &id) {
         Ok(status) => Ok(no_store(Json(status))),
-        Err(error) if error.is::<AccountOwnerRequired>() => Ok(owner_required()),
-        Err(error) => Err(unavailable(error)),
+        Err(error) => native_preflight_error(error),
     }
 }
 #[derive(Deserialize)]
@@ -277,8 +285,7 @@ async fn configure_credentials(
         .await
     {
         Ok(()) => Ok(no_store(StatusCode::NO_CONTENT)),
-        Err(error) if error.is::<AccountOwnerRequired>() => Ok(owner_required()),
-        Err(error) => Err(unavailable(error)),
+        Err(error) => native_preflight_error(error),
     }
 }
 #[derive(Deserialize)]
@@ -318,16 +325,10 @@ async fn authenticate(
         .await
     {
         Ok(()) => Ok(no_store(StatusCode::NO_CONTENT)),
-        Err(error) if error.is::<AccountOwnerRequired>() => Ok(owner_required()),
-        Err(error) if error.is::<NativeInstallationTrustRequired>() => Ok(no_store((
-            StatusCode::CONFLICT,
-            Json(
-                serde_json::json!({"code":"telegram_native_trust_required","message":"TDLib installation is not independently trusted"}),
-            ),
-        ))),
-        Err(error) => Err(unavailable(error)),
+        Err(error) => native_preflight_error(error),
     }
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Access {

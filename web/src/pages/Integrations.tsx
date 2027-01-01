@@ -96,7 +96,7 @@ export default function Integrations() {
       <Card className="p-4 space-y-2">
         <h2 className="font-semibold">{t('telegram_account.title')}</h2>
         <p className="text-sm text-pc-text-muted">{t('telegram_account.owner_required')}</p>
-        <Button variant="ghost" onClick={()=>navigate('/config/channels/telegram_account')}>Telegram Account settings</Button>
+        <Button variant="ghost" onClick={()=>navigate('/config/channels/telegram_account')}>{t('telegram_account.settings')}</Button>
       </Card>
 
       {error ? (

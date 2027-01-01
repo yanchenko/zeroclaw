@@ -314,7 +314,7 @@ export default function Config() {
       // can authorize a user (no /bind message) right where you configured it.
       const channelExtraTabs: SectionTabSpec[] = [];
       if (activeSection.key === "channels" && typeParam === "telegram_account") {
-        for (const [key, label] of [["credentials", "Credentials"], ["access", "Access"], ["native", "Native status"]] as const) {
+        for (const [key, label] of [["credentials", t("telegram_account.tab.credentials")], ["access", t("telegram_account.tab.access")], ["native", t("telegram_account.tab.native")]] as const) {
           channelExtraTabs.push({ key, label, render: () => (
             <TelegramAccountOnboarding key={key} channelAlias={aliasParam} view={key} onBound={fetchDrift} />
           ) });
@@ -333,7 +333,7 @@ export default function Config() {
       ) {
         channelExtraTabs.push({
           key: "bind",
-          label: "Bind identity",
+          label: typeParam === "telegram_account" ? t("telegram_account.tab.bind") : "Bind identity",
           render: () => (
             <BindChannelForm
               key={`${reloadKey}-${typeParam}-${aliasParam}-bind`}

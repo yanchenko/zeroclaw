@@ -54,6 +54,15 @@ impl std::fmt::Display for AccountOwnerRequired {
 }
 impl std::error::Error for AccountOwnerRequired {}
 
+#[derive(Debug)]
+pub struct PendingSetupIncompatible;
+impl std::fmt::Display for PendingSetupIncompatible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Telegram existing pending setup cannot be resumed")
+    }
+}
+impl std::error::Error for PendingSetupIncompatible {}
+
 fn exact_owner<'a>(config: &'a Config, alias: &str, expected: Option<&str>) -> Result<&'a str> {
     let owner = config
         .telegram_account_owner(alias)
@@ -339,7 +348,7 @@ fn read_pending_scope(
 ) -> Result<PendingCredentials> {
     let path = private_dir(&plan.state, false)?;
     let vault = Vault::open(&plan.config_dir, &path, &plan.preview.alias)?;
-    let pending = vault.read_pending()?;
+    let pending = vault.read_pending().map_err(|_| PendingSetupIncompatible)?;
     ensure!(
         pending.alias == plan.preview.alias
             && pending.agent == plan.preview.agent

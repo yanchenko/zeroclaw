@@ -35,7 +35,7 @@ mod linux {
     use super::super::authenticated_bootstrap::digest_library;
     use super::*;
     use std::{
-        collections::{HashMap, HashSet, VecDeque},
+        collections::{HashSet, VecDeque},
         ffi::{OsStr, OsString},
         io::Read,
         os::unix::fs::MetadataExt,
@@ -158,6 +158,9 @@ mod linux {
         Ok(())
     }
     pub(super) fn protected_file(path: &Path) -> Result<()> {
+        protected_path(path, false)
+    }
+    fn protected_path(path: &Path, directory: bool) -> Result<()> {
         ensure!(
             path.is_absolute() && path.canonicalize()? == path,
             "Native trust path is not canonical"
@@ -167,7 +170,7 @@ mod linux {
             protected_metadata(ancestor, &meta)?;
             ensure!(
                 !meta.file_type().is_symlink()
-                    && if index == 0 {
+                    && if index == 0 && !directory {
                         meta.is_file()
                     } else {
                         meta.is_dir()
@@ -191,6 +194,9 @@ mod linux {
     /// Do not canonicalize and then forget the loader-visible path. Walk the
     /// raw path and each symlink target under the same root protection checks.
     pub(super) fn protected_resolution(raw: &Path) -> Result<PathBuf> {
+        protected_resolution_kind(raw, false)
+    }
+    fn protected_resolution_kind(raw: &Path, directory: bool) -> Result<PathBuf> {
         ensure!(raw.is_absolute(), "Native loader path is relative");
         let mut queue = parts(raw)?;
         let mut path = PathBuf::from("/");
@@ -229,7 +235,7 @@ mod linux {
                 path = entry;
             }
         }
-        protected_file(&path)?;
+        protected_path(&path, directory)?;
         ensure!(
             raw.canonicalize()? == path,
             "Native loader resolution changed"
@@ -371,25 +377,7 @@ mod linux {
         let _ = reader.join();
         Ok(String::from_utf8(bytes)?)
     }
-    fn elf_identity(path: &Path) -> Result<Vec<String>> {
-        let header = static_tool(
-            "/usr/bin/readelf",
-            &[OsStr::new("-h"), path.as_os_str()],
-            false,
-        )?;
-        ["Class", "Data", "Machine"]
-            .iter()
-            .map(|name| {
-                header
-                    .lines()
-                    .filter_map(|line| line.trim().split_once(':'))
-                    .find(|(field, _)| *field == *name)
-                    .map(|(_, value)| value.trim().to_owned())
-                    .ok_or_else(|| anyhow::Error::msg("Native ELF header invalid"))
-            })
-            .collect()
-    }
-    fn needed(path: &Path) -> Result<Vec<String>> {
+    fn verify_current_executable(path: &Path) -> Result<()> {
         let dynamic = static_tool(
             "/usr/bin/readelf",
             &[OsStr::new("-dW"), path.as_os_str()],
@@ -408,26 +396,52 @@ mod linux {
             .any(|tag| dynamic.contains(tag)),
             "Native object has unsupported loader directives"
         );
-        dynamic
-            .lines()
-            .filter(|line| line.contains("(NEEDED)"))
-            .map(|line| {
-                let name = line
-                    .split_once("Shared library: [")
-                    .and_then(|(_, tail)| tail.trim().strip_suffix(']'))
-                    .ok_or_else(|| anyhow::Error::msg("Native dependency name invalid"))?;
-                ensure!(
-                    !name.is_empty()
-                        && name
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b)),
-                    "Native dependency name invalid"
-                );
-                Ok(name.into())
-            })
-            .collect()
+        Ok(())
     }
-    fn loader_cache(pin: &NativeTrustPin) -> Result<HashMap<String, Vec<PathBuf>>> {
+    fn present(path: &Path) -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+    fn verify_default_loader_directories() -> Result<()> {
+        let architecture = match std::env::consts::ARCH {
+            "x86_64" => "x86_64-linux-gnu",
+            "aarch64" => "aarch64-linux-gnu",
+            _ => anyhow::bail!("Unsupported native loader architecture"),
+        };
+        for base in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
+            for raw in [PathBuf::from(base), PathBuf::from(base).join(architecture)] {
+                if !present(&raw)? {
+                    continue;
+                }
+                let directory = protected_resolution_kind(&raw, true)?;
+                ensure!(
+                    standard(&directory),
+                    "Native loader default directory escaped system paths"
+                );
+                let hwcaps = directory.join("glibc-hwcaps");
+                if present(&hwcaps)? {
+                    let hwcaps = protected_resolution_kind(&hwcaps, true)?;
+                    ensure!(
+                        standard(&hwcaps),
+                        "Native hwcaps directory escaped system paths"
+                    );
+                    for (index, entry) in std::fs::read_dir(&hwcaps)?.enumerate() {
+                        ensure!(index < 64, "Native hwcaps directories exceed bound");
+                        let directory = protected_resolution_kind(&entry?.path(), true)?;
+                        ensure!(
+                            standard(&directory),
+                            "Native hwcaps directory escaped system paths"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn verify_loader_cache(pin: &NativeTrustPin) -> Result<()> {
         protected_file(Path::new("/etc/ld.so.cache"))?;
         let helper = if Path::new("/usr/sbin/ldconfig.real").exists() {
             "/usr/sbin/ldconfig.real"
@@ -435,23 +449,21 @@ mod linux {
             "/usr/sbin/ldconfig"
         };
         let output = static_tool(helper, &[OsStr::new("-p")], true)?;
-        let mut cache: HashMap<String, Vec<PathBuf>> = HashMap::new();
         for line in output.lines() {
             if let Some((left, right)) = line.split_once(" => ") {
-                let name = left
-                    .split_whitespace()
-                    .next()
-                    .ok_or_else(|| anyhow::Error::msg("Native loader cache invalid"))?;
+                ensure!(
+                    !left.trim().is_empty() && !right.trim().is_empty(),
+                    "Native loader cache invalid"
+                );
                 let raw = PathBuf::from(right.trim());
                 ensure!(allowed_raw(&raw), "Untrusted loader cache entry");
                 let canonical = protected_resolution(&raw)?;
                 pin.allow_dependency(&canonical)?;
-                cache.entry(name.into()).or_default().push(raw);
             }
         }
-        Ok(cache)
+        Ok(())
     }
-    fn mapped_objects(pin: &NativeTrustPin, executable: &Path) -> Result<Vec<PathBuf>> {
+    fn verify_mapped_objects(pin: &NativeTrustPin, executable: &Path) -> Result<()> {
         let mut maps = String::new();
         std::fs::File::open("/proc/self/maps")?
             .take(MAX_OUTPUT + 1)
@@ -492,43 +504,6 @@ mod linux {
                 objects.len() <= MAX_FILES,
                 "Native mapped objects exceed bound"
             );
-        }
-        Ok(objects.into_iter().collect())
-    }
-    fn verify_dependency_closure(pin: &NativeTrustPin, mut queue: Vec<PathBuf>) -> Result<()> {
-        let cache = loader_cache(pin)?;
-        let expected = elf_identity(&pin.library)?;
-        let mut seen = HashSet::new();
-        while let Some(path) = queue.pop() {
-            if !seen.insert(path.clone()) {
-                continue;
-            }
-            ensure!(
-                seen.len() <= MAX_FILES && elf_identity(&path)? == expected,
-                "Native dependency architecture or bound mismatch"
-            );
-            for name in needed(&path)? {
-                let candidates = cache
-                    .get(&name)
-                    .ok_or_else(|| anyhow::Error::msg("Native system dependency unavailable"))?;
-                let mut eligible = false;
-                for raw in candidates {
-                    ensure!(
-                        allowed_raw(raw),
-                        "Native cache path outside trusted system/install directories"
-                    );
-                    let candidate = protected_resolution(raw)?;
-                    pin.allow_dependency(&candidate)?;
-                    if elf_identity(&candidate)? == expected {
-                        eligible = true;
-                        queue.push(candidate);
-                    }
-                }
-                ensure!(
-                    eligible,
-                    "Native dependency has no protected compatible implementation"
-                );
-            }
         }
         Ok(())
     }
@@ -581,9 +556,14 @@ mod linux {
         let digest = bounded_digest(library)?;
         pin.validate(library, &digest)?;
         let executable = pin.service_executable()?;
-        let mut objects = mapped_objects(&pin, &executable)?;
-        objects.extend([library.to_owned(), executable]);
-        verify_dependency_closure(&pin, objects)?;
+        verify_default_loader_directories()?;
+        verify_loader_cache(&pin)?;
+        // The administrator installer checks the exact TDLib and bundled
+        // closure. System package updates are inside the admin trust boundary.
+        // Recheck the actual current daemon's own loader directives, because
+        // upgrading the executable should not require Telegram re-enrollment.
+        verify_current_executable(&executable)?;
+        verify_mapped_objects(&pin, &executable)?;
         Ok(digest)
     }
 }

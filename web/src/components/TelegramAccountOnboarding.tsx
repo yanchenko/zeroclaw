@@ -70,7 +70,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
   const [promptValue, setPromptValue] = useState('');
   const [allowChat, setAllowChat] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<'failed' | 'native_library_missing' | 'owner_required' | 'native_trust_required' | null>(null);
+  const [error, setError] = useState<'failed' | 'native_library_missing' | 'owner_required' | 'native_trust_required' | 'pending_incompatible' | null>(null);
   const refreshSequence = useRef(0);
   const authorityGeneration = useRef(0);
   const statusRequest = useRef<AbortController | null>(null);
@@ -123,6 +123,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
         // candidate. The current card may remain to explain retrying.
         freshRef.current = false;
         setFresh(false);
+        prepared.current = false;
         clearInputs();
         setStatus(currentStatus => currentStatus ? {
           phase:'unavailable',alias:null,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,chat_consent_after_binding:false,verified_identity:null,
@@ -182,6 +183,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
         if (forbidden(err)) invalidate();
         else if (err instanceof ApiError && err.status === 409 && err.envelope.code === 'telegram_native_library_missing') setError('native_library_missing');
         else if (err instanceof ApiError && err.status === 409 && err.envelope.code === 'telegram_native_trust_required') setError('native_trust_required');
+        else if (err instanceof ApiError && err.status === 409 && err.envelope.code === 'telegram_pending_incompatible') setError('pending_incompatible');
         else if (err instanceof ApiError && err.status === 409 && err.envelope.code === 'telegram_account_owner_required') { clearInputs(); setError('owner_required'); }
         else setError('failed');
       }
@@ -226,18 +228,18 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
   return (
     <Card className="p-5 space-y-4 max-w-3xl">
       <div>
-        <h2 className="text-base font-semibold">{view === 'native' ? 'Native status' : view === 'credentials' ? 'Application credentials' : view === 'access' ? 'Telegram access' : t('telegram_account.title')}</h2>
+        <h2 className="text-base font-semibold">{view === 'native' ? t('telegram_account.tab.native') : view === 'credentials' ? t('telegram_account.credentials.title') : view === 'access' ? t('telegram_account.access.title') : t('telegram_account.title')}</h2>
         {!active && (view === 'bind') && <p className="text-sm text-pc-text-muted">{t('telegram_account.description')}</p>}
       </div>
       <p className={phase === 'confirm_owner' ? 'sr-only' : 'text-sm font-medium'} aria-live="polite">{t('telegram_account.phase.' + phase)}</p>
       {error && <p role="alert" className="text-sm text-status-error">{t('telegram_account.' + error)}</p>}
       {view === 'native' && nativeStatus && <dl className="text-sm break-all">
-        <dt>Native library</dt><dd>{nativeStatus.path}</dd>
-        <dt>SHA-256</dt><dd className="font-mono">{nativeStatus.sha256 ?? 'Unavailable'}</dd>
-        <dt>Installation trust</dt><dd>{nativeStatus.trusted ? 'Verified' : 'Administrator installation required'}</dd>
+        <dt>{t('telegram_account.native.path')}</dt><dd>{nativeStatus.path}</dd>
+        <dt>{t('telegram_account.native.sha')}</dt><dd className="font-mono">{nativeStatus.sha256 ?? t('telegram_account.native.unavailable')}</dd>
+        <dt>{t('telegram_account.native.trust')}</dt><dd>{nativeStatus.trusted ? t('telegram_account.native.verified') : t('telegram_account.native.admin_required')}</dd>
       </dl>}
       {view === 'credentials' && preview && credentials && (
-        credentials.configured ? <p className="text-sm">Credentials configured (API ID {credentials.api_id})</p> :
+        credentials.configured ? <p className="text-sm">{t('telegram_account.credentials.configured')} ({t('telegram_account.api_id')} {credentials.api_id})</p> :
         <form className="space-y-3" onSubmit={e => {
           e.preventDefault();
           const id = Number(apiId);
@@ -249,10 +251,10 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
           <label className="block text-sm">{t('telegram_account.api_id')}<input className={inputClass} type="number" min="1" max="2147483647" value={apiId} onChange={e=>setApiId(e.target.value)} required /></label>
           <label className="block text-sm">{t('telegram_account.api_hash')}<input className={inputClass} type="password" maxLength={32} pattern="[A-Fa-f0-9]{32}" autoComplete="off" value={apiHash} onChange={e=>setApiHash(e.target.value)} required /></label>
           <p className="text-xs text-pc-text-muted">{t('telegram_account.storage')}</p>
-          <Button type="submit" disabled={busy}>Save credentials</Button>
+          <Button type="submit" disabled={busy}>{t('telegram_account.credentials.save')}</Button>
         </form>
       )}
-      {view === 'bind' && canStart && credentials?.configured === false && <p className="text-sm">Configure Telegram application credentials in the Credentials tab first.</p>}
+      {view === 'bind' && canStart && credentials?.configured === false && <p className="text-sm">{t('telegram_account.credentials.first')}</p>}
       {view === 'bind' && canStart && preview && credentials?.configured && (
         <form className="space-y-3" onSubmit={e => {
           e.preventDefault();
@@ -268,7 +270,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
       )}
       {view === 'bind' && fresh && (status.authenticated_self_id || candidate) && <div className="text-sm">
         <p>{t('telegram_account.self_id')}: {status.authenticated_self_id ?? candidate?.self_id}</p>
-        {!active && (view === 'bind') && <p>Telegram authenticated. Configure the permitted contact in Access.</p>}
+        {!active && (view === 'bind') && <p>{t('telegram_account.access.configure')}</p>}
       </div>}
       {view === 'access' && fresh && phase === 'authenticated_unbound' && status.setup_id && (
         <form className="space-y-3" onSubmit={e=>{
@@ -281,8 +283,8 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
           <Button type="submit" disabled={busy || !identity.trim()}>{t('telegram_account.continue')}</Button>
         </form>
       )}
-      {view === 'access' && canStart && <p className="text-sm">Sign in via Bind identity first.</p>}
-      {view !== 'access' && error && <Button variant="ghost" disabled={busy} onClick={()=>void prepare()}>Retry</Button>}
+      {view === 'access' && canStart && <p className="text-sm">{t('telegram_account.access.login_first')}</p>}
+      {view !== 'access' && error && <Button variant="ghost" disabled={busy} onClick={()=>void prepare()}>{t('telegram_account.retry')}</Button>}
       {(view === 'bind') && fresh && phase === 'qr' && status.qr_matrix && (
         <div className="space-y-2">
           <p className="text-sm">{t('telegram_account.qr_scan')}</p>

@@ -53,8 +53,9 @@ smoke test. No live feature claim is made by these fixtures.
 ## Administrator-managed TDLib trust for the web login-only flow (Linux)
 
 A hash displayed in the dashboard describes the local file; it is not approval
-to execute it. The login-only route requires an independently trusted Linux
-installation. The older explicit setup route remains during migration.
+to execute it. Managed web login requires an independently trusted Linux
+installation. The OS administrator and root-managed system package/loader
+configuration are inside the trust boundary.
 
 The OS administrator must independently verify the native artifact's provenance,
 including the CI source/run and archive receipt, and obtain expected binary and
@@ -68,6 +69,10 @@ UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_ORIGIN_PATH. The
 administrator's installer statically inspects the exact verified TDLib bytes
 and transitive system dependencies using readelf and the protected loader
 cache. It does not use ldd or execute the library during this validation.
+At native load the runtime rechecks the protected raw cache paths, currently
+mapped objects, exact declared artifact/bundled pins and the actual daemon's
+loader directives. It does not repeat the installer dependency traversal on
+every load.
 
 Run the trusted installer as root with the independently verified inputs and
 the TDLib version/commit pinned by the deployed wrapper:
@@ -88,7 +93,14 @@ or replace their path ancestors. Configure the account's local native library
 path to that exact installed artifact before restarting. Existing protected
 enrollments and pending login scopes must not silently move to another library
 or digest: if an existing exact scope does not match, use an explicit repair
-or enrollment procedure instead.
+or enrollment procedure instead. Experimental pending records from older
+unmerged versions cannot be reused if the exact format/path does not match.
+With the daemon stopped and after verifying that the account is disabled and
+has no published enrollment, the administrator can move its private state
+directory to a protected backup outside the active account directory, restart
+the daemon, and configure credentials and sign in again. Do not delete or
+move another account's state, the general config secret store, or a saved
+enrolled account under this pending-draft recovery procedure.
 
 The runtime refuses automatic trust before native load on unsupported platforms,
 missing/changed pins, writable paths, unprotected dependencies, or unsafe
