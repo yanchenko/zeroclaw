@@ -35,6 +35,8 @@ interface Status {
   chat_allowed: boolean;
   voice_allowed?: boolean;
   voice_available?: boolean;
+  voice_eligible?: boolean;
+  voice_confirmation?: string | null;
   voice_restart_required?: boolean;
   chat_consent_after_binding: boolean;
   verified_identity: string | null;
@@ -54,8 +56,8 @@ function validCandidate(candidate: Candidate | null): candidate is Candidate {
     [candidate.self_id, candidate.owner_id, candidate.owner_chat_id].every(id => Number.isSafeInteger(id) && id > 0);
 }
 
-function namedGptProvider(candidate: Candidate): boolean {
-  return typeof candidate.voice_provider === 'string' && /^gpt_live\.[a-z0-9][a-z0-9_-]{0,62}$/.test(candidate.voice_provider);
+function namedVoiceProvider(candidate: Candidate): boolean {
+  return typeof candidate.voice_provider === 'string' && /^(gemini_live|gpt_live|grok_live)\.[a-z0-9][a-z0-9_-]{0,62}$/.test(candidate.voice_provider);
 }
 
 /** Local paired-dashboard wizard. Only the server can authorize a setup ID,
@@ -225,21 +227,29 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
   const active = fresh && (phase === 'connected' || phase === 'needs_consent');
   const candidate = fresh && validCandidate(status.candidate) ? status.candidate : null;
   // The backend reports availability only for a currently installed, granted
-  // exact factory. A named GPT profile alone is an eligibility hint for an
-  // explicit request; the server verifies the actual build and account.
+  // exact factory. Only the server may present current eligible consent
+  // for the selected provider and exact authorization revision.
   const voiceStatusKnown = typeof status.voice_allowed === 'boolean' &&
     typeof status.voice_available === 'boolean' && typeof status.voice_restart_required === 'boolean';
   const voiceAllowed = voiceStatusKnown && status.voice_allowed && status.voice_available && !status.voice_restart_required;
   const voicePending = voiceStatusKnown && status.voice_restart_required && !status.voice_allowed && !status.voice_available;
-  const namedGpt = candidate !== null && namedGptProvider(candidate);
+  const namedVoice = candidate !== null && namedVoiceProvider(candidate);
+  const provider = namedVoice ? candidate?.voice_provider : null;
+  const gemini = provider?.startsWith('gemini_live.') === true;
+  const grok = provider?.startsWith('grok_live.') === true;
   const canRevokeVoice = voiceStatusKnown && (status.voice_allowed || status.voice_restart_required);
-  const canAllowVoice = voiceStatusKnown && namedGpt && !status.voice_allowed && !status.voice_available && !status.voice_restart_required;
+  const canAllowVoice = voiceStatusKnown && namedVoice && status.voice_eligible === true &&
+    typeof status.voice_confirmation === 'string' && status.voice_confirmation.length > 0 &&
+    !status.voice_allowed && !status.voice_available && !status.voice_restart_required;
   const changeVoiceConsent = (allow: boolean) => {
     // A delayed click from an old owner, status poll or paired session must
     // not act on the new active scope. The gateway still checks authority.
     if (statusSnapshot.current !== status || !freshRef.current || busyRef.current ||
         (allow ? !canAllowVoice : !canRevokeVoice)) return;
-    void action(() => post('/voice-consent', { allow_voice: allow }));
+    void action(() => post('/voice-consent', allow ? {
+      allow_voice: true, provider, voice_confirmation: status.voice_confirmation,
+      confirm_provider: gemini || grok,
+    } : { allow_voice: false }));
   };
   return (
     <Card className="p-5 space-y-4 max-w-3xl">
@@ -362,11 +372,11 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
           </div>
           {voiceStatusKnown ? <div className="space-y-2 border-t border-pc-border pt-3 text-sm">
             <p className="font-medium">{t('telegram_account.voice.title')}</p>
-            {namedGpt && <p className="text-xs text-pc-text-muted">{t('telegram_account.voice.profile')}: {candidate.voice_provider}</p>}
+            {namedVoice && <p className="text-xs text-pc-text-muted">{t('telegram_account.voice.profile')}: {candidate.voice_provider}</p>}
             <p aria-live="polite">{t(voiceAllowed ? 'telegram_account.voice.allowed' :
               voicePending ? 'telegram_account.voice.restart_required' :
               canAllowVoice ? 'telegram_account.voice.not_allowed' : 'telegram_account.voice.unavailable')}</p>
-            {canAllowVoice && <p className="text-xs text-pc-text-muted">{t('telegram_account.voice.request_help')}</p>}
+            {canAllowVoice && <p className="text-xs text-pc-text-muted">{t(gemini ? 'telegram_account.voice.gemini_help' : grok ? 'telegram_account.voice.grok_help' : 'telegram_account.voice.request_help')}</p>}
             {canAllowVoice && <Button disabled={busy} aria-label={t('telegram_account.voice.allow')} onClick={() => changeVoiceConsent(true)}>{t('entity_toggle.enable')}</Button>}
             {canRevokeVoice && <Button variant="ghost" disabled={busy} aria-label={t('telegram_account.voice.revoke')} onClick={() => changeVoiceConsent(false)}>{t('entity_toggle.disable')}</Button>}
           </div> : <p className="text-xs text-pc-text-muted">{t('telegram_account.voice_later')}</p>}

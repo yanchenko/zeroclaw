@@ -21,7 +21,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_channels::{
     orchestrator::NativeAccountRegistration,
-    telegram_account::{AccountEnrollment, NativeIncomingCallOffer},
+    telegram_account::{AccountEnrollment, NativeConsentTicket, NativeIncomingCallOffer},
 };
 use zeroclaw_config::{
     live::{ConfigRevision, LiveConfigHandle},
@@ -131,49 +131,135 @@ fn scope_matches(config: &Config, scope: &EnrollmentScope) -> Result<()> {
     Ok(())
 }
 
-/// Recompute only the nonsecret exact typed provider binding. No access
-/// token is exposed, refreshed, or imported by onboarding.
-#[cfg(feature = "gpt-subscription-rtc")]
+/// Recompute the exact typed provider binding from local configuration.
+/// No credential is exposed, refreshed, imported, or sent by onboarding.
+#[cfg(feature = "native-calls")]
 async fn voice_binding(config: &Config, scope: &EnrollmentScope) -> Result<VoiceGrant> {
+    use super::web_vault::VoiceCredentialKind;
     use sha2::{Digest, Sha256};
     use zeroclaw_config::providers::SpeechToSpeechProviderEntry;
-    use zeroclaw_providers::auth::{
-        AuthService,
-        gpt_subscription_voice::{GptSubscriptionExchange, direct_subscription_available},
-    };
 
     ensure!(
-        !(config.proxy.enabled && config.proxy.has_any_proxy_url())
-            && direct_subscription_available(),
-        "Telegram GPT subscription proxy unsupported"
+        !(config.proxy.enabled && config.proxy.has_any_proxy_url()),
+        "Telegram voice proxy unsupported"
     );
     let selected = scope
         .voice_provider
         .as_ref()
         .ok_or_else(|| anyhow::Error::msg("Telegram voice provider absent"))?;
-    let Some(SpeechToSpeechProviderEntry::GptLive(profile)) =
-        config.providers.speech_to_speech.find(selected)
-    else {
-        anyhow::bail!("Telegram protected GPT subscription voice required");
+    let (name, config_digest, account_binding, credential_kind) = match config
+        .providers
+        .speech_to_speech
+        .find(selected)
+    {
+        Some(SpeechToSpeechProviderEntry::GeminiLive(profile)) => {
+            let key = profile
+                .api_key
+                .as_deref()
+                .filter(|key| !key.trim().is_empty())
+                .ok_or_else(|| anyhow::Error::msg("Telegram Gemini key unavailable"))?;
+            ensure!(
+                profile
+                    .model
+                    .as_deref()
+                    .is_none_or(|model| !model.trim().is_empty())
+                    && profile
+                        .voice
+                        .as_deref()
+                        .is_none_or(|voice| !voice.trim().is_empty())
+                    && !zeroclaw_config::schema::websocket_requires_proxy(
+                        "channel.speech_to_speech",
+                        "wss://generativelanguage.googleapis.com/",
+                    ),
+                "Telegram Gemini profile unavailable"
+            );
+            let mut credential = Sha256::new();
+            credential.update(b"zeroclaw:gemini-voice-api-key/v1\0");
+            credential.update(key.as_bytes());
+            (
+                selected.as_str().to_owned(),
+                Sha256::digest(serde_json::to_vec(&(
+                    selected,
+                    &profile.model,
+                    &profile.voice,
+                ))?)
+                .into(),
+                credential.finalize().into(),
+                Some(VoiceCredentialKind::GeminiApiKey),
+            )
+        }
+        #[cfg(feature = "gpt-subscription-rtc")]
+        Some(SpeechToSpeechProviderEntry::GptLive(profile)) => {
+            use zeroclaw_providers::auth::{
+                AuthService,
+                gpt_subscription_voice::{GptSubscriptionExchange, direct_subscription_available},
+            };
+            ensure!(
+                direct_subscription_available(),
+                "Telegram GPT subscription proxy unsupported"
+            );
+            let name = profile.subscription_profile().ok_or_else(|| {
+                anyhow::Error::msg("Telegram GPT subscription profile unavailable")
+            })?;
+            (
+                name.to_owned(),
+                Sha256::digest(serde_json::to_vec(&(selected, profile))?).into(),
+                GptSubscriptionExchange::account_binding(&AuthService::from_config(config), name)
+                    .await?,
+                None,
+            )
+        }
+        #[cfg(feature = "grok-subscription-ws")]
+        Some(SpeechToSpeechProviderEntry::GrokLive(profile)) => {
+            use zeroclaw_channels::speech_to_speech::grok_subscription_ws::{
+                direct_subscription_available, supports_subscription_profile,
+            };
+            use zeroclaw_providers::auth::AuthService;
+            ensure!(
+                direct_subscription_available(),
+                "Telegram Grok subscription proxy unsupported"
+            );
+            let name = profile
+                .auth_profile
+                .as_deref()
+                .filter(|name| {
+                    supports_subscription_profile(
+                        profile.model.as_deref(),
+                        profile.voice.as_deref(),
+                        name,
+                    )
+                })
+                .ok_or_else(|| {
+                    anyhow::Error::msg("Telegram Grok subscription profile unavailable")
+                })?;
+            let binding = AuthService::from_config(config)
+                .xai_voice_binding(name)
+                .await?
+                .ok_or_else(|| {
+                    anyhow::Error::msg("Telegram Grok subscription credential unavailable")
+                })?;
+            (
+                name.to_owned(),
+                Sha256::digest(serde_json::to_vec(&(selected, profile))?).into(),
+                binding,
+                Some(VoiceCredentialKind::GrokOAuth),
+            )
+        }
+        _ => anyhow::bail!("Telegram selected voice provider unavailable"),
     };
-    let name = profile
-        .subscription_profile()
-        .ok_or_else(|| anyhow::Error::msg("Telegram GPT subscription profile unavailable"))?;
-    let config_digest = Sha256::digest(serde_json::to_vec(&(selected, profile))?).into();
-    let account_binding =
-        GptSubscriptionExchange::account_binding(&AuthService::from_config(config), name).await?;
     Ok(VoiceGrant {
         provider: Some(selected.clone()),
-        profile: name.to_owned(),
+        profile: name,
+        credential_kind,
         config_digest,
         account_binding: Some(account_binding),
         nonce: String::new(),
     })
 }
 
-#[cfg(not(feature = "gpt-subscription-rtc"))]
+#[cfg(not(feature = "native-calls"))]
 async fn voice_binding(_config: &Config, _scope: &EnrollmentScope) -> Result<VoiceGrant> {
-    anyhow::bail!("Telegram GPT subscription voice not built")
+    anyhow::bail!("Telegram native voice not built")
 }
 
 /// The caller has validated the exact protected scope at the current
@@ -464,6 +550,8 @@ pub struct SetupStatus {
     pub chat_consent_after_binding: bool,
     pub voice_allowed: bool,
     pub voice_available: bool,
+    pub voice_eligible: bool,
+    pub voice_confirmation: Option<String>,
     pub voice_restart_required: bool,
 }
 
@@ -497,6 +585,12 @@ struct Draft {
     candidate: Option<DiscoveredEnrollment>,
     record: Option<VaultRecord>,
 }
+struct VoicePresentation {
+    id: String,
+    revision: ConfigRevision,
+    grant: VoiceGrant,
+    ticket: NativeConsentTicket,
+}
 struct Active {
     control: NativeHostControl,
     // Parent daemon generation, not the native child that can fail alone.
@@ -506,6 +600,7 @@ struct Active {
     chat_allowed: bool,
     voice_allowed: bool,
     installed_voice_grant: Option<VoiceGrant>,
+    voice_presentation: Option<VoicePresentation>,
     voice_offer: Option<(String, NativeIncomingCallOffer)>,
     operator_revision: Option<zeroclaw_config::live::ConfigRevision>,
     voice_verified_revision: watch::Sender<Option<ConfigRevision>>,
@@ -526,6 +621,7 @@ impl Active {
         self.voice_allowed = false;
         self.voice_verified_revision.send_replace(None);
         self.voice_offer = None;
+        self.voice_presentation = None;
         self.pending = None;
         self.qr = None;
         true
@@ -619,6 +715,7 @@ impl WebAccountController {
                 let _ = revoke_remembered_voice(&active.config_dir, &active.scope);
                 active.chat_allowed = false;
                 active.voice_allowed = false;
+                active.voice_presentation = None;
                 active.voice_offer = None;
                 active.pending = None;
                 active.qr = None;
@@ -701,6 +798,8 @@ impl WebAccountController {
                 chat_consent_after_binding: draft.plan.chat_consent_after_binding(config),
                 voice_allowed: false,
                 voice_available: false,
+                voice_eligible: false,
+                voice_confirmation: None,
                 voice_restart_required: false,
             };
         }
@@ -717,6 +816,7 @@ impl WebAccountController {
                 active.chat_allowed = false;
                 active.voice_allowed = false;
                 active.voice_verified_revision.send_replace(None);
+                active.voice_presentation = None;
                 active.voice_offer = None;
                 active.pending = None;
                 active.qr = None;
@@ -778,8 +878,47 @@ impl WebAccountController {
                     .send_replace(result.voice_allowed.then_some(revision));
                 result.voice_available = result.voice_allowed;
                 result.voice_restart_required = current.is_some() && !result.voice_allowed;
+                if !active.voice_allowed
+                    && !result.voice_allowed
+                    && !result.voice_restart_required
+                    && let Ok(grant) = voice_binding(config, &active.scope).await
+                    && live.revision() == revision
+                {
+                    let keep = if let Some(old) = active.voice_presentation.as_ref() {
+                        old.revision == revision
+                            && old.grant == grant
+                            && active
+                                .control
+                                .voice_consent_ticket_current(&old.ticket)
+                                .await
+                                .is_ok()
+                    } else {
+                        false
+                    };
+                    if !keep {
+                        active.voice_presentation = None;
+                        if let (Ok(id), Ok(ticket)) =
+                            (nonce(), active.control.prepare_voice_consent().await)
+                        {
+                            active.voice_presentation = Some(VoicePresentation {
+                                id,
+                                revision,
+                                grant,
+                                ticket,
+                            });
+                        }
+                    }
+                    if live.revision() == revision {
+                        result.voice_confirmation =
+                            active.voice_presentation.as_ref().map(|p| p.id.clone());
+                        result.voice_eligible = result.voice_confirmation.is_some();
+                    }
+                }
             } else {
                 active.voice_verified_revision.send_replace(None);
+            }
+            if !result.voice_eligible {
+                active.voice_presentation = None;
             }
             if expose_prompt && (prompt.is_some() || qr_matrix.is_some()) {
                 result.phase = if prompt.is_some() { "login" } else { "qr" };
@@ -1323,6 +1462,7 @@ impl WebAccountController {
             chat_allowed: false,
             voice_allowed: false,
             installed_voice_grant: None,
+            voice_presentation: None,
             voice_offer: None,
             operator_revision: None,
             voice_verified_revision: watch::channel(None).0,
@@ -1405,7 +1545,17 @@ impl WebAccountController {
     /// Independent paired Voice choice. A host without the exact installed
     /// provider only records consent for a later process; never grants live
     /// Voice merely because the named profile exists.
-    pub async fn set_voice(&self, config: &Config, operator: &str, allow: bool) -> Result<()> {
+    pub async fn set_voice_for_provider(
+        &self,
+        live: &LiveConfigHandle,
+        operator: &str,
+        allow: bool,
+        selected: Option<&SpeechToSpeechProviderRef>,
+        confirmation: Option<&str>,
+        confirm_provider: bool,
+    ) -> Result<()> {
+        let (config, revision) = live.snapshot_with_revision();
+        let config = &config;
         ensure!(
             operator_still_allowed(config, operator),
             "Telegram operator unavailable"
@@ -1424,6 +1574,7 @@ impl WebAccountController {
             })?;
         if !allow {
             active.voice_verified_revision.send_replace(None);
+            active.voice_presentation = None;
             let revoked = active.control.revoke_voice_consent().await;
             let durable = revoke_remembered_voice(&active.config_dir, &active.scope);
             active.voice_allowed = false;
@@ -1442,6 +1593,28 @@ impl WebAccountController {
         );
         let grant = voice_binding(config, &active.scope).await?;
         ensure!(
+            active
+                .voice_presentation
+                .as_ref()
+                .is_some_and(
+                    |presentation| Some(presentation.id.as_str()) == confirmation
+                        && presentation.revision == revision
+                        && presentation.grant == grant
+                )
+                && selected == grant.provider.as_ref()
+                && (grant.credential_kind.is_none() || confirm_provider)
+                && live.revision() == revision,
+            "Telegram Voice confirmation stale or mismatched"
+        );
+        let presentation = active
+            .voice_presentation
+            .take()
+            .ok_or_else(|| anyhow::Error::msg("Telegram Voice confirmation absent"))?;
+        active
+            .control
+            .voice_consent_ticket_current(&presentation.ticket)
+            .await?;
+        ensure!(
             active.control.identity_available().await,
             "Telegram identity changed"
         );
@@ -1455,14 +1628,6 @@ impl WebAccountController {
             record.scope == active.scope,
             "Telegram protected scope changed"
         );
-        // An already granted exact installed factory needs no new marker.
-        if active.voice_allowed
-            && active.installed_voice_grant.is_some()
-            && current_voice_grant(config, &active.scope, &active.config_dir).await
-                == active.installed_voice_grant
-        {
-            return Ok(());
-        }
         // Replacing a marker never silently authorizes an older factory.
         if active.voice_allowed {
             active.voice_verified_revision.send_replace(None);
@@ -1476,7 +1641,17 @@ impl WebAccountController {
             }
             active.voice_allowed = false;
             active.voice_offer = None;
+            revoke_remembered_voice(&active.config_dir, &active.scope)?;
+            anyhow::bail!("Telegram Voice grant retired; confirm current profile again");
         }
+        ensure!(
+            live.revision() == revision,
+            "Telegram Voice configuration changed"
+        );
+        active
+            .control
+            .voice_consent_ticket_current(&presentation.ticket)
+            .await?;
         if vault.remember_voice(&mut record, grant).is_err() {
             if revoke_remembered_voice(&active.config_dir, &active.scope).is_err() {
                 active.voice_verified_revision.send_replace(None);
@@ -1484,6 +1659,30 @@ impl WebAccountController {
                 state.phase = "restart_required";
             }
             anyhow::bail!("Telegram remembered Voice grant could not be stored");
+        }
+        if live.revision() != revision
+            || active
+                .control
+                .voice_consent_ticket_current(&presentation.ticket)
+                .await
+                .is_err()
+            || current_voice_grant(config, &active.scope, &active.config_dir)
+                .await
+                .as_ref()
+                != record.voice_grant.as_ref()
+            || active
+                .control
+                .voice_consent_ticket_current(&presentation.ticket)
+                .await
+                .is_err()
+            || live.revision() != revision
+        {
+            if revoke_remembered_voice(&active.config_dir, &active.scope).is_err() {
+                active.voice_verified_revision.send_replace(None);
+                active.control.stop();
+                state.phase = "restart_required";
+            }
+            anyhow::bail!("Telegram Voice confirmation changed during publication");
         }
         Ok(())
     }
@@ -1582,6 +1781,7 @@ impl WebAccountController {
             return Ok(false);
         }
         active.voice_offer = None;
+        active.voice_presentation = None;
         active.voice_allowed = false;
         active.voice_verified_revision.send_replace(None);
         let revoked = active.control.revoke_voice_consent().await;
@@ -1843,6 +2043,8 @@ fn empty_status(phase: &'static str) -> SetupStatus {
         chat_consent_after_binding: false,
         voice_allowed: false,
         voice_available: false,
+        voice_eligible: false,
+        voice_confirmation: None,
         voice_restart_required: false,
     }
 }
@@ -1889,15 +2091,13 @@ impl ManagedAccount {
     /// live config and the identical durable positive marker before each
     /// actual accepted call; the exchange independently checks account and
     /// endpoint policy before its only request.
-    #[cfg(feature = "gpt-subscription-rtc")]
+    #[cfg(feature = "native-calls")]
     async fn prepare_voice(
         &mut self,
         config: &Config,
         live: &LiveConfigHandle,
     ) -> Option<VoiceEngineFactory> {
-        use zeroclaw_providers::auth::{
-            AuthService, gpt_subscription_voice::GptSubscriptionExchange,
-        };
+        use super::web_vault::VoiceCredentialKind;
         let mut state = self.controller.0.lock().await;
         let active = state.active.as_mut()?;
         let scope = active.scope.clone();
@@ -1905,9 +2105,6 @@ impl ManagedAccount {
         scope_matches(config, &scope).ok()?;
         let grant = current_voice_grant(config, &scope, &root).await?;
         let selected = grant.provider.clone()?;
-        let account = grant.account_binding?;
-        let auth = AuthService::from_config(config);
-        let expected = grant.clone();
         // Only this factory can observe the proof set by the active owner.
         // Replacing the sender retires any earlier factory, even if registration fails.
         let (verified, proof) = watch::channel(None);
@@ -1933,47 +2130,97 @@ impl ManagedAccount {
                     && live.revision() == revision
             }
         };
-        let live = live.clone();
-        let factory = self
-            .host
-            .register_named_gpt_subscription(
-                config,
-                &selected,
-                true,
-                move |profile, model, voice, instructions| {
-                    ensure!(profile == expected.profile, "Telegram GPT profile changed");
-                    let exchange = GptSubscriptionExchange::new_for_account(
-                        auth.clone(),
-                        profile.to_owned(),
-                        account,
-                    )?;
-                    let (model, voice, instructions) = (
-                        model.to_owned(),
-                        voice.map(str::to_owned),
-                        instructions.to_owned(),
+        if let Some(kind) = grant.credential_kind {
+            let expected = grant.clone();
+            let live = live.clone();
+            let authorize: super::tgcalls_engine::ProviderAuthorization = Arc::new(move || {
+                let (live, scope, root, expected) =
+                    (live.clone(), scope.clone(), root.clone(), expected.clone());
+                Box::pin(async move {
+                    let (config, revision) = live.snapshot_with_revision();
+                    scope_matches(&config, &scope)?;
+                    ensure!(
+                        current_voice_grant(&config, &scope, &root).await.as_ref()
+                            == Some(&expected)
+                            && live.revision() == revision,
+                        "Telegram Voice grant changed"
                     );
-                    let (live, scope, root, expected) =
-                        (live.clone(), scope.clone(), root.clone(), expected.clone());
-                    Ok(move |offer| async move {
-                        let (config, revision) = live.snapshot_with_revision();
-                        scope_matches(&config, &scope)?;
-                        ensure!(
-                            current_voice_grant(&config, &scope, &root).await.as_ref()
-                                == Some(&expected)
-                                && live.revision() == revision,
-                            "Telegram Voice grant changed"
+                    Ok(())
+                })
+            });
+            let expected_grok = match kind {
+                VoiceCredentialKind::GeminiApiKey => None,
+                VoiceCredentialKind::GrokOAuth => Some(grant.account_binding?),
+            };
+            let factory = self
+                .host
+                .register_named_voice_provider_checked(
+                    config,
+                    &selected,
+                    true,
+                    expected_grok.is_some(),
+                    authorize,
+                    expected_grok,
+                )
+                .await
+                .ok()?;
+            active.installed_voice_grant = Some(grant);
+            return Some(factory.with_managed_answer(answer));
+        }
+        #[cfg(not(feature = "gpt-subscription-rtc"))]
+        {
+            None
+        }
+        #[cfg(feature = "gpt-subscription-rtc")]
+        {
+            use zeroclaw_providers::auth::{
+                AuthService, gpt_subscription_voice::GptSubscriptionExchange,
+            };
+            let account = grant.account_binding?;
+            let auth = AuthService::from_config(config);
+            let expected = grant.clone();
+            let live = live.clone();
+            let factory = self
+                .host
+                .register_named_gpt_subscription(
+                    config,
+                    &selected,
+                    true,
+                    move |profile, model, voice, instructions| {
+                        ensure!(profile == expected.profile, "Telegram GPT profile changed");
+                        let exchange = GptSubscriptionExchange::new_for_account(
+                            auth.clone(),
+                            profile.to_owned(),
+                            account,
+                        )?;
+                        let (model, voice, instructions) = (
+                            model.to_owned(),
+                            voice.map(str::to_owned),
+                            instructions.to_owned(),
                         );
-                        exchange.exchange(offer, instructions, model, voice).await
-                    })
-                },
-            )
-            .await
-            .ok()?;
-        active.installed_voice_grant = Some(grant);
-        Some(factory.with_managed_answer(answer))
+                        let (live, scope, root, expected) =
+                            (live.clone(), scope.clone(), root.clone(), expected.clone());
+                        Ok(move |offer| async move {
+                            let (config, revision) = live.snapshot_with_revision();
+                            scope_matches(&config, &scope)?;
+                            ensure!(
+                                current_voice_grant(&config, &scope, &root).await.as_ref()
+                                    == Some(&expected)
+                                    && live.revision() == revision,
+                                "Telegram Voice grant changed"
+                            );
+                            exchange.exchange(offer, instructions, model, voice).await
+                        })
+                    },
+                )
+                .await
+                .ok()?;
+            active.installed_voice_grant = Some(grant);
+            Some(factory.with_managed_answer(answer))
+        }
     }
 
-    #[cfg(not(feature = "gpt-subscription-rtc"))]
+    #[cfg(not(feature = "native-calls"))]
     async fn prepare_voice(
         &mut self,
         _config: &Config,
@@ -2100,7 +2347,7 @@ mod tests {
             .telegram_account
             .get_mut("private")
             .unwrap()
-            .voice_provider = Some(reference);
+            .voice_provider = Some(reference.clone());
         config.providers.speech_to_speech.gpt_live.insert(
             "fixture".into(),
             GptLiveSpeechProviderConfig {
@@ -2178,17 +2425,83 @@ mod tests {
         let channel = managed.host.test_channel();
         let epoch = verify(channel.clone()).await;
         first.restore_consent(&live.handle()).await.unwrap();
+        let old = first
+            .status(&live.handle(), "shared-operator")
+            .await
+            .voice_confirmation
+            .unwrap();
         assert!(
             first
-                .set_voice(&config, "other-operator", true)
+                .set_voice_for_provider(
+                    &live.handle(),
+                    "other-operator",
+                    true,
+                    Some(&reference),
+                    Some(&old),
+                    false
+                )
                 .await
                 .is_err()
         );
+        assert!(
+            first
+                .set_voice_for_provider(
+                    &live.handle(),
+                    "shared-operator",
+                    true,
+                    Some(&reference),
+                    Some("foreign-nonce"),
+                    false
+                )
+                .await
+                .is_err()
+        );
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        assert!(
+            first
+                .set_voice_for_provider(
+                    &live.handle(),
+                    "shared-operator",
+                    true,
+                    Some(&reference),
+                    Some(&old),
+                    false
+                )
+                .await
+                .is_err()
+        );
+        let current = first
+            .status(&live.handle(), "shared-operator")
+            .await
+            .voice_confirmation
+            .unwrap();
+        assert_ne!(old, current);
         assert!(channel.begin_native_call_observation(epoch).await.is_err());
         first
-            .set_voice(&config, "shared-operator", true)
+            .set_voice_for_provider(
+                &live.handle(),
+                "shared-operator",
+                true,
+                Some(&reference),
+                Some(&current),
+                false,
+            )
             .await
             .unwrap();
+        assert!(
+            first
+                .set_voice_for_provider(
+                    &live.handle(),
+                    "shared-operator",
+                    true,
+                    Some(&reference),
+                    Some(&current),
+                    false
+                )
+                .await
+                .is_err()
+        );
         let status = first.status(&live.handle(), "shared-operator").await;
         assert!(status.chat_allowed && status.voice_restart_required && !status.voice_allowed);
         assert!(channel.begin_native_call_observation(epoch).await.is_err());
@@ -2206,10 +2519,18 @@ mod tests {
         );
         assert!(
             first
-                .set_voice(&config, "shared-operator", true)
+                .set_voice_for_provider(
+                    &live.handle(),
+                    "shared-operator",
+                    true,
+                    Some(&reference),
+                    Some(&current),
+                    false
+                )
                 .await
                 .is_err()
         );
+        assert!(scope_matches(&config, &scope).is_err());
         std::fs::write(&scope.native_library, b"fixture native bytes").unwrap();
         drop(managed);
         channel.close().await.unwrap();
@@ -2456,7 +2777,14 @@ mod tests {
         // Explicitly enable the now-selected account once, then distinguish
         // parent generation shutdown from genuine live identity loss.
         fresh
-            .set_voice(&config, "shared-operator", true)
+            .set_voice_for_provider(
+                &live.handle(),
+                "shared-operator",
+                true,
+                Some(&reference),
+                status.voice_confirmation.as_deref(),
+                false,
+            )
             .await
             .unwrap();
         assert!(vault.remembered_voice(&vault.read().unwrap()).is_some());
@@ -2508,6 +2836,253 @@ mod tests {
                 let _ = fresh.operator_current(&live.handle()).await;
                 assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
             }
+            drop(transport);
+            drop(managed);
+            channel.close().await.unwrap();
+        }
+    }
+
+    #[cfg(feature = "grok-subscription-ws")]
+    #[tokio::test]
+    async fn paired_gemini_and_grok_voice_use_exact_provider_consent_and_restart() {
+        use zeroclaw_config::providers::{
+            GeminiLiveSpeechProviderConfig, GrokLiveSpeechProviderConfig,
+        };
+        use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
+
+        for family in ["gemini_live", "grok_live"] {
+            let (_dir, mut config) = fixture();
+            config.agents.get_mut("agent").unwrap().model_provider =
+                zeroclaw_config::providers::ModelProviderRef::new("openai.fixture");
+            config
+                .providers
+                .models
+                .openai
+                .entry("fixture".into())
+                .or_default()
+                .base
+                .model = Some("fixture-model".into());
+            let reference = SpeechToSpeechProviderRef::new(format!("{family}.fixture"));
+            config
+                .channels
+                .telegram_account
+                .get_mut("private")
+                .unwrap()
+                .voice_provider = Some(reference.clone());
+            config.providers.speech_to_speech.gemini_live.insert(
+                "fixture".into(),
+                GeminiLiveSpeechProviderConfig {
+                    api_key: Some("fixture-api-key".into()),
+                    model: None,
+                    voice: None,
+                },
+            );
+            config.providers.speech_to_speech.grok_live.insert(
+                "fixture".into(),
+                GrokLiveSpeechProviderConfig {
+                    auth_profile: Some("xai:fixture".into()),
+                    model: None,
+                    voice: None,
+                },
+            );
+            let (mut draft, _tx) = draft(&config);
+            let mut record = draft.record.take().unwrap();
+            let scope = record.scope.clone();
+            let vault = Vault::open(
+                config_dir(&config).unwrap(),
+                &scope.state_directory,
+                &scope.alias,
+            )
+            .unwrap();
+            vault.remember(&mut record).unwrap();
+            let config = committed_config(&config, &scope);
+            let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+            let auth = AuthService::from_config(&config);
+            let store = |key: &str| {
+                let token: TokenSet = serde_json::from_value(serde_json::json!({
+                    "access_token":key, "expires_at":"2099-01-01T00:00:00Z",
+                    "token_type":"Bearer", "scope":"api:access"
+                }))
+                .unwrap();
+                let auth = auth.clone();
+                async move {
+                    auth.store_xai_tokens("fixture", token, None, false)
+                        .await
+                        .unwrap();
+                }
+            };
+            if family == "grok_live" {
+                store("fixture-access-one").await;
+            }
+            let verify = |channel: Arc<
+                zeroclaw_channels::telegram_account::TelegramAccountChannel,
+            >| async move {
+                channel
+                    .bind_owner_route("agent".into(), "history".into())
+                    .await
+                    .unwrap();
+                let ticket = channel.begin_authorization().await.unwrap();
+                channel
+                    .verify_native_identity(
+                        ticket,
+                        zeroclaw_channels::telegram_account::VerifiedIdentity {
+                            self_id: 11,
+                            owner_id: 42,
+                            owner_chat_id: 42,
+                            ordinary_private: true,
+                        },
+                    )
+                    .await
+                    .unwrap()
+            };
+            let first = WebAccountController::default();
+            let mut managed = first
+                .claim(&config, live.handle(), CancellationToken::new())
+                .await
+                .unwrap()
+                .unwrap();
+            let channel = managed.host.test_channel();
+            let epoch = verify(channel.clone()).await;
+            first.restore_consent(&live.handle()).await.unwrap();
+            let presentation = first.status(&live.handle(), "shared-operator").await;
+            assert!(presentation.voice_eligible);
+            let confirmation = presentation.voice_confirmation.unwrap();
+            assert!(
+                managed
+                    .prepare_voice(&config, &live.handle())
+                    .await
+                    .is_none()
+            );
+            assert!(
+                first
+                    .set_voice_for_provider(
+                        &live.handle(),
+                        "shared-operator",
+                        true,
+                        Some(&reference),
+                        Some(&confirmation),
+                        false
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                first
+                    .set_voice_for_provider(
+                        &live.handle(),
+                        "other-operator",
+                        true,
+                        Some(&reference),
+                        Some(&confirmation),
+                        true
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                first
+                    .set_voice_for_provider(
+                        &live.handle(),
+                        "shared-operator",
+                        true,
+                        Some(&SpeechToSpeechProviderRef::new("gemini_live.other")),
+                        Some(&confirmation),
+                        true
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(channel.begin_native_call_observation(epoch).await.is_err());
+            first
+                .set_voice_for_provider(
+                    &live.handle(),
+                    "shared-operator",
+                    true,
+                    Some(&reference),
+                    Some(&confirmation),
+                    true,
+                )
+                .await
+                .unwrap();
+            let status = first.status(&live.handle(), "shared-operator").await;
+            assert!(status.chat_allowed && status.voice_restart_required && !status.voice_allowed);
+            assert!(channel.begin_native_call_observation(epoch).await.is_err());
+            drop(managed);
+            channel.close().await.unwrap();
+
+            let fresh = WebAccountController::default();
+            let mut managed = fresh
+                .claim(&config, live.handle(), CancellationToken::new())
+                .await
+                .unwrap()
+                .unwrap();
+            let factory = managed
+                .prepare_voice(&config, &live.handle())
+                .await
+                .unwrap();
+            let channel = managed.host.test_channel();
+            let epoch = verify(channel.clone()).await;
+            fresh.restore_consent(&live.handle()).await.unwrap();
+            let status = fresh.status(&live.handle(), "shared-operator").await;
+            assert!(status.chat_allowed && status.voice_allowed && status.voice_available);
+            let transport = super::super::voice_call::VoiceTransport::new(factory);
+            assert!(transport.managed_answer_current());
+            let observed = channel.begin_native_call_observation(epoch).await.unwrap();
+            assert!(
+                channel
+                    .record_native_incoming_call(observed, 42, 8, -9)
+                    .await
+                    .unwrap()
+            );
+            let offer = fresh
+                .review_incoming(&config, "shared-operator")
+                .await
+                .unwrap()
+                .unwrap();
+            if family == "grok_live" {
+                store("fixture-access-two").await;
+                assert!(fresh.operator_current(&live.handle()).await);
+                assert!(
+                    fresh
+                        .decide_incoming(&config, "shared-operator", &offer, true)
+                        .await
+                        .is_err()
+                );
+                assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
+            } else {
+                let mut replaced = config.clone();
+                replaced
+                    .providers
+                    .speech_to_speech
+                    .gemini_live
+                    .get_mut("fixture")
+                    .unwrap()
+                    .api_key = Some("replacement-key".into());
+                assert!(
+                    current_voice_grant(&replaced, &scope, config_dir(&config).unwrap())
+                        .await
+                        .is_none()
+                );
+                fresh
+                    .set_voice_for_provider(
+                        &live.handle(),
+                        "shared-operator",
+                        false,
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert!(channel.begin_native_call_observation(epoch).await.is_err());
+            assert!(
+                fresh
+                    .status(&live.handle(), "shared-operator")
+                    .await
+                    .chat_allowed
+            );
+            assert!(!transport.managed_answer_current());
             drop(transport);
             drop(managed);
             channel.close().await.unwrap();
@@ -3065,6 +3640,7 @@ mod tests {
                         VoiceGrant {
                             provider: Some(provider),
                             profile: "openai-codex:old".into(),
+                            credential_kind: None,
                             config_digest: [1; 32],
                             account_binding: Some([2; 32]),
                             nonce: String::new(),
@@ -3506,6 +4082,7 @@ mod tests {
                 chat_allowed: false,
                 voice_allowed: false,
                 installed_voice_grant: None,
+                voice_presentation: None,
                 voice_offer: None,
                 operator_revision: None,
                 voice_verified_revision: watch::channel(None).0,

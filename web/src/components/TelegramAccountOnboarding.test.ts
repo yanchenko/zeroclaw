@@ -240,7 +240,7 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
     if(path===root+'/status') return json({
       phase:'needs_consent',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
       candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,voice_provider:provider},
-      verified_identity:null,chat_allowed:false,voice_allowed:voiceAllowed,voice_available:voiceAllowed,voice_restart_required:pending,
+      verified_identity:null,chat_consent_after_binding:false,chat_allowed:false,voice_allowed:voiceAllowed,voice_available:voiceAllowed,voice_restart_required:pending,voice_eligible:provider==='gpt_live.personal',voice_confirmation:'voice-fixture',
     });
     assert.equal(path,root+'/voice-consent');
     assert.equal(init?.method,'POST');
@@ -257,15 +257,15 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label) || n.props['aria-label']===label);
   const click=async(label:string)=>act(async()=>{button(label)!.props.onClick();await flush();});
   const rendered=()=>JSON.stringify(tree.toJSON());
-  assert.ok(button('Enable voice calls'));
+  assert.ok(button('Enable voice calls')?.children.includes('Enable'));
   assert.ok(rendered().includes('Incoming calls from your verified contact are answered automatically'));
   assert.equal(calls.length,0,'no automatic consent');
   assert.ok(button('Enable chat'),'Chat remains independent');
   await click('Enable voice calls');
-  assert.deepEqual(calls,[{path:root+'/voice-consent',body:{allow_voice:true}}]);
+  assert.deepEqual(calls,[{path:root+'/voice-consent',body:{allow_voice:true,provider:'gpt_live.personal',voice_confirmation:'voice-fixture',confirm_provider:false}}]);
   assert.ok(rendered().includes('Voice consent saved. A restart is required before calls are available.'));
   assert.equal(button('Enable voice calls'),undefined);
-  assert.ok(button('Disable voice calls'));
+  assert.ok(button('Disable voice calls')?.children.includes('Disable'));
   await click('Disable voice calls');
   assert.deepEqual(calls[calls.length-1]?.body,{allow_voice:false});
   assert.ok(button('Enable chat'));
@@ -278,10 +278,46 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   provider='grok_live.other';
   await act(async()=>{intervalCallback?.();await flush();});
   await click('Disable voice calls');
-  assert.deepEqual(calls.map(c=>c.body),[{allow_voice:true},{allow_voice:false},{allow_voice:true},{allow_voice:false}]);
+  assert.deepEqual(calls.map(c=>c.body),[{allow_voice:true,provider:'gpt_live.personal',voice_confirmation:'voice-fixture',confirm_provider:false},{allow_voice:false},{allow_voice:true,provider:'gpt_live.personal',voice_confirmation:'voice-fixture',confirm_provider:false},{allow_voice:false}]);
   assert.equal(button('Enable voice calls'),undefined);
   assert.ok(button('Enable chat'));
   await act(async()=>tree.unmount());
+});
+
+test('one explicit provider-specific Voice confirmation for Gemini and Grok', async () => {
+  const root = '/api/telegram-account/onboarding';
+  const json = (value: unknown) => new Response(JSON.stringify(value), {headers:{'Content-Type':'application/json'}});
+  for (const provider of ['gemini_live.personal','grok_live.personal']) {
+    let pending = false;
+    const calls: Record<string,unknown>[] = [];
+    globalThis.fetch = async (input,init) => {
+      const path = new URL(String(input),'http://localhost:42617').pathname;
+      if (path === '/api/agents/available') return json({agents:[{alias:'agent',enabled:true}]});
+      if (path === root+'/status') return json({
+        phase:'connected',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
+        candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,voice_provider:provider},
+        verified_identity:null,chat_consent_after_binding:false,chat_allowed:true,voice_allowed:false,voice_available:false,
+        voice_restart_required:pending,voice_eligible:!pending,voice_confirmation:pending?null:'provider-fixture',
+      });
+      assert.equal(path,root+'/voice-consent');
+      calls.push(JSON.parse(String(init?.body)));
+      pending = true;
+      return new Response(null,{status:204});
+    };
+    const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
+    let tree!: ReactTestRenderer;
+    await act(async()=>{tree=create(createElement(TelegramAccountOnboarding));await flush();});
+    const rendered = JSON.stringify(tree.toJSON());
+    assert.ok(rendered.includes(provider));
+    assert.ok(rendered.includes(provider.startsWith('gemini') ? 'may incur charges' : 'includes voice access'));
+    assert.equal(calls.length,0);
+    const button = tree.root.findAllByType('button').find(n=>n.props['aria-label']==='Enable voice calls');
+    assert.ok(button);
+    await act(async()=>{button.props.onClick();await flush();});
+    assert.deepEqual(calls,[{allow_voice:true,provider,voice_confirmation:'provider-fixture',confirm_provider:true}]);
+    assert.ok(tree.root.findAllByType('button').some(node=>node.props['aria-label']==='Disable chat'));
+    await act(async()=>tree.unmount());
+  }
 });
 
 test('Voice enable refuses an obsolete rendered scope after status or paired authority changes', async () => {
@@ -296,7 +332,7 @@ test('Voice enable refuses an obsolete rendered scope after status or paired aut
     if(path===root+'/status') return json({
       phase:'connected',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
       candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:owner,owner_chat_id:owner,voice_provider:provider},
-      verified_identity:null,chat_allowed:true,voice_allowed:false,voice_available:false,voice_restart_required:false,
+      verified_identity:null,chat_consent_after_binding:false,chat_allowed:true,voice_allowed:false,voice_available:false,voice_restart_required:false,voice_eligible:provider==='gpt_live.personal',voice_confirmation:'voice-fixture',
     });
     if(init?.method==='POST') {posts++;return new Response(null,{status:204});}
     throw new Error('unexpected local route');

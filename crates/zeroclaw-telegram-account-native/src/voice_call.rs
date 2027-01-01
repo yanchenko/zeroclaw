@@ -174,7 +174,7 @@ impl VoiceEngineFactory {
         }
     }
 
-    #[cfg(all(feature = "web-onboarding", feature = "gpt-subscription-rtc"))]
+    #[cfg(all(feature = "web-onboarding", feature = "native-calls"))]
     pub(super) fn with_managed_answer(
         mut self,
         current: impl Fn() -> bool + Send + 'static,
@@ -1685,6 +1685,7 @@ mod prepared_live_input_tests {
                 || -> Result<zeroclaw_gemini_live::session::ClientConfig> {
                     panic!("outgoing provider ran before native Ready")
                 },
+                super::super::tgcalls_engine::programmatic_provider_authorization(),
             );
             let prepared = factory.prepare_for_call(&lease).unwrap();
             registered_route
@@ -1721,6 +1722,7 @@ mod prepared_live_input_tests {
                 || -> Result<zeroclaw_gemini_live::session::ClientConfig> {
                     panic!("provider configuration maker ran before native Ready")
                 },
+                super::super::tgcalls_engine::programmatic_provider_authorization(),
             );
             let prepared = factory.prepare_for_call(&lease).unwrap();
             registered_route
