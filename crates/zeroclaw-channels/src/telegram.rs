@@ -11852,6 +11852,18 @@ impl Channel for TelegramChannel {
         true
     }
 
+    fn capability_declaration(
+        &self,
+    ) -> Option<zeroclaw_api::channel::ChannelCapabilityDeclaration> {
+        use zeroclaw_api::channel::{CapabilityImplementation::*, ChannelCapabilityDeclaration};
+        Some(ChannelCapabilityDeclaration {
+            native_poll: Implemented,
+            outbound_text: Implemented,
+            final_text_reply: Implemented,
+            free_form_ask: Unknown,
+        })
+    }
+
     async fn native_poll_readiness(
         &self,
         recipient: &str,
@@ -13449,6 +13461,9 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use wiremock::matchers::{body_json, method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_api::tool::{TelegramPollOrigin, Tool, ToolExecutionContext};
+        use zeroclaw_config::policy::{AutonomyLevel, SecurityPolicy};
+        use zeroclaw_tools::{channel_capabilities::ChannelCapabilitiesTool, poll::PollTool};
         let server = MockServer::start().await;
         Mock::given(path_regex(r"/bot[^/]+/getMe$"))
             .respond_with(
@@ -13490,13 +13505,83 @@ mod tests {
         .with_trusted_dm_user_resolver(Arc::new(|| vec!["123".into()]));
         // Construction consults peers to decide whether pairing is needed.
         reads.store(0, Ordering::SeqCst);
+        let inner: Arc<dyn Channel> = Arc::new(channel);
+        let paced = crate::paced_channel::PacedChannel::wrap(
+            inner,
+            &TelegramConfig {
+                reply_min_interval_secs: 1,
+                reply_queue_depth_max: 4,
+                ..TelegramConfig::default()
+            },
+        );
+        let other: Arc<dyn Channel> = Arc::new(
+            TelegramChannel::new("unused-token".into(), "other", Arc::new(Vec::new), false)
+                .with_api_base(server.uri()),
+        );
+        let channels = Arc::new(parking_lot::RwLock::new(HashMap::from([
+            ("telegram.fixture".to_owned(), paced),
+            ("telegram.other".to_owned(), other),
+        ])));
+        let security = Arc::new(SecurityPolicy::default());
+        let readonly = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::ReadOnly,
+            ..SecurityPolicy::default()
+        });
+        let discovery = ChannelCapabilitiesTool::new(readonly.clone(), channels.clone());
+        let context = ToolExecutionContext::default().with_telegram_poll_origin(Some(
+            TelegramPollOrigin::exact("telegram", "fixture", "123"),
+        ));
+        let empty = serde_json::json!({});
+        assert!(!discovery.execute(empty.clone()).await.unwrap().success);
+        assert!(
+            !discovery
+                .execute_with_context(serde_json::json!({"channel":"telegram.other"}), &context,)
+                .await
+                .unwrap()
+                .success
+        );
+        let unavailable = ToolExecutionContext::default().with_telegram_poll_origin(Some(
+            TelegramPollOrigin::Unavailable("turn-poll-route-unavailable"),
+        ));
+        assert!(
+            !discovery
+                .execute_with_context(empty.clone(), &unavailable)
+                .await
+                .unwrap()
+                .success
+        );
+        let refused_poll = PollTool::new(readonly, channels.clone());
+        assert!(
+            !refused_poll
+                .execute_with_context(
+                    serde_json::json!({"question":"Choose","options":["A","B"]}),
+                    &context,
+                )
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let report = discovery
+            .execute_with_context(empty, &context)
+            .await
+            .unwrap();
+        assert!(report.success);
+        assert_eq!(report.output.data().unwrap()["channel"], "telegram.fixture");
         assert_eq!(
-            channel.native_poll_readiness("123").await,
-            Some(ConversationCapabilityReadiness::Available)
+            report.output.data().unwrap()["native_poll"]["readiness"],
+            "available"
         );
         assert_eq!(reads.load(Ordering::SeqCst), 1, "one peer policy per probe");
-        let poll = PollRequest::new("123", "Choose", vec!["A".into(), "B".into()]);
-        assert!(channel.send_poll(&poll).await.is_err());
+        let poll = PollTool::new(security, channels);
+        let result = poll
+            .execute_with_context(
+                serde_json::json!({"question":"Choose","options":["A","B"]}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(!result.success);
         assert_eq!(
             reads.load(Ordering::SeqCst),
             2,
