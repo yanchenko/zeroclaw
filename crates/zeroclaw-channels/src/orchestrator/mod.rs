@@ -9696,10 +9696,9 @@ impl Channel for ApprovalTypingChannel {
                         | zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove
                 )
             })
-        }) {
-            if let Some(typing) = &self.typing {
-                typing.resume().await;
-            }
+        }) && let Some(typing) = &self.typing
+        {
+            typing.resume().await;
         }
         response
     }
