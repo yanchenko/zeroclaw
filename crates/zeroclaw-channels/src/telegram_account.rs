@@ -1075,13 +1075,12 @@ impl PendingControl {
                         return None;
                     }
                     AskOutcome::Answered(pending.choices.get(index.checked_sub(1)?)?.clone())
-                } else if let Some(text) = action.strip_prefix("answer ") {
+                } else {
+                    let text = action.strip_prefix("answer ")?;
                     if text.trim().is_empty() {
                         return None;
                     }
                     AskOutcome::Answered(text.to_owned())
-                } else {
-                    return None;
                 };
                 Some(ControlReply::Question(response))
             }
