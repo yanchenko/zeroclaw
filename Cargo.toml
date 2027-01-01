@@ -485,6 +485,8 @@ channel-email = ["zeroclaw-channels/channel-email", "zeroclaw-gateway?/channel-e
 channel-telegram = ["zeroclaw-channels/channel-telegram"]
 channel-telegram-account = ["zeroclaw-channels/channel-telegram-account"]
 channel-telegram-account-native = ["agent-runtime", "channel-telegram-account", "dep:zeroclaw-telegram-account-native"]
+# Native calls are an explicit transport selection, independent of voice provider flags.
+channel-telegram-account-calls = ["channel-telegram-account-native", "zeroclaw-telegram-account-native/native-calls"]
 # Protected ordinary-account onboarding uses the existing daemon/gateway only.
 channel-telegram-account-web = ["channel-telegram-account-native", "gateway", "zeroclaw-telegram-account-native/web-onboarding", "zeroclaw-gateway/channel-telegram-account-web"]
 channel-lark = ["zeroclaw-channels/channel-lark"]
@@ -526,11 +528,11 @@ channel-speech-to-speech = ["gemini-live-api"]
 speech-to-speech-core = ["zeroclaw-channels/speech-to-speech-core", "zeroclaw-gateway?/speech-to-speech-core"]
 gemini-live-api = ["speech-to-speech-core", "zeroclaw-channels/gemini-live-api", "zeroclaw-gateway?/gemini-live-api"]
 gpt-live-rtc = ["gpt-live-api"]
-gpt-live-api = ["speech-to-speech-core", "zeroclaw-channels/gpt-live-api", "zeroclaw-gateway?/gpt-live-api", "zeroclaw-telegram-account-native?/gpt-live-api"]
-gpt-live-subscription = ["speech-to-speech-core", "zeroclaw-channels/gpt-live-subscription", "zeroclaw-gateway?/gpt-live-subscription", "zeroclaw-telegram-account-native?/gpt-live-subscription"]
+gpt-live-api = ["speech-to-speech-core", "zeroclaw-channels/gpt-live-api", "zeroclaw-gateway?/gpt-live-api"]
+gpt-live-subscription = ["speech-to-speech-core", "zeroclaw-channels/gpt-live-subscription", "zeroclaw-gateway?/gpt-live-subscription"]
 grok-live-ws = ["grok-live-api"]
-grok-live-api = ["speech-to-speech-core", "zeroclaw-channels/grok-live-api", "zeroclaw-gateway?/grok-live-api", "zeroclaw-telegram-account-native?/grok-live-api"]
-grok-live-subscription = ["speech-to-speech-core", "zeroclaw-channels/grok-live-subscription", "zeroclaw-gateway?/grok-live-subscription", "zeroclaw-telegram-account-native?/grok-live-subscription"]
+grok-live-api = ["speech-to-speech-core", "zeroclaw-channels/grok-live-api", "zeroclaw-gateway?/grok-live-api"]
+grok-live-subscription = ["speech-to-speech-core", "zeroclaw-channels/grok-live-subscription", "zeroclaw-gateway?/grok-live-subscription"]
 channel-line = ["zeroclaw-channels/channel-line"]
 # Feishu uses the same channel implementation as Lark; `use_feishu = true`
 # selects Feishu endpoints at runtime.
