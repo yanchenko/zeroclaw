@@ -24511,8 +24511,8 @@ fixture output",
     mod owned_gpt_api_integration;
     #[cfg(feature = "gpt-live-subscription")]
     mod owned_gpt_subscription_integration;
-    #[cfg(feature = "grok-live-api")]
-    mod owned_grok_api_integration;
+    #[cfg(feature = "grok-live-transport")]
+    mod owned_grok_transport_integration;
     #[cfg(feature = "speech-to-speech-core")]
     mod owned_voice_integration;
     mod turn_delegate_cancellation;

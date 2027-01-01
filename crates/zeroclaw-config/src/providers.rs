@@ -1297,6 +1297,18 @@ impl GptLiveSubscriptionSpeechProviderConfig {
     }
 }
 
+/// Named Grok Voice subscription sign-in. Eligibility is decided by xAI.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.speech_to_speech.grok_live_subscription"]
+pub struct GrokLiveSubscriptionProviderConfig {
+    /// Exact provider-qualified xAI OAuth profile, such as xai:default.
+    #[serde(default)]
+    #[credential_class = "external_auth_store"]
+    pub auth_profile: Option<String>,
+}
+
 /// Named provider profiles do not activate a channel or authorize a call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -1314,6 +1326,9 @@ pub struct SpeechToSpeechProviders {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub gpt_live_subscription: HashMap<String, GptLiveSubscriptionSpeechProviderConfig>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub grok_live_subscription: HashMap<String, GrokLiveSubscriptionProviderConfig>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1322,6 +1337,7 @@ pub enum SpeechToSpeechProviderEntry<'a> {
     GptLive(&'a GptLiveSpeechProviderConfig),
     GrokLive(&'a GrokLiveSpeechProviderConfig),
     GptLiveSubscription(&'a GptLiveSubscriptionSpeechProviderConfig),
+    GrokLiveSubscription(&'a GrokLiveSubscriptionProviderConfig),
 }
 
 impl SpeechToSpeechProviders {
@@ -1332,6 +1348,7 @@ impl SpeechToSpeechProviders {
             "gpt_live",
             "grok_live",
             "gpt_live_subscription",
+            "grok_live_subscription",
         ]
     }
 
@@ -1341,6 +1358,7 @@ impl SpeechToSpeechProviders {
             && self.gpt_live.is_empty()
             && self.grok_live.is_empty()
             && self.gpt_live_subscription.is_empty()
+            && self.grok_live_subscription.is_empty()
     }
 
     pub fn iter_aliases(&self) -> impl Iterator<Item = (&'static str, &str)> {
@@ -1361,6 +1379,11 @@ impl SpeechToSpeechProviders {
                 self.gpt_live_subscription
                     .keys()
                     .map(|alias| ("gpt_live_subscription", alias.as_str())),
+            )
+            .chain(
+                self.grok_live_subscription
+                    .keys()
+                    .map(|alias| ("grok_live_subscription", alias.as_str())),
             )
     }
 
@@ -1391,6 +1414,10 @@ impl SpeechToSpeechProviders {
                 .gpt_live_subscription
                 .get(alias)
                 .map(SpeechToSpeechProviderEntry::GptLiveSubscription),
+            "grok_live_subscription" => self
+                .grok_live_subscription
+                .get(alias)
+                .map(SpeechToSpeechProviderEntry::GrokLiveSubscription),
             _ => None,
         }
     }
