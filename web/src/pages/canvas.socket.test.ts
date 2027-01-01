@@ -43,6 +43,13 @@ class FakeWebSocket {
     });
   }
 
+  acknowledge(): void {
+    assert.equal(this.readyState, FakeWebSocket.OPEN);
+    this.onmessage?.({
+      data: JSON.stringify({ type: "connected", canvas_id: decodeURIComponent(this.url.split("/").pop()!) }),
+    });
+  }
+
   serverClose(code: number): void {
     if (this.readyState === 3) return;
     this.readyState = 3;
@@ -475,4 +482,37 @@ test("a clear failure from a previous Canvas does not display an error on the ne
   assert.match(displayedFrame() ?? "", /other-content/);
   assert.ok(renderer);
   assert.equal(renderer.root.findAll((n) => n.props.role === "alert").length, 0);
+});
+
+
+test("a replacement snapshot survives socket loss before the delayed clear response", async () => {
+  await showTwoFrames();
+  const finishClear = await beginDeferredClear();
+  await clickButton("Reconnect");
+  // The gateway cleared before the replacement subscribed. It then rendered
+  // a new snapshot, sent it before the connected acknowledgement, and lost
+  // the socket while the DELETE response was still in flight.
+  await openLast();
+  await act(async () => {
+    last().frame("replacement-after-clear");
+    last().acknowledge();
+    last().serverClose(1006);
+  });
+  await finishClear();
+  assert.match(displayedFrame() ?? "", /replacement-after-clear/);
+  assert.match(historyCount(), /3/);
+});
+
+test("a clear started while Reconnect is connecting empties the retained display when no snapshot arrives", async () => {
+  await showTwoFrames();
+  await clickButton("Reconnect");
+  assert.equal(last().readyState, 0);
+  const finishClear = await beginDeferredClear();
+  // The server clears the store before subscribing this connecting socket:
+  // the empty store sends only its connected acknowledgement, not a frame.
+  await openLast();
+  await act(async () => last().acknowledge());
+  await finishClear();
+  assert.equal(displayedFrame(), undefined);
+  assert.match(historyCount(), /0/);
 });
