@@ -184,6 +184,20 @@ for (const locked of [false, true]) {
     assert.deepEqual(box.changes, []);
   });
 
+  test(`${name} popup padding does not steal keyboard focus`, async (t) => {
+    const box = await mount(t, true, locked);
+    await box.click(box.control);
+    box.assertOpen(true);
+    const listbox = box.listbox();
+    assert.ok(listbox instanceof dom.HTMLElement);
+    await box.click(listbox);
+    assert.equal(dom.document.activeElement === box.control, true, "focus");
+    box.assertOpen(true);
+    await box.key("Escape");
+    box.assertOpen(false);
+    assert.deepEqual(box.changes, []);
+  });
+
   test(`${name} pointer selection keeps focus on the control`, async (t) => {
     const box = await mount(t, true, locked);
     // Safari does not focus buttons when clicked by default.
