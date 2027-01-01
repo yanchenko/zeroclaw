@@ -56,11 +56,12 @@ type Result<T> = std::result::Result<T, GrokFault>;
 fn publish_terminal(
     terminal: &OnceLock<OwnedVoiceTerminal>,
     stop: &CancellationToken,
-    result: &Result<()>,
+    result: &Result<OwnedVoiceTerminal>,
 ) {
     if !stop.is_cancelled() {
         let outcome = match result {
-            Ok(()) | Err(GrokFault::Closed) => OwnedVoiceTerminal::Closed,
+            Ok(outcome) => *outcome,
+            Err(GrokFault::Closed) => OwnedVoiceTerminal::Closed,
             Err(GrokFault::Protocol) => OwnedVoiceTerminal::Failed("grok_protocol"),
             Err(GrokFault::Limit) => OwnedVoiceTerminal::Failed("grok_limit"),
             Err(GrokFault::Busy) => OwnedVoiceTerminal::Failed("grok_busy"),
@@ -349,18 +350,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
     where
         S: Send + 'static,
     {
-        let (tx, rx) = mpsc::channel(8);
+        let (tx, mut rx) = mpsc::channel(8);
         let (events, output) = mpsc::channel(16);
         let stop = self.stop.clone();
+        let task_terminal = terminal.clone();
         let task = ::zeroclaw_spawn::spawn!(level = DEBUG, async move {
-            let result = self.drive(rx, &events).await;
-            publish_terminal(&terminal, &self.stop, &result);
+            // Retain the mailbox until the terminal outcome is published and
+            // the generation sealed. A fresh queued capture cannot observe a
+            // closed mailbox before the actor records its exact exit.
+            let result = self.drive(&mut rx, &events).await;
+            publish_terminal(&task_terminal, &self.stop, &result);
             self.stop.cancel();
-            result
+            result.map(|_| ())
         });
         (
             GrokHandle {
-                control: GrokControl { commands: tx, stop },
+                control: GrokControl {
+                    commands: tx,
+                    stop,
+                    terminal,
+                },
                 events: output,
             },
             task,
@@ -369,9 +378,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
 
     async fn drive(
         &mut self,
-        mut commands: mpsc::Receiver<Command>,
+        commands: &mut mpsc::Receiver<Command>,
         events: &mpsc::Sender<GrokEvent>,
-    ) -> Result<()> {
+    ) -> Result<OwnedVoiceTerminal> {
         enum Work {
             Incoming(Option<std::result::Result<Message, tokio_websockets::Error>>),
             Command(Option<Command>),
@@ -380,7 +389,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
             let mut socket = self.socket.take().ok_or(GrokFault::Closed)?;
             let pending_turn = self.pending_turn.clone();
             let work = tokio::select! {
-                _ = self.stop.cancelled() => return Ok(()),
+                _ = self.stop.cancelled() => return Ok(OwnedVoiceTerminal::Closed),
                 _ = async {
                     match pending_turn {
                         Some(turn) => turn.cancelled().await,
@@ -392,7 +401,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
             };
             self.socket = Some(socket);
             if self.stop.is_cancelled() {
-                return Ok(());
+                return Ok(OwnedVoiceTerminal::Closed);
             }
             if self
                 .pending_turn
@@ -402,7 +411,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
                 return Err(GrokFault::Closed);
             }
             match work {
-                Work::Command(None) => return Ok(()),
+                Work::Command(None) => return Ok(OwnedVoiceTerminal::Closed),
                 Work::Command(Some(Command::Capture(packet, deadline, mut reply))) => {
                     // Decide whether the protocol admits this 20ms PCM frame
                     // before claiming it for the writer. A pending consultation
@@ -469,7 +478,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
                     reply.send(verdict).map_err(|_| GrokFault::Closed)?;
                     verdict?;
                     if self.protocol.is_closed() {
-                        return Ok(());
+                        return Ok(OwnedVoiceTerminal::Completed);
                     }
                 }
                 Work::Command(Some(Command::Drain(response, deadline, mut reply))) => {
@@ -484,7 +493,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
                     reply.send(verdict).map_err(|_| GrokFault::Closed)?;
                     verdict?;
                     if self.protocol.is_closed() {
-                        return Ok(());
+                        return Ok(OwnedVoiceTerminal::Completed);
                     }
                 }
                 Work::Incoming(None) => return Err(GrokFault::Closed),
@@ -498,7 +507,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
                         let deadline = Instant::now() + Duration::from_secs(2);
                         tokio::select! {
                             biased;
-                            _ = self.stop.cancelled() => return Ok(()),
+                            _ = self.stop.cancelled() => return Ok(OwnedVoiceTerminal::Closed),
                             r = timeout_at(deadline, socket.flush()) =>
                                 r.map_err(|_| GrokFault::Timeout)?.map_err(|_| GrokFault::Transport)?,
                         }
@@ -584,6 +593,7 @@ enum Command {
 struct GrokControl {
     commands: mpsc::Sender<Command>,
     stop: CancellationToken,
+    terminal: Arc<OnceLock<OwnedVoiceTerminal>>,
 }
 impl GrokControl {
     /// Success means the PCM append was actually written, not merely queued.
@@ -593,27 +603,61 @@ impl GrokControl {
         samples: [i16; 320],
         deadline: Instant,
     ) -> Result<CaptureWriteOutcome> {
-        if self.stop.is_cancelled() {
-            return Err(GrokFault::Closed);
+        let completed = || self.terminal.get() == Some(&OwnedVoiceTerminal::Completed);
+        if self.stop.is_cancelled() || completed() {
+            return if completed() {
+                Ok(CaptureWriteOutcome::DroppedBeforeWrite)
+            } else {
+                Err(GrokFault::Closed)
+            };
         }
         if Instant::now() >= deadline {
             return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
         }
         let packet = Arc::new(CapturePacket::new(samples));
         let mut waiter = CaptureWaiter::new(packet.clone(), self.stop.clone(), deadline.into_std());
-        let (tx, rx) = oneshot::channel();
-        self.commands
+        let (tx, mut rx) = oneshot::channel();
+        if self
+            .commands
             .try_send(Command::Capture(packet.clone(), deadline, tx))
-            .map_err(|_| GrokFault::Busy)?;
+            .is_err()
+        {
+            if completed() && packet.admission.expire_unwritten() {
+                waiter.disarm();
+                return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
+            }
+            return Err(GrokFault::Busy);
+        }
         let result = tokio::select! {
             biased;
-            _ = self.stop.cancelled() => Err(GrokFault::Closed),
-            received = timeout_at(deadline, rx) => match received {
+            _ = self.stop.cancelled() => {
+                if completed() {
+                    // The actor may have terminated with capture still in
+                    // its mailbox. Only a proved unclaimed packet is dropped
+                    // successfully; a claimed write needs its actual receipt.
+                    if packet.admission.expire_unwritten() {
+                        Ok(CaptureWriteOutcome::DroppedBeforeWrite)
+                    } else {
+                        rx.try_recv().map_err(|_| GrokFault::Closed)?
+                    }
+                } else {
+                    Err(GrokFault::Closed)
+                }
+            },
+            received = timeout_at(deadline, &mut rx) => match received {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(GrokFault::Closed),
                 Err(_) if packet.admission.expire_unwritten() => Ok(CaptureWriteOutcome::DroppedBeforeWrite),
                 Err(_) => Err(GrokFault::Timeout),
             }
+        };
+        // The receive branch can also see a dropped queued reply if the
+        // actor completes between polling the stop branch and the receipt.
+        let result = match result {
+            Err(_) if completed() && packet.admission.expire_unwritten() => {
+                Ok(CaptureWriteOutcome::DroppedBeforeWrite)
+            }
+            result => result,
         };
         if result.is_ok() {
             waiter.disarm();

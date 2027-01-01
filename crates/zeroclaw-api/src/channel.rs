@@ -1126,6 +1126,11 @@ impl fmt::Display for FinalizeUndelivered {
 
 impl std::error::Error for FinalizeUndelivered {}
 
+/// Holds a channel's exact ingress authority through a synchronous effect.
+/// Never retain across an await.
+pub trait InboundEffectGuard {}
+impl<T> InboundEffectGuard for T {}
+
 /// Core channel trait — implement for any messaging platform.
 ///
 /// Every `Channel` is `Attributable`: the orchestrator's spawn site opens
@@ -1155,6 +1160,15 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         &self,
         _message: &ChannelMessage,
     ) -> Option<CancellationToken> {
+        None
+    }
+
+    /// Hold current, runtime-bound ingress authority through an effect admission.
+    /// Only strictly owned channels opt in; the default fails closed.
+    fn inbound_effect_guard<'a>(
+        &'a self,
+        _message: &ChannelMessage,
+    ) -> Option<Box<dyn InboundEffectGuard + 'a>> {
         None
     }
 

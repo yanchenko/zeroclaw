@@ -399,7 +399,7 @@ impl OwnedProvider {
                 Some(OwnedVoiceTerminal::Failed(reason)) => {
                     anyhow::bail!("media provider failed: {reason}")
                 }
-                None => Ok(()),
+                Some(OwnedVoiceTerminal::Completed) | None => Ok(()),
             },
             #[cfg(feature = "gemini-live-api")]
             Self::Gemini(_) => Ok(()),
@@ -1943,6 +1943,20 @@ impl Channel for SpeechToSpeechChannel {
         // A child preserves the direction of cancellation: /stop must not
         // cancel another media owner by cancelling its agent turn token.
         Some(receipt.stop.child_token())
+    }
+
+    fn inbound_effect_guard<'a>(
+        &'a self,
+        message: &ChannelMessage,
+    ) -> Option<Box<dyn zeroclaw_api::channel::InboundEffectGuard + 'a>> {
+        let mut active = self.session();
+        let receipt = current_media_receipt(&mut active, message)?;
+        if receipt.stage != MediaReceiptStage::Bound || receipt.stop.is_cancelled() {
+            return None;
+        }
+        // Hold the exact generation through synchronous effect admission.
+        // Session teardown and provider cancellation take this same lock.
+        Some(Box::new(active))
     }
 
     async fn inbound_runtime_bound(
