@@ -1407,7 +1407,7 @@ impl NativeOwner {
             self.begin_completion(
                 NativeSend {
                     pending: None,
-                    mutation: None,
+                    stage: None,
                     submission,
                     epoch,
                 },
@@ -1476,7 +1476,7 @@ impl NativeOwner {
             self.begin_completion(
                 NativeSend {
                     pending: None,
-                    mutation: None,
+                    stage: None,
                     submission,
                     epoch,
                 },
@@ -1490,7 +1490,7 @@ impl NativeOwner {
             .ok_or_else(|| anyhow::Error::msg("group request absent"))?;
         let send = NativeSend {
             pending: None,
-            mutation: None,
+            stage: None,
             submission,
             epoch,
         };
