@@ -152,36 +152,6 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
     void load();
   }, [load, sessionListVersion]);
 
-  // Close on outside click, mirroring the model dropdown in the same header.
-  useEffect(() => {
-    if (!open) return;
-    function handleClickOutside(e: MouseEvent) {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    }
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [open]);
-
-  // Escape closes the menu, and returns focus to the trigger so keyboard users
-  // are not dropped onto <body>. A row editor handles Escape itself and stops
-  // the event, so dismissing an edit does not also close the menu.
-  useEffect(() => {
-    if (!open) return;
-    function handleEscape(e: KeyboardEvent) {
-      if (e.key !== 'Escape') return;
-      setOpen(false);
-      setRenamingId(null);
-      setRenameDraft('');
-      setRenameFailed(false);
-      setConfirmingDeleteId(null);
-      triggerRef.current?.focus();
-    }
-    document.addEventListener('keydown', handleEscape);
-    return () => document.removeEventListener('keydown', handleEscape);
-  }, [open]);
-
   const resetRowActions = useCallback(() => {
     setRenamingId(null);
     setRenameDraft('');
@@ -203,6 +173,31 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
     closeMenu();
     triggerRef.current?.focus();
   }, [closeMenu]);
+
+  // Close on outside click, mirroring the model dropdown in the same header.
+  useEffect(() => {
+    if (!open) return;
+    function handleClickOutside(e: MouseEvent) {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        closeMenu();
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [open, closeMenu]);
+
+  // Escape closes the menu, and returns focus to the trigger so keyboard users
+  // are not dropped onto <body>. A row editor handles Escape itself and stops
+  // the event, so dismissing an edit does not also close the menu.
+  useEffect(() => {
+    if (!open) return;
+    function handleEscape(e: KeyboardEvent) {
+      if (e.key !== 'Escape') return;
+      closeMenuAndRefocus();
+    }
+    document.addEventListener('keydown', handleEscape);
+    return () => document.removeEventListener('keydown', handleEscape);
+  }, [open, closeMenuAndRefocus]);
 
   const handleNew = useCallback(() => {
     if (startNewSession()) closeMenuAndRefocus();

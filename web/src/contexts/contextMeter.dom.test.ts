@@ -1128,3 +1128,59 @@ test('an open Usage panel follows the space left below its header on resize', as
     await chat.unmount();
   }
 });
+
+// The session picker is part of this mounted chat header. Use the actual
+// document events: calling the row handlers alone misses outside dismissal.
+for (const action of ['Delete', 'Rename'] as const) {
+  test(`outside dismissal cancels the conversation ${action.toLowerCase()} action`, async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) =>
+      String(input).endsWith('/api/sessions')
+        ? new Response(JSON.stringify({ sessions: [{
+          session_id: 'meter-session', session_key: 'gw_meter-session',
+          agent_alias: 'ops', channel_id: null, name: 'Current', message_count: 2,
+          last_activity: null,
+        }] }), { headers: { 'content-type': 'application/json' } })
+        : originalFetch(input, init);
+    const chat = await mountMeter();
+    try {
+      const trigger = document.querySelector<HTMLButtonElement>('button[title="Conversations"]')!;
+      const rowAction = () => document.querySelector<HTMLButtonElement>(`button[aria-label="${action === 'Delete' ? 'Delete conversation' : 'Rename'}: Current"]`);
+      const panel = () => document.querySelector('[role="group"][aria-label="Conversations"]');
+      const click = async (button: HTMLButtonElement | null) => {
+        assert.ok(button);
+        await act(async () => { button.click(); });
+      };
+
+      await click(trigger);
+      await click(rowAction());
+      if (action === 'Delete') assert.match(panel()?.textContent ?? '', /Delete “Current”\?/);
+      else assert.ok(panel()?.querySelector('input[aria-label="Rename"]'));
+
+      await act(async () => { document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
+      assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+
+      await click(trigger);
+      assert.ok(rowAction(), 'reopening must show the normal row action');
+      assert.doesNotMatch(panel()?.textContent ?? '', /Delete “Current”\?/);
+      assert.equal(panel()?.querySelector('input[aria-label="Rename"]'), null);
+
+      // Escape in the input cancels only the edit. Escape from the panel
+      // dismisses it and returns keyboard focus to the trigger.
+      if (action === 'Rename') {
+        await click(rowAction());
+        const input = panel()?.querySelector('input[aria-label="Rename"]');
+        assert.ok(input);
+        await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+        assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+        assert.ok(rowAction());
+        await act(async () => { rowAction()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+        assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+        assert.equal(document.activeElement, trigger);
+      }
+    } finally {
+      await chat.unmount();
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
