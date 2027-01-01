@@ -1156,11 +1156,18 @@ impl fmt::Display for FinalizeUndelivered {
 
 impl std::error::Error for FinalizeUndelivered {}
 
+/// Trusted gate route guard. It holds current config and registration through
+/// the one-use native claim, not through external transport I/O.
+pub type ProtectedSopGateHandoff = std::sync::Arc<
+    dyn Fn(&mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> + Send + Sync,
+>;
+
 /// Core channel trait — implement for any messaging platform.
 ///
 /// Every `Channel` is `Attributable`: the orchestrator's spawn site opens
 /// `attribution_span!(&*ch)` so log emissions from within `listen()` /
 /// `send()` inherit `channel = <type>.<alias>`.
+
 #[async_trait]
 pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// Human-readable channel name
@@ -1960,6 +1967,30 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         _prompt: &ChannelGatePrompt,
     ) -> anyhow::Result<bool> {
         Ok(false)
+    }
+
+    /// Deliver a complete, already-rendered SOP gate notice to a protected owner.
+    /// Unlike the generic gate hook this has no fallback on rejection or ambiguity.
+    async fn send_protected_sop_gate_notice(
+        &self,
+        _agent: &str,
+        _recipient: &str,
+        _notice: &str,
+        _authority: ProtectedSopGateHandoff,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("protected SOP gate delivery unsupported")
+    }
+
+    /// Execute one synchronous broker resolution at the verified ingress authority
+    /// boundary. Only protected, individually admitted account ingress implements
+    /// this hook. The effect must not await or perform transport I/O.
+    async fn resolve_protected_sop_gate(
+        &self,
+        _message: &ChannelMessage,
+        _agent: &str,
+        _effect: Box<dyn FnOnce() -> anyhow::Result<()> + Send>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("protected SOP gate response unsupported")
     }
 
     /// Mark a previously sent gate prompt as resolved: strip its interactive

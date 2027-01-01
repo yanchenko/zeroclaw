@@ -9,12 +9,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const ALIAS: &str = "private";
 const KIND: &str = "telegram_account";
 
+type NativeHandoffPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<bool>,
+);
+
 struct AccountFixture {
     channel: Arc<TelegramAccountChannel>,
     sends: Arc<StdMutex<Vec<String>>>,
     draft_actions: Arc<StdMutex<Vec<AccountDraftAction>>>,
     preview_delivered: Arc<tokio::sync::Notify>,
     reject_next_draft_create: Arc<std::sync::atomic::AtomicBool>,
+    pause_next_handoff: Arc<StdMutex<Option<NativeHandoffPause>>>,
     epoch: NativeIdentityEpoch,
     registration: NativeAccountRegistration,
     incoming: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<ChannelMessage>>,
@@ -111,6 +118,9 @@ impl AccountFixture {
         let preview = preview_delivered.clone();
         let reject_next_draft_create = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reject_create = reject_next_draft_create.clone();
+        let pause_next_handoff: Arc<StdMutex<Option<NativeHandoffPause>>> =
+            Arc::new(StdMutex::new(None));
+        let pauses = pause_next_handoff.clone();
         ::zeroclaw_spawn::spawn!(async move {
             while let Some(offer) = outbound.recv().await {
                 let Some(channel) = weak.upgrade() else {
@@ -131,7 +141,27 @@ impl AccountFixture {
                         continue;
                     }
                     if channel.validate_native_claim(epoch, &command).await.is_ok() {
-                        command.begin_native_handoff().unwrap();
+                        let pause = pauses.lock().unwrap().take();
+                        let finish = if let Some((reached, release, finish)) = pause {
+                            reached.send(()).unwrap();
+                            release.await.unwrap();
+                            Some(finish)
+                        } else {
+                            None
+                        };
+                        if command.begin_native_handoff().is_err() {
+                            channel
+                                .complete_native_claim(epoch, command, SubmissionOutcome::Rejected)
+                                .await
+                                .unwrap();
+                            if let Some(finish) = finish {
+                                finish.send(false).unwrap();
+                            }
+                            continue;
+                        }
+                        if let Some(finish) = finish {
+                            finish.send(true).unwrap();
+                        }
                         assert!(
                             channel
                                 .validate_native_claim(epoch, &command)
@@ -175,6 +205,7 @@ impl AccountFixture {
             draft_actions,
             preview_delivered,
             reject_next_draft_create,
+            pause_next_handoff,
             epoch,
             registration,
             incoming: tokio::sync::Mutex::new(incoming),
@@ -810,6 +841,391 @@ async fn telegram_account_dispatch_refusal_has_no_generic_outbound_capability() 
         !channel.supports_outbound_send(),
         "the no-reply notice caller must not attempt an unsupported generic send"
     );
+    f.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn telegram_account_sop_gate_delivers_and_resolves_durable_owner_vote() {
+    use zeroclaw_runtime::sop::{
+        SopEngine,
+        approval::{ApprovalBroker, ChannelRouteAdapter},
+        store::{SopRunStore, SqliteRunStore},
+        types::{SopRunAction, SopRunStatus},
+    };
+    let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
+    let previous = CRON_CHANNEL_REGISTRY
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let _restore = CronChannelRegistryRestore(previous);
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let key = format!("{KIND}.{ALIAS}");
+    let route = format!("{key}:42");
+    let mut config = Config::default();
+    config.channels.telegram_account.insert(
+        ALIAS.into(),
+        zeroclaw_config::schema::TelegramAccountConfig {
+            enabled: true,
+            account_generation: 1,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+            api_id: 1,
+            native_library: "/trusted/libtdjson.so".into(),
+            state_directory: "/private/account".into(),
+            web_vault: Some("encrypted_file".into()),
+            ..Default::default()
+        },
+    );
+    config.agents.insert(
+        "test-agent".into(),
+        zeroclaw_config::schema::AliasedAgentConfig {
+            channels: vec![key.clone().into()],
+            ..Default::default()
+        },
+    );
+    config.sop = channel_gate_config_with_routes(Some(&route), None);
+    let policy = config.sop.approval.policies.get_mut("prod").unwrap();
+    policy.quorum = 2;
+    policy.required_group = Some("release".into());
+    config.sop.approval.groups.insert(
+        "release".into(),
+        zeroclaw_config::schema::ApprovalGroupConfig {
+            members: vec![format!("channel:{key}:42"), "cli:other".into()],
+        },
+    );
+    let observer = Arc::new(RecordingObserver::default());
+    let ctx = bind_context(
+        &f,
+        test_runtime_ctx_with_observer(
+            f.channel.clone(),
+            Arc::new(DummyModelProvider),
+            config.clone(),
+            Default::default(),
+            "test-provider",
+            None,
+            observer.clone(),
+        ),
+    )
+    .await;
+    assert!(protected_sop_gate_owner(&config, &key, "43").is_err());
+    let (_, lease) = publish_cron_channel_registry(&[ConfiguredChannel {
+        display_name: "Telegram Account",
+        alias: Some(ALIAS.into()),
+        channel: f.channel.clone(),
+    }]);
+    assert!(!live_channel_map().contains_key(&key));
+    let make_adapter = || {
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
+        let lifecycle =
+            zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator::default();
+        Arc::new(
+            ChannelRouteAdapter::new(HashMap::new(), tokio::runtime::Handle::current())
+                .with_protected_gate_resolver(Arc::new(move |policy, kind, key, recipient| {
+                    resolve_protected_sop_gate_channel(
+                        &live, &lifecycle, policy, kind, key, recipient,
+                    )
+                })),
+        )
+    };
+    let adapter = make_adapter();
+    let broker = Arc::new(ApprovalBroker::with_route(adapter));
+    let store = Arc::new(SqliteRunStore::open(&dir.path().join("sop.sqlite")).unwrap());
+    let make_engine = |broker: Arc<ApprovalBroker>| {
+        let mut engine = SopEngine::new(config.sop.clone())
+            .with_store(store.clone())
+            .with_approval_broker(broker);
+        engine.set_sops_for_test(vec![channel_gate_sop(Some("prod"))]);
+        engine
+    };
+    let ticket = f.prepare_native_chat_consent().await.unwrap();
+    f.grant_native_chat_consent_with_proactive(ticket, true)
+        .await
+        .unwrap();
+    wait_for_next_native_date(wall()).await;
+    let mut engine = make_engine(broker);
+    let SopRunAction::WaitApproval { run_id, .. } = engine
+        .start_run("channel-gate", manual_sop_event())
+        .unwrap()
+    else {
+        panic!("expected durable parked gate");
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while f.sent_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.sent_count(), 1);
+    assert!(f.sends.lock().unwrap()[0].contains(&format!("approve {run_id}")));
+    // A fresh engine restores the same gate; no pending per-turn approval
+    // waiter or account prompt registry is required to accept a new response.
+    let first_notice = f.sends.lock().unwrap()[0].clone();
+    drop(engine);
+    drop(ctx);
+    f.close().await.unwrap();
+    drop(lease);
+    drop(f);
+    let mut engine = make_engine(Arc::new(ApprovalBroker::with_route(make_adapter())));
+    // Daemon restore happens before this native registration exists.
+    engine.restore_runs_defer_protected();
+    let candidates = engine.protected_gate_recovery_candidates(&key, "42");
+    assert_eq!(candidates.len(), 1);
+    let engine = Arc::new(StdMutex::new(engine));
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let ctx = bind_context(
+        &f,
+        test_runtime_ctx_with_observer(
+            f.channel.clone(),
+            Arc::new(DummyModelProvider),
+            config.clone(),
+            Default::default(),
+            "test-provider",
+            None,
+            observer.clone(),
+        ),
+    )
+    .await;
+    let (_, _lease) = publish_cron_channel_registry(&[ConfiguredChannel {
+        display_name: "Telegram Account",
+        alias: Some(ALIAS.into()),
+        channel: f.channel.clone(),
+    }]);
+    let recovery = tokio::spawn(recover_native_sop_gates_once(
+        f.channel.clone(),
+        engine.clone(),
+        key.clone(),
+        "42".into(),
+        candidates,
+        CancellationToken::new(),
+    ));
+    assert_eq!(f.sent_count(), 0);
+    let ticket = f.prepare_native_chat_consent().await.unwrap();
+    f.grant_native_chat_consent_with_proactive(ticket, true)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), recovery)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while f.sent_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.sends.lock().unwrap().as_slice(), [first_notice]);
+    wait_for_next_native_date(wall()).await;
+    let router = AgentRouter::multi(
+        HashMap::from([("test-agent".into(), ctx)]),
+        HashMap::from([(key.clone(), "test-agent".into())]),
+        Some(engine.clone()),
+        None,
+        None,
+    );
+    let dispatch_gate = |msg: ChannelMessage| {
+        let router = router.clone();
+        async move {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            tx.send(msg).await.unwrap();
+            drop(tx);
+            run_message_dispatch_loop(rx, router, 1).await;
+        }
+    };
+    for (id, text) in [
+        (71, format!("approve {run_id}#9")),
+        (72, format!("approve {run_id} extra")),
+        (73, format!("approve {run_id}")),
+        (74, format!("approve {run_id}")),
+    ] {
+        dispatch_gate(f.candidate(id, &text).await.unwrap()).await;
+        assert_eq!(
+            active_run_status(&engine, &run_id),
+            Some(SopRunStatus::WaitingApproval)
+        );
+    }
+    let votes: Vec<_> = store
+        .list_events(&run_id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "gate_vote")
+        .collect();
+    assert_eq!(
+        votes.len(),
+        1,
+        "repeated owner responses are one durable vote"
+    );
+    assert_eq!(
+        votes[0].actor.as_deref(),
+        Some(format!("channel:{key}:42").as_str())
+    );
+    f.revoke().await;
+    f.grant().await;
+    assert!(!f.supports_outbound_send());
+    dispatch_gate(f.candidate(75, &format!("deny {run_id}")).await.unwrap()).await;
+    assert_eq!(
+        active_run_status(&engine, &run_id),
+        Some(SopRunStatus::WaitingApproval)
+    );
+    let ticket = f.prepare_native_chat_consent().await.unwrap();
+    f.grant_native_chat_consent_with_proactive(ticket, true)
+        .await
+        .unwrap();
+    wait_for_next_native_date(wall()).await;
+    // A qualified owner can deny despite the approval quorum. A fabricated
+    // alias cannot resolve the gate, and no control reaches the ordinary model.
+    let mut forged = f.candidate(76, &format!("deny {run_id}")).await.unwrap();
+    forged.channel_alias = Some("wrong".into());
+    dispatch_gate(forged).await;
+    assert_eq!(
+        active_run_status(&engine, &run_id),
+        Some(SopRunStatus::WaitingApproval)
+    );
+    dispatch_gate(f.candidate(77, &format!("deny {run_id}")).await.unwrap()).await;
+    assert_eq!(
+        active_run_status(&engine, &run_id),
+        Some(SopRunStatus::Cancelled)
+    );
+    assert_eq!(f.sent_count(), 1);
+    assert_eq!(
+        lifecycle_bracket_snapshot(&observer.events.lock().unwrap()),
+        (vec![], vec![])
+    );
+    f.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn telegram_account_sop_gate_removed_policy_cannot_handoff_when_another_policy_keeps_endpoint()
+ {
+    use zeroclaw_runtime::sop::{
+        SopEngine,
+        approval::{ApprovalBroker, ChannelRouteAdapter},
+        types::SopRunAction,
+    };
+    let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
+    let previous = CRON_CHANNEL_REGISTRY
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let _restore = CronChannelRegistryRestore(previous);
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let key = format!("{KIND}.{ALIAS}");
+    let route = format!("{key}:42");
+    let mut config = Config::default();
+    config.channels.telegram_account.insert(
+        ALIAS.into(),
+        zeroclaw_config::schema::TelegramAccountConfig {
+            enabled: true,
+            account_generation: 1,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+            api_id: 1,
+            native_library: "/trusted/libtdjson.so".into(),
+            state_directory: "/private/account".into(),
+            web_vault: Some("encrypted_file".into()),
+            ..Default::default()
+        },
+    );
+    config.agents.insert(
+        "test-agent".into(),
+        zeroclaw_config::schema::AliasedAgentConfig {
+            channels: vec![key.clone().into()],
+            ..Default::default()
+        },
+    );
+    config.sop = channel_gate_config_with_routes(Some(&route), None);
+    let matching = config.sop.approval.policies["prod"].clone();
+    config
+        .sop
+        .approval
+        .policies
+        .insert("other".into(), matching);
+    let _ctx = bind_context(
+        &f,
+        test_runtime_ctx_with_observer(
+            f.channel.clone(),
+            Arc::new(DummyModelProvider),
+            config.clone(),
+            Default::default(),
+            "test-provider",
+            None,
+            Arc::new(RecordingObserver::default()),
+        ),
+    )
+    .await;
+    let (_, _lease) = publish_cron_channel_registry(&[ConfiguredChannel {
+        display_name: "Telegram Account",
+        alias: Some(ALIAS.into()),
+        channel: f.channel.clone(),
+    }]);
+    let ticket = f.prepare_native_chat_consent().await.unwrap();
+    f.grant_native_chat_consent_with_proactive(ticket, true)
+        .await
+        .unwrap();
+    let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+    let resolver_live = live.handle();
+    let lifecycle = zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator::default();
+    let adapter = Arc::new(
+        ChannelRouteAdapter::new(HashMap::new(), tokio::runtime::Handle::current())
+            .with_protected_gate_resolver(Arc::new(move |policy, kind, key, target| {
+                resolve_protected_sop_gate_channel(
+                    &resolver_live,
+                    &lifecycle,
+                    policy,
+                    kind,
+                    key,
+                    target,
+                )
+            })),
+    );
+    let mut engine = SopEngine::new(config.sop.clone())
+        .with_approval_broker(Arc::new(ApprovalBroker::with_route(adapter)));
+    engine.set_sops_for_test(vec![channel_gate_sop(Some("prod"))]);
+    let (reached, reached_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    let (finish, finish_rx) = tokio::sync::oneshot::channel();
+    *f.pause_next_handoff.lock().unwrap() = Some((reached, release_rx, finish));
+    let SopRunAction::WaitApproval { .. } = engine
+        .start_run("channel-gate", manual_sop_event())
+        .unwrap()
+    else {
+        panic!("expected gate park");
+    };
+    tokio::time::timeout(Duration::from_secs(2), reached_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    config.sop.approval.policies.remove("prod");
+    live.publish(live.next_revision().unwrap(), config).unwrap();
+    release.send(()).unwrap();
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(2), finish_rx)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(f.sent_count(), 0);
+    f.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn telegram_account_ordinary_approval_words_are_not_sop_controls() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let observer = Arc::new(RecordingObserver::default());
+    let ctx = context(f.clone(), observer.clone(), None).await;
+    let approve = f.candidate(81, "approve this plan please").await.unwrap();
+    let deny = f.candidate(82, "deny access to these files").await.unwrap();
+    dispatch(ctx, vec![approve, deny]).await;
+    assert_eq!(f.sent_count(), 2);
+    let (starts, ends) = lifecycle_bracket_snapshot(&observer.events.lock().unwrap());
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts, ends);
     f.close().await.unwrap();
 }
 

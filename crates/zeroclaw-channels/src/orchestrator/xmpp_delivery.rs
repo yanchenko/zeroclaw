@@ -205,6 +205,7 @@ mod tests {
         let adapter = ChannelRouteAdapter::new(map.clone(), tokio::runtime::Handle::current());
         let context = serde_json::json!({});
         let notice = GateNotice {
+            policy_name: "prod",
             run_id: "run-test",
             sop_name: "triage",
             step: 1,

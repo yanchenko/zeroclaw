@@ -24,9 +24,21 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::runtime::Handle;
-use zeroclaw_api::channel::{Channel, SendMessage};
+use zeroclaw_api::channel::{Channel, ProtectedSopGateHandoff, SendMessage};
 
 use super::broker::{ApprovalNoticeKind, ApprovalRouteAdapter, GateNotice};
+
+/// Resolves only a protected account gate destination at delivery time.
+pub type ProtectedGateResolver = Arc<
+    dyn Fn(
+            &str,
+            ApprovalNoticeKind,
+            &str,
+            &str,
+        ) -> anyhow::Result<(Arc<dyn Channel>, String, ProtectedSopGateHandoff)>
+        + Send
+        + Sync,
+>;
 
 /// A route adapter that delivers approval notices to configured channels.
 ///
@@ -37,6 +49,7 @@ use super::broker::{ApprovalNoticeKind, ApprovalRouteAdapter, GateNotice};
 pub struct ChannelRouteAdapter {
     channels: HashMap<String, Arc<dyn Channel>>,
     handle: Handle,
+    protected_gate_resolver: Option<ProtectedGateResolver>,
 }
 
 /// A route configuration problem reported at daemon startup before a parked gate
@@ -62,7 +75,18 @@ impl ChannelRouteAdapter {
     /// capturing it here (rather than calling `Handle::current()` inside `deliver`)
     /// keeps `deliver` callable from the sync engine without panicking off-runtime.
     pub fn new(channels: HashMap<String, Arc<dyn Channel>>, handle: Handle) -> Self {
-        Self { channels, handle }
+        Self {
+            channels,
+            handle,
+            protected_gate_resolver: None,
+        }
+    }
+
+    /// Resolve a protected native gate destination only at delivery time, after
+    /// the managed channel has registered. It is never part of the generic map.
+    pub fn with_protected_gate_resolver(mut self, resolver: ProtectedGateResolver) -> Self {
+        self.protected_gate_resolver = Some(resolver);
+        self
     }
 }
 
@@ -370,6 +394,34 @@ impl ApprovalRouteAdapter for ChannelRouteAdapter {
         notice: &GateNotice<'_>,
     ) -> anyhow::Result<()> {
         let (channel_key, msg) = build_delivery(kind, route, notice)?;
+        if zeroclaw_config::cron_delivery::is_private_account_delivery_namespace(&channel_key) {
+            let resolver = self
+                .protected_gate_resolver
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("protected SOP gate route unavailable"))?;
+            // Resolve the exact native registration before spawning, so a
+            // notice from before registration cannot race into a later one.
+            let (channel, agent, authority) =
+                resolver(notice.policy_name, kind, &channel_key, &msg.recipient)?;
+            let route = route.to_owned();
+            self.handle.spawn(async move {
+                let result = channel
+                    .send_protected_sop_gate_notice(&agent, &msg.recipient, &msg.content, authority)
+                    .await;
+                if let Err(error) = result {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(
+                                ::serde_json::json!({"route": route, "error": error.to_string()})
+                            ),
+                        "protected SOP gate notice not confirmed (gate unaffected)"
+                    );
+                }
+            });
+            return Ok(());
+        }
         let Some(channel) = self.channels.get(&channel_key).cloned() else {
             // A misconfigured route (names a channel that isn't configured) is a real
             // operator error worth surfacing: return Err so the broker logs it. It
@@ -456,6 +508,7 @@ mod tests {
     fn notice_prefers_the_authored_prompt_and_always_appends_instructions() {
         let ctx = serde_json::json!({"repo": "o/r", "number": 9, "body": "hello"});
         let authored = GateNotice {
+            policy_name: "prod",
             run_id: "run-9",
             sop_name: "triage",
             step: 1,
@@ -470,6 +523,7 @@ mod tests {
         assert!(text.contains("approve run-9"));
 
         let auto = GateNotice {
+            policy_name: "prod",
             gate_prompt: None,
             ..authored
         };
@@ -487,6 +541,7 @@ mod tests {
     fn gate_prompt_offers_edit_and_revise_with_prefill_and_versioned_reference() {
         let ctx = serde_json::json!({"body": "the model draft", "repo": "o/r"});
         let notice = GateNotice {
+            policy_name: "prod",
             run_id: "run-42",
             sop_name: "triage",
             step: 3,
@@ -516,6 +571,7 @@ mod tests {
         // Revision > 0: the reference (and the text-reply instructions) carry it,
         // so an answer on the superseded prompt can never resolve this one.
         let revised = GateNotice {
+            policy_name: "prod",
             revision: 2,
             ..notice
         };
@@ -540,6 +596,7 @@ mod tests {
 
         // No edit declaration, no revisable predecessor → plain approve/deny.
         let plain = GateNotice {
+            policy_name: "prod",
             edit_field: None,
             can_revise: false,
             ..notice
@@ -652,6 +709,7 @@ mod tests {
             ApprovalNoticeKind::Request,
             "discord.ops:98765",
             &GateNotice {
+                policy_name: "prod",
                 run_id: "run-7",
                 sop_name: "triage",
                 step: 3,
@@ -674,6 +732,7 @@ mod tests {
     #[test]
     fn render_notice_distinguishes_an_escalation_from_the_initial_request() {
         let notice = GateNotice {
+            policy_name: "prod",
             run_id: "run-7",
             sop_name: "triage",
             step: 3,
@@ -698,6 +757,7 @@ mod tests {
                 ApprovalNoticeKind::Request,
                 "discord.ops",
                 &GateNotice {
+                    policy_name: "prod",
                     run_id: "r",
                     sop_name: "s",
                     step: 1,
@@ -788,6 +848,7 @@ mod tests {
                 ApprovalNoticeKind::Request,
                 "amqp.q:runs",
                 &GateNotice {
+                    policy_name: "prod",
                     run_id: "run-1",
                     sop_name: "triage",
                     step: 1,
@@ -818,6 +879,7 @@ mod tests {
                 ApprovalNoticeKind::Request,
                 "discord.ops:98765",
                 &GateNotice {
+                    policy_name: "prod",
                     run_id: "run-7",
                     sop_name: "triage",
                     step: 3,
@@ -854,6 +916,7 @@ mod tests {
                 ApprovalNoticeKind::Request,
                 "discord.ops:98765",
                 &GateNotice {
+                    policy_name: "prod",
                     run_id: "run-7",
                     sop_name: "triage",
                     step: 3,
@@ -877,6 +940,7 @@ mod tests {
                     ApprovalNoticeKind::Request,
                     "discord.ops",
                     &GateNotice {
+                        policy_name: "prod",
                         run_id: "run-7",
                         sop_name: "triage",
                         step: 3,
