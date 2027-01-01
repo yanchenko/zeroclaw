@@ -133,6 +133,28 @@ fn owner_required() -> Response {
         })),
     ))
 }
+fn native_preflight_error(error: anyhow::Error) -> HttpResult<Response> {
+    if error.is::<AccountOwnerRequired>() {
+        return Ok(owner_required());
+    }
+    if error.is::<MissingNativeLibrary>() {
+        return Ok(no_store((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "telegram_native_library_missing", "message": "TDLib library missing"
+            })),
+        )));
+    }
+    if error.is::<NativeInstallationTrustRequired>() {
+        return Ok(no_store((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "telegram_native_trust_required", "message": "TDLib installation is not independently trusted"
+            })),
+        )));
+    }
+    Err(unavailable(error))
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Preview {
@@ -150,6 +172,13 @@ async fn preview(
     Json(form): Json<Preview>,
 ) -> HttpResult<Response> {
     let (_id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    if let Err(error) = controller.verify_web_installation(
+        &guard.current_config(),
+        &form.alias,
+        form.agent.as_deref(),
+    ) {
+        return native_preflight_error(error);
+    }
     match controller.preview(&guard.current_config(), &form.alias, form.agent.as_deref()) {
         Ok(result) => Ok(no_store(Json(result))),
         Err(error) if error.is::<AccountOwnerRequired>() => Ok(owner_required()),
@@ -197,6 +226,11 @@ async fn credential_status(
     Json(form): Json<CredentialStatusQuery>,
 ) -> HttpResult<Response> {
     let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    if let Err(error) =
+        controller.verify_web_installation(&guard.current_config(), &form.alias, Some(&form.agent))
+    {
+        return native_preflight_error(error);
+    }
     match controller.credential_status(&guard.current_config(), &form.alias, &form.agent, &id) {
         Ok(status) => Ok(no_store(Json(status))),
         Err(error) if error.is::<AccountOwnerRequired>() => Ok(owner_required()),
@@ -222,7 +256,12 @@ async fn configure_credentials(
     form: Result<Json<Credentials>, axum::extract::rejection::JsonRejection>,
 ) -> HttpResult<Response> {
     let Json(form) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
-    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    if let Err(error) =
+        controller.verify_web_installation(&guard.current_config(), &form.alias, Some(&form.agent))
+    {
+        return native_preflight_error(error);
+    }
     match controller
         .configure_credentials(
             &state.config,
@@ -259,7 +298,12 @@ async fn authenticate(
     principal: RequestPrincipal,
     Json(form): Json<Authenticate>,
 ) -> HttpResult<Response> {
-    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    if let Err(error) =
+        controller.verify_web_installation(&guard.current_config(), &form.alias, Some(&form.agent))
+    {
+        return native_preflight_error(error);
+    }
     match controller
         .begin_authentication(
             &state.config,
@@ -328,7 +372,12 @@ async fn begin(
 ) -> HttpResult<Response> {
     let Json(form) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
     // Zeroize every write-only form secret even when authorization fails.
-    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    if let Err(error) =
+        controller.verify_web_installation(&guard.current_config(), &form.alias, Some(&form.agent))
+    {
+        return native_preflight_error(error);
+    }
     let result = controller
         .begin(
             &state.config,

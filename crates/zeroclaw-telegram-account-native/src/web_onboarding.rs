@@ -572,6 +572,28 @@ impl Default for WebAccountController {
     }
 }
 impl WebAccountController {
+    /// HTTP-facing read/credential preparation requires the administrator's
+    /// exact protected declaration before any arbitrary configured path is hashed.
+    /// Full loader-context validation is repeated before native load.
+    pub fn verify_web_installation(
+        &self,
+        config: &Config,
+        alias: &str,
+        expected_agent: Option<&str>,
+    ) -> Result<()> {
+        exact_owner(config, alias, expected_agent)?;
+        let requested = config.telegram_account_native_library_path(alias);
+        let library = requested.canonicalize().map_err(|error| -> anyhow::Error {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                MissingNativeLibrary.into()
+            } else {
+                error.into()
+            }
+        })?;
+        super::native_trust::verify_declared_trust(&library)?;
+        Ok(())
+    }
+
     pub fn preview(
         &self,
         config: &Config,
@@ -744,7 +766,8 @@ impl WebAccountController {
                 authenticated_self_id: draft
                     .authenticated
                     .as_ref()
-                    .map(AuthenticatedEnrollment::self_id),
+                    .map(AuthenticatedEnrollment::self_id)
+                    .or_else(|| draft.record.as_ref().map(|record| record.scope.self_id)),
                 chat_allowed: false,
                 chat_consent_after_binding: draft.plan.chat_consent_after_binding(config),
                 voice_allowed: false,
@@ -991,10 +1014,6 @@ impl WebAccountController {
             super::enrollment::PeerIdentity::parse(&form.owner_identity)?;
         } else {
             ensure!(
-                super::native_trust::verify_installed_trust(&plan.library)? == plan.digest,
-                "Telegram installed native library changed"
-            );
-            ensure!(
                 plan.existing.is_none()
                     && !plan.preview.saved_credentials
                     && plan.existing_enabled == Some(false),
@@ -1007,6 +1026,18 @@ impl WebAccountController {
                 "Existing Telegram API ID must be preserved"
             );
         }
+        // Scope checks do not mutate the vault; perform them before the
+        // expensive native verification, and never write a new pending scope
+        // or acquire native ownership unless the installation is trusted.
+        if let Some(existing) = plan.existing {
+            saved_repair_record(&plan, &form, existing)?;
+        } else if plan.state.exists() {
+            read_pending_scope(&plan, &form.operator, Some(form.api_id), &form.api_hash)?;
+        }
+        ensure!(
+            super::native_trust::verify_installed_trust(&plan.library)? == plan.digest,
+            "Telegram installed native library changed"
+        );
         let (state_dir, key, generation, api_hash, expected_self_id) =
             if let Some(existing) = plan.existing {
                 ensure!(
@@ -1044,11 +1075,7 @@ impl WebAccountController {
             Zeroizing::new(key.to_vec()),
         )?
         .with_library_digest(plan.digest);
-        let parameters = if auth_only {
-            parameters.require_installed_trust()
-        } else {
-            parameters
-        };
+        let parameters = parameters.require_installed_trust();
         let (parameters, qr) = match form.login_method {
             LoginMethod::Qr => {
                 let (display, reader) = QrDisplay::subscription();
@@ -1510,7 +1537,9 @@ impl WebAccountController {
         if state.native_claimed || state.phase == "starting" {
             return candidate_matches(&state, &record);
         }
-        record.parameters().is_ok()
+        super::native_trust::verify_declared_trust(&record.scope.native_library)
+            .is_ok_and(|digest| digest == record.scope.native_digest)
+            && record.parameters().is_ok()
     }
 
     /// Claim exactly one configured managed enrollment into the existing
@@ -1548,8 +1577,21 @@ impl WebAccountController {
             return Ok(None);
         }
         let (parameters, qr) = if candidate.is_none() {
+            ensure!(
+                super::native_trust::verify_installed_trust(&record.scope.native_library)?
+                    == record.scope.native_digest,
+                "Telegram saved native installation changed"
+            );
             let (display, reader) = QrDisplay::subscription();
-            (Some(record.parameters()?.with_qr(display)), Some(reader))
+            (
+                Some(
+                    record
+                        .parameters()?
+                        .require_installed_trust()
+                        .with_qr(display),
+                ),
+                Some(reader),
+            )
         } else {
             (None, None)
         };

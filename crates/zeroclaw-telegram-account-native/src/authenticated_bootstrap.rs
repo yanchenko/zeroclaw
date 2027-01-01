@@ -94,7 +94,14 @@ pub(super) fn digest_library(path: &std::path::Path) -> Result<[u8; 32]> {
     );
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let mut file = std::fs::File::open(canonical)?;
+    let file = std::fs::File::open(canonical)?;
+    let maximum = 512 * 1024 * 1024;
+    ensure!(
+        file.metadata()?.len() <= maximum,
+        "Telegram native library exceeds bound"
+    );
+    let mut file = file.take(maximum + 1);
+    let mut total = 0u64;
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 32768];
     loop {
@@ -102,6 +109,8 @@ pub(super) fn digest_library(path: &std::path::Path) -> Result<[u8; 32]> {
         if n == 0 {
             break;
         }
+        total += n as u64;
+        ensure!(total <= maximum, "Telegram native library exceeds bound");
         digest.update(&buffer[..n]);
     }
     Ok(digest.finalize().into())
