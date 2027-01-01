@@ -613,7 +613,7 @@ impl SpeechToSpeechChannel {
                 })
             ),
             "speech_to_speech: an acknowledgement write was still in progress when the \
-             provider connection ended; its outcome is unknown"
+             broker stopped waiting; its outcome is unknown"
         );
     }
 
@@ -633,6 +633,20 @@ impl SpeechToSpeechChannel {
             // driver does not answer for; a driver that simply ends reports
             // the queued acknowledgement as discarded above.
             Err(e) => self.note_lost_ack(id, &e.to_string()),
+        }
+    }
+
+    /// Cancel queued ACKs by wire ID, independent of ordinary agent delegation
+    /// lifetime. A started write cannot be withdrawn; report its uncertainty,
+    /// not an unanswered model turn which the provider has already cancelled.
+    fn expire_cancelled_acks(&self, ids: &[String], acks: &mut Vec<(String, ControlReceipt)>) {
+        for (id, receipt) in acks.extract_if(.., |(id, _)| ids.contains(id)) {
+            if matches!(
+                receipt.expire(),
+                Expiry::InFlight | Expiry::Decided(ControlOutcome::Unknown)
+            ) {
+                self.note_unknown_ack(&id);
+            }
         }
     }
 
@@ -1073,31 +1087,21 @@ impl SpeechToSpeechChannel {
                             }
                         }
                         Some(Event::ToolCallCancelled { ids }) if media.is_some() => {
-                            let cancelled = {
+                            {
                                 let mut active = self.session();
                                 let Some(current) = active.as_mut().filter(|a| a.id == attachment.id) else {
                                     break Ok(());
                                 };
-                                if current.media_receipt.as_ref().is_some_and(|r| ids.contains(&r.provider_call_id)) {
-                                    current.media_receipt.take().map(|receipt| {
-                                        receipt.stop.cancel();
-                                        receipt.provider_call_id
-                                    })
-                                } else {
-                                    None
-                                }
-                            };
-                            // A cancelled consult no longer needs an ACK. If
-                            // already started, report that write's uncertainty,
-                            // not a failure to answer an abandoned function call.
-                            if let Some(id) = cancelled
-                                && let Some(index) = acks.iter().position(|(call_id, _)| *call_id == id)
-                            {
-                                let (_, receipt) = acks.remove(index);
-                                if matches!(receipt.expire(), Expiry::InFlight | Expiry::Decided(ControlOutcome::Unknown)) {
-                                    self.note_unknown_ack(&id);
+                                if current.media_receipt.as_ref().is_some_and(|r| ids.contains(&r.provider_call_id))
+                                    && let Some(receipt) = current.media_receipt.take()
+                                {
+                                    receipt.stop.cancel();
                                 }
                             }
+                            // The ACK can outlive its consult receipt, whose
+                            // final reply may already have settled. Exact IDs
+                            // also withdraw queued ACKs independently.
+                            self.expire_cancelled_acks(&ids, &mut acks);
                         }
                         Some(Event::SessionOpened { is_reconnect, .. }) if media.is_some() => {
                             if is_reconnect {
