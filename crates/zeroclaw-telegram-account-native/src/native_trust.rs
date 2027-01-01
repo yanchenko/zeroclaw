@@ -112,6 +112,13 @@ mod linux {
             Ok(())
         }
         fn allow_dependency(&self, path: &Path) -> Result<()> {
+            if path == self.library {
+                ensure!(
+                    self.sha256 == hex(&bounded_digest(path)?),
+                    "Loaded TDLib digest changed"
+                );
+                return Ok(());
+            }
             if standard(path) {
                 return Ok(());
             }
@@ -542,6 +549,16 @@ mod linux {
         );
         bounded_digest(library)
     }
+    pub(super) fn declared_digest(library: &Path) -> Result<[u8; 32]> {
+        let pin = read_pin()?;
+        ensure!(
+            pin.library == library,
+            "Native configured library differs from installation pin"
+        );
+        let digest = bounded_digest(library)?;
+        pin.validate(library, &digest)?;
+        Ok(digest)
+    }
     pub(super) fn verify_linux_installation(library: &Path) -> Result<[u8; 32]> {
         validate_process_status(&std::fs::read_to_string("/proc/self/status")?)?;
         ensure!(
@@ -568,6 +585,18 @@ mod linux {
         objects.extend([library.to_owned(), executable]);
         verify_dependency_closure(&pin, objects)?;
         Ok(digest)
+    }
+}
+
+pub(super) fn verify_declared_trust(library: &Path) -> Result<[u8; 32]> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::declared_digest(library).map_err(|_| NativeInstallationTrustRequired.into())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = library;
+        Err(NativeInstallationTrustRequired.into())
     }
 }
 
