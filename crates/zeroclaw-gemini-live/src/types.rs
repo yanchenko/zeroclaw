@@ -91,6 +91,8 @@ pub enum ServerEvent {
         id: String,
         args: serde_json::Value,
     },
+    /// The server cancelled the identified previously issued tool calls.
+    ToolCallCancelled { ids: Vec<String> },
     /// A `sessionResumptionUpdate` from the server. Per Google's
     /// session-management guidance, handle retention is conditioned on BOTH
     /// fields: `resumable: false` means the stored handle is no longer valid

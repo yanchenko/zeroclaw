@@ -1,7 +1,7 @@
 //! Normalize one owned Gemini session for the shared media supervisor. The
 //! Gemini wire's tool acknowledgements and guarded command queue stay here.
 use super::{
-    CONTROL_ACK_TIMEOUT, OwnedProviderEvent, SpeechToSpeechChannel, oldest_ack,
+    CONTROL_ACK_TIMEOUT, OwnedProviderEvent, SpeechToSpeechChannel, media_cancelled, oldest_ack,
     owned_provider::{CaptureWriteOutcome, OwnedVoiceEvent},
     voice_transcript::{TranscriptObserver, TranscriptRole, TranscriptUpdate},
 };
@@ -62,6 +62,9 @@ impl GeminiOwnedSession {
             }
             event = self.session.recv_event() => event,
         };
+        if let Some(Event::ToolCallCancelled { ids }) = &event {
+            broker.expire_cancelled_acks(ids, &mut self.acks);
+        }
         broker.settle_acks(&mut self.acks);
         Ok(match event {
             Some(Event::SessionOpened { is_reconnect, .. }) => {
@@ -90,6 +93,9 @@ impl GeminiOwnedSession {
                 // Do not await queue admission after consuming this event:
                 // capture/idle could otherwise cancel the enclosing select.
                 return Ok(Some(OwnedProviderEvent::Acknowledge(id)));
+            }
+            Some(Event::ToolCallCancelled { ids }) => {
+                Some(OwnedVoiceEvent::ConsultCancelled { ids })
             }
             Some(Event::OutputAudio(samples)) => Some(OwnedVoiceEvent::Audio(samples)),
             Some(Event::Transcript { role, text, final_ }) => {
@@ -128,12 +134,11 @@ impl GeminiOwnedSession {
         .map(OwnedProviderEvent::Voice))
     }
 
-    async fn queue_ack(&self, id: &str) -> Result<ControlReceipt> {
+    async fn queue_ack(&self, id: &str, stop: CancellationToken) -> Result<ControlReceipt> {
         let expires = Instant::now() + CONTROL_ACK_TIMEOUT;
         Ok(tokio::time::timeout_at(
             expires.into(),
-            self.session
-                .send_tool_response_guarded(id, expires, self.generation.clone()),
+            self.session.send_tool_response_guarded(id, expires, stop),
         )
         .await??)
     }
@@ -142,9 +147,11 @@ impl GeminiOwnedSession {
         &mut self,
         broker: &SpeechToSpeechChannel,
         id: &str,
+        receipt_stop: Option<&CancellationToken>,
     ) -> Result<()> {
         ensure!(self.acks.len() < MAX_PENDING_ACKS, "too many Gemini ACKs");
-        match self.queue_ack(id).await {
+        let stop = receipt_stop.unwrap_or(&self.generation).clone();
+        match self.queue_ack(id, stop).await {
             Ok(receipt) => {
                 self.acks.push((id.to_owned(), receipt));
                 Ok(())
@@ -233,20 +240,44 @@ pub(super) async fn send_reply(
     sender: &ClientTextSender,
     reply: &str,
     deadline: Instant,
-    generation: CancellationToken,
+    receipt_stop: CancellationToken,
     turn: Option<CancellationToken>,
 ) -> Result<()> {
-    let mut receipt = tokio::time::timeout_at(
-        deadline.into(),
-        sender.send_client_text_guarded(reply, deadline, generation, turn),
-    )
-    .await??;
-    let outcome = match tokio::time::timeout_at(deadline.into(), receipt.wait()).await {
-        Ok(result) => result?,
-        Err(_) => match receipt.expire() {
-            Expiry::Decided(outcome) => outcome,
-            Expiry::Unwritten => anyhow::bail!("Gemini reply expired before write"),
-            Expiry::InFlight => anyhow::bail!("Gemini reply write outcome unknown"),
+    let mut receipt = tokio::select! {
+        biased;
+        _ = receipt_stop.cancelled() => anyhow::bail!("Gemini delegation revoked before reply admission"),
+        _ = media_cancelled(turn.as_ref()) => anyhow::bail!("Gemini reply cancelled before admission"),
+        result = tokio::time::timeout_at(
+            deadline.into(),
+            sender.send_client_text_guarded(reply, deadline, receipt_stop.clone(), turn.clone()),
+        ) => result
+            .map_err(|_| anyhow::Error::msg("Gemini reply admission expired"))?
+            .map_err(|_| anyhow::Error::msg("Gemini reply admission failed"))?,
+    };
+    let outcome = tokio::select! {
+        biased;
+        _ = async {
+            tokio::select! {
+                _ = receipt_stop.cancelled() => {},
+                _ = media_cancelled(turn.as_ref()) => {},
+            }
+        } => match receipt.expire() {
+            Expiry::Unwritten | Expiry::Decided(ControlOutcome::Discarded) =>
+                anyhow::bail!("Gemini delegation revoked; reply not written"),
+            Expiry::Decided(ControlOutcome::Written) =>
+                anyhow::bail!("Gemini delegation revoked; reply was already written"),
+            Expiry::Decided(ControlOutcome::Failed(_)) =>
+                anyhow::bail!("Gemini delegation revoked; provider refused reply"),
+            Expiry::InFlight | Expiry::Decided(ControlOutcome::Unknown) =>
+                anyhow::bail!("Gemini delegation revoked; reply delivery unknown"),
+        },
+        result = tokio::time::timeout_at(deadline.into(), receipt.wait()) => match result {
+            Ok(result) => result.map_err(|_| anyhow::Error::msg("Gemini reply verdict unavailable"))?,
+            Err(_) => match receipt.expire() {
+                Expiry::Decided(outcome) => outcome,
+                Expiry::Unwritten => anyhow::bail!("Gemini reply expired before write"),
+                Expiry::InFlight => anyhow::bail!("Gemini reply write outcome unknown"),
+            },
         },
     };
     ensure!(

@@ -12,6 +12,10 @@ pub(super) struct RevokedConsultProvider {
     pub(super) entered: tokio::sync::Notify,
     pub(super) release: tokio::sync::Notify,
     pub(super) dropped: tokio::sync::Notify,
+    pub(super) released_reply: Option<&'static str>,
+    pub(super) park_replacement: bool,
+    pub(super) replacement_entered: tokio::sync::Notify,
+    pub(super) replacement_release: tokio::sync::Notify,
 }
 
 struct ParkedConsult<'a>(&'a tokio::sync::Notify);
@@ -49,7 +53,11 @@ impl ModelProvider for RevokedConsultProvider {
             let _parked = ParkedConsult(&self.dropped);
             self.entered.notify_one();
             self.release.notified().await;
-            return Ok(tool_call_payload());
+            return Ok(self.released_reply.map_or_else(tool_call_payload, str::to_owned));
+        }
+        if self.park_replacement {
+            self.replacement_entered.notify_one();
+            self.replacement_release.notified().await;
         }
         Ok("replacement-call-result".into())
     }

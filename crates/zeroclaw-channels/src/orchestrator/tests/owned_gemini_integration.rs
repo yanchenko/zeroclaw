@@ -645,3 +645,174 @@ async fn owned_gemini_hangup_cancels_bound_consult_and_next_call_works() {
     .await
     .unwrap();
 }
+
+/// Let the test release successive real wire frames only after the ordinary
+/// dispatcher has bound the consult. FakeTransport still handles the wire.
+struct GatedGeminiTransport {
+    fake: zeroclaw_gemini_live::transport::FakeTransport,
+    frames: Arc<tokio::sync::Semaphore>,
+}
+
+impl zeroclaw_gemini_live::transport::Transport for GatedGeminiTransport {
+    fn send_text(
+        &mut self,
+        text: String,
+    ) -> impl std::future::Future<Output = Result<(), zeroclaw_gemini_live::transport::TransportError>> + Send {
+        zeroclaw_gemini_live::transport::Transport::send_text(&mut self.fake, text)
+    }
+
+    async fn recv(
+        &mut self,
+    ) -> Option<Result<Vec<u8>>, zeroclaw_gemini_live::transport::TransportError>> {
+        self.frames.acquire().await.unwrap().forget();
+        zeroclaw_gemini_live::transport::Transport::recv(&mut self.fake).await
+    }
+}
+
+#[tokio::test]
+async fn owned_gemini_cancelled_tool_id_revokes_only_its_bound_consult() {
+    assert_gemini_tool_cancellation(true).await;
+}
+
+#[tokio::test]
+async fn owned_gemini_unknown_tool_id_and_interruption_preserve_bound_consult() {
+    assert_gemini_tool_cancellation(false).await;
+}
+
+async fn assert_gemini_tool_cancellation(exact: bool) {
+    use crate::speech_to_speech::build_broker_setup;
+    use base64::Engine;
+    use zeroclaw_gemini_live::session::{ClientConfig, Session};
+    use zeroclaw_gemini_live::transport::FakeTransport;
+    use zeroclaw_gemini_live::types::Model;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let call =
+            Arc::new(SpeechToSpeechChannel::new_owned("gemini-media", "fixture-owner").unwrap());
+        let provider = Arc::new(RevokedConsultProvider {
+            released_reply: (!exact).then_some("uncancelled-consult-result"),
+            park_replacement: exact,
+            ..Default::default()
+        });
+        let executions = Arc::new(AtomicUsize::new(0));
+        let channel: Arc<dyn Channel> = call.clone();
+        let mut ctx = test_runtime_ctx_with_observer_and_tools(
+            channel.clone(),
+            provider.clone(),
+            Default::default(),
+            Default::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(RecoveryCountingTool(executions.clone()))],
+        );
+        let inner = Arc::get_mut(&mut ctx).unwrap();
+        inner.agent_alias = Arc::new("fixture-owner".into());
+        inner.channels_by_name =
+            Arc::new(HashMap::from([("speech_to_speech.gemini-media".into(), channel)]));
+        let router = AgentRouter::multi(
+            HashMap::from([("fixture-owner".into(), ctx)]),
+            HashMap::from([("speech_to_speech.gemini-media".into(), "fixture-owner".into())]),
+            None,
+            None,
+            None,
+        );
+        let (tx, rx) = mpsc::channel(2);
+        let dispatcher = ::zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx, router, 1));
+        let listener = {
+            let call = call.clone();
+            ::zeroclaw_spawn::spawn!(async move { call.listen(tx).await })
+        };
+        while !call.registered_media_ready() {
+            tokio::task::yield_now().await;
+        }
+
+        let owner = CancellationToken::new();
+        let (endpoint, media) = admitted_call_media("gemini-media", &owner).unwrap();
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"first-call","args":{"prompt":"perform the operation"}}]}}"#.to_vec());
+        fake.push_data(br#"{"serverContent":{"interrupted":true}}"#.to_vec());
+        fake.push_data(serde_json::to_vec(&serde_json::json!({
+            "toolCallCancellation": {"ids": ["unknown-call", if exact { "first-call" } else { "another-unknown-call" }]}
+        })).unwrap());
+        fake.push_data(br#"{"serverContent":{"turnComplete":true}}"#.to_vec());
+        // A playable frame proves the broker has processed the preceding
+        // interruption and cancellation, not merely that the wire read them.
+        fake.push_data(serde_json::to_vec(&serde_json::json!({
+            "serverContent": {"modelTurn": {"parts": [{"inlineData": {
+                "data": base64::engine::general_purpose::STANDARD.encode([23_i16.to_le_bytes(); 480].concat())
+            }}]}}
+        })).unwrap());
+        fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"next-call","args":{"prompt":"new request"}}]}}"#.to_vec());
+        fake.push_data(br#"{"toolCallCancellation":{"ids":["first-call"]}}"#.to_vec());
+        fake.push_data(serde_json::to_vec(&serde_json::json!({
+            "serverContent": {"modelTurn": {"parts": [{"inlineData": {
+                "data": base64::engine::general_purpose::STANDARD.encode([24_i16.to_le_bytes(); 480].concat())
+            }}]}}
+        })).unwrap());
+
+        let sent = fake.sent.clone();
+        let frames = Arc::new(tokio::sync::Semaphore::new(2));
+        let transport = GatedGeminiTransport { fake, frames: frames.clone() };
+        let driver = {
+            let call = call.clone();
+            ::zeroclaw_spawn::spawn!(async move {
+                call.run_registered_media_session(media, || Session::connect_once_with_transport(
+                    ClientConfig {
+                        model: Model::NativeAudio,
+                        api_key: String::new(),
+                        proxy: None,
+                        setup: build_broker_setup(&Default::default(), "test broker"),
+                        max_reconnect_attempts: Some(0),
+                    },
+                    transport,
+                )).await
+            })
+        };
+        provider.entered.notified().await;
+        frames.add_permits(4);
+        while endpoint.playback() != [23; 480] {
+            assert!(!endpoint.is_closed());
+            tokio::task::yield_now().await;
+        }
+        if exact {
+            provider.dropped.notified().await;
+            // Releasing a cancelled turn must not resurrect its tool request.
+            provider.release.notify_one();
+        } else {
+            provider.release.notify_one();
+            while !sent.lock().unwrap().iter().any(|f| f.contains("uncancelled-consult-result")) {
+                assert!(!endpoint.is_closed());
+                tokio::task::yield_now().await;
+            }
+        }
+
+        if exact {
+            // The same media connection accepts a new consult. Deliver a late
+            // cancellation of the original ID only after the next consult is bound.
+            frames.add_permits(1);
+            provider.replacement_entered.notified().await;
+            frames.add_permits(2);
+            while endpoint.playback() != [24; 480] {
+                assert!(!endpoint.is_closed());
+                tokio::task::yield_now().await;
+            }
+            provider.replacement_release.notify_one();
+            while !sent.lock().unwrap().iter().any(|f| f.contains("replacement-call-result")) {
+                assert!(!endpoint.is_closed());
+                tokio::task::yield_now().await;
+            }
+        }
+        assert!(!endpoint.is_closed());
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), if exact { 2 } else { 1 });
+        owner.cancel();
+        driver.await.unwrap().unwrap();
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+        dispatcher.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
