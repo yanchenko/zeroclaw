@@ -426,6 +426,123 @@ mod tests {
         assert!(PeerIdentity::parse("9007199254740992").is_err());
     }
 
+    // TDLib official JSON includes a regular accessible numeric user.
+    // The simulated first GetUser returns the correlated cache-miss error;
+    // loadChats hydrates the local cache without a history request.
+    fn numeric_user_fixture() -> UserMeta {
+        serde_json::from_value(serde_json::json!({
+            "@type": "user", "id": 42, "type": {"@type": "userTypeRegular"},
+            "have_access": true, "is_support": false, "restriction_info": null,
+            "paid_message_star_count": 0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn numeric_owner_missing_from_local_cache_loads_chats_before_retry() {
+        let mut calls = Vec::new();
+        let user = numeric_user_with_hydration(
+            &mut calls,
+            |calls| {
+                calls.push(serde_json::json!({"@type":"getUser","user_id":42}));
+                if calls.len() == 1 {
+                    return Err(Error::Server { code: 400 }.into());
+                }
+                Ok(numeric_user_fixture())
+            },
+            |calls, request| {
+                calls.push(serde_json::to_value(request).unwrap());
+                Ok(())
+            },
+        )
+        .unwrap();
+        user.check(42).unwrap();
+        assert!(user.check(43).is_err());
+        assert_eq!(
+            calls,
+            vec![
+                serde_json::json!({"@type":"getUser","user_id":42}),
+                serde_json::json!({"@type":"loadChats","chat_list":null,"limit":50}),
+                serde_json::json!({"@type":"getUser","user_id":42}),
+            ]
+        );
+    }
+
+    #[test]
+    fn numeric_owner_hydration_is_bounded_and_only_retries_unknown_user() {
+        let mut loads = Vec::new();
+        let missing = numeric_user_with_hydration(
+            &mut loads,
+            |_| Err(Error::Server { code: 400 }.into()),
+            |loads, request| {
+                loads.push(serde_json::to_value(request).unwrap());
+                Ok(())
+            },
+        );
+        assert!(matches!(missing, Err(error) if error.is::<Error>()));
+        assert_eq!(loads.len(), 4);
+        assert!(
+            loads[..2]
+                .iter()
+                .all(|request| request["chat_list"].is_null())
+        );
+        assert!(
+            loads[2..]
+                .iter()
+                .all(|request| request["chat_list"]["@type"] == "chatListArchive")
+        );
+        for error in [
+            Error::InvalidResponse,
+            Error::Server { code: 429 },
+            Error::Closing,
+        ] {
+            assert!(
+                numeric_user_with_hydration(
+                    &mut (),
+                    |_| Err(error.into()),
+                    |_, _| panic!("non-cache error must not load chats"),
+                )
+                .is_err()
+            );
+        }
+        let known = numeric_user_with_hydration(
+            &mut (),
+            |_| Ok(numeric_user_fixture()),
+            |_, _| panic!("known numeric user must not load chats"),
+        )
+        .unwrap();
+        known.check(42).unwrap();
+    }
+
+    #[test]
+    fn numeric_owner_hydration_advances_from_exhausted_main_list_to_archive() {
+        let mut loads = Vec::new();
+        let user = numeric_user_with_hydration(
+            &mut loads,
+            |loads| {
+                if loads.len() == 2 {
+                    Ok(numeric_user_fixture())
+                } else {
+                    Err(Error::Server { code: 400 }.into())
+                }
+            },
+            |loads, request| {
+                let wire = serde_json::to_value(request).unwrap();
+                let main = wire["chat_list"].is_null();
+                loads.push(wire);
+                if main {
+                    Err(Error::Server { code: 404 }.into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        user.check(42).unwrap();
+        assert_eq!(loads.len(), 2);
+        assert_eq!(loads[1]["chat_list"]["@type"], "chatListArchive");
+    }
+
     fn fixture(
         enrollment: AccountEnrollment,
     ) -> (
