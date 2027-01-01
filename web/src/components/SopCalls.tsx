@@ -16,7 +16,7 @@ import { t } from '@/lib/i18n';
 import type { PlannedToolCall, StepToolCall } from '@/lib/sops';
 import { loadCatalog, type CatalogEntry } from '@/components/ToolPicker';
 
-const INPUT_CLS = 'w-full rounded border border-pc-border bg-pc-surface px-2 py-1 text-pc-text';
+const INPUT_CLS = 'w-full rounded border border-pc-border bg-pc-surface px-2 py-1 text-pc-fg';
 
 /// Shared, cached load of the tool catalog (built-in agent tools + CLI tools).
 /// `loadCatalog` is process-cached, so every mounted editor resolves instantly
@@ -63,7 +63,7 @@ function JsonField({
   const shown = text ?? stringify(value);
   return (
     <label className="block text-xs">
-      <span className="mb-1 block text-pc-text-muted">{label}</span>
+      <span className="mb-1 block text-pc-fg-muted">{label}</span>
       <textarea
         value={shown}
         rows={rows}
@@ -105,12 +105,12 @@ function Accordion({
       <button
         type="button"
         onClick={onToggle}
-        className="flex w-full items-center gap-1.5 px-2 py-1.5 text-left text-xs text-pc-text hover:bg-pc-elevated"
+        className="flex w-full items-center gap-1.5 px-2 py-1.5 text-left text-xs text-pc-fg hover:bg-pc-elevated"
       >
         {open ? (
-          <ChevronDown className="size-3.5 shrink-0 text-pc-text-muted" aria-hidden />
+          <ChevronDown className="size-3.5 shrink-0 text-pc-fg-muted" aria-hidden />
         ) : (
-          <ChevronRight className="size-3.5 shrink-0 text-pc-text-muted" aria-hidden />
+          <ChevronRight className="size-3.5 shrink-0 text-pc-fg-muted" aria-hidden />
         )}
         {header}
       </button>
@@ -139,7 +139,7 @@ function ToolSelect({
 
   return (
     <label className="block flex-1 text-xs">
-      <span className="mb-1 block text-pc-text-muted">{t('sops.call_tool')}</span>
+      <span className="mb-1 block text-pc-fg-muted">{t('sops.call_tool')}</span>
       <select
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -232,11 +232,11 @@ function SchemaField({
 }) {
   const type = primaryType(prop);
   const label = (
-    <span className="mb-1 block text-pc-text-muted">
+    <span className="mb-1 block text-pc-fg-muted">
       <span className="font-mono">{name}</span>
       {required ? <span className="text-status-error"> *</span> : null}
       {prop.description ? (
-        <span className="ml-1 text-pc-text-faint">{prop.description}</span>
+        <span className="ml-1 text-pc-fg-faint">{prop.description}</span>
       ) : null}
     </span>
   );
@@ -379,12 +379,12 @@ function SchemaArgsEditor({
 
   const names = Object.keys(schema.properties);
   if (names.length === 0) {
-    return <div className="text-xs text-pc-text-faint">{t('sops.arg_none')}</div>;
+    return <div className="text-xs text-pc-fg-faint">{t('sops.arg_none')}</div>;
   }
 
   return (
     <div className="space-y-2">
-      <span className="block text-xs text-pc-text-muted">{t('sops.call_args')}</span>
+      <span className="block text-xs text-pc-fg-muted">{t('sops.call_args')}</span>
       {names.map((name) => {
         const prop = schema.properties[name];
         if (!prop) return null;
@@ -426,21 +426,21 @@ export function PlannedCallsEditor({
   return (
     <div className="rounded border border-pc-border p-2">
       <div className="mb-1 flex items-center justify-between">
-        <span className="text-xs font-medium text-pc-text">{t('sops.planned_calls')}</span>
+        <span className="text-xs font-medium text-pc-fg">{t('sops.planned_calls')}</span>
         <button
           type="button"
           onClick={() => {
             onChange([...calls, { tool: '', args: {} }]);
             setOpenIdx(calls.length);
           }}
-          className="rounded border border-pc-border px-2 py-0.5 text-xs text-pc-text hover:bg-pc-elevated"
+          className="rounded border border-pc-border px-2 py-0.5 text-xs text-pc-fg hover:bg-pc-elevated"
         >
           <Plus className="mr-1 inline size-3" aria-hidden />
           {t('sops.add_call')}
         </button>
       </div>
       {calls.length === 0 ? (
-        <div className="text-xs text-pc-text-faint">{t('sops.no_calls')}</div>
+        <div className="text-xs text-pc-fg-faint">{t('sops.no_calls')}</div>
       ) : (
         <div className="space-y-1">
           {calls.map((call, i) => {
@@ -453,7 +453,7 @@ export function PlannedCallsEditor({
                 onToggle={() => setOpenIdx((cur) => (cur === i ? null : i))}
                 header={
                   <>
-                    <span className="inline-flex size-4 shrink-0 items-center justify-center rounded bg-pc-accent text-[10px] font-semibold text-[#0b1220]">
+                    <span className="inline-flex size-4 shrink-0 items-center justify-center rounded bg-pc-accent text-[10px] font-semibold text-pc-fg-on-accent">
                       {i}
                     </span>
                     <span className="min-w-0 flex-1 truncate font-mono">
@@ -488,15 +488,15 @@ export function PlannedCallsEditor({
                   args={call.args}
                   onChange={(next) => setCall(i, { args: next })}
                 />
-                <p className="text-xs text-pc-text-faint">{t('sops.call_binding_hint')}</p>
+                <p className="text-xs text-pc-fg-faint">{t('sops.call_binding_hint')}</p>
                 <div className="flex items-center justify-between">
-                  <span className="text-xs text-pc-text-muted">{t('sops.call_pinned')}</span>
+                  <span className="text-xs text-pc-fg-muted">{t('sops.call_pinned')}</span>
                   <div className="flex gap-2">
                     {sample?.output_data !== undefined && sample?.output_data !== null ? (
                       <button
                         type="button"
                         onClick={() => setCall(i, { pinned: sample.output_data })}
-                        className="rounded border border-pc-border px-2 py-0.5 text-xs text-pc-text hover:bg-pc-elevated"
+                        className="rounded border border-pc-border px-2 py-0.5 text-xs text-pc-fg hover:bg-pc-elevated"
                       >
                         <Pin className="mr-1 inline size-3" aria-hidden />
                         {t('sops.pin_from_run')}
@@ -506,7 +506,7 @@ export function PlannedCallsEditor({
                       <button
                         type="button"
                         onClick={() => setCall(i, { pinned: null })}
-                        className="rounded border border-pc-border px-2 py-0.5 text-xs text-pc-text-muted hover:bg-pc-elevated"
+                        className="rounded border border-pc-border px-2 py-0.5 text-xs text-pc-fg-muted hover:bg-pc-elevated"
                       >
                         {t('sops.unpin')}
                       </button>
@@ -542,7 +542,7 @@ export function CapturedCallList({ calls }: { calls: StepToolCall[] }) {
           onToggle={() => setOpenIdx((cur) => (cur === call.index ? null : call.index))}
           header={
             <>
-              <span className="inline-flex size-4 shrink-0 items-center justify-center rounded bg-pc-accent text-[10px] font-semibold text-[#0b1220]">
+              <span className="inline-flex size-4 shrink-0 items-center justify-center rounded bg-pc-accent text-[10px] font-semibold text-pc-fg-on-accent">
                 {call.index}
               </span>
               <span className="min-w-0 flex-1 truncate font-mono">{call.tool}</span>
@@ -551,13 +551,13 @@ export function CapturedCallList({ calls }: { calls: StepToolCall[] }) {
               >
                 {call.success ? t('sops.call_ok') : t('sops.call_failed')}
               </span>
-              <span className="shrink-0 text-[10px] text-pc-text-faint">{call.duration_ms}ms</span>
+              <span className="shrink-0 text-[10px] text-pc-fg-faint">{call.duration_ms}ms</span>
             </>
           }
         >
           <div className="text-xs">
-            <span className="mb-1 block text-pc-text-muted">{t('sops.call_args')}</span>
-            <pre className="max-h-40 overflow-auto rounded bg-pc-base p-2 font-mono text-xs text-pc-text">
+            <span className="mb-1 block text-pc-fg-muted">{t('sops.call_args')}</span>
+            <pre className="max-h-40 overflow-auto rounded bg-pc-base p-2 font-mono text-xs text-pc-fg">
               {stringify(call.args)}
             </pre>
           </div>
@@ -565,15 +565,15 @@ export function CapturedCallList({ calls }: { calls: StepToolCall[] }) {
             <div className="text-xs text-status-error">{call.error}</div>
           ) : null}
           <div className="text-xs">
-            <span className="mb-1 block text-pc-text-muted">{t('sops.call_output')}</span>
-            <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-pc-base p-2 font-mono text-xs text-pc-text">
+            <span className="mb-1 block text-pc-fg-muted">{t('sops.call_output')}</span>
+            <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-pc-base p-2 font-mono text-xs text-pc-fg">
               {call.output}
             </pre>
           </div>
           {call.output_data !== undefined && call.output_data !== null ? (
             <div className="text-xs">
-              <span className="mb-1 block text-pc-text-muted">{t('sops.call_output_data')}</span>
-              <pre className="max-h-40 overflow-auto rounded bg-pc-base p-2 font-mono text-xs text-pc-text">
+              <span className="mb-1 block text-pc-fg-muted">{t('sops.call_output_data')}</span>
+              <pre className="max-h-40 overflow-auto rounded bg-pc-base p-2 font-mono text-xs text-pc-fg">
                 {stringify(call.output_data)}
               </pre>
             </div>

@@ -107,12 +107,12 @@ export function PairingDialog({
           }}
         >
           <div
-            className="text-2xl font-mono font-bold tracking-widest break-all py-2 text-pc-text"
+            className="text-2xl font-mono font-bold tracking-widest break-all py-2 text-pc-fg"
           >
             {displayCode}
           </div>
           <p
-            className="text-xs mt-2 text-pc-text-muted"
+            className="text-xs mt-2 text-pc-fg-muted"
           >
             Enter this code below or on another device
           </p>
@@ -183,7 +183,7 @@ function SignInFrame({ status, children }: { status: ReactNode; children: ReactN
           <h1 className="text-2xl font-bold mb-2 text-gradient-blue">
             ZeroClaw
           </h1>
-          <p className="text-sm text-pc-text-muted">
+          <p className="text-sm text-pc-fg-muted">
             {status}
           </p>
         </div>
@@ -340,7 +340,7 @@ function ProviderButtons({
       </div>
       {orPair && (
         <div
-          className="flex items-center gap-3 mt-6 text-xs text-pc-text-muted"
+          className="flex items-center gap-3 mt-6 text-xs text-pc-fg-muted"
         >
           <span className="h-px flex-1" style={{ background: "var(--pc-border)" }} />
           <span>{t("auth.signin.or_pair")}</span>

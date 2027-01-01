@@ -18,7 +18,7 @@ export interface StatCardProps {
 }
 
 const valueTone: Record<StatTone, string> = {
-  neutral: 'text-pc-text',
+  neutral: 'text-pc-fg',
   ok: 'text-status-success',
   warn: 'text-status-warning',
   error: 'text-status-error',
@@ -47,14 +47,14 @@ export function StatCard({
     <Card className={className}>
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <div className="text-[11px] font-medium uppercase tracking-wide text-pc-text-faint">
+          <div className="text-[11px] font-medium uppercase tracking-wide text-pc-fg-faint">
             {label}
           </div>
           <div className={`mt-1.5 text-2xl font-semibold leading-tight ${valueTone[tone]}`}>
             {value}
           </div>
           {sublabel != null && (
-            <div className="mt-1 text-xs text-pc-text-muted">{sublabel}</div>
+            <div className="mt-1 text-xs text-pc-fg-muted">{sublabel}</div>
           )}
         </div>
         {icon != null && (

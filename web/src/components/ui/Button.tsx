@@ -12,7 +12,7 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 const base =
   'inline-flex items-center justify-center gap-1.5 font-medium whitespace-nowrap ' +
   'rounded-md border transition-colors duration-150 ' +
-  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] ' +
+  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus ' +
   'focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base ' +
   'disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none ' +
   'cursor-pointer select-none';
@@ -23,16 +23,14 @@ const sizes: Record<ButtonSize, string> = {
 };
 
 const variants: Record<ButtonVariant, string> = {
-  // Accent fill with a fixed dark foreground that stays legible on the
-  // light-to-mid accents this design system ships (>= AA on the Operator accents).
+  // Accent fill with the fixed foreground-on-accent color.
   primary:
-    'bg-pc-accent border-transparent text-[#0b1220] hover:bg-pc-accent-light ' +
+    'bg-pc-accent border-transparent text-pc-fg-on-accent hover:bg-pc-accent-light ' +
     'active:brightness-95',
   // Transparent until hovered — the calm default for secondary actions.
-  // `--pc-hover` has no @theme utility, so the hover bg uses an arbitrary value.
   ghost:
-    'bg-transparent border-pc-border text-pc-text-secondary ' +
-    'hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong',
+    'bg-transparent border-pc-border text-pc-fg-secondary ' +
+    'hover:bg-pc-hover hover:text-pc-fg hover:border-pc-border-strong',
   // Tinted destructive action.
   danger:
     'bg-status-error/10 border-status-error/25 text-status-error ' +

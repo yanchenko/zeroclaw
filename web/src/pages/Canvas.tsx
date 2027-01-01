@@ -350,14 +350,14 @@ export default function Canvas() {
           onChange={(e) => setCanvasIdInput(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && handleSwitchCanvas()}
           placeholder={t('canvas.canvas_id_placeholder')}
-          className="h-9 px-3 rounded-md text-sm border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40"
+          className="h-9 px-3 rounded-md text-sm border border-pc-border bg-pc-input text-pc-fg placeholder:text-pc-fg-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40"
         />
         <Button size="md" onClick={handleSwitchCanvas}>
           {t('canvas.switch')}
         </Button>
         {canvasList.length > 0 && (
           <div className="flex items-center gap-1.5 ml-2 flex-wrap">
-            <span className="text-xs text-pc-text-muted">{t('canvas.active')}</span>
+            <span className="text-xs text-pc-fg-muted">{t('canvas.active')}</span>
             {canvasList.map((id) => {
               const active = id === canvasId;
               return (
@@ -373,7 +373,7 @@ export default function Canvas() {
                     'px-2 py-1 rounded-sm text-xs font-mono border transition-colors',
                     active
                       ? 'bg-pc-accent/10 text-pc-accent border-pc-accent/30'
-                      : 'bg-pc-elevated text-pc-text-muted border-pc-border hover:text-pc-text hover:border-pc-border-strong',
+                      : 'bg-pc-elevated text-pc-fg-muted border-pc-border hover:text-pc-fg hover:border-pc-border-strong',
                   ].join(' ')}
                 >
                   {id}
@@ -385,7 +385,7 @@ export default function Canvas() {
       </div>
 
       <div className="flex-1 flex gap-4 min-h-0">
-        <div className="flex-1 rounded-lg border border-pc-border bg-pc-base overflow-hidden shadow-[var(--pc-shadow-sm)]">
+        <div className="flex-1 rounded-lg border border-pc-border bg-pc-base overflow-hidden shadow-pc-sm">
           {currentFrame ? (
             <iframe
               sandbox={currentFrame.content_type === 'html' ? 'allow-scripts' : ''}
@@ -397,11 +397,11 @@ export default function Canvas() {
           ) : (
             <div className="flex items-center justify-center h-full">
               <div className="text-center">
-                <Monitor className="size-12 mx-auto mb-3 text-pc-text-faint" />
-                <p className="text-sm text-pc-text-muted">
-                  {t('canvas.waiting_prefix')} <span className="font-mono text-pc-text-secondary">"{canvasId}"</span>
+                <Monitor className="size-12 mx-auto mb-3 text-pc-fg-faint" />
+                <p className="text-sm text-pc-fg-muted">
+                  {t('canvas.waiting_prefix')} <span className="font-mono text-pc-fg-secondary">"{canvasId}"</span>
                 </p>
-                <p className="text-xs mt-1 text-pc-text-faint">
+                <p className="text-xs mt-1 text-pc-fg-faint">
                   {t('canvas.waiting_hint')}
                 </p>
               </div>
@@ -411,11 +411,11 @@ export default function Canvas() {
 
         {showHistory && (
           <Card padded={false} className="w-64 overflow-y-auto">
-            <div className="px-3 py-2 border-b border-pc-border text-[11px] font-medium uppercase tracking-wide text-pc-text-faint sticky top-0 bg-pc-surface">
+            <div className="px-3 py-2 border-b border-pc-border text-[11px] font-medium uppercase tracking-wide text-pc-fg-faint sticky top-0 bg-pc-surface">
               {t('canvas.frame_history')} ({history.length})
             </div>
             {history.length === 0 ? (
-              <p className="p-3 text-xs text-pc-text-muted">{t('canvas.no_frames')}</p>
+              <p className="p-3 text-xs text-pc-fg-muted">{t('canvas.no_frames')}</p>
             ) : (
               <div className="space-y-1 p-2">
                 {[...history].reverse().map((frame) => {
@@ -428,18 +428,18 @@ export default function Canvas() {
                         'w-full text-left px-2 py-1.5 rounded-sm text-xs transition-colors border',
                         active
                           ? 'bg-pc-accent/10 border-pc-accent/30'
-                          : 'border-transparent hover:bg-[var(--pc-hover)]',
+                          : 'border-transparent hover:bg-pc-hover',
                       ].join(' ')}
                     >
                       <div className="flex items-center justify-between">
                         <span className="font-mono truncate text-pc-accent">
                           {frame.content_type}
                         </span>
-                        <span className="text-pc-text-muted">
+                        <span className="text-pc-fg-muted">
                           {new Date(frame.timestamp).toLocaleTimeString()}
                         </span>
                       </div>
-                      <div className="truncate mt-0.5 text-[0.65rem] text-pc-text-muted">
+                      <div className="truncate mt-0.5 text-[0.65rem] text-pc-fg-muted">
                         {frame.content.substring(0, 60)}
                         {frame.content.length > 60 ? '...' : ''}
                       </div>
@@ -453,11 +453,11 @@ export default function Canvas() {
       </div>
 
       {currentFrame && (
-        <div className="flex items-center justify-between px-3 py-2 rounded-md text-xs bg-pc-elevated border border-pc-border text-pc-text-muted">
+        <div className="flex items-center justify-between px-3 py-2 rounded-md text-xs bg-pc-elevated border border-pc-border text-pc-fg-muted">
           <span>
-            {t('canvas.type_label')} <span className="font-mono text-pc-text-secondary">{currentFrame.content_type}</span>
-            <span className="mx-2 text-pc-text-faint">|</span>
-            {t('canvas.frame_label')} <span className="font-mono text-pc-text-secondary">{currentFrame.frame_id.substring(0, 8)}</span>
+            {t('canvas.type_label')} <span className="font-mono text-pc-fg-secondary">{currentFrame.content_type}</span>
+            <span className="mx-2 text-pc-fg-faint">|</span>
+            {t('canvas.frame_label')} <span className="font-mono text-pc-fg-secondary">{currentFrame.frame_id.substring(0, 8)}</span>
           </span>
           <span>{new Date(currentFrame.timestamp).toLocaleString()}</span>
         </div>

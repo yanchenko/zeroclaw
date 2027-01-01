@@ -45,6 +45,12 @@ component-specific size, spacing, layout, and accessibility local. Extract
 genuinely repeated styles into a shared utility, and reserve inline styles for
 dynamic values.
 
+Name color tokens by their semantic role, not the literal color or CSS
+property. Use the existing `@theme` aliases: for example, `pc-fg-muted`
+describes a subdued foreground, while the utility prefix chooses the CSS
+property (`text-pc-fg-muted` or `bg-pc-fg-muted`). Keep the underlying
+`--pc-*` theme variables stable and avoid parallel aliases.
+
 ## Logic tests
 
 Tests for plain functions sit next to the code they cover and end in `.logic.test.ts`. `npm run test:logic` runs every such file under `src/` with Node's test runner, so a new one runs without being added to `package.json`. A `.logic.test.ts` file, and every module it imports, must therefore load under plain Node with type stripping:

@@ -143,7 +143,7 @@ export default function ReloadDaemonButton({ onReloaded, timeoutMs = 30_000 }: R
           <div className="surface-panel p-6 w-full max-w-md mx-4 animate-fade-in-scale">
             <div className="flex items-center justify-between mb-4">
               <h3
-                className="text-lg font-semibold flex items-center gap-2 text-pc-text"
+                className="text-lg font-semibold flex items-center gap-2 text-pc-fg"
               >
                 <RotateCw className="size-5" style={{ color: 'var(--pc-accent)' }} />
                 {t('reload_btn.modal_title')}
@@ -157,7 +157,7 @@ export default function ReloadDaemonButton({ onReloaded, timeoutMs = 30_000 }: R
               </button>
             </div>
 
-            <div className="space-y-3 text-sm text-pc-text-secondary">
+            <div className="space-y-3 text-sm text-pc-fg-secondary">
               <p>
                 {t('reload_btn.body_intro')}
               </p>
@@ -167,7 +167,7 @@ export default function ReloadDaemonButton({ onReloaded, timeoutMs = 30_000 }: R
                 <li>{t('reload_btn.effect_mcp')}</li>
                 <li>{t('reload_btn.effect_providers')}</li>
               </ul>
-              <p className="text-pc-text-muted">
+              <p className="text-pc-fg-muted">
                 {t('reload_btn.body_when')}
               </p>
               <p>

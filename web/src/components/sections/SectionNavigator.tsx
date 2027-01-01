@@ -334,7 +334,7 @@ export default function SectionNavigator({
     const ents = entitiesBySection[section.key];
     if (ents === "loading" || ents === undefined) {
       return (
-        <div className="pl-7 pr-3 py-1.5 text-xs text-pc-text-faint">
+        <div className="pl-7 pr-3 py-1.5 text-xs text-pc-fg-faint">
           {t('common.loading')}
         </div>
       );
@@ -348,7 +348,7 @@ export default function SectionNavigator({
     }
     if (ents.length === 0) {
       return (
-        <div className="pl-7 pr-3 py-1.5 text-xs text-pc-text-faint italic">
+        <div className="pl-7 pr-3 py-1.5 text-xs text-pc-fg-faint italic">
           {t('section_nav.empty')}
         </div>
       );
@@ -366,10 +366,10 @@ export default function SectionNavigator({
           className={[
             "w-full flex items-center gap-2 rounded-sm mx-1.5 pl-5 pr-2.5 py-1.5",
             "text-sm text-left transition-colors truncate",
-            "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-inset",
+            "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-inset",
             sel
               ? "bg-pc-accent/10 text-pc-accent font-medium"
-              : "text-pc-text-secondary hover:bg-pc-elevated/60 hover:text-pc-text",
+              : "text-pc-fg-secondary hover:bg-pc-elevated/60 hover:text-pc-fg",
           ].join(" ")}
           title={e.label}
         >
@@ -383,13 +383,13 @@ export default function SectionNavigator({
     <aside className={`w-full md:w-[300px] flex-shrink-0 border-r border-pc-border flex flex-col min-h-0 ${className}`}>
       <div className="p-3 border-b border-pc-border">
         <div className="relative">
-          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-pc-text-faint pointer-events-none" />
+          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-pc-fg-faint pointer-events-none" />
           <input
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t('section_nav.search_placeholder')}
-            className="w-full pl-8 pr-3 py-2 text-sm rounded-md bg-pc-input border border-pc-border text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:border-pc-border-strong focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+            className="w-full pl-8 pr-3 py-2 text-sm rounded-md bg-pc-input border border-pc-border text-pc-fg placeholder:text-pc-fg-faint focus-visible:outline-none focus-visible:border-pc-border-strong focus-visible:ring-2 focus-visible:ring-pc-focus"
           />
         </div>
       </div>
@@ -419,14 +419,14 @@ export default function SectionNavigator({
                       className={[
                         "mx-1.5 flex items-center justify-between gap-2 rounded-sm",
                         "px-2.5 py-1.5 text-sm text-left transition-colors",
-                        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-inset",
+                        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-inset",
                         active
                           ? "bg-pc-accent/10 text-pc-accent font-medium"
-                          : "text-pc-text-secondary hover:bg-pc-elevated/60 hover:text-pc-text",
+                          : "text-pc-fg-secondary hover:bg-pc-elevated/60 hover:text-pc-fg",
                       ].join(" ")}
                     >
                       <span className="truncate">{h.section.label}</span>
-                      <span className="text-[10px] uppercase tracking-wider text-pc-text-faint flex-shrink-0">
+                      <span className="text-[10px] uppercase tracking-wider text-pc-fg-faint flex-shrink-0">
                         {h.section.group}
                       </span>
                     </button>
@@ -444,15 +444,15 @@ export default function SectionNavigator({
                     className={[
                       "mx-1.5 flex items-center justify-between gap-2 rounded-sm",
                       "px-2.5 py-1.5 text-sm text-left transition-colors",
-                      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-inset",
+                      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-inset",
                       sel
                         ? "bg-pc-accent/10 text-pc-accent font-medium"
-                        : "text-pc-text-secondary hover:bg-pc-elevated/60 hover:text-pc-text",
+                        : "text-pc-fg-secondary hover:bg-pc-elevated/60 hover:text-pc-fg",
                     ].join(" ")}
                     title={`${h.section.label} · ${h.entity.label}`}
                   >
                     <span className="truncate">{h.entity.label}</span>
-                    <span className="text-[10px] text-pc-text-faint flex-shrink-0 truncate max-w-[40%]">
+                    <span className="text-[10px] text-pc-fg-faint flex-shrink-0 truncate max-w-[40%]">
                       {h.section.label}
                     </span>
                   </button>
@@ -460,7 +460,7 @@ export default function SectionNavigator({
               })}
             </div>
           ) : (
-            <div className="px-3 py-6 text-sm text-center text-pc-text-muted">
+            <div className="px-3 py-6 text-sm text-center text-pc-fg-muted">
               {t('section_nav.no_matches')}
             </div>
           )
@@ -468,7 +468,7 @@ export default function SectionNavigator({
           // Grouped collapsible mode.
           grouped.map(({ groupName, items }) => (
             <div key={groupName} role="group" aria-label={groupName} className="mb-1">
-              <div className="px-3 pt-3 pb-1 text-[10px] font-medium uppercase tracking-wider text-pc-text-faint">
+              <div className="px-3 pt-3 pb-1 text-[10px] font-medium uppercase tracking-wider text-pc-fg-faint">
                 {groupName}
               </div>
               {items.map((s) => {
@@ -500,7 +500,7 @@ export default function SectionNavigator({
                           onClick={() => toggle(s.key)}
                           aria-label={isOpen ? t('section_nav.collapse') : t('section_nav.expand')}
                           aria-expanded={isOpen}
-                          className="flex-shrink-0 p-1.5 text-pc-text-muted hover:text-pc-text"
+                          className="flex-shrink-0 p-1.5 text-pc-fg-muted hover:text-pc-fg"
                         >
                           {isOpen ? (
                             <ChevronDown className="size-3.5" />
@@ -530,10 +530,10 @@ export default function SectionNavigator({
                         }
                         className={[
                           "flex-1 min-w-0 text-left text-sm py-1.5 pr-1 transition-colors truncate rounded-sm",
-                          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-inset",
+                          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-inset",
                           active || sectionSelected
                             ? "text-pc-accent font-medium"
-                            : "text-pc-text-secondary group-hover:text-pc-text",
+                            : "text-pc-fg-secondary group-hover:text-pc-fg",
                         ].join(" ")}
                       >
                         <span className="truncate">{s.label}</span>
@@ -547,7 +547,7 @@ export default function SectionNavigator({
                           // Always visible on touch (no hover); hover-reveal on
                           // desktop only. Was opacity-0 unconditionally, so the
                           // add affordance never appeared on mobile.
-                          className="flex-shrink-0 p-1.5 mr-0.5 rounded-sm text-pc-text-faint opacity-100 md:opacity-0 md:group-hover:opacity-100 hover:text-pc-accent hover:bg-pc-accent/10 transition-opacity"
+                          className="flex-shrink-0 p-1.5 mr-0.5 rounded-sm text-pc-fg-faint opacity-100 md:opacity-0 md:group-hover:opacity-100 hover:text-pc-accent hover:bg-pc-accent/10 transition-opacity"
                         >
                           <Plus className="size-3.5" />
                         </button>

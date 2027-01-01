@@ -44,11 +44,11 @@ const monoSizes = [13, 14, 15, 16, 17];
 // accent-tinted token surface. Both carry a strong focus-visible ring.
 const chipBase =
   'border transition-colors duration-150 focus-visible:outline-none ' +
-  'focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] ' +
+  'focus-visible:ring-2 focus-visible:ring-pc-focus ' +
   'focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base cursor-pointer';
 const chipInactive =
-  'border-pc-border text-pc-text-muted bg-transparent ' +
-  'hover:bg-[var(--pc-hover)] hover:text-pc-text';
+  'border-pc-border text-pc-fg-muted bg-transparent ' +
+  'hover:bg-pc-hover hover:text-pc-fg';
 const chipActive =
   'border-pc-accent-dim bg-pc-accent/10 text-pc-accent-light';
 
@@ -58,7 +58,7 @@ function chip(active: boolean, extra = '') {
 
 function SectionTitle({ children }: { children: React.ReactNode }) {
   return (
-    <div className="text-[10px] uppercase tracking-wider font-semibold mb-2 mt-5 first:mt-0 text-pc-text-faint">
+    <div className="text-[10px] uppercase tracking-wider font-semibold mb-2 mt-5 first:mt-0 text-pc-fg-faint">
       {children}
     </div>
   );
@@ -83,11 +83,11 @@ function ThemePreviewCard({
         'flex flex-col gap-1.5 p-2 rounded-lg border text-left group',
         'min-w-0 w-full', // let the card shrink with the grid track on narrow screens
         'transition-colors duration-150 cursor-pointer',
-        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]',
+        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus',
         'focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base',
         active
           ? 'border-pc-accent bg-pc-accent/10'
-          : 'border-pc-border hover:bg-[var(--pc-hover)] hover:border-pc-border-strong',
+          : 'border-pc-border hover:bg-pc-hover hover:border-pc-border-strong',
       ].join(' ')}
       aria-pressed={active}
     >
@@ -124,7 +124,7 @@ function ThemePreviewCard({
         <span
           className={[
             'text-[10px] font-medium truncate',
-            active ? 'text-pc-accent-light' : 'text-pc-text-muted',
+            active ? 'text-pc-accent-light' : 'text-pc-fg-muted',
           ].join(' ')}
         >
           {theme.name}
@@ -218,19 +218,19 @@ export function SettingsModal({ open, onClose }: Props) {
       <div className="absolute inset-0 bg-pc-base/70 backdrop-blur-sm" />
       <div
         ref={panelRef}
-        className="relative flex flex-col w-full max-w-2xl mx-4 max-h-[90vh] rounded-xl border border-pc-border bg-pc-base shadow-[var(--pc-shadow-md)] animate-fade-in"
+        className="relative flex flex-col w-full max-w-2xl mx-4 max-h-[90vh] rounded-xl border border-pc-border bg-pc-base shadow-pc-md animate-fade-in"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex-shrink-0 flex items-center justify-between px-6 py-4 border-b border-pc-border">
           <div className="flex items-center gap-2.5">
             <Settings size={18} className="text-pc-accent-light" />
-            <h2 className="text-sm font-semibold text-pc-text">{t('settings.title')}</h2>
+            <h2 className="text-sm font-semibold text-pc-fg">{t('settings.title')}</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label={t('common.close')}
-            className="size-11 -mr-2 rounded-md flex items-center justify-center text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+            className="size-11 -mr-2 rounded-md flex items-center justify-center text-pc-fg-muted transition-colors hover:bg-pc-hover hover:text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
           >
             <X size={16} />
           </button>
@@ -260,7 +260,7 @@ export function SettingsModal({ open, onClose }: Props) {
               <SectionTitle>{t('settings.appearance')}</SectionTitle>
 
               <div className="mb-3">
-                <div className="text-xs mb-2 text-pc-text-secondary">{t('theme.mode')}</div>
+                <div className="text-xs mb-2 text-pc-fg-secondary">{t('theme.mode')}</div>
                 <div className="flex gap-1.5">
                   {themeOptions.map(opt => {
                     const Icon = opt.icon;
@@ -296,7 +296,7 @@ export function SettingsModal({ open, onClose }: Props) {
               </div>
 
               <div className="mb-4">
-                <div className="text-xs mb-2 text-pc-text-secondary">{t('theme.accent')}</div>
+                <div className="text-xs mb-2 text-pc-fg-secondary">{t('theme.accent')}</div>
                 {/* flex-wrap so swatches never overflow the modal on a phone; each
                     button carries a ≥44px hit area (min-h/min-w + padding) while the
                     visible swatch stays 28px. */}
@@ -306,7 +306,7 @@ export function SettingsModal({ open, onClose }: Props) {
                       key={opt.value}
                       type="button"
                       onClick={() => setAccent(opt.value)}
-                      className="relative flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full p-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+                      className="relative flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full p-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
                       aria-pressed={accent === opt.value}
                       aria-label={`${opt.value} ${t('settings.accent_suffix')}`}
                     >
@@ -356,7 +356,7 @@ export function SettingsModal({ open, onClose }: Props) {
               <div className="rounded-lg border border-pc-border bg-pc-surface p-3 mt-2">
                 <div className="flex items-center gap-2">
                   <Palette size={14} className="text-pc-accent" />
-                  <span className="text-xs font-medium text-pc-text">
+                  <span className="text-xs font-medium text-pc-fg">
                     {colorThemes.find(ct => ct.id === colorTheme)?.name ?? t('settings.default_dark')}
                   </span>
                   <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-pc-accent/10 text-pc-accent-light">
@@ -372,7 +372,7 @@ export function SettingsModal({ open, onClose }: Props) {
               <SectionTitle>{t('settings.typography')}</SectionTitle>
 
               <div className="mb-4">
-                <div className="flex items-center gap-2 text-xs mb-2 text-pc-text-secondary">
+                <div className="flex items-center gap-2 text-xs mb-2 text-pc-fg-secondary">
                   <Type size={14} />
                   {t('settings.fontUi')}
                 </div>
@@ -389,14 +389,14 @@ export function SettingsModal({ open, onClose }: Props) {
                       aria-pressed={uiFont === opt.value}
                     >
                       <span style={{ fontSize: '14px', fontFamily: uiFontStacks[opt.value] }}>{opt.sample}</span>
-                      <span className="text-pc-text-faint" style={{ fontSize: '11px' }}>{opt.label}</span>
+                      <span className="text-pc-fg-faint" style={{ fontSize: '11px' }}>{opt.label}</span>
                     </button>
                   ))}
                 </div>
               </div>
 
               <div className="mb-4">
-                <div className="flex items-center gap-2 text-xs mb-2 text-pc-text-secondary">
+                <div className="flex items-center gap-2 text-xs mb-2 text-pc-fg-secondary">
                   <CaseSensitive size={14} />
                   {t('settings.fontMono')}
                 </div>
@@ -413,14 +413,14 @@ export function SettingsModal({ open, onClose }: Props) {
                       aria-pressed={monoFont === opt.value}
                     >
                       <span style={{ fontSize: '14px', fontFamily: monoFontStacks[opt.value] }}>{opt.sample}</span>
-                      <span className="text-pc-text-faint" style={{ fontSize: '11px' }}>{opt.label}</span>
+                      <span className="text-pc-fg-faint" style={{ fontSize: '11px' }}>{opt.label}</span>
                     </button>
                   ))}
                 </div>
               </div>
 
               <div className="mb-4">
-                <div className="text-xs mb-2 text-pc-text-secondary">{t('settings.fontSize')}</div>
+                <div className="text-xs mb-2 text-pc-fg-secondary">{t('settings.fontSize')}</div>
                 <div className="flex gap-1.5 flex-wrap">
                   {uiSizes.map(size => (
                     <button
@@ -440,7 +440,7 @@ export function SettingsModal({ open, onClose }: Props) {
               </div>
 
               <div className="mb-4">
-                <div className="text-xs mb-2 text-pc-text-secondary">{t('settings.fontMonoSize')}</div>
+                <div className="text-xs mb-2 text-pc-fg-secondary">{t('settings.fontMonoSize')}</div>
                 <div className="flex gap-1.5 flex-wrap">
                   {monoSizes.map(size => (
                     <button
@@ -460,17 +460,17 @@ export function SettingsModal({ open, onClose }: Props) {
               </div>
 
               <div className="rounded-lg border border-pc-border bg-pc-surface p-3">
-                <div className="text-[11px] uppercase tracking-wide mb-2 text-pc-text-faint">
+                <div className="text-[11px] uppercase tracking-wide mb-2 text-pc-fg-faint">
                   {t('settings.preview')}
                 </div>
                 <div
-                  className="text-sm mb-2 text-pc-text"
+                  className="text-sm mb-2 text-pc-fg"
                   style={{ fontFamily: 'var(--pc-font-ui)', fontSize: 'var(--pc-font-size)' }}
                 >
                   {t('settings.previewText')}
                 </div>
                 <div
-                  className="rounded-md border border-pc-border bg-pc-code p-2 text-[13px] text-pc-text"
+                  className="rounded-md border border-pc-border bg-pc-code p-2 text-[13px] text-pc-fg"
                   style={{ fontFamily: 'var(--pc-font-mono)', fontSize: 'var(--pc-font-size-mono)' }}
                 >
                   const hello = 'ZeroClaw'; // typography preview
