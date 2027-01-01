@@ -31,6 +31,34 @@ this project, including internal Draft PRs in the fork.
   arbitrary word cap. Upstream submissions also require the exact preflight
   receipt described below.
 
+## Fork PR readiness lifecycle
+
+1. Keep new or resumed implementation PRs in Draft. **Before starting
+   substantive work on an existing Ready PR** (code, tests, dependency
+   restacking or another change invalidating its reviewed scope), convert it
+   back to Draft, before pushing a changed revision. A factual description-only
+   update that does not invalidate review need not change Draft status.
+2. Move Draft to Ready for review only after the scoped implementation is
+   complete, independent source review has no material unresolved findings,
+   the current exact head/base has successful applicable fork fast CI, the
+   independently checked title/body describes that revision and dependencies,
+   and no required manual or live verification still depends on the user.
+   For a stacked fork PR, require the prerequisite scope to be proven stable
+   and its status/dependency explicit; it need not already be merged if the
+   actual base and stack are valid. A green check on another revision, a
+   pending/skipped check, or an unverified required user scenario is not a pass.
+3. Ready means ready for review, not ready for merge. Start and monitor the
+   complete Quality Gate for that exact head/base on becoming Ready (verify
+   automatic dispatch; manually trigger the existing full-tier workflow if
+   needed). Do not merge without the applicable full gate green and required
+   approvals. If further substantive changes are needed, return to Draft
+   before beginning work and repeat the readiness criteria on the new revision.
+4. Apply these criteria to every open fork PR individually. Record specific
+   holds rather than mass-changing statuses; do not manufacture unnecessary
+   live tests or call paid providers without user authorization. The readiness
+   decision belongs to the coordinator, with verified readback of status and
+   actual CI. Do not merge merely because a PR has become Ready.
+
 ## Mandatory pre-submission description check
 
 Run this check for **every** new upstream PR and substantive upstream title/body
