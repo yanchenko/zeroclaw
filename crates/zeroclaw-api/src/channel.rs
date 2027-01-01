@@ -40,6 +40,25 @@ pub enum ConversationCapabilityReadiness {
     Blocked,
 }
 
+/// Adapter declaration, independent of conversation readiness and tool policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityImplementation {
+    Implemented,
+    Unsupported,
+    Unknown,
+}
+
+/// Capabilities explicitly declared by a migrated adapter. Unmigrated
+/// adapters return None; permissive legacy trait defaults are not evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ChannelCapabilityDeclaration {
+    pub native_poll: CapabilityImplementation,
+    pub outbound_text: CapabilityImplementation,
+    pub final_text_reply: CapabilityImplementation,
+    pub free_form_ask: CapabilityImplementation,
+}
+
 /// A checked native poll was not offered to the platform. Only explicit
 /// Unsupported permits a text fallback; Blocked/Unknown and actual send
 /// failures are terminal, never evidence that a different send is safe.
@@ -1434,6 +1453,11 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// as text on the same receipt (no attachment/voice replacement).
     fn draft_requires_text_only(&self) -> bool {
         false
+    }
+
+    /// Static declaration only; never substitutes for execution-time checks.
+    fn capability_declaration(&self) -> Option<ChannelCapabilityDeclaration> {
+        None
     }
 
     /// Whether this channel can post a native poll through [`Channel::send_poll`].
