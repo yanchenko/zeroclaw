@@ -121,9 +121,15 @@ mod test_support {
                     .unwrap()
                     .channels
                     .push("telegram_account.private".into());
+                let trusted_dm_users = config
+                    .channels
+                    .telegram_account
+                    .get("private")
+                    .map_or_else(Vec::new, |profile| profile.trusted_dm_users.clone());
                 config.channels.telegram_account.insert(
                     "private".into(),
                     zeroclaw_config::schema::TelegramAccountConfig {
+                        trusted_dm_users,
                         enabled: true,
                         account_generation: ENROLLMENT.account_generation,
                         self_id: ENROLLMENT.self_id,

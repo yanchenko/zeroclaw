@@ -1274,6 +1274,15 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         DeferredMediaStatus::None
     }
 
+    /// Optional lifetime of a bound ordinary text receipt with revocable
+    /// peer authority. Default channels retain their usual turn lifetime.
+    async fn inbound_text_lifetime(
+        &self,
+        _message: &ChannelMessage,
+    ) -> anyhow::Result<Option<tokio_util::sync::CancellationToken>> {
+        Ok(None)
+    }
+
     /// Materialize a bound, current inbound media receipt once.
     async fn materialize_inbound_media(
         &self,

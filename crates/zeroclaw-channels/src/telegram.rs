@@ -6809,10 +6809,7 @@ impl TelegramChannel {
         }
         (self.trusted_dm_user_resolver)().iter().any(|entry| {
             let entry = entry.trim();
-            entry == "*"
-                || entry
-                    .parse::<i64>()
-                    .is_ok_and(|trusted_id| trusted_id == user_id)
+            entry == "*" || zeroclaw_config::schema::trusted_dm_user_id(entry) == Some(user_id)
         })
     }
 

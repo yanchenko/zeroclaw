@@ -797,6 +797,7 @@ mod tests {
                 voice_provider: Some(provider.clone()),
                 excluded_tools: Vec::new(),
                 stream_mode: Default::default(),
+                trusted_dm_users: Vec::new(),
                 web_vault: Some(VAULT_FORMAT.into()),
             },
         );

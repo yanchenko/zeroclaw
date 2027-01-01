@@ -395,6 +395,55 @@ pub struct IdentityTicket(u128);
 /// Opaque exact verified account identity epoch, independent of local consent revisions.
 #[derive(Clone, Copy)]
 pub struct NativeIdentityEpoch(Authority);
+/// One configured private user, bound to this native identity and live revision.
+/// The native receive owner must consume correlated GetUser/CreatePrivateChat
+/// responses before returning this one-use verification ticket.
+pub struct NativeTrustedPeerTicket {
+    user_id: u64,
+    nonce: u128,
+    identity: NativeIdentityEpoch,
+    live: zeroclaw_config::live::LiveConfigHandle,
+    revision: zeroclaw_config::live::ConfigRevision,
+}
+
+impl NativeTrustedPeerTicket {
+    pub fn user_id(&self) -> u64 {
+        self.user_id
+    }
+
+    pub fn current(&self) -> bool {
+        self.live.revision() == self.revision
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TrustedPeerProof {
+    user_id: u64,
+    identity: NativeIdentityEpoch,
+    live: zeroclaw_config::live::LiveConfigHandle,
+    revision: zeroclaw_config::live::ConfigRevision,
+    verified_secs: u64,
+    stop: CancellationToken,
+}
+
+impl TrustedPeerProof {
+    fn current(&self) -> bool {
+        !self.stop.is_cancelled() && self.live.revision() == self.revision
+    }
+
+    pub(crate) fn user_id(&self) -> u64 {
+        self.user_id
+    }
+
+    pub(crate) fn permits(&self, captured: Authority, meta: &MessageMeta) -> bool {
+        self.current()
+            && self.identity.0.same_identity_epoch(captured)
+            && meta.chat_id == self.user_id
+            && meta.sender_id == self.user_id
+            && meta.sent_at_secs > self.verified_secs
+    }
+}
+
 /// Move-only trusted local consent decision tied to the exact actor authority,
 /// including identity epoch and consent revision at presentation.
 pub struct NativeConsentTicket {
@@ -504,6 +553,9 @@ impl NativeOutgoingCreateLease {
 /// One native receive attempt, minted by the account actor before polling.
 pub struct SelectiveReceiveWindow {
     authority: Authority,
+    trusted_peers: Option<Arc<HashMap<u64, TrustedPeerProof>>>,
+    trusted_peer: Option<TrustedPeerProof>,
+    grant_stop: Option<CancellationToken>,
     enrollment: AccountEnrollment,
     grant_secs: u64,
     received: Instant,
@@ -516,6 +568,33 @@ pub struct SelectiveReceiveWindow {
 impl SelectiveReceiveWindow {
     pub fn enrollment(&self) -> AccountEnrollment {
         self.enrollment
+    }
+
+    /// Select the exact native header identity from the pre-poll snapshot.
+    pub fn select_private_peer(mut self, chat_id: u64, sender_id: u64) -> Result<Self> {
+        ensure!(self.trusted_peer.is_none(), "account peer already selected");
+        if (chat_id, sender_id) == (self.enrollment.owner_chat_id, self.enrollment.owner_id) {
+            return Ok(self);
+        }
+        ensure!(
+            self.live_call.is_none() && chat_id == sender_id,
+            "account private peer denied"
+        );
+        self.trusted_peer = self
+            .trusted_peers
+            .as_ref()
+            .and_then(|peers| peers.get(&sender_id))
+            .filter(|proof| proof.current() && proof.identity.0.same_identity_epoch(self.authority))
+            .cloned();
+        ensure!(self.trusted_peer.is_some(), "account private peer denied");
+        Ok(self)
+    }
+
+    pub fn private_peer(&self) -> (u64, u64) {
+        self.trusted_peer.as_ref().map_or(
+            (self.enrollment.owner_chat_id, self.enrollment.owner_id),
+            |proof| (proof.user_id(), proof.user_id()),
+        )
     }
 }
 
@@ -564,6 +643,9 @@ impl NativeLiveReceivePermit {
             .ok_or_else(|| anyhow::Error::msg("account receive deadline overflow"))?;
         Ok(SelectiveReceiveWindow {
             authority: self.authority,
+            trusted_peers: None,
+            trusted_peer: None,
+            grant_stop: None,
             enrollment: self.enrollment,
             grant_secs: self.grant_secs,
             received,
@@ -638,7 +720,17 @@ impl SelectiveTextReceipt {
             "account live projection revoked"
         );
         ensure!(
-            Instant::now() < self.window.deadline,
+            Instant::now() < self.window.deadline
+                && self
+                    .window
+                    .grant_stop
+                    .as_ref()
+                    .is_none_or(|stop| !stop.is_cancelled())
+                && self
+                    .window
+                    .trusted_peer
+                    .as_ref()
+                    .is_none_or(TrustedPeerProof::current),
             "account selective receive deadline"
         );
         Ok(())
@@ -791,6 +883,7 @@ pub struct OutboundText {
 /// claimed I/O may race revocation and is not retractable.
 pub struct ClaimedOutboundText {
     chat_id: u64,
+    trusted_peer: Option<TrustedPeerProof>,
     text: String,
     purpose: OutboundPurpose,
     handoff: Arc<OutboundHandoff>,
@@ -809,6 +902,15 @@ pub struct ClaimedOutboundText {
 impl ClaimedOutboundText {
     pub fn chat_id(&self) -> u64 {
         self.chat_id
+    }
+
+    pub fn is_trusted_private_text(&self) -> bool {
+        self.trusted_peer.as_ref().is_some_and(|peer| {
+            peer.user_id() == self.chat_id
+                && peer.current()
+                && matches!(&self.purpose, OutboundPurpose::AgentFinal(_))
+                && self.media_kind.is_none()
+        })
     }
     pub fn text(&self) -> &str {
         &self.text
@@ -856,6 +958,10 @@ impl ClaimedOutboundText {
     }
     pub fn cancelled_or_expired(&self) -> bool {
         self.completion.is_closed()
+            || self
+                .trusted_peer
+                .as_ref()
+                .is_some_and(|peer| !peer.current())
             || self
                 .voice_config
                 .as_ref()
@@ -998,6 +1104,7 @@ pub(crate) enum LiveUserTextClaim {
 }
 
 struct Pending {
+    trusted_peer: Option<TrustedPeerProof>,
     media: Option<DeferredMediaDescriptor>,
     captured: Authority,
     meta: MessageMeta,
@@ -1066,6 +1173,8 @@ enum DraftMutation {
 }
 
 struct Active {
+    trusted_peer: Option<TrustedPeerProof>,
+    trusted_lifetime: Option<CancellationToken>,
     draft: Option<ActiveDraft>,
     media: Option<ActiveMedia>,
     captured: Authority,
@@ -1187,6 +1296,9 @@ struct State {
     enrollment: AccountEnrollment,
     alias: String,
     identity_ticket: Option<u128>,
+    trusted_peer_batch_started: bool,
+    trusted_peer_pending: HashMap<u64, u128>,
+    trusted_peers: Arc<HashMap<u64, TrustedPeerProof>>,
     document_permission: Option<bool>,
     document_permission_revision: u64,
     document_permission_stop: CancellationToken,
@@ -1364,6 +1476,10 @@ impl State {
         );
         ensure!(
             Instant::now() < window.deadline
+                && window
+                    .grant_stop
+                    .as_ref()
+                    .is_none_or(|stop| !stop.is_cancelled())
                 && window.enrollment == self.enrollment
                 && self.grant_identity() == Some((window.authority, window.grant_secs))
                 && self.gate.check_chat(window.authority).is_ok()
@@ -1386,17 +1502,22 @@ impl State {
             sent_at_secs > window.grant_secs,
             "account pregrant message denied"
         );
+        let (chat_id, sender_id) = window.private_peer();
         let meta = MessageMeta {
-            chat_id: self.enrollment.owner_chat_id,
-            sender_id: self.enrollment.owner_id,
+            chat_id,
+            sender_id,
             message_id,
             sent_at_secs,
             ordinary_private_human: true,
             safe_unforwarded_non_ephemeral: true,
         };
-        self.gate
-            .check_text_meta(window.authority, &meta, now)
-            .map_err(|_| anyhow::Error::msg("account selective metadata denied"))?;
+        match &window.trusted_peer {
+            Some(peer) => self
+                .gate
+                .check_trusted_text_meta(window.authority, &meta, now, peer),
+            None => self.gate.check_text_meta(window.authority, &meta, now),
+        }
+        .map_err(|_| anyhow::Error::msg("account selective metadata denied"))?;
         Ok(())
     }
     fn apply_consent(&mut self, chat: bool, voice: bool) -> Result<()> {
@@ -1490,8 +1611,22 @@ impl State {
             self.gate.stop_call(lease.lease.token());
         }
         self.pending.retain(|_, p| now < p.deadline);
-        self.active.retain(|_, a| now < a.deadline);
+        self.active.retain(|_, a| {
+            let current = now < a.deadline;
+            if !current && let Some(lifetime) = &a.trusted_lifetime {
+                lifetime.cancel();
+            }
+            current
+        });
     }
+    fn clear_trusted_peers(&mut self) {
+        self.trusted_peer_pending.clear();
+        for proof in self.trusted_peers.values() {
+            proof.stop.cancel();
+        }
+        self.trusted_peers = Arc::new(HashMap::new());
+    }
+
     fn clear_captures(&mut self) {
         self.pending_native_outgoing = None;
         if let Some(lease) = self.approved_native_outgoing.take() {
@@ -1654,6 +1789,9 @@ impl Worker {
                         enrollment,
                         alias,
                         identity_ticket: None,
+                        trusted_peer_batch_started: false,
+                        trusted_peer_pending: HashMap::new(),
+                        trusted_peers: Arc::new(HashMap::new()),
                         document_permission: None,
                         document_permission_revision: 0,
                         document_permission_stop: CancellationToken::new(),
@@ -2032,7 +2170,10 @@ impl TelegramAccountChannel {
                         .active
                         .iter()
                         .filter(|(_, a)| {
-                            a.bound && !a.sent && s.gate.check_chat(a.captured).is_ok()
+                            a.bound
+                                && a.trusted_peer.is_none()
+                                && !a.sent
+                                && s.gate.check_chat(a.captured).is_ok()
                         })
                         .max_by_key(|(_, a)| a.deadline)
                     else {
@@ -2085,11 +2226,12 @@ impl TelegramAccountChannel {
                     return Ok(None);
                 }
                 if let Some(id) = intent.receipt {
-                    if !s
-                        .active
-                        .get(&id)
-                        .is_some_and(|a| a.bound && !a.sent && a.captured == intent.captured)
-                    {
+                    if !s.active.get(&id).is_some_and(|a| {
+                        a.bound
+                            && a.trusted_peer.is_none()
+                            && !a.sent
+                            && a.captured == intent.captured
+                    }) {
                         return Ok(None);
                     }
                     s.typing_claimed = Some(intent.captured);
@@ -2428,6 +2570,8 @@ impl TelegramAccountChannel {
                     .begin_auth()
                     .map_err(|_| anyhow::Error::msg("account auth closed"))?;
                 s.clear_captures();
+                s.clear_trusted_peers();
+                s.trusted_peer_batch_started = false;
                 s.selective_grant = None;
                 let ticket = uuid::Uuid::new_v4().as_u128();
                 s.identity_ticket = Some(ticket);
@@ -2480,6 +2624,124 @@ impl TelegramAccountChannel {
             })
             .await
     }
+    /// Snapshot the explicitly configured additional peers once per identity
+    /// epoch. A direct host without a live config remains owner-only.
+    pub async fn begin_native_trusted_peer_verification(
+        &self,
+        identity: NativeIdentityEpoch,
+    ) -> Result<Vec<NativeTrustedPeerTicket>> {
+        let Some(source) = &self.voice_tts else {
+            return Ok(Vec::new());
+        };
+        let live = source.live.clone();
+        let (ids, revision) = {
+            let config = live.read();
+            let profile = config.telegram_account_web_profile(&self.alias, &source.owner)?;
+            ensure!(
+                profile.account_generation == source.enrollment.account_generation
+                    && profile.self_id == source.enrollment.self_id
+                    && config.telegram_account_bound_peer(&self.alias)?
+                        == Some(source.enrollment.owner_id),
+                "account trusted peer enrollment mismatch"
+            );
+            (
+                config.telegram_account_trusted_dm_ids(&self.alias)?,
+                config.revision(),
+            )
+        };
+        self.worker
+            .call(move |s| {
+                ensure!(
+                    s.gate.same_identity_epoch(identity.0)
+                        && !s.trusted_peer_batch_started
+                        && live.revision() == revision,
+                    "account trusted peer verification stale"
+                );
+                s.trusted_peer_batch_started = true;
+                let mut tickets = Vec::new();
+                for user_id in ids.into_iter().filter(|id| *id != s.enrollment.owner_id) {
+                    let nonce = uuid::Uuid::new_v4().as_u128();
+                    s.trusted_peer_pending.insert(user_id, nonce);
+                    tickets.push(NativeTrustedPeerTicket {
+                        user_id,
+                        nonce,
+                        identity,
+                        live: live.clone(),
+                        revision,
+                    });
+                }
+                Ok(tickets)
+            })
+            .await
+    }
+
+    /// Accept only the exact configured candidate ticket after native metadata
+    /// verification. This does not change the protected owner or grant Voice.
+    pub async fn verify_native_trusted_peer(
+        &self,
+        ticket: NativeTrustedPeerTicket,
+        user_id: u64,
+        chat_id: u64,
+    ) -> Result<()> {
+        self.worker
+            .call(move |s| {
+                ensure!(
+                    s.trusted_peer_pending.remove(&ticket.user_id) == Some(ticket.nonce)
+                        && ticket.user_id == user_id
+                        && user_id == chat_id
+                        && s.gate.same_identity_epoch(ticket.identity.0)
+                        && ticket.current(),
+                    "account trusted peer verification denied"
+                );
+                let verified_secs = s.selective_now()?;
+                Arc::make_mut(&mut s.trusted_peers).insert(
+                    user_id,
+                    TrustedPeerProof {
+                        user_id,
+                        identity: ticket.identity,
+                        live: ticket.live,
+                        revision: ticket.revision,
+                        verified_secs,
+                        stop: CancellationToken::new(),
+                    },
+                );
+                Ok(())
+            })
+            .await
+    }
+
+    /// Restrictive evidence retires the candidate and any issued proof; the
+    /// same identity epoch cannot silently grant it again.
+    pub async fn retire_native_trusted_peer(
+        &self,
+        identity: NativeIdentityEpoch,
+        user_id: u64,
+    ) -> Result<()> {
+        self.worker
+            .call(move |s| {
+                ensure!(
+                    s.gate.same_identity_epoch(identity.0),
+                    "account trusted peer retirement stale"
+                );
+                s.trusted_peer_pending.remove(&user_id);
+                if let Some(proof) = Arc::make_mut(&mut s.trusted_peers).remove(&user_id) {
+                    proof.stop.cancel();
+                }
+                for active in s.active.values() {
+                    if active
+                        .trusted_peer
+                        .as_ref()
+                        .is_some_and(|peer| peer.user_id() == user_id)
+                        && let Some(lifetime) = &active.trusted_lifetime
+                    {
+                        lifetime.cancel();
+                    }
+                }
+                Ok(())
+            })
+            .await
+    }
+
     /// Exact native owner chat permission update; does not grant Chat.
     pub async fn update_native_document_permission(
         &self,
@@ -2523,6 +2785,7 @@ impl TelegramAccountChannel {
             .call(|s| {
                 s.clear_voice_transcript();
                 s.identity_ticket = None;
+                s.clear_trusted_peers();
                 s.set_document_permission(None)?;
                 s.set_voice_permission(false)?;
                 s.selective_grant = None;
@@ -3316,6 +3579,9 @@ impl TelegramAccountChannel {
                 .map_err(|_| anyhow::Error::msg("account Chat grant absent"))?;
             Ok(SelectiveReceiveWindow {
                 authority,
+                trusted_peers: Some(s.trusted_peers.clone()),
+                trusted_peer: None,
+                grant_stop: s.selective_grant.as_ref().map(|grant| grant.stop.clone()),
                 enrollment: s.enrollment,
                 grant_secs,
                 received,
@@ -3376,6 +3642,10 @@ impl TelegramAccountChannel {
         sent_at_secs: u64,
         kind: DeferredMediaKind,
     ) -> Result<SelectiveMediaReceipt> {
+        ensure!(
+            window.trusted_peer.is_none(),
+            "account media requires owner"
+        );
         self.capture_selective_receive(window, message_id, sent_at_secs)
             .map(|receipt| SelectiveMediaReceipt(receipt, kind))
     }
@@ -3429,8 +3699,8 @@ impl TelegramAccountChannel {
             receipt.window.live_call.is_none()
                 && update.message_id == receipt.message_id
                 && update.sent_at_secs == receipt.sent_at_secs
-                && update.chat_id == receipt.window.enrollment.owner_chat_id
-                && update.sender_id == receipt.window.enrollment.owner_id,
+                && (update.chat_id, update.sender_id) == receipt.window.private_peer()
+                && (media.is_none() || receipt.window.trusted_peer.is_none()),
             "account selective receipt mismatch"
         );
         ensure!(
@@ -3454,9 +3724,13 @@ impl TelegramAccountChannel {
                 );
                 ensure!(s.route.is_some(), "account route absent");
                 let meta = update.meta();
-                s.gate
-                    .check_text_meta(captured, &meta, now_secs)
-                    .map_err(|_| anyhow::Error::msg("account metadata denied"))?;
+                match &receipt.window.trusted_peer {
+                    Some(peer) => s
+                        .gate
+                        .check_trusted_text_meta(captured, &meta, now_secs, peer),
+                    None => s.gate.check_text_meta(captured, &meta, now_secs),
+                }
+                .map_err(|_| anyhow::Error::msg("account metadata denied"))?;
                 ensure!(
                     update.body.len() <= MAX_ACCOUNT_TEXT_BYTES && !update.body.trim().is_empty(),
                     "account body denied"
@@ -3472,17 +3746,18 @@ impl TelegramAccountChannel {
                 );
                 let mut msg = ChannelMessage::new(
                     id.clone(),
-                    s.enrollment.owner_id.to_string(),
-                    s.enrollment.owner_chat_id.to_string(),
+                    meta.sender_id.to_string(),
+                    meta.chat_id.to_string(),
                     update.body,
                     KIND,
                     meta.sent_at_secs,
                 );
                 msg.channel_alias = Some(s.alias.clone());
-                msg.platform_sender_id = Some(s.enrollment.owner_id.to_string());
+                msg.platform_sender_id = Some(meta.sender_id.to_string());
                 s.pending.insert(
                     id,
                     Pending {
+                        trusted_peer: receipt.window.trusted_peer,
                         media,
                         captured,
                         meta,
@@ -3740,7 +4015,13 @@ impl TelegramAccountChannel {
                 s.expire(Instant::now());
                 let purpose_allowed = match &offer.purpose {
                     OutboundPurpose::AgentFinal(id) => s.active.get(id).is_some_and(|a| {
-                        a.bound && a.sent && !a.claimed && a.captured == offer.captured
+                        a.bound
+                            && a.sent
+                            && !a.claimed
+                            && a.captured == offer.captured
+                            && a.trusted_peer
+                                .as_ref()
+                                .is_none_or(|peer| peer.current() && offer.media.is_none())
                     }),
                     OutboundPurpose::AgentDraft {
                         id,
@@ -3796,22 +4077,27 @@ impl TelegramAccountChannel {
                     Some(MediaPermission::Voice(_)) => Some(s.voice_permission_stop.clone()),
                     None => None,
                 };
-                let deadline = match &offer.purpose {
+                let (deadline, chat_id, trusted_peer) = match &offer.purpose {
                     OutboundPurpose::AgentFinal(id) | OutboundPurpose::AgentDraft { id, .. } => {
                         let active = s
                             .active
                             .get_mut(id)
                             .ok_or_else(|| anyhow::Error::msg("account receipt absent"))?;
                         active.claimed = true;
-                        offer.deadline.min(active.deadline)
+                        let peer = active.trusted_peer.clone();
+                        let chat_id = peer
+                            .as_ref()
+                            .map_or(s.enrollment.owner_chat_id, TrustedPeerProof::user_id);
+                        (offer.deadline.min(active.deadline), chat_id, peer)
                     }
                     #[cfg(feature = "channel-speech-to-speech")]
                     OutboundPurpose::LiveNotice(_) | OutboundPurpose::AutoSummary(_) => {
-                        offer.deadline
+                        (offer.deadline, s.enrollment.owner_chat_id, None)
                     }
                 };
                 Ok(ClaimedOutboundText {
-                    chat_id: s.enrollment.owner_chat_id,
+                    chat_id,
+                    trusted_peer,
                     text: offer.text,
                     handoff: offer.handoff,
                     grant_stop,
@@ -3847,6 +4133,8 @@ impl TelegramAccountChannel {
         let grant_stop = claim.grant_stop.clone();
         let permission = claim.permission;
         let voice_config = claim.voice_config.clone();
+        let chat_id = claim.chat_id;
+        let trusted_peer = claim.trusted_peer.clone();
         self.worker
             .call_before_native_handoff(move |s| {
                 s.expire(Instant::now());
@@ -3857,7 +4145,8 @@ impl TelegramAccountChannel {
                         && s.gate.same_identity_epoch(identity.0)
                         && s.gate.check_chat(captured).is_ok()
                         && s.check_media_permission(permission)
-                        && voice_config.as_ref().is_none_or(VoiceConfigFence::current),
+                        && voice_config.as_ref().is_none_or(VoiceConfigFence::current)
+                        && trusted_peer.as_ref().is_none_or(TrustedPeerProof::current),
                     "account native handoff authority denied"
                 );
                 match purpose {
@@ -3871,7 +4160,12 @@ impl TelegramAccountChannel {
                                 && active.bound
                                 && active.sent
                                 && active.claimed
-                                && !active.handed_off,
+                                && !active.handed_off
+                                && active.original.reply_target == chat_id.to_string()
+                                && active
+                                    .trusted_peer
+                                    .as_ref()
+                                    .is_none_or(TrustedPeerProof::current),
                             "account native handoff already used or denied"
                         );
                         ensure!(
@@ -3983,6 +4277,10 @@ impl TelegramAccountChannel {
                                 && a.sent
                                 && a.claimed
                                 && a.handed_off
+                                && a.original.reply_target == claim.chat_id.to_string()
+                                && a.trusted_peer
+                                    .as_ref()
+                                    .is_none_or(TrustedPeerProof::current)
                         }),
                         OutboundPurpose::AgentDraft {
                             id,
@@ -4256,7 +4554,7 @@ impl TelegramAccountChannel {
         }
     }
 
-    fn outbound_receipt(&self, message: &SendMessage) -> Result<String> {
+    fn outbound_receipt(&self, message: &SendMessage, allow_trusted_text: bool) -> Result<String> {
         if !message.attachments.is_empty() {
             ensure!(
                 crate::util::media_caption(&message.content).is_some(),
@@ -4268,7 +4566,8 @@ impl TelegramAccountChannel {
                 && message.suppress_voice
                 && matches!(message.attachments.as_slice(), [document] if valid_outbound_document(document)));
         ensure!(
-            message.recipient == self.owner_chat_id.to_string()
+            (message.recipient == self.owner_chat_id.to_string()
+                || (allow_trusted_text && !message.force_voice && message.attachments.is_empty()))
                 && document_allowed
                 && message.thread_ts.is_none()
                 && message.subject.is_none()
@@ -4327,6 +4626,7 @@ impl TelegramAccountChannel {
                         && reserve_fence.current()
                         && s.voice_allowed
                         && s.active.get(&id).is_some_and(|a| a.bound
+                            && a.trusted_peer.is_none()
                             && a.reply_unspent()
                             && s.gate.check_chat(a.captured).is_ok()),
                     "account voice synthesis denied"
@@ -4384,7 +4684,8 @@ impl TelegramAccountChannel {
         voice: Option<(Arc<TtsManager>, VoiceConfigFence)>,
         cancel: Option<CancellationToken>,
     ) -> Result<()> {
-        let id = self.outbound_receipt(message)?;
+        let id = self.outbound_receipt(message, true)?;
+        let recipient = message.recipient.clone();
         let text = message.content.clone();
         let (reservation, media, voice_config) = if let Some((manager, fence)) = voice {
             let (captured, revision, lifetime, media) = self
@@ -4429,6 +4730,10 @@ impl TelegramAccountChannel {
                 );
                 let allowed = s.active.get(&id).is_some_and(|a| {
                     a.bound
+                        && a.original.reply_target == recipient
+                        && a.trusted_peer.as_ref().is_none_or(|peer| {
+                            peer.current() && media.is_none() && voice_config.is_none()
+                        })
                         && s.gate.check_chat(a.captured).is_ok()
                         && match reservation.as_ref() {
                             None => a.reply_unspent(),
@@ -4777,23 +5082,44 @@ impl Channel for TelegramAccountChannel {
                 if !original_matches(&p.original, &msg) || s.route.is_none() {
                     return Ok(false);
                 }
-                let admitted =
-                    match s
-                        .gate
-                        .admit_text(p.captured, &p.meta, unix_now()?, msg.content.clone())
-                    {
-                        Ok(a) => a,
-                        Err(Denied::StoreUnknown) => {
-                            s.clear_captures();
-                            return Err(anyhow::Error::msg("account admission unknown"));
-                        }
-                        Err(_) => return Ok(false),
-                    };
+                let admitted = match match &p.trusted_peer {
+                    Some(peer) => s.gate.admit_trusted_text(
+                        p.captured,
+                        &p.meta,
+                        unix_now()?,
+                        msg.content.clone(),
+                        peer,
+                    ),
+                    None => {
+                        s.gate
+                            .admit_text(p.captured, &p.meta, unix_now()?, msg.content.clone())
+                    }
+                } {
+                    Ok(a) => a,
+                    Err(Denied::StoreUnknown) => {
+                        s.clear_captures();
+                        return Err(anyhow::Error::msg("account admission unknown"));
+                    }
+                    Err(_) => return Ok(false),
+                };
+                let trusted_lifetime = if p.trusted_peer.is_some() {
+                    Some(
+                        s.selective_grant
+                            .as_ref()
+                            .ok_or_else(|| anyhow::Error::msg("account text grant absent"))?
+                            .stop
+                            .child_token(),
+                    )
+                } else {
+                    None
+                };
                 let mut original = p.original;
                 original.content.clear();
                 s.active.insert(
                     msg.id,
                     Active {
+                        trusted_peer: p.trusted_peer,
+                        trusted_lifetime,
                         draft: None,
                         media: p.media.map(|descriptor| ActiveMedia {
                             message_id: p.meta.message_id,
@@ -4826,6 +5152,9 @@ impl Channel for TelegramAccountChannel {
                 Ok(s.active.get(&msg.id).is_some_and(|a| {
                     !a.bound
                         && projection_matches(&a.original, &msg)
+                        && a.trusted_peer
+                            .as_ref()
+                            .is_none_or(TrustedPeerProof::current)
                         && s.gate.check_chat(a.captured).is_ok()
                 }))
             })
@@ -4841,6 +5170,7 @@ impl Channel for TelegramAccountChannel {
                 };
                 if !a.bound
                     || !projection_matches(&a.original, &msg)
+                    || a.trusted_peer.as_ref().is_some_and(|peer| !peer.current())
                     || s.gate.check_chat(a.captured).is_err()
                 {
                     return Ok(DeferredMediaStatus::Blocked);
@@ -4860,6 +5190,33 @@ impl Channel for TelegramAccountChannel {
             })
             .await
             .unwrap_or(DeferredMediaStatus::Blocked)
+    }
+
+    async fn inbound_text_lifetime(
+        &self,
+        msg: &ChannelMessage,
+    ) -> Result<Option<CancellationToken>> {
+        let msg = msg.clone();
+        self.worker
+            .call_before_native_handoff(move |s| {
+                s.expire(Instant::now());
+                let active = s
+                    .active
+                    .get(&msg.id)
+                    .ok_or_else(|| anyhow::Error::msg("account receipt absent"))?;
+                ensure!(
+                    active.bound
+                        && projection_matches(&active.original, &msg)
+                        && s.gate.check_chat(active.captured).is_ok()
+                        && active
+                            .trusted_peer
+                            .as_ref()
+                            .is_none_or(TrustedPeerProof::current),
+                    "account inbound text authority denied"
+                );
+                Ok(active.trusted_lifetime.clone())
+            })
+            .await
     }
 
     async fn materialize_inbound_media(
@@ -4883,6 +5240,9 @@ impl Channel for TelegramAccountChannel {
                     a.bound
                         && !a.sent
                         && projection_matches(&a.original, &msg)
+                        && a.trusted_peer
+                            .as_ref()
+                            .is_none_or(TrustedPeerProof::current)
                         && s.gate.check_chat(a.captured).is_ok(),
                     "account media receipt denied"
                 );
@@ -4940,8 +5300,17 @@ impl Channel for TelegramAccountChannel {
                     .active
                     .remove(&msg.id)
                     .ok_or_else(|| anyhow::Error::msg("account receipt absent"))?;
+                let expected_route = s.route.as_ref().is_some_and(|owner_route| {
+                    if let Some(peer) = &a.trusted_peer {
+                        peer.current()
+                            && owner_route.0 == route.0
+                            && crate::orchestrator::conversation_history_key(&a.original) == route.1
+                    } else {
+                        owner_route == &route
+                    }
+                });
                 ensure!(
-                    s.route.as_ref() == Some(&route) && projection_matches(&a.original, &msg),
+                    expected_route && projection_matches(&a.original, &msg),
                     "account binding denied"
                 );
                 let admitted = a
@@ -5052,6 +5421,7 @@ impl Channel for TelegramAccountChannel {
                     .ok_or_else(|| anyhow::Error::msg("account reaction receipt absent"))?;
                 ensure!(
                     active.bound
+                        && active.trusted_peer.is_none()
                         && !active.sent
                         && !active.reaction_started
                         && s.gate.check_chat(active.captured).is_ok(),
@@ -5117,7 +5487,7 @@ impl Channel for TelegramAccountChannel {
         {
             return R::Blocked;
         }
-        let Ok(id) = self.outbound_receipt(message) else {
+        let Ok(id) = self.outbound_receipt(message, false) else {
             return R::Blocked;
         };
         if message
@@ -5135,6 +5505,7 @@ impl Channel for TelegramAccountChannel {
                 };
                 Ok(
                     if active.bound
+                        && active.trusted_peer.is_none()
                         && !active.sent
                         && active.draft.is_none()
                         && s.gate.check_chat(active.captured).is_ok()
@@ -5159,7 +5530,7 @@ impl Channel for TelegramAccountChannel {
                 && !message.content.trim().is_empty(),
             "account draft requires text-only reply"
         );
-        let id = self.outbound_receipt(message)?;
+        let id = self.outbound_receipt(message, false)?;
         let handle = id.clone();
         let text = message.content.clone();
         let cancel = message.cancellation_token.clone();
@@ -5179,7 +5550,11 @@ impl Channel for TelegramAccountChannel {
                     "account draft cancelled"
                 );
                 let allowed = s.active.get(&id).is_some_and(|a| {
-                    a.bound && !a.sent && a.draft.is_none() && s.gate.check_chat(a.captured).is_ok()
+                    a.bound
+                        && a.trusted_peer.is_none()
+                        && !a.sent
+                        && a.draft.is_none()
+                        && s.gate.check_chat(a.captured).is_ok()
                 });
                 ensure!(allowed, "account draft authority denied");
                 let active = s
@@ -5327,7 +5702,11 @@ impl Channel for TelegramAccountChannel {
                 let Some(a) = s.active.get(&receipt) else {
                     return Ok(R::Unknown);
                 };
-                if !a.bound || !a.reply_unspent() || s.gate.check_chat(a.captured).is_err() {
+                if !a.bound
+                    || a.trusted_peer.is_some()
+                    || !a.reply_unspent()
+                    || s.gate.check_chat(a.captured).is_err()
+                {
                     return Ok(R::Blocked);
                 }
                 Ok(match s.document_permission {

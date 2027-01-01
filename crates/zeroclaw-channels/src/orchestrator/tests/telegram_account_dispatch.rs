@@ -55,6 +55,15 @@ impl AccountFixture {
         db: &std::path::Path,
         stream_mode: zeroclaw_config::schema::StreamMode,
     ) -> Self {
+        Self::open_with_live_config(db, stream_mode, None).await
+    }
+
+    async fn open_with_live_config(
+        db: &std::path::Path,
+        stream_mode: zeroclaw_config::schema::StreamMode,
+        live: Option<zeroclaw_config::live::LiveConfigHandle>,
+    ) -> Self {
+        let configured_trusted_users = live.is_some();
         let (channel, mut outbound) = TelegramAccountChannel::open_with_tts_and_stream_mode(
             ALIAS.into(),
             AccountEnrollment {
@@ -64,7 +73,7 @@ impl AccountFixture {
                 owner_chat_id: 42,
             },
             db.to_owned(),
-            None,
+            live.map(|handle| ("test-agent".into(), handle)),
             stream_mode,
         )
         .await
@@ -104,7 +113,10 @@ impl AccountFixture {
                     break;
                 };
                 if let Ok(mut command) = channel.claim_outbound_for(epoch, offer).await {
-                    assert_eq!(command.chat_id(), 42);
+                    assert!(
+                        command.chat_id() == 42
+                            || (configured_trusted_users && command.is_trusted_private_text())
+                    );
                     if command.draft_action() == Some(AccountDraftAction::Create)
                         && reject_create.swap(false, std::sync::atomic::Ordering::SeqCst)
                     {
@@ -182,11 +194,22 @@ impl AccountFixture {
         wait_for_next_native_date(wall()).await;
     }
     async fn candidate(&self, key: u64, body: &str) -> anyhow::Result<ChannelMessage> {
+        self.private_candidate(42, key, body).await
+    }
+
+    async fn private_candidate(
+        &self,
+        peer: u64,
+        key: u64,
+        body: &str,
+    ) -> anyhow::Result<ChannelMessage> {
         let now = wall();
         let channel = self.channel.clone();
         let epoch = self.epoch;
         let receipt = std::thread::spawn(move || {
-            let window = channel.begin_selective_receive_for(epoch)?;
+            let window = channel
+                .begin_selective_receive_for(epoch)?
+                .select_private_peer(peer, peer)?;
             channel.capture_selective_receive(window, key, now)
         })
         .join()
@@ -195,8 +218,8 @@ impl AccountFixture {
             .submit_selective_text(
                 receipt,
                 TextUpdate {
-                    chat_id: 42,
-                    sender_id: 42,
+                    chat_id: peer,
+                    sender_id: peer,
                     message_id: key,
                     sent_at_secs: now,
                     ordinary_private_human: true,
@@ -3243,6 +3266,170 @@ impl ::zeroclaw_api::attribution::Attributable for BlockingPhotoProvider {
     }
     fn alias(&self) -> &str {
         "blocking-photo"
+    }
+}
+
+#[derive(Default)]
+struct BlockingTrustedTextProvider {
+    started: tokio::sync::Notify,
+}
+#[async_trait::async_trait]
+impl ModelProvider for BlockingTrustedTextProvider {
+    async fn chat_with_system(
+        &self,
+        _system: Option<&str>,
+        _msg: &str,
+        _model: &str,
+        _temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        Ok("owner answer".into())
+    }
+
+    async fn chat_with_history(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        if let Some(verdict) =
+            answer_reply_intent_precheck(self, messages, model, temperature).await
+        {
+            return verdict;
+        }
+        if messages
+            .iter()
+            .any(|message| message.content.contains("park trusted private turn"))
+        {
+            self.started.notify_one();
+            std::future::pending().await
+        } else {
+            Ok("owner answer".into())
+        }
+    }
+}
+impl zeroclaw_api::attribution::Attributable for BlockingTrustedTextProvider {
+    fn role(&self) -> zeroclaw_api::attribution::Role {
+        DummyModelProvider.role()
+    }
+    fn alias(&self) -> &str {
+        "blocking-trusted-text"
+    }
+}
+
+#[tokio::test]
+async fn telegram_account_trusted_text_revocation_cancels_only_parked_peer_turn() {
+    use zeroclaw_config::schema::{AliasedAgentConfig, Config, StreamMode, TelegramAccountConfig};
+    for policy_change in [false, true] {
+        let dir = crate::telegram_account::private_test_dir();
+        let mut config = Config::default();
+        config.agents.insert(
+            "test-agent".into(),
+            AliasedAgentConfig {
+                channels: vec!["telegram_account.private".into()],
+                ..Default::default()
+            },
+        );
+        config.channels.telegram_account.insert(
+            ALIAS.into(),
+            TelegramAccountConfig {
+                enabled: true,
+                account_generation: 1,
+                self_id: 11,
+                api_id: 1,
+                native_library: dir.path().join("native-fixture").display().to_string(),
+                state_directory: dir.path().display().to_string(),
+                web_vault: Some(zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT.into()),
+                trusted_dm_users: vec!["43".into()],
+                ..Default::default()
+            },
+        );
+        bind_verified_telegram_account_peer(&mut config, ALIAS, 42).unwrap();
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let f = Arc::new(
+            AccountFixture::open_with_live_config(
+                &dir.path().join("receipts.sqlite"),
+                StreamMode::Off,
+                Some(live.handle()),
+            )
+            .await,
+        );
+        // The existing synthetic native transport consumes the real actor
+        // verification ticket; native metadata has separate transport fixtures.
+        let mut tickets = f
+            .begin_native_trusted_peer_verification(f.epoch)
+            .await
+            .unwrap();
+        let ticket = tickets.pop().unwrap();
+        assert_eq!(ticket.user_id(), 43);
+        assert!(tickets.is_empty());
+        f.verify_native_trusted_peer(ticket, 43, 43).await.unwrap();
+        wait_for_next_native_date(wall()).await;
+
+        let provider = Arc::new(BlockingTrustedTextProvider::default());
+        let mut ctx = test_runtime_ctx_with_observer(
+            f.channel.clone(),
+            provider.clone(),
+            config.clone(),
+            config.agents["test-agent"].clone(),
+            "test-provider",
+            None,
+            Arc::new(RecordingObserver::default()),
+        );
+        // Native and runtime observe the same published config and revision.
+        Arc::get_mut(&mut ctx).unwrap().live_config = live.handle();
+        let ctx = bind_context(&f, ctx).await;
+        let agent = ctx.agent_alias.to_string();
+        let router = AgentRouter::multi(
+            HashMap::from([(agent.clone(), ctx)]),
+            HashMap::from([(format!("{KIND}.{ALIAS}"), agent)]),
+            None,
+            None,
+            None,
+        );
+        let guest = f
+            .private_candidate(43, 7, "park trusted private turn")
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let generation = CancellationToken::new();
+        let dispatch =
+            run_message_dispatch_loop_until_cancelled(rx, router, 1, generation.clone(), None);
+        let native = async {
+            tx.send(guest).await.unwrap();
+            provider.started.notified().await;
+            if policy_change {
+                let mut removed = config.clone();
+                removed
+                    .channels
+                    .telegram_account
+                    .get_mut(ALIAS)
+                    .unwrap()
+                    .trusted_dm_users
+                    .clear();
+                live.publish(live.next_revision().unwrap(), removed)
+                    .unwrap();
+                live.publish(live.next_revision().unwrap(), config.clone())
+                    .unwrap();
+            } else {
+                f.retire_native_trusted_peer(f.epoch, 43).await.unwrap();
+            }
+            // Single dispatcher slot: this owner message cannot run until the
+            // parked guest turn has actually returned.
+            let owner = f
+                .candidate(7, "owner request after trusted peer revoked")
+                .await
+                .unwrap();
+            tx.send(owner).await.unwrap();
+            drop(tx);
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(dispatch, native);
+        })
+        .await
+        .unwrap();
+        assert!(!generation.is_cancelled());
+        assert_eq!(f.sends.lock().unwrap().as_slice(), ["owner answer"]);
+        f.close().await.unwrap();
     }
 }
 

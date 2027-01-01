@@ -4212,6 +4212,7 @@ mod tests {
                 voice_provider: scope.voice_provider.clone(),
                 excluded_tools,
                 stream_mode,
+                trusted_dm_users: Vec::new(),
                 web_vault: Some(VAULT_FORMAT.into()),
             },
         );

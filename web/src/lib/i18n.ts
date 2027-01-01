@@ -454,7 +454,7 @@ const translations: Record<Locale, Record<string, string>> = {
     "telegram_account.chat.disabled": "Disabled",
     "telegram_account.chat.enable": "Enable chat",
     "telegram_account.chat.disable": "Disable chat",
-    "telegram_account.remember_chat": "Allow the agent and its providers to process new messages and supported attachments from this contact. Voice calls require separate permission.",
+    "telegram_account.remember_chat": "Allow the agent and its providers to process new messages from the verified contact and configured trusted users. The verified contact can also share supported attachments. Voice calls require separate permission.",
     "telegram_account.finish": "Finish setup",
     "telegram_account.phase.unavailable": "Setup status is currently unavailable for this operator.",
     "telegram_account.stream_mode_help": "Off sends the final reply, including eligible attachments or voice. Partial updates one text message. Replies initially selected as voice stay final-only; a visible text preview can finish only as text. A restart may be required.",
