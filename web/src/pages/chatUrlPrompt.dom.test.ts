@@ -58,6 +58,7 @@ interface RouteGateway {
   loadMessages?: (id: string) => Promise<void> | undefined;
   writes: Array<{ path: string; method: string }>;
   sockets: RoutedChatSocket[];
+  upload?: (file: Blob) => Promise<Response>;
 }
 
 let gateway: RouteGateway | undefined;
@@ -74,6 +75,10 @@ globalThis.fetch = async (input, init) => {
   const method = init?.method ?? 'GET';
   const fixture = gateway;
   if (method !== 'GET') fixture?.writes.push({ path, method });
+  if (path.endsWith('/api/upload') && method === 'POST' && fixture?.upload) {
+    assert.equal(new URL(url, dom.location.href).searchParams.get('agent'), 'ops');
+    return fixture.upload(init?.body as Blob);
+  }
   const sessionRequest = /\/api\/sessions\/([^/]+)\/(state|messages)$/.exec(path);
   let body: unknown;
   if (url.includes('voice_silence_timeout_secs')) body = { path: 'gateway.voice_silence_timeout_secs', value: '15' };
@@ -516,6 +521,7 @@ async function mountChatRoute(path: string, options: Partial<Pick<RouteGateway, 
     sockets: fixture.sockets,
     writes: fixture.writes,
     deferMessages(load: RouteGateway['loadMessages']) { fixture.loadMessages = load; },
+    deferUpload(upload: RouteGateway['upload']) { fixture.upload = upload; },
     drafts,
     activePane,
     box,
@@ -701,5 +707,183 @@ test('ordinary q opens the current conversation and fills its draft', async () =
     assert.equal(chat.box().value, 'hello\nEarlier draft');
     assert.deepEqual(socket.sent, []);
     assert.equal(dom.location.pathname + dom.location.search + dom.location.hash, `${prefix}/agent/ops?keep=1#notes`);
+  } finally { await chat.unmount(); }
+});
+
+
+/** Select synthetic files at the real file-input boundary; the fetch remains deferred. */
+async function attachImages(pane: ParentNode, ...names: string[]) {
+  const picker = pane.querySelector<HTMLInputElement>('input[type="file"]');
+  assert.ok(picker, 'operator can attach images');
+  const files = names.map(name => new dom.File(['synthetic image fixture'], name, { type: 'image/png' }));
+  Object.defineProperty(picker, 'files', { configurable: true, value: files });
+  await act(async () => { picker.dispatchEvent(new Event('change', { bubbles: true })); });
+  await settle();
+}
+
+function deferredUploads() {
+  const requests: Array<{ name: string; resolve: (response: Response) => void }> = [];
+  return {
+    requests,
+    upload(file: Blob) {
+      return new Promise<Response>(resolve => {
+        requests.push({ name: (file as File).name, resolve });
+      });
+    },
+    async complete(index: number, marker: string) {
+      const request = requests[index];
+      assert.ok(request, 'upload reached the gateway');
+      await act(async () => {
+        request.resolve(new Response(JSON.stringify({ marker, path: '/fixture.png' }),
+          { headers: { 'content-type': 'application/json' } }));
+      });
+      await settle();
+    },
+    async fail(index: number) {
+      const request = requests[index];
+      assert.ok(request, 'upload reached the gateway');
+      await act(async () => {
+        request.resolve(new Response(JSON.stringify({ error: 'fixture upload failure' }),
+          { status: 400, headers: { 'content-type': 'application/json' } }));
+      });
+      await settle();
+    },
+  };
+}
+
+async function selectConversation(pane: ParentNode, label: string) {
+  const picker = pane.querySelector<HTMLButtonElement>(`button[title="${t('agent.sessions')}"]`);
+  assert.ok(picker);
+  await act(async () => { picker.click(); });
+  await settle();
+  const panel = pane.querySelector('[role="group"]');
+  assert.ok(panel);
+  const row = Array.from(panel.querySelectorAll('button')).find(button => button.textContent?.includes(label));
+  assert.ok(row, `conversation picker offers ${label}`);
+  await act(async () => { row.click(); });
+  await settle();
+}
+
+async function typeDraft(box: HTMLTextAreaElement, value: string) {
+  const setValue = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(box), 'value')!.set!;
+  await act(async () => {
+    setValue.call(box, value);
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await settle();
+}
+
+function attachButton(pane: ParentNode) {
+  const button = pane.querySelector<HTMLButtonElement>(`button[aria-label="${t('agent.attach_image')}"]`);
+  assert.ok(button);
+  return button;
+}
+
+test('an upload started in one conversation never attaches to the next conversation', async () => {
+  const chat = await mountChatRoute('/agent/ops');
+  const uploads = deferredUploads();
+  chat.deferUpload(uploads.upload);
+  try {
+    const pane = chat.activePane();
+    await attachImages(pane, 'earlier.png', 'queued.png');
+    assert.deepEqual(uploads.requests.map(request => request.name), ['earlier.png']);
+    await selectConversation(pane, t('agent.session_new'));
+    const fresh = chat.socket();
+    assert.notEqual(fresh.session, previousOps);
+    await typeDraft(chat.box(), 'New conversation draft');
+    await uploads.complete(0, '[IMAGE:/earlier.png]');
+    assert.equal(chat.box().value, 'New conversation draft', 'the old marker must not reach the fresh composer');
+    assert.equal(chat.drafts.get(`agent-chat.ops.${fresh.session}`), 'New conversation draft');
+    assert.equal(chat.drafts.get(`agent-chat.ops.${previousOps}`), 'Earlier draft');
+    assert.deepEqual(uploads.requests.map(request => request.name), ['earlier.png'], 'do not upload remaining files from the abandoned batch');
+    assert.match(pane.textContent ?? '', /Unfinished image attachments were discarded because you switched conversations/);
+    assert.equal(attachButton(pane).disabled, false, 'the new conversation can upload');
+    await pressEnter(chat.box());
+    assert.deepEqual(fresh.sent, [{ type: 'message', content: 'New conversation draft' }]);
+  } finally { await chat.unmount(); }
+});
+
+test('an abandoned upload failure never changes the new chat or steals its upload state', async () => {
+  const chat = await mountChatRoute('/agent/ops');
+  const uploads = deferredUploads();
+  chat.deferUpload(uploads.upload);
+  try {
+    const pane = chat.activePane();
+    await attachImages(pane, 'earlier.png');
+    await selectConversation(pane, t('agent.session_new'));
+    assert.equal(attachButton(pane).disabled, false, 'a new upload is offered immediately after switching');
+    await attachImages(pane, 'fresh.png');
+    assert.deepEqual(uploads.requests.map(request => request.name), ['earlier.png', 'fresh.png']);
+    let focusAttempts = 0;
+    const originalFocus = chat.box().focus;
+    chat.box().focus = () => { focusAttempts++; };
+    await uploads.fail(0);
+    assert.equal(focusAttempts, 0, 'the abandoned batch must not focus the new composer');
+    assert.doesNotMatch(pane.textContent ?? '', /fixture upload failure/);
+    assert.equal(attachButton(pane).disabled, true, 'the fresh upload is still pending');
+    await typeDraft(chat.box(), 'Typed while uploading');
+    await uploads.complete(1, '[IMAGE:/fresh.png]');
+    assert.equal(chat.box().value, 'Typed while uploading [IMAGE:/fresh.png] ');
+    assert.equal(attachButton(pane).disabled, false);
+    chat.box().focus = originalFocus;
+  } finally { await chat.unmount(); }
+});
+
+test('switching away and back does not revive an abandoned upload batch', async () => {
+  const chat = await mountChatRoute('/agent/ops');
+  const uploads = deferredUploads();
+  chat.deferUpload(uploads.upload);
+  try {
+    const pane = chat.activePane();
+    await attachImages(pane, 'earlier.png');
+    await selectConversation(pane, t('agent.session_new'));
+    await selectConversation(pane, 'Earlier conversation');
+    assert.equal(chat.socket().session, previousOps);
+    assert.equal(chat.box().value, 'Earlier draft');
+    await uploads.complete(0, '[IMAGE:/earlier.png]');
+    assert.equal(chat.box().value, 'Earlier draft');
+  } finally { await chat.unmount(); }
+});
+
+test('same-conversation uploads append to the latest draft and report errors locally', async () => {
+  const chat = await mountChatRoute('/agent/ops');
+  const uploads = deferredUploads();
+  chat.deferUpload(uploads.upload);
+  try {
+    const pane = chat.activePane();
+    await attachImages(pane, 'one.png', 'two.png');
+    await typeDraft(chat.box(), 'Edited while uploading');
+    await uploads.complete(0, '[IMAGE:/one.png]');
+    assert.equal(chat.box().value, 'Edited while uploading [IMAGE:/one.png] ');
+    assert.equal(attachButton(pane).disabled, true);
+    await uploads.fail(1);
+    assert.match(pane.textContent ?? '', /fixture upload failure/);
+    assert.equal(chat.box().value, 'Edited while uploading [IMAGE:/one.png] ');
+    assert.equal(attachButton(pane).disabled, false);
+    assert.deepEqual(chat.socket().sent, []);
+  } finally { await chat.unmount(); }
+});
+
+
+test('concurrent drops keep the current attachment action busy until both settle', async () => {
+  const chat = await mountChatRoute('/agent/ops');
+  const uploads = deferredUploads();
+  chat.deferUpload(uploads.upload);
+  try {
+    const pane = chat.activePane();
+    await attachImages(pane, 'picker.png');
+    // Dropping onto the composer is possible while the picker button is busy.
+    const drop = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, 'dataTransfer', {
+      value: { types: ['Files'], files: [new dom.File(['fixture'], 'drop.png', { type: 'image/png' })] },
+    });
+    await act(async () => { chat.box().dispatchEvent(drop); });
+    await settle();
+    assert.deepEqual(uploads.requests.map(request => request.name), ['picker.png', 'drop.png']);
+    await uploads.complete(0, '[IMAGE:/picker.png]');
+    assert.equal(attachButton(pane).disabled, true, 'the dropped image is still uploading');
+    await uploads.complete(1, '[IMAGE:/drop.png]');
+    assert.equal(chat.box().value, 'Earlier draft [IMAGE:/picker.png] [IMAGE:/drop.png] ');
+    assert.equal(attachButton(pane).disabled, false);
   } finally { await chat.unmount(); }
 });
