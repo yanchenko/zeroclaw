@@ -326,6 +326,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
                     .collect(),
             )),
             Event::Transcript(s) => Some(GrokEvent::Transcript(s)),
+            Event::CallerCommitted | Event::CallerTranscript(_) => None,
             Event::Consult {
                 response_id,
                 call_id,
@@ -510,9 +511,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
                             .protocol
                             .receive(text.as_bytes())
                             .map_err(protocol_fault)?;
-                        // Observe only validated provider-reported assistant
-                        // finals, independently of the bounded media/control
-                        // queues. No transcript event can imply remote hearing.
+                        // Observe validated provider-reported finals, apart
+                        // from media/control. Caller text is observation-only;
+                        // no transcript can imply remote hearing.
                         if let Some(observer) = observer {
                             match &event {
                                 Event::Transcript(text) => observer.observe(
@@ -520,8 +521,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
                                     text,
                                     TranscriptUpdate::FinalSnapshot,
                                 ),
+                                Event::CallerTranscript(text) => observer.observe(
+                                    TranscriptRole::Caller,
+                                    text,
+                                    TranscriptUpdate::FinalSnapshot,
+                                ),
                                 Event::ObservationGap => observer.gap(),
                                 _ => {}
+                            }
+                            if matches!(
+                                event,
+                                Event::CallerCommitted
+                                    | Event::CallerTranscript(_)
+                                    | Event::ObservationGap
+                            ) {
+                                observer.set_caller_pending(self.protocol.has_pending_caller());
                             }
                         }
                         if let Some(event) = self.event(event)? {

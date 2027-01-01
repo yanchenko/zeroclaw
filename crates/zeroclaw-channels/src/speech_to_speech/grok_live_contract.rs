@@ -18,6 +18,7 @@ const MAX_ID: usize = 512;
 // events for continuous 20 ms audio, plus control and transcript events.
 const MAX_EVENTS: usize = 131_072;
 const MAX_RESPONSES: usize = 4096;
+const MAX_CALLER_ITEMS: usize = 4096;
 // Per response, not the call: two minutes of 24 kHz PCM16.
 const MAX_AUDIO_TOTAL: usize = 24_000 * 2 * 120;
 
@@ -45,6 +46,8 @@ pub(super) enum Event {
     },
     Audio(Vec<u8>),
     Transcript(String),
+    CallerCommitted,
+    CallerTranscript(String),
     EndSession {
         call_id: String,
     },
@@ -79,6 +82,9 @@ pub(super) struct GrokContract {
     response: Option<Response>,
     call: Option<Call>,
     events: HashSet<String>,
+    received_events: usize,
+    pending_caller: HashSet<String>,
+    retired_caller: HashSet<String>,
     responses: HashSet<String>,
     calls: HashSet<String>,
 }
@@ -112,6 +118,9 @@ impl GrokContract {
             response: None,
             call: None,
             events: HashSet::new(),
+            received_events: 0,
+            pending_caller: HashSet::new(),
+            retired_caller: HashSet::new(),
             responses: HashSet::new(),
             calls: HashSet::new(),
         }
@@ -173,11 +182,26 @@ impl GrokContract {
     fn receive_inner(&mut self, raw: &[u8]) -> Result<Event> {
         let v = parse(raw, MAX_WIRE)?;
         let kind = bounded_string(&v, "type", MAX_ID)?;
-        let event = bounded_string(&v, "event_id", MAX_ID)?;
-        if self.events.len() >= MAX_EVENTS {
+        if self.received_events >= MAX_EVENTS {
             return Err(Fault::Limit);
         }
+        self.received_events += 1;
+        let caller_observation = matches!(
+            kind,
+            "input_audio_buffer.committed" | "conversation.item.input_audio_transcription.completed"
+        );
+        if caller_observation {
+            self.ready()?;
+        }
+        let event = match bounded_string(&v, "event_id", MAX_ID) {
+            Ok(event) => event,
+            Err(_) if caller_observation => return Ok(self.caller_gap(&v)),
+            Err(fault) => return Err(fault),
+        };
         if !self.events.insert(event.to_owned()) {
+            if caller_observation {
+                return Ok(self.caller_gap(&v));
+            }
             return Err(Fault::Duplicate);
         }
         match kind {
@@ -362,12 +386,40 @@ impl GrokContract {
                 self.active(bounded_string(&v, "response_id", MAX_ID)?)?;
                 Ok(Event::Ignored)
             }
-            "conversation.item.added"
-            | "input_audio_buffer.speech_stopped"
-            | "input_audio_buffer.committed" => Ok(Event::Ignored),
-            // No admitted input-item correlation exists in this contract.
-            // Do not treat the provider's caller text as an observed turn.
-            "conversation.item.input_audio_transcription.completed" => Ok(Event::ObservationGap),
+            "conversation.item.added" | "input_audio_buffer.speech_stopped" => Ok(Event::Ignored),
+            "input_audio_buffer.committed" => {
+                let Ok(id) = bounded_string(&v, "item_id", MAX_ID) else {
+                    return Ok(Event::ObservationGap);
+                };
+                if self.pending_caller.contains(id)
+                    || self.retired_caller.contains(id)
+                    || self.caller_items_full()
+                {
+                    return Ok(self.caller_gap(&v));
+                }
+                self.pending_caller.insert(id.to_owned());
+                Ok(Event::CallerCommitted)
+            }
+            "conversation.item.input_audio_transcription.completed" => {
+                let Ok(id) = bounded_string(&v, "item_id", MAX_ID) else {
+                    return Ok(Event::ObservationGap);
+                };
+                if !self.pending_caller.remove(id) {
+                    return Ok(self.caller_gap(&v));
+                }
+                // Retire first, even for a malformed final. Only a previously
+                // committed, exact input item can establish caller provenance.
+                self.retired_caller.insert(id.to_owned());
+                if v.get("content_index")
+                    .is_some_and(|index| index.as_u64() != Some(0))
+                {
+                    return Ok(Event::ObservationGap);
+                }
+                Ok(match bounded_string(&v, "transcript", MAX_RESULT) {
+                    Ok(text) => Event::CallerTranscript(text.to_owned()),
+                    Err(_) => Event::ObservationGap,
+                })
+            }
             // Barge-in needs the exact played duration of an interrupted output
             // item for conversation.item.truncate; a completed-turn receipt is
             // not such evidence. Close rather than fake a playback position.
@@ -375,6 +427,25 @@ impl GrokContract {
             _ => Err(Fault::Invalid),
         }
     }
+    pub(super) fn has_pending_caller(&self) -> bool {
+        !self.pending_caller.is_empty()
+    }
+
+    fn caller_items_full(&self) -> bool {
+        self.pending_caller.len() + self.retired_caller.len() >= MAX_CALLER_ITEMS
+    }
+
+    fn caller_gap(&mut self, value: &Value) -> Event {
+        if let Ok(id) = bounded_string(value, "item_id", MAX_ID) {
+            // Retire any known item or remember an unbound completion. Never
+            // evict or reopen an ID, including after the bounded budget fills.
+            if self.pending_caller.remove(id) || !self.caller_items_full() {
+                self.retired_caller.insert(id.to_owned());
+            }
+        }
+        Event::ObservationGap
+    }
+
     fn active(&mut self, id: &str) -> Result<&mut Response> {
         self.response
             .as_mut()

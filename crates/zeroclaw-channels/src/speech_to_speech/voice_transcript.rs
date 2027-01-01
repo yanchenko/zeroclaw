@@ -127,6 +127,7 @@ struct CaptureState {
     ready: AtomicBool,
     sealed: AtomicBool,
     gap: AtomicBool,
+    caller_pending: AtomicBool,
 }
 
 /// Trusted host owns the data. Drop the handle to discard it; provider
@@ -142,7 +143,10 @@ impl TranscriptObservation {
             return None;
         }
         let collector = self.state.capture.lock().ok()?.take()?;
-        Some(collector.finish(self.state.gap.load(Ordering::Acquire)))
+        Some(collector.finish(
+            self.state.gap.load(Ordering::Acquire)
+                || self.state.caller_pending.load(Ordering::Acquire),
+        ))
     }
 }
 
@@ -160,6 +164,7 @@ pub(super) fn capture(stop: &CancellationToken) -> (TranscriptObserver, Transcri
         ready: AtomicBool::new(false),
         sealed: AtomicBool::new(false),
         gap: AtomicBool::new(false),
+        caller_pending: AtomicBool::new(false),
     });
     (
         TranscriptObserver {
@@ -222,6 +227,18 @@ impl TranscriptObserver {
             collector.end_assistant();
             true
         });
+    }
+
+    // Provider-owned item correlation stays in the protocol. This is just
+    // the coverage projection at snapshot time, including cancellation with
+    // an unresolved committed caller item.
+    #[cfg(feature = "grok-live-transport")]
+    pub(super) fn set_caller_pending(&self, pending: bool) {
+        if let Some(state) = self.state.upgrade()
+            && self.active(&state)
+        {
+            state.caller_pending.store(pending, Ordering::Release);
+        }
     }
 
     pub fn gap(&self) {
