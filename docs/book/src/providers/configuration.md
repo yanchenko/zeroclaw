@@ -2,6 +2,39 @@
 
 Every model provider lives at `[providers.models.<type>.<alias>]`. `<type>` is a canonical family slot (see the [Catalog](./catalog.md#all-slots) for every slot with its endpoint). `<alias>` is your operator-assigned instance name, pick any descriptive name (`home`, `work`, `cn`, `gpt5`, ...).
 
+## Named speech-to-speech providers
+
+The Speech-to-speech Providers section uses the typed namespace
+`providers.speech_to_speech.<family>.<alias>`. The currently available
+family is `gemini_live`:
+
+```toml
+[providers.speech_to_speech.gemini_live.personal]
+api_key = "YOUR_GEMINI_KEY"
+model_kind = "native_audio"
+# model, voice, and temperature are optional. For half_cascade only,
+# language can specify a BCP-47 speech locale.
+```
+
+A trusted media host selects the exact reference `gemini_live.personal` and
+invokes the existing owned speech broker (Rust:
+`SpeechToSpeechChannel::run_registered_named_gemini`) after authorizing its
+media owner. The provider sends only the broker's approved consult and
+end-session functions. An unknown alias or missing key is rejected; there is
+no alternate profile, legacy key, or provider fallback. The API key uses the
+existing protected config-secret storage. This direct named connector refuses
+an applicable configured proxy for the `model_provider.gemini` service,
+including an enabled explicit environment proxy before it is installed into
+the process environment; it rechecks the current proxy policy before connecting.
+
+A profile does **not** activate a channel, authorize a call or provide a local
+microphone/speaker transport. The existing standalone
+`channels.speech_to_speech` configuration continues to work as before; an
+independently admitted host supplies PCM media and an already resolved broker
+persona. Model-kind defaults match the standalone broker. Provider-visible
+audio, prompt and transcript data remain subject to Gemini Live privacy and
+billing terms.
+
 ## Minimal working example
 
 The smallest config that loads clean has four section headers: a provider entry, an agent that references it, and a risk profile the agent gates against. Configure them through the gateway, zerocode, or `zeroclaw config set`; the [config reference](../reference/config.md#providers) has the full field index.

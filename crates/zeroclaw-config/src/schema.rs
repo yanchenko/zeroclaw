@@ -27865,7 +27865,7 @@ impl Config {
 
     /// Return `<kind>.<family>` entries under `[providers]` in `raw_toml`
     /// whose family is not a known typed slot (kinds: models, tts,
-    /// transcription). Serde silently drops these sections at deserialize
+    /// transcription, speech_to_speech). Serde silently drops these sections at deserialize
     /// time, so a typo'd family (`[providers.models.antropic.x]`) or one
     /// from a newer binary vanishes on reload: the alias "works" in the
     /// session that created it, then disappears after restart.
@@ -27883,6 +27883,10 @@ impl Config {
             (
                 "transcription",
                 crate::providers::TranscriptionProviders::slot_names(),
+            ),
+            (
+                "speech_to_speech",
+                crate::providers::SpeechToSpeechProviders::slot_names(),
             ),
         ];
         let mut out = Vec::new();
@@ -29685,6 +29689,15 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         validate_memory_rerank_config(&self.memory, &self.security.nat64_prefixes)?;
         self.cost.rates.validate()?;
+        for (family, alias) in self.providers.speech_to_speech.iter_aliases() {
+            if let Err(message) = crate::helpers::validate_alias_key(alias) {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("providers.speech_to_speech.{family}.{alias}"),
+                    "{message}"
+                );
+            }
+        }
 
         if self.channels.session_prompts_enabled && self.channels.session_backend != "sqlite" {
             anyhow::bail!(

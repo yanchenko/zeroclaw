@@ -328,8 +328,8 @@ async fn ordinary_hook_cannot_invent_an_unregistered_speech_envelope() {
 }
 #[tokio::test]
 async fn owned_gemini_media_dispatcher_relays_exact_agent_result() {
-    use crate::speech_to_speech::build_broker_setup;
-    use zeroclaw_gemini_live::session::{ClientConfig, Session};
+    use zeroclaw_config::providers::SpeechToSpeechProviderRef;
+    use zeroclaw_gemini_live::session::Session;
     use zeroclaw_gemini_live::transport::FakeTransport;
     use zeroclaw_gemini_live::types::Model;
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -352,11 +352,28 @@ async fn owned_gemini_media_dispatcher_relays_exact_agent_result() {
         fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
         fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"fixture-call","args":{"prompt":"owner-media-fact-841"}}]}}"#.to_vec());
         let sent = fake.sent.clone();
-        let config = zeroclaw_config::schema::SpeechToSpeechConfig::default();
-        let client_config = ClientConfig {
-            model: Model::NativeAudio, api_key: String::new(), proxy: None,
-            setup: build_broker_setup(&config, "test broker"), max_reconnect_attempts: Some(0),
-        };
+        let config: zeroclaw_config::schema::Config = toml::from_str(r#"
+[providers.speech_to_speech.gemini_live.other]
+api_key = "wrong-fixture-key"
+model = "other-model"
+
+[providers.speech_to_speech.gemini_live.selected]
+api_key = "selected-fixture-key"
+model_kind = "half_cascade"
+model = "gemini-3.1-flash-live-preview"
+voice = "Kore"
+language = "ru-RU"
+temperature = 0.4
+
+[providers.speech_to_speech.gemini_live.no_key]
+
+[providers.speech_to_speech.gemini_live.blank_key]
+api_key = "  "
+
+[providers.speech_to_speech.gemini_live.Bad]
+api_key = "invalid-alias-key"
+"#).unwrap();
+        let selected = SpeechToSpeechProviderRef::new("gemini_live.selected");
         let owner = tokio_util::sync::CancellationToken::new();
         let (endpoint, media) = admitted_call_media("gemini-media", &owner).unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(2);
@@ -366,8 +383,44 @@ async fn owned_gemini_media_dispatcher_relays_exact_agent_result() {
             ::zeroclaw_spawn::spawn!(async move { call.listen(tx).await })
         };
         while !call.registered_media_ready() { tokio::task::yield_now().await; }
+        for invalid in ["gemini_live.unknown", "gpt_live.selected", "gemini_live.no_key", "gemini_live.blank_key", "gemini_live.Bad"] {
+            let invalid_owner = CancellationToken::new();
+            let (invalid_endpoint, invalid_media) = admitted_call_media("gemini-media", &invalid_owner).unwrap();
+            assert!(call.run_registered_named_gemini_with_connector(
+                invalid_media, &config, &SpeechToSpeechProviderRef::new(invalid), "test broker",
+                |_| async { panic!("invalid named profile reached connector") },
+            ).await.is_err());
+            assert!(invalid_endpoint.is_closed());
+        }
+
+        for scope in [
+            zeroclaw_config::schema::ProxyScope::Zeroclaw,
+            zeroclaw_config::schema::ProxyScope::Environment,
+        ] {
+            let mut proxied = config.clone();
+            proxied.proxy.enabled = true;
+            proxied.proxy.scope = scope;
+            proxied.proxy.https_proxy = Some("http://localhost:12345".into());
+            let proxy_owner = CancellationToken::new();
+            let (proxy_endpoint, proxy_media) = admitted_call_media("gemini-media", &proxy_owner).unwrap();
+            assert!(call.run_registered_named_gemini_with_connector(
+                proxy_media, &proxied, &selected, "test broker",
+                |_| async { panic!("unsupported proxy reached connector") },
+            ).await.is_err());
+            assert!(proxy_endpoint.is_closed());
+        }
+
         let driver = ::zeroclaw_spawn::spawn!(async move {
-            call.run_registered_media_session(media, || Session::connect_once_with_transport(client_config, fake)).await
+            call.run_registered_named_gemini_with_connector(media, &config, &selected, "test broker", |client| {
+                assert_eq!(client.api_key, "selected-fixture-key");
+                assert!(matches!(client.model, Model::HalfCascade));
+                assert_eq!(client.setup.model_id_override.as_deref(), Some("gemini-3.1-flash-live-preview"));
+                assert_eq!(client.setup.voice, "Kore");
+                assert_eq!(client.setup.language.as_deref(), Some("ru-RU"));
+                assert_eq!(client.setup.temperature, 0.4);
+                assert_eq!(client.setup.functions.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["consult_agent", "end_session"]);
+                Session::connect_once_with_transport(client, fake)
+            }).await
         });
         loop {
             if sent.lock().unwrap().iter().any(|frame| frame.contains("response-1")) { break; }

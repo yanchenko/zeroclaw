@@ -211,6 +211,7 @@
           "model_providers",
           "tts_providers",
           "transcription_providers",
+          "speech_to_speech_providers",
           "channels",
           "risk_profiles",
           "runtime_profiles",

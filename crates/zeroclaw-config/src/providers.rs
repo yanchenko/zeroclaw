@@ -143,6 +143,7 @@ macro_rules! define_provider_ref {
 define_provider_ref!(ModelProviderRef, "providers.models");
 define_provider_ref!(TtsProviderRef, "providers.tts");
 define_provider_ref!(TranscriptionProviderRef, "providers.transcription");
+define_provider_ref!(SpeechToSpeechProviderRef, "providers.speech_to_speech");
 define_provider_ref!(ChannelRef, "channels");
 define_provider_ref!(RiskProfileRef, "risk_profiles");
 define_provider_ref!(RuntimeProfileRef, "runtime_profiles");
@@ -902,6 +903,83 @@ mod tests {
     }
 }
 
+/// A reusable named Gemini Live profile. Defaults and model-kind semantics
+/// match the existing standalone speech broker.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.speech_to_speech.gemini_live"]
+pub struct GeminiLiveSpeechProviderConfig {
+    /// Explicit model identifier; omitted uses the selected model kind's default.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Native-audio or half-cascade, with its corresponding API dialect.
+    #[serde(default)]
+    pub model_kind: super::schema::ModelKind,
+    /// Preferred voice; omitted uses the model kind's default.
+    #[serde(default)]
+    pub voice: Option<String>,
+    /// BCP-47 language hint used only for half-cascade.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Sampling temperature override; omitted uses the broker default.
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    /// API key for this exact profile.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub api_key: Option<String>,
+}
+
+/// Named provider profiles do not activate a channel or authorize a call.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.speech_to_speech"]
+pub struct SpeechToSpeechProviders {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub gemini_live: HashMap<String, GeminiLiveSpeechProviderConfig>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum SpeechToSpeechProviderEntry<'a> {
+    GeminiLive(&'a GeminiLiveSpeechProviderConfig),
+}
+
+impl SpeechToSpeechProviders {
+    #[must_use]
+    pub fn slot_names() -> &'static [&'static str] {
+        &["gemini_live"]
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.gemini_live.is_empty()
+    }
+
+    pub fn iter_aliases(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        self.gemini_live
+            .keys()
+            .map(|alias| ("gemini_live", alias.as_str()))
+    }
+
+    /// Resolve only an exact family.alias reference, without a default fallback.
+    #[must_use]
+    pub fn find(
+        &self,
+        reference: &SpeechToSpeechProviderRef,
+    ) -> Option<SpeechToSpeechProviderEntry<'_>> {
+        let (family, alias) = reference.as_str().split_once('.')?;
+        if family != "gemini_live" || crate::helpers::validate_alias_key(alias).is_err() {
+            return None;
+        }
+        self.gemini_live
+            .get(alias)
+            .map(SpeechToSpeechProviderEntry::GeminiLive)
+    }
+}
+
 /// Top-level wrapper for every configured provider category.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -921,6 +999,11 @@ pub struct Providers {
     #[serde(default)]
     #[nested]
     pub transcription: TranscriptionProviders,
+
+    /// Named speech-to-speech profiles selected by a trusted call host.
+    #[serde(default, skip_serializing_if = "SpeechToSpeechProviders::is_empty")]
+    #[nested]
+    pub speech_to_speech: SpeechToSpeechProviders,
 }
 
 macro_rules! emit_model_cost_rates_struct {

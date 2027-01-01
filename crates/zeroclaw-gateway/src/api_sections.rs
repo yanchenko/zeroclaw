@@ -527,7 +527,9 @@ fn picker_items_for(
         // family enumerates its picker via `schema_walk_picker(<family>)`
         // — the same machinery channels uses, so no per-section catalog
         // table to drift.
-        Section::TtsProviders | Section::TranscriptionProviders => {
+        Section::TtsProviders
+        | Section::TranscriptionProviders
+        | Section::SpeechToSpeechProviders => {
             PickerDispatch::Items(schema_walk_picker(cfg, section.as_str()))
         }
         Section::Memory => PickerDispatch::Items(memory_picker(cfg)),
@@ -968,7 +970,10 @@ async fn select_section(
     };
 
     let (fields_prefix, created) = match section_enum {
-        Section::ModelProviders | Section::TtsProviders | Section::TranscriptionProviders => {
+        Section::ModelProviders
+        | Section::TtsProviders
+        | Section::TranscriptionProviders
+        | Section::SpeechToSpeechProviders => {
             let family = section_enum.as_str();
             let created = working
                 .create_map_key(&format!("{family}.{key}"), &alias)
