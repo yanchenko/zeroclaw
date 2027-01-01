@@ -12,36 +12,54 @@ Object.assign(globalThis, {React,window:fakeWindow,document:Object.assign(new Ev
 const { TelegramAccountOnboarding } = await import('./TelegramAccountOnboarding.tsx');
 const { default: BindChannelForm } = await import('./sections/BindChannelForm.tsx');
 
-test('application credentials are written only in Credentials; Native diagnostics are read-only', async () => {
+test('Bind identity prepares missing credentials inline without an agent, then shows login', async () => {
   const root='/api/telegram-account/onboarding';
   const json=(v:unknown)=>new Response(JSON.stringify(v),{headers:{'Content-Type':'application/json'}});
-  const bodies:Array<{path:string;body:Record<string,unknown>}>=[];
+  const bodies:Array<{path:string;body:Record<string,unknown>}>=[]=[];
   let configured=false;
   globalThis.fetch=async(input,init)=>{
     const path=new URL(String(input),'http://localhost:42617').pathname;
     if(path===root+'/status') return json({phase:'idle',alias:null,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,verified_identity:null,chat_allowed:false});
     const body=JSON.parse(String(init?.body??'{}')); bodies.push({path,body});
-    if(path===root+'/preview') return json({alias:'personal',agent:'agent',native_library:'/trusted/libtdjson.so',native_digest:'a'.repeat(64),existing:false,resumable:false,saved_credentials:false,existing_api_id:null});
+    if(path===root+'/preview') return json({alias:'personal',native_library:'/trusted/libtdjson.so',native_digest:'a'.repeat(64),existing:false,resumable:false,saved_credentials:false,existing_api_id:null});
     if(path===root+'/credentials/status') return json({configured,api_id:configured?123:null,authenticated_checkpoint:false});
     if(path===root+'/credentials'){configured=true;return new Response(null,{status:204});}
-    if(path===root+'/native/status') return json({path:'/trusted/libtdjson.so',sha256:'a'.repeat(64),trusted:true});
     throw new Error('unexpected fixture route '+path);
   };
   const flush=async()=>{for(let i=0;i<5;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
   let tree!:ReactTestRenderer;
-  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding,{channelAlias:'personal',view:'credentials'}));await flush();});
+  await act(async()=>{tree=create(createElement(BindChannelForm,{channelType:'telegram_account',alias:'personal'}));await flush();});
   const input=(type:string)=>tree.root.findAllByType('input').find(n=>n.props.type===type)!;
   await act(async()=>{input('number').props.onChange({target:{value:'123'}});input('password').props.onChange({target:{value:'b'.repeat(32)}});});
   await act(async()=>{const form=tree.root.findByType('form');form.props.onSubmit({preventDefault(){}});form.props.onSubmit({preventDefault(){}});await flush();});
   assert.equal(bodies.filter(b=>b.path===root+'/credentials').length,1);
-  assert.deepEqual(bodies.find(b=>b.path===root+'/credentials')!.body,{alias:'personal',agent:'agent',trusted_library_digest:'a'.repeat(64),api_id:123,api_hash:'b'.repeat(32)});
-  assert.equal(tree.root.findAllByType('input').length,0);
-  await act(async()=>{tree.unmount();tree=create(createElement(TelegramAccountOnboarding,{channelAlias:'personal',view:'native'}));await flush();});
+  assert.deepEqual(bodies.find(b=>b.path===root+'/credentials')!.body,{alias:'personal',trusted_library_digest:'a'.repeat(64),api_id:123,api_hash:'b'.repeat(32)});
+  assert.deepEqual(tree.root.findAllByType('input').map(n=>n.props.type),['radio','radio']);
+  assert.deepEqual([...stored.values()],['fixture-paired-device']);
+  await act(async()=>tree.unmount());
+});
+
+test('Native status renders immediately and verifies independently of login status', async () => {
+  const root='/api/telegram-account/onboarding';
+  const requests:string[]=[];
+  let respond!: (response: Response)=>void;
+  const pending=new Promise<Response>(resolve=>{respond=resolve;});
+  globalThis.fetch=async(input)=>{
+    const path=new URL(String(input),'http://localhost:42617').pathname;
+    requests.push(path);
+    if(path===root+'/native/status') return pending;
+    throw new Error('Native diagnostics must not request login status: '+path);
+  };
+  let tree!:ReactTestRenderer;
+  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding,{channelAlias:'personal',view:'native'}));});
+  assert.match(JSON.stringify(tree.toJSON()),/Checking/);
+  assert.doesNotMatch(JSON.stringify(tree.toJSON()),/Native status|Not connected/);
+  assert.deepEqual(requests,[root+'/native/status']);
+  await act(async()=>{respond(new Response(JSON.stringify({path:'/trusted/libtdjson.so',sha256:'a'.repeat(64),trusted:true}),{headers:{'Content-Type':'application/json'}}));await pending;});
   assert.equal(tree.root.findAllByType('input').length,0);
   assert.match(JSON.stringify(tree.toJSON()),/SHA-256/);
   assert.match(JSON.stringify(tree.toJSON()),/Verified/);
-  assert.deepEqual(bodies.filter(b=>b.path===root+'/native/status'),[{path:root+'/native/status',body:{alias:'personal'}}]);
-  assert.deepEqual([...stored.values()],['fixture-paired-device']);
+  assert.equal(intervalCallback,null);
   await act(async()=>tree.unmount());
 });
 
@@ -59,7 +77,7 @@ test('Bind identity only logs in and retains verified identity while Access sele
       authenticated_self_id:phase==='authenticated_unbound'?11:null});
     const body = JSON.parse(String(init?.body ?? '{}'));
     bodies.push({path,body});
-    if (path === root+'/preview') return json({alias:'personal',agent:'agent',native_library:'/trusted/libtdjson.so',native_digest:'a'.repeat(64),existing:false,resumable:false,saved_credentials:false,existing_api_id:null});
+    if (path === root+'/preview') return json({alias:'personal',native_library:'/trusted/libtdjson.so',native_digest:'a'.repeat(64),existing:false,resumable:false,saved_credentials:false,existing_api_id:null});
     if (path === root+'/credentials/status') return json({configured:true,api_id:123,authenticated_checkpoint:false});
     if (path === root+'/authenticate') { phase='qr'; return new Response(null,{status:204}); }
     if (path === root+'/answer') { phase='authenticated_unbound'; return new Response(null,{status:204}); }
@@ -73,7 +91,7 @@ test('Bind identity only logs in and retains verified identity while Access sele
   assert.deepEqual(tree.root.findAllByType('input').map(node=>node.props.type),['radio','radio']);
   assert.equal(JSON.stringify(tree.toJSON()).includes('SHA-256'),false);
   await submit();
-  assert.deepEqual(bodies.find(b=>b.path===root+'/authenticate')!.body,{alias:'personal',agent:'agent',trusted_library_digest:'a'.repeat(64),login_method:'qr'});
+  assert.deepEqual(bodies.find(b=>b.path===root+'/authenticate')!.body,{alias:'personal',trusted_library_digest:'a'.repeat(64),login_method:'qr'});
   assert.equal(tree.root.findByType('svg').props.viewBox,'0 0 29 29');
   matrix=['01'+'0'.repeat(19),...Array.from({length:20},()=> '0'.repeat(21))];
   await act(async()=>{intervalCallback?.(); await flush();});
@@ -151,7 +169,7 @@ test('credential change discards typed secrets and ignores an older status reply
     if(path===root+'/credentials/status') return json({configured:false,api_id:null,authenticated_checkpoint:false});
     assert.equal(path,root+'/preview');
     assert.equal(init?.method,'POST');
-    return json({alias:'personal',agent:'agent',native_library:'/trusted/libtdjson.dylib',native_digest:'a'.repeat(64),existing:false,resumable:false,saved_credentials:false,existing_api_id:null});
+    return json({alias:'personal',native_library:'/trusted/libtdjson.dylib',native_digest:'a'.repeat(64),existing:false,resumable:false,saved_credentials:false,existing_api_id:null});
   };
   const flush=async()=>{for(let i=0;i<3;i++)await new Promise<void>(resolve=>setImmediate(resolve));};
   let tree!:ReactTestRenderer;

@@ -1971,20 +1971,20 @@ mod tests {
 
     #[tokio::test]
     async fn separate_application_credentials_prepare_encrypted_pending_without_native_claim() {
-        let (_dir, cfg) = fixture();
+        let (_dir, mut cfg) = fixture();
+        cfg.agents.clear();
         let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
         let controller = WebAccountController::default();
         let preview = controller.preview(&cfg, "private", None).unwrap();
         let form = |operator: &str, api_id, secret: &str| ConfigureCredentials {
             alias: "private".into(),
-            agent: "agent".into(),
             operator: operator.into(),
             api_id,
             api_hash: Zeroizing::new(secret.into()),
             trusted_library_digest: preview.native_digest.clone(),
         };
         let before = controller
-            .credential_status(&cfg, "private", "agent", "shared-operator")
+            .credential_status(&cfg, "private", "shared-operator")
             .unwrap();
         assert!(!before.configured && before.api_id.is_none());
         let hash = "0123456789abcdef0123456789abcdef";
@@ -1998,14 +1998,14 @@ mod tests {
             .configure_credentials(&live.handle(), form("shared-operator", 1, hash))
             .await
             .unwrap();
-        let plan = plan(&cfg, "private", "agent").unwrap();
+        let plan = auth_plan(&cfg, "private").unwrap();
         let vault = Vault::open(config_dir(&cfg).unwrap(), &plan.state, "private").unwrap();
         let pending = vault.read_pending().unwrap();
         assert_eq!(pending.api_id, 1);
         assert_eq!(pending.api_hash, hash);
         assert_eq!(pending.operator, "shared-operator");
         let status = controller
-            .credential_status(&cfg, "private", "agent", "shared-operator")
+            .credential_status(&cfg, "private", "shared-operator")
             .unwrap();
         assert!(status.configured);
         assert_eq!(status.api_id, Some(1));
@@ -2013,7 +2013,7 @@ mod tests {
         assert!(!serde_json::to_string(&status).unwrap().contains(hash));
         assert!(
             controller
-                .credential_status(&cfg, "private", "agent", "other-operator")
+                .credential_status(&cfg, "private", "other-operator")
                 .is_err()
         );
 
@@ -2304,21 +2304,10 @@ mod tests {
     }
 
     #[test]
-    fn preview_uses_only_existing_explicit_enabled_account_route() {
+    fn access_owner_uses_only_existing_explicit_enabled_account_route() {
         let (_dir, cfg) = fixture();
-        let controller = WebAccountController::default();
-        assert_eq!(
-            controller.preview(&cfg, "private", None).unwrap().agent,
-            "agent"
-        );
-        assert_eq!(
-            controller
-                .preview(&cfg, "private", Some("agent"))
-                .unwrap()
-                .agent,
-            "agent"
-        );
-        assert!(controller.preview(&cfg, "private", Some("other")).is_err());
+        assert_eq!(exact_owner(&cfg, "private", None).unwrap(), "agent");
+        assert!(exact_owner(&cfg, "private", Some("other")).is_err());
         for routes in [
             vec![],
             vec!["telegram_account"],
@@ -2330,11 +2319,12 @@ mod tests {
             let mut changed = cfg.clone();
             changed.agents.get_mut("agent").unwrap().channels =
                 routes.into_iter().map(Into::into).collect();
-            assert!(controller.preview(&changed, "private", None).is_err());
+            assert!(exact_owner(&changed, "private", None).is_err());
+            assert!(auth_plan(&changed, "private").is_ok());
         }
         let mut changed = cfg.clone();
         changed.agents.get_mut("agent").unwrap().enabled = false;
-        assert!(controller.preview(&changed, "private", None).is_err());
+        assert!(exact_owner(&changed, "private", None).is_err());
         changed.agents.get_mut("agent").unwrap().enabled = true;
         changed.agents.insert(
             "other".into(),
@@ -2343,50 +2333,84 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(controller.preview(&changed, "private", None).is_err());
+        assert!(exact_owner(&changed, "private", None).is_err());
         changed.agents.get_mut("agent").unwrap().channels.clear();
-        assert_eq!(
-            controller.preview(&changed, "private", None).unwrap().agent,
-            "other"
-        );
-        assert!(
-            controller
-                .preview(&changed, "private", Some("agent"))
-                .is_err()
-        );
+        assert_eq!(exact_owner(&changed, "private", None).unwrap(), "other");
+        assert!(exact_owner(&changed, "private", Some("agent")).is_err());
     }
 
     #[tokio::test]
-    async fn changed_route_between_preview_and_authentication_never_claims_native_or_creates_vault()
-    {
+    async fn fresh_login_without_agent_preserves_verified_identity_across_route_generation_reload() {
         let (_dir, mut cfg) = fixture();
+        // Start with no agent at all, just the disabled channel and prepared credentials.
+        cfg.agents.clear();
         let controller = WebAccountController::default();
-        let preview = controller.preview(&cfg, "private", None).unwrap();
-        cfg.agents.get_mut("agent").unwrap().channels.clear();
-        cfg.agents.insert(
-            "other".into(),
-            AliasedAgentConfig {
-                channels: vec!["telegram_account.private".into()],
-                ..Default::default()
-            },
-        );
-        assert!(
-            controller
-                .begin_authentication(
-                    &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
-                    AuthenticateEnrollment {
-                        alias: preview.alias,
-                        agent: preview.agent,
-                        operator: "shared-operator".into(),
-                        trusted_library_digest: preview.native_digest,
-                        login_method: LoginMethod::Qr
-                    }
-                )
-                .await
-                .is_err()
-        );
-        assert!(!controller.0.lock().await.native_claimed);
-        assert!(!cfg.data_dir.join("enrollment").exists());
+        let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+        let plan = auth_plan(&cfg, "private").unwrap();
+        let hash = "0123456789abcdef0123456789abcdef";
+        let pending = prepare_pending(&plan, "shared-operator", 1, hash).unwrap();
+        let cancel = CancellationToken::new();
+        let (_tx, prompts) = mpsc::channel(1);
+        let generation = pending.generation;
+        let setup_id = "fresh-login-fixture";
+        {
+            let mut state = controller.0.lock().await;
+            state.native_claimed = true;
+            state.phase = "authenticated_unbound";
+            state.draft = Some(Draft {
+                setup_id: setup_id.into(),
+                operator: "shared-operator".into(),
+                owner_identity: String::new(),
+                plan,
+                account_generation: generation,
+                live: Some(live.handle()),
+                config_revision: Some(live.published_revision()),
+                api_id: 1,
+                api_hash: Zeroizing::new(hash.into()),
+                database_key: Zeroizing::new(pending.database_key.clone()),
+                cancel: cancel.clone(),
+                prompts,
+                pending: None,
+                qr: None,
+                authenticated: Some(super::super::enrollment::synthetic_authenticated_enrollment(
+                    11, cancel.child_token(),
+                )),
+                candidate: None,
+                record: None,
+            });
+        }
+        controller.adopt_generation(live.handle()).await;
+        let status = controller.status(&live.handle(), "shared-operator").await;
+        assert_eq!(status.authenticated_self_id, Some(11));
+        assert!(!status.chat_allowed && status.candidate.is_none());
+        assert!(controller.select_access(&live.handle(), "shared-operator", setup_id, "42").await.is_err());
+        assert!(controller.0.lock().await.draft.as_ref().unwrap().authenticated.is_some());
+
+        // Gateway changes channel generation when the canonical agent route is
+        // assigned: publish it, close the old authority, then adopt new storage.
+        cfg.agents.insert("agent".into(), AliasedAgentConfig {
+            channels: vec!["telegram_account.private".into()],
+            ..Default::default()
+        });
+        live.publish(live.next_revision().unwrap(), cfg.clone()).unwrap();
+        drop(live);
+        let new_live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+        controller.adopt_generation(new_live.handle()).await;
+        tokio::task::yield_now().await;
+        let status = controller.status(&new_live.handle(), "shared-operator").await;
+        assert_eq!(status.phase, "authenticated_unbound");
+        assert_eq!(status.authenticated_self_id, Some(11));
+        assert!(!cancel.is_cancelled() && !status.chat_allowed && status.candidate.is_none());
+        let vault = Vault::open(config_dir(&cfg).unwrap(), &cfg.data_dir.join("enrollment"), "private").unwrap();
+        assert_eq!(vault.read_pending().unwrap().authenticated_self_id, Some(11));
+        assert!(!vault.record_exists().unwrap());
+        assert!(cfg.telegram_account_bound_peer("private").unwrap().is_none());
+        assert!(!cfg.channels.telegram_account["private"].enabled);
+        controller.select_access(&new_live.handle(), "shared-operator", setup_id, "42").await.unwrap();
+        assert_eq!(controller.0.lock().await.phase, "discovering_owner");
+        controller.retire_unfinished_authentication().await;
+        assert!(cancel.is_cancelled());
+        assert!(controller.0.lock().await.native_claimed);
     }
 
     fn record(plan: &SetupPlan) -> VaultRecord {

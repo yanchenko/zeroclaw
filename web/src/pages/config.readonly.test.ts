@@ -94,6 +94,7 @@ function respond(path: string, method: string): Response {
       if (prefix === "channels.telegram_account.personal") {
         return json(200, {
           entries: [
+            {path: `${prefix}.enabled`,category:"channels",kind:"boolean",type_hint:"bool",value:"false",populated:true,is_secret:false,tab:"Behavior"},
             ...Object.entries({
               account_generation: accountEnrolled ? "1820981033123" : "0",
               api_id: accountEnrolled ? "98765" : "0", self_id: accountEnrolled ? "11" : "0",
@@ -254,12 +255,13 @@ test("a read-only account opens an existing channel from the overview without a 
   assert.equal(here, "/config/channels/telegram/main");
 });
 
-test("Telegram Account separates login, access, credentials and native diagnostics and hides the generic Connection fields", async () => {
+test("Telegram Account keeps Behavior, Bind identity and read-only native diagnostics without extra setup tabs", async () => {
   const root = await mountAt("/config/channels/telegram_account/personal");
   const tabs = root.findAllByProps({ role: "tab" }).map(tab => textOf(tab));
   assert.ok(tabs.includes("Bind identity"));
-  assert.ok(tabs.includes("Credentials"));
-  assert.ok(tabs.includes("Access"));
+  assert.ok(tabs.includes("Behavior"));
+  assert.equal(tabs.includes("Credentials"), false);
+  assert.equal(tabs.includes("Access"), false);
   assert.ok(tabs.includes("Native status"));
   assert.equal(tabs.includes("Connection"), false);
   assert.equal(root.findAllByProps({ id: "channels.telegram_account.personal.native_library" }).length, 0);

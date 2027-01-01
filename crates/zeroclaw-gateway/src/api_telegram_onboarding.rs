@@ -797,13 +797,7 @@ mod tests {
             let mut config = Config::default();
             config.config_path = root.join("config.toml");
             config.data_dir = root.to_path_buf();
-            config.agents.insert(
-                "agent".into(),
-                zeroclaw_config::schema::AliasedAgentConfig {
-                    channels: vec!["telegram_account.private".into()],
-                    ..Default::default()
-                },
-            );
+            // Fresh disabled channel exists before the operator has any agent.
             config.channels.telegram_account.insert(
                 "private".into(),
                 TelegramAccountConfig {
@@ -850,8 +844,12 @@ mod tests {
             }
             let body = if method == "POST" {
                 builder = builder.header(header::CONTENT_TYPE, "application/json");
-                if suffix == "preview" {
+                if matches!(suffix, "preview" | "credentials/status") {
                     Body::from(r#"{"alias":"private"}"#)
+                } else if suffix == "credentials" {
+                    Body::from(r#"{"alias":"private","api_id":1,"api_hash":"0123456789abcdef0123456789abcdef","trusted_library_digest":"fixture"}"#)
+                } else if suffix == "authenticate" {
+                    Body::from(r#"{"alias":"private","trusted_library_digest":"fixture","login_method":"qr"}"#)
                 } else if suffix == "confirm" {
                     Body::from(
                         r#"{"setup_id":"invalid-fixture","allow_chat":true,"voice_profile":"stale"}"#,
@@ -957,6 +955,20 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
             serde_json::json!({"code":"telegram_native_library_missing","message":"TDLib library missing"})
         );
+        // No agent required for the actual preparation/authentication routes;
+        // all still fail closed at the real native installation boundary.
+        for suffix in ["credentials/status", "credentials", "authenticate"] {
+            let response = send(
+                &paired, "127.0.0.1:1234", "POST", suffix, true,
+                Some("http://localhost:42617"),
+            ).await;
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{suffix}");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["code"],
+                "telegram_native_library_missing", "{suffix}"
+            );
+        }
         std::fs::write(root.join("missing-tdlib-fixture"), b"fixture library bytes").unwrap();
         let response = send(
             &paired,
