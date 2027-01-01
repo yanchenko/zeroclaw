@@ -2654,6 +2654,13 @@ mod tests {
                     record: None,
                 });
             }
+            let old_watch = controller.clone().watch_draft(
+                live.clone(),
+                setup_id.into(),
+                cancel.clone(),
+                live.revision(),
+            );
+            let old_watch = ::zeroclaw_spawn::spawn!(old_watch);
             let vault = Vault::open(
                 config_dir(&cfg).unwrap(),
                 &cfg.data_dir.join("enrollment"),
@@ -2727,6 +2734,11 @@ mod tests {
                     .complete_authentication(setup_id, authentication())
                     .await;
             }
+            // The old observer may notice closure late, after replacement.
+            tokio::time::timeout(Duration::from_secs(2), old_watch)
+                .await
+                .unwrap()
+                .unwrap();
             // A late request from the previous generation cannot reverse adoption.
             let stale = controller.status(&live, "shared-operator").await;
             assert_eq!(stale.phase, "unavailable");
@@ -2746,11 +2758,25 @@ mod tests {
                     .is_none()
             );
             assert!(!cfg.channels.telegram_account["private"].enabled);
-            controller
-                .select_access(&new_live, "shared-operator", setup_id, "42")
-                .await
-                .unwrap();
-            assert_eq!(controller.0.lock().await.phase, "discovering_owner");
+            if when == "after" {
+                let mut changed = vault.read_pending().unwrap();
+                changed.database_key[0] ^= 1;
+                vault.write_pending(&changed).unwrap();
+                assert!(
+                    controller
+                        .select_access(&new_live, "shared-operator", setup_id, "42")
+                        .await
+                        .is_err()
+                );
+                assert!(controller.0.lock().await.draft.is_none());
+                assert!(!vault.record_exists().unwrap());
+            } else {
+                controller
+                    .select_access(&new_live, "shared-operator", setup_id, "42")
+                    .await
+                    .unwrap();
+                assert_eq!(controller.0.lock().await.phase, "discovering_owner");
+            }
             controller.retire_unfinished_authentication().await;
             assert!(cancel.is_cancelled());
             assert!(controller.0.lock().await.native_claimed);

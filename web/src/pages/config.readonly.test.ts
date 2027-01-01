@@ -268,6 +268,17 @@ test("Telegram Account keeps Behavior, Bind identity and read-only native diagno
   assert.deepEqual(writes(), []);
 });
 
+test("Native tab mounts the independent diagnostic, not account login", async () => {
+  const root = await mountAt("/config/channels/telegram_account/personal?tab=native");
+  component(root, "TelegramAccountNativeStatus", { channelAlias: "personal" });
+  assert.equal(root.findAll((node) => typeof node.type === "function" && node.type.name === "TelegramAccountOnboarding").length, 0);
+  const onboarding = sent.filter(request => request.path.includes("/api/telegram-account/onboarding/"));
+  assert.equal(onboarding.length, 1);
+  assert.ok(onboarding[0]!.path.endsWith("/native/status"));
+  assert.deepEqual(JSON.parse(onboarding[0]!.body!), { alias: "personal" });
+  assert.equal(textOf(root).includes("Not connected"), false);
+});
+
 test("a read-only account opens an existing agent (one-tier alias) without a write", async () => {
   const root = await mountAt("/config/agents");
   await openAliasRow(component(root, "AliasListView"), "default");
