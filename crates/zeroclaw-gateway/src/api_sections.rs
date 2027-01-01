@@ -530,9 +530,7 @@ fn picker_items_for(
         // family enumerates its picker via `schema_walk_picker(<family>)`
         // — the same machinery channels uses, so no per-section catalog
         // table to drift.
-        Section::TtsProviders
-        | Section::TranscriptionProviders
-        | Section::SpeechToSpeechProviders => {
+        Section::TtsProviders | Section::TranscriptionProviders => {
             PickerDispatch::Items(schema_walk_picker(cfg, section.as_str()))
         }
         Section::SpeechToSpeechProviders => {

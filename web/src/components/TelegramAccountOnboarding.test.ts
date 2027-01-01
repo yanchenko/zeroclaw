@@ -94,14 +94,15 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
   assert.deepEqual(bodies.find(b=>b.path===root+'/confirm')!.body,{setup_id:'setup1',allow_chat:true,proactive_text_allowed:false});
   assert.deepEqual([...stored.values()],['fixture-paired-device']);
   const notifications = () => tree.root.findAllByType('input').find(n=>n.props['aria-label']==='Allow proactive text')!;
+  const lastConsent = () => bodies.filter(b=>b.path===root+'/consent').slice(-1)[0]!.body;
   assert.equal(notifications().props.checked,false);
   await act(async () => { notifications().props.onChange({target:{checked:true}}); await flush(); });
-  assert.deepEqual(bodies.filter(b=>b.path===root+'/consent').at(-1)!.body,{allow_chat:true,proactive_text_allowed:true});
+  assert.deepEqual(lastConsent(),{allow_chat:true,proactive_text_allowed:true});
   assert.equal(notifications().props.checked,true);
   await act(async () => { notifications().props.onChange({target:{checked:false}}); await flush(); });
-  assert.deepEqual(bodies.filter(b=>b.path===root+'/consent').at(-1)!.body,{allow_chat:true,proactive_text_allowed:false});
+  assert.deepEqual(lastConsent(),{allow_chat:true,proactive_text_allowed:false});
   await act(async () => { tree.root.findAllByType('button').find(node=>node.props['aria-label']==='Disable chat')!.props.onClick(); await flush(); });
-  assert.deepEqual(bodies.filter(b=>b.path===root+'/consent').at(-1)!.body,{allow_chat:false,proactive_text_allowed:false});
+  assert.deepEqual(lastConsent(),{allow_chat:false,proactive_text_allowed:false});
   assert.equal(allowed,false);
   await act(async () => tree.unmount());
 });
