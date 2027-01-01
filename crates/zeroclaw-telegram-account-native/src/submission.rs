@@ -698,8 +698,8 @@ mod tests {
                         .unwrap()
                         .unwrap();
                 assert!(submission.accept_draft_properties(true, false));
-                let wire = serde_json::to_value(submission.draft_edit_request(|_| None).unwrap())
-                    .unwrap();
+                let wire =
+                    serde_json::to_value(submission.draft_edit_request(|_| None).unwrap()).unwrap();
                 assert_eq!(wire["chat_id"], 42);
                 assert_eq!(wire["message_id"], 456);
                 let text = wire["input_message_content"]["text"]["text"]
