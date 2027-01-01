@@ -2197,9 +2197,7 @@ fn scope_override_key(
 }
 
 fn followup_thread_id(msg: &zeroclaw_api::channel::ChannelMessage) -> Option<String> {
-    // The ordinary Telegram account's opaque ingress ID is a reply
-    // receipt, not a thread ID. Its exact final-send contract rejects
-    // thread routing, including the synthetic follow-up after a tool call.
+    // Private account replies use the admitted receipt, never a synthetic thread.
     if is_matrix_channel_name(&msg.channel) || is_telegram_account_namespace(&msg.channel) {
         msg.thread_ts.clone()
     } else {
