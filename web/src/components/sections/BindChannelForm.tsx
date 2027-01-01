@@ -31,7 +31,7 @@ type BindChannelProps = {
 
 export default function BindChannelForm(props: BindChannelProps) {
   if (props.channelType === "telegram_account" && props.alias) {
-    return <TelegramAccountOnboarding channelAlias={props.alias} onBound={props.onBound} />;
+    return <TelegramAccountOnboarding view="bind" channelAlias={props.alias} onBound={props.onBound} />;
   }
   return <AllowlistBindForm {...props} />;
 }

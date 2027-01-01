@@ -254,48 +254,16 @@ test("a read-only account opens an existing channel from the overview without a 
   assert.equal(here, "/config/channels/telegram/main");
 });
 
-test("Telegram Account Connection offers its configuration paths", async () => {
-  const prefix = "channels.telegram_account.personal";
-  const root = await mountAt("/config/channels/telegram_account/personal?tab=connection");
-  const panel = root.findByProps({ role: "tabpanel" });
-  const fields = panel.findAllByType("label").map((label) => label.props.htmlFor).filter((path) => typeof path === "string" && path.startsWith(`${prefix}.`));
-  assert.deepEqual(fields, [`${prefix}.native_library`]);
-  assert.equal(panel.findByProps({ id: `${prefix}.native_library` }).props.value, nativeLibrary);
+test("Telegram Account separates login, access, credentials and native diagnostics and hides the generic Connection fields", async () => {
+  const root = await mountAt("/config/channels/telegram_account/personal");
+  const tabs = root.findAllByProps({ role: "tab" }).map(tab => textOf(tab));
+  assert.ok(tabs.includes("Bind identity"));
+  assert.ok(tabs.includes("Credentials"));
+  assert.ok(tabs.includes("Access"));
+  assert.ok(tabs.includes("Native status"));
+  assert.equal(tabs.includes("Connection"), false);
+  assert.equal(root.findAllByProps({ id: "channels.telegram_account.personal.native_library" }).length, 0);
   assert.deepEqual(writes(), []);
-});
-
-test("a Telegram Account awaiting enrollment does not require an explicit library override", async () => {
-  nativeLibrary = "";
-  accountEnrolled = false;
-  const root = await mountAt("/config/channels/telegram_account/personal?tab=connection");
-  const panel = root.findByProps({ role: "tabpanel" });
-  assert.equal(panel.findByProps({ id: "channels.telegram_account.personal.native_library" }).props.value, "");
-  assert.equal(textOf(panel).includes("This field is required."), false);
-  assert.deepEqual(writes(), []);
-});
-
-test("a newly-created Telegram Account shows its installed default without saving it on comment only", async () => {
-  nativeLibrary = "";
-  accountEnrolled = false;
-  installedDefault = "/trusted/default/libtdjson.so";
-  const prefix = "channels.telegram_account.personal";
-  const root = await mountAt("/config/channels/telegram_account/personal?tab=connection");
-  const panel = root.findByProps({ role: "tabpanel" });
-  const field = panel.findByProps({ id: `${prefix}.native_library` });
-  assert.equal(field.props.value, "");
-  assert.equal(field.props.placeholder, installedDefault);
-  assert.equal(textOf(panel).includes("This field is required."), false);
-  assert.deepEqual(writes(), []);
-  await click(panel.findAllByType("button").find((button) => textOf(button) === "Add comment")!);
-  const comment = panel.findByProps({ placeholder: "Optional comment (why?)" });
-  await act(async () => {
-    comment.props.onChange({ target: { value: "Use server default" } });
-  });
-  await click(root.findAllByType("button").find((button) => textOf(button) === "Save")!);
-  const patch = writes().find((request) => request.method === "PATCH");
-  assert.ok(patch);
-  assert.equal(patch.body?.includes(installedDefault), false);
-  assert.ok(patch.body?.includes("Use server default"));
 });
 
 test("a read-only account opens an existing agent (one-tier alias) without a write", async () => {
