@@ -607,6 +607,53 @@ mod tests {
         assert_eq!(loads[1]["chat_list"]["@type"], "chatListArchive");
     }
 
+    #[tokio::test]
+    async fn authenticated_owner_waits_for_separate_exact_peer_before_activation() {
+        let (peer, peer_rx) = sync_mpsc::sync_channel(1);
+        let (discovered, candidate) = oneshot::channel();
+        let (command, command_rx) = sync_mpsc::sync_channel::<Activation>(1);
+        let (done, result) = oneshot::channel();
+        let cancel = CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            assert!(matches!(peer_rx.recv().unwrap(), PeerIdentity::Numeric(42)));
+            assert!(command_rx.try_recv().is_err());
+            discovered
+                .send(AccountEnrollment {
+                    account_generation: 1,
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                })
+                .ok()
+                .unwrap();
+            while !worker_cancel.is_cancelled() {
+                match command_rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(_) | Err(sync_mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(sync_mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+            let _ = done.send(Err(anyhow::Error::msg("fixture stopped")));
+        });
+        let auth = AuthenticatedEnrollment {
+            self_id: 11,
+            peer: Some(peer),
+            candidate: Some(candidate),
+            command: Some(command),
+            cancel: cancel.clone(),
+            result: Some(result),
+            thread: Some(worker),
+        };
+        assert_eq!(auth.self_id(), 11);
+        assert!(auth.is_current());
+        let enrolled = auth.select("42").await.unwrap();
+        assert_eq!(enrolled.enrollment().owner_id, 42);
+        assert_eq!(enrolled.enrollment().self_id, 11);
+        assert!(enrolled.is_current());
+        drop(enrolled);
+        assert!(cancel.is_cancelled());
+    }
+
     fn fixture(
         enrollment: AccountEnrollment,
     ) -> (
