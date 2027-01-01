@@ -4411,6 +4411,9 @@ impl Channel for TelegramAccountChannel {
     async fn send(&self, _: &SendMessage) -> Result<()> {
         anyhow::bail!("account generic send unsupported")
     }
+    fn supports_outbound_send(&self) -> bool {
+        false
+    }
     fn supports_draft_updates(&self) -> bool {
         // Document permission may be restored mid-turn; an enabled final
         // document route or a real TTS manager therefore remains final-only.
