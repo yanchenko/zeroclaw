@@ -2166,9 +2166,8 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             channel
-                .run_registered_media_session(media, || async {
-                    Session::connect_with_transport(client_config(&cfg()), fake, no_reconnect())
-                        .await
+                .run_registered_media_session(media, || {
+                    Session::connect_once_with_transport(client_config(&cfg()), fake)
                 })
                 .await
                 .unwrap();
