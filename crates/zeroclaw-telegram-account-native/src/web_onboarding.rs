@@ -446,6 +446,15 @@ pub struct ConfigureCredentials {
     pub trusted_library_digest: String,
 }
 
+/// Exact operator-facing credential preparation state; a stored checkpoint
+/// never asserts the native session is currently authenticated.
+#[derive(Serialize)]
+pub struct CredentialStatus {
+    pub configured: bool,
+    pub api_id: Option<i32>,
+    pub authenticated_checkpoint: bool,
+}
+
 /// Login form for a disabled account with separately prepared credentials.
 pub struct AuthenticateEnrollment {
     pub alias: String,
@@ -789,6 +798,45 @@ impl WebAccountController {
         }
         empty_status(phase)
     }
+    pub fn credential_status(
+        &self,
+        config: &Config,
+        alias: &str,
+        agent: &str,
+        operator: &str,
+    ) -> Result<CredentialStatus> {
+        ensure!(
+            operator_still_allowed(config, operator),
+            "Telegram local setup operator unavailable"
+        );
+        let plan = plan(config, alias, agent)?;
+        if plan.preview.saved_credentials {
+            let record = Vault::open(&plan.config_dir, &plan.state, alias)?.read()?;
+            ensure!(
+                record.scope.operator == operator && record.scope.agent == agent,
+                "Telegram saved enrollment scope mismatch"
+            );
+            return Ok(CredentialStatus {
+                configured: true,
+                api_id: Some(record.scope.api_id),
+                authenticated_checkpoint: false,
+            });
+        }
+        if !plan.state.exists() {
+            return Ok(CredentialStatus {
+                configured: false,
+                api_id: None,
+                authenticated_checkpoint: false,
+            });
+        }
+        let pending = read_pending_scope(&plan, operator, None, "")?;
+        Ok(CredentialStatus {
+            configured: true,
+            api_id: Some(pending.api_id),
+            authenticated_checkpoint: pending.authenticated_self_id.is_some(),
+        })
+    }
+
     pub async fn configure_credentials(
         &self,
         live: &LiveConfigHandle,

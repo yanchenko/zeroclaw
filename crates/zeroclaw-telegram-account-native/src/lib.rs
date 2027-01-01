@@ -35,7 +35,7 @@ pub use voice_call::{VoiceEngine, VoiceEngineFactory};
 #[cfg(feature = "web-onboarding")]
 pub use web_onboarding::{
     AccountOwnerRequired, AuthenticateEnrollment, BeginEnrollment, ConfigureCredentials,
-    LoginMethod, ManagedAccount, MissingNativeLibrary, SetupPreview, SetupStatus,
+    CredentialStatus, LoginMethod, ManagedAccount, MissingNativeLibrary, SetupPreview, SetupStatus,
     WebAccountController,
 };
 #[cfg(feature = "web-onboarding")]

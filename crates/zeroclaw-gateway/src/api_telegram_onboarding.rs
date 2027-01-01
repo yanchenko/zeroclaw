@@ -165,6 +165,27 @@ async fn preview(
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CredentialStatusQuery {
+    alias: String,
+    agent: String,
+}
+async fn credential_status(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<CredentialStatusQuery>,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    match controller.credential_status(&guard.current_config(), &form.alias, &form.agent, &id) {
+        Ok(status) => Ok(no_store(Json(status))),
+        Err(error) if error.is::<AccountOwnerRequired>() => Ok(owner_required()),
+        Err(error) => Err(unavailable(error)),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Credentials {
     alias: String,
     agent: String,
@@ -515,6 +536,10 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
         .route(
             "/api/telegram-account/onboarding/credentials",
             post(configure_credentials),
+        )
+        .route(
+            "/api/telegram-account/onboarding/credentials/status",
+            post(credential_status),
         )
         .route(
             "/api/telegram-account/onboarding/authenticate",
