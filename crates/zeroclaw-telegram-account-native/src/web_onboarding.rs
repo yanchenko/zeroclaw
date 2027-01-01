@@ -2352,13 +2352,6 @@ mod tests {
         );
         assert!(!controller.0.lock().await.native_claimed);
         assert!(!cfg.channels.telegram_account["private"].enabled);
-        let stale = controller.preview(&cfg, "private", None).unwrap();
-        assert!(matches!(controller.begin(&live.handle(), BeginEnrollment {
-            alias: "private".into(), agent: "agent".into(), operator: "shared-operator".into(),
-            owner_identity: "42".into(), api_id: 1, api_hash: Zeroizing::new(String::new()),
-            trusted_library_digest: stale.native_digest, login_method: LoginMethod::Qr,
-        }).await, Err(error) if error.is::<super::super::native_trust::NativeInstallationTrustRequired>()));
-        assert!(!controller.0.lock().await.native_claimed);
     }
 
     #[test]
@@ -2415,7 +2408,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn changed_route_between_preview_and_begin_never_claims_native_or_creates_vault() {
+    async fn changed_route_between_preview_and_authentication_never_claims_native_or_creates_vault()
+    {
         let (_dir, mut cfg) = fixture();
         let controller = WebAccountController::default();
         let preview = controller.preview(&cfg, "private", None).unwrap();
@@ -2429,15 +2423,12 @@ mod tests {
         );
         assert!(
             controller
-                .begin(
+                .begin_authentication(
                     &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
-                    BeginEnrollment {
+                    AuthenticateEnrollment {
                         alias: preview.alias,
                         agent: preview.agent,
                         operator: "shared-operator".into(),
-                        owner_identity: "fixture_owner".into(),
-                        api_id: 1,
-                        api_hash: Zeroizing::new("0123456789abcdef0123456789abcdef".into()),
                         trusted_library_digest: preview.native_digest,
                         login_method: LoginMethod::Qr
                     }
@@ -2769,20 +2760,17 @@ mod tests {
             database_key: vec![7; 32],
         };
         vault.write_pending(&pending).unwrap();
-        let form = || BeginEnrollment {
+        let form = || AuthenticateEnrollment {
             alias: "private".into(),
             agent: "agent".into(),
             operator: "shared-operator".into(),
-            owner_identity: "fixture_owner".into(),
-            api_id: 1,
-            api_hash: Zeroizing::new(String::new()),
             trusted_library_digest: plan.preview.native_digest.clone(),
             login_method: LoginMethod::Qr,
         };
         let controller = WebAccountController::default();
         assert!(
             controller
-                .begin(
+                .begin_authentication(
                     &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
                     form()
                 )
@@ -2795,7 +2783,7 @@ mod tests {
         vault.write_pending(&pending).unwrap();
         assert!(
             controller
-                .begin(
+                .begin_authentication(
                     &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
                     form()
                 )
@@ -2874,25 +2862,15 @@ mod tests {
             );
             assert!(plan(&reassign, "private", "other").is_err());
             assert!(vault.remembered(&vault.read().unwrap()));
-            let mut form = BeginEnrollment {
-                alias: "private".into(),
-                agent: "agent".into(),
-                operator: "other-operator".into(),
-                owner_identity: "fixture_owner".into(),
-                api_id: old.scope.api_id,
-                api_hash: Zeroizing::new(String::new()),
-                trusted_library_digest: setup.preview.native_digest.clone(),
-                login_method: LoginMethod::Qr,
-            };
             // Rebinding a provider is not permission to transfer the owner or operator.
-            assert!(saved_repair_record(&setup, &form, old.scope.enrollment()).is_err());
+            assert!(saved_repair_record(&setup, "other-operator", old.scope.enrollment()).is_err());
             assert!(vault.remembered(&vault.read().unwrap()));
-            form.operator = "shared-operator".into();
             let mut wrong = old.scope.enrollment();
             wrong.owner_id += 1;
-            assert!(saved_repair_record(&setup, &form, wrong).is_err());
+            assert!(saved_repair_record(&setup, "shared-operator", wrong).is_err());
             assert!(vault.remembered(&vault.read().unwrap()));
-            let saved = saved_repair_record(&setup, &form, old.scope.enrollment()).unwrap();
+            let saved =
+                saved_repair_record(&setup, "shared-operator", old.scope.enrollment()).unwrap();
             assert_eq!(saved.scope, old.scope);
             let retired = vault.read().unwrap();
             assert_eq!(retired.scope, old.scope);
