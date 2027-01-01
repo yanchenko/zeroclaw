@@ -156,9 +156,12 @@ impl TranscriptDelta {
             bytes += size;
             first = index;
         }
+        // The offset came from char_indices or text.len(), so it is a
+        // character boundary even when no characters were retained.
+        let retained = text.get(first..).expect("retained text boundary");
         // A valid caller fragment must not become whitespace-only merely
         // because a very long whitespace suffix filled the retained budget.
-        if text[first..].trim().is_empty() && !text.trim().is_empty() {
+        if retained.trim().is_empty() && !text.trim().is_empty() {
             let meaningful = text.trim_end();
             let mut fragment = Self::new(role, start, end, meaningful, sequence);
             fragment.truncated = true;
@@ -168,7 +171,7 @@ impl TranscriptDelta {
             role,
             start,
             end,
-            text: text[first..].to_owned(),
+            text: retained.to_owned(),
             sequence,
             bytes,
             truncated: first != 0,

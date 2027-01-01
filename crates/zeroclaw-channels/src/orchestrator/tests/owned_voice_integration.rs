@@ -53,7 +53,9 @@ impl ModelProvider for RevokedConsultProvider {
             let _parked = ParkedConsult(&self.dropped);
             self.entered.notify_one();
             self.release.notified().await;
-            return Ok(self.released_reply.map_or_else(tool_call_payload, str::to_owned));
+            return Ok(self
+                .released_reply
+                .map_or_else(tool_call_payload, str::to_owned));
         }
         if self.park_replacement {
             self.replacement_entered.notify_one();
