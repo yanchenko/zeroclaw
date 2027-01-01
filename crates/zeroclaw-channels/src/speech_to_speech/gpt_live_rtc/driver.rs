@@ -1046,10 +1046,6 @@ pub async fn run_registered_named_gpt_subscription(
 }
 
 #[cfg(feature = "gpt-live-subscription")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "exact host binding, profile and injected transport for loopback"
-)]
 async fn run_registered_named_gpt_subscription_with_exchange<E, F>(
     broker: &SpeechToSpeechChannel,
     media: AdmittedCallMedia,
