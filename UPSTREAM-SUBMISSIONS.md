@@ -183,6 +183,26 @@ explicit, scoped exception, not the default for PR development.
    decision belongs to the coordinator, with verified readback of status and
    actual CI. Do not merge merely because a PR has become Ready.
 
+## Upstream commit history
+
+Review the actual commit series before publishing each new upstream submission,
+especially a long-lived prototype or a feature extracted from a larger stack.
+The upstream merge style is squash-merge; a one-commit PR is not required.
+Use the smallest meaningful reviewable history, not a fixed commit-count limit.
+
+- Keep a short coherent series when individual commits help reviewers understand
+  behavior, boundaries, migrations or a genuine regression test and its fix.
+- Collapse experimental checkpoints, superseded implementations, repeated
+  corrections, mechanical fixups and unrelated history into one Conventional
+  Commit or a few self-contained commits that describe the final change.
+  Review longer series deliberately; do not forward an internal work log merely
+  because it exists.
+- Preserve the original fork PR, test history and recoverable source. Prepare
+  the clean upstream submission on a separate branch when history needs
+  restructuring; do not rewrite an already published review branch merely for
+  cosmetic consistency. Check the exact intended base, final diff/tree,
+  authorship and applicable CI on the actual submitted revision before Ready.
+
 ## Mandatory pre-submission description check
 
 Run this check for **every** new upstream PR, substantive upstream title/body
