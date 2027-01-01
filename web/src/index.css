@@ -24,6 +24,9 @@
   --color-pc-accent-dim: var(--pc-accent-dim);
   --color-pc-accent-glow: var(--pc-accent-glow);
 
+  /* Fixed foreground on accent fills */
+  --color-pc-fg-on-accent: #0b1220;
+
   /* Status colors (fixed across themes) */
   --color-status-success: #00e68a;
   --color-status-warning: #ffaa00;

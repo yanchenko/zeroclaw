@@ -189,7 +189,7 @@ export default function RunDetail() {
                     type="button"
                     disabled={deciding}
                     onClick={() => handleDecide(true)}
-                    className="inline-flex items-center gap-1 rounded bg-pc-accent px-3 py-1.5 text-sm font-medium text-[#0b1220] hover:opacity-90 disabled:opacity-40"
+                    className="inline-flex items-center gap-1 rounded bg-pc-accent px-3 py-1.5 text-sm font-medium text-pc-fg-on-accent hover:opacity-90 disabled:opacity-40"
                   >
                     {deciding ? (
                       <Loader2 className="size-4 animate-spin" aria-hidden />

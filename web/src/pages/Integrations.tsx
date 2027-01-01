@@ -122,7 +122,7 @@ export default function Integrations() {
               className={[
                 'px-3 h-7 inline-flex items-center rounded-md text-[13px] font-medium transition-colors cursor-pointer border',
                 active
-                  ? 'bg-pc-accent border-transparent text-[#0b1220]'
+                  ? 'bg-pc-accent border-transparent text-pc-fg-on-accent'
                   : 'bg-transparent border-pc-border text-pc-fg-secondary hover:bg-pc-hover hover:text-pc-fg hover:border-pc-border-strong',
               ].join(' ')}
             >

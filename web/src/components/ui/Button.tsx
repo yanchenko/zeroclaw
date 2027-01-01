@@ -23,10 +23,9 @@ const sizes: Record<ButtonSize, string> = {
 };
 
 const variants: Record<ButtonVariant, string> = {
-  // Accent fill with a fixed dark foreground that stays legible on the
-  // light-to-mid accents this design system ships (>= AA on the Operator accents).
+  // Accent fill with the fixed foreground-on-accent color.
   primary:
-    'bg-pc-accent border-transparent text-[#0b1220] hover:bg-pc-accent-light ' +
+    'bg-pc-accent border-transparent text-pc-fg-on-accent hover:bg-pc-accent-light ' +
     'active:brightness-95',
   // Transparent until hovered — the calm default for secondary actions.
   ghost:
