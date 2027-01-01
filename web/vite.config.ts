@@ -2,6 +2,7 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "path";
+import { generateTranslations } from "./scripts/generate-i18n.mjs";
 
 const gatewayHost = process.env.ZEROCLAW_GATEWAY_HOST ?? "127.0.0.1";
 const gatewayPort = process.env.ZEROCLAW_GATEWAY_PORT ?? "42617";
@@ -19,6 +20,26 @@ export default defineConfig(({ command }) => ({
   plugins: [
     react(),
     tailwindcss(),
+    {
+      name: "zeroclaw-dev-fluent-catalogs",
+      apply: "serve",
+      configureServer(server) {
+        const locales = path.join(server.config.root, "locales");
+        const output = path.join(server.config.root, "src/lib/i18n.generated.ts");
+        server.watcher.add(locales);
+        server.watcher.on("all", (event, file) => {
+          const relative = path.relative(locales, file).split(path.sep);
+          if (!["add", "change", "unlink"].includes(event) ||
+              relative.length !== 2 || relative[0] === ".." || relative[1] !== "web.ftl") return;
+          try {
+            generateTranslations(locales, output);
+          } catch (error) {
+            // A partially edited catalog must not replace the last valid map.
+            server.config.logger.error(String(error));
+          }
+        });
+      },
+    },
     {
       name: "zeroclaw-dev-chat-transport",
       apply: "serve",
