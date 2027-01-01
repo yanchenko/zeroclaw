@@ -1037,20 +1037,6 @@ async fn select_section(
                 Ok(c) => c,
                 Err(resp) => return resp,
             };
-            if created {
-                let enabled_path = format!("channels.{key}.{alias}.enabled");
-                if let Err(e) = working.set_prop_persistent(&enabled_path, "true") {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(
-                                ::serde_json::json!({"path": enabled_path, "error": format!("{}", e)})
-                            ),
-                        "failed to default-enable newly created channel; operator must toggle manually"
-                    );
-                }
-            }
             (format!("channels.{key}.{alias}"), created)
         }
         Section::Agents
