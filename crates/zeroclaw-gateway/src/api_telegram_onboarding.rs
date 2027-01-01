@@ -932,12 +932,21 @@ mod tests {
                 .channels
                 .contains(&"telegram_account.local".into())
         );
-        before
-            .agents
-            .get_mut("owner")
-            .unwrap()
-            .channels
-            .push("telegram_account.local".into());
+        before.force_save().await.unwrap();
+        let route_state = crate::api::tests::test_state(before.clone());
+        let response = crate::api_config::handle_patch(
+            State(route_state.clone()),
+            None,
+            HeaderMap::new(),
+            Json(serde_json::json!([{
+                "op": "replace",
+                "path": "/agents/owner/channels",
+                "value": ["telegram_account.local"]
+            }])),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        before = route_state.config.read().clone();
         let (bound, _) = confirmed_config(&before, &scope).unwrap();
         assert_eq!(
             bound.agents["owner"].channels,
