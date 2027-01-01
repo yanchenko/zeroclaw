@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shlex
 import stat
+import struct
 import subprocess
 import tempfile
 
@@ -82,18 +83,32 @@ def protected_resolution(raw):
     return path
 
 
-def tool(path, *args):
-    executable = protected_resolution(Path(path))
-    timeout = protected_resolution(Path("/usr/bin/timeout"))
-    with subprocess.Popen([str(timeout), "--kill-after=1s", "5s", str(executable), *args],
-                          env=ENV, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
-        output = process.stdout.read(2 * 1024 * 1024 + 1)
-        if len(output) > 2 * 1024 * 1024:
-            process.kill()
-            require(False, "Static inspection output exceeds bound")
-        require(process.wait() == 0, f"Inspection failed: {path}")
-    return output.decode()
+def static_elf(path):
+    with path.open("rb") as file:
+        header = file.read(64)
+        require(len(header) == 64 and header[:6] == bytes([127, 69, 76, 70, 2, 1]),
+                "Unsupported bootstrap ELF")
+        offset, = struct.unpack_from("<Q", header, 32)
+        size, count = struct.unpack_from("<HH", header, 54)
+        require(size == 56 and 0 < count <= 128, "Unsupported bootstrap program headers")
+        file.seek(offset)
+        for _ in range(count):
+            ph = file.read(size)
+            require(len(ph) == size and struct.unpack_from("<I", ph)[0] != 3,
+                    "Bootstrap helper has PT_INTERP")
 
+
+def tool(path, *args, bootstrap=False, timeout=5):
+    executable = protected_resolution(Path(path))
+    if bootstrap:
+        static_elf(executable)
+    # Trusted system tool only; the static bootstrap runs without a dynamic
+    # timeout wrapper. A subprocess deadline also applies to pipe reads.
+    result = subprocess.run([str(executable), *args], env=ENV,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=timeout, check=True)
+    require(len(result.stdout) <= 2 * 1024 * 1024, "Static inspection output exceeds bound")
+    return result.stdout.decode()
 
 def read_regular(path, maximum):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
@@ -127,13 +142,20 @@ def standard(path):
 
 
 def system_dependencies(artifact, executable, bundled):
-    identity = elf_identity(artifact)
-    cache = tool("/sbin/ldconfig", "-p")
+    helper = "/usr/sbin/ldconfig.real" if Path("/usr/sbin/ldconfig.real").exists() else "/usr/sbin/ldconfig"
+    cache = tool(helper, "-p", bootstrap=True)
     paths = {}
     for line in cache.splitlines():
         match = re.fullmatch(r"\s*(\S+)\s+\([^)]*\)\s+=>\s+(\S+)", line)
         if match:
-            paths.setdefault(match.group(1), []).append(Path(match.group(2)))
+            raw = Path(match.group(2))
+            require(standard(raw) or raw.is_relative_to("/usr/local/lib/zeroclaw"),
+                    f"Untrusted cache entry: {raw}")
+            candidate = protected_resolution(raw)
+            require(standard(candidate) or candidate in bundled,
+                    f"Unpinned cache entry: {candidate}")
+            paths.setdefault(match.group(1), []).append(raw)
+    identity = elf_identity(artifact)
     seen = set()
     queue = [artifact, executable, *bundled]
     while queue:
@@ -235,7 +257,6 @@ def main():
             and manifest["tdlib_pin"]["version"] == args.expected_tdlib_version
             and manifest["tdlib_pin"]["commit"] == args.expected_tdlib_commit,
             "TDLib version/commit does not match the deployed wrapper pin")
-    verify_service(args.service_unit, args.service_executable)
     preload = Path("/etc/ld.so.preload")
     if preload.exists():
         protected(preload)
@@ -258,6 +279,7 @@ def main():
         staged.write(binary_bytes)
         staged.flush()
         system_dependencies(Path(staged.name), args.service_executable, bundled)
+    verify_service(args.service_unit, args.service_executable)
 
     pin = {
         "schema_version": 1,
@@ -272,7 +294,7 @@ def main():
     }
     # Do not overwrite a library while a service may execute it. Leave the
     # service stopped for explicit account path configuration and restart.
-    tool("/usr/bin/systemctl", "stop", "--", args.service_unit)
+    tool("/usr/bin/systemctl", "stop", "--", args.service_unit, timeout=120)
     require(service_property(args.service_unit, "ActiveState") == "inactive"
             and service_property(args.service_unit, "MainPID") == "0"
             and service_property(args.service_unit, "ControlPID") == "0",

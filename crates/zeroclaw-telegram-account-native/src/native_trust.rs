@@ -280,13 +280,42 @@ mod linux {
                 && !value.as_ref().is_empty()
         })
     }
-    fn static_tool(tool: &str, arguments: &[&OsStr]) -> Result<String> {
+    // A dynamically linked inspection helper would use the loader cache
+    // before we have checked its entries. Bootstrap with the administrator-
+    // protected statically linked glibc helper only (ELF64 little endian).
+    fn static_elf(path: &Path) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = std::fs::File::open(path)?;
+        let mut header = [0u8; 64];
+        file.read_exact(&mut header)?;
+        ensure!(
+            &header[..6] == b"\x7fELF\x02\x01",
+            "Unsupported loader bootstrap ELF"
+        );
+        let offset = u64::from_le_bytes(header[32..40].try_into()?);
+        let entry_size = u16::from_le_bytes(header[54..56].try_into()?);
+        let count = u16::from_le_bytes(header[56..58].try_into()?);
+        ensure!(
+            entry_size == 56 && count > 0 && count <= 128,
+            "Unsupported bootstrap program headers"
+        );
+        file.seek(SeekFrom::Start(offset))?;
+        for _ in 0..count {
+            let mut ph = [0u8; 56];
+            file.read_exact(&mut ph)?;
+            ensure!(
+                u32::from_le_bytes(ph[..4].try_into()?) != 3,
+                "Bootstrap helper has PT_INTERP"
+            );
+        }
+        Ok(())
+    }
+    fn static_tool(tool: &str, arguments: &[&OsStr], bootstrap: bool) -> Result<String> {
         let executable = protected_resolution(Path::new(tool))?;
-        let timeout = protected_resolution(Path::new("/usr/bin/timeout"))?;
-        let mut child = Command::new(timeout)
-            .arg("--kill-after=1s")
-            .arg("5s")
-            .arg(executable)
+        if bootstrap {
+            static_elf(&executable)?;
+        }
+        let mut child = Command::new(executable)
             .args(arguments)
             .env_clear()
             .env("LC_ALL", "C")
@@ -294,23 +323,53 @@ mod linux {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let mut bytes = Vec::new();
-        let read = child
+        let pipe = child
             .stdout
             .take()
-            .ok_or_else(|| anyhow::Error::msg("Native inspection pipe unavailable"))?
-            .take(MAX_OUTPUT + 1)
-            .read_to_end(&mut bytes);
-        if read.is_err() || bytes.len() as u64 > MAX_OUTPUT {
+            .ok_or_else(|| anyhow::Error::msg("Native inspection pipe unavailable"))?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = pipe
+                .take(MAX_OUTPUT + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes);
+            let _ = tx.send(result);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let output = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if output.as_ref().map_or(true, |result| {
+            result
+                .as_ref()
+                .map_or(true, |bytes| bytes.len() as u64 > MAX_OUTPUT)
+        }) {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = reader.join();
             anyhow::bail!("Native inspection output unavailable or exceeds bound");
         }
-        ensure!(child.wait()?.success(), "Native static inspection failed");
+        let bytes = output??;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                ensure!(status.success(), "Native static inspection failed");
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("Native inspection timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = reader.join();
         Ok(String::from_utf8(bytes)?)
     }
     fn elf_identity(path: &Path) -> Result<Vec<String>> {
-        let header = static_tool("/usr/bin/readelf", &[OsStr::new("-h"), path.as_os_str()])?;
+        let header = static_tool(
+            "/usr/bin/readelf",
+            &[OsStr::new("-h"), path.as_os_str()],
+            false,
+        )?;
         ["Class", "Data", "Machine"]
             .iter()
             .map(|name| {
@@ -324,7 +383,11 @@ mod linux {
             .collect()
     }
     fn needed(path: &Path) -> Result<Vec<String>> {
-        let dynamic = static_tool("/usr/bin/readelf", &[OsStr::new("-dW"), path.as_os_str()])?;
+        let dynamic = static_tool(
+            "/usr/bin/readelf",
+            &[OsStr::new("-dW"), path.as_os_str()],
+            false,
+        )?;
         ensure!(
             ![
                 "(RPATH)",
@@ -357,9 +420,14 @@ mod linux {
             })
             .collect()
     }
-    fn loader_cache() -> Result<HashMap<String, Vec<PathBuf>>> {
+    fn loader_cache(pin: &NativeTrustPin) -> Result<HashMap<String, Vec<PathBuf>>> {
         protected_file(Path::new("/etc/ld.so.cache"))?;
-        let output = static_tool("/sbin/ldconfig", &[OsStr::new("-p")])?;
+        let helper = if Path::new("/usr/sbin/ldconfig.real").exists() {
+            "/usr/sbin/ldconfig.real"
+        } else {
+            "/usr/sbin/ldconfig"
+        };
+        let output = static_tool(helper, &[OsStr::new("-p")], true)?;
         let mut cache: HashMap<String, Vec<PathBuf>> = HashMap::new();
         for line in output.lines() {
             if let Some((left, right)) = line.split_once(" => ") {
@@ -367,10 +435,11 @@ mod linux {
                     .split_whitespace()
                     .next()
                     .ok_or_else(|| anyhow::Error::msg("Native loader cache invalid"))?;
-                cache
-                    .entry(name.into())
-                    .or_default()
-                    .push(PathBuf::from(right.trim()));
+                let raw = PathBuf::from(right.trim());
+                ensure!(allowed_raw(&raw), "Untrusted loader cache entry");
+                let canonical = protected_resolution(&raw)?;
+                pin.allow_dependency(&canonical)?;
+                cache.entry(name.into()).or_default().push(raw);
             }
         }
         Ok(cache)
@@ -420,8 +489,8 @@ mod linux {
         Ok(objects.into_iter().collect())
     }
     fn verify_dependency_closure(pin: &NativeTrustPin, mut queue: Vec<PathBuf>) -> Result<()> {
+        let cache = loader_cache(pin)?;
         let expected = elf_identity(&pin.library)?;
-        let cache = loader_cache()?;
         let mut seen = HashSet::new();
         while let Some(path) = queue.pop() {
             if !seen.insert(path.clone()) {
