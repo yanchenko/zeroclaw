@@ -111,9 +111,6 @@ export async function checkStyleTokens(root = webRoot) {
   for (const css of compiled) {
     css.walkDecls((decl) => { if (customProperty.test(decl.prop)) declarations.add(decl.prop); });
     css.walkAtRules("property", (rule) => declarations.add(rule.params));
-    css.walkRules((rule) => {
-      for (const name of selectors(rule)) classes.set(name, new Set());
-    });
   }
 
   // ThemeContext applies these vars dynamically. A token present in every
@@ -155,17 +152,18 @@ export async function checkStyleTokens(root = webRoot) {
   // Locate unknown references within their actual generated declarations,
   // not by interpreting Tailwind's bracket/variant syntax ourselves.
   for (const css of compiled) {
-    css.walkDecls((decl) => {
-      const missing = unknownVars(decl.value, declarations);
-      if (missing.size === 0) return;
-      for (let parent = decl.parent; parent; parent = parent.parent) {
-        if (parent.type !== "rule") continue;
-        for (const name of selectors(parent)) {
-          if (name.includes("[") || name.includes("(")) {
-            for (const token of missing) classes.get(name).add(token);
-          }
-        }
+    css.walkRules((rule) => {
+      const names = selectors(rule);
+      const arbitrary = [...names].filter((name) => name.includes("[") || name.includes("("));
+      for (const name of names) {
+        if (!classes.has(name)) classes.set(name, new Set());
       }
+      if (arbitrary.length === 0) return;
+      rule.walkDecls((decl) => {
+        for (const token of unknownVars(decl.value, declarations)) {
+          for (const name of arbitrary) classes.get(name).add(token);
+        }
+      });
     });
   }
 
