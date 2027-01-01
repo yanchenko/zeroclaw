@@ -151,7 +151,9 @@ runtime value; optional backend labels use their explicit fallback.
   rejected.
 - Keep existing literal interpolation tokens intact, e.g.
   `web-agent-cmd_unknown = Unknown command { "{cmd}" }`. Callers still replace
-  those tokens themselves. Quote significant edge whitespace in a string-literal
+  those tokens themselves. Generation rejects missing, extra or altered literal
+  interpolation tokens and nested binding examples in translated messages;
+  their order may change to suit the language. Quote significant edge whitespace in a string-literal
   placeable, e.g. `web-agent-open_config_prefix = Open{ " " }`. The static
   adapter rejects variables, selectors, message references and attributes
   until callers adopt a formatting API for them; they must not silently turn
@@ -179,9 +181,10 @@ a runtime/docs locale.
 
 `cargo web build`, `cargo web check`, `cargo web dev` and the supported npm
 test/build commands generate the map explicitly after dependency installation
-with lifecycle scripts disabled. For a standalone frontend script or when
-editing a catalog during Vite development, run `npm run generate:i18n` in
-`web/` first. The generated file is not committed.
+with lifecycle scripts disabled. Vite regenerates the map when a catalog is edited during development;
+invalid catalogs report an error and retain the last valid map. For a
+standalone frontend script, run `npm run generate:i18n` in `web/` first.
+The generated file is not committed.
 
 ## Filling doc translations (gettext)
 
