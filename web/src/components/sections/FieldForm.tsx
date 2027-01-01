@@ -204,9 +204,7 @@ function rendererFor(
     case "float":
       return "number";
     case "enum":
-      return entry.enum_variants && entry.enum_variants.length > 0
-        ? "select"
-        : "text";
+      return entry.enum_variants !== undefined ? "select" : "text";
     case "alias-ref":
       return "alias-ref";
     default:
@@ -778,6 +776,7 @@ const ALIAS_REF_TYPE_TO_SOURCE: Record<string, string> = {
   ModelProviderRef: "model_providers",
   TtsProviderRef: "tts_providers",
   TranscriptionProviderRef: "transcription_providers",
+  SpeechToSpeechProviderRef: "speech_to_speech_providers",
   RiskProfileRef: "risk_profiles",
   RuntimeProfileRef: "runtime_profiles",
   ChannelRef: "channels",
@@ -2207,6 +2206,7 @@ function FieldRow({
             value={value}
             onChange={onChange}
             aria-label={fieldShortLabel(entry)}
+            placeholder={value || undefined}
             options={[
               { value: "", label: "—" },
               ...(entry.enum_variants ?? []).map((v) => ({
