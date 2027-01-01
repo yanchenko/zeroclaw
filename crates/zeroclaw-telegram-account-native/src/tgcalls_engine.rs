@@ -1,4 +1,6 @@
-//! Explicit local tgcalls adapter. No native shim download or default link.
+//! Explicit local tgcalls ABI4 adapter. No native shim download or default link.
+//! Intentional Gemini interruption purges only queued native TX, not capture,
+//! signaling or audio already copied by Recorder.
 use super::{
     VoiceEngine, VoiceEngineFactory, VoiceReady,
     call_wire::VOICE_VERSION,
@@ -9,12 +11,15 @@ use std::{
     num::NonZeroU64,
     time::{Duration, Instant},
 };
-use tgcalls_native::{Call, Config, RtcServer, State};
+use tgcalls_native::{Call, Config, RtcServer, State, TxProgress as NativeTxProgress, TxReceipt};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_channels::{
     speech_to_speech::media::{
         CAPTURE_AGE,
-        pcm48k::{CaptureDisposition, Pcm48kBridge, PlaybackConsumption},
+        pcm48k::{
+            CaptureDisposition, NativePlaybackState, NativePurge, Pcm48kBridge,
+            PlaybackConfirmation, PlaybackConsumption,
+        },
     },
     speech_to_speech::native_account_route::NativeVoiceRoute,
     telegram_account::NativeCallLease,
@@ -24,6 +29,7 @@ const FRAME: Duration = Duration::from_millis(10);
 // Pinned native TX FIFO capacity; only actual recorder consumption frees slots.
 const NATIVE_TX_CAPACITY: u64 = 32;
 const NATIVE_TX_STALL: Duration = Duration::from_millis(250);
+const MAX_PURGE_MEASUREMENTS: usize = 16;
 // Strict dequeue age cap; not the total shared capture-to-provider budget.
 const NATIVE_CAPTURE_MAX_AGE: Duration = Duration::from_millis(20);
 // Pinned InstanceV2ReferenceImpl uses a 20s disconnected-state timeout.
@@ -190,30 +196,43 @@ fn open_tgcalls(
         capture_sequence: None,
         tx_progress: TxProgress::default(),
         pending_consumption: None,
+        pending_purge_ack: None,
+        purge_measurements: Vec::with_capacity(MAX_PURGE_MEASUREMENTS),
+        purge_measurements_omitted: 0,
         stopped: false,
     }))
 }
 
 // Same physical native call, never shared with another generation.
-#[derive(Default)]
 struct TxProgress {
+    generation: u64,
     accepted: u64,
     consumed: u64,
     full_since: Option<Instant>,
 }
+impl Default for TxProgress {
+    fn default() -> Self {
+        Self {
+            generation: 1,
+            accepted: 0,
+            consumed: 0,
+            full_since: None,
+        }
+    }
+}
 impl TxProgress {
-    fn accept(&mut self, sequence: u64) -> Result<NonZeroU64> {
+    fn accept(&mut self, generation: u64, sequence: u64) -> Result<NonZeroU64> {
         ensure!(
-            self.accepted.checked_add(1) == Some(sequence),
+            generation == self.generation && self.accepted.checked_add(1) == Some(sequence),
             "native playback acceptance sequence invalid"
         );
         self.accepted = sequence;
         NonZeroU64::new(sequence)
             .ok_or_else(|| anyhow::Error::msg("native playback acceptance sequence invalid"))
     }
-    fn observe(&mut self, consumed: u64) -> Result<()> {
+    fn observe(&mut self, generation: u64, consumed: u64) -> Result<()> {
         ensure!(
-            self.consumed <= consumed && consumed <= self.accepted,
+            generation == self.generation && self.consumed <= consumed && consumed <= self.accepted,
             "native playback consumption sequence invalid"
         );
         self.consumed = consumed;
@@ -239,6 +258,20 @@ impl TxProgress {
         );
         Ok(false)
     }
+
+    fn purged(&mut self, generation: u64, old_consumed: u64, discarded: u64) -> Result<()> {
+        ensure!(
+            self.generation.checked_add(1) == Some(generation)
+                && self.consumed <= old_consumed
+                && self.accepted.checked_sub(old_consumed) == Some(discarded),
+            "native playback purge evidence invalid"
+        );
+        self.generation = generation;
+        self.accepted = 0;
+        self.consumed = 0;
+        self.full_since = None;
+        Ok(())
+    }
 }
 
 struct TgCallsEngine {
@@ -252,7 +285,11 @@ struct TgCallsEngine {
     epoch: Option<u64>,
     capture_sequence: Option<u64>,
     tx_progress: TxProgress,
-    pending_consumption: Option<(NonZeroU64, PlaybackConsumption)>,
+    pending_consumption: Option<(TxReceipt, PlaybackConsumption)>,
+    pending_purge_ack: Option<NativePurge>,
+    // Numeric-only measurements, emitted after stop rather than on the PCM tick.
+    purge_measurements: Vec<(u128, u64, u64, u64)>,
+    purge_measurements_omitted: usize,
     stopped: bool,
 }
 impl TgCallsEngine {
@@ -307,6 +344,66 @@ impl TgCallsEngine {
     }
 }
 impl TgCallsEngine {
+    // Only this existing physical owner may purge the native FIFO. A
+    // contended broker acknowledgement retries only the ACK, never purge.
+    fn playback_epoch_for_tick(&mut self) -> Result<Option<u64>> {
+        self.check()?;
+        if let Some(ack) = self.pending_purge_ack.as_ref() {
+            if !self.port.acknowledge_native_purge(ack)? {
+                return Ok(None);
+            }
+            self.pending_purge_ack = None;
+        }
+        match self.port.native_playback_state() {
+            None => Ok(None),
+            Some(NativePlaybackState::Ready(epoch)) => {
+                current_playback_epoch(self.epoch, Some(epoch))
+            }
+            Some(NativePlaybackState::Purge(request)) => {
+                ensure!(
+                    self.epoch == Some(request.from_epoch())
+                        || (self.epoch.is_none()
+                            && request.from_epoch() == 0
+                            && self.tx_progress.accepted == 0),
+                    "native playback purge epoch mismatch"
+                );
+                self.check()?;
+                let evidence =
+                    native_operation("tx_purge", self.call.purge_tx(self.tx_progress.generation))?;
+                media_operation(
+                    "tx_progress_purge",
+                    self.tx_progress.purged(
+                        evidence.generation,
+                        evidence.previous_consumed,
+                        evidence.discarded,
+                    ),
+                )?;
+                // The old native receipt is not evidence of successful
+                // drain after this cut. Drop only after physical purge.
+                drop(self.pending_consumption.take());
+                self.epoch = Some(request.to_epoch());
+                if self.purge_measurements.len() < MAX_PURGE_MEASUREMENTS {
+                    self.purge_measurements.push((
+                        request.requested_at().elapsed().as_millis(),
+                        evidence.previous_consumed,
+                        evidence.discarded,
+                        evidence.generation,
+                    ));
+                } else {
+                    self.purge_measurements_omitted =
+                        self.purge_measurements_omitted.saturating_add(1);
+                }
+                self.check()?;
+                if !self.port.acknowledge_native_purge(&request)? {
+                    self.pending_purge_ack = Some(request);
+                }
+                // The next tick sees the exact acknowledged epoch and
+                // existing bridge discards its old FIR/split frame.
+                Ok(None)
+            }
+        }
+    }
+
     fn pause_if_full(&mut self, epoch: u64) -> Result<bool> {
         if self.tx_progress.has_capacity(Instant::now())? {
             return Ok(false);
@@ -317,26 +414,30 @@ impl TgCallsEngine {
         Ok(true)
     }
 
-    fn tick_tracked(&mut self, epoch: u64, consumed: u64) -> Result<()> {
+    fn tick_tracked(&mut self, epoch: u64, progress: NativeTxProgress) -> Result<()> {
         self.check()?;
         if self
             .pending_consumption
             .as_ref()
-            .is_some_and(|(seq, _)| consumed >= seq.get())
+            .is_some_and(|(receipt, _)| progress.has_consumed(*receipt))
         {
             self.check()?;
-            if current_playback_epoch(Some(epoch), self.port.playback_epoch())?.is_none() {
-                self.tx_progress.has_capacity(Instant::now())?;
-                return Ok(()); // no authority to consume the fence on contention
-            }
-            let (_, receipt) = self
+            let (native_receipt, receipt) = self
                 .pending_consumption
                 .take()
                 .ok_or_else(|| anyhow::Error::msg("native playback fence absent"))?;
-            ensure!(
-                self.port.confirm_consumed(receipt, consumed),
-                "native playback fence retired or lost"
-            );
+            match self.port.try_confirm_consumed(receipt, progress.sequence()) {
+                PlaybackConfirmation::Confirmed => {}
+                PlaybackConfirmation::RetiredByPurge => return Ok(()),
+                PlaybackConfirmation::Pending(receipt) => {
+                    self.pending_consumption = Some((native_receipt, receipt));
+                    self.tx_progress.has_capacity(Instant::now())?;
+                    return Ok(());
+                }
+                PlaybackConfirmation::Invalid => {
+                    anyhow::bail!("native playback fence retired or lost")
+                }
+            }
         }
         if self.pause_if_full(epoch)? {
             return Ok(());
@@ -359,7 +460,9 @@ impl TgCallsEngine {
         }
         // The frame's RAII guard records loss if submission fails. Mark it
         // only after this exact native call accepts the physical 10 ms slot.
-        let pushed = self.call.push_pcm_tracked(&frame.samples);
+        let pushed = self
+            .call
+            .push_pcm_tagged(self.tx_progress.generation, &frame.samples);
         if matches!(pushed, Err(tgcalls_native::Error::Full)) {
             ::zeroclaw_log::record!(
                 WARN,
@@ -374,17 +477,18 @@ impl TgCallsEngine {
                 "Telegram native playback queue full"
             );
         }
-        let native_sequence = native_operation("push_pcm_tracked", pushed)?;
+        let native_receipt = native_operation("push_pcm_tagged", pushed)?;
         let sequence = media_operation(
             "tx_progress_accept",
-            self.tx_progress.accept(native_sequence),
+            self.tx_progress
+                .accept(native_receipt.generation(), native_receipt.sequence()),
         )?;
         if let Some(receipt) = frame.mark_enqueued(sequence) {
             ensure!(
                 self.pending_consumption.is_none(),
                 "overlapping native playback fences"
             );
-            self.pending_consumption = Some((sequence, receipt));
+            self.pending_consumption = Some((native_receipt, receipt));
         }
         Ok(())
     }
@@ -482,9 +586,15 @@ impl VoiceEngine for TgCallsEngine {
             }
         }
         self.check()?;
-        let epoch = current_playback_epoch(self.epoch, self.port.playback_epoch())?;
-        let consumed = native_operation("tx_consumed_sequence", self.call.tx_consumed_sequence())?;
-        media_operation("tx_progress_observe", self.tx_progress.observe(consumed))?;
+        let epoch = self.playback_epoch_for_tick()?;
+        // Purge ran above. Observe the independently paced physical queue
+        // even on a tick without provider audio or a ready broker epoch.
+        let progress = native_operation("tx_progress", self.call.tx_progress())?;
+        media_operation(
+            "tx_progress_observe",
+            self.tx_progress
+                .observe(progress.generation(), progress.sequence()),
+        )?;
         let Some(epoch) = epoch else {
             // Unknown broker state cannot authorize a continuity-preserving pause.
             self.tx_progress.has_capacity(Instant::now())?;
@@ -493,7 +603,7 @@ impl VoiceEngine for TgCallsEngine {
         };
         self.epoch = Some(epoch);
         if self.port.is_tracked() {
-            return self.tick_tracked(epoch, consumed);
+            return self.tick_tracked(epoch, progress);
         }
         if self.pause_if_full(epoch)? {
             return Ok(());
@@ -510,11 +620,15 @@ impl VoiceEngine for TgCallsEngine {
             self.check()?;
             return Ok(());
         };
-        let native_sequence =
-            native_operation("push_pcm_tracked", self.call.push_pcm_tracked(&frame))?;
+        let receipt = native_operation(
+            "push_pcm_tagged",
+            self.call
+                .push_pcm_tagged(self.tx_progress.generation, &frame),
+        )?;
         media_operation(
             "tx_progress_accept",
-            self.tx_progress.accept(native_sequence),
+            self.tx_progress
+                .accept(receipt.generation(), receipt.sequence()),
         )?;
         Ok(())
     }
@@ -527,11 +641,36 @@ impl VoiceEngine for TgCallsEngine {
         }
         self.stopped = true;
         drop(self.pending_consumption.take());
+        self.pending_purge_ack = None;
         self.port.close();
         // The wrapper clears queues and waits for native completion; it
         // documents that Drop may still wait and cannot guarantee a hard
         // wall-clock stop. The host reports uncertainty, never reuses call.
-        native_operation("stop_call", self.call.stop(Duration::from_secs(2)))
+        let stopped = native_operation("stop_call", self.call.stop(Duration::from_secs(2)));
+        if !self.purge_measurements.is_empty() {
+            let purges = self
+                .purge_measurements
+                .iter()
+                .map(|(latency, consumed, discarded, generation)| {
+                    serde_json::json!({
+                        "interrupt_to_native_purge_ms": latency,
+                        "previous_consumed_frames": consumed,
+                        "discarded_frames": discarded,
+                        "native_tx_generation": generation
+                    })
+                })
+                .collect::<Vec<_>>();
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(serde_json::json!({
+                        "purges": purges,
+                        "omitted": self.purge_measurements_omitted
+                    })),
+                "Telegram native playback purge measurements"
+            );
+        }
+        stopped
     }
 }
 impl Drop for TgCallsEngine {
@@ -800,7 +939,7 @@ mod tests {
         let now = Instant::now();
         for sequence in 1..=NATIVE_TX_CAPACITY {
             assert!(progress.has_capacity(now).unwrap());
-            progress.accept(sequence).unwrap();
+            progress.accept(1, sequence).unwrap();
         }
         assert!(!progress.has_capacity(now).unwrap());
         assert!(
@@ -808,25 +947,51 @@ mod tests {
                 .has_capacity(now + NATIVE_TX_STALL - Duration::from_millis(1))
                 .unwrap()
         );
-        progress.observe(1).unwrap();
+        progress.observe(1, 1).unwrap();
         assert!(progress.has_capacity(now + NATIVE_TX_STALL).unwrap());
-        progress.accept(NATIVE_TX_CAPACITY + 1).unwrap();
+        progress.accept(1, NATIVE_TX_CAPACITY + 1).unwrap();
         let full = now + NATIVE_TX_STALL;
         assert!(!progress.has_capacity(full).unwrap());
         assert!(progress.has_capacity(full + NATIVE_TX_STALL).is_err());
+        progress.purged(2, 1, NATIVE_TX_CAPACITY).unwrap();
+        assert!(progress.has_capacity(full + NATIVE_TX_STALL).unwrap());
     }
 
     #[test]
     fn native_tx_progress_requires_contiguous_acceptance_and_bounded_consumption() {
         let mut progress = TxProgress::default();
-        assert!(progress.observe(1).is_err());
-        assert_eq!(progress.accept(1).unwrap().get(), 1);
-        assert!(progress.accept(3).is_err());
-        assert!(progress.observe(0).is_ok());
-        assert_eq!(progress.accept(2).unwrap().get(), 2);
-        progress.observe(2).unwrap();
-        assert!(progress.observe(1).is_err());
-        assert!(progress.observe(3).is_err());
+        assert!(progress.observe(1, 1).is_err());
+        assert_eq!(progress.accept(1, 1).unwrap().get(), 1);
+        assert!(progress.accept(1, 3).is_err());
+        assert!(progress.observe(1, 0).is_ok());
+        assert_eq!(progress.accept(1, 2).unwrap().get(), 2);
+        progress.observe(1, 2).unwrap();
+        assert!(progress.observe(1, 1).is_err());
+        assert!(progress.observe(1, 3).is_err());
+    }
+
+    #[test]
+    fn native_tx_purge_validates_old_consumption_and_discard_before_reset() {
+        let mut progress = TxProgress::default();
+        progress.accept(1, 1).unwrap();
+        progress.accept(1, 2).unwrap();
+        progress.observe(1, 1).unwrap();
+        assert!(progress.purged(2, 0, 2).is_err());
+        assert!(progress.purged(2, 2, 1).is_err());
+        assert!(progress.purged(3, 1, 1).is_err());
+        assert_eq!(
+            (progress.generation, progress.accepted, progress.consumed),
+            (1, 2, 1)
+        );
+        progress.purged(2, 1, 1).unwrap();
+        assert_eq!(
+            (progress.generation, progress.accepted, progress.consumed),
+            (2, 0, 0)
+        );
+        assert!(progress.accept(1, 1).is_err());
+        assert!(progress.observe(1, 2).is_err());
+        progress.accept(2, 1).unwrap();
+        progress.observe(2, 1).unwrap();
     }
 
     #[test]

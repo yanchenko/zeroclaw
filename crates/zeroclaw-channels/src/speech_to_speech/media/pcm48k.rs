@@ -2,7 +2,7 @@
 //! tgcalls) and one already-admitted provider media endpoint. No transport
 //! authentication, native dependency or second call owner.
 
-use super::{MediaEndpoint, PlaybackMarker, PlaybackOffer};
+use super::{MarkerConfirmation, MediaEndpoint, PlaybackMarker, PlaybackOffer, PurgeRequest};
 use std::{num::NonZeroU64, sync::Arc, time::Instant};
 
 // Q15 Blackman-windowed sinc at 48 kHz, cutoffs 6.8 kHz / 10.4 kHz.
@@ -82,6 +82,34 @@ impl Playback48k {
     }
 }
 
+/// Native owner control for one exact broker playback epoch. Pending
+/// physical purge is distinct from ordinary loss or queue contention.
+pub enum NativePlaybackState {
+    Ready(u64),
+    Purge(NativePurge),
+}
+
+/// Opaque request bound to this exact bridge. A receipt from another
+/// call/bridge cannot acknowledge it even when its epoch numbers match.
+pub struct NativePurge {
+    request: PurgeRequest,
+    origin: Arc<()>,
+}
+
+impl NativePurge {
+    pub fn from_epoch(&self) -> u64 {
+        self.request.from_epoch
+    }
+
+    pub fn to_epoch(&self) -> u64 {
+        self.request.to_epoch
+    }
+
+    pub fn requested_at(&self) -> Instant {
+        self.request.requested_at
+    }
+}
+
 /// An exact current transport frame and an optional move-only consumption
 /// fence. The sole native call owner must associate the fence with its
 /// successful native enqueue sequence, then wait for actual consumption.
@@ -124,6 +152,15 @@ pub struct PlaybackConsumption {
     origin: Arc<()>,
     revision: u64,
     sequence: Option<NonZeroU64>,
+}
+
+/// One native confirmation attempt. Contention preserves the same move-only
+/// receipt; an exact pending physical purge retires it, never consumes it.
+pub enum PlaybackConfirmation {
+    Confirmed,
+    RetiredByPurge,
+    Pending(PlaybackConsumption),
+    Invalid,
 }
 
 /// Transfer exactly one admitted endpoint into the transport's sole owner.
@@ -218,8 +255,9 @@ impl Pcm48kBridge {
             revision: self.render_revision,
             provider_audio,
             marker,
-            offer: (provider_audio && self.endpoint.is_tracked())
-                .then(|| self.endpoint.playback_offer()),
+            offer: epoch
+                .filter(|_| provider_audio && self.endpoint.is_tracked())
+                .map(|epoch| self.endpoint.playback_offer(epoch)),
         }
     }
 
@@ -304,6 +342,35 @@ impl Pcm48kBridge {
 
     pub fn playback_epoch(&self) -> Option<u64> {
         self.endpoint.playback_epoch()
+    }
+
+    /// Read the exact pending purge before a native owner renders/pushes.
+    /// None denotes unavailable or closed, never permission to send.
+    pub fn native_playback_state(&self) -> Option<NativePlaybackState> {
+        let (epoch, pending) = self.endpoint.native_playback_state()?;
+        Some(match pending {
+            Some(request) => NativePlaybackState::Purge(NativePurge {
+                request,
+                origin: self.origin.clone(),
+            }),
+            None => NativePlaybackState::Ready(epoch),
+        })
+    }
+
+    /// Called only after the sole native owner confirms physical FIFO purge.
+    /// False means lock contention: retry only this acknowledgement, not the
+    /// native purge. A stale request is an error, not a successful drain.
+    pub fn acknowledge_native_purge(&mut self, purge: &NativePurge) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            Arc::ptr_eq(&self.origin, &purge.origin),
+            "foreign native playback purge"
+        );
+        // The physical owner has already discarded its old native fence.
+        // Retire the bridge's split half before publishing purge ACK.
+        if self.rendered_epoch == Some(purge.from_epoch()) {
+            self.reset_playback();
+        }
+        self.endpoint.acknowledge_native_purge(purge.request)
     }
 
     /// A contiguous slot withheld while the physical FIFO is full.
@@ -442,15 +509,37 @@ impl Pcm48kBridge {
     /// enqueue sequence consumed, with no intervening loss/flush. Not proof
     /// of remote hearing. A stale or cross-call fence fails and is dropped.
     pub fn confirm_consumed(&self, receipt: PlaybackConsumption, consumed_through: u64) -> bool {
-        self.endpoint.is_tracked()
-            && receipt
+        matches!(
+            self.try_confirm_consumed(receipt, consumed_through),
+            PlaybackConfirmation::Confirmed
+        )
+    }
+
+    pub fn try_confirm_consumed(
+        &self,
+        receipt: PlaybackConsumption,
+        consumed_through: u64,
+    ) -> PlaybackConfirmation {
+        if !self.endpoint.is_tracked()
+            || !receipt
                 .sequence
                 .is_some_and(|seq| consumed_through >= seq.get())
-            && Arc::ptr_eq(&self.origin, &receipt.origin)
-            && self.render_revision == receipt.revision
-            && self
-                .endpoint
-                .confirm_playback(receipt.epoch, receipt.marker)
+            || !Arc::ptr_eq(&self.origin, &receipt.origin)
+            || self.render_revision != receipt.revision
+        {
+            return PlaybackConfirmation::Invalid;
+        }
+        match self
+            .endpoint
+            .confirm_playback(receipt.epoch, receipt.marker)
+        {
+            MarkerConfirmation::Confirmed => PlaybackConfirmation::Confirmed,
+            MarkerConfirmation::RetiredByPurge => PlaybackConfirmation::RetiredByPurge,
+            MarkerConfirmation::Invalid => PlaybackConfirmation::Invalid,
+            MarkerConfirmation::Pending(marker) => {
+                PlaybackConfirmation::Pending(PlaybackConsumption { marker, ..receipt })
+            }
+        }
     }
 }
 
@@ -522,6 +611,55 @@ mod tests {
             let frame = bridge.playback_local(next);
             assert!(bridge.take_current_provider_audio(frame).is_none());
         }
+    }
+
+    #[test]
+    fn native_explicit_purge_retires_old_split_and_rejects_stale_ack() {
+        use crate::speech_to_speech::media::{PlaybackMode, admitted_native_call_media};
+
+        let owner = CancellationToken::new();
+        let (endpoint, driver) =
+            admitted_native_call_media("fixture", &owner, PlaybackMode::Legacy, Arc::new(()), 1)
+                .unwrap();
+        let mut native_bridge = Pcm48kBridge::new(endpoint);
+        driver.output(&[1000; 480]).unwrap();
+        let first = native_bridge.playback_local(1);
+        assert!(native_bridge.take_current_provider_audio(first).is_some());
+        native_bridge.pause_native_playback(2, 0);
+        driver.interrupt_from_provider().unwrap();
+        let Some(NativePlaybackState::Purge(request)) = native_bridge.native_playback_state()
+        else {
+            panic!("native cut absent");
+        };
+        assert_eq!((request.from_epoch(), request.to_epoch()), (0, 1));
+        let second = native_bridge.playback_local(3);
+        assert!(native_bridge.take_current_provider_audio(second).is_none());
+        driver.output(&[-2000; 480]).unwrap();
+        assert!(native_bridge.acknowledge_native_purge(&request).unwrap());
+        let actual = native_bridge.playback_local(4);
+        let actual = native_bridge.take_current_provider_audio(actual).unwrap();
+        let (mut reference, reference_driver, _) = bridge();
+        reference_driver.output(&[-2000; 480]).unwrap();
+        let expected = reference.playback_local(1);
+        assert_eq!(
+            actual,
+            reference.take_current_provider_audio(expected).unwrap()
+        );
+
+        driver.interrupt_from_provider().unwrap();
+        let Some(NativePlaybackState::Purge(new_request)) = native_bridge.native_playback_state()
+        else {
+            panic!("second native cut absent");
+        };
+        assert_eq!((new_request.from_epoch(), new_request.to_epoch()), (1, 2));
+        assert!(native_bridge.acknowledge_native_purge(&request).is_err());
+        // Existing loss/close paths cannot be relabeled as a recovery.
+        driver.interrupt();
+        assert!(
+            native_bridge
+                .acknowledge_native_purge(&new_request)
+                .is_err()
+        );
     }
 
     #[test]
@@ -829,6 +967,119 @@ mod consumption_tests {
         ));
         assert!(bridge.confirm_consumed(fence, 4));
         assert_eq!(receipt.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn tracked_native_cut_retires_exact_old_marker_and_preserves_next_response() {
+        use crate::speech_to_speech::media::{PlaybackMode, admitted_native_call_media};
+        use tokio::sync::oneshot;
+
+        for confirm_before_cut in [false, true] {
+            let owner = CancellationToken::new();
+            let (endpoint, driver) = admitted_native_call_media(
+                "fixture",
+                &owner,
+                PlaybackMode::Tracked,
+                Arc::new(()),
+                1,
+            )
+            .unwrap();
+            let mut bridge = Pcm48kBridge::new(endpoint);
+            let (consumed, mut old) = oneshot::channel();
+            driver.finish_turn_tracked(consumed).unwrap();
+            assert!(tick(&mut bridge, 1).is_none());
+            let mut fence = tick(&mut bridge, 2);
+            if confirm_before_cut {
+                assert!(matches!(
+                    bridge.try_confirm_consumed(fence.take().unwrap(), 2),
+                    PlaybackConfirmation::Confirmed
+                ));
+                assert_eq!(old.try_recv(), Ok(()));
+            }
+            let (purged, mut cut) = oneshot::channel();
+            driver.interrupt_tracked(purged).unwrap();
+            if !confirm_before_cut {
+                // The provider may own the queue lock on the native tick.
+                let lock = bridge.endpoint.playback.queue.lock().unwrap();
+                let PlaybackConfirmation::Pending(receipt) =
+                    bridge.try_confirm_consumed(fence.take().unwrap(), 2)
+                else {
+                    panic!("receipt must survive contention");
+                };
+                drop(lock);
+                assert!(matches!(
+                    bridge.try_confirm_consumed(receipt, 2),
+                    PlaybackConfirmation::RetiredByPurge
+                ));
+                assert!(matches!(
+                    old.try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed)
+                ));
+            }
+            let Some(NativePlaybackState::Purge(request)) = bridge.native_playback_state() else {
+                panic!("exact physical purge not requested");
+            };
+            assert!(matches!(
+                cut.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            // Fixture physical owner: real native ACK is tested by the ABI4
+            // wrapper; this bridge test does not prove hardware consumption.
+            assert!(bridge.acknowledge_native_purge(&request).unwrap());
+            assert_eq!(cut.try_recv(), Ok(()));
+            let (consumed, mut new) = oneshot::channel();
+            driver.finish_turn_tracked(consumed).unwrap();
+            assert!(tick(&mut bridge, 3).is_none());
+            let fence = tick(&mut bridge, 4).unwrap();
+            assert!(bridge.confirm_consumed(fence, 4));
+            assert_eq!(new.try_recv(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn tracked_native_cut_distinguishes_current_loss_from_late_old_offer() {
+        use crate::speech_to_speech::media::{PlaybackMode, admitted_native_call_media};
+        use tokio::sync::oneshot;
+
+        for cut_before_drop in [false, true] {
+            let owner = CancellationToken::new();
+            let (endpoint, driver) = admitted_native_call_media(
+                "fixture",
+                &owner,
+                PlaybackMode::Tracked,
+                Arc::new(()),
+                1,
+            )
+            .unwrap();
+            let mut bridge = Pcm48kBridge::new(endpoint);
+            driver.output(&[1; 480]).unwrap();
+            let first = bridge.playback_local(1);
+            let offer = bridge.take_current_tracked(first).unwrap();
+            let (purged, mut cut) = oneshot::channel();
+            if cut_before_drop {
+                // Actual old frame was selected just before the provider
+                // cut, then skipped before native enqueue. It cannot poison
+                // the new response, but this is not proof of consumption.
+                driver.interrupt_tracked(purged).unwrap();
+                drop(offer);
+                let Some(NativePlaybackState::Purge(request)) = bridge.native_playback_state()
+                else {
+                    panic!("exact purge absent");
+                };
+                assert!(bridge.acknowledge_native_purge(&request).unwrap());
+                assert_eq!(cut.try_recv(), Ok(()));
+                let (consumed, mut receipt) = oneshot::channel();
+                driver.finish_turn_tracked(consumed).unwrap();
+                assert!(tick(&mut bridge, 2).is_none());
+                let marker = tick(&mut bridge, 3).unwrap();
+                assert!(bridge.confirm_consumed(marker, 3));
+                assert_eq!(receipt.try_recv(), Ok(()));
+            } else {
+                // A genuine loss before the cut must fail closed.
+                drop(offer);
+                assert!(driver.interrupt_tracked(purged).is_err());
+            }
+        }
     }
 
     #[test]

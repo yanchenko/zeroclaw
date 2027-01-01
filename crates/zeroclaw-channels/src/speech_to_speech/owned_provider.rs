@@ -16,6 +16,10 @@ pub enum OwnedVoiceEvent {
     },
     Audio(Vec<i16>),
     Interrupted,
+    /// Explicit tracked response cancellation; ACK is physical purge, not drain.
+    TrackedInterrupted {
+        purged: oneshot::Sender<()>,
+    },
     TurnComplete,
     /// Exact tracked transport consumption; never provider completion alone.
     TurnCompleteTracked {

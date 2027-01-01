@@ -211,6 +211,7 @@ enum GrokEvent {
         prompt: String,
     },
     ResponseDone(String),
+    Interrupted(String),
     EndSession {
         call_id: String,
     },
@@ -387,6 +388,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
                     .collect(),
             )),
             Event::Transcript(s) => Some(GrokEvent::Transcript(s)),
+            Event::Interrupted(id) => Some(GrokEvent::Interrupted(id)),
             Event::Consult {
                 response_id,
                 call_id,
@@ -513,14 +515,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
                         return Ok(());
                     }
                 }
-                Work::Command(Some(Command::Drain(response, deadline, mut reply))) => {
+                Work::Command(Some(Command::Playback(response, report, deadline, mut reply))) => {
                     if reply.is_closed() || Instant::now() >= deadline {
                         return Err(GrokFault::Timeout);
                     }
                     let verdict = tokio::select! {
                         biased;
                         _ = reply.closed() => Err(GrokFault::Closed),
-                        r = self.playback_drained(&response, deadline) => r,
+                        r = self.settle_playback(&response, report, deadline) => r,
                     };
                     reply.send(verdict).map_err(|_| GrokFault::Closed)?;
                     verdict?;
@@ -576,11 +578,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
         self.continue_if_ready(deadline).await
     }
 
-    async fn playback_drained(&mut self, response_id: &str, deadline: Instant) -> Result<()> {
-        self.protocol
-            .playback_drained(self.generation, response_id)
-            .map_err(protocol_fault)?;
-        self.continue_if_ready(deadline).await
+    async fn settle_playback(
+        &mut self,
+        response_id: &str,
+        report: PlaybackReport,
+        deadline: Instant,
+    ) -> Result<PlaybackVerdict> {
+        match report {
+            PlaybackReport::Drained => {
+                if !self
+                    .protocol
+                    .playback_drained(self.generation, response_id)
+                    .map_err(protocol_fault)?
+                {
+                    return Ok(PlaybackVerdict::SupersededByInterruption);
+                }
+                self.continue_if_ready(deadline).await?;
+            }
+            PlaybackReport::Purged => self
+                .protocol
+                .playback_purged(self.generation, response_id)
+                .map_err(protocol_fault)?,
+        }
+        Ok(PlaybackVerdict::Applied)
     }
 
     async fn continue_if_ready(&mut self, deadline: Instant) -> Result<()> {
@@ -612,6 +632,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaybackReport {
+    Drained,
+    Purged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaybackVerdict {
+    Applied,
+    SupersededByInterruption,
+}
+
 enum Command {
     Capture(
         Arc<CapturePacket>,
@@ -625,7 +657,12 @@ enum Command {
         CancellationToken,
         oneshot::Sender<Result<()>>,
     ),
-    Drain(String, Instant, oneshot::Sender<Result<()>>),
+    Playback(
+        String,
+        PlaybackReport,
+        Instant,
+        oneshot::Sender<Result<PlaybackVerdict>>,
+    ),
 }
 
 // Cloneable submission half; the sole socket actor still serializes writes.
@@ -722,7 +759,12 @@ impl GrokControl {
         }
         r
     }
-    async fn playback_drained(&self, response: String, deadline: Instant) -> Result<()> {
+    async fn settle_playback(
+        &self,
+        response: String,
+        report: PlaybackReport,
+        deadline: Instant,
+    ) -> Result<PlaybackVerdict> {
         if response.is_empty() || response.len() > 512 {
             return Err(GrokFault::Limit);
         }
@@ -731,7 +773,7 @@ impl GrokControl {
         }
         let (tx, rx) = oneshot::channel();
         self.commands
-            .try_send(Command::Drain(response, deadline, tx))
+            .try_send(Command::Playback(response, report, deadline, tx))
             .map_err(|_| GrokFault::Busy)?;
         let wait = self.stop.clone().drop_guard();
         let r = timeout_at(deadline, rx)
@@ -773,8 +815,15 @@ impl GrokHandle {
             .complete(call, result, deadline, cancellation)
             .await
     }
-    async fn playback_drained(&self, response: String, deadline: Instant) -> Result<()> {
-        self.control.playback_drained(response, deadline).await
+    #[cfg(test)]
+    async fn playback_drained(
+        &self,
+        response: String,
+        deadline: Instant,
+    ) -> Result<PlaybackVerdict> {
+        self.control
+            .settle_playback(response, PlaybackReport::Drained, deadline)
+            .await
     }
     fn close(&self) {
         self.control.stop.cancel();
@@ -1251,6 +1300,129 @@ mod tests {
         .await
         .unwrap();
         (client.unwrap(), server)
+    }
+
+    #[tokio::test]
+    async fn grok_wire_vad_during_tracked_drain_retires_marker_without_continuation() {
+        use crate::speech_to_speech::owned_provider::OwnedVoiceEvent;
+
+        let (client, mut peer) = ready_pair(4096).await;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut session = client.into_owned(deadline.into_std()).unwrap();
+        let send = |value: Value| Message::text(value.to_string());
+        assert!(matches!(
+            session.events.recv().await,
+            Some(OwnedVoiceEvent::Ready)
+        ));
+        peer.send(send(
+            json!({"type":"response.created","event_id":"r","response":{"id":"old"}}),
+        ))
+        .await
+        .unwrap();
+        peer.send(send(json!({"type":"response.done","event_id":"done-old","response":{"id":"old","status":"completed"}}))).await.unwrap();
+        let Some(OwnedVoiceEvent::TurnCompleteTracked { consumed }) =
+            timeout_at(deadline, session.events.recv()).await.unwrap()
+        else {
+            panic!("old response fence missing");
+        };
+        peer.send(send(
+            json!({"type":"input_audio_buffer.speech_started","event_id":"vad"}),
+        ))
+        .await
+        .unwrap();
+        let Some(OwnedVoiceEvent::TrackedInterrupted { purged }) =
+            timeout_at(deadline, session.events.recv()).await.unwrap()
+        else {
+            panic!("VAD hidden behind old physical drain");
+        };
+        // The native hardware may have consumed the old marker before it
+        // observed the cut. The receiver must remain alive until purge ACK.
+        consumed.send(()).unwrap();
+        purged.send(()).unwrap();
+        // A real capture command is a wire barrier; no response.create
+        // preceding it should be emitted by the retired response.
+        let (write, wire) = timeout_at(deadline, async {
+            tokio::join!(
+                session.control.send_pcm([0; 320], deadline.into_std()),
+                peer.next()
+            )
+        })
+        .await
+        .unwrap();
+        write.unwrap();
+        let message: Value =
+            serde_json::from_str(wire.unwrap().unwrap().as_text().unwrap()).unwrap();
+        assert_eq!(message["type"], "input_audio_buffer.append");
+    }
+
+    #[tokio::test]
+    async fn grok_wire_native_broker_cut_retires_old_fence_without_drain() {
+        use crate::speech_to_speech::{
+            SpeechToSpeechChannel,
+            media::{
+                PlaybackMode, admitted_native_call_media,
+                pcm48k::{NativePlaybackState, Pcm48kBridge, PlaybackConfirmation},
+            },
+        };
+        use std::num::NonZeroU64;
+        use zeroclaw_api::channel::Channel;
+
+        timeout_at(Instant::now() + Duration::from_secs(5), async {
+            let owner = CancellationToken::new();
+            let route = Arc::new(());
+            let (endpoint, media) = admitted_native_call_media("desk", &owner, PlaybackMode::Tracked, route.clone(), 1).unwrap();
+            let mut bridge = Pcm48kBridge::new(endpoint);
+            let broker = Arc::new(SpeechToSpeechChannel::new_native_owned("desk".into(), "owner".into(), route).unwrap());
+            let (tx, _rx) = mpsc::channel(1);
+            let listener = {
+                let broker = broker.clone();
+                tokio::spawn(async move { broker.listen(tx).await })
+            };
+            while !broker.registered_media_ready() { tokio::task::yield_now().await; }
+            let (client, server) = tokio::io::duplex(32 * 1024);
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let driver = {
+                let broker = broker.clone();
+                let future = async move { registered_grok_loopback(&broker, media, client, deadline.into_std()).await };
+                ::zeroclaw_spawn::spawn!(future)
+            };
+            let (_, mut peer) = ServerBuilder::new().accept(server).await.unwrap();
+            let send = |value: Value| Message::text(value.to_string());
+            peer.send(send(json!({"type":"session.created","event_id":"s","session":{"id":"s"}}))).await.unwrap();
+            peer.send(send(json!({"type":"conversation.created","event_id":"c","conversation":{"id":"c"}}))).await.unwrap();
+            let update:Value = serde_json::from_str(peer.next().await.unwrap().unwrap().as_text().unwrap()).unwrap();
+            let mut session = update["session"].clone();
+            session["id"] = json!("s");
+            peer.send(send(json!({"type":"session.updated","event_id":"ready","session":session}))).await.unwrap();
+            peer.send(send(json!({"type":"response.created","event_id":"r","response":{"id":"old"}}))).await.unwrap();
+            peer.send(send(json!({"type":"response.done","event_id":"d","response":{"id":"old","status":"completed"}}))).await.unwrap();
+            let mut tick = 0u64;
+            let fence = loop {
+                tick += 1;
+                let frame = bridge.playback_local(tick);
+                if let Some(offer) = bridge.take_current_tracked(frame)
+                    && let Some(fence) = offer.mark_enqueued(NonZeroU64::new(tick).unwrap()) {
+                    break fence;
+                }
+                tokio::task::yield_now().await;
+            };
+            peer.send(send(json!({"type":"input_audio_buffer.speech_started","event_id":"vad"}))).await.unwrap();
+            let request = loop {
+                if let Some(NativePlaybackState::Purge(request)) = bridge.native_playback_state() { break request; }
+                tokio::task::yield_now().await;
+            };
+            // Exact local native-confirmation race: same receipt is retired,
+            // not consumed. Hardware purge itself is tested by ABI4 wrapper.
+            assert!(matches!(bridge.try_confirm_consumed(fence, tick), PlaybackConfirmation::RetiredByPurge));
+            assert!(bridge.acknowledge_native_purge(&request).unwrap());
+            assert_eq!(bridge.playback_epoch(), Some(1));
+            assert!(!bridge.is_closed());
+            assert!(!driver.is_finished());
+            owner.cancel();
+            driver.await.unwrap().unwrap();
+            listener.abort();
+            let _ = listener.await;
+        }).await.unwrap();
     }
 
     #[tokio::test]
