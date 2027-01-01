@@ -2,6 +2,7 @@ pub mod anthropic_token;
 pub mod dpop;
 pub mod email_oauth2;
 pub mod gemini_oauth;
+pub mod gpt_subscription_voice;
 pub mod oauth_common;
 pub mod openai_oauth;
 pub mod profiles;
@@ -26,6 +27,95 @@ const ANTHROPIC_PROVIDER: &str = "anthropic";
 const GEMINI_PROVIDER: &str = "gemini";
 const XAI_PROVIDER: &str = "xai";
 const DEFAULT_PROFILE_NAME: &str = "default";
+/// Nonsecret identity of the selected local Codex account. It is stable
+/// across replacement access tokens for the same account.
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ExactCodexAccount {
+    pub profile_id: String,
+    pub account_digest: [u8; 32],
+}
+
+pub(crate) fn is_codex_auxiliary(config: &Config, reference: &str) -> bool {
+    let Some((family, _)) = reference.split_once('.') else {
+        return false;
+    };
+    config
+        .providers
+        .models
+        .find_exact_auxiliary_model(reference)
+        .is_some_and(|entry| {
+            let kind = entry
+                .kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+                .unwrap_or(family);
+            matches!(kind, "openai-codex" | "openai_codex" | "codex")
+                || (family == "openai" && kind == family && entry.requires_openai_auth)
+        })
+}
+
+/// Resolve only model routes whose credentials are explicit and stable for
+/// protected background requests. Codex uses the same local account proof
+/// as native voice and never refreshes or falls back to another credential.
+pub async fn exact_auxiliary_account(
+    config: &Config,
+    reference: &str,
+) -> Result<(Option<ExactCodexAccount>, bool)> {
+    let entry = config
+        .providers
+        .models
+        .find_exact_auxiliary_model(reference)
+        .ok_or_else(|| anyhow::Error::msg("Exact Summary Provider unavailable"))?;
+    let (family, alias) = reference
+        .split_once('.')
+        .ok_or_else(|| anyhow::Error::msg("Exact Summary Provider unavailable"))?;
+    let kind = entry
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or(family);
+    if is_codex_auxiliary(config, reference) {
+        let options = crate::provider_runtime_options_for_alias(config, family, alias);
+        anyhow::ensure!(
+            entry.extra_headers.is_empty()
+                && crate::openai_codex::resolve_responses_url(&options)
+                    .is_ok_and(|url| crate::openai_codex::is_default_responses_url(&url)),
+            "Exact Codex summary requires the official endpoint and headers"
+        );
+        let (profile_id, account, tokens) =
+            gpt_subscription_voice::verified_access(&AuthService::from_config(config), None, false)
+                .await?;
+        let ready = gpt_subscription_voice::access_fresh(&tokens);
+        return Ok((
+            Some(ExactCodexAccount {
+                profile_id,
+                account_digest: gpt_subscription_voice::account_digest(&account),
+            }),
+            ready,
+        ));
+    }
+    // These base-configuration factories are the exact direct-key routes.
+    // OAuth-managed Gemini/Qwen and arbitrary external credential resolvers
+    // need their own exact account proof before background recap is allowed.
+    let direct_key = family == kind
+        && matches!(
+            kind,
+            "openai" | "openrouter" | "deepseek" | "xai" | "custom"
+        )
+        && entry
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty());
+    let local = family == kind && matches!(kind, "ollama" | "llamacpp");
+    anyhow::ensure!(
+        direct_key || local,
+        "Summary Provider has no exact protected credential route"
+    );
+    Ok((None, true))
+}
+
 const OPENAI_REFRESH_SKEW_SECS: u64 = 90;
 const OPENAI_REFRESH_FAILURE_BACKOFF_SECS: u64 = 10;
 const OAUTH_REFRESH_MAX_ATTEMPTS: std::num::NonZeroUsize =
@@ -123,9 +213,115 @@ impl AuthService {
             .await
     }
 
+    /// Read only the explicitly selected local xAI OAuth access credential for
+    /// a voice-session mint. No refresh, migration, external secret command,
+    /// default profile, generic token or API key is consulted.
+    pub async fn get_xai_voice_oauth_access_only(
+        &self,
+        profile: &str,
+    ) -> Result<Option<Box<TokenSet>>> {
+        if !profile.starts_with("xai:") || profile.len() <= 4 {
+            return Ok(None);
+        }
+        Ok(
+            match self
+                .get_oauth_profile_access_only(
+                    XAI_PROVIDER,
+                    Some(profile),
+                    AccessSecretPolicy::LocalOnly,
+                )
+                .await?
+            {
+                Some(OAuthAccessSnapshot::Access { tokens, .. }) => Some(tokens),
+                _ => None,
+            },
+        )
+    }
+
+    /// Shared local shape check for the fixed Grok Voice bearer credential.
+    pub fn xai_voice_bearer_valid(token: &str) -> bool {
+        !token.is_empty()
+            && token.len() <= 4096
+            && token.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    }
+
+    /// Bind the exact selected local xAI OAuth credential without refreshing it.
+    /// An xAI profile name or decoded JWT claim does not prove immutable
+    /// account identity. Bind the exact access credential and require fresh
+    /// consent on replacement or rotation.
+    pub async fn xai_voice_binding(&self, profile: &str) -> Result<Option<[u8; 32]>> {
+        Ok(self
+            .xai_voice_bound_access(profile)
+            .await?
+            .map(|(_, binding)| binding))
+    }
+
+    /// Re-read once and compare the binding of the very token returned for mint.
+    pub async fn get_xai_voice_oauth_access_bound(
+        &self,
+        profile: &str,
+        expected: [u8; 32],
+    ) -> Result<Option<Box<TokenSet>>> {
+        Ok(self
+            .xai_voice_bound_access(profile)
+            .await?
+            .and_then(|(tokens, binding)| (binding == expected).then_some(tokens)))
+    }
+
+    async fn xai_voice_bound_access(
+        &self,
+        profile: &str,
+    ) -> Result<Option<(Box<TokenSet>, [u8; 32])>> {
+        use sha2::{Digest, Sha256};
+        let Some(name) = profile.strip_prefix("xai:") else {
+            return Ok(None);
+        };
+        if name.is_empty()
+            || name.len() > 128
+            || name
+                .chars()
+                .any(|c| c == ':' || c.is_whitespace() || c.is_control())
+        {
+            return Ok(None);
+        }
+        let Some(OAuthAccessSnapshot::Access { tokens, .. }) = self
+            .get_oauth_profile_access_only(
+                XAI_PROVIDER,
+                Some(profile),
+                AccessSecretPolicy::LocalOnly,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        if tokens.expires_at.is_none()
+            || tokens.is_expiring_within(Duration::from_secs(30))
+            || tokens
+                .token_type
+                .as_deref()
+                .is_some_and(|kind| !kind.eq_ignore_ascii_case("Bearer"))
+            || !tokens
+                .scope
+                .as_deref()
+                .is_some_and(|scope| scope.split_whitespace().any(|item| item == "api:access"))
+            || !Self::xai_voice_bearer_valid(&tokens.access_token)
+        {
+            return Ok(None);
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"zeroclaw:grok-voice-access/v1\0");
+        digest.update(tokens.access_token.as_bytes());
+        Ok(Some((tokens, digest.finalize().into())))
+    }
+
     /// Read-only listing of persisted profile IDs (no decrypt, no migration).
     pub async fn list_profile_ids(&self) -> Result<Vec<String>> {
         self.store.list_profile_ids().await
+    }
+
+    /// Read-only listing of persisted OAuth profile IDs.
+    pub async fn list_oauth_profile_ids(&self) -> Result<Vec<String>> {
+        self.store.list_oauth_profile_ids().await
     }
 
     pub async fn store_openai_tokens(
@@ -2426,6 +2622,103 @@ impl AuthProviderFlow for XaiFlow {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn xai_voice_bound_access_checks_same_snapshot_without_store_mutation() {
+        use super::{AuthService, TokenSet};
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let directory = tempfile::tempdir().unwrap();
+        let auth = AuthService::new(directory.path(), true);
+        let jwt = |account: &str, subject: &str, label: &str| {
+            let claim = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&serde_json::json!({
+                    "email": account, "sub": subject, "jti": label
+                }))
+                .unwrap(),
+            );
+            format!("fixture.{claim}.fixture")
+        };
+        let store = |token: String, account: Option<String>, scope: Option<String>| {
+            let tokens: TokenSet = serde_json::from_value(serde_json::json!({
+                "access_token":token, "refresh_token":"fixture-refresh",
+                "expires_at":"2099-01-01T00:00:00Z", "token_type":"Bearer", "scope":scope
+            }))
+            .unwrap();
+            let auth = auth.clone();
+            async move {
+                auth.store_xai_tokens("voice", tokens, account, true)
+                    .await
+                    .unwrap();
+            }
+        };
+        store(
+            jwt("account-a", "subject-a", "first"),
+            Some("account-a".into()),
+            Some("api:access".into()),
+        )
+        .await;
+        let binding = auth.xai_voice_binding("xai:voice").await.unwrap().unwrap();
+        let before = tokio::fs::read(auth.store.path()).await.unwrap();
+        let selected = auth
+            .get_xai_voice_oauth_access_bound("xai:voice", binding)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(selected.refresh_token.is_none());
+        assert_eq!(tokio::fs::read(auth.store.path()).await.unwrap(), before);
+        // A locally decoded unsigned JWT claim cannot prove stable ownership.
+        // Same email after rotation and a different subject under that email
+        // each require a fresh explicit grant.
+        store(
+            jwt("account-a", "subject-a", "next"),
+            Some("account-a".into()),
+            Some("api:access".into()),
+        )
+        .await;
+        assert!(
+            auth.get_xai_voice_oauth_access_bound("xai:voice", binding)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store(
+            jwt("account-a", "subject-b", "replacement"),
+            Some("account-a".into()),
+            Some("api:access".into()),
+        )
+        .await;
+        assert!(
+            auth.get_xai_voice_oauth_access_bound("xai:voice", binding)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store("opaque-fixture-one".into(), None, Some("api:access".into())).await;
+        let opaque = auth.xai_voice_binding("xai:voice").await.unwrap().unwrap();
+        store("opaque-fixture-two".into(), None, Some("api:access".into())).await;
+        assert!(
+            auth.get_xai_voice_oauth_access_bound("xai:voice", opaque)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(auth.xai_voice_binding("voice").await.unwrap().is_none());
+        assert!(
+            auth.xai_voice_binding("openai-codex:voice")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store("opaque-fixture-three".into(), None, None).await;
+        assert!(auth.xai_voice_binding("xai:voice").await.unwrap().is_none());
+        store(
+            "malformed fixture token".into(),
+            None,
+            Some("api:access".into()),
+        )
+        .await;
+        assert!(auth.xai_voice_binding("xai:voice").await.unwrap().is_none());
+    }
+
     use super::*;
     use crate::auth::profiles::{AuthProfile, AuthProfileKind};
     use axum::extract::State;

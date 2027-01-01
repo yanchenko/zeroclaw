@@ -520,6 +520,20 @@ tool-native-ssh-host-key = SSH host-key verification failed. Check the operator-
 tool-native-ssh-authentication = SSH authentication failed. Check the configured service agent and identity.
 
 tool-send-via-param-attachments = Workspace file paths to attach to an immediate send. Only accepted together with body and target; refused for routing instructions. Paths follow the same read policy as file_read. The target channel must support attachments and the recipient's peer group must enable them. At most { $max_attachments } files, { $max_attachment_bytes } bytes per file, { $max_total_attachment_bytes } bytes in total; any refused file means nothing is sent.
+tool-send-via-final-attachment-exception = Exception for this exact eligible reply: pass target and exactly one attachment without body, optionally modality text. The file is staged, not sent, and can only accompany this turn's unchanged final reply.
+tool-send-via-final-attachment-error-target = Final attachment target or peer policy unavailable.
+tool-send-via-final-attachment-error-permission = Final attachment tool permission unavailable.
+tool-send-via-final-attachment-error-no-active = No active final reply.
+tool-send-via-final-attachment-error-route = Final attachment requires an unchanged reply route.
+tool-send-via-final-attachment-error-attempt = Final attachment unavailable or already attempted.
+tool-send-via-final-attachment-error-receipt = Final attachment receipt unavailable.
+tool-send-via-final-attachment-error-size = Final attachments disabled by size policy.
+tool-send-via-final-attachment-error-load = Final attachment load failed.
+tool-send-via-final-attachment-error-changed = Final attachment authorization changed.
+tool-send-via-final-attachment-error-shape = Final attachment requires target, one path and text modality.
+tool-send-via-final-attachment-error-staged-route = Final attachment already staged; routing unchanged.
+tool-send-via-final-attachment-error-adapter = Final attachment rejected by the adapter's file constraints.
+tool-send-via-final-attachment-caption = The final reply must be a nonempty caption of at most { $limit } UTF-16 code units. No separate text or attachment will be sent.
 tool-send-via-error-attachments-not-array = `attachments` must be an array of file path strings
 tool-send-via-error-attachments-need-immediate-send = `attachments` need an immediate send: pass `body` and `target` with them; a routing instruction cannot carry files
 tool-send-via-error-channel-no-attachments = Channel '{ $channel }' cannot deliver file attachments; send without `attachments` or pick a channel that supports them
@@ -589,3 +603,14 @@ tool-send-via-param-background-body =
     Required non-empty message content to send immediately.
 
 tool-http-credential-param-description = Operator-managed credential alias bound to this HTTPS origin. Supports Bearer tokens, X-API-Key, Authorization: Token, and HTTP Basic. Pass only the alias.
+
+tool-poll-readiness-unavailable = Native poll is blocked or readiness is unknown for this conversation; no fallback was sent.
+tool-poll-current-conversation-refused = Telegram polls must target the exact current conversation. No poll was sent.
+
+tool-channel-capabilities-description = Discover capabilities of the current Telegram conversation before choosing a channel feature. Only native poll readiness is probed here; other operations report their implementation and scope, with readiness not evaluated. This never sends a message. Implemented is not proof of permission or tool availability. Runtime-managed indicators are informational. Unknown or blocked is not permission to fall back.
+tool-channel-capabilities-unavailable = Current Telegram conversation or capability declaration is unavailable.
+tool-channel-capabilities-invalid-arguments = Channel capability discovery takes no arguments.
+tool-channel-capabilities-denied = Channel capability discovery is blocked by policy.
+tool-poll-description = Create a poll for a specific conversation. Available uses a native poll card; Unsupported uses numbered text with emoji voting when outbound sending is supported. Unknown or Blocked means no send or fallback. Channels without a recipient readiness probe keep their existing native or text route. On ACP channels advertising elicitation.form, wait for the user's choice and return a JSON result with question, answer (or answers), and channel; otherwise return a confirmation on success.
+
+tool-send-via-error-text-only-draft = The originating draft can only be finalized as text using its existing receipt.

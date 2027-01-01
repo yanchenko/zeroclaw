@@ -1,0 +1,524 @@
+//! Metadata-only owner discovery before any channel actor or consent exists.
+//! One dedicated native thread owns the setup client from login through
+//! enrollment and activation; Native itself never crosses that thread.
+use super::{
+    ExistingSessionParameters, LoginPrompt, ShutdownStatus,
+    authenticated_bootstrap::{AuthenticatedNative, authenticate_local_with_prompts},
+    identity::{
+        ChatMeta, UserMeta,
+        updates::{IdentityEvent, authorization_kind, classify},
+    },
+    native_owner::close_exact_native,
+};
+use anyhow::{Result, ensure};
+use serde::de::DeserializeOwned;
+use std::{
+    sync::mpsc as sync_mpsc,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+use tdlib_native::{
+    Request,
+    api::functions::{CreatePrivateChat, GetChat, GetMe, GetUser, SearchPublicChat},
+    native::{ClientId, Error, Native, ProjectedEvent},
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use zeroclaw_channels::telegram_account::AccountEnrollment;
+
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(super) enum PeerIdentity {
+    Numeric(u64),
+    Username(String),
+}
+impl PeerIdentity {
+    pub(super) fn parse(raw: &str) -> Result<Self> {
+        let value = zeroclaw_channels::orchestrator::normalize_telegram_identity(raw);
+        ensure!(
+            !value.is_empty()
+                && value.len() <= 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "invalid Telegram peer identity"
+        );
+        if value.bytes().all(|b| b.is_ascii_digit()) {
+            let id = value.parse::<u64>()?;
+            super::id(id)?;
+            Ok(Self::Numeric(id))
+        } else {
+            Ok(Self::Username(value))
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PeerVerificationFailed;
+impl std::fmt::Display for PeerVerificationFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Telegram peer verification failed")
+    }
+}
+impl std::error::Error for PeerVerificationFailed {}
+
+/// Move-only native-thread handoff. Discovery is not a consent grant.
+/// Dropping an unclaimed candidate cancels its exact owner.
+pub struct DiscoveredEnrollment {
+    enrollment: AccountEnrollment,
+    command: Option<sync_mpsc::SyncSender<Activation>>,
+    cancel: CancellationToken,
+    result: Option<oneshot::Receiver<Result<ShutdownStatus>>>,
+    thread: Option<JoinHandle<()>>,
+}
+type Activation = Box<dyn FnOnce(AuthenticatedNative) -> Result<ShutdownStatus> + Send>;
+pub(super) struct EnrolledWorker {
+    pub result: oneshot::Receiver<Result<ShutdownStatus>>,
+    pub thread: JoinHandle<()>,
+    pub cancel: CancellationToken,
+}
+impl DiscoveredEnrollment {
+    pub fn enrollment(&self) -> AccountEnrollment {
+        self.enrollment
+    }
+    pub fn is_current(&self) -> bool {
+        self.command.is_some() && !self.cancel.is_cancelled()
+    }
+    pub(super) fn activate(
+        mut self,
+        expected: AccountEnrollment,
+        activation: Activation,
+    ) -> Result<EnrolledWorker> {
+        ensure!(
+            expected == self.enrollment && !self.cancel.is_cancelled(),
+            "Telegram enrollment candidate stale"
+        );
+        let command = self
+            .command
+            .take()
+            .ok_or_else(|| anyhow::Error::msg("Telegram enrollment already consumed"))?;
+        command
+            .try_send(activation)
+            .map_err(|_| anyhow::Error::msg("Telegram enrollment owner unavailable"))?;
+        Ok(EnrolledWorker {
+            result: self
+                .result
+                .take()
+                .ok_or_else(|| anyhow::Error::msg("Telegram worker result absent"))?,
+            thread: self
+                .thread
+                .take()
+                .ok_or_else(|| anyhow::Error::msg("Telegram worker absent"))?,
+            cancel: self.cancel.clone(),
+        })
+    }
+}
+impl Drop for DiscoveredEnrollment {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.cancel.cancel();
+        }
+    }
+}
+
+/// Controller-only fixture for the already-verified metadata receipt. Its
+/// worker never constructs Native or invokes an activation closure.
+#[cfg(test)]
+pub(super) fn synthetic_discovered_enrollment(
+    enrollment: AccountEnrollment,
+) -> DiscoveredEnrollment {
+    let cancel = CancellationToken::new();
+    let worker_cancel = cancel.clone();
+    let (command, commands) = sync_mpsc::sync_channel::<Activation>(1);
+    let (done, result) = oneshot::channel();
+    let thread = std::thread::spawn(move || {
+        while !worker_cancel.is_cancelled() {
+            match commands.recv_timeout(Duration::from_millis(20)) {
+                Ok(_) | Err(sync_mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(sync_mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        let _ = done.send(Err(anyhow::Error::msg(
+            "synthetic enrollment fixture stopped",
+        )));
+    });
+    DiscoveredEnrollment {
+        enrollment,
+        command: Some(command),
+        cancel,
+        result: Some(result),
+        thread: Some(thread),
+    }
+}
+
+fn metadata<R: Request, P: DeserializeOwned>(
+    native: &mut Native,
+    client: ClientId,
+    request: R,
+    expected_kind: &str,
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> Result<P> {
+    ensure!(
+        !cancel.is_cancelled() && Instant::now() < deadline,
+        "Telegram discovery expired"
+    );
+    let pending = native.send(client, &request)?;
+    let result = (|| {
+        while !cancel.is_cancelled() && Instant::now() < deadline {
+            let projected = native.receive_projected(50, |event| match event {
+                ProjectedEvent::Reply(reply) if reply.matches(&pending) => {
+                    if reply.kind() != expected_kind && reply.kind() != "error" {
+                        return Err(Error::InvalidResponse);
+                    }
+                    Ok(Some(reply.project::<R::Response, P>(&pending)?))
+                }
+                ProjectedEvent::Update {
+                    client: actual,
+                    update,
+                } if actual == client && update.kind() == "updateAuthorizationState" => {
+                    if authorization_kind(&update)? != "authorizationStateReady" {
+                        return Err(Error::InvalidResponse);
+                    }
+                    Ok(None)
+                }
+                _ => Ok(None),
+            })?;
+            if let Some(value) = projected.flatten() {
+                ensure!(
+                    !cancel.is_cancelled() && Instant::now() < deadline,
+                    "Telegram discovery expired"
+                );
+                return Ok(value);
+            }
+        }
+        anyhow::bail!("Telegram discovery expired")
+    })();
+    native.retire(pending);
+    result
+}
+
+fn discover(
+    native: &mut Native,
+    client: ClientId,
+    identity: PeerIdentity,
+    generation: u64,
+    cancel: &CancellationToken,
+) -> Result<AccountEnrollment> {
+    let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+    let current: UserMeta = metadata(native, client, GetMe {}, "user", cancel, deadline)?;
+    let self_id = current.regular_id()?;
+    let (candidate, known_user): (ChatMeta, Option<UserMeta>) = match &identity {
+        PeerIdentity::Numeric(owner_id) => {
+            ensure!(
+                *owner_id != self_id,
+                "Telegram private peer must be distinct"
+            );
+            let user: UserMeta = metadata(
+                native,
+                client,
+                GetUser {
+                    user_id: super::id(*owner_id)?,
+                },
+                "user",
+                cancel,
+                deadline,
+            )?;
+            user.check(*owner_id)?;
+            // GetUser is offline for ordinary accounts. Do not force-create a
+            // chat with incomplete metadata for an unknown numeric identity.
+            let chat = metadata(
+                native,
+                client,
+                CreatePrivateChat {
+                    user_id: super::id(*owner_id)?,
+                    force: false,
+                },
+                "chat",
+                cancel,
+                deadline,
+            )?;
+            (chat, Some(user))
+        }
+        PeerIdentity::Username(username) => {
+            let chat = metadata(
+                native,
+                client,
+                SearchPublicChat {
+                    username: username.clone(),
+                },
+                "chat",
+                cancel,
+                deadline,
+            )?;
+            (chat, None)
+        }
+    };
+    let enrolled = candidate.discover_private(self_id, generation)?;
+    let owner: UserMeta = match known_user {
+        Some(user) => user,
+        None => metadata(
+            native,
+            client,
+            GetUser {
+                user_id: super::id(enrolled.owner_id)?,
+            },
+            "user",
+            cancel,
+            deadline,
+        )?,
+    };
+    owner.check(enrolled.owner_id)?;
+    if let PeerIdentity::Username(username) = &identity {
+        ensure!(
+            owner.has_active_username(username),
+            "Telegram owner username changed during setup"
+        );
+    }
+    let chat: ChatMeta = metadata(
+        native,
+        client,
+        GetChat {
+            chat_id: super::id(enrolled.owner_chat_id)?,
+        },
+        "chat",
+        cancel,
+        deadline,
+    )?;
+    chat.check(enrolled)?;
+    Ok(enrolled)
+}
+
+/// Run official local login if required, then targeted user discovery. The returned one-use candidate keeps the exact native owner
+/// thread alive (no new load on activation).
+///
+/// # Safety
+/// The caller has verified the native library and dependencies and owns the
+/// process-wide exclusive TDLib setup/active-generation lease.
+pub async unsafe fn discover_local_enrollment(
+    parameters: ExistingSessionParameters,
+    identity: &str,
+    generation: u64,
+    prompts: mpsc::Sender<LoginPrompt>,
+    cancellation: CancellationToken,
+) -> Result<DiscoveredEnrollment> {
+    let identity = PeerIdentity::parse(identity)?;
+    ensure!(generation != 0, "invalid Telegram enrollment generation");
+    let cancel = cancellation.child_token();
+    let awaiting = cancel.clone().drop_guard();
+    let worker_cancel = cancel.clone();
+    let (discovered, candidate) = oneshot::channel();
+    let (command, command_rx) = sync_mpsc::sync_channel::<Activation>(1);
+    let (done, result) = oneshot::channel();
+    let thread = std::thread::Builder::new()
+        .name("telegram-enrollment-owner".into())
+        .spawn(move || {
+            let outcome = (|| {
+                // SAFETY: the caller owns the verified native trust and exclusive lease.
+                let mut session = unsafe {
+                    authenticate_local_with_prompts(parameters, &worker_cancel, Some(prompts))
+                }?;
+                let verified = {
+                    let (native, client) = session.parts_mut();
+                    discover(native, client, identity, generation, &worker_cancel)
+                };
+                let enrolled = match verified {
+                    Ok(enrolled) => enrolled,
+                    Err(error) => {
+                        let (native, client) = session.parts_mut();
+                        if close_exact_native(native, client) != ShutdownStatus::Verified {
+                            return Err(
+                                error.context("Telegram discovery failed; close unverified")
+                            );
+                        }
+                        return Err(error.context(PeerVerificationFailed));
+                    }
+                };
+                let activation = (|| {
+                    discovered
+                        .send(enrolled)
+                        .map_err(|_| anyhow::Error::msg("Telegram enrollment caller absent"))?;
+                    let deadline = Instant::now() + Duration::from_secs(300);
+                    while !worker_cancel.is_cancelled() && Instant::now() < deadline {
+                        let (native, client) = session.parts_mut();
+                        // Process exact identity/auth updates before accepting an
+                        // activation command at a genuine idle receive boundary.
+                        let event = native.receive_projected(50, |event| match event {
+                            ProjectedEvent::Update {
+                                client: actual,
+                                update,
+                            } if actual == client => match classify(&update, enrolled)? {
+                                IdentityEvent::AuthLost
+                                | IdentityEvent::Closed
+                                | IdentityEvent::Revoke => Err(Error::InvalidResponse),
+                                _ => Ok(()),
+                            },
+                            _ => Ok(()),
+                        })?;
+                        if event.is_none() {
+                            match command_rx.try_recv() {
+                                Ok(activation) => return Ok(activation),
+                                Err(sync_mpsc::TryRecvError::Empty) => {}
+                                Err(sync_mpsc::TryRecvError::Disconnected) => break,
+                            }
+                        }
+                    }
+                    anyhow::bail!("Telegram enrollment confirmation expired or cancelled")
+                })();
+                match activation {
+                    Ok(activation) if !worker_cancel.is_cancelled() => activation(session),
+                    _ => {
+                        let (native, client) = session.parts_mut();
+                        ensure!(
+                            close_exact_native(native, client) == ShutdownStatus::Verified,
+                            "Telegram enrollment Close unknown"
+                        );
+                        anyhow::bail!("Telegram enrollment cancelled or denied")
+                    }
+                }
+            })();
+            worker_cancel.cancel();
+            let _ = done.send(outcome);
+        })?;
+    match candidate.await {
+        Ok(enrollment) => {
+            let _ = awaiting.disarm();
+            Ok(DiscoveredEnrollment {
+                enrollment,
+                command: Some(command),
+                cancel,
+                result: Some(result),
+                thread: Some(thread),
+            })
+        }
+        Err(_) => {
+            cancel.cancel();
+            let outcome = result.await;
+            let joined = tokio::task::spawn_blocking(move || thread.join()).await;
+            ensure!(
+                matches!(joined, Ok(Ok(()))),
+                "Telegram enrollment owner failed"
+            );
+            match outcome {
+                Ok(Err(error)) => Err(error),
+                _ => Err(anyhow::Error::msg("Telegram enrollment result absent")),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn private_peer_accepts_numeric_id_and_username_not_url_or_phone() {
+        assert!(
+            matches!(PeerIdentity::parse(" @owner_name ").unwrap(), PeerIdentity::Username(name) if name == "owner_name")
+        );
+        assert!(matches!(
+            PeerIdentity::parse("42").unwrap(),
+            PeerIdentity::Numeric(42)
+        ));
+        assert!(PeerIdentity::parse("https://t.me/owner").is_err());
+        assert!(PeerIdentity::parse("+4912345").is_err());
+        assert!(PeerIdentity::parse("@").is_err());
+        assert!(PeerIdentity::parse("0").is_err());
+        assert!(PeerIdentity::parse("9007199254740992").is_err());
+    }
+
+    fn fixture(
+        enrollment: AccountEnrollment,
+    ) -> (
+        DiscoveredEnrollment,
+        CancellationToken,
+        sync_mpsc::Receiver<Activation>,
+    ) {
+        let cancel = CancellationToken::new();
+        let (command, commands) = sync_mpsc::sync_channel(1);
+        let (_done, result) = oneshot::channel();
+        // No native client in this fixture. The worker handle is a real
+        // local thread token; only handoff/drop semantics are under test.
+        let thread = std::thread::spawn(|| {});
+        (
+            DiscoveredEnrollment {
+                enrollment,
+                command: Some(command),
+                cancel: cancel.clone(),
+                result: Some(result),
+                thread: Some(thread),
+            },
+            cancel,
+            commands,
+        )
+    }
+
+    #[test]
+    fn enrollment_rejects_replaced_or_cancelled_candidate_before_handoff() {
+        let exact = AccountEnrollment {
+            account_generation: 7,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+        };
+        let (candidate, cancel, commands) = fixture(exact);
+        assert!(candidate.is_current());
+        let replaced = AccountEnrollment {
+            account_generation: 8,
+            ..exact
+        };
+        assert!(
+            candidate
+                .activate(
+                    replaced,
+                    Box::new(|_| anyhow::bail!("fixture must not activate"))
+                )
+                .is_err()
+        );
+        assert!(cancel.is_cancelled());
+        assert!(commands.try_recv().is_err());
+
+        let (candidate, cancel, commands) = fixture(exact);
+        cancel.cancel();
+        assert!(!candidate.is_current());
+        assert!(
+            candidate
+                .activate(
+                    exact,
+                    Box::new(|_| anyhow::bail!("fixture must not activate"))
+                )
+                .is_err()
+        );
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn enrollment_exact_handoff_is_move_only_and_drop_revokes_unclaimed_candidate() {
+        let exact = AccountEnrollment {
+            account_generation: 7,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+        };
+        let (candidate, cancel, commands) = fixture(exact);
+        assert!(candidate.enrollment() == exact);
+        drop(candidate);
+        assert!(cancel.is_cancelled());
+        assert!(commands.try_recv().is_err());
+
+        let (candidate, cancel, commands) = fixture(exact);
+        let worker = candidate
+            .activate(
+                exact,
+                Box::new(|_| anyhow::bail!("fixture never owns a native client")),
+            )
+            .unwrap();
+        assert!(!cancel.is_cancelled());
+        // The command itself is move-only. No authentication result or native
+        // client is fabricated; this proves only the exact local handoff.
+        assert!(commands.try_recv().is_ok());
+        assert!(commands.try_recv().is_err());
+        worker.cancel.cancel();
+        assert!(cancel.is_cancelled());
+        worker.thread.join().unwrap();
+    }
+}

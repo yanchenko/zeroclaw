@@ -272,6 +272,11 @@ pub const BUILTIN_TOOLS: &[BuiltinToolSpec] = &[
         compilation: BuiltinToolCompilation::Always,
     },
     BuiltinToolSpec {
+        name: "channel_capabilities",
+        tier: ToolTier::Host,
+        compilation: BuiltinToolCompilation::Always,
+    },
+    BuiltinToolSpec {
         name: "channel_room",
         tier: ToolTier::Host,
         compilation: BuiltinToolCompilation::Always,

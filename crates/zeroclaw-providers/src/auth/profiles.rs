@@ -233,6 +233,7 @@ pub(crate) enum OAuthAccessSnapshot {
     MissingAccessToken,
     ExternalReference,
     Access {
+        profile_id: String,
         account_id: Option<String>,
         tokens: Box<TokenSet>,
     },
@@ -312,6 +313,7 @@ impl AuthProfilesStore {
         let expires_at = parse_optional_datetime(p.expires_at.as_deref())
             .map_err(|_| anyhow::Error::msg("invalid expiry on the selected profile"))?;
         Ok(Some(OAuthAccessSnapshot::Access {
+            profile_id,
             account_id: p.account_id.clone(),
             tokens: Box::new(TokenSet {
                 access_token,
@@ -331,6 +333,20 @@ impl AuthProfilesStore {
         let _lock = self.acquire_lock().await?;
         let persisted = self.read_persisted_snapshot().await?;
         Ok(persisted.profiles.into_keys().collect())
+    }
+
+    pub async fn list_oauth_profile_ids(&self) -> Result<Vec<String>> {
+        let _lock = self.acquire_lock().await?;
+        let persisted = self.read_persisted_snapshot().await?;
+        Ok(persisted
+            .profiles
+            .into_iter()
+            .filter_map(|(id, profile)| {
+                (profile.kind == "oauth"
+                    && id == profile_id(&profile.model_provider, &profile.profile_name))
+                .then_some(id)
+            })
+            .collect())
     }
 
     pub async fn upsert_profile(&self, mut profile: AuthProfile, set_active: bool) -> Result<()> {

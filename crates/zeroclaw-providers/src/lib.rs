@@ -740,6 +740,8 @@ fn resolve_qwen_oauth_context(credential_override: Option<&str>) -> QwenOauthPro
 #[derive(Debug, Clone)]
 pub struct ModelProviderRuntimeOptions {
     pub auth_profile_override: Option<String>,
+    /// Expected nonsecret account identity for an exact protected Codex request.
+    pub expected_codex_account: Option<[u8; 32]>,
     /// Explicit provider implementation from `[providers.models.<family>.<alias>].kind`.
     /// When unset, provider resolution falls back to the configured family.
     pub provider_kind: Option<String>,
@@ -875,6 +877,7 @@ impl Default for ModelProviderRuntimeOptions {
     fn default() -> Self {
         Self {
             auth_profile_override: None,
+            expected_codex_account: None,
             provider_kind: None,
             provider_api_url: None,
             zeroclaw_dir: None,
@@ -943,6 +946,7 @@ pub fn model_provider_runtime_options_from_model_provider_entry(
 
     ModelProviderRuntimeOptions {
         auth_profile_override: None,
+        expected_codex_account: None,
         provider_kind: entry.and_then(|e| {
             e.kind
                 .as_deref()
@@ -2004,6 +2008,22 @@ pub fn create_model_provider_from_ref_with_model(
     config: &zeroclaw_config::schema::Config,
     name: &str,
 ) -> anyhow::Result<ResolvedModelProviderRef> {
+    create_model_provider_from_ref_with_model_pinned(config, name, None)
+}
+
+/// The protected recap path pins the exact selected Codex account. Other
+/// callers use the existing unpinned factory above.
+pub fn create_model_provider_from_ref_with_model_pinned(
+    config: &zeroclaw_config::schema::Config,
+    name: &str,
+    codex_account: Option<&auth::ExactCodexAccount>,
+) -> anyhow::Result<ResolvedModelProviderRef> {
+    if codex_account.is_some() {
+        anyhow::ensure!(
+            auth::is_codex_auxiliary(config, name),
+            "Exact Codex account route changed"
+        );
+    }
     // A dotted `<family>.<alias>` that names a REAL configured entry resolves
     // through the alias factory (honoring the alias's `vision` override, endpoint
     // URI and credentials). Two exclusions keep the intact name flowing to the
@@ -2022,7 +2042,11 @@ pub fn create_model_provider_from_ref_with_model(
         && !family.contains(':')
         && let Some(entry) = config.providers.models.find(family, alias)
     {
-        let options = provider_runtime_options_for_alias(config, family, alias);
+        let mut options = provider_runtime_options_for_alias(config, family, alias);
+        if let Some(pin) = codex_account {
+            options.auth_profile_override = Some(pin.profile_id.clone());
+            options.expected_codex_account = Some(pin.account_digest);
+        }
         let provider = create_model_provider_inner(
             Some(config),
             family,
@@ -2039,6 +2063,10 @@ pub fn create_model_provider_from_ref_with_model(
             .map(ToString::to_string);
         return Ok(ResolvedModelProviderRef { provider, model });
     }
+    anyhow::ensure!(
+        codex_account.is_none(),
+        "Exact Codex account route unavailable"
+    );
     let options = provider_runtime_options_for_bare_family(config);
     let provider = create_model_provider_inner(None, name, "default", None, None, &options)?;
     Ok(ResolvedModelProviderRef {

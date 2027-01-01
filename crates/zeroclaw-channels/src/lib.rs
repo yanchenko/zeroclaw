@@ -6,6 +6,8 @@
 #![cfg_attr(not(test), deny(clippy::string_slice))]
 
 pub mod allowlist;
+#[cfg(test)]
+mod channel_capability_contract;
 // Ungated: the reader-aligned paired-identity writer is now shared by every
 // writer of an `external_peers` grant, including the CLI/API bind core and the
 // Telegram and LINE pairing paths, none of which are wechat/whatsapp-web.
@@ -16,11 +18,14 @@ pub mod login_probe;
 pub mod login_relink;
 #[cfg(feature = "channel-telegram")]
 pub(crate) mod model_picker_delivery;
+#[cfg(any(test, feature = "channel-matrix", feature = "channel-telegram-account"))]
+pub(crate) mod ogg_opus;
 pub mod orchestrator;
 pub mod paced_channel;
 /// Sentence and paragraph boundaries for streaming voice replies.
 #[cfg(feature = "channel-telegram")]
 pub(crate) mod speech_segment;
+pub mod telegram_text;
 #[cfg(feature = "channel-telegram")]
 pub(crate) mod tts;
 pub mod util;
@@ -89,6 +94,14 @@ pub mod slack;
 pub mod speech_to_speech;
 #[cfg(feature = "channel-telegram")]
 pub mod telegram;
+#[cfg(any(test, feature = "channel-telegram-account"))]
+pub mod telegram_account;
+#[cfg(any(feature = "channel-telegram", feature = "channel-telegram-account"))]
+pub mod telegram_checklist;
+#[cfg(any(test, feature = "channel-telegram-account"))]
+mod telegram_owner_gate;
+#[cfg(any(feature = "channel-telegram", feature = "channel-telegram-account"))]
+pub mod telegram_sticker;
 #[cfg(feature = "channel-twitter")]
 pub mod twitter;
 #[cfg(feature = "channel-voice-call")]

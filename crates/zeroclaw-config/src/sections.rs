@@ -132,6 +132,7 @@ pub fn humanize_section_key(key: &str) -> String {
         "providers.models" => return "Model providers".to_string(),
         "providers.tts" => return "TTS providers".to_string(),
         "providers.transcription" => return "Transcription providers".to_string(),
+        "providers.speech_to_speech" => return "Speech-to-speech providers".to_string(),
         "oidc" => return "OIDC".to_string(),
         _ => {}
     }
@@ -406,6 +407,13 @@ sections! {
                 them by alias.",
     },
 
+    SpeechToSpeechProviders => {
+        key:   "providers.speech_to_speech",
+        shape: TypedFamilyMap,
+        group: Foundation,
+        help:  "Configure models and voices for live conversations.",
+    },
+
     // Tier 6 — Channels. How agents listen. agents.<alias>.channels
     // references channel aliases, so channels must exist first.
     Channels => {
@@ -550,6 +558,7 @@ pub fn section_has_signal(cfg: &crate::schema::Config, section: Section) -> bool
         Section::EmbeddingRoutes => !cfg.embedding_routes.is_empty(),
         Section::TtsProviders
         | Section::TranscriptionProviders
+        | Section::SpeechToSpeechProviders
         | Section::Memory
         | Section::Tunnel
         | Section::Agents

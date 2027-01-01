@@ -1,16 +1,19 @@
+use crate::telegram_text::{
+    char_at, is_fence_delimiter, looks_like_table_row, markdown_lines, markdown_table_spans,
+    separator_column_count, wrap_markdown_tables,
+};
 use anyhow::Context;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use reqwest::multipart::{Form, Part};
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zeroclaw_api::channel::{
-    Channel, ChannelMessage, ChannelModelPickerRequest, ListenerHealth, ProgressEvent,
-    SendDelivery, SendMessage,
+    Channel, ChannelMessage, ChannelModelPickerRequest, ConversationCapabilityReadiness,
+    ListenerHealth, NativePollNotSent, PollRequest, PollVoteReply, ProgressEvent, SendDelivery, SendMessage,
 };
 use zeroclaw_config::schema::{
     Config, DEFAULT_MULTI_MESSAGE_DELAY_MS, StreamMode, TELEGRAM_OFFICIAL_API_BASE_URL,
@@ -748,110 +751,6 @@ fn fit_telegram_bot_commands_to_body_budget(commands: &mut Vec<serde_json::Value
     dropped
 }
 
-struct MarkdownTableSpan {
-    start: usize,
-    end: usize,
-    columns: usize,
-}
-
-fn is_fence_delimiter(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed.starts_with("```") || trimmed.starts_with("~~~")
-}
-
-fn table_cells(line: &str) -> Option<Vec<&str>> {
-    let trimmed = line.trim();
-    if !trimmed.contains('|') {
-        return None;
-    }
-    let mut body = trimmed;
-    if let Some(rest) = body.strip_prefix('|') {
-        body = rest;
-    }
-    if let Some(rest) = body.strip_suffix('|') {
-        body = rest;
-    }
-    let cells: Vec<&str> = body.split('|').collect();
-    if cells.is_empty() { None } else { Some(cells) }
-}
-
-fn is_separator_cell(cell: &str) -> bool {
-    let trimmed = cell.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let core = trimmed.trim_matches(':');
-    core.len() >= 3 && core.chars().all(|ch| ch == '-')
-}
-
-fn separator_column_count(line: &str) -> Option<usize> {
-    let cells = table_cells(line)?;
-    if cells.iter().all(|cell| is_separator_cell(cell)) {
-        Some(cells.len())
-    } else {
-        None
-    }
-}
-
-fn looks_like_table_row(line: &str) -> bool {
-    let trimmed = line.trim();
-    !trimmed.is_empty() && trimmed.contains('|') && separator_column_count(trimmed).is_none()
-}
-
-fn markdown_lines(text: &str) -> Vec<(usize, usize, &str)> {
-    let mut offset = 0usize;
-    let mut lines = Vec::new();
-    for line in text.split_inclusive('\n') {
-        let start = offset;
-        let end = offset + line.len();
-        offset = end;
-        lines.push((start, end, line.trim_end_matches(['\r', '\n'])));
-    }
-    lines
-}
-
-/// GitHub-flavored tables that are not inside a fence.
-fn markdown_table_spans(text: &str) -> Vec<MarkdownTableSpan> {
-    let lines = markdown_lines(text);
-    let mut spans = Vec::new();
-    let mut in_fence = false;
-    let mut index = 0usize;
-    while index < lines.len() {
-        let (_, _, content) = lines[index];
-        if is_fence_delimiter(content) {
-            in_fence = !in_fence;
-            index += 1;
-            continue;
-        }
-        if !in_fence
-            && index + 1 < lines.len()
-            && looks_like_table_row(content)
-            && let Some(columns) = separator_column_count(lines[index + 1].2)
-        {
-            let start = lines[index].0;
-            let mut end = lines[index + 1].1;
-            let mut next = index + 2;
-            while next < lines.len() {
-                let row = lines[next].2;
-                if is_fence_delimiter(row) || !looks_like_table_row(row) {
-                    break;
-                }
-                end = lines[next].1;
-                next += 1;
-            }
-            spans.push(MarkdownTableSpan {
-                start,
-                end,
-                columns,
-            });
-            index = next;
-            continue;
-        }
-        index += 1;
-    }
-    spans
-}
-
 /// Fenced regions whose body contains a table separator.
 fn fenced_table_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
     let lines = markdown_lines(text);
@@ -886,44 +785,6 @@ fn protected_markdown_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
     ranges.sort_by_key(|range| range.start);
     ranges.retain(|range| range.start < range.end);
     ranges
-}
-
-/// Wrap tables wider than `max_columns` in a fence so they render as code.
-/// `max_columns == 0` wraps every table.
-fn wrap_markdown_tables(text: &str, max_columns: usize) -> String {
-    let spans = markdown_table_spans(text);
-    if spans
-        .iter()
-        .all(|span| max_columns > 0 && span.columns <= max_columns)
-    {
-        return text.to_string();
-    }
-
-    let mut out = String::with_capacity(text.len() + spans.len() * 8);
-    let mut cursor = 0usize;
-    for span in spans {
-        // Spans are whole lines of `text`, in order.
-        let (Some(before), Some(raw)) =
-            (text.get(cursor..span.start), text.get(span.start..span.end))
-        else {
-            return text.to_string();
-        };
-        out.push_str(before);
-        if max_columns > 0 && span.columns <= max_columns {
-            out.push_str(raw);
-        } else {
-            let body = raw.trim_end_matches(['\n', '\r']);
-            let trailing = raw.strip_prefix(body).unwrap_or_default();
-            out.push_str("```\n");
-            out.push_str(body);
-            out.push('\n');
-            out.push_str("```");
-            out.push_str(trailing);
-        }
-        cursor = span.end;
-    }
-    out.push_str(text.get(cursor..).unwrap_or_default());
-    out
 }
 
 /// Split plain text at `limit`, closing and reopening a code fence that
@@ -1272,13 +1133,6 @@ fn neutralize_rich_markdown(text: &str) -> String {
     out
 }
 
-/// The char that starts at byte `index` of `text`; `None` at the end or off a
-/// char boundary. The byte scanners below only step by whole chars or past
-/// ASCII delimiters, so their `index` is always a boundary.
-fn char_at(text: &str, index: usize) -> Option<char> {
-    text.get(index..)?.chars().next()
-}
-
 fn neutralize_rich_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
@@ -1485,7 +1339,14 @@ fn project_rich_message(value: &serde_json::Value) -> Option<String> {
 /// A plain `text` string wins. Rich-only messages, and messages whose `text`
 /// is itself a RichText value (string, array, or typed object), become
 /// GitHub-flavored markdown. Models and the WebUI already consume that form.
+/// A regular sticker contributes only its format and associated emoji. A plain
+/// private checklist contributes only its bounded title, tasks and done states.
 fn incoming_message_text(message: &serde_json::Value) -> Option<String> {
+    incoming_message_body(message).map(|(text, _)| text)
+}
+
+// Preserve whether a rendered body came from a metadata snapshot, not typing.
+fn incoming_message_body(message: &serde_json::Value) -> Option<(String, bool)> {
     if let Some(text) = message.get("text") {
         let rendered = match text {
             serde_json::Value::String(text) if !text.is_empty() => text.clone(),
@@ -1494,10 +1355,101 @@ fn incoming_message_text(message: &serde_json::Value) -> Option<String> {
         };
         let trimmed = rendered.trim();
         if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+            return Some((trimmed.to_string(), false));
         }
     }
-    message.get("rich_message").and_then(project_rich_message)
+    message
+        .get("rich_message")
+        .and_then(project_rich_message)
+        .map(|text| (text, false))
+        .or_else(|| incoming_sticker_text(message.get("sticker")?).map(|text| (text, true)))
+        .or_else(|| incoming_checklist_text(message).map(|text| (text, true)))
+}
+
+fn incoming_sticker_text(sticker: &serde_json::Value) -> Option<String> {
+    use crate::telegram_sticker::StickerFormat;
+
+    if sticker.get("type")?.as_str()? != "regular"
+        || sticker.get("file_id")?.as_str()?.is_empty()
+        || sticker.get("file_unique_id")?.as_str()?.is_empty()
+        || sticker.get("width")?.as_u64()? == 0
+        || sticker.get("height")?.as_u64()? == 0
+    {
+        return None;
+    }
+    let format = match (
+        sticker.get("is_animated")?.as_bool()?,
+        sticker.get("is_video")?.as_bool()?,
+    ) {
+        (false, false) => StickerFormat::Static,
+        (true, false) => StickerFormat::Animated,
+        (false, true) => StickerFormat::Video,
+        (true, true) => return None,
+    };
+    let emoji = match sticker.get("emoji") {
+        Some(value) => Some(value.as_str()?),
+        None => None,
+    };
+    format.describe(emoji)
+}
+
+fn incoming_checklist_text(message: &serde_json::Value) -> Option<String> {
+    use crate::telegram_checklist::{ChecklistTask, bounded_task_count, describe};
+
+    // Unlike ordinary Bot text, this first snapshot slice is strictly a
+    // direct private human message. Do not project forwarded/protected or
+    // business messages and never infer checklist support for groups.
+    let chat = message.get("chat")?;
+    let sender = message.get("from")?;
+    let chat_id = chat.get("id")?.as_i64()?;
+    if chat.get("type")?.as_str()? != "private"
+        || chat_id <= 0
+        || sender.get("id")?.as_i64()? != chat_id
+        || sender.get("is_bot")?.as_bool()?
+        || message.get("forward_origin").is_some()
+        || message.get("reply_to_message").is_some()
+        || message.get("external_reply").is_some()
+        || message
+            .get("has_protected_content")
+            .is_some_and(|value| value.as_bool() != Some(false))
+        || message.get("business_connection_id").is_some()
+        || message.get("sender_chat").is_some()
+        || message.get("via_bot").is_some()
+    {
+        return None;
+    }
+    let checklist = message.get("checklist")?;
+    let no_entities = |object: &serde_json::Value, key: &str| {
+        object
+            .get(key)
+            .is_none_or(|entities| entities.as_array().is_some_and(Vec::is_empty))
+    };
+    if !no_entities(checklist, "title_entities") {
+        return None;
+    }
+    let title = checklist.get("title")?.as_str()?;
+    let tasks = checklist.get("tasks")?.as_array()?;
+    if !bounded_task_count(tasks.len()) {
+        return None;
+    }
+    let tasks = tasks
+        .iter()
+        .map(|task| {
+            if !no_entities(task, "text_entities") {
+                return None;
+            }
+            let completion_date = match task.get("completion_date") {
+                None => 0,
+                Some(date) => date.as_i64().filter(|date| *date >= 0)?,
+            };
+            ChecklistTask::new(
+                i32::try_from(task.get("id")?.as_i64()?).ok()?,
+                task.get("text")?.as_str()?,
+                completion_date != 0,
+            )
+        })
+        .collect::<Option<Vec<_>>>()?;
+    describe(title, &tasks)
 }
 
 fn project_blocks(blocks: &[serde_json::Value]) -> String {
@@ -6561,6 +6513,158 @@ impl TelegramChannel {
         }
     }
 
+    /// No raw API errors or identifiers are exposed in capability results.
+    async fn poll_probe(&self, method: &str, args: serde_json::Value) -> Option<serde_json::Value> {
+        let response = self
+            .http_client()
+            .post(self.api_url(method))
+            .json(&args)
+            .timeout(Duration::from_secs(2))
+            .send_without_url()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let data: serde_json::Value = response.json_without_token(&self.bot_token).await.ok()?;
+        (data.get("ok").and_then(|v| v.as_bool()) == Some(true))
+            .then(|| data.get("result").cloned())
+            .flatten()
+    }
+
+    fn poll_destination(recipient: &str) -> Option<(i64, Option<i64>)> {
+        let (chat, thread) = recipient
+            .split_once(':')
+            .map_or((recipient, None), |(chat, thread)| (chat, Some(thread)));
+        let chat = chat.parse::<i64>().ok().filter(|id| *id != 0)?;
+        let thread = match thread {
+            Some(value) => Some(value.parse::<i64>().ok().filter(|id| *id > 0)?),
+            None => None,
+        };
+        Some((chat, thread))
+    }
+
+    async fn probe_native_poll(&self, recipient: &str) -> ConversationCapabilityReadiness {
+        use ConversationCapabilityReadiness::*;
+        let Some((chat_id, thread_id)) = Self::poll_destination(recipient) else {
+            return Blocked;
+        };
+        if self.is_topic_only_excluded(chat_id, thread_id)
+            || (chat_id < 0 && !self.is_trusted_group_scope(chat_id, thread_id))
+        {
+            // Negative IDs identify group/channel scopes; do not send an
+            // arbitrary untrusted destination to the provider for discovery.
+            // Positive private IDs may require a username lookup.
+            return Blocked;
+        }
+        let Some(chat) = self
+            .poll_probe("getChat", serde_json::json!({"chat_id":chat_id}))
+            .await
+        else {
+            return Unknown;
+        };
+        if chat.get("id").and_then(|v| v.as_i64()) != Some(chat_id) {
+            return Unknown;
+        }
+        let kind = chat.get("type").and_then(|v| v.as_str());
+        if chat.get("is_direct_messages").and_then(|v| v.as_bool()) == Some(true) {
+            return Blocked;
+        }
+        // Topic existence/open-state has no safe read-only Bot API probe.
+        // Do not claim readiness for a topic we cannot independently verify.
+        if thread_id.is_some() {
+            return Unknown;
+        }
+        if kind == Some("private") {
+            let id = chat_id.to_string();
+            let username = chat
+                .get("username")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let peers = self.normalized_peer_set();
+            let username = Self::normalize_identity(username);
+            let identities = [id.as_str(), username.as_str()];
+            if crate::allowlist::is_identity_denied_by(&peers, &identities, |entry, user| {
+                entry == user
+            }) {
+                return Blocked;
+            }
+            return if crate::allowlist::is_identity_allowed(
+                &peers,
+                &identities,
+                crate::allowlist::Match::Sensitive,
+            ) || self.is_trusted_dm_user_id(chat_id)
+            {
+                Available
+            } else {
+                Blocked
+            };
+        }
+        if !matches!(kind, Some("group" | "supergroup" | "channel")) {
+            return Unknown;
+        }
+        if !self.is_trusted_group_scope(chat_id, thread_id) {
+            return Blocked;
+        }
+        // Bot identity belongs to this token-bound channel instance. Private
+        // sends do not need it; group membership does, but it does not change
+        // between requests. Reuse the same verified cache as mention handling.
+        let cached_bot_id = *self.bot_id.lock();
+        let bot_id = if let Some(id) = cached_bot_id {
+            id
+        } else {
+            let Ok(Ok(_)) =
+                tokio::time::timeout(Duration::from_secs(2), self.fetch_bot_username()).await
+            else {
+                return Unknown;
+            };
+            let Some(id) = *self.bot_id.lock() else {
+                return Unknown;
+            };
+            if !self.is_trusted_group_scope(chat_id, thread_id) {
+                return Blocked;
+            }
+            id
+        };
+        let Some(member) = self
+            .poll_probe(
+                "getChatMember",
+                serde_json::json!({"chat_id": chat_id, "user_id": bot_id}),
+            )
+            .await
+        else {
+            return Unknown;
+        };
+        if member.pointer("/user/id").and_then(|v| v.as_i64()) != Some(bot_id) {
+            return Unknown;
+        }
+        // The remote membership probe awaited I/O. Recheck current local
+        // authorization after it, not only before sending it.
+        if !self.is_trusted_group_scope(chat_id, thread_id) {
+            return Blocked;
+        }
+        let status = member.get("status").and_then(|v| v.as_str());
+        let allowed = |v: Option<&serde_json::Value>| match v.and_then(|v| v.as_bool()) {
+            Some(true) => Available,
+            Some(false) => Blocked,
+            None => Unknown,
+        };
+        match (kind, status) {
+            (_, Some("creator")) => Available,
+            (Some("channel"), Some("administrator")) => allowed(member.get("can_post_messages")),
+            (Some("channel"), Some(_)) => Blocked,
+            (_, Some("administrator")) => Available,
+            (_, Some("member")) => allowed(chat.pointer("/permissions/can_send_polls")),
+            (_, Some("restricted"))
+                if member.get("is_member").and_then(|v| v.as_bool()) == Some(true) =>
+            {
+                allowed(member.get("can_send_polls"))
+            }
+            (_, Some("restricted" | "left" | "kicked")) => Blocked,
+            _ => Unknown,
+        }
+    }
+
     async fn fetch_bot_username(&self) -> anyhow::Result<String> {
         let resp = self
             .http_client()
@@ -6574,19 +6678,31 @@ impl TelegramChannel {
         }
 
         let data: serde_json::Value = resp.json_without_token(&self.bot_token).await?;
+        anyhow::ensure!(
+            data.get("ok").and_then(|value| value.as_bool()) == Some(true),
+            "getMe request rejected"
+        );
         let result = data
             .get("result")
             .context("missing result in getMe response")?;
+        anyhow::ensure!(
+            result.get("is_bot").and_then(|value| value.as_bool()) == Some(true),
+            "getMe did not identify a bot"
+        );
+        let id = result
+            .get("id")
+            .and_then(|value| value.as_i64())
+            .filter(|id| *id > 0)
+            .context("invalid bot ID in getMe response")?;
         let username = result
             .get("username")
             .and_then(|u| u.as_str())
             .context("Bot username not found in response")?;
 
-        // Cache the bot's user ID for reply-to-self detection
-        if let Some(id) = result.get("id").and_then(|i| i.as_i64()) {
-            let mut cache = self.bot_id.lock();
-            *cache = Some(id);
-        }
+        // Both mention handling and native poll admission share this
+        // verified identity, never an unverified or mutable token lookup.
+        *self.bot_id.lock() = Some(id);
+        *self.bot_username.lock() = Some(username.to_string());
 
         Ok(username.to_string())
     }
@@ -6600,11 +6716,7 @@ impl TelegramChannel {
         }
 
         match self.fetch_bot_username().await {
-            Ok(username) => {
-                let mut cache = self.bot_username.lock();
-                *cache = Some(username.clone());
-                Some(username)
-            }
+            Ok(username) => Some(username),
             Err(e) => {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -6888,10 +7000,7 @@ impl TelegramChannel {
         }
         (self.trusted_dm_user_resolver)().iter().any(|entry| {
             let entry = entry.trim();
-            entry == "*"
-                || entry
-                    .parse::<i64>()
-                    .is_ok_and(|trusted_id| trusted_id == user_id)
+            entry == "*" || zeroclaw_config::schema::trusted_dm_user_id(entry) == Some(user_id)
         })
     }
 
@@ -7132,7 +7241,7 @@ impl TelegramChannel {
 
         // Only updates an authorized sender would have gotten processed
         // deserve the unauthorized notice. Everything else — service
-        // messages (joins/leaves/pins), stickers, locations, contacts,
+        // messages (joins/leaves/pins), unsupported stickers, locations, contacts,
         // or media this deployment is not configured to process — stays
         // silent exactly as before; a notice would either spam group
         // chats on every join, or promise processing that can never
@@ -8639,7 +8748,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     fn parse_update_message(&self, update: &serde_json::Value) -> Option<ChannelMessage> {
         let message = update.get("message")?;
 
-        let text_owned = incoming_message_text(message)?;
+        let (text_owned, is_metadata_snapshot) = incoming_message_body(message)?;
         let text = text_owned.as_str();
 
         let (_, sender_id, sender_identity) = Self::extract_sender_info(message);
@@ -8725,6 +8834,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 .as_deref()
                 .is_some_and(|id| self.is_voice_peer(id));
         if !passive_context
+            && !is_metadata_snapshot
             && !sender_is_voice_peer
             && let Ok(mut vc) = self.voice_chats.lock()
         {
@@ -8754,181 +8864,12 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         })
     }
 
-    /// Convert Markdown to Telegram HTML format.
-    /// Telegram HTML supports: <b>, <i>, <u>, <s>, <code>, <pre>, <a href="...">
-    /// This mirrors OpenClaw's markdownToTelegramHtml approach.
     fn markdown_to_telegram_html(text: &str) -> String {
-        let text = wrap_markdown_tables(text, 0);
-        let lines: Vec<&str> = text.split('\n').collect();
-        let mut result_lines: Vec<String> = Vec::new();
-        let mut in_fence = false;
-
-        for line in &lines {
-            let trimmed_line = line.trim_start();
-            if trimmed_line.starts_with("```") {
-                // Preserve fence lines so the second-pass block parser can consume them
-                // without interference from inline backtick handling.
-                in_fence = !in_fence;
-                result_lines.push(trimmed_line.to_string());
-                continue;
-            }
-            if in_fence {
-                // Telegram rejects inline HTML nested inside `<pre><code>`, so a
-                // fenced table must be escaped rather than formatted.
-                result_lines.push(Self::escape_html(line));
-                continue;
-            }
-
-            let mut line_out = String::new();
-
-            // Handle code blocks (``` ... ```) - handled at text level below
-            // Handle headers: ## Title → <b>Title</b>
-            let stripped = line.trim_start_matches('#');
-            let header_level = line.len() - stripped.len();
-            if header_level > 0 && line.starts_with('#') && stripped.starts_with(' ') {
-                let title = Self::escape_html(stripped.trim());
-                result_lines.push(format!("<b>{title}</b>"));
-                continue;
-            }
-
-            // Inline formatting
-            let mut i = 0;
-            let bytes = line.as_bytes();
-            let len = bytes.len();
-            // `i` only steps by whole chars or past ASCII markers, so it is
-            // always a char boundary of `line`.
-            while i < len {
-                // Bold: **text** or __text__
-                if i + 1 < len
-                    && bytes[i] == b'*'
-                    && bytes[i + 1] == b'*'
-                    && let Some((inner, _)) =
-                        line.get(i + 2..).and_then(|rest| rest.split_once("**"))
-                {
-                    i += 4 + inner.len();
-                    let inner = Self::escape_html(inner);
-                    let _ = write!(line_out, "<b>{inner}</b>");
-                    continue;
-                }
-                if i + 1 < len
-                    && bytes[i] == b'_'
-                    && bytes[i + 1] == b'_'
-                    && let Some((inner, _)) =
-                        line.get(i + 2..).and_then(|rest| rest.split_once("__"))
-                {
-                    i += 4 + inner.len();
-                    let inner = Self::escape_html(inner);
-                    let _ = write!(line_out, "<b>{inner}</b>");
-                    continue;
-                }
-                // Italic: *text* or _text_ (single)
-                if bytes[i] == b'*'
-                    && (i == 0 || bytes[i - 1] != b'*')
-                    && let Some((inner, _)) =
-                        line.get(i + 1..).and_then(|rest| rest.split_once('*'))
-                    && !inner.is_empty()
-                {
-                    i += 2 + inner.len();
-                    let inner = Self::escape_html(inner);
-                    let _ = write!(line_out, "<i>{inner}</i>");
-                    continue;
-                }
-                // Inline code: `code`
-                if bytes[i] == b'`'
-                    && (i == 0 || bytes[i - 1] != b'`')
-                    && let Some((inner, _)) =
-                        line.get(i + 1..).and_then(|rest| rest.split_once('`'))
-                {
-                    i += 2 + inner.len();
-                    let inner = Self::escape_html(inner);
-                    let _ = write!(line_out, "<code>{inner}</code>");
-                    continue;
-                }
-                // Markdown link: [text](url)
-                if bytes[i] == b'['
-                    && let Some((text_part, after_bracket)) =
-                        line.get(i + 1..).and_then(|rest| rest.split_once(']'))
-                    && let Some((url, _)) = after_bracket
-                        .strip_prefix('(')
-                        .and_then(|rest| rest.split_once(')'))
-                    && (url.starts_with("http://") || url.starts_with("https://"))
-                {
-                    let text_html = Self::escape_html(text_part);
-                    let url_html = Self::escape_html(url);
-                    let _ = write!(line_out, "<a href=\"{url_html}\">{text_html}</a>");
-                    // `[` text `](` url `)`
-                    i += 1 + text_part.len() + 2 + url.len() + 1;
-                    continue;
-                }
-                // Strikethrough: ~~text~~
-                if i + 1 < len
-                    && bytes[i] == b'~'
-                    && bytes[i + 1] == b'~'
-                    && let Some((inner, _)) =
-                        line.get(i + 2..).and_then(|rest| rest.split_once("~~"))
-                {
-                    i += 4 + inner.len();
-                    let inner = Self::escape_html(inner);
-                    let _ = write!(line_out, "<s>{inner}</s>");
-                    continue;
-                }
-                // Default: escape HTML entities
-                let Some(ch) = char_at(line, i) else {
-                    break;
-                };
-                match ch {
-                    '<' => line_out.push_str("&lt;"),
-                    '>' => line_out.push_str("&gt;"),
-                    '&' => line_out.push_str("&amp;"),
-                    '"' => line_out.push_str("&quot;"),
-                    '\'' => line_out.push_str("&#39;"),
-                    _ => line_out.push(ch),
-                }
-                i += ch.len_utf8();
-            }
-            result_lines.push(line_out);
-        }
-
-        // Second pass: handle ``` code blocks across lines
-        let joined = result_lines.join("\n");
-        let mut final_out = String::with_capacity(joined.len());
-        let mut in_code_block = false;
-        let mut code_buf = String::new();
-
-        for line in joined.split('\n') {
-            let trimmed = line.trim();
-            if trimmed.starts_with("```") {
-                if in_code_block {
-                    in_code_block = false;
-                    let escaped = code_buf.trim_end_matches('\n');
-                    // Telegram HTML parse mode supports <pre> and <code>, but not class attributes.
-                    let _ = writeln!(final_out, "<pre><code>{escaped}</code></pre>");
-                    code_buf.clear();
-                } else {
-                    in_code_block = true;
-                    code_buf.clear();
-                }
-            } else if in_code_block {
-                code_buf.push_str(line);
-                code_buf.push('\n');
-            } else {
-                final_out.push_str(line);
-                final_out.push('\n');
-            }
-        }
-        if in_code_block && !code_buf.is_empty() {
-            let _ = writeln!(final_out, "<pre><code>{}</code></pre>", code_buf.trim_end());
-        }
-
-        final_out.trim_end_matches('\n').to_string()
+        crate::telegram_text::markdown_to_telegram_html(text)
     }
 
     fn escape_html(s: &str) -> String {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-            .replace('\'', "&#39;")
+        crate::telegram_text::escape_html(s)
     }
 
     /// Sends `message` as one or more physical Telegram messages, skipping
@@ -11937,6 +11878,147 @@ impl Channel for TelegramChannel {
         Ok(())
     }
 
+    fn supports_native_polls(&self) -> bool {
+        true
+    }
+
+    fn capability_declaration(
+        &self,
+    ) -> Option<zeroclaw_api::channel::ChannelCapabilityDeclaration> {
+        use zeroclaw_api::channel::{CapabilityImplementation::*, ChannelCapabilityDeclaration};
+        Some(ChannelCapabilityDeclaration {
+            native_poll: Implemented,
+            outbound_text: Implemented,
+            final_text_reply: Implemented,
+            free_form_ask: Unknown,
+            draft_updates: Implemented,
+            explicit_reaction_add: Unsupported,
+            reaction_remove: Unsupported,
+            outbound_attachments: Unsupported,
+            final_reply_attachment: Unsupported,
+            final_reply_sticker: Unsupported,
+            bound_text_question: Unsupported,
+            turn_approval: Implemented,
+            sop_approval: Implemented,
+            typing_indicator: Implemented,
+            automatic_ack: Implemented,
+        })
+    }
+
+    async fn native_poll_readiness(
+        &self,
+        recipient: &str,
+    ) -> Option<ConversationCapabilityReadiness> {
+        Some(
+            tokio::time::timeout(Duration::from_secs(5), self.probe_native_poll(recipient))
+                .await
+                .unwrap_or(ConversationCapabilityReadiness::Unknown),
+        )
+    }
+
+    async fn send_poll(&self, poll: &PollRequest) -> anyhow::Result<()> {
+        self.send_poll_checked(poll, &tokio_util::sync::CancellationToken::new())
+            .await
+    }
+
+    async fn send_poll_checked(
+        &self,
+        poll: &PollRequest,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            poll.vote_reply == PollVoteReply::Ignore,
+            telegram_cli_string("channel-telegram-poll-vote-reply-unsupported")
+        );
+        anyhow::ensure!(
+            !poll.question.trim().is_empty() && poll.question.encode_utf16().count() <= 300,
+            telegram_cli_string("channel-telegram-poll-invalid-question")
+        );
+        anyhow::ensure!(
+            (2..=10).contains(&poll.options.len()),
+            telegram_cli_string("channel-telegram-poll-invalid-option-count")
+        );
+        let mut seen = std::collections::HashSet::new();
+        anyhow::ensure!(
+            poll.options.iter().all(|option| !option.trim().is_empty()
+                && option.encode_utf16().count() <= 100
+                && seen.insert(option.trim())),
+            telegram_cli_string("channel-telegram-poll-invalid-option")
+        );
+        anyhow::ensure!(
+            poll.selectable_count == 1 || poll.selectable_count as usize == poll.options.len(),
+            telegram_cli_string("channel-telegram-poll-invalid-selection")
+        );
+        let readiness = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => anyhow::bail!("native poll cancelled before offer"),
+            readiness = self.native_poll_readiness(&poll.recipient) => readiness,
+        }
+        .unwrap_or(ConversationCapabilityReadiness::Unknown);
+        if let Some(reason) = NativePollNotSent::from_readiness(readiness) {
+            return Err(anyhow::Error::new(reason).context(telegram_cli_string(
+                "channel-telegram-poll-readiness-unavailable",
+            )));
+        }
+        let (chat_id, _) = Self::poll_destination(&poll.recipient).context(telegram_cli_string(
+            "channel-telegram-poll-invalid-recipient",
+        ))?;
+        let args = serde_json::json!({
+            "chat_id": chat_id,
+            "question": poll.question,
+            "options": poll.options.iter().map(|text|serde_json::json!({"text":text})).collect::<Vec<_>>(),
+            "allows_multiple_answers": poll.selectable_count > 1,
+            "is_anonymous": true
+        });
+        // Cancellation is a read-only withdrawal, never a reason to abort
+        // an offered HTTP write or replay it on another transport.
+        anyhow::ensure!(
+            !cancellation.is_cancelled(),
+            "native poll cancelled before offer"
+        );
+        // No timeout/error replay after ambiguous delivery. Check the native
+        // result envelope (HTTP success alone is not proof of a native poll).
+        let response = self
+            .http_client()
+            .post(self.api_url("sendPoll"))
+            .json(&args)
+            .timeout(self.inline_api_timeout)
+            .send_without_url()
+            .await
+            .map_err(|_| {
+                anyhow::Error::msg(telegram_cli_string(
+                    "channel-telegram-poll-delivery-unconfirmed",
+                ))
+            })?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            telegram_cli_string("channel-telegram-poll-delivery-rejected")
+        );
+        let data: serde_json::Value =
+            response
+                .json_without_token(&self.bot_token)
+                .await
+                .map_err(|_| {
+                    anyhow::Error::msg(telegram_cli_string(
+                        "channel-telegram-poll-response-invalid",
+                    ))
+                })?;
+        anyhow::ensure!(
+            data.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                && data.pointer("/result/chat/id").and_then(|v| v.as_i64()) == Some(chat_id)
+                && data
+                    .pointer("/result/message_id")
+                    .and_then(|v| v.as_i64())
+                    .is_some_and(|id| id > 0)
+                && data
+                    .pointer("/result/poll/id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| !id.is_empty()),
+            telegram_cli_string("channel-telegram-poll-result-unconfirmed")
+        );
+        Ok(())
+    }
+
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
         // Strip tool_call tags before processing to prevent Markdown parsing failures
         let content = strip_tool_call_tags(&message.content);
@@ -12921,6 +13003,7 @@ impl UpdateDisposition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
     use zeroclaw_config::schema::{Config, TelegramConfig};
     use zeroclaw_runtime::LiveConfigAuthority;
 
@@ -13131,6 +13214,710 @@ mod tests {
             },
         );
         LiveConfigAuthority::new(config)
+    }
+
+    #[tokio::test]
+    async fn telegram_poll_tool_evaluates_once_at_actual_direct_or_paced_send() {
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_api::tool::Tool;
+        use zeroclaw_config::policy::SecurityPolicy;
+        use zeroclaw_tools::poll::PollTool;
+
+        for (recipient, group, allowed, unknown, paced) in [
+            (123, false, true, false, false),
+            (-100123, true, true, false, true),
+            (-100123, true, false, false, true),
+            (123, false, true, true, true),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path_regex(r"/bot[^/]+/getMe$"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true,"username":"fixturebot"}}),
+                    ),
+                )
+                .expect(if group { 1 } else { 0 })
+                .mount(&server)
+                .await;
+            let chat = if group {
+                serde_json::json!({"id":recipient,"type":"supergroup","permissions":{"can_send_polls":allowed}})
+            } else {
+                serde_json::json!({"id":recipient,"type":"private","username":"alice"})
+            };
+            let chat_response = if unknown {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":chat}))
+            };
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/getChat$"))
+                .and(body_json(serde_json::json!({"chat_id":recipient})))
+                .respond_with(chat_response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/getChatMember$"))
+                .and(body_json(
+                    serde_json::json!({"chat_id":recipient,"user_id":99}),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok":true,"result":{"status":"member","user":{"id":99}}}),
+                ))
+                .expect(if group { 1 } else { 0 })
+                .mount(&server)
+                .await;
+            let should_send = allowed && !unknown;
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/sendPoll$"))
+                .and(body_json(serde_json::json!({
+                    "chat_id":recipient,"question":"Choose","options":[{"text":"A"},{"text":"B"}],
+                    "allows_multiple_answers":false,"is_anonymous":true
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok":true,"result":{"message_id":101,"chat":{"id":recipient},"poll":{"id":"fixture-poll"}}
+                })))
+                .expect(if should_send { 1 } else { 0 })
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/sendMessage$"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&server)
+                .await;
+
+            let inner: Arc<dyn Channel> = Arc::new(
+                TelegramChannel::new(
+                    "fixture-token".into(),
+                    "fixture",
+                    Arc::new(|| vec!["alice".into()]),
+                    false,
+                )
+                .with_api_base(server.uri())
+                .with_trusted_dm_user_resolver(Arc::new(Vec::new))
+                .with_trusted_group_resolver(Arc::new(|| vec!["-100123".into()])),
+            );
+            let channel = crate::paced_channel::PacedChannel::wrap(
+                inner,
+                &TelegramConfig {
+                    reply_min_interval_secs: if paced { 1 } else { 0 },
+                    reply_queue_depth_max: 4,
+                    ..TelegramConfig::default()
+                },
+            );
+            let channels = Arc::new(parking_lot::RwLock::new(HashMap::from([(
+                "telegram.fixture".to_owned(),
+                channel,
+            )])));
+            let tool = PollTool::new(Arc::new(SecurityPolicy::default()), channels);
+            let result = tokio::time::timeout(
+                TELEGRAM_MOCK_TEST_TIMEOUT,
+                tool.execute(serde_json::json!({
+                    "channel":"telegram.fixture","recipient":recipient.to_string(),
+                    "question":"Choose","options":["A","B"]
+                })),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(result.success, should_send);
+            let requests = server.received_requests().await.unwrap();
+            let endpoints = requests
+                .iter()
+                .map(|request| request.url.path().rsplit('/').next().unwrap())
+                .collect::<Vec<_>>();
+            let mut expected = vec!["getChat"];
+            if group {
+                expected.extend(["getMe", "getChatMember"]);
+            }
+            if should_send {
+                expected.push("sendPoll");
+            }
+            assert_eq!(
+                endpoints, expected,
+                "one evaluation at the actual send boundary"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_paced_poll_cancellation_respects_actual_http_offer_boundary() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_api::tool::Tool;
+        use zeroclaw_config::policy::SecurityPolicy;
+        use zeroclaw_tools::poll::PollTool;
+
+        for offered in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(path_regex(r"/bot[^/]+/getMe$"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}}),
+                    ),
+                )
+                .expect(0)
+                .mount(&server)
+                .await;
+            let chat = || {
+                ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok":true,"result":{"id":123,"type":"private","username":"alice"}}),
+            )
+            };
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/getChat$"))
+                .respond_with(if offered {
+                    chat()
+                } else {
+                    chat().set_delay(Duration::from_millis(750))
+                })
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/getChat$"))
+                .respond_with(chat())
+                .expect(1)
+                .mount(&server)
+                .await;
+            let receipt = || {
+                ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok":true,"result":{"message_id":101,"chat":{"id":123},"poll":{"id":"fixture-poll"}}}),
+            )
+            };
+            if offered {
+                Mock::given(method("POST"))
+                    .and(path_regex(r"/bot[^/]+/sendPoll$"))
+                    .respond_with(receipt().set_delay(Duration::from_millis(750)))
+                    .up_to_n_times(1)
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/sendPoll$"))
+                .respond_with(receipt())
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/sendMessage$"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let inner: Arc<dyn Channel> = Arc::new(
+                TelegramChannel::new(
+                    "fixture-token".into(),
+                    "fixture",
+                    Arc::new(|| vec!["alice".into()]),
+                    false,
+                )
+                .with_api_base(server.uri())
+                .with_trusted_dm_user_resolver(Arc::new(Vec::new)),
+            );
+            let channel = crate::paced_channel::PacedChannel::wrap(
+                inner,
+                &TelegramConfig {
+                    reply_min_interval_secs: 1,
+                    reply_queue_depth_max: 4,
+                    ..TelegramConfig::default()
+                },
+            );
+            let tool = PollTool::new(
+                Arc::new(SecurityPolicy::default()),
+                Arc::new(parking_lot::RwLock::new(HashMap::from([(
+                    "telegram.fixture".to_owned(),
+                    channel,
+                )]))),
+            );
+            let request = |question: &str| {
+                serde_json::json!({
+                    "channel":"telegram.fixture","recipient":"123","question":question,"options":["A","B"]
+                })
+            };
+            let mut first = Box::pin(tool.execute(request("Cancelled")));
+            let endpoint = if offered { "sendPoll" } else { "getChat" };
+            tokio::time::timeout(TELEGRAM_MOCK_TEST_TIMEOUT, async {
+                tokio::select! {
+                    result = &mut first => panic!("poll finished before cancellation: {}", result.unwrap().success),
+                    _ = async {
+                        loop {
+                            if server.received_requests().await.unwrap().iter().any(|r| r.url.path().ends_with(endpoint)) { break; }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    } => {}
+                }
+            }).await.unwrap();
+            drop(first);
+            // A second real operation on the same recipient runs after the
+            // first worker slot terminates, including an already offered send.
+            let second = tokio::time::timeout(
+                TELEGRAM_MOCK_TEST_TIMEOUT,
+                tool.execute(request("Follow-up")),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(second.success);
+            let questions = server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.url.path().ends_with("sendPoll"))
+                .map(|r| {
+                    serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["question"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                questions,
+                if offered {
+                    vec!["Cancelled", "Follow-up"]
+                } else {
+                    vec!["Follow-up"]
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_native_poll_untrusted_negative_group_is_blocked_before_network() {
+        use wiremock::MockServer;
+        let server = MockServer::start().await;
+        let channel = multi_message_test_channel("default", 0)
+            .with_api_base(server.uri())
+            .with_trusted_group_resolver(Arc::new(|| vec!["-100123".into()]));
+        for recipient in ["-100999", "-100999:42"] {
+            let readiness = channel.native_poll_readiness(recipient).await;
+            let request_count = server.received_requests().await.unwrap().len();
+            assert_eq!(
+                (readiness, request_count),
+                (Some(ConversationCapabilityReadiness::Blocked), 0),
+                "untrusted negative group must be rejected locally"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_native_poll_positive_private_username_can_be_discovered() {
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(path_regex(r"/bot[^/]+/getMe$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}})),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/getChat$"))
+            .and(body_json(serde_json::json!({"chat_id":123})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok":true,"result":{"id":123,"type":"private","username":"alice"}})))
+            .expect(1).mount(&server).await;
+        let channel = TelegramChannel::new(
+            "fixture-token".into(),
+            "fixture",
+            Arc::new(|| vec!["alice".into()]),
+            false,
+        )
+        .with_api_base(server.uri())
+        .with_trusted_dm_user_resolver(Arc::new(Vec::new));
+        assert_eq!(
+            channel.native_poll_readiness("123").await,
+            Some(ConversationCapabilityReadiness::Available)
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn telegram_native_poll_private_peer_policy_uses_one_snapshot_and_rechecks_denial() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_api::tool::{TelegramPollOrigin, Tool, ToolExecutionContext};
+        use zeroclaw_config::policy::{AutonomyLevel, SecurityPolicy};
+        use zeroclaw_tools::{channel_capabilities::ChannelCapabilitiesTool, poll::PollTool};
+        let server = MockServer::start().await;
+        Mock::given(path_regex(r"/bot[^/]+/getMe$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}})),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getChat$"))
+            .and(body_json(serde_json::json!({"chat_id":123})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok":true,"result":{"id":123,"type":"private","username":"alice"}}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendPoll$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let peer_reads = reads.clone();
+        let channel = TelegramChannel::new(
+            "fixture-token".into(),
+            "fixture",
+            Arc::new(move || {
+                if peer_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    vec!["*".into()]
+                } else {
+                    vec!["*".into(), "!alice".into()]
+                }
+            }),
+            false,
+        )
+        .with_api_base(server.uri())
+        .with_trusted_dm_user_resolver(Arc::new(|| vec!["123".into()]));
+        // Construction consults peers to decide whether pairing is needed.
+        reads.store(0, Ordering::SeqCst);
+        let inner: Arc<dyn Channel> = Arc::new(channel);
+        let paced = crate::paced_channel::PacedChannel::wrap(
+            inner,
+            &TelegramConfig {
+                reply_min_interval_secs: 1,
+                reply_queue_depth_max: 4,
+                ..TelegramConfig::default()
+            },
+        );
+        let other: Arc<dyn Channel> = Arc::new(
+            TelegramChannel::new("unused-token".into(), "other", Arc::new(Vec::new), false)
+                .with_api_base(server.uri()),
+        );
+        let channels = Arc::new(parking_lot::RwLock::new(HashMap::from([
+            ("telegram.fixture".to_owned(), paced),
+            ("telegram.other".to_owned(), other),
+        ])));
+        let security = Arc::new(SecurityPolicy::default());
+        let readonly = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::ReadOnly,
+            ..SecurityPolicy::default()
+        });
+        let discovery = ChannelCapabilitiesTool::new(readonly.clone(), channels.clone());
+        let context = ToolExecutionContext::default().with_telegram_poll_origin(Some(
+            TelegramPollOrigin::exact("telegram", "fixture", "123"),
+        ));
+        let empty = serde_json::json!({});
+        assert!(!discovery.execute(empty.clone()).await.unwrap().success);
+        assert!(
+            !discovery
+                .execute_with_context(serde_json::json!({"channel":"telegram.other"}), &context,)
+                .await
+                .unwrap()
+                .success
+        );
+        let unavailable = ToolExecutionContext::default().with_telegram_poll_origin(Some(
+            TelegramPollOrigin::Unavailable("turn-poll-route-unavailable"),
+        ));
+        assert!(
+            !discovery
+                .execute_with_context(empty.clone(), &unavailable)
+                .await
+                .unwrap()
+                .success
+        );
+        let refused_poll = PollTool::new(readonly, channels.clone());
+        assert!(
+            !refused_poll
+                .execute_with_context(
+                    serde_json::json!({"question":"Choose","options":["A","B"]}),
+                    &context,
+                )
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let report = discovery
+            .execute_with_context(empty, &context)
+            .await
+            .unwrap();
+        assert!(report.success);
+        assert_eq!(report.output.data().unwrap()["channel"], "telegram.fixture");
+        crate::channel_capability_contract::assert_discovery_report(
+            report.output.data().unwrap(),
+            false,
+            "available",
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "one peer policy per probe");
+        let poll = PollTool::new(security, channels);
+        let result = poll
+            .execute_with_context(
+                serde_json::json!({"question":"Choose","options":["A","B"]}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "send rechecks the new deny"
+        );
+    }
+
+    #[tokio::test]
+    async fn telegram_native_poll_rechecks_group_permission_and_requires_native_result() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let allowed = Arc::new(AtomicBool::new(true));
+        let permission = allowed.clone();
+        Mock::given(method("GET"))
+            .and(path_regex(r"/bot[^/]+/getMe$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true,"username":"fixturebot"}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/getChat$"))
+            .and(body_json(serde_json::json!({"chat_id":-100123})))
+            .respond_with(move |_: &wiremock::Request| {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":{"id":-100123,"type":"supergroup","permissions":{"can_send_polls":permission.load(Ordering::SeqCst)}}}))
+            }).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getChatMember$"))
+            .and(body_json(
+                serde_json::json!({"chat_id":-100123,"user_id":99}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok":true,"result":{"status":"member","user":{"id":99}}}),
+            ))
+            .mount(&server)
+            .await;
+        let receipt_variant = Arc::new(AtomicUsize::new(0));
+        let variant = receipt_variant.clone();
+        Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/sendPoll$"))
+            .and(body_json(serde_json::json!({"chat_id":-100123,"question":"Choose","options":[{"text":"A"},{"text":"B"}],"allows_multiple_answers":false,"is_anonymous":true})))
+            .respond_with(move |_: &wiremock::Request| {
+                let result = match variant.load(Ordering::SeqCst) {
+                    0 => serde_json::json!({"message_id":101,"chat":{"id":-100123},"poll":{"id":"fixture-poll"}}),
+                    1 => serde_json::json!({"message_id":101,"chat":{"id":-100123},"poll":{"id":""}}),
+                    2 => serde_json::json!({"message_id":101,"chat":{"id":-100123},"poll":{}}),
+                    3 => serde_json::json!({"message_id":101,"chat":{"id":-100124},"poll":{"id":"fixture-poll"}}),
+                    4 => serde_json::json!({"chat":{"id":-100123},"poll":{"id":"fixture-poll"}}),
+                    _ => serde_json::json!({"message_id":0,"chat":{"id":-100123},"poll":{"id":"fixture-poll"}}),
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":result}))
+            })
+            .expect(6).mount(&server).await;
+        let channel = multi_message_test_channel("default", 0)
+            .with_api_base(server.uri())
+            .with_trusted_group_resolver(Arc::new(|| vec!["-100123".into()]));
+        let poll = PollRequest::new("-100123", "Choose", vec!["A".into(), "B".into()]);
+        assert_eq!(
+            channel.native_poll_readiness("-100123").await,
+            Some(ConversationCapabilityReadiness::Available)
+        );
+        allowed.store(false, Ordering::SeqCst);
+        assert!(channel.send_poll(&poll).await.is_err());
+        allowed.store(true, Ordering::SeqCst);
+        channel.send_poll(&poll).await.unwrap();
+        for variant in 1..=5 {
+            receipt_variant.store(variant, Ordering::SeqCst);
+            assert!(
+                channel.send_poll(&poll).await.is_err(),
+                "invalid receipt {variant}"
+            );
+        }
+        assert!(
+            channel
+                .send_poll(&PollRequest::new(
+                    "-100123",
+                    "Choose",
+                    vec!["A".into(), "A".into()]
+                ))
+                .await
+                .is_err()
+        );
+        assert!(
+            channel
+                .send_poll(&poll.with_vote_reply(PollVoteReply::InChat))
+                .await
+                .is_err()
+        );
+        for (question, first_option, count) in [
+            ("🙂".repeat(149) + "x", "🙂".repeat(49) + "x", 2),
+            ("🙂".repeat(150), "🙂".repeat(50), 10),
+        ] {
+            let mut options = vec![first_option];
+            options.extend((1..count).map(|i| format!("Option {i}")));
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/sendPoll$"))
+                .and(body_json(serde_json::json!({
+                    "chat_id": -100123,
+                    "question": question,
+                    "options": options.iter().map(|text| serde_json::json!({"text":text})).collect::<Vec<_>>(),
+                    "allows_multiple_answers": false,
+                    "is_anonymous": true,
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok":true,"result":{"message_id":102,"chat":{"id":-100123},"poll":{"id":"boundary-poll"}}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            channel
+                .send_poll(&PollRequest::new("-100123", question, options))
+                .await
+                .unwrap();
+        }
+        let requests_before = server.received_requests().await.unwrap().len();
+        for invalid in [
+            PollRequest::new(
+                "-100123",
+                "🙂".repeat(150) + "x",
+                vec!["A".into(), "B".into()],
+            ),
+            PollRequest::new("-100123", "Choose", vec!["🙂".repeat(50) + "x", "B".into()]),
+            PollRequest::new("-100123", "Choose", vec!["A".into()]),
+            PollRequest::new(
+                "-100123",
+                "Choose",
+                (0..11).map(|i| format!("Option {i}")).collect(),
+            ),
+        ] {
+            assert!(channel.send_poll(&invalid).await.is_err());
+        }
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            requests_before
+        );
+    }
+
+    #[tokio::test]
+    async fn telegram_native_poll_unknown_remote_readiness_never_sends() {
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(path_regex(r"/bot[^/]+/getMe$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}})),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getChat$"))
+            .and(body_json(serde_json::json!({"chat_id":123})))
+            // A response for a different chat is not evidence for this peer.
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok":true,"result":{"id":124,"type":"private","username":"alice"}}),
+            ))
+            .expect(2)
+            .mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendPoll$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let channel = TelegramChannel::new(
+            "fixture-token".into(),
+            "fixture",
+            Arc::new(|| vec!["alice".into()]),
+            false,
+        )
+        .with_api_base(server.uri());
+        assert_eq!(
+            channel.native_poll_readiness("123").await,
+            Some(ConversationCapabilityReadiness::Unknown)
+        );
+        assert!(
+            channel
+                .send_poll(&PollRequest::new(
+                    "123",
+                    "Choose",
+                    vec!["A".into(), "B".into()]
+                ))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn telegram_native_poll_rechecks_local_group_after_member_probe() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let trusted = Arc::new(AtomicBool::new(true));
+        let revoked = trusted.clone();
+        Mock::given(method("GET"))
+            .and(path_regex(r"/bot[^/]+/getMe$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true,"username":"fixturebot"}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getChat$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok":true,"result":{"id":-100123,"type":"supergroup","permissions":{"can_send_polls":true}}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getChatMember$"))
+            .respond_with(move |_: &wiremock::Request| {
+                // A real policy change while the remote read is in flight.
+                revoked.store(false, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok":true,"result":{"status":"member","user":{"id":99}}}),
+                )
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendPoll$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let channel = multi_message_test_channel("default", 0)
+            .with_api_base(server.uri())
+            .with_trusted_group_resolver(Arc::new(move || {
+                if trusted.load(Ordering::SeqCst) {
+                    vec!["-100123".into()]
+                } else {
+                    Vec::new()
+                }
+            }));
+        assert!(
+            channel
+                .send_poll(&PollRequest::new(
+                    "-100123",
+                    "Choose",
+                    vec!["A".into(), "B".into()]
+                ))
+                .await
+                .is_err()
+        );
     }
 
     fn multi_message_test_channel(alias: &str, multi_message_delay_ms: u64) -> TelegramChannel {
@@ -19351,60 +20138,6 @@ mod tests {
     }
 
     #[test]
-    fn telegram_markdown_to_html_escapes_quotes_in_link_href() {
-        let rendered = TelegramChannel::markdown_to_telegram_html(
-            "[click](https://example.com?q=\"x\"&a='b')",
-        );
-        assert_eq!(
-            rendered,
-            "<a href=\"https://example.com?q=&quot;x&quot;&amp;a=&#39;b&#39;\">click</a>"
-        );
-    }
-
-    #[test]
-    fn telegram_markdown_to_html_escapes_quotes_in_plain_text() {
-        let rendered = TelegramChannel::markdown_to_telegram_html("say \"hi\" & <tag> 'ok'");
-        assert_eq!(
-            rendered,
-            "say &quot;hi&quot; &amp; &lt;tag&gt; &#39;ok&#39;"
-        );
-    }
-
-    #[test]
-    fn telegram_markdown_to_html_code_block_drops_language_attribute() {
-        let rendered = TelegramChannel::markdown_to_telegram_html(
-            "```rust\" onclick=\"alert(1)\nlet x = 1;\n```",
-        );
-        assert_eq!(rendered, "<pre><code>let x = 1;</code></pre>");
-        assert!(!rendered.contains("language-"));
-        assert!(!rendered.contains("onclick"));
-    }
-
-    #[test]
-    fn telegram_markdown_to_html_wraps_table_in_pre() {
-        let rendered =
-            TelegramChannel::markdown_to_telegram_html("| A | B |\n| --- | --- |\n| 1 | 2 |\n");
-        assert!(rendered.contains("<pre><code>"));
-        assert!(rendered.contains("| A | B |"));
-        assert!(rendered.contains("| 1 | 2 |"));
-        assert!(!rendered.contains("<table"));
-    }
-
-    #[test]
-    fn telegram_markdown_to_html_escapes_formatted_table_cells() {
-        let rendered = TelegramChannel::markdown_to_telegram_html(
-            "| **A** | `x` |\n| --- | --- |\n| [n](https://example.com) | 1 |\n",
-        );
-        assert!(rendered.contains("<pre><code>"));
-        assert!(rendered.contains("**A**"));
-        assert!(rendered.contains("`x`"));
-        assert!(rendered.contains("[n](https://example.com)"));
-        assert!(!rendered.contains("<b>"));
-        assert!(!rendered.contains("<code>x</code>"));
-        assert!(!rendered.contains("<a "));
-    }
-
-    #[test]
     fn split_rich_plain_reopens_code_fence_within_limit() {
         let mut body = String::from("```\n");
         body.push_str(&"code line\n".repeat(400));
@@ -19799,6 +20532,199 @@ mod tests {
         assert!(projected.contains("- [ ] open"));
         assert!(projected.contains("| A | B |"));
         assert!(projected.contains("| 1 | 2 |"));
+    }
+
+    #[tokio::test]
+    async fn inbound_stickers_dispatch_metadata_without_file_download() {
+        use wiremock::MockServer;
+        let server = MockServer::start().await;
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["alice".into()]),
+            false,
+        )
+        .with_mock_api_base(server.uri());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut retry = None;
+        ch.voice_chats.lock().unwrap().insert("42".into());
+        for (id, animated, video, emoji, expected) in [
+            (
+                1,
+                false,
+                false,
+                Some("😀"),
+                "[Static sticker; associated emoji: 😀]",
+            ),
+            (
+                2,
+                true,
+                false,
+                Some("❤️"),
+                "[Animated sticker (TGS); associated emoji: ❤️]",
+            ),
+            (3, false, true, None, "[Video sticker (WebM)]"),
+        ] {
+            let mut update = serde_json::json!({
+                "update_id": id,
+                "message": {
+                    "message_id": id,
+                    "from": {"id": 7, "username": "alice"},
+                    "chat": {"id": 42, "type": "private"},
+                    "sticker": {
+                        "file_id": "fixture-file", "file_unique_id": "fixture-unique",
+                        "type": "regular", "width": 512, "height": 512,
+                        "is_animated": animated, "is_video": video,
+                        "set_name": "ignored_set"
+                    }
+                }
+            });
+            if let Some(emoji) = emoji {
+                update["message"]["sticker"]["emoji"] = emoji.into();
+            }
+            assert!(matches!(
+                ch.process_update(&update, &tx, &mut retry).await,
+                UpdateOutcome::Advanced
+            ));
+            let message = rx
+                .try_recv()
+                .expect("sticker must dispatch as channel content");
+            assert_eq!(message.content, expected);
+            assert_eq!(message.reply_target, "42");
+            assert!(message.attachments.is_empty());
+            assert!(ch.voice_chats.lock().unwrap().contains("42"));
+
+            // Existing sender and message scope, not the sticker's emoji, grants access.
+            update["message"]["from"] = serde_json::json!({"id": 8, "username": "other"});
+            assert!(ch.parse_update_message(&update).is_none());
+            update["message"]["from"] = serde_json::json!({"id": 7, "username": "alice"});
+            let mut malformed = update.clone();
+            malformed["message"]["sticker"]["is_animated"] = true.into();
+            malformed["message"]["sticker"]["is_video"] = true.into();
+            assert!(ch.parse_update_message(&malformed).is_none());
+            malformed = update.clone();
+            malformed["message"]["sticker"]["emoji"] = "/bind invalid".into();
+            assert!(ch.parse_update_message(&malformed).is_none());
+            malformed = update.clone();
+            malformed["message"]["sticker"]["type"] = "custom_emoji".into();
+            assert!(ch.parse_update_message(&malformed).is_none());
+        }
+        let text_update = serde_json::json!({
+            "update_id": 4,
+            "message": {
+                "message_id": 4, "from": {"id": 7, "username": "alice"},
+                "chat": {"id": 42, "type": "private"}, "text": "back to typing"
+            }
+        });
+        assert!(matches!(
+            ch.process_update(&text_update, &tx, &mut retry).await,
+            UpdateOutcome::Advanced
+        ));
+        assert_eq!(rx.try_recv().unwrap().content, "back to typing");
+        assert!(!ch.voice_chats.lock().unwrap().contains("42"));
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| {
+                    !request.url.path().contains("getFile")
+                        && !request.url.path().starts_with("/file/")
+                })
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_checklist_snapshot_dispatches_owned_plain_text_without_completer_or_download()
+    {
+        use wiremock::MockServer;
+        let server = MockServer::start().await;
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["alice".into()]),
+            false,
+        )
+        .with_mock_api_base(server.uri());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut retry = None;
+        ch.voice_chats.lock().unwrap().insert("42".into());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let update = serde_json::json!({
+            "update_id": 1,
+            "message": {
+                "message_id": 1, "date": now,
+                "from": {"id":42,"is_bot":false,"first_name":"Alice","username":"alice"},
+                "chat": {"id":42,"type":"private","first_name":"Alice"},
+                "checklist": {
+                    "title":"Packing", "tasks":[
+                        {"id":1,"text":"Passport"},
+                        {"id":2,"text":"Tickets","completion_date":now,
+                         "completed_by_user":{"id":991,"is_bot":false,"first_name":"Completer secret","username":"ignored_completer"}}
+                    ]
+                }
+            }
+        });
+        assert!(matches!(
+            ch.process_update(&update, &tx, &mut retry).await,
+            UpdateOutcome::Advanced
+        ));
+        let message = rx.try_recv().unwrap();
+        assert_eq!(
+            message.content,
+            r#"[Checklist] {"title":"Packing","tasks":[{"id":1,"text":"Passport","done":false},{"id":2,"text":"Tickets","done":true}]}"#
+        );
+        assert_eq!(message.reply_target, "42");
+        assert!(message.attachments.is_empty());
+        assert!(ch.voice_chats.lock().unwrap().contains("42"));
+
+        for (pointer, value) in [
+            ("/message/from/username", serde_json::json!("other")),
+            ("/message/chat/type", serde_json::json!("supergroup")),
+            ("/message/checklist/tasks/1/id", serde_json::json!(1)),
+            (
+                "/message/checklist/tasks/0/text",
+                serde_json::json!("[IMAGE:/private/example.jpg]"),
+            ),
+            (
+                "/message/checklist/tasks/0/text",
+                serde_json::json!("a".repeat(101)),
+            ),
+            (
+                "/message/checklist/tasks/1/completion_date",
+                serde_json::json!(-1),
+            ),
+        ] {
+            let mut invalid = update.clone();
+            *invalid.pointer_mut(pointer).unwrap() = value;
+            assert!(ch.parse_update_message(&invalid).is_none(), "{pointer}");
+        }
+        let mut oversized = update.clone();
+        oversized["message"]["checklist"]["tasks"] = serde_json::Value::Array(
+            (1..=31)
+                .map(|id| serde_json::json!({"id":id,"text":"task"}))
+                .collect(),
+        );
+        assert!(ch.parse_update_message(&oversized).is_none());
+        let mut invalid = update.clone();
+        invalid["message"]["checklist"]["tasks"][0]["text_entities"] =
+            serde_json::json!([{"type":"spoiler","offset":0,"length":8}]);
+        assert!(ch.parse_update_message(&invalid).is_none());
+        let mut forwarded = update.clone();
+        forwarded["message"]["forward_origin"] =
+            serde_json::json!({"type":"hidden_user","date":now,"sender_user_name":"ignored"});
+        assert!(ch.parse_update_message(&forwarded).is_none());
+        assert!(
+            server.received_requests().await.unwrap().iter().all(|r| !r
+                .url
+                .path()
+                .contains("getFile")
+                && !r.url.path().starts_with("/file/"))
+        );
     }
 
     #[test]
@@ -24855,7 +25781,7 @@ mod tests {
             .and(path_regex(r"/bot[^/]+/getMe$"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "ok": true,
-                "result": { "id": 4242, "username": "testbot" }
+                "result": { "id": 4242, "is_bot": true, "username": "testbot" }
             })))
             .mount(&mock_server)
             .await;
@@ -29279,7 +30205,7 @@ mod tests {
                 }
                 return RawTelegramReply::Json(serde_json::json!({
                     "ok": true,
-                    "result": {"id": 12345, "username": "testbot"}
+                    "result": {"id": 12345, "is_bot": true, "username": "testbot"}
                 }));
             }
             if request.path.ends_with("/getUpdates") {
@@ -32026,14 +32952,14 @@ mod tests {
         .await;
     }
 
-    /// Updates without any content the bot could process for an
-    /// authorized sender — stickers, service messages like
-    /// `new_chat_members` — must stay silent even from unauthorized
-    /// senders: no notice, no download, offset still advances. Without
+    /// Only updates with content the bot could process for an authorized
+    /// sender, including regular stickers, deserve an approval notice.
+    /// Malformed stickers and service messages must stay silent: no notice,
+    /// no download, offset still advances. Without
     /// this gate every join/leave/pin by a non-allowlisted group member
     /// would spam the chat with approval notices.
     #[tokio::test]
-    async fn listen_stays_silent_for_unauthorized_update_without_processable_content() {
+    async fn listen_notifies_only_unauthorized_update_with_processable_content() {
         let sticker_update = serde_json::json!({
             "update_id": 7_000,
             "message": {
@@ -32043,7 +32969,14 @@ mod tests {
                 "sticker": {"file_id": "sticker123", "width": 512, "height": 512},
             }
         });
-        assert_listen_skips_unauthorized_update(sticker_update, |ch| ch, 0).await;
+        assert_listen_skips_unauthorized_update(sticker_update.clone(), |ch| ch, 0).await;
+        let mut regular = sticker_update;
+        regular["message"]["sticker"] = serde_json::json!({
+            "file_id": "fixture-file", "file_unique_id": "fixture-unique",
+            "type": "regular", "width": 512, "height": 512,
+            "is_animated": true, "is_video": false, "emoji": "😀"
+        });
+        assert_listen_skips_unauthorized_update(regular, |ch| ch, 1).await;
 
         let service_update = serde_json::json!({
             "update_id": 7_100,
@@ -36482,7 +37415,7 @@ mod tests {
             .and(path_regex(r"/bot[^/]+/getMe$"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "ok": true,
-                "result": { "id": 4242, "username": "testbot" }
+                "result": { "id": 4242, "is_bot": true, "username": "testbot" }
             })))
             .mount(&mock_server)
             .await;

@@ -49,6 +49,7 @@ pub use zeroclaw_tools::browser_open::BrowserOpenTool;
 pub use zeroclaw_tools::calculator::CalculatorTool;
 pub use zeroclaw_tools::canvas::{ALLOWED_CONTENT_TYPES, MAX_CONTENT_SIZE};
 pub use zeroclaw_tools::canvas::{CanvasStore, CanvasTool};
+pub use zeroclaw_tools::channel_capabilities::ChannelCapabilitiesTool;
 pub use zeroclaw_tools::channel_room::ChannelRoomTool;
 #[cfg(feature = "tool-claude-code")]
 pub use zeroclaw_tools::claude_code::ClaudeCodeTool;
@@ -127,8 +128,8 @@ pub use zeroclaw_tools::report_template_tool::ReportTemplateTool;
 #[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::screenshot::ScreenshotTool;
 pub use zeroclaw_tools::send_via::{
-    AgentPeerGroupResolver, ImmediateSendRecord, SendViaLimitsResolver, SendViaTool,
-    TURN_REPLY_CONTEXT, TURN_ROUTING, TurnReplyContext, TurnRouting, TurnRoutingHandle,
+    AgentPeerGroupResolver, FinalReplyOrigin, ImmediateSendRecord, SendViaLimitsResolver, SendViaTool,
+    TURN_REPLY_CONTEXT, TURN_ROUTING, TurnReplyContext, TurnRoutingHandle, TurnRoutingState,
 };
 pub use zeroclaw_tools::sessions::{
     AcpSessionReadView, SessionDeleteTool, SessionPromptDeleteTool, SessionPromptListTool,
@@ -3565,6 +3566,13 @@ fn all_tools_with_runtime_on_thread(
         "poll",
         Arc::new(PollTool::new(security.clone(), Arc::clone(&poll_handle),))
     );
+    register_tool!(
+        "channel_capabilities",
+        Arc::new(ChannelCapabilitiesTool::new(
+            security.clone(),
+            Arc::clone(&poll_handle),
+        ))
+    );
 
     // SOP tools (registered when engine handle is provided)
     if let Some(ref sop_engine) = sop_engine {
@@ -3742,7 +3750,9 @@ fn all_tools_with_runtime_on_thread(
                     ask_user_handle,
                     channel_room_handle,
                     reaction_handle,
-                    poll_handle: root_config.tools.is_enabled("poll").then_some(poll_handle),
+                    poll_handle: (root_config.tools.is_enabled("poll")
+                        || root_config.tools.is_enabled("channel_capabilities"))
+                    .then_some(poll_handle),
                     session_memory: Some(session_memory),
                     escalate_handle,
                 });
@@ -3987,7 +3997,9 @@ fn all_tools_with_runtime_on_thread(
         ask_user_handle,
         channel_room_handle,
         reaction_handle,
-        poll_handle: root_config.tools.is_enabled("poll").then_some(poll_handle),
+        poll_handle: (root_config.tools.is_enabled("poll")
+            || root_config.tools.is_enabled("channel_capabilities"))
+        .then_some(poll_handle),
         session_memory: Some(session_memory),
         escalate_handle,
         delegate_tool: built_delegate_tool,
@@ -4784,11 +4796,20 @@ mod tests {
 
     #[tokio::test]
     async fn minimal_assembly_exposes_eleven_and_does_not_open_optional_database() {
+        assert_minimal_assembly(false).await;
+        assert_minimal_assembly(true).await;
+    }
+
+    async fn assert_minimal_assembly(discovery: bool) {
         use crate::tools::scoped::{ScopedAssembly, ScopedToolRegistry};
         let tmp = TempDir::new().unwrap();
         let mut config = Config {
             tools: zeroclaw_config::builtin_tools::BuiltinToolsConfig {
-                optional: Vec::new(),
+                optional: if discovery {
+                    vec!["channel_capabilities".into()]
+                } else {
+                    Vec::new()
+                },
                 ..zeroclaw_config::builtin_tools::BuiltinToolsConfig::default()
             },
             data_dir: tmp.path().join("data"),
@@ -4838,7 +4859,7 @@ mod tests {
         .unwrap();
         assert!(!tmp.path().join("optional.db").exists());
         assert!(built.delegate_handle.is_none());
-        assert!(built.poll_handle.is_none());
+        assert_eq!(built.poll_handle.is_some(), discovery);
         assert!(built.ask_user_handle.is_none());
         let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
             interactive: false,
@@ -4868,9 +4889,12 @@ mod tests {
             .iter()
             .map(|name| (*name).to_string())
             .collect();
+        if discovery {
+            core.push("channel_capabilities".into());
+        }
         core.sort();
         assert_eq!(names, core);
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), if discovery { 12 } else { 11 });
     }
 
     fn test_config(tmp: &TempDir) -> Config {

@@ -120,6 +120,7 @@ pub enum ChannelKind {
     Signal,
     Slack,
     Telegram,
+    TelegramAccount,
     /// Retained after the built-in Twitch channel moved to the `twitch`
     /// plugin so historical attribution records that name it still
     /// deserialize.
@@ -148,13 +149,19 @@ impl ChannelKind {
     /// Whether this channel can deliver inbound events that fan into an SOP.
     /// `Cli` is a local interactive session, `Plugin` is a synthetic attribution
     /// bucket, and `Irc`, `Twitch`, and `Wati` are retained only for historical
-    /// attribution records; none is a live background event source. Every other
-    /// kind is a real inbound channel a SOP can trigger on.
+    /// attribution records; none is a live background event source.
+    /// TelegramAccount supports ordinary text turns only, not SOP ingress.
+    /// Every other kind is a real inbound channel a SOP can trigger on.
     #[must_use]
     pub fn inbound_capable(self) -> bool {
         !matches!(
             self,
-            Self::Cli | Self::Plugin | Self::Irc | Self::Twitch | Self::Wati
+            Self::Cli
+                | Self::Plugin
+                | Self::Irc
+                | Self::Twitch
+                | Self::Wati
+                | Self::TelegramAccount
         )
     }
 
@@ -534,6 +541,16 @@ mod tests {
             .expect("historical WATI attribution must remain readable");
         assert_eq!(stored.channel_type, Some(ChannelKind::Wati));
         assert!(!ChannelKind::Wati.inbound_capable());
+    }
+
+    #[test]
+    fn telegram_account_has_distinct_attribution_without_sop_ingress() {
+        assert_eq!(ChannelKind::TelegramAccount.as_wire(), "telegram_account");
+        assert_eq!(
+            "telegram_account".parse::<ChannelKind>().unwrap(),
+            ChannelKind::TelegramAccount
+        );
+        assert!(!ChannelKind::TelegramAccount.inbound_capable());
     }
 
     #[test]

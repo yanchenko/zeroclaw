@@ -145,6 +145,7 @@ macro_rules! define_provider_ref {
 define_provider_ref!(ModelProviderRef, "providers.models");
 define_provider_ref!(TtsProviderRef, "providers.tts");
 define_provider_ref!(TranscriptionProviderRef, "providers.transcription");
+define_provider_ref!(SpeechToSpeechProviderRef, "providers.speech_to_speech");
 define_provider_ref!(ChannelRef, "channels");
 define_provider_ref!(RiskProfileRef, "risk_profiles");
 define_provider_ref!(RuntimeProfileRef, "runtime_profiles");
@@ -371,6 +372,34 @@ impl ModelProviders {
             };
         }
         for_each_model_provider_slot!(emit_get)
+    }
+
+    /// Exact explicit model alias for an auxiliary call that must not reroute.
+    /// A custom Codex endpoint can switch from OAuth to a gateway API key;
+    /// such an alternate-credential route is not an exact auxiliary choice.
+    pub fn find_exact_auxiliary_model(&self, reference: &str) -> Option<&ModelProviderConfig> {
+        let (family, alias) = reference.split_once('.')?;
+        let entry = self.find(family, alias)?;
+        let model = entry.model.as_deref()?.trim();
+        let codex = entry.requires_openai_auth
+            || matches!(
+                entry.kind.as_deref().map(str::trim),
+                Some("openai-codex" | "openai_codex" | "codex")
+            );
+        if family.is_empty()
+            || alias.is_empty()
+            || reference.len() > 256
+            || model.is_empty()
+            || model.len() > 256
+            || (codex
+                && entry
+                    .uri
+                    .as_deref()
+                    .is_some_and(|uri| !uri.trim().is_empty()))
+        {
+            return None;
+        }
+        Some(entry)
     }
 
     pub fn find_by_name(&self, name: &str) -> Option<(&'static str, String, &ModelProviderConfig)> {
@@ -908,6 +937,135 @@ mod tests {
     }
 }
 
+/// Named provider profiles are deliberately separate from the existing standalone
+/// channel configuration. These definitions do not activate a transport.
+macro_rules! define_speech_to_speech_providers {
+    ($(($family:ident, $variant:ident, $config:ident, $prefix:literal, {
+        $($credential:tt)*
+    })),+ $(,)?) => {
+        $(
+            #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+            #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+            #[prefix = $prefix]
+            pub struct $config {
+                /// Model identifier for this provider profile.
+                #[serde(default)]
+                pub model: Option<String>,
+                /// Preferred provider voice.
+                #[serde(default)]
+                pub voice: Option<String>,
+                $($credential)*
+            }
+        )+
+
+        /// Typed speech-to-speech profile maps; no runtime session is implied.
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+        #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+        #[prefix = "providers.speech_to_speech"]
+        pub struct SpeechToSpeechProviders {
+            $(
+                #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+                #[nested]
+                pub $family: HashMap<String, $config>,
+            )+
+        }
+
+        /// Borrow the exact selected family profile, without substituting
+        /// credentials or selecting a different family when an alias is missing.
+        #[derive(Debug, Clone, Copy)]
+        pub enum SpeechToSpeechProviderEntry<'a> {
+            $($variant(&'a $config),)+
+        }
+
+        impl SpeechToSpeechProviders {
+            #[must_use]
+            pub fn slot_names() -> &'static [&'static str] {
+                &[$(stringify!($family)),+]
+            }
+
+            #[must_use]
+            pub fn is_empty(&self) -> bool {
+                $(self.$family.is_empty())&&+
+            }
+
+            pub fn iter_aliases(&self) -> impl Iterator<Item = (&'static str, &str)> {
+                std::iter::empty()$(.chain(self.$family.keys().map(|alias| {
+                    (stringify!($family), alias.as_str())
+                })))+
+            }
+
+            /// Resolve an exact dotted reference to a named profile.
+            #[must_use]
+            pub fn find(
+                &self,
+                reference: &SpeechToSpeechProviderRef,
+            ) -> Option<SpeechToSpeechProviderEntry<'_>> {
+                let (family, alias) = reference.as_str().split_once('.')?;
+                match family {
+                    $(stringify!($family) => self.$family.get(alias)
+                        .map(SpeechToSpeechProviderEntry::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+define_speech_to_speech_providers! {
+    (gemini_live, GeminiLive, GeminiLiveSpeechProviderConfig,
+        "providers.speech_to_speech.gemini_live", {
+            /// API key for the selected Gemini Live profile.
+            #[serde(default)]
+            #[secret]
+            #[credential_class = "encrypted_secret"]
+            #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+            pub api_key: Option<String>,
+    }),
+    (gpt_live, GptLive, GptLiveSpeechProviderConfig,
+        "providers.speech_to_speech.gpt_live", {
+            /// Account used for voice calls.
+            #[serde(default)]
+            #[credential_class = "external_auth_store"]
+            pub auth_profile: Option<String>,
+    }),
+    (grok_live, GrokLive, GrokLiveSpeechProviderConfig,
+        "providers.speech_to_speech.grok_live", {
+            /// Account used for voice calls.
+            #[serde(default)]
+            #[credential_class = "external_auth_store"]
+            pub auth_profile: Option<String>,
+    }),
+}
+
+impl GptLiveSpeechProviderConfig {
+    /// Known subscription session shape for an explicitly authorized exchange.
+    /// Configuration shape and a named profile do not establish entitlement.
+    pub const SUBSCRIPTION_MODEL: &'static str = "gpt-live-1.1-codex";
+    pub const SUBSCRIPTION_VOICES: &'static [&'static str] = &[
+        "sol", "arbor", "breeze", "cove", "ember", "juniper", "maple", "spruce", "vale",
+    ];
+
+    pub fn subscription_profile(&self) -> Option<&str> {
+        let id = self.auth_profile.as_deref()?;
+        let name = id.strip_prefix("openai-codex:")?;
+        (self.model.as_deref() == Some(Self::SUBSCRIPTION_MODEL)
+            && self
+                .voice
+                .as_deref()
+                .is_none_or(|voice| Self::SUBSCRIPTION_VOICES.contains(&voice))
+            && !name.is_empty()
+            && name.len() <= 128
+            && !name.contains(':')
+            && !name.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .then_some(id)
+    }
+}
+
+impl GrokLiveSpeechProviderConfig {
+    pub const SUBSCRIPTION_MODEL: &'static str = "grok-voice-3.0";
+    pub const SUBSCRIPTION_VOICE: &'static str = "eve";
+}
+
 /// Top-level wrapper for every configured provider category.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -927,6 +1085,11 @@ pub struct Providers {
     #[serde(default)]
     #[nested]
     pub transcription: TranscriptionProviders,
+
+    /// Named speech-to-speech profiles. Runtime selection is a separate concern.
+    #[serde(default, skip_serializing_if = "SpeechToSpeechProviders::is_empty")]
+    #[nested]
+    pub speech_to_speech: SpeechToSpeechProviders,
 }
 
 macro_rules! emit_model_cost_rates_struct {

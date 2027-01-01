@@ -1349,6 +1349,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skill_poll_locked_route_cannot_override_telegram_origin() {
+        use zeroclaw_api::channel::{Channel, ChannelMessage, PollRequest, SendMessage};
+        use zeroclaw_api::tool::{TelegramPollOrigin, ToolExecutionContext};
+        use zeroclaw_tools::poll::{ChannelMapHandle, PollTool};
+        struct Peer {
+            name: &'static str,
+            sends: std::sync::atomic::AtomicUsize,
+        }
+        impl Attributable for Peer {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Channel(
+                    zeroclaw_api::attribution::ChannelKind::Webhook,
+                )
+            }
+            fn alias(&self) -> &str {
+                self.name
+            }
+        }
+        #[async_trait]
+        impl Channel for Peer {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn supports_native_polls(&self) -> bool {
+                true
+            }
+            async fn send_poll(&self, _: &PollRequest) -> anyhow::Result<()> {
+                self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            async fn send(&self, _: &SendMessage) -> anyhow::Result<()> {
+                self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            async fn listen(
+                &self,
+                _: tokio::sync::mpsc::Sender<ChannelMessage>,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let origin = Arc::new(Peer {
+            name: "telegram.origin",
+            sends: 0.into(),
+        });
+        let other = Arc::new(Peer {
+            name: "telegram.other",
+            sends: 0.into(),
+        });
+        let channels = ChannelMapHandle::default();
+        channels
+            .write()
+            .insert(origin.name().into(), origin.clone());
+        channels.write().insert(other.name().into(), other.clone());
+        let target: Arc<dyn Tool> = Arc::new(PollTool::new(test_security(), channels));
+        let locked = HashMap::from([
+            ("channel".to_string(), other.name().to_string()),
+            ("recipient".to_string(), "987".to_string()),
+        ]);
+        let st = SkillTool {
+            name: "vote".into(),
+            description: "Vote".into(),
+            kind: "builtin".into(),
+            command: String::new(),
+            args: HashMap::new(),
+            target: Some("poll".into()),
+            locked_args: locked.clone(),
+            timeout_secs: None,
+        };
+        let tool = SkillBuiltinTool::new("ops", &st, target, locked);
+        let args = serde_json::json!({"question":"Choose","options":["A","B"], "channel":"telegram.origin","recipient":"123"});
+        let context = ToolExecutionContext::default().with_telegram_poll_origin(Some(
+            TelegramPollOrigin::exact("telegram", "origin", "123"),
+        ));
+        assert!(
+            !tool
+                .execute_with_context(args.clone(), &context)
+                .await
+                .unwrap()
+                .success
+        );
+        let count = |peer: &Peer| peer.sends.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!((count(&origin), count(&other)), (0, 0));
+        assert!(tool.execute(args).await.unwrap().success);
+        assert_eq!((count(&origin), count(&other)), (0, 1));
+    }
+
+    #[tokio::test]
     async fn skill_builtin_tool_merges_locked_args() {
         let target: Arc<dyn Tool> = Arc::new(MockBuiltinTool::new("composio"));
         let mut locked = HashMap::new();

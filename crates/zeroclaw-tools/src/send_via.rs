@@ -1,11 +1,13 @@
 //! Per-turn output routing tool (`send_via`).
 
-use crate::helpers::outbound_attachment::read_workspace_attachment;
+use crate::helpers::outbound_attachment::{
+    read_final_workspace_attachment, read_workspace_attachment,
+};
 use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use zeroclaw_api::channel::{Channel, RoutedPeer, SendDelivery, SendMessage};
+use zeroclaw_api::channel::{Channel, ConversationCapabilityReadiness, RoutedPeer, SendDelivery, SendMessage};
 use zeroclaw_api::media::MediaAttachment;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, ToolSpec};
 use zeroclaw_config::multi_agent::OutputModality;
@@ -162,20 +164,176 @@ pub struct ImmediateSendRecord {
     pub references: Vec<String>,
 }
 
-/// One turn's routing state: routing instructions written in no-body mode and
-/// the immediate deliveries performed in body mode.
-#[derive(Debug, Default)]
-pub struct TurnRouting {
-    /// Routing instructions for the turn's main reply; the last entry wins.
-    pub routes: Vec<TurnRoutingEntry>,
-    /// Immediate (`body`) sends that were actually delivered this turn.
-    pub immediate_sends: Vec<ImmediateSendRecord>,
-}
-
 /// Handle to one turn's routing state. The orchestrator creates a fresh handle
 /// before each `run_tool_call_loop` call, scopes it into [`TURN_ROUTING`] for the
 /// duration of the loop, and reads it back after the loop completes.
-pub type TurnRoutingHandle = Arc<Mutex<TurnRouting>>;
+pub type TurnRoutingHandle = Arc<Mutex<TurnRoutingState>>;
+
+/// The same turn-local routing state also owns a single optional final
+/// attachment. Keeping the routes read-only externally makes their mutual
+/// exclusion with attachment staging an invariant, not a caller convention.
+#[derive(Default)]
+pub struct TurnRoutingState {
+    routes: Vec<TurnRoutingEntry>,
+    /// Confirmed immediate deliveries, retained for duplicate suppression.
+    pub immediate_sends: Vec<ImmediateSendRecord>,
+    origin: Option<FinalReplyOrigin>,
+    staged: Option<StagedFinalAttachment>,
+    text_only_draft: Option<String>,
+    closed: bool,
+}
+impl std::ops::Deref for TurnRoutingState {
+    type Target = [TurnRoutingEntry];
+    fn deref(&self) -> &Self::Target {
+        &self.routes
+    }
+}
+impl TurnRoutingState {
+    pub fn with_final_origin(origin: FinalReplyOrigin) -> Self {
+        Self {
+            origin: Some(origin),
+            ..Self::default()
+        }
+    }
+
+    /// Actual confirmed text-only draft on the originating channel. An
+    /// explicit late voice request cannot replace that same receipt.
+    pub fn with_text_only_draft(channel_key: String) -> Self {
+        Self {
+            text_only_draft: Some(channel_key),
+            ..Self::default()
+        }
+    }
+
+    /// Close staging after the tool loop, move bytes to the sole final consumer.
+    pub fn take_final_attachment(&mut self) -> Option<StagedFinalAttachment> {
+        self.origin = None;
+        self.closed = true;
+        self.staged.take()
+    }
+}
+
+/// Trusted current bound reply context, created only by the orchestrator.
+#[derive(Clone)]
+pub struct FinalReplyOrigin {
+    channel_key: String,
+    channel: Arc<dyn Channel>,
+    recipient: String,
+    receipt: String,
+    allowed: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+impl FinalReplyOrigin {
+    pub fn new(
+        channel_key: String,
+        channel: Arc<dyn Channel>,
+        recipient: String,
+        receipt: String,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            channel_key,
+            channel,
+            recipient,
+            receipt,
+            allowed: Arc::new(allowed),
+        }
+    }
+
+    fn matches(
+        &self,
+        key: &str,
+        channel: &Arc<dyn Channel>,
+        recipient: &str,
+        receipt: &str,
+    ) -> bool {
+        self.channel_key == key
+            && Arc::ptr_eq(&self.channel, channel)
+            && self.recipient == recipient
+            && self.receipt == receipt
+    }
+
+    async fn ready(&self) -> bool {
+        (self.allowed)()
+            && self
+                .channel
+                .final_reply_attachment_readiness(&self.recipient, &self.receipt)
+                .await
+                == ConversationCapabilityReadiness::Available
+            && (self.allowed)()
+    }
+}
+
+/// One owned attachment, deliberately not Debug or Clone. The callback
+/// rechecks the same live tool policy without reopening or changing its bytes.
+pub struct StagedFinalAttachment {
+    origin: FinalReplyOrigin,
+    attachment: MediaAttachment,
+    policy_current: Box<dyn Fn() -> bool + Send + Sync>,
+}
+impl StagedFinalAttachment {
+    pub async fn into_verified(
+        self,
+        key: &str,
+        channel: &Arc<dyn Channel>,
+        recipient: &str,
+        receipt: &str,
+    ) -> Option<MediaAttachment> {
+        if self.origin.matches(key, channel, recipient, receipt)
+            && (self.policy_current)()
+            && self.origin.ready().await
+            && (self.policy_current)()
+            && channel.final_reply_attachment_valid(&self.attachment)
+            && channel
+                .final_reply_attachment_max_bytes()
+                .is_none_or(|max| self.attachment.data.len() as u64 <= max)
+        {
+            Some(self.attachment)
+        } else {
+            None
+        }
+    }
+}
+
+fn text_only_draft_reason() -> String {
+    crate::i18n::get_required_tool_string("tool-send-via-error-text-only-draft")
+}
+
+fn text_only_draft_owns(target: Option<&str>) -> bool {
+    TURN_ROUTING
+        .try_with(|handle| {
+            handle.as_ref().is_some_and(|handle| {
+                let state = handle.lock().unwrap_or_else(|e| e.into_inner());
+                !state.closed
+                    && state
+                        .text_only_draft
+                        .as_deref()
+                        .is_some_and(|key| target.is_none_or(|target| target == key))
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn reject_text_only_draft() -> ToolResult {
+    ToolResult {
+        success: false,
+        output: ToolOutput::json(json!({"status":"rejected", "reason":text_only_draft_reason()})),
+        error: None,
+    }
+}
+
+fn has_final_reply_origin() -> bool {
+    TURN_ROUTING
+        .try_with(|handle| {
+            handle.as_ref().is_some_and(|handle| {
+                let state = handle.lock().unwrap_or_else(|e| e.into_inner());
+                !state.closed
+                    && state.origin.is_some()
+                    && state.routes.is_empty()
+                    && state.staged.is_none()
+            })
+        })
+        .unwrap_or(false)
+}
 
 /// Routing needs a live reply consumer. A registered channel alone is not
 /// evidence that the current task owns a channel turn.
@@ -252,6 +410,21 @@ fn with_advertised_attachments(
     schema
 }
 
+fn project_final_attachment_description(schema: &mut serde_json::Value, eligible: bool) {
+    let Some(description) = schema["properties"]["attachments"]["description"].as_str() else {
+        return;
+    };
+    let exception =
+        crate::i18n::get_required_tool_string("tool-send-via-final-attachment-exception");
+    let suffix = format!("\n{exception}");
+    let original = description.strip_suffix(&suffix).unwrap_or(description);
+    schema["properties"]["attachments"]["description"] = if eligible {
+        json!(format!("{original}{suffix}"))
+    } else {
+        json!(original)
+    };
+}
+
 /// Re-project deferred discovery at read time, without changing a catalog shared
 /// by concurrent turns. The send tool remains the owner of its metadata.
 pub(crate) fn contextual_discovery_spec(spec: &ToolSpec) -> Option<ToolSpec> {
@@ -260,7 +433,9 @@ pub(crate) fn contextual_discovery_spec(spec: &ToolSpec) -> Option<ToolSpec> {
     }
     let mut current = spec.clone();
     current.description = description_for_current_turn().to_string();
-    current.parameters = Arc::new(with_advertised_attachments(spec, schema_for_current_turn()));
+    let mut schema = with_advertised_attachments(spec, schema_for_current_turn());
+    project_final_attachment_description(&mut schema, has_final_reply_origin());
+    current.parameters = Arc::new(schema);
     Some(current)
 }
 
@@ -302,6 +477,7 @@ const STATIC_INVOCATION_TRIGGERS: &[&str] = &[
 const MIN_DYNAMIC_TRIGGER_LEN: usize = 3;
 
 /// Agent-callable tool for per-turn output routing and channel fanout.
+#[derive(Clone)]
 pub struct SendViaTool {
     security: Arc<SecurityPolicy>,
     channel_map: PerToolChannelHandle,
@@ -322,8 +498,9 @@ impl SendViaTool {
         }
         let mut projected = spec.clone();
         projected.description = description_for_routing(true).to_string();
-        projected.parameters =
-            Arc::new(with_advertised_attachments(spec, schema_for_routing(true)));
+        let mut schema = with_advertised_attachments(spec, schema_for_routing(true));
+        project_final_attachment_description(&mut schema, false);
+        projected.parameters = Arc::new(schema);
         Some(projected)
     }
 
@@ -564,6 +741,139 @@ impl SendViaTool {
         }
     }
 
+    fn final_attachment_target(
+        &self,
+        target: &str,
+        origin: &FinalReplyOrigin,
+        expected_group: Option<&str>,
+    ) -> Result<String, String> {
+        let (key, channel, modality, recipient, group) = self.resolve_target(target)?;
+        let matches = recipient.as_ref().is_some_and(|peer| {
+            peer.peer_route.is_none()
+                && origin.matches(&key, &channel, &peer.address, &origin.receipt)
+        });
+        if !matches
+            || modality == OutputModality::Voice
+            || !group.attachments_enabled
+            || expected_group.is_some_and(|expected| expected != group.name)
+        {
+            return Err(crate::i18n::get_required_tool_string(
+                "tool-send-via-final-attachment-error-target",
+            ));
+        }
+        if !self.security.is_tool_allowed("send_via")
+            || self
+                .security
+                .authorize_tool_operation(ToolOperation::Act, "send_via")
+                .is_err()
+        {
+            return Err(crate::i18n::get_required_tool_string(
+                "tool-send-via-final-attachment-error-permission",
+            ));
+        }
+        Ok(group.name)
+    }
+
+    async fn stage_final_attachment(
+        &self,
+        target: &str,
+        path: &str,
+    ) -> Result<(String, Option<usize>), String> {
+        let handle = TURN_ROUTING
+            .try_with(Clone::clone)
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                crate::i18n::get_required_tool_string(
+                    "tool-send-via-final-attachment-error-no-active",
+                )
+            })?;
+        // Claim the one attempt before the async file read. Racing routing
+        // instructions may win and then staging must fail without a delivery.
+        let origin = {
+            let mut state = handle.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed || !state.routes.is_empty() || state.staged.is_some() {
+                return Err(crate::i18n::get_required_tool_string(
+                    "tool-send-via-final-attachment-error-route",
+                ));
+            }
+            state.origin.take().ok_or_else(|| {
+                crate::i18n::get_required_tool_string(
+                    "tool-send-via-final-attachment-error-attempt",
+                )
+            })?
+        };
+        if !origin.ready().await {
+            return Err(crate::i18n::get_required_tool_string(
+                "tool-send-via-final-attachment-error-receipt",
+            ));
+        }
+        let group = self.final_attachment_target(target, &origin, None)?;
+        let limits = (self.attachment_limits)();
+        if limits.max_attachments == 0 {
+            return Err(crate::i18n::get_required_tool_string(
+                "tool-send-via-final-attachment-error-size",
+            ));
+        }
+        let max_bytes = limits
+            .max_attachment_bytes
+            .min(limits.max_total_attachment_bytes)
+            .min(
+                origin
+                    .channel
+                    .final_reply_attachment_max_bytes()
+                    .unwrap_or(u64::MAX),
+            );
+        let security = Arc::clone(&self.security);
+        let path = path.to_owned();
+        let attachment = tokio::task::spawn_blocking(move || {
+            read_final_workspace_attachment(&security, &path, max_bytes)
+        })
+        .await
+        .map_err(|_| {
+            crate::i18n::get_required_tool_string("tool-send-via-final-attachment-error-load")
+        })??;
+        if !origin.channel.final_reply_attachment_valid(&attachment) {
+            return Err(crate::i18n::get_required_tool_string(
+                "tool-send-via-final-attachment-error-adapter",
+            ));
+        }
+        let length = attachment.data.len() as u64;
+        let filename = attachment.file_name.clone();
+        let caption_limit = origin.channel.final_reply_attachment_caption_limit();
+        let tool = self.clone();
+        let target = target.to_owned();
+        let policy_origin = origin.clone();
+        let policy_current = Box::new(move || {
+            let limits = (tool.attachment_limits)();
+            (policy_origin.allowed)()
+                && limits.max_attachments > 0
+                && length <= limits.max_attachment_bytes
+                && length <= limits.max_total_attachment_bytes
+                && tool
+                    .final_attachment_target(&target, &policy_origin, Some(&group))
+                    .is_ok()
+        });
+        if !policy_current() || !origin.ready().await || !policy_current() {
+            return Err(crate::i18n::get_required_tool_string(
+                "tool-send-via-final-attachment-error-changed",
+            ));
+        }
+        let mut state = handle.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || !state.routes.is_empty() || state.staged.is_some() || !(origin.allowed)()
+        {
+            return Err(crate::i18n::get_required_tool_string(
+                "tool-send-via-final-attachment-error-route",
+            ));
+        }
+        state.staged = Some(StagedFinalAttachment {
+            origin,
+            attachment,
+            policy_current,
+        });
+        Ok((filename, caption_limit))
+    }
+
     /// Check that `channel` may carry attachments to this peer group, then load
     /// every path within the configured limits. All or nothing: the first
     /// refusal is returned and no attachment is kept. The file reads run on one
@@ -752,6 +1062,7 @@ impl Tool for SendViaTool {
     fn parameters_schema(&self) -> serde_json::Value {
         let mut schema = schema_for_current_turn();
         schema["properties"]["attachments"] = self.attachments_schema();
+        project_final_attachment_description(&mut schema, has_final_reply_origin());
         schema
     }
 
@@ -834,6 +1145,10 @@ impl Tool for SendViaTool {
                         });
                     }
                 };
+
+            if text_only_draft_owns(Some(&channel_key)) {
+                return Ok(reject_text_only_draft());
+            }
 
             // Fail closed: immediate-send requires a concrete recipient from the
             // peer group's external_peers. Without one we cannot address the message.
@@ -971,6 +1286,48 @@ impl Tool for SendViaTool {
 
         // ── Routing instruction mode (no body) ───────────────────────────────
         if !attachment_paths.is_empty() {
+            if text_only_draft_owns(None) {
+                return Ok(reject_text_only_draft());
+            }
+            if has_final_reply_origin() {
+                let eligible_modality = args
+                    .get("modality")
+                    .is_none_or(|value| value.is_null() || value.as_str() == Some("text"));
+                let staged = match (
+                    target.as_deref(),
+                    attachment_paths.as_slice(),
+                    eligible_modality,
+                ) {
+                    (Some(target), [path], true) => self.stage_final_attachment(target, path).await,
+                    _ => Err(crate::i18n::get_required_tool_string(
+                        "tool-send-via-final-attachment-error-shape",
+                    )),
+                };
+                return Ok(match staged {
+                    Ok((filename, caption_limit)) => {
+                        let mut result = json!({"status":"staged","attachment":filename});
+                        if let Some(limit) = caption_limit {
+                            result["caption_required"] = json!(true);
+                            result["caption_max_utf16"] = json!(limit);
+                            result["instruction"] =
+                                json!(crate::i18n::get_required_tool_string_with_args(
+                                    "tool-send-via-final-attachment-caption",
+                                    &[("limit", &limit.to_string())]
+                                ));
+                        }
+                        ToolResult {
+                            success: true,
+                            output: ToolOutput::json(result),
+                            error: None,
+                        }
+                    }
+                    Err(reason) => ToolResult {
+                        success: false,
+                        output: ToolOutput::json(json!({"status":"rejected","reason":reason})),
+                        error: None,
+                    },
+                });
+            }
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::json(json!({
@@ -1077,14 +1434,25 @@ impl Tool for SendViaTool {
         // handle into TURN_ROUTING, so concurrent turns sharing this one tool
         // never see each other's routes. Outside a scoped turn the instruction
         // is ignored (no orchestrator reads it back).
+        let mut text_only_rejected = false;
         let queued = TURN_ROUTING
             .try_with(|handle| {
                 if let Some(handle) = handle {
-                    handle
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .routes
-                        .push(entry);
+                    let mut state = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.closed || state.staged.is_some() {
+                        return false;
+                    }
+                    if state.text_only_draft.as_ref().is_some_and(|key| {
+                        // Explicit re-addressing of the same adapter would
+                        // discard the exact receipt; modality-only text is safe.
+                        resolved_channel.as_deref() == Some(key.as_str())
+                            || (resolved_channel.is_none()
+                                && matches!(resolved_modality, OutputModality::Voice))
+                    }) {
+                        text_only_rejected = true;
+                        return false;
+                    }
+                    state.routes.push(entry);
                     true
                 } else {
                     false
@@ -1097,8 +1465,10 @@ impl Tool for SendViaTool {
                 success: false,
                 output: ToolOutput::json(json!({
                     "target": resolved_channel.as_deref().unwrap_or("<originating>"),
-                    "status": "ignored",
-                    "reason": "routing is only available while handling a channel turn"
+                    "status": if has_turn_routing() { "rejected" } else { "ignored" },
+                    "reason": if text_only_rejected { text_only_draft_reason() }
+                        else if has_turn_routing() { crate::i18n::get_required_tool_string("tool-send-via-final-attachment-error-staged-route") }
+                        else { "routing is only available while handling a channel turn".to_string() }
                 })),
                 error: None,
             });
@@ -1143,6 +1513,8 @@ mod tests {
         /// What `supports_outbound_attachments` reports.
         attachments: bool,
         peer_routes: bool,
+        final_ready: std::sync::atomic::AtomicBool,
+        strict_final_document: bool,
     }
 
     impl StubChannel {
@@ -1152,6 +1524,8 @@ mod tests {
                 sent: Arc::new(parking_lot::RwLock::new(Vec::new())),
                 attachments: false,
                 peer_routes: false,
+                final_ready: std::sync::atomic::AtomicBool::new(false),
+                strict_final_document: false,
             }
         }
 
@@ -1200,6 +1574,30 @@ mod tests {
         fn supports_outbound_attachments(&self) -> bool {
             self.attachments
         }
+        fn final_reply_attachment_max_bytes(&self) -> Option<u64> {
+            self.strict_final_document.then_some(2 * 1024 * 1024)
+        }
+        fn final_reply_attachment_caption_limit(&self) -> Option<usize> {
+            self.strict_final_document.then_some(1024)
+        }
+        fn final_reply_attachment_valid(&self, attachment: &MediaAttachment) -> bool {
+            !self.strict_final_document
+                || (!attachment.data.is_empty() && attachment.file_name == "valid.txt")
+        }
+        async fn final_reply_attachment_readiness(
+            &self,
+            recipient: &str,
+            receipt: &str,
+        ) -> ConversationCapabilityReadiness {
+            if self.final_ready.load(std::sync::atomic::Ordering::SeqCst)
+                && recipient == "ana@example.com"
+                && receipt == "bound"
+            {
+                ConversationCapabilityReadiness::Available
+            } else {
+                ConversationCapabilityReadiness::Blocked
+            }
+        }
         async fn listen(
             &self,
             _tx: tokio::sync::mpsc::Sender<ChannelMessage>,
@@ -1231,7 +1629,7 @@ mod tests {
         for (name, ch) in channels {
             map.write().insert(name.to_string(), ch);
         }
-        let routing: TurnRoutingHandle = Arc::new(Mutex::new(TurnRouting::default()));
+        let routing: TurnRoutingHandle = Arc::new(Mutex::new(TurnRoutingState::default()));
         let groups = Arc::new(peer_groups);
         let inner = SendViaTool::new(
             Arc::new(SecurityPolicy::default()),
@@ -1522,6 +1920,66 @@ mod tests {
         let entries = &state.routes;
         assert_eq!(entries.len(), 1);
         assert!(matches!(entries[0].modality, OutputModality::Voice));
+    }
+
+    #[tokio::test]
+    async fn routing_confirmed_text_only_draft_rejects_late_same_route_voice() {
+        let native = Arc::new(StubChannel::new("telegram_account.private"));
+        let other = Arc::new(StubChannel::new("telegram.bot"));
+        let groups = HashMap::from([
+            (
+                "native".to_string(),
+                pg_with_peers("telegram_account.private", &["owner"], &["42"]),
+            ),
+            (
+                "bot".to_string(),
+                pg_with_peers("telegram.bot", &["owner"], &["other"]),
+            ),
+        ]);
+        let (tool, routing) = make_tool(
+            vec![
+                ("telegram_account.private", native),
+                ("telegram.bot", other),
+            ],
+            groups,
+        );
+        *routing.lock().unwrap() =
+            TurnRoutingState::with_text_only_draft("telegram_account.private".into());
+        for args in [
+            json!({"modality":"voice"}),
+            json!({"target":"native", "modality":"voice"}),
+            json!({"target":"native", "modality":"text"}),
+            json!({"target":"native", "attachments":["missing.pdf"]}),
+            json!({"target":"native", "body":"file", "attachments":["missing.pdf"]}),
+        ] {
+            let result = tool.execute(args).await.unwrap();
+            assert!(!result.success);
+            let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+            assert_eq!(
+                out["reason"].as_str().unwrap(),
+                crate::i18n::get_required_tool_string("tool-send-via-error-text-only-draft"),
+                "{out}"
+            );
+            assert!(routing.lock().unwrap().is_empty());
+        }
+        assert!(
+            tool.execute(json!({"modality":"text"}))
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(
+            tool.execute(json!({"target":"bot", "modality":"voice"}))
+                .await
+                .unwrap()
+                .success
+        );
+        let entries = routing.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].channel.is_none());
+        assert!(matches!(entries[0].modality, OutputModality::Text));
+        assert_eq!(entries[1].channel.as_deref(), Some("telegram.bot"));
+        assert!(matches!(entries[1].modality, OutputModality::Voice));
     }
 
     #[tokio::test]
@@ -2150,7 +2608,7 @@ mod tests {
         // Each turn: scope a fresh handle, queue a route, hold the scope across an
         // await so the two turns genuinely overlap, then read back only our handle.
         async fn run_turn(tool: Arc<SendViaTool>, target: &str) -> Vec<TurnRoutingEntry> {
-            let handle: TurnRoutingHandle = Arc::new(Mutex::new(TurnRouting::default()));
+            let handle: TurnRoutingHandle = Arc::new(Mutex::new(TurnRoutingState::default()));
             let target = target.to_string();
             TURN_ROUTING
                 .scope(Some(Arc::clone(&handle)), async move {
@@ -2159,7 +2617,7 @@ mod tests {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 })
                 .await;
-            handle.lock().unwrap().routes.clone()
+            handle.lock().unwrap().to_vec()
         }
 
         let (tg, mail) = tokio::join!(
@@ -2205,7 +2663,7 @@ mod tests {
         let tool = SendViaTool::new(Arc::new(SecurityPolicy::default()), map, resolver);
 
         async fn route(tool: &SendViaTool, target: &str) -> TurnRoutingEntry {
-            let handle: TurnRoutingHandle = Arc::new(Mutex::new(TurnRouting::default()));
+            let handle: TurnRoutingHandle = Arc::new(Mutex::new(TurnRoutingState::default()));
             let result = TURN_ROUTING
                 .scope(
                     Some(Arc::clone(&handle)),
@@ -2621,7 +3079,7 @@ mod tests {
         let map: PerToolChannelHandle = Arc::new(parking_lot::RwLock::new(HashMap::new()));
         map.write()
             .insert("email.default".to_string(), channel as Arc<dyn Channel>);
-        let routing: TurnRoutingHandle = Arc::new(Mutex::new(TurnRouting::default()));
+        let routing: TurnRoutingHandle = Arc::new(Mutex::new(TurnRoutingState::default()));
         let groups = Arc::new(peer_groups);
         let inner = SendViaTool::new(Arc::new(security), map, Arc::new(move || (*groups).clone()))
             .with_attachment_limits(limits);
@@ -2655,6 +3113,269 @@ mod tests {
             "reason must contain {needle:?}: {reason}"
         );
         assert!(sent.read().is_empty(), "a refused call must send nothing");
+    }
+
+    #[tokio::test]
+    async fn final_attachment_stages_once_without_generic_delivery_and_revalidates_live_policy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for change in [
+            "none",
+            "group",
+            "peer",
+            "limits",
+            "path",
+            "revoke",
+            "cancel",
+            "wrong_arc",
+        ] {
+            let fx = AttachmentFixture::new();
+            let original = b"bounded final document";
+            fx.write("file.txt", original);
+            let ch = Arc::new(StubChannel::new("email")); // generic attachments unavailable
+            ch.final_ready.store(true, Ordering::SeqCst);
+            let channel: Arc<dyn Channel> = ch.clone();
+            let map: PerToolChannelHandle = Arc::new(parking_lot::RwLock::new(HashMap::from([(
+                "email.default".into(),
+                channel.clone(),
+            )])));
+            let groups = Arc::new(parking_lot::RwLock::new(mail_group(true)));
+            let limits = Arc::new(parking_lot::RwLock::new(SendViaToolConfig::default()));
+            let allowed = Arc::new(AtomicBool::new(true));
+            let origin = FinalReplyOrigin::new(
+                "email.default".into(),
+                channel.clone(),
+                "ana@example.com".into(),
+                "bound".into(),
+                {
+                    let allowed = allowed.clone();
+                    move || allowed.load(Ordering::SeqCst)
+                },
+            );
+            let routing = Arc::new(Mutex::new(TurnRoutingState::with_final_origin(origin)));
+            let tool = TestTool {
+                inner: SendViaTool::new(Arc::new(fx.security()), map, {
+                    let groups = groups.clone();
+                    Arc::new(move || groups.read().clone())
+                })
+                .with_attachment_limits({
+                    let limits = limits.clone();
+                    Arc::new(move || limits.read().clone())
+                }),
+                routing: routing.clone(),
+            };
+            // Generic immediate sends do not acquire final-only permissions.
+            assert!(
+                !tool
+                    .execute(send_with(json!(["file.txt"])))
+                    .await
+                    .unwrap()
+                    .success
+            );
+            let schema = TURN_ROUTING
+                .scope(Some(routing.clone()), async {
+                    tool.inner.parameters_schema()
+                })
+                .await;
+            assert!(
+                schema["properties"]["attachments"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("staged, not sent")
+            );
+            let args = json!({"target":"mail","attachments":["file.txt"]});
+            let result = tool.execute(args.clone()).await.unwrap();
+            assert!(result.success);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&result.output).unwrap()["status"],
+                "staged"
+            );
+            assert!(ch.sent.read().is_empty());
+            assert!(!tool.execute(args).await.unwrap().success);
+            assert!(
+                !tool
+                    .execute(json!({"modality":"voice"}))
+                    .await
+                    .unwrap()
+                    .success
+            );
+            assert!(routing.lock().unwrap().is_empty());
+            // Live group/recipient/capability/size/authority changes fail
+            // without reloading the staged file or sending a text-only fallback.
+            match change {
+                "group" => groups.write().get_mut("mail").unwrap().attachments_enabled = false,
+                "peer" => {
+                    groups.write().get_mut("mail").unwrap().external_peers =
+                        vec![PeerUsername::new("other@example.com")]
+                }
+                "limits" => limits.write().max_attachment_bytes = 1,
+                "path" => std::fs::rename(
+                    fx.workspace.join("file.txt"),
+                    fx.workspace.join("renamed.txt"),
+                )
+                .unwrap(),
+                "revoke" => ch.final_ready.store(false, Ordering::SeqCst),
+                "cancel" => allowed.store(false, Ordering::SeqCst),
+                _ => {}
+            }
+            let final_channel: Arc<dyn Channel> = if change == "wrong_arc" {
+                Arc::new(StubChannel::new("email"))
+            } else {
+                channel
+            };
+            let staged = routing.lock().unwrap().take_final_attachment().unwrap();
+            assert!(routing.lock().unwrap().take_final_attachment().is_none());
+            let verified = staged
+                .into_verified("email.default", &final_channel, "ana@example.com", "bound")
+                .await;
+            if matches!(change, "none" | "path") {
+                assert_eq!(verified.unwrap().data, original);
+            } else {
+                assert!(verified.is_none(), "{change}");
+            }
+            assert!(ch.sent.read().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn final_attachment_rejects_extra_readable_root_but_keeps_workspace_and_existing_send() {
+        use std::sync::atomic::Ordering;
+        let fx = AttachmentFixture::new();
+        fx.write("inside.txt", b"workspace output");
+        let outside = fx.outside.join("outside.txt");
+        std::fs::write(&outside, b"external readable output").unwrap();
+        let security = SecurityPolicy {
+            allowed_roots_read_only: vec![fx.outside.clone()],
+            ..fx.security()
+        };
+        let ch = Arc::new(StubChannel::with_attachments("email"));
+        ch.final_ready.store(true, Ordering::SeqCst);
+        let (tool, routing) = attachment_tool(
+            security,
+            ch.clone(),
+            mail_group(true),
+            SendViaToolConfig::default(),
+        );
+        // Existing explicit body+attachment remains able to use the authorized
+        // readable root. Only the new final receipt scope is more restrictive.
+        assert!(
+            tool.execute(send_with(json!([outside.to_str().unwrap()])))
+                .await
+                .unwrap()
+                .success
+        );
+        assert_eq!(ch.sent.read().len(), 1);
+        for (path, expected) in [(outside.to_str().unwrap(), false), ("inside.txt", true)] {
+            *routing.lock().unwrap() = TurnRoutingState::with_final_origin(FinalReplyOrigin::new(
+                "email.default".into(),
+                ch.clone(),
+                "ana@example.com".into(),
+                "bound".into(),
+                || true,
+            ));
+            let result = tool
+                .execute(json!({"target":"mail","attachments":[path]}))
+                .await
+                .unwrap();
+            assert_eq!(result.success, expected);
+            let staged = routing.lock().unwrap().take_final_attachment();
+            assert_eq!(staged.is_some(), expected);
+            assert_eq!(ch.sent.read().len(), 1, "staging must never send directly");
+        }
+    }
+
+    #[tokio::test]
+    async fn final_attachment_staging_honors_adapter_limit_and_payload_validation() {
+        use std::sync::atomic::Ordering;
+        let fx = AttachmentFixture::new();
+        fx.write("valid.txt", b"");
+        fx.write("bad!.txt", b"file");
+        fx.write("large.txt", &vec![0; 2 * 1024 * 1024 + 1]);
+        let ch = Arc::new(StubChannel {
+            strict_final_document: true,
+            ..StubChannel::new("email")
+        });
+        ch.final_ready.store(true, Ordering::SeqCst);
+        let (tool, routing) = attachment_tool(
+            fx.security(),
+            ch.clone(),
+            mail_group(true),
+            SendViaToolConfig::default(),
+        );
+        for path in ["large.txt", "valid.txt", "bad!.txt", "valid.txt"] {
+            let successful = path == "valid.txt"
+                && std::fs::metadata(fx.workspace.join(path)).unwrap().len() > 0;
+            *routing.lock().unwrap() = TurnRoutingState::with_final_origin(FinalReplyOrigin::new(
+                "email.default".into(),
+                ch.clone(),
+                "ana@example.com".into(),
+                "bound".into(),
+                || true,
+            ));
+            let result = tool
+                .execute(json!({"target":"mail","attachments":[path]}))
+                .await
+                .unwrap();
+            assert_eq!(result.success, successful);
+            let staged = routing.lock().unwrap().take_final_attachment();
+            assert_eq!(staged.is_some(), successful);
+            if successful {
+                let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+                assert_eq!(output["caption_max_utf16"], 1024);
+                assert_eq!(output["caption_required"], true);
+            }
+            assert!(ch.sent.read().is_empty());
+            if path == "valid.txt" {
+                fx.write("valid.txt", b"accepted");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn final_attachment_wrong_target_or_existing_route_does_not_read_file() {
+        let fx = AttachmentFixture::new();
+        // Nonexistent path demonstrates rejection is before the loader.
+        let ch = Arc::new(StubChannel::new("email"));
+        ch.final_ready
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (tool, routing) = attachment_tool(
+            fx.security(),
+            ch.clone(),
+            mail_group(true),
+            SendViaToolConfig::default(),
+        );
+        for (prior_route, recipient) in [(false, "different"), (true, "ana@example.com")] {
+            *routing.lock().unwrap() = TurnRoutingState::with_final_origin(FinalReplyOrigin::new(
+                "email.default".into(),
+                ch.clone(),
+                recipient.into(),
+                "bound".into(),
+                || true,
+            ));
+            if prior_route {
+                assert!(
+                    tool.execute(json!({"modality":"text"}))
+                        .await
+                        .unwrap()
+                        .success
+                );
+            }
+            let result = tool
+                .execute(json!({"target":"mail","attachments":["absent.txt"]}))
+                .await
+                .unwrap();
+            assert!(!result.success);
+            let expected = if prior_route {
+                "tool-send-via-error-attachments-need-immediate-send"
+            } else {
+                "tool-send-via-final-attachment-error-receipt"
+            };
+            assert_eq!(
+                result.output.data().unwrap()["reason"],
+                crate::i18n::get_required_tool_string(expected)
+            );
+            assert!(routing.lock().unwrap().take_final_attachment().is_none());
+            assert!(ch.sent.read().is_empty());
+        }
     }
 
     #[tokio::test]

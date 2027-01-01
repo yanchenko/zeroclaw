@@ -5,6 +5,101 @@ use tokio_util::sync::CancellationToken;
 
 use crate::media::MediaAttachment;
 
+/// Receipt-specific deferred inbound media status, not a transport-wide grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredMediaStatus {
+    None,
+    Ready {
+        kind: DeferredMediaKind,
+        /// Positive bounded duration from exact admitted audio metadata.
+        /// Non-audio media has no duration.
+        duration_secs: Option<u64>,
+    },
+    Blocked,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredMediaKind {
+    Photo,
+    Document,
+    VoiceNote,
+    AudioFile,
+}
+
+/// On-demand evidence owned by the channel for one conversation. This is
+/// not a capability catalog or authorization to perform an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversationCapabilityReadiness {
+    /// Current adapter-owned evidence admits the capability for this exact
+    /// recipient. Delivery and remote permission are still checked at execution.
+    Available,
+    /// No native implementation for this recipient; ordinary text fallback is possible.
+    Unsupported,
+    /// The adapter cannot safely establish readiness.
+    Unknown,
+    /// The adapter knows the conversation or peer disallows the action.
+    Blocked,
+}
+
+/// Adapter declaration, independent of conversation readiness and tool policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityImplementation {
+    Implemented,
+    Unsupported,
+    #[default]
+    Unknown,
+}
+
+/// Capabilities explicitly declared by a migrated adapter. Unmigrated
+/// adapters return None; permissive legacy trait defaults are not evidence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ChannelCapabilityDeclaration {
+    pub native_poll: CapabilityImplementation,
+    /// Standalone text, distinct from completing a bound final reply.
+    pub outbound_text: CapabilityImplementation,
+    pub final_text_reply: CapabilityImplementation,
+    /// Generic question path, distinct from an ingress-bound question.
+    pub free_form_ask: CapabilityImplementation,
+    pub draft_updates: CapabilityImplementation,
+    pub explicit_reaction_add: CapabilityImplementation,
+    /// Remove the requested reaction; clearing an automatic ACK slot is not this.
+    pub reaction_remove: CapabilityImplementation,
+    /// Typed attachments on standalone sends, not inline text markers.
+    pub outbound_attachments: CapabilityImplementation,
+    pub final_reply_attachment: CapabilityImplementation,
+    pub final_reply_sticker: CapabilityImplementation,
+    pub bound_text_question: CapabilityImplementation,
+    pub turn_approval: CapabilityImplementation,
+    pub sop_approval: CapabilityImplementation,
+    /// Runtime-managed indicators, not tools the agent can invoke.
+    pub typing_indicator: CapabilityImplementation,
+    pub automatic_ack: CapabilityImplementation,
+}
+
+/// A checked native poll was not offered to the platform. Only explicit
+/// Unsupported permits a text fallback; Blocked/Unknown and actual send
+/// failures are terminal, never evidence that a different send is safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NativePollNotSent {
+    #[error("channel does not support native polls for this recipient")]
+    Unsupported,
+    #[error("native poll permission denied")]
+    Blocked,
+    #[error("native poll readiness unavailable")]
+    Unknown,
+}
+
+impl NativePollNotSent {
+    pub fn from_readiness(readiness: ConversationCapabilityReadiness) -> Option<Self> {
+        match readiness {
+            ConversationCapabilityReadiness::Available => None,
+            ConversationCapabilityReadiness::Unsupported => Some(Self::Unsupported),
+            ConversationCapabilityReadiness::Blocked => Some(Self::Blocked),
+            ConversationCapabilityReadiness::Unknown => Some(Self::Unknown),
+        }
+    }
+}
+
 /// Reserved `ChannelMessage.subject` prefix the git/forge channel uses to
 /// label SOP-ingress events. Routing is NOT keyed on this (see
 /// `ChannelMessage::internal_sop_event`); it exists so channels that fill
@@ -1153,6 +1248,11 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     async fn admit_inbound(&self, _message: &ChannelMessage) -> anyhow::Result<bool> {
         Ok(true)
     }
+    /// Revalidate a strictly owned ingress before a modifying hook can execute.
+    /// Default deny; only explicit strict ingress uses this optional check.
+    async fn inbound_authority_current(&self, _message: &ChannelMessage) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// Records only that shared processing returned, not action or delivery success.
     async fn inbound_returned(&self, _message: &ChannelMessage) -> anyhow::Result<()> {
         Ok(())
@@ -1178,6 +1278,29 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         _history_key: &str,
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Query deferred media only for the exact bound inbound receipt.
+    async fn inbound_media_status(&self, _message: &ChannelMessage) -> DeferredMediaStatus {
+        DeferredMediaStatus::None
+    }
+
+    /// Optional lifetime of a bound ordinary text receipt with revocable
+    /// peer authority. Default channels retain their usual turn lifetime.
+    async fn inbound_text_lifetime(
+        &self,
+        _message: &ChannelMessage,
+    ) -> anyhow::Result<Option<tokio_util::sync::CancellationToken>> {
+        Ok(None)
+    }
+
+    /// Materialize a bound, current inbound media receipt once.
+    async fn materialize_inbound_media(
+        &self,
+        _message: &ChannelMessage,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<(MediaAttachment, tokio_util::sync::CancellationToken)> {
+        anyhow::bail!("deferred media unsupported")
     }
 
     /// Send a message through this channel
@@ -1373,11 +1496,50 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         false
     }
 
+    /// Admission for this exact reply; existing draft transports keep their
+    /// static support contract. Receipt-bound transports may fail closed.
+    async fn draft_update_readiness(
+        &self,
+        _message: &SendMessage,
+    ) -> ConversationCapabilityReadiness {
+        if self.supports_draft_updates() {
+            ConversationCapabilityReadiness::Available
+        } else {
+            ConversationCapabilityReadiness::Unsupported
+        }
+    }
+
+    /// Visible previews cannot precede the outbound policy for this adapter.
+    fn draft_previews_require_unhooked_outbound(&self) -> bool {
+        false
+    }
+
+    /// Once a visible draft is confirmed, this adapter may only finalize it
+    /// as text on the same receipt (no attachment/voice replacement).
+    fn draft_requires_text_only(&self) -> bool {
+        false
+    }
+
+    /// Static declaration only; never substitutes for execution-time checks.
+    fn capability_declaration(&self) -> Option<ChannelCapabilityDeclaration> {
+        None
+    }
+
     /// Whether this channel can post a native poll through [`Channel::send_poll`].
     /// Callers check this before offering one, so a channel without native
     /// polls keeps whatever fallback the caller already had.
     fn supports_native_polls(&self) -> bool {
         false
+    }
+
+    /// Optional exact-recipient evidence. None means the adapter has not
+    /// implemented this probe; existing legacy send_poll behavior remains.
+    /// Some(Unknown) is not a legacy capability and must not send or fall back.
+    async fn native_poll_readiness(
+        &self,
+        _recipient: &str,
+    ) -> Option<ConversationCapabilityReadiness> {
+        None
     }
 
     /// Whether `send` actually delivers a message OUTBOUND on this channel. Default
@@ -1398,6 +1560,35 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// bytes in `MediaAttachment::data`.
     fn supports_outbound_attachments(&self) -> bool {
         false
+    }
+
+    /// Recipient- and ingress-receipt-scoped readiness for one attachment on
+    /// the current final reply. Not generic send permission. An opting-in
+    /// adapter must revalidate the exact receipt and deliver the given bytes
+    /// through `send_final` once, never silently drop them or retry an uncertain
+    /// mutation. Existing channels do not gain this capability.
+    async fn final_reply_attachment_readiness(
+        &self,
+        _recipient: &str,
+        _receipt: &str,
+    ) -> ConversationCapabilityReadiness {
+        ConversationCapabilityReadiness::Unsupported
+    }
+
+    /// Optional adapter-specific byte ceiling for a final attachment. The
+    /// staging reader must combine it with the existing tool policy ceiling.
+    fn final_reply_attachment_max_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// A nonempty final caption, measured in UTF-16 units, when the adapter
+    /// requires one. Existing immediate attachment sends are unaffected.
+    fn final_reply_attachment_caption_limit(&self) -> Option<usize> {
+        None
+    }
+    /// Validate the actual immutable bytes/name before staging succeeds and
+    /// again before final delivery. Adapters may impose stricter restrictions.
+    fn final_reply_attachment_valid(&self, _attachment: &MediaAttachment) -> bool {
+        true
     }
 
     /// Whether this channel identifies external peers by user rather than by a
@@ -1506,6 +1697,9 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     }
 
     /// Send an initial draft message. Returns a platform-specific message ID for later edits.
+    /// A receipt-bound text-only adapter returns `None` only if no visible
+    /// draft exists and the original ordinary final reply is still eligible;
+    /// an ambiguous or consumed receipt returns an error instead.
     async fn send_draft(&self, _message: &SendMessage) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
@@ -1693,6 +1887,18 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         Ok(())
     }
 
+    /// Explicitly requested reaction, distinct from an automatic acknowledgement.
+    /// Adapters with shared user identities may permit a requested add while
+    /// declining automatic acknowledgement or cleanup.
+    async fn add_explicit_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> anyhow::Result<()> {
+        self.add_reaction(channel_id, message_id, emoji).await
+    }
+
     /// Remove a reaction (emoji) from a message previously added by this bot.
     async fn remove_reaction(
         &self,
@@ -1757,6 +1963,40 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// Create a new platform room/conversation when the channel supports it.
     async fn create_room(&self, _options: &RoomCreationOptions) -> anyhow::Result<String> {
         anyhow::bail!("channel does not support room creation")
+    }
+
+    /// Evaluate and attempt one current native poll operation. Adapters
+    /// whose send_poll already evaluates exact recipient readiness should
+    /// override this to reuse that send-time check, rather than probe twice.
+    /// Cancellation may withdraw the read-only readiness phase before
+    /// offering the write, but must never cause an already offered write to
+    /// be retried or classified as definitely undelivered. Direct send_poll
+    /// callers retain the adapter's authorization checks.
+    async fn send_poll_checked(
+        &self,
+        poll: &PollRequest,
+        cancellation: &CancellationToken,
+    ) -> anyhow::Result<()> {
+        let readiness = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => anyhow::bail!("native poll cancelled before offer"),
+            readiness = self.native_poll_readiness(&poll.recipient) => readiness,
+        }
+        .unwrap_or_else(|| {
+            if self.supports_native_polls() {
+                ConversationCapabilityReadiness::Available
+            } else {
+                ConversationCapabilityReadiness::Unsupported
+            }
+        });
+        anyhow::ensure!(
+            !cancellation.is_cancelled(),
+            "native poll cancelled before offer"
+        );
+        if let Some(reason) = NativePollNotSent::from_readiness(readiness) {
+            return Err(reason.into());
+        }
+        self.send_poll(poll).await
     }
 
     /// Post a native poll when the channel supports it.

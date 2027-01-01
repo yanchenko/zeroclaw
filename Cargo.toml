@@ -26,6 +26,7 @@ members = [
   "crates/zeroclaw-providers",
   "crates/zeroclaw-memory",
   "crates/zeroclaw-channels",
+  "crates/zeroclaw-telegram-account-native",
   "crates/zeroclaw-tools",
   "crates/zeroclaw-sop-graph",
   "crates/zeroclaw-kernel",
@@ -173,6 +174,7 @@ zeroclaw-log.workspace = true
 zeroclaw-providers.workspace = true
 zeroclaw-memory.workspace = true
 zeroclaw-channels = { workspace = true, optional = true }
+zeroclaw-telegram-account-native = { path = "crates/zeroclaw-telegram-account-native", version = "0.9.2", default-features = false, optional = true, features = ["native-projection"] }
 zeroclaw-tools = { workspace = true, optional = true }
 zeroclaw-runtime = { workspace = true, optional = true }
 zeroclaw-tls = { workspace = true }
@@ -479,6 +481,10 @@ acp-bridge = ["dep:tokio-tungstenite"]
 # Channels — each forwards to zeroclaw-channels.
 channel-email = ["zeroclaw-channels/channel-email", "zeroclaw-gateway?/channel-email"]
 channel-telegram = ["zeroclaw-channels/channel-telegram"]
+channel-telegram-account = ["zeroclaw-channels/channel-telegram-account"]
+channel-telegram-account-native = ["agent-runtime", "channel-telegram-account", "dep:zeroclaw-telegram-account-native"]
+# Protected ordinary-account onboarding uses the existing daemon/gateway only.
+channel-telegram-account-web = ["channel-telegram-account-native", "gateway", "zeroclaw-telegram-account-native/web-onboarding", "zeroclaw-gateway/channel-telegram-account-web"]
 channel-lark = ["zeroclaw-channels/channel-lark"]
 channel-nostr = ["zeroclaw-channels/channel-nostr"]
 channel-matrix = ["zeroclaw-channels/channel-matrix"]
@@ -598,6 +604,8 @@ ci-all = [
     "agent-runtime",
     "channels-full",
     "channel-nostr", "channel-matrix", "whatsapp-web", "channel-wechat",
+    # Compile the explicit native host; no native library loads without local activation.
+    "channel-telegram-account-native",
     "observability-prometheus", "observability-otel",
     "hardware", "peripheral-rpi",
     "sandbox-landlock", "sandbox-bubblewrap",

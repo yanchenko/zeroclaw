@@ -234,6 +234,7 @@ pub enum AliasSource {
     ModelProviders,
     TtsProviders,
     TranscriptionProviders,
+    SpeechToSpeechProviders,
     Channels,
     RiskProfiles,
     RuntimeProfiles,

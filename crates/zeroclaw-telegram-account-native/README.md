@@ -1,0 +1,170 @@
+# Experimental native Telegram account host
+
+This unpublished, opt-in workspace component consumes the private owner
+account actor and the existing ZeroClaw channel supervisor. Enable
+`channel-telegram-account-native` explicitly in a root build (or the native
+crate's `native-projection` feature). The separate
+`channel-telegram-account-web` feature uses the existing daemon and paired local
+onboarding. No account activates without exact protected enrollment and
+explicit current consent.
+
+The trusted local caller supplies an explicit enrolled self and owner/private
+chat, a configured enabled owning agent, a private receipt database, an
+existing private TDLib database and its app credentials/encryption key, and
+an absolute trusted TDLib library. The pinned wrapper verifies the reported
+TDLib version and commit, and permits only one library load per process.
+Native library and transitive dependency trust and exclusive TDLib database
+ownership remain the caller's responsibility. That ownership must continue
+until shutdown is verified or the process has exited. A cancellation, timeout,
+or error may leave native work alive and does not establish TDLib closure.
+Do not reopen the database merely because the host returned an error.
+Nothing is downloaded or loaded automatically.
+
+The host starts the existing dispatcher, not a separate agent runtime.
+It wakes the one typed native client with an exact read-only startup request,
+then requires the initial authorization update, successful SetTdlibParameters
+reply, and Ready update before checking self, owner, and private chat. Only the
+same client's correlated metadata can establish that identity. An unsupported
+or lost authorization state, or an authority-changing/malformed relevant
+update, stops the existing-session host rather than attempting login,
+discovery, or retry.
+
+The local caller must separately present the exact enrollment for consent and
+use a fresh move-only Chat consent ticket. Native receipt capture precedes
+body projection; grant, timestamp, metadata, deadline, durable admission and
+canonical runtime binding are reapplied by the actor. The host accepts plain
+ordinary private text, the Unicode representation of regular emoji, and
+metadata-only regular stickers (static, TGS animation, or WebM video).
+The sticker's format and associated emoji reach the agent; artwork, file
+identifiers, sticker-set names, and premium animation bytes do not. It does
+not download or visually interpret stickers. Explicit regular-emoji reactions
+require a current bound owner message and tool policy; no automatic reaction
+is sent. Supported private attachments use the same Chat receipt, not separate
+per-media enrollment switches. Photo media is unavailable unless the exact receipt is
+admitted and runtime-bound, Chat consent is current, the current media
+pipeline describes images and its selected provider/model supports vision.
+The owner selects a bounded ordinary JPEG variant (at most 2 MiB and
+2048 pixels per side); spoiler, secret, animated, sticker-bearing,
+forwarded, album, and unsupported variants are rejected. The sole
+native owner verifies correlated DownloadFile and ReadFilePart replies,
+without accepting a remote or native filesystem path. Revocation stops
+unclaimed work and prevents projecting or delivering late results; no
+retry or automatic fallback is added. ZeroClaw does not retain the
+photo's inline bytes in conversation history or memory recall/consolidation. TDLib manages its
+own local cache independently.
+
+Bounded ordinary UTF-8 plain-text/Markdown documents (up to 2 MiB)
+use the same admitted private receipt. PDF, archives, arbitrary files,
+remote names and filesystem paths are not admitted. A document is downloaded
+only after the actual selected model's native tool protocol and the current
+scoped, native persistent file reader are available without prompting. Its
+generated content-addressed relative `uploads/<hash>.txt` reference is
+injected into the current-turn preamble only after workspace path and write-policy authorization.
+The document intentionally remains a persistent workspace upload after
+admission; receipt revocation or permanent message deletion cancels the
+current turn, not an already authorized shared upload. A normal subsequent
+file-reading tool call and result may be retained according to the agent's normal tool
+and history policy. TDLib may independently retain its cache on disk.
+
+Ordinary uncaptioned Ogg/Opus voice notes and recognized MP3 audio files
+(up to 2 MiB, claimed duration 1–300 seconds) use the same admitted private receipt.
+Other audio containers and unrecognized MP3 variants are rejected; signature
+recognition is not decoding. The exact owning agent must select an available
+transcription provider with both transcription and audio processing enabled
+before a native download. Only the selected provider receives the bounded
+recording; a remote provider may charge for transcription. There is no
+alternate provider, retry by the channel, or fallback to TDLib's speech
+recognition. Voice notes become spoken user text, and regular audio files
+become labelled transcript context. Only the resulting text enters normal
+agent history; no raw audio workspace upload, inline history, or transcript
+echo is created. TDLib can independently retain the native cache. A rejected
+or stale transfer is not dispatched; a static diagnostic records unavailable
+audio without logging the content.
+
+Only the verified private conversation is supported. No group, history
+fetch, arbitrary RPC or unsupported live attachment bytes are admitted.
+A previous development text-only Chat marker cannot authorize the current
+supported-content Chat policy: the exact paired operator must grant it again
+after identity verification. Voice-call consent remains independent.
+
+One final reply can claim one exact actor receipt. Outbound text uses the
+shared Telegram Markdown/HTML renderer and the pinned local TDLib parser,
+with link previews disabled. Only validated, bounded UTF-16 formatting
+entities and HTTP(S) links are accepted; unsupported or invalid formatting
+keeps the original literal text in the same typed SendMessage. This creates
+no other network request or retry. Document captions and voice notes remain
+unchanged. The optional, trusted text-only Partial mode is off by default.
+It owns the same original final-reply receipt, creates one message, and edits
+or deletes only its confirmed server ID after exact message properties and
+current actor authority. An initially selected document or voice reply stays
+final-only. A confirmed text preview cannot be replaced by late staged media
+or voice. It never retries an ambiguous write or creates a replacement final
+message. Set `channels.telegram_account.<alias>.stream_mode` to `"partial"`
+in the existing Behavior configuration to opt in; `"off"` retains final-only
+delivery, including eligible media. The selected mode is captured for the
+native host generation; a restart may be required. It is not a consent grant.
+The native owner starts
+handoff only after a genuinely idle receive and an exact current actor
+claim. Both local pending receipt and terminal server metadata are required
+for a successful reply; ambiguous or conflicting results are Unknown, never
+retried. Native shutdown seals actor authority and requires the exact Close
+reply and Closed update unless Closed was already observed.
+
+Source tests use generated typed request/metadata fixtures, real SQLite
+actor capture and bound final receipts, and the actual shared dispatcher
+registration. They do not load TDLib or log in. Actual library compatibility
+and live existing-session operation require a separately authorized local
+smoke test. No live feature claim is made by these fixtures.
+
+
+## Experimental outbound document
+
+Document delivery is a supported operation only for current explicit
+staging and receipt authorization. Fresh exact owner-chat verification must
+report native document permission, and later
+permission updates can refuse a document without revoking ordinary Chat.
+The runtime's existing `send_via` tool may stage one policy-authorized file from
+the canonical current workspace for this exact bound final reply; it does
+not send directly, accept raw paths through the native API, or retry.
+The native owner uses the staged bytes in a private 0700 directory/0600
+file on Unix, a single typed TDLib document request and exact terminal
+receipt. Document attempts allow up to 15 seconds within the existing
+receipt lifetime; no duplicate text fallback on failure. A confirmed
+terminal success/refusal removes its local snapshot. An ambiguous handoff
+seals the owner; verified native shutdown removes the snapshot. If closure
+cannot be verified, a private snapshot is retained rather than removed
+while TDLib may still be reading it; an operator may clean
+`zeroclaw-telegram-upload-*` directories after the process is definitely
+closed. TDLib's own file cache is independent. Synthetic native fixtures
+prove request construction/receipt behavior, not a live Telegram upload.
+
+
+## Experimental outbound voice note
+
+For each explicit voice reply, the trusted native host resolves only the exact
+owning agent's currently configured, enabled TTS provider from the daemon's
+live configuration. The reply is bound to that configuration revision. This is
+not a new live voice provider or Voice-call consent. Ordinary text and document
+delivery are unchanged. The existing bound reply must explicitly request
+voice-only modality, not an attachment, error notice, generic send, or another
+recipient. No alternate provider or text fallback is attempted.
+
+Native permission requires both the exact private chat's
+`can_send_voice_notes` and the enrolled owner's fresh
+`has_restricted_voice_and_video_note_messages = false` metadata. Unknown is
+denied; an optional correlated full-info query after text identity verification
+never blocks text readiness. Later scoped metadata supersedes the query.
+Reserve the one exact bound reply before synthesis, and cancel on expired
+receipt, turn/host cancellation, lost voice permission or a changed configuration
+revision. A request already
+handed to the configured TTS provider may incur its own charges.
+
+The existing TTS synthesis/Opus conversion is reused. Only bounded, nonempty
+single-stream mono Ogg/Opus output up to 2 MiB and 300 seconds of measured
+container playback is accepted (metadata validation, not full decoding; the
+provider may buffer more bytes before the acceptance check). A typed TDLib
+voice note has no caption, generated waveform, self-destruct, or second text
+message. It uses the same immutable private snapshot, one-shot receipt and
+verified-close cleanup as documents. Post-handoff permission loss seals the
+owner with Unknown, never replaying a later grant. Local wiremock/typed native
+fixtures do not contact a real TTS provider or TDLib.

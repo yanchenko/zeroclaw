@@ -32,7 +32,10 @@ enum PacedOp {
     SendWithDelivery(SendMessage),
     /// A completed assistant response. Dispatches to `inner.send_final`.
     SendFinal(SendMessage),
-    SendPoll(PollRequest),
+    SendPoll {
+        poll: PollRequest,
+        cancellation: Option<CancellationToken>,
+    },
     /// A terminal draft write. Dispatches to `inner.finalize_draft_with_modality` so the
     /// channel edits the existing draft rather than posting a new message.
     FinalizeDraft {
@@ -51,7 +54,7 @@ impl PacedOp {
             Self::Send(message) | Self::SendWithDelivery(message) | Self::SendFinal(message) => {
                 &message.recipient
             }
-            Self::SendPoll(poll) => &poll.recipient,
+            Self::SendPoll { poll, .. } => &poll.recipient,
             Self::FinalizeDraft { recipient, .. } => recipient,
         }
     }
@@ -62,7 +65,7 @@ impl PacedOp {
             Self::Send(message) | Self::SendWithDelivery(message) | Self::SendFinal(message) => {
                 message.content.chars().count()
             }
-            Self::SendPoll(poll) => {
+            Self::SendPoll { poll, .. } => {
                 poll.question.chars().count()
                     + poll
                         .options
@@ -86,10 +89,14 @@ impl PacedOp {
                 .send_final(&message)
                 .await
                 .map(|()| SendDelivery::Unconfirmed),
-            Self::SendPoll(poll) => inner
-                .send_poll(&poll)
-                .await
-                .map(|()| SendDelivery::Unconfirmed),
+            Self::SendPoll {
+                poll,
+                cancellation: Some(cancellation),
+            } => inner.send_poll_checked(&poll, &cancellation).await.map(|()| SendDelivery::Unconfirmed),
+            Self::SendPoll {
+                poll,
+                cancellation: None,
+            } => inner.send_poll(&poll).await.map(|()| SendDelivery::Unconfirmed),
             Self::FinalizeDraft {
                 recipient,
                 message_id,
@@ -122,7 +129,7 @@ struct PendingSend {
 
 impl PendingSend {
     fn is_cancelled_poll(&self) -> bool {
-        matches!(self.op, PacedOp::SendPoll(_)) && self.reply.is_closed()
+        matches!(self.op, PacedOp::SendPoll { .. }) && self.reply.is_closed()
     }
 }
 
@@ -280,7 +287,7 @@ impl PacedChannel {
                 && !state.worker_running
                 && !state.in_flight()
                 && now >= state.next_allowed_at;
-            if ready && !matches!(op, PacedOp::SendPoll(_)) {
+            if ready && !matches!(op, PacedOp::SendPoll { .. }) {
                 state.next_allowed_at = now + self.min_interval;
                 let dispatching = Arc::new(());
                 state.in_flight = Arc::downgrade(&dispatching);
@@ -300,7 +307,7 @@ impl PacedChannel {
                     "paced channel queue full: dropping newest outbound message"
                 );
                 // The poll tool treats Ok as confirmation that the poll was posted.
-                if matches!(op, PacedOp::SendPoll(_)) {
+                if matches!(op, PacedOp::SendPoll { .. }) {
                     anyhow::bail!("paced channel queue full: native poll was not sent");
                 }
                 dropped = Some(op);
@@ -564,6 +571,21 @@ impl Channel for PacedChannel {
         self.inner.supports_draft_updates()
     }
 
+    async fn draft_update_readiness(
+        &self,
+        message: &SendMessage,
+    ) -> zeroclaw_api::channel::ConversationCapabilityReadiness {
+        self.inner.draft_update_readiness(message).await
+    }
+
+    fn draft_previews_require_unhooked_outbound(&self) -> bool {
+        self.inner.draft_previews_require_unhooked_outbound()
+    }
+
+    fn draft_requires_text_only(&self) -> bool {
+        self.inner.draft_requires_text_only()
+    }
+
     /// Must be forwarded explicitly: the trait default is `false`, so without
     /// this a paced channel would be refused attachments its inner channel can
     /// deliver. Paced sends carry the whole message, attachments included.
@@ -741,6 +763,17 @@ impl Channel for PacedChannel {
         self.inner.add_reaction(channel_id, message_id, emoji).await
     }
 
+    async fn add_explicit_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<()> {
+        self.inner
+            .add_explicit_reaction(channel_id, message_id, emoji)
+            .await
+    }
+
     async fn remove_reaction(&self, channel_id: &str, message_id: &str, emoji: &str) -> Result<()> {
         self.inner
             .remove_reaction(channel_id, message_id, emoji)
@@ -782,17 +815,58 @@ impl Channel for PacedChannel {
         self.inner.invite_user(room_id, user_id).await
     }
 
+    fn capability_declaration(
+        &self,
+    ) -> Option<zeroclaw_api::channel::ChannelCapabilityDeclaration> {
+        self.inner.capability_declaration()
+    }
+
+    fn supports_outbound_send(&self) -> bool {
+        self.inner.supports_outbound_send()
+    }
+
     fn supports_native_polls(&self) -> bool {
         self.inner.supports_native_polls()
+    }
+
+    async fn native_poll_readiness(
+        &self,
+        recipient: &str,
+    ) -> Option<zeroclaw_api::channel::ConversationCapabilityReadiness> {
+        self.inner.native_poll_readiness(recipient).await
     }
 
     async fn send_poll(&self, poll: &PollRequest) -> Result<()> {
         if !self.inner.supports_native_polls() {
             return self.inner.send_poll(poll).await;
         }
-        self.paced_dispatch(PacedOp::SendPoll(poll.clone()))
-            .await
-            .map(|_| ())
+        self.paced_dispatch(PacedOp::SendPoll {
+            poll: poll.clone(),
+            cancellation: None,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn send_poll_checked(
+        &self,
+        poll: &PollRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        // The worker owns delivery after physical offer, but an abandoned
+        // caller may still withdraw the read-only readiness phase. A child
+        // token also observes cancellation from any enclosing wrapper.
+        let cancellation = cancellation.child_token();
+        let _caller = cancellation.clone().drop_guard();
+        if !self.inner.supports_native_polls() {
+            return self.inner.send_poll_checked(poll, &cancellation).await;
+        }
+        self.paced_dispatch(PacedOp::SendPoll {
+            poll: poll.clone(),
+            cancellation: Some(cancellation),
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Must be forwarded explicitly: the trait default returns `None`, so
@@ -1177,6 +1251,20 @@ mod tests {
         }
         fn supports_native_polls(&self) -> bool {
             true
+        }
+        async fn native_poll_readiness(
+            &self,
+            recipient: &str,
+        ) -> Option<zeroclaw_api::channel::ConversationCapabilityReadiness> {
+            use zeroclaw_api::channel::ConversationCapabilityReadiness::{
+                Available, Blocked, Unknown,
+            };
+            match recipient {
+                "15550001111" => Some(Available),
+                "blocked" => Some(Blocked),
+                "unknown" => Some(Unknown),
+                _ => None,
+            }
         }
         async fn send_poll(&self, poll: &zeroclaw_api::channel::PollRequest) -> Result<()> {
             assert_eq!(poll.question, "Which tasting slot?");
@@ -2028,6 +2116,15 @@ mod tests {
             },
         );
 
+        use zeroclaw_api::channel::ConversationCapabilityReadiness::{Available, Blocked, Unknown};
+        for (recipient, expected) in [
+            ("15550001111", Some(Available)),
+            ("blocked", Some(Blocked)),
+            ("unknown", Some(Unknown)),
+            ("legacy", None),
+        ] {
+            assert_eq!(paced.native_poll_readiness(recipient).await, expected);
+        }
         assert!(paced.supports_native_polls());
         paced
             .send_poll(&zeroclaw_api::channel::PollRequest::new(

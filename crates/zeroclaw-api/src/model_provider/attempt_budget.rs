@@ -6,9 +6,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// The caller creates one budget for the whole operation, including repairs,
 /// adapter retries and provider failover. Clones share its remaining allowance.
 /// This does not count remote executions or replace usage accounting.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GenerationAttemptBudget {
     remaining: Arc<AtomicUsize>,
+    admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl std::fmt::Debug for GenerationAttemptBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenerationAttemptBudget")
+            .field("remaining", &self.remaining())
+            .field("guarded", &self.admission.is_some())
+            .finish()
+    }
 }
 
 impl GenerationAttemptBudget {
@@ -16,6 +26,18 @@ impl GenerationAttemptBudget {
     pub fn new(attempts: usize) -> Self {
         Self {
             remaining: Arc::new(AtomicUsize::new(attempts)),
+            admission: None,
+        }
+    }
+
+    /// Recheck protected authority at the existing physical submission
+    /// boundary, after any request preparation. Denial permanently retires
+    /// this operation's attempt allowance.
+    #[must_use]
+    pub fn guarded(attempts: usize, admission: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        Self {
+            remaining: Arc::new(AtomicUsize::new(attempts)),
+            admission: Some(admission),
         }
     }
 
@@ -37,6 +59,10 @@ impl GenerationAttemptBudget {
     /// Spend immediately before starting generation I/O, after request building.
     /// There is no refund: a failed or cancelled send may have reached the server.
     pub fn try_spend(&self) -> Result<(), GenerationAttemptBudgetExhausted> {
+        if self.admission.as_ref().is_some_and(|current| !current()) {
+            self.remaining.store(0, Ordering::Relaxed);
+            return Err(GenerationAttemptBudgetExhausted::default());
+        }
         self.remaining
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                 remaining.checked_sub(1)

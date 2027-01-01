@@ -485,7 +485,7 @@ mod tests {
                 .contains("\"required\":[\"target\",\"body\"]")
         );
 
-        let routing = Arc::new(Mutex::new(crate::send_via::TurnRouting::default()));
+        let routing = Arc::new(Mutex::new(crate::send_via::TurnRoutingState::default()));
         let channel = crate::send_via::TURN_ROUTING
             .scope(Some(routing), search.execute(query.clone()))
             .await
@@ -497,7 +497,7 @@ mod tests {
                 .contains("\"required\":[\"target\",\"body\"]")
         );
         for keyword in ["voice", "text only"] {
-            let handle = Arc::new(Mutex::new(crate::send_via::TurnRouting::default()));
+            let handle = Arc::new(Mutex::new(crate::send_via::TurnRoutingState::default()));
             let found = crate::send_via::TURN_ROUTING
                 .scope(
                     Some(handle),
@@ -513,9 +513,9 @@ mod tests {
         }
         let listing = crate::send_via::TURN_ROUTING
             .scope(
-                Some(Arc::new(
-                    Mutex::new(crate::send_via::TurnRouting::default()),
-                )),
+                Some(Arc::new(Mutex::new(
+                    crate::send_via::TurnRoutingState::default(),
+                ))),
                 async {
                     {
                         let mut fresh = ActivatedToolSet::new();

@@ -182,6 +182,38 @@ message so the marker grammar behaves the same on every channel. A message
 whose text is longer than the Bot API's 1024-character caption limit also
 keeps the text in its own message.
 
+### Incoming stickers
+
+Regular static, animated (TGS), and video (WebM) stickers become a short
+text description of the format and associated emoji, if supplied. This
+does not describe the artwork itself. ZeroClaw does not download the
+sticker, its thumbnail, or its premium animation, or treat it as a GIF.
+The existing sender, chat, topic, and group mention rules apply. Mask and
+custom-emoji sticker types are not processed as regular stickers.
+
+### Experimental ordinary-account deferred media ingress
+
+The optional programmatic native account host supports static JPEG photos
+when a trusted caller explicitly enables it. It does not enable a new Bot
+API feature or an ordinary-account daemon/configuration factory. Photo bytes
+are acquired only for the bound current owner receipt and an eligible vision
+pipeline, not for an album, sticker, or arbitrary file path.
+A separate trusted programmatic opt-in admits bounded UTF-8 text/Markdown
+documents only when the selected model supports native tool calls and the
+current scoped agent can use its native persistent workspace reader without
+approval. Uploads use generated relative content-addressed paths and remain
+in the workspace by design, subject to the normal agent file-reading policy.
+Two further trusted programmatic opt-ins admit uncaptioned Ogg/Opus voice
+notes and recognized MP3 audio files, bounded by the same receipt-owned
+download (2 MiB and claimed duration of at most 300 seconds). Only the
+owning agent's explicitly selected transcription provider is used when both
+transcription and audio processing are enabled. A remote transcription
+service may charge. The resulting text enters the ordinary agent turn;
+raw bytes are not uploaded to the workspace, stored in history, or echoed.
+TDLib may retain its own local cache. Other document and audio formats,
+groups, media and ordinary-account web activation are not implied. See the native account host README for its trust and
+lifecycle contract.
+
 ### Voice-note transcripts
 
 When `[transcription]` is enabled, ZeroClaw transcribes eligible Telegram voice notes and audio file messages and passes the text to the agent as `[Voice] ...`. In an active turn, the sender does not see that text by default, so a misheard word only shows up in the agent's answer.
@@ -562,3 +594,41 @@ The full Telegram field list is generated from the live configuration schema:
 - [Channel runtime lifecycle](../architecture/channel-runtime-lifecycle.md)
 - [Service management](../setup/service.md)
 - [Observability](../ops/observability.md)
+
+### Ordinary Telegram Account: explicitly trusted group text
+
+This is distinct from Bot API `channels.telegram.<alias>` and from the
+ordinary account's protected private owner binding. In an already enrolled
+and authorized Telegram Account profile, an operator may explicitly list
+negative native chat IDs, or exact chat:topic IDs:
+
+```toml
+[channels.telegram_account.private]
+trusted_groups = ["-1001234567890", "-1009876543210:42"]
+```
+
+The array defaults to empty. Wildcards, username scopes, noncanonical IDs,
+and automatic group joining are not supported. The ordinary account must
+already be a member with ordinary text permissions. It only handles text
+that directly mentions its authenticated identity or replies to its own
+message within the same trusted chat/topic. No passive conversation capture,
+group media downloads, group reactions, typing, drafts, voice, group
+administration, approvals, SOP controls, or arbitrary proactive sends are
+granted. The configured agent's ordinary allowed tools and channel tool
+exclusions still apply. Group/topic history is separate from protected
+private-owner history.
+
+The native receive owner verifies exact group type, self and sender
+membership, ordinary sender identity, and actual address metadata before
+extracting bounded text. When verification is busy, up to eight addressed
+candidates can wait in an original-deadline, metadata-only FIFO; expired,
+revoked, or overflow candidates fail closed with a diagnostic. A final reply
+rechecks membership and sends exactly one response in the original topic to
+the original message. Telegram
+ordinary accounts do not receive bot-only `updateChatMember` events: observed
+group restrictions and configuration changes revoke outstanding turns, and
+fresh correlated reads at ingress and before final handoff fail closed on
+missing or stale evidence. TDLib has no atomic membership-conditioned write,
+so membership can still change after the final verified snapshot and before
+Telegram processes the send; this is not an instantaneous revocation
+guarantee. Ambiguous writes are not retried.

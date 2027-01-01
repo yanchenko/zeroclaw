@@ -139,6 +139,10 @@ pub struct DaemonRegistry {
     pub(super) channel_available: Option<crate::quickstart::ChannelAvailable>,
     gateway_start: Option<GatewayStarter>,
     channels_start: Option<ChannelsStarter>,
+    // True only when the trusted root composition verified an externally
+    // managed candidate for this generation. A config declaration is not a
+    // native transport registration.
+    pub(super) managed_channel_candidate: bool,
     channel_registry_clearer: Option<ChannelRegistryClearer>,
     socket_start: Option<SocketStarter>,
     wss_start: Option<RpcStarter>,
@@ -188,7 +192,20 @@ impl DaemonRegistry {
     }
 
     pub fn register_channels(&mut self, starter: ChannelsStarter) -> &mut Self {
+        self.register_channels_with_managed_candidate(starter, false)
+    }
+
+    /// Register the existing channel supervisor starter together with a
+    /// generation-bound, separately verified managed-account candidate.
+    /// The starter still performs the actual one-use claim; the hint only
+    /// permits the supervisor to run for an otherwise native-only config.
+    pub fn register_channels_with_managed_candidate(
+        &mut self,
+        starter: ChannelsStarter,
+        managed_candidate: bool,
+    ) -> &mut Self {
         self.channels_start = Some(starter);
+        self.managed_channel_candidate = managed_candidate;
         self
     }
 
