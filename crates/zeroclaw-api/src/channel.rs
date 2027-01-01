@@ -40,6 +40,91 @@ pub enum ConversationCapabilityReadiness {
     Blocked,
 }
 
+/// A regular sticker selected by associated emoji, optionally from a named set.
+/// The transport resolves its own server-owned file reference; callers never
+/// provide raw file IDs, paths, URLs or another account's reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StickerSelection {
+    pack: Option<String>,
+    emoji: String,
+}
+impl StickerSelection {
+    pub fn new(pack: &str, emoji: &str) -> Option<Self> {
+        if pack.len() > 64
+            || !pack.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            || !pack.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !is_bounded_sticker_emoji(emoji)
+        {
+            return None;
+        }
+        Some(Self {
+            pack: Some(pack.to_owned()),
+            emoji: emoji.to_owned(),
+        })
+    }
+    /// Search by emoji without naming a set. Only a channel that explicitly
+    /// supports public sticker search may execute this selection.
+    pub fn search(emoji: &str) -> Option<Self> {
+        is_bounded_sticker_emoji(emoji).then(|| Self {
+            pack: None,
+            emoji: emoji.to_owned(),
+        })
+    }
+    pub fn pack(&self) -> Option<&str> {
+        self.pack.as_deref()
+    }
+    pub fn emoji(&self) -> &str {
+        &self.emoji
+    }
+
+    pub fn matches_named_pack(&self, name: &str) -> bool {
+        self.pack()
+            .is_some_and(|pack| pack.eq_ignore_ascii_case(name))
+    }
+
+    /// Select exactly one eligible sticker with the requested emoji. The
+    /// adapter supplies an emoji only for candidates with valid platform
+    /// metadata, regular type and no premium requirement.
+    pub fn select_unique_eligible<T>(
+        &self,
+        candidates: impl Iterator<Item = T>,
+        eligible_emoji: impl Fn(&T) -> Option<&str>,
+    ) -> Result<T, NamedStickerMatchError> {
+        let mut candidates =
+            candidates.filter(|candidate| eligible_emoji(candidate) == Some(self.emoji()));
+        let selected = candidates
+            .next()
+            .ok_or(NamedStickerMatchError::Unavailable)?;
+        if candidates.next().is_some() {
+            return Err(NamedStickerMatchError::Ambiguous);
+        }
+        Ok(selected)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NamedStickerMatchError {
+    #[error("Telegram sticker emoji unavailable in this set")]
+    Unavailable,
+    #[error("Telegram sticker emoji is ambiguous in this set")]
+    Ambiguous,
+}
+
+/// Trusted, turn-owned current policy fence carried to the irreversible native
+/// send boundary. It is not a model parameter or an authorization by itself.
+pub type FinalStickerPolicy = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Bounded associated emoji metadata shared by inbound and outbound stickers.
+pub fn is_bounded_sticker_emoji(emoji: &str) -> bool {
+    emoji.len() <= 64
+        && !emoji.is_ascii()
+        && !emoji.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || (ch.is_ascii() && !ch.is_ascii_digit() && ch != '#' && ch != '*')
+        })
+}
+
 /// Adapter declaration, independent of conversation readiness and tool policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,59 +183,6 @@ impl NativePollNotSent {
             ConversationCapabilityReadiness::Unknown => Some(Self::Unknown),
         }
     }
-}
-
-/// A regular sticker selected by associated emoji, optionally from a named set.
-/// The transport resolves its own server-owned file reference; callers never
-/// provide raw file IDs, paths, URLs or another account's reference.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StickerSelection {
-    pack: Option<String>,
-    emoji: String,
-}
-impl StickerSelection {
-    pub fn new(pack: &str, emoji: &str) -> Option<Self> {
-        if pack.len() > 64
-            || !pack.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-            || !pack.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            || !is_bounded_sticker_emoji(emoji)
-        {
-            return None;
-        }
-        Some(Self {
-            pack: Some(pack.to_owned()),
-            emoji: emoji.to_owned(),
-        })
-    }
-    /// Search by emoji without naming a set. Only a channel that explicitly
-    /// supports public sticker search may execute this selection.
-    pub fn search(emoji: &str) -> Option<Self> {
-        is_bounded_sticker_emoji(emoji).then(|| Self {
-            pack: None,
-            emoji: emoji.to_owned(),
-        })
-    }
-    pub fn pack(&self) -> Option<&str> {
-        self.pack.as_deref()
-    }
-    pub fn emoji(&self) -> &str {
-        &self.emoji
-    }
-}
-
-/// Trusted, turn-owned current policy fence carried to the irreversible native
-/// send boundary. It is not a model parameter or an authorization by itself.
-pub type FinalStickerPolicy = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
-
-/// Bounded associated emoji metadata shared by inbound and outbound stickers.
-pub fn is_bounded_sticker_emoji(emoji: &str) -> bool {
-    emoji.len() <= 64
-        && !emoji.is_ascii()
-        && !emoji.chars().any(|ch| {
-            ch.is_control()
-                || ch.is_whitespace()
-                || (ch.is_ascii() && !ch.is_ascii_digit() && ch != '#' && ch != '*')
-        })
 }
 
 /// Reserved `ChannelMessage.subject` prefix the git/forge channel uses to

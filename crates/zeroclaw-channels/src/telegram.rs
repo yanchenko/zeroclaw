@@ -12158,27 +12158,26 @@ impl Channel for TelegramChannel {
         anyhow::ensure!(
             set.get("name")
                 .and_then(|v| v.as_str())
-                .is_some_and(|name| name.eq_ignore_ascii_case(pack))
+                .is_some_and(|name| selection.matches_named_pack(name))
                 && set.get("sticker_type").and_then(|v| v.as_str()) == Some("regular"),
             "Telegram regular sticker set unavailable"
         );
-        let mut candidates = set
-            .get("stickers")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-            .filter(|sticker| {
-                regular_sticker_format(sticker).is_some()
-                    && sticker.get("emoji").and_then(|v| v.as_str()) == Some(selection.emoji())
-                    && sticker.get("premium_animation").is_none_or(|v| v.is_null())
-            });
-        let sticker = candidates
-            .next()
-            .context("Telegram sticker emoji unavailable in this set")?;
-        anyhow::ensure!(
-            candidates.next().is_none(),
-            "Telegram sticker emoji is ambiguous in this set"
-        );
+        let sticker = selection.select_unique_eligible(
+            set.get("stickers")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten(),
+            |sticker| {
+                regular_sticker_format(sticker)?;
+                if sticker
+                    .get("premium_animation")
+                    .is_some_and(|value| !value.is_null())
+                {
+                    return None;
+                }
+                sticker.get("emoji").and_then(|value| value.as_str())
+            },
+        )?;
         let file = sticker
             .get("file_id")
             .and_then(|v| v.as_str())
@@ -13421,6 +13420,164 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn telegram_final_sticker_resolves_exact_set_then_sends_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+        use zeroclaw_api::telegram_sticker_test_cases::{CASES, Candidate, EMOJI, PACK, SUCCESS};
+        for (mode, case) in CASES.iter().map(|case| (case.name, case)).chain(
+            ["revoked", "policy_revoked", "wrong_receipt"]
+                .into_iter()
+                .map(|mode| (mode, &SUCCESS)),
+        ) {
+            let should_send = case.expected.is_some()
+                && !matches!(mode, "revoked" | "policy_revoked" | "wrong_receipt");
+            let server = MockServer::start().await;
+            let allowed = Arc::new(AtomicBool::new(true));
+            let peers = Arc::clone(&allowed);
+            let channel = TelegramChannel::new(
+                "fixture-token".into(),
+                "fixture",
+                Arc::new(move || {
+                    if peers.load(Ordering::SeqCst) {
+                        vec!["123".into()]
+                    } else {
+                        vec![]
+                    }
+                }),
+                false,
+            )
+            .with_api_base(server.uri())
+            .with_streaming(StreamMode::Off, 0);
+            let receipt = if mode == "wrong_receipt" {
+                "telegram_999_42"
+            } else {
+                "telegram_123_42"
+            };
+            let mut inbound =
+                ChannelMessage::new(receipt, "123", "123", "send me a sticker", "telegram", 1);
+            inbound.channel_alias = Some("fixture".into());
+            let message = SendMessage::reply_to(&inbound, EMOJI).suppress_voice();
+            let stickers: Vec<_> = case
+                .candidates
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, candidate)| {
+                    let mut sticker = serde_json::json!({
+                        "type": if candidate == Candidate::NonRegular {"mask"} else {"regular"},
+                        "file_id": format!("opaque-file-{index}"),
+                        "file_unique_id": format!("stable-id-{index}"),
+                        "width":512,"height":512,"is_animated":false,"is_video":false,
+                        "emoji":candidate.emoji(),
+                    });
+                    if candidate == Candidate::Premium {
+                        sticker["premium_animation"] =
+                            serde_json::json!({"file_id":"premium-animation"});
+                    }
+                    sticker
+                })
+                .collect();
+            let set = serde_json::json!({"ok":true,"result":{
+                "name":case.returned_pack,
+                "sticker_type":if case.regular_set {"regular"} else {"mask"},
+                "stickers":stickers
+            }});
+            let revoke = Arc::clone(&allowed);
+            let mut config = Config::default();
+            config
+                .channels
+                .telegram
+                .insert("fixture".into(), TelegramConfig::default());
+            let live = zeroclaw_config::live::LiveConfig::new(config);
+            let authorizer = live.handle();
+            let policy_current: FinalStickerPolicy = Arc::new(move || {
+                !authorizer
+                    .read()
+                    .channels
+                    .excluded_tools_for("telegram", Some("fixture"))
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|tool| tool == "send_via")
+            });
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/getStickerSet$"))
+                .and(body_json(serde_json::json!({"name":PACK})))
+                .respond_with(move |_: &Request| {
+                    if mode == "revoked" {
+                        revoke.store(false, Ordering::SeqCst);
+                    }
+                    if mode == "policy_revoked" {
+                        let mut config = live.snapshot();
+                        config
+                            .channels
+                            .telegram
+                            .get_mut("fixture")
+                            .unwrap()
+                            .excluded_tools = vec!["send_via".into()];
+                        live.publish(live.next_revision().unwrap(), config).unwrap();
+                    }
+                    ResponseTemplate::new(200).set_body_json(set.clone())
+                })
+                .expect(if mode == "wrong_receipt" { 0 } else { 1 })
+                .mount(&server)
+                .await;
+            let selected = case.expected.unwrap_or_default();
+            Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/sendSticker$")).and(body_json(serde_json::json!({"chat_id":123,"sticker":format!("opaque-file-{selected}")})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":{"chat":{"id":123},"message_id":43,"sticker":{"file_unique_id":format!("stable-id-{selected}")}}})))
+                .expect(usize::from(should_send)).mount(&server).await;
+            assert_eq!(
+                channel.final_reply_sticker_readiness("123", receipt).await
+                    == ConversationCapabilityReadiness::Available,
+                mode != "wrong_receipt"
+            );
+            // Public search is not available even in an eligible private chat.
+            if mode == SUCCESS.name {
+                assert!(!channel.supports_final_sticker_search());
+                assert!(
+                    channel
+                        .send_final_sticker(
+                            &message,
+                            StickerSelection::search(EMOJI).unwrap(),
+                            policy_current.clone(),
+                        )
+                        .await
+                        .is_err()
+                );
+                assert!(server.received_requests().await.unwrap().is_empty());
+            }
+            let result = channel
+                .send_final_sticker(
+                    &message,
+                    StickerSelection::new(PACK, EMOJI).unwrap(),
+                    policy_current,
+                )
+                .await;
+            assert_eq!(result.is_ok(), should_send, "{mode}");
+            match mode {
+                "ambiguous" => assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Telegram sticker emoji is ambiguous in this set",
+                ),
+                "wrong_emoji" | "premium_only" | "nonregular_only" => assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Telegram sticker emoji unavailable in this set",
+                ),
+                _ => {}
+            }
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                if mode == "wrong_receipt" {
+                    0
+                } else {
+                    1 + usize::from(should_send)
+                },
+                "{mode}",
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn telegram_poll_tool_evaluates_once_at_actual_direct_or_paced_send() {
         use wiremock::matchers::{body_json, method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -13688,136 +13845,6 @@ mod tests {
                     vec!["Cancelled", "Follow-up"]
                 } else {
                     vec!["Follow-up"]
-                }
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn telegram_final_sticker_resolves_exact_set_then_sends_once() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use wiremock::matchers::{body_json, method, path_regex};
-        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
-        for mode in [
-            "success",
-            "ambiguous",
-            "revoked",
-            "policy_revoked",
-            "wrong_receipt",
-        ] {
-            let server = MockServer::start().await;
-            let allowed = Arc::new(AtomicBool::new(true));
-            let peers = Arc::clone(&allowed);
-            let channel = TelegramChannel::new(
-                "fixture-token".into(),
-                "fixture",
-                Arc::new(move || {
-                    if peers.load(Ordering::SeqCst) {
-                        vec!["123".into()]
-                    } else {
-                        vec![]
-                    }
-                }),
-                false,
-            )
-            .with_api_base(server.uri())
-            .with_streaming(StreamMode::Off, 0);
-            let receipt = if mode == "wrong_receipt" {
-                "telegram_999_42"
-            } else {
-                "telegram_123_42"
-            };
-            let mut inbound =
-                ChannelMessage::new(receipt, "123", "123", "send me a sticker", "telegram", 1);
-            inbound.channel_alias = Some("fixture".into());
-            let message = SendMessage::reply_to(&inbound, "👍").suppress_voice();
-            let candidate = serde_json::json!({"type":"regular","file_id":"opaque-file","file_unique_id":"stable-id",
-                "width":512,"height":512,"is_animated":false,"is_video":false,"emoji":"👍"});
-            let stickers = if mode == "ambiguous" {
-                vec![candidate.clone(), candidate]
-            } else {
-                vec![candidate]
-            };
-            let set = serde_json::json!({"ok":true,"result":{"name":"TestPack","sticker_type":"regular","stickers":stickers}});
-            let revoke = Arc::clone(&allowed);
-            let mut config = Config::default();
-            config
-                .channels
-                .telegram
-                .insert("fixture".into(), TelegramConfig::default());
-            let live = zeroclaw_config::live::LiveConfig::new(config);
-            let authorizer = live.handle();
-            let policy_current: FinalStickerPolicy = Arc::new(move || {
-                !authorizer
-                    .read()
-                    .channels
-                    .excluded_tools_for("telegram", Some("fixture"))
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|tool| tool == "send_via")
-            });
-            Mock::given(method("POST"))
-                .and(path_regex(r"/bot[^/]+/getStickerSet$"))
-                .and(body_json(serde_json::json!({"name":"TestPack"})))
-                .respond_with(move |_: &Request| {
-                    if mode == "revoked" {
-                        revoke.store(false, Ordering::SeqCst);
-                    }
-                    if mode == "policy_revoked" {
-                        let mut config = live.snapshot();
-                        config
-                            .channels
-                            .telegram
-                            .get_mut("fixture")
-                            .unwrap()
-                            .excluded_tools = vec!["send_via".into()];
-                        live.publish(live.next_revision().unwrap(), config).unwrap();
-                    }
-                    ResponseTemplate::new(200).set_body_json(set.clone())
-                })
-                .expect(if mode == "wrong_receipt" { 0 } else { 1 })
-                .mount(&server)
-                .await;
-            Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/sendSticker$")).and(body_json(serde_json::json!({"chat_id":123,"sticker":"opaque-file"})))
-                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":{"chat":{"id":123},"message_id":43,"sticker":{"file_unique_id":"stable-id"}}})))
-                .expect(if mode == "success" { 1 } else { 0 }).mount(&server).await;
-            assert_eq!(
-                channel.final_reply_sticker_readiness("123", receipt).await
-                    == ConversationCapabilityReadiness::Available,
-                mode != "wrong_receipt"
-            );
-            // The public search selector is not a Bot API operation, even in
-            // an otherwise eligible private chat. No request may be issued.
-            assert!(!channel.supports_final_sticker_search());
-            assert!(
-                channel
-                    .send_final_sticker(
-                        &message,
-                        StickerSelection::search("👍").unwrap(),
-                        policy_current.clone()
-                    )
-                    .await
-                    .is_err()
-            );
-            assert!(server.received_requests().await.unwrap().is_empty());
-            assert_eq!(
-                channel
-                    .send_final_sticker(
-                        &message,
-                        StickerSelection::new("TestPack", "👍").unwrap(),
-                        policy_current
-                    )
-                    .await
-                    .is_ok(),
-                mode == "success",
-                "{mode}"
-            );
-            assert_eq!(
-                server.received_requests().await.unwrap().len(),
-                match mode {
-                    "success" => 2,
-                    "wrong_receipt" => 0,
-                    _ => 1,
                 }
             );
         }
