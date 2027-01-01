@@ -29,7 +29,13 @@ this project, including internal Draft PRs in the fork.
   check counts). State the actual test scope and actionable verification;
   for upstream submissions, do not list previous fork heads, old CI run/job
   links, intermediate verification history, or superseded infrastructure
-  failures in the description. Keep that traceability in the fork review record.
+  failures in the description. Keep that traceability in the fork review record. For visual evidence, upload the
+  actual screenshots as GitHub PR attachments and embed the images inline in the
+  upstream PR description. Do not use links to images, reports, or evidence files
+  hosted in the contributor's fork or temporary branches: those refs may disappear.
+  Keep fixture provenance and historical CI links in the fork review record; if
+  a direct attachment cannot be uploaded, resolve that before submission rather
+  than substituting a fork link.
   Describe the relevant reproducible regression behavior and actual extra
   browser/device or manual verification directly; include required visual
   evidence links and material current coverage gaps. Do not hide unresolved
