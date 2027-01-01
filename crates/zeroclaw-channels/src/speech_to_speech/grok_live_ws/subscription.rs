@@ -334,11 +334,8 @@ mod tests {
                     .is_err()
             );
         };
-        let minted = mint_at(
-            &format!("http://{address}/v1/realtime/client_secrets"),
-            bearer("fixture-bound").unwrap(),
-            deadline,
-        );
+        let endpoint = format!("http://{address}/v1/realtime/client_secrets");
+        let minted = mint_at(&endpoint, bearer("fixture-bound").unwrap(), deadline);
         let (outcome, ()) =
             tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(minted, peer) })
                 .await
