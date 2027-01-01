@@ -7,6 +7,7 @@ use super::{
     AuthService, profiles::TokenSet,
 };
 use anyhow::{Result, ensure};
+#[cfg(test)]
 use chrono::Utc;
 use reqwest::{
     Client, Url,

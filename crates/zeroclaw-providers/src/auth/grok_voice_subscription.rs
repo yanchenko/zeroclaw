@@ -37,12 +37,13 @@ async fn snapshot(
     if !qualified_xai_profile(profile) {
         return Ok(None);
     }
-    let Some(OAuthAccessSnapshot::Access { account_id, tokens }) = auth
+    let Some(OAuthAccessSnapshot::Access { account_id, tokens, profile_id }) = auth
         .get_oauth_profile_access_only(XAI_PROVIDER, Some(profile), AccessSecretPolicy::LocalOnly)
         .await?
     else {
         return Ok(None);
     };
+    if profile_id != profile { return Ok(None); }
     let token = &tokens.access_token;
     if tokens.expires_at.is_none()
         || tokens.is_expiring_within(Duration::from_secs(30))

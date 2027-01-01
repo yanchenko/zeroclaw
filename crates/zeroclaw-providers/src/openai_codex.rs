@@ -1468,11 +1468,11 @@ impl OpenAiCodexModelProvider {
             // the same fresh bearer that will be used. Never invoke the
             // generic OAuth refresh/reselection path for protected recap.
             let (profile, account, tokens) =
-                crate::auth::gpt_subscription_voice::verified_access(&self.auth, None, true)
+                crate::auth::verified_codex_voice_access(&self.auth, None, true)
                     .await?;
             anyhow::ensure!(
                 self.auth_profile_override.as_deref() == Some(profile.as_str())
-                    && crate::auth::gpt_subscription_voice::account_digest(&account) == expected,
+                    && crate::auth::codex_voice_account_digest(&account) == expected,
                 "Exact Codex account changed"
             );
             let token = tokens.access_token.clone();
