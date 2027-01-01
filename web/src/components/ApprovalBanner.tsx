@@ -29,36 +29,36 @@ export default function ApprovalBanner({ pending, onRespond }: ApprovalBannerPro
     >
       <div className="max-w-4xl mx-auto flex flex-col gap-2">
         <div className="flex items-start gap-3">
-          <AlertTriangle className="h-5 w-5 shrink-0 mt-0.5 text-status-warning" />
+          <AlertTriangle className="size-5 shrink-0 mt-0.5 text-status-warning" />
           <div className="flex-1 min-w-0">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <p
                 id="approval-banner-title"
-                className="text-sm font-semibold text-pc-text"
+                className="text-sm font-semibold text-pc-fg"
               >
                 {t('agent.approval_title')}
               </p>
               <span
-                className="text-xs font-mono text-pc-text-muted"
+                className="text-xs font-mono text-pc-fg-muted"
                 aria-hidden="true"
               >
                 {t('agent.approval_timeout_in')}: {remainingSec}s
               </span>
             </div>
-            <p className="text-xs mt-1 text-pc-text-secondary">
-              <span className="text-pc-text-muted">{t('agent.approval_tool')}:</span>{' '}
+            <p className="text-xs mt-1 text-pc-fg-secondary">
+              <span className="text-pc-fg-muted">{t('agent.approval_tool')}:</span>{' '}
               <span className="font-mono">{pending.toolName}</span>
             </p>
             {pending.argumentsSummary && (
               <>
                 <p
-                  className="text-xs mt-1 text-pc-text-muted"
+                  className="text-xs mt-1 text-pc-fg-muted"
                   id="approval-banner-args-label"
                 >
                   {t('agent.approval_arguments')}:
                 </p>
                 <pre
-                  className="text-xs mt-1 whitespace-pre-wrap break-words leading-relaxed p-2 rounded-[var(--radius-md)] max-h-40 overflow-auto bg-pc-code text-pc-text-secondary border border-pc-border"
+                  className="text-xs mt-1 whitespace-pre-wrap break-words leading-relaxed p-2 rounded-md max-h-40 overflow-auto bg-pc-code text-pc-fg-secondary border border-pc-border"
                   aria-labelledby="approval-banner-args-label"
                 >
                   {pending.argumentsSummary}
@@ -71,7 +71,7 @@ export default function ApprovalBanner({ pending, onRespond }: ApprovalBannerPro
         {pending.options?.length && !pending.options.some((option) => option.optionId === 'allow-once') ? (
           <div className="flex items-center gap-2 justify-end flex-wrap">
             <Button size="sm" variant="ghost" onClick={() => onRespond('deny')}>
-              <X className="h-3.5 w-3.5" />
+              <X className="size-3.5" />
               {t('acp.dismiss')}
             </Button>
             {pending.options.map((option) => (
@@ -81,7 +81,7 @@ export default function ApprovalBanner({ pending, onRespond }: ApprovalBannerPro
                 variant={option.kind === 'reject_once' ? 'danger' : 'primary'}
                 onClick={() => onRespond(`choice:${option.optionId}`)}
               >
-                <Check className="h-3.5 w-3.5" />
+                <Check className="size-3.5" />
                 {option.name ?? option.optionId}
               </Button>
             ))}
@@ -89,7 +89,7 @@ export default function ApprovalBanner({ pending, onRespond }: ApprovalBannerPro
         ) : (
           <div className="flex items-center gap-2 justify-end">
             <Button size="sm" variant="danger" onClick={() => onRespond('deny')}>
-              <X className="h-3.5 w-3.5" />
+              <X className="size-3.5" />
               {t('agent.approval_deny')}
             </Button>
             {pending.allowAlways && (
@@ -99,12 +99,12 @@ export default function ApprovalBanner({ pending, onRespond }: ApprovalBannerPro
                 onClick={() => onRespond('always')}
                 title={t('agent.approval_always_hint')}
               >
-                <ShieldCheck className="h-3.5 w-3.5" />
+                <ShieldCheck className="size-3.5" />
                 {t('agent.approval_always')}
               </Button>
             )}
             <Button size="sm" variant="primary" onClick={() => onRespond('approve')}>
-              <Check className="h-3.5 w-3.5" />
+              <Check className="size-3.5" />
               {t('agent.approval_approve')}
             </Button>
           </div>

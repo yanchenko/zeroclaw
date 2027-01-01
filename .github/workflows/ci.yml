@@ -2321,7 +2321,7 @@ jobs:
           # The generated dashboard contract includes schemas owned by the
           # config, runtime, skills, and SOP graph crates and is rendered by the xtask generator.
           # Keep this trigger aligned with every source that can change it.
-          emit web      "^web/|^crates/zeroclaw-(config|gateway|runtime|skills|sop-graph)/|^xtask/|^Cargo\.(toml|lock)$|^\.nvmrc$|${wf}"
+          emit web      "^web/|^scripts/ci/web-style-tokens\.test\.mjs$|^crates/zeroclaw-(config|gateway|runtime|skills|sop|sop-graph)/|^xtask/|^Cargo\.(toml|lock)$|^\.nvmrc$|${wf}"
 
   nix-eval:
     name: Nix Module Eval
@@ -2465,6 +2465,9 @@ jobs:
       - name: Install web dependencies
         working-directory: web
         run: npm ci --ignore-scripts
+      - name: Check dashboard style tokens
+        working-directory: web
+        run: npm run check:styles
       - name: Typecheck generated dashboard contract
         run: cargo web check
       - name: Run dashboard logic tests

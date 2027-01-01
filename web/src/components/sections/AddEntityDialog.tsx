@@ -124,11 +124,11 @@ export default function AddEntityDialog({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface p-5 shadow-xl flex flex-col gap-4 max-h-[85vh] overflow-y-auto"
+        className="w-full max-w-lg rounded-lg border border-pc-border bg-pc-surface p-5 shadow-xl flex flex-col gap-4 max-h-[85vh] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3">
-          <h2 className="text-base font-semibold text-pc-text">
+          <h2 className="text-base font-semibold text-pc-fg">
             {t("add_entity.add_to_prefix")}
             {section.label}
           </h2>
@@ -138,12 +138,12 @@ export default function AddEntityDialog({
             aria-label={t("common.close")}
             className="btn-icon flex-shrink-0"
           >
-            <X className="h-4 w-4" />
+            <X className="size-4" />
           </button>
         </div>
 
         {error && (
-          <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error">
+          <div className="error-panel p-3">
             {error}
           </div>
         )}
@@ -169,13 +169,13 @@ export default function AddEntityDialog({
                   setType(null);
                   setError(null);
                 }}
-                className="self-start flex items-center gap-1 text-xs text-pc-text-muted hover:text-pc-text"
+                className="self-start flex items-center gap-1 text-xs text-pc-fg-muted hover:text-pc-fg"
               >
-                <ArrowLeft className="h-3.5 w-3.5" />
+                <ArrowLeft className="size-3.5" />
                 {t("add_entity.choose_different_type")} ({type})
               </button>
             )}
-            <p className="text-xs text-pc-text-secondary leading-relaxed">
+            <p className="text-xs text-pc-fg-secondary leading-relaxed">
               {t("add_entity.alias_help")}
             </p>
             <div className="flex items-center gap-2">

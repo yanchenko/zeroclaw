@@ -223,11 +223,7 @@ export default function Config() {
     return (
       <div className="flex items-center justify-center h-64">
         <div
-          className="h-8 w-8 border-2 rounded-full animate-spin"
-          style={{
-            borderColor: "var(--pc-border)",
-            borderTopColor: "var(--pc-accent)",
-          }}
+          className="size-8 loading-ring"
         />
       </div>
     );
@@ -236,7 +232,7 @@ export default function Config() {
   if (error) {
     return (
       <div className="p-6">
-        <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error">
+        <div className="error-panel p-4">
           {error}
         </div>
       </div>
@@ -345,7 +341,7 @@ export default function Config() {
             onClick={() => navigate(-1)}
             className="self-start"
           >
-            <ArrowLeft className="h-4 w-4" />
+            <ArrowLeft className="size-4" />
             {t("common.back")}
           </Button>
           <WireTabForm
@@ -420,13 +416,13 @@ export default function Config() {
               }
               className="self-start"
             >
-              <ArrowLeft className="h-4 w-4" />
+              <ArrowLeft className="size-4" />
               {t("config.back_to")}{activeSection.label}
             </Button>
             {isAgent && (
               <Link to={`/agent/${encodeURIComponent(typeParam)}`}>
                 <Button variant="ghost" size="sm">
-                  <MessageSquare className="h-4 w-4" />
+                  <MessageSquare className="size-4" />
                   {t("config.open_chat")}
                 </Button>
               </Link>
@@ -500,7 +496,7 @@ export default function Config() {
             }
             className="self-start"
           >
-            <ArrowLeft className="h-4 w-4" />
+            <ArrowLeft className="size-4" />
             {t("config.back_to")}{activeSection.label}
           </Button>
           <FieldForm
@@ -692,11 +688,11 @@ export default function Config() {
           // pane; the navigator on the left is the call to action.
           <div className="flex h-full items-center justify-center">
             <div className="text-center max-w-sm">
-              <Sparkles className="h-8 w-8 mx-auto mb-3 text-pc-text-faint" />
-              <p className="text-sm font-medium text-pc-text-secondary">
+              <Sparkles className="size-8 mx-auto mb-3 text-pc-fg-faint" />
+              <p className="text-sm font-medium text-pc-fg-secondary">
                 {t("config.empty_title")}
               </p>
-              <p className="text-xs mt-1 text-pc-text-muted">
+              <p className="text-xs mt-1 text-pc-fg-muted">
                 {t("config.empty_body")}
               </p>
             </div>
@@ -711,7 +707,7 @@ export default function Config() {
               className="md:hidden self-start"
               onClick={() => navigate("/config")}
             >
-              <ArrowLeft className="h-4 w-4" />
+              <ArrowLeft className="size-4" />
               {t("config.all_settings")}
             </Button>
             {/* Layout note: every wrapper between <main> (the scroll
@@ -727,22 +723,22 @@ export default function Config() {
             <PageHeader
               title={activeSection.label}
               description={
-                <span className="flex items-center gap-1.5 flex-wrap text-pc-text-muted">
+                <span className="flex items-center gap-1.5 flex-wrap text-pc-fg-muted">
                   {crumbs.map((crumb, i) => (
                     <span key={i} className="flex items-center gap-1.5">
                       {i > 0 && (
-                        <ChevronRight className="h-3 w-3 text-pc-text-faint" />
+                        <ChevronRight className="size-3 text-pc-fg-faint" />
                       )}
                       {crumb.url && i < crumbs.length - 1 ? (
                         <button
                           type="button"
                           onClick={() => navigate(crumb.url!)}
-                          className="text-pc-text-secondary hover:text-pc-text transition-colors"
+                          className="text-pc-fg-secondary hover:text-pc-fg transition-colors"
                         >
                           {crumb.label}
                         </button>
                       ) : (
-                        <span className="text-pc-text font-medium">
+                        <span className="text-pc-fg font-medium">
                           {crumb.label}
                         </span>
                       )}
@@ -758,7 +754,7 @@ export default function Config() {
                     onClick={() => navigate("/quickstart")}
                     title={t("cfg.header.quickstart")}
                   >
-                    <Sparkles className="h-3.5 w-3.5" />
+                    <Sparkles className="size-3.5" />
                     {t("cfg.header.quickstart")}
                   </Button>
                   <ReloadDaemonButton
@@ -790,7 +786,7 @@ export default function Config() {
 function ConfigAliasHelpBox() {
   return (
     <div
-      className="rounded-[var(--radius-md)] border border-pc-border px-3 py-2 text-xs text-pc-text-secondary"
+      className="rounded-md border border-pc-border px-3 py-2 text-xs text-pc-fg-secondary"
       style={{ background: "var(--pc-bg-surface-subtle)" }}
     >
       <p className="mb-1">
@@ -901,12 +897,12 @@ function AliasListView({
         onClick={onBack}
         className="self-start"
       >
-        <ArrowLeft className="h-4 w-4" />
+        <ArrowLeft className="size-4" />
         {t("common.back")}
       </Button>
 
       {sectionHelp && (
-        <p className="text-sm leading-relaxed text-pc-text-secondary">
+        <p className="text-sm leading-relaxed text-pc-fg-secondary">
           {sectionHelp}
         </p>
       )}
@@ -914,7 +910,7 @@ function AliasListView({
       <ConfigAliasHelpBox />
 
       {error && (
-        <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error">
+        <div className="error-panel p-3">
           {error}
         </div>
       )}
@@ -922,11 +918,7 @@ function AliasListView({
       {loading ? (
         <div className="flex items-center justify-center py-12">
           <div
-            className="h-8 w-8 border-2 rounded-full animate-spin"
-            style={{
-              borderColor: "var(--pc-border)",
-              borderTopColor: "var(--pc-accent)",
-            }}
+            className="size-8 loading-ring"
           />
         </div>
       ) : (
@@ -978,8 +970,7 @@ function AliasListView({
             </div>
             {aliasError && (
               <p
-                className="text-xs"
-                style={{ color: "var(--color-status-error)" }}
+                className="text-xs text-status-error"
               >
                 {aliasError}
               </p>
@@ -1271,7 +1262,7 @@ function AgentPeerGroupsTab({
 
   if (loading) {
     return (
-      <p className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
+      <p className="text-sm text-pc-fg-muted">
         {t("config.loading_peer_groups")}
       </p>
     );
@@ -1296,7 +1287,7 @@ function AgentPeerGroupsTab({
         className="flex items-center gap-2 rounded-xl p-3"
         style={{ background: "var(--pc-bg-elevated)" }}
       >
-        <span className="text-xs" style={{ color: "var(--pc-text-muted)" }}>
+        <span className="text-xs text-pc-fg-muted">
           {t("config.add_agent_to")}
         </span>
         <select
@@ -1491,10 +1482,10 @@ function AliasRow({
           className="input-electric flex-1 px-3 py-1.5 text-sm"
         />
         <button type="button" onClick={commitRename} disabled={busy} title={t("common.save")} className="btn-icon flex-shrink-0">
-          <Check className="h-4 w-4" />
+          <Check className="size-4" />
         </button>
         <button type="button" onClick={() => setMode("idle")} disabled={busy} title={t("common.cancel")} className="btn-icon flex-shrink-0">
-          <X className="h-4 w-4" />
+          <X className="size-4" />
         </button>
       </div>
     );
@@ -1505,13 +1496,13 @@ function AliasRow({
     return (
       <div className="w-full flex flex-col gap-2 px-4 py-3 bg-pc-elevated/40">
         <div className="flex items-center justify-between gap-3">
-          <span className="font-medium text-pc-text text-sm">{alias}</span>
+          <span className="font-medium text-pc-fg text-sm">{alias}</span>
           <button type="button" onClick={() => setMode("idle")} title={t("common.cancel")} className="btn-icon flex-shrink-0">
-            <X className="h-4 w-4" />
+            <X className="size-4" />
           </button>
         </div>
         {plan == null ? (
-          <span className="text-xs text-pc-text-muted">{t("config.delete_checking")}</span>
+          <span className="text-xs text-pc-fg-muted">{t("config.delete_checking")}</span>
         ) : blocked ? (
           <div className="text-xs text-status-error">
             {plan.blockers.length > 0 && (
@@ -1533,20 +1524,20 @@ function AliasRow({
             ) : null}
           </div>
         ) : (
-          <div className="text-xs text-pc-text-secondary space-y-1">
+          <div className="text-xs text-pc-fg-secondary space-y-1">
             {plan.scrubs.length > 0 ? (
               <div>
                 <div>{t("config.delete_scrubs")}</div>
                 <ul className="mt-0.5 space-y-0.5">
                   {plan.scrubs.map((s) => (
                     <li key={s.path}>
-                      <code className="text-pc-text-faint">{s.path}</code>
+                      <code className="text-pc-fg-faint">{s.path}</code>
                     </li>
                   ))}
                 </ul>
               </div>
             ) : !plan.cascades_owned_state ? (
-              <div className="text-pc-text-muted">{t("config.delete_no_refs")}</div>
+              <div className="text-pc-fg-muted">{t("config.delete_no_refs")}</div>
             ) : null}
             {plan.cascades_owned_state ? <div>{t("config.delete_owned_state")}</div> : null}
           </div>
@@ -1561,7 +1552,7 @@ function AliasRow({
             >
               {busy ? t("config.delete_deleting") : t("config.delete_confirm")}
             </button>
-            <button type="button" onClick={() => setMode("idle")} disabled={busy} className="text-xs px-2 py-1 text-pc-text-muted">
+            <button type="button" onClick={() => setMode("idle")} disabled={busy} className="text-xs px-2 py-1 text-pc-fg-muted">
               {t("common.cancel")}
             </button>
           </div>
@@ -1578,18 +1569,18 @@ function AliasRow({
         className="flex-1 min-w-0 flex items-center justify-between gap-3 text-left"
       >
         <div className="min-w-0">
-          <span className="font-medium text-pc-text">{alias}</span>
-          <code className="block text-xs mt-0.5 text-pc-text-faint">
+          <span className="font-medium text-pc-fg">{alias}</span>
+          <code className="block text-xs mt-0.5 text-pc-fg-faint">
             {mapPath}.{alias}
           </code>
         </div>
-        <ChevronRight className="h-4 w-4 flex-shrink-0 text-pc-text-muted" />
+        <ChevronRight className="size-4 flex-shrink-0 text-pc-fg-muted" />
       </button>
       <button type="button" onClick={startRename} title={t("config.rename_alias_title")} className="btn-icon flex-shrink-0">
-        <Pencil className="h-4 w-4" />
+        <Pencil className="size-4" />
       </button>
       <button type="button" onClick={startDelete} title={t("config.delete_alias_title")} className="btn-icon flex-shrink-0">
-        <Trash2 className="h-4 w-4" />
+        <Trash2 className="size-4" />
       </button>
     </div>
   );
@@ -1651,7 +1642,7 @@ function SectionOverview({
           onClick={() => setShowPicker(false)}
           className="self-start"
         >
-          <ArrowLeft className="h-4 w-4" />
+          <ArrowLeft className="size-4" />
           {t("config.back_to")}{section.label}
         </Button>
         <SectionPicker
@@ -1670,14 +1661,14 @@ function SectionOverview({
   return (
     <div className="flex flex-col gap-4">
       <div className="flex items-center justify-between gap-3">
-        <p className="text-sm text-pc-text-secondary">{section.help}</p>
+        <p className="text-sm text-pc-fg-secondary">{section.help}</p>
         <Button
           variant="primary"
           size="md"
           onClick={() => setShowPicker(true)}
           className="flex-shrink-0"
         >
-          <Plus className="h-4 w-4" />
+          <Plus className="size-4" />
           {t("config.add")}
         </Button>
       </div>
@@ -1739,11 +1730,7 @@ function ConfiguredOnlyPicker({
     return (
       <div className="flex items-center justify-center py-12">
         <div
-          className="h-8 w-8 border-2 rounded-full animate-spin"
-          style={{
-            borderColor: "var(--pc-border)",
-            borderTopColor: "var(--pc-accent)",
-          }}
+          className="size-8 loading-ring"
         />
       </div>
     );
@@ -1751,7 +1738,7 @@ function ConfiguredOnlyPicker({
 
   if (error) {
     return (
-      <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error">
+      <div className="error-panel p-3">
         {error}
       </div>
     );
@@ -1759,7 +1746,7 @@ function ConfiguredOnlyPicker({
 
   if (items.length === 0) {
     return (
-      <Card className="p-8 text-center text-sm text-pc-text-muted">
+      <Card className="p-8 text-center text-sm text-pc-fg-muted">
         {t("config.nothing_configured_pre")} <strong>{section.label}</strong>{" "}
         {t("config.nothing_configured_mid")}{" "}
         <strong>{t("config.add_with_plus")}</strong>{" "}
@@ -1778,10 +1765,10 @@ function ConfiguredOnlyPicker({
           className="w-full flex items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-pc-elevated/50"
         >
           <div className="flex-1 min-w-0">
-            <div className="text-sm font-medium text-pc-text">
+            <div className="text-sm font-medium text-pc-fg">
               {item.label}
             </div>
-            <code className="block text-xs mt-0.5 text-pc-text-faint">
+            <code className="block text-xs mt-0.5 text-pc-fg-faint">
               {item.key}
             </code>
           </div>
@@ -1791,7 +1778,7 @@ function ConfiguredOnlyPicker({
                 {item.badge}
               </Badge>
             )}
-            <ChevronRight className="h-4 w-4 text-pc-text-muted" />
+            <ChevronRight className="size-4 text-pc-fg-muted" />
           </div>
         </button>
       ))}

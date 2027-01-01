@@ -46,7 +46,7 @@ interface Status {
 }
 const phases = new Set(['idle', 'needs_setup', 'connecting', 'login', 'qr', 'confirm_owner',
   'starting', 'verifying', 'connected', 'needs_consent', 'needs_reverification', 'restart_required', 'peer_unavailable', 'unavailable']);
-const inputClass = 'w-full rounded-[var(--radius-md)] border border-pc-border bg-pc-base px-3 py-2 text-sm text-pc-text';
+const inputClass = 'w-full rounded-[var(--radius-md)] border border-pc-border bg-pc-base px-3 py-2 text-sm text-pc-fg';
 function post<T = unknown>(path: string, data: unknown): Promise<T> {
   return apiFetch<T>(root + path, { method: 'POST', body: JSON.stringify(data), cache: 'no-store' });
 }
@@ -477,7 +477,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
     <Card className="p-5 space-y-4 max-w-3xl">
       <div>
         <h2 className="text-base font-semibold">{t('telegram_account.title')}</h2>
-        {!active && <p className="text-sm text-pc-text-muted">{t('telegram_account.description')}</p>}
+        {!active && <p className="text-sm text-pc-fg-muted">{t('telegram_account.description')}</p>}
       </div>
       <p className={phase === 'confirm_owner' ? 'sr-only' : 'text-sm font-medium'} aria-live="polite">{t('telegram_account.phase.' + phase)}</p>
       {error && <p role="alert" className="text-sm text-status-error">{t('telegram_account.' + error)}</p>}
@@ -525,7 +525,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
             <label className="flex gap-2"><input type="radio" name="telegram-login" checked={loginMethod === 'qr'} onChange={() => setLoginMethod('qr')} />{t('telegram_account.login_qr')}</label>
             <label className="flex gap-2"><input type="radio" name="telegram-login" checked={loginMethod === 'phone'} onChange={() => setLoginMethod('phone')} />{t('telegram_account.login_phone')}</label>
           </fieldset>
-          <p className="text-xs text-pc-text-muted">{t('telegram_account.storage')}</p>
+          <p className="text-xs text-pc-fg-muted">{t('telegram_account.storage')}</p>
           <div className="rounded border border-pc-border p-3 text-sm break-all">
             <div>{preview.native_library}</div><div className="font-mono text-xs">SHA-256: {preview.native_digest}</div>
           </div>
@@ -576,7 +576,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
       )}
       {active && candidate && (
         <div className="space-y-2">
-          <details className="text-sm text-pc-text-muted">
+          <details className="text-sm text-pc-fg-muted">
             <summary className="cursor-pointer">{t('telegram_account.identity_details')}</summary>
             <div className="mt-2 space-y-1">
               {!channelAlias && <p>{t('telegram_account.alias')}: {candidate.alias}</p>}
@@ -587,7 +587,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
           <div className="space-y-2 border-t border-pc-border pt-3 text-sm">
             <p className="font-medium">{t('telegram_account.chat.title')}</p>
             <p aria-live="polite">{t(status.chat_allowed ? 'telegram_account.chat.enabled' : 'telegram_account.chat.disabled')}</p>
-            {!status.chat_allowed && <p className="text-xs text-pc-text-muted">{t('telegram_account.remember_chat')}</p>}
+            {!status.chat_allowed && <p className="text-xs text-pc-fg-muted">{t('telegram_account.remember_chat')}</p>}
             <Button
               variant={status.chat_allowed ? 'ghost' : 'primary'}
               aria-label={t(status.chat_allowed ? 'telegram_account.chat.disable' : 'telegram_account.chat.enable')}
@@ -598,30 +598,30 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
           </div>
           {voiceStatusKnown ? <div className="space-y-2 border-t border-pc-border pt-3 text-sm">
             <p className="font-medium">{t('telegram_account.voice.title')}</p>
-            {namedVoice && <p className="text-xs text-pc-text-muted">{t('telegram_account.voice.profile')}: {candidate.voice_provider}</p>}
+            {namedVoice && <p className="text-xs text-pc-fg-muted">{t('telegram_account.voice.profile')}: {candidate.voice_provider}</p>}
             <p aria-live="polite">{t(voiceAllowed ? 'telegram_account.voice.allowed' :
               voicePending ? 'telegram_account.voice.restart_required' :
               canAllowVoice ? 'telegram_account.voice.not_allowed' : 'telegram_account.voice.unavailable')}</p>
-            {canAllowVoice && <p className="text-xs text-pc-text-muted">{t(gemini ? 'telegram_account.voice.gemini_help' : grok ? 'telegram_account.voice.grok_help' : 'telegram_account.voice.request_help')}</p>}
+            {canAllowVoice && <p className="text-xs text-pc-fg-muted">{t(gemini ? 'telegram_account.voice.gemini_help' : grok ? 'telegram_account.voice.grok_help' : 'telegram_account.voice.request_help')}</p>}
             {canAllowVoice && <Button disabled={busy} aria-label={t('telegram_account.voice.allow')} onClick={() => changeVoiceConsent(true)}>{t('entity_toggle.enable')}</Button>}
             {canRevokeVoice && <Button variant="ghost" disabled={busy} aria-label={t('telegram_account.voice.revoke')} onClick={() => changeVoiceConsent(false)}>{t('entity_toggle.disable')}</Button>}
             {status.chat_allowed && voiceAllowed && <div className="space-y-2 border-t border-pc-border pt-3">
               <p className="font-medium">{t('telegram_account.call_summary.title')}</p>
               {summary ? <>
-                <p className="text-xs text-pc-text-muted">{t('telegram_account.call_summary.provider')}: {summary.provider_ref} · {summary.model}</p>
+                <p className="text-xs text-pc-fg-muted">{t('telegram_account.call_summary.provider')}: {summary.provider_ref} · {summary.model}</p>
                 <p aria-live="polite">{t(summary.enabled ? 'telegram_account.call_summary.enabled' : 'telegram_account.call_summary.disabled')}</p>
-                {!summary.available && <p className="text-xs text-pc-text-muted">{t('telegram_account.call_summary.unavailable')}</p>}
-                {!summary.enabled && summary.available && <p className="text-xs text-pc-text-muted">{t('telegram_account.call_summary.help')}</p>}
+                {!summary.available && <p className="text-xs text-pc-fg-muted">{t('telegram_account.call_summary.unavailable')}</p>}
+                {!summary.enabled && summary.available && <p className="text-xs text-pc-fg-muted">{t('telegram_account.call_summary.help')}</p>}
                 <Button variant={summary.enabled ? 'ghost' : 'primary'} disabled={busy || (!summary.enabled && (!summary.available || !summary.confirmation))}
                   aria-label={t(summary.enabled ? 'telegram_account.call_summary.disable' : 'telegram_account.call_summary.enable')}
                   onClick={() => changeSummaryConsent(!summary.enabled)}>
                   {t(summary.enabled ? 'entity_toggle.disable' : 'entity_toggle.enable')}
                 </Button>
-              </> : <p className="text-xs text-pc-text-muted">{t('telegram_account.call_summary.unavailable')}</p>}
+              </> : <p className="text-xs text-pc-fg-muted">{t('telegram_account.call_summary.unavailable')}</p>}
             </div>}
             {captureStatus && <div className="space-y-2 border-t border-pc-border pt-3">
               <p className="font-medium">{t('telegram_account.transcript.title')}</p>
-              <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.help')}</p>
+              <p className="text-xs text-pc-fg-muted">{t('telegram_account.transcript.help')}</p>
               <p aria-live="polite">{t(captureStatus.enabled ? 'telegram_account.transcript.enabled' : 'telegram_account.transcript.disabled')}</p>
               <div className="flex flex-wrap gap-2">
                 <Button variant={captureStatus.enabled ? 'ghost' : 'primary'} disabled={busy}
@@ -633,11 +633,11 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
               </div>
               {visibleTranscript?.last === null && <p>{t('telegram_account.transcript.none')}</p>}
               {visibleTranscript?.last && <div className="space-y-2">
-                <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.coverage')}</p>
-                {visibleTranscript.last.gap && <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.gap')}</p>}
-                {visibleTranscript.last.interrupted && <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.interrupted')}</p>}
-                {visibleTranscript.last.missing_caller && <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.missing_caller')}</p>}
-                {visibleTranscript.last.missing_assistant && <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.missing_assistant')}</p>}
+                <p className="text-xs text-pc-fg-muted">{t('telegram_account.transcript.coverage')}</p>
+                {visibleTranscript.last.gap && <p className="text-xs text-pc-fg-muted">{t('telegram_account.transcript.gap')}</p>}
+                {visibleTranscript.last.interrupted && <p className="text-xs text-pc-fg-muted">{t('telegram_account.transcript.interrupted')}</p>}
+                {visibleTranscript.last.missing_caller && <p className="text-xs text-pc-fg-muted">{t('telegram_account.transcript.missing_caller')}</p>}
+                {visibleTranscript.last.missing_assistant && <p className="text-xs text-pc-fg-muted">{t('telegram_account.transcript.missing_assistant')}</p>}
                 <ol className="space-y-2 max-h-96 overflow-auto">
                   {visibleTranscript.last.turns.map(turn => <li key={turn.sequence} className="rounded-md border border-pc-border p-2">
                     <p className="text-xs font-medium">{t(turn.role === 'caller' ? 'telegram_account.transcript.caller' : 'telegram_account.transcript.assistant')}{!turn.finalized && <> · {t('telegram_account.transcript.partial')}</>}</p>
@@ -646,19 +646,19 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
                 </ol>
                 {visibleTranscript.last.summary_attempt ? <div className="space-y-2 border-t border-pc-border pt-2">
                   <p className="font-medium">{t('telegram_account.transcript.summary.title')}</p>
-                  <p className="text-xs text-pc-text-muted">{visibleTranscript.last.summary_attempt.provider_ref} · {visibleTranscript.last.summary_attempt.model}</p>
+                  <p className="text-xs text-pc-fg-muted">{visibleTranscript.last.summary_attempt.provider_ref} · {visibleTranscript.last.summary_attempt.model}</p>
                   {visibleTranscript.last.summary_attempt.result !== null
                     ? <p className="whitespace-pre-wrap break-words">{visibleTranscript.last.summary_attempt.result}</p>
                     : <p aria-live="polite">{t(visibleTranscript.last.summary_attempt.in_flight
                       ? 'telegram_account.transcript.summary.pending' : 'telegram_account.transcript.summary.attempted')}</p>}
                 </div> : visibleTranscript.summaryRoute && <div className="space-y-2 border-t border-pc-border pt-2">
                   <p>{visibleTranscript.summaryRoute.provider_ref} · {visibleTranscript.summaryRoute.model}</p>
-                  <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.summary.help')}</p>
+                  <p className="text-xs text-pc-fg-muted">{t('telegram_account.transcript.summary.help')}</p>
                   <Button variant="ghost" disabled={busy} onClick={summarizeTranscript}>{t('telegram_account.transcript.summary.generate')}</Button>
                 </div>}
               </div>}
             </div>}
-          </div> : <p className="text-xs text-pc-text-muted">{t('telegram_account.voice_later')}</p>}
+          </div> : <p className="text-xs text-pc-fg-muted">{t('telegram_account.voice_later')}</p>}
         </div>
       )}
     </Card>

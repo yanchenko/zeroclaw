@@ -288,10 +288,10 @@ export default function ToolPermissionGrid({
       {levelCaveat && (
         <div
           role="note"
-          className="flex items-start gap-2 rounded-md border border-status-warning/40 bg-status-warning/10 px-3 py-2 text-xs text-pc-text-secondary"
+          className="flex items-start gap-2 rounded-md border border-status-warning/40 bg-status-warning/10 px-3 py-2 text-xs text-pc-fg-secondary"
         >
           <AlertCircle
-            className="h-4 w-4 flex-shrink-0 text-status-warning mt-0.5"
+            className="size-4 flex-shrink-0 text-status-warning mt-0.5"
             aria-hidden="true"
           />
           <span>
@@ -314,33 +314,33 @@ export default function ToolPermissionGrid({
               'relative inline-flex h-[22px] w-[38px] flex-shrink-0 items-center rounded-full border transition-colors',
               strict ? 'bg-pc-accent border-pc-accent' : 'bg-pc-input border-pc-border-strong',
               disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer',
-              'focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40',
+              'focus:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus/40',
             ].join(' ')}
           >
             <span
               className={[
-                'inline-block h-4 w-4 transform rounded-full bg-pc-text transition-transform',
+                'inline-block h-4 w-4 transform rounded-full bg-pc-fg transition-transform',
                 strict ? 'translate-x-[18px]' : 'translate-x-0.5',
               ].join(' ')}
             />
           </button>
-          <label htmlFor={strictId} className="font-medium text-pc-text-secondary cursor-pointer">
+          <label htmlFor={strictId} className="font-medium text-pc-fg-secondary cursor-pointer">
             {t('tool_permission_grid.strict_allowlist')}
           </label>
-          <span className="text-xs text-pc-text-faint">
+          <span className="text-xs text-pc-fg-faint">
             {strict
               ? t('tool_permission_grid.strict_on_hint')
               : t('tool_permission_grid.strict_off_hint')}
           </span>
         </div>
-        <span className="font-mono text-xs text-pc-text-secondary [font-variant-numeric:tabular-nums]">
+        <span className="font-mono text-xs text-pc-fg-secondary [font-variant-numeric:tabular-nums]">
           {allowedCount}/{authorizationRows.length}
           {t('tool_permission_grid.summary_suffix')}
         </span>
       </div>
 
       <div className="relative">
-        <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-pc-text-faint pointer-events-none" />
+        <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-pc-fg-faint pointer-events-none" />
         <input
           id={searchId}
           type="text"
@@ -349,11 +349,11 @@ export default function ToolPermissionGrid({
           disabled={disabled || loading}
           placeholder={t('tool_picker.search_placeholder')}
           aria-label={t('tool_picker.search_placeholder')}
-          className="w-full h-9 pl-9 pr-3 text-sm rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 disabled:opacity-50 disabled:cursor-not-allowed"
+          className="w-full h-9 pl-9 pr-3 text-sm rounded-md border border-pc-border bg-pc-input text-pc-fg placeholder:text-pc-fg-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-pc-focus/30 disabled:opacity-50 disabled:cursor-not-allowed"
         />
       </div>
 
-      <div className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input/60 p-2">
+      <div className="rounded-md border border-pc-border bg-pc-input/60 p-2">
         <label htmlFor={customInputId} className="sr-only">
           {t('tool_permission_grid.add_label')}
         </label>
@@ -368,7 +368,7 @@ export default function ToolPermissionGrid({
             }}
             disabled={disabled}
             placeholder={t('tool_permission_grid.add_placeholder')}
-            className="min-w-0 flex-1 h-9 px-3 text-sm rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="min-w-0 flex-1 h-9 px-3 text-sm rounded-md border border-pc-border bg-pc-input text-pc-fg placeholder:text-pc-fg-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-pc-focus/30 disabled:opacity-50 disabled:cursor-not-allowed"
           />
           <div className="flex flex-wrap gap-1.5">
             <button
@@ -377,9 +377,9 @@ export default function ToolPermissionGrid({
               disabled={!canAddCustom || customNameIsApprovalOnlyWildcard}
               title={t('tool_permission_grid.add_deny_title')}
               aria-label={t('tool_permission_grid.add_deny_title')}
-              className="flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] border border-status-error/30 text-status-error transition-colors hover:bg-status-error/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex size-9 items-center justify-center rounded-md border border-status-error/30 text-status-error transition-colors hover:bg-status-error/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus/40 disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              <X className="h-3.5 w-3.5" />
+              <X className="size-3.5" />
             </button>
             <button
               type="button"
@@ -387,9 +387,9 @@ export default function ToolPermissionGrid({
               disabled={!canAddCustom || customNameIsApprovalOnlyWildcard}
               title={t('tool_permission_grid.add_allow_title')}
               aria-label={t('tool_permission_grid.add_allow_title')}
-              className="flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] border border-status-success/30 text-status-success transition-colors hover:bg-status-success/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex size-9 items-center justify-center rounded-md border border-status-success/30 text-status-success transition-colors hover:bg-status-success/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus/40 disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              <Check className="h-3.5 w-3.5" />
+              <Check className="size-3.5" />
             </button>
             <button
               type="button"
@@ -397,9 +397,9 @@ export default function ToolPermissionGrid({
               disabled={!canAddCustom}
               title={t('tool_permission_grid.add_ask_title')}
               aria-label={t('tool_permission_grid.add_ask_title')}
-              className="flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] border border-status-warning/30 text-status-warning transition-colors hover:bg-status-warning/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex size-9 items-center justify-center rounded-md border border-status-warning/30 text-status-warning transition-colors hover:bg-status-warning/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus/40 disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              <AlertCircle className="h-3.5 w-3.5" />
+              <AlertCircle className="size-3.5" />
             </button>
             <button
               type="button"
@@ -407,9 +407,9 @@ export default function ToolPermissionGrid({
               disabled={!canAddCustom}
               title={t('tool_permission_grid.add_auto_title')}
               aria-label={t('tool_permission_grid.add_auto_title')}
-              className="flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] border border-pc-accent/30 text-pc-accent transition-colors hover:bg-pc-accent/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex size-9 items-center justify-center rounded-md border border-pc-accent/30 text-pc-accent transition-colors hover:bg-pc-accent/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus/40 disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              <Zap className="h-3.5 w-3.5" />
+              <Zap className="size-3.5" />
             </button>
           </div>
         </div>
@@ -420,12 +420,12 @@ export default function ToolPermissionGrid({
 
       {!loading && filtered.length > 0 && (
         <div className="hidden sm:grid grid-cols-[1fr_120px_120px] gap-3 px-3">
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-pc-text-faint">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-pc-fg-faint">
             {t('tool_permission_grid.col_tool')}
           </span>
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-pc-text-faint">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-pc-fg-faint">
             {t('tool_permission_grid.col_authorization')}
-            <small className="block font-normal normal-case tracking-normal text-pc-text-faint">
+            <small className="block font-normal normal-case tracking-normal text-pc-fg-faint">
               {value.denyAllTools
                 ? t('tool_permission_grid.col_authorization_hint_deny_all')
                 : strict
@@ -433,9 +433,9 @@ export default function ToolPermissionGrid({
                   : t('tool_permission_grid.col_authorization_hint_open')}
             </small>
           </span>
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-pc-text-faint">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-pc-fg-faint">
             {t('tool_permission_grid.col_approval')}
-            <small className="block font-normal normal-case tracking-normal text-pc-text-faint">
+            <small className="block font-normal normal-case tracking-normal text-pc-fg-faint">
               {t('tool_permission_grid.col_approval_hint')}
             </small>
           </span>
@@ -443,7 +443,7 @@ export default function ToolPermissionGrid({
       )}
 
       {error && (
-        <div className="rounded-[var(--radius-md)] border border-status-warning/25 bg-status-warning/10 px-3 py-2 text-xs text-status-warning">
+        <div className="rounded-md border border-status-warning/25 bg-status-warning/10 px-3 py-2 text-xs text-status-warning">
           {t('tool_picker.load_failed_prefix')}
           {error}
         </div>
@@ -458,17 +458,16 @@ export default function ToolPermissionGrid({
       )}
 
       {loading ? (
-        <div className="flex items-center gap-2 px-3 py-4 text-xs text-pc-text-muted">
+        <div className="flex items-center gap-2 px-3 py-4 text-xs text-pc-fg-muted">
           <div
-            className="h-4 w-4 border-2 rounded-full animate-spin border-pc-border"
-            style={{ borderTopColor: 'var(--pc-accent)' }}
+            className="size-4 loading-ring"
           />
           {t('tool_picker.loading')}
         </div>
       ) : (
         <div
           id={listId}
-          className="max-h-96 overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-surface divide-y divide-pc-border/60"
+          className="max-h-96 overflow-y-auto rounded-md border border-pc-border bg-pc-surface divide-y divide-pc-border/60"
         >
           {unknownFiltered.length > 0 && (
             <RowGroup label={t('tool_picker.group_unknown')} count={unknownFiltered.length}>
@@ -531,7 +530,7 @@ export default function ToolPermissionGrid({
             </RowGroup>
           )}
           {filtered.length === 0 && (
-            <p className="px-3 py-4 text-xs text-center text-pc-text-muted">
+            <p className="px-3 py-4 text-xs text-center text-pc-fg-muted">
               {search.trim()
                 ? `${t('tool_picker.no_match_prefix')}"${search.trim()}"${t('tool_picker.no_match_suffix')}`
                 : t('tool_picker.no_tools_available')}
@@ -540,7 +539,7 @@ export default function ToolPermissionGrid({
         </div>
       )}
 
-      <p className="text-[11px] leading-relaxed text-pc-text-faint">
+      <p className="text-[11px] leading-relaxed text-pc-fg-faint">
         {t('tool_permission_grid.legend')}
       </p>
     </div>
@@ -559,10 +558,10 @@ function RowGroup({
   return (
     <div>
       <div className="sticky top-0 z-10 px-3 py-1.5 bg-pc-elevated border-b border-pc-border/60">
-        <span className="text-[10px] font-semibold uppercase tracking-wider text-pc-text-faint">
+        <span className="text-[10px] font-semibold uppercase tracking-wider text-pc-fg-faint">
           {label}
         </span>
-        <span className="text-[10px] text-pc-text-faint ml-1">({count})</span>
+        <span className="text-[10px] text-pc-fg-faint ml-1">({count})</span>
       </div>
       <div className="divide-y divide-pc-border/40">{children}</div>
     </div>
@@ -582,7 +581,7 @@ const TONE_CLASSES: Record<SegmentedOption<string>['tone'], string> = {
   success: 'bg-status-success/15 text-status-success',
   warning: 'bg-status-warning/15 text-status-warning',
   accent: 'bg-pc-accent/15 text-pc-accent',
-  neutral: 'bg-pc-elevated text-pc-text-secondary',
+  neutral: 'bg-pc-elevated text-pc-fg-secondary',
 };
 
 function Segmented<T extends string>({
@@ -626,11 +625,11 @@ function Segmented<T extends string>({
               isDisabled
                 ? 'cursor-not-allowed opacity-40'
                 : 'cursor-pointer hover:bg-pc-elevated',
-              active ? TONE_CLASSES[opt.tone] : 'text-pc-text-faint',
-              'focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pc-focus)]/40',
+              active ? TONE_CLASSES[opt.tone] : 'text-pc-fg-faint',
+              'focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-pc-focus/40',
             ].join(' ')}
           >
-            <Icon className="h-3.5 w-3.5" />
+            <Icon className="size-3.5" />
           </button>
         );
       })}
@@ -675,7 +674,7 @@ function PermissionRow({
     <div className="grid grid-cols-1 sm:grid-cols-[1fr_120px_120px] items-center gap-2 sm:gap-3 px-3 py-2.5">
       <div className={denied ? 'min-w-0 opacity-55' : 'min-w-0'}>
         <div className="flex items-center gap-2">
-          <span className="font-mono text-[13px] text-pc-text truncate">{row.name}</span>
+          <span className="font-mono text-[13px] text-pc-fg truncate">{row.name}</span>
           {mcpAutoAdmitted && (
             <span
               className="text-[10px] uppercase tracking-wide text-pc-accent flex-shrink-0"
@@ -690,15 +689,15 @@ function PermissionRow({
             </span>
           )}
         </div>
-        <p className="text-xs text-pc-text-muted mt-0.5 truncate">{row.description}</p>
+        <p className="text-xs text-pc-fg-muted mt-0.5 truncate">{row.description}</p>
       </div>
 
       <div className="flex items-center justify-between gap-2 sm:block">
         <div className="sm:hidden min-w-0">
-          <span className="block text-[10px] font-semibold uppercase tracking-wider text-pc-text-faint">
+          <span className="block text-[10px] font-semibold uppercase tracking-wider text-pc-fg-faint">
             {t('tool_permission_grid.col_authorization')}
           </span>
-          <small className="block text-[10px] leading-tight text-pc-text-faint">
+          <small className="block text-[10px] leading-tight text-pc-fg-faint">
             {authCopyState === 'deny-all'
               ? t('tool_permission_grid.col_authorization_hint_deny_all')
               : authCopyState === 'mcp-auto'
@@ -710,7 +709,7 @@ function PermissionRow({
         </div>
         {approvalOnlyWildcard ? (
           <span
-            className="inline-flex h-7 items-center text-xs text-pc-text-faint"
+            className="inline-flex h-7 items-center text-xs text-pc-fg-faint"
             aria-label={t('tool_permission_grid.auth_approval_only')}
           >
             {t('tool_permission_grid.auth_approval_only')}
@@ -754,7 +753,7 @@ function PermissionRow({
       </div>
 
       <div className="flex items-center justify-between gap-2 sm:block">
-        <span className="sm:hidden text-[10px] font-semibold uppercase tracking-wider text-pc-text-faint">
+        <span className="sm:hidden text-[10px] font-semibold uppercase tracking-wider text-pc-fg-faint">
           {t('tool_permission_grid.col_approval')}
         </span>
         <Segmented<ApprState>

@@ -90,12 +90,12 @@ export default function UnsavedChangesBanner() {
   return (
     <div className="border-b border-status-warning/25 bg-status-warning/[0.08] px-4 py-2 flex flex-col gap-2">
       <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div className="text-sm text-pc-text">
+        <div className="text-sm text-pc-fg">
           <span className="font-semibold text-status-warning">
             {dirtyCount} {dirtyCount === 1 ? t('unsaved_banner.unsaved_change') : t('unsaved_banner.unsaved_changes')}
           </span>
           {sectionList && (
-            <span className="text-pc-text-secondary"> {t('unsaved_banner.in_sections_prefix')}{sectionList}</span>
+            <span className="text-pc-fg-secondary"> {t('unsaved_banner.in_sections_prefix')}{sectionList}</span>
           )}
         </div>
         <div className="flex items-center gap-2">
@@ -109,7 +109,7 @@ export default function UnsavedChangesBanner() {
             }}
             disabled={saving}
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="size-3.5" />
             {t('unsaved_banner.discard_all')}
           </Button>
           <Button
@@ -118,7 +118,7 @@ export default function UnsavedChangesBanner() {
             onClick={() => void onSave()}
             disabled={saving || invalidPath !== undefined}
           >
-            <Save className="h-3.5 w-3.5" />
+            <Save className="size-3.5" />
             {saving ? t('unsaved_banner.saving') : t('unsaved_banner.save_all')}
           </Button>
         </div>
@@ -129,7 +129,7 @@ export default function UnsavedChangesBanner() {
         </p>
       )}
       {warnings.length > 0 && (
-        <ul className="text-xs flex flex-col gap-0.5 text-pc-text-secondary">
+        <ul className="text-xs flex flex-col gap-0.5 text-pc-fg-secondary">
           {warnings.map((w, i) => (
             <li key={`${w.path}-${i}`}>
               ⚠ {w.path}: {validationWarningMessage(w)}

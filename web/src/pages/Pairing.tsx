@@ -105,7 +105,7 @@ export default function Pairing() {
   if (loading) {
     return (
       <div className="flex items-center justify-center h-64">
-        <div className="h-8 w-8 border-2 rounded-full animate-spin border-pc-border border-t-pc-accent" />
+        <div className="size-8 loading-ring" />
       </div>
     );
   }
@@ -116,7 +116,7 @@ export default function Pairing() {
         title={t('pairing.title')}
         actions={
           <Button onClick={handleInitiatePairing}>
-            <Smartphone className="h-4 w-4" />
+            <Smartphone className="size-4" />
             {t('pairing.pair_new_device')}
           </Button>
         }
@@ -131,33 +131,33 @@ export default function Pairing() {
             className="flex-shrink-0 text-status-error/70 hover:text-status-error transition-colors"
             aria-label={t('pairing.dismiss')}
           >
-            <X className="h-4 w-4" />
+            <X className="size-4" />
           </button>
         </Card>
       )}
 
       {pairingCode && (
         <Card className="p-6 text-center">
-          <p className="text-xs uppercase tracking-wider mb-2 text-pc-text-muted">
+          <p className="text-xs uppercase tracking-wider mb-2 text-pc-fg-muted">
             {t('pairing.pairing_code')}
           </p>
-          <div className="text-2xl font-mono font-bold tracking-widest break-all py-4 text-pc-text">
+          <div className="text-2xl font-mono font-bold tracking-widest break-all py-4 text-pc-fg">
             {pairingCode}
           </div>
-          <p className="text-xs text-pc-text-muted">{t('pairing.code_hint')}</p>
+          <p className="text-xs text-pc-fg-muted">{t('pairing.code_hint')}</p>
         </Card>
       )}
 
       <Card padded={false} className="overflow-hidden">
         <div className="px-5 py-4 border-b border-pc-border">
-          <h3 className="text-sm font-semibold text-pc-text">
+          <h3 className="text-sm font-semibold text-pc-fg">
             {t('pairing.paired_devices')}
             {unauthorized ? '' : ` (${devices.length})`}
           </h3>
         </div>
         {unauthorized ? (
-          <div className="p-8 text-center text-sm text-pc-text-muted">
-            <p className="font-medium text-pc-text-secondary">
+          <div className="p-8 text-center text-sm text-pc-fg-muted">
+            <p className="font-medium text-pc-fg-secondary">
               {t('pairing.unpaired_title')}
             </p>
             <p className="mt-1">
@@ -165,14 +165,14 @@ export default function Pairing() {
             </p>
           </div>
         ) : devices.length === 0 ? (
-          <div className="p-8 text-center text-sm text-pc-text-muted">
+          <div className="p-8 text-center text-sm text-pc-fg-muted">
             {t('pairing.no_devices')}
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
-                <tr className="border-b border-pc-border text-left text-xs uppercase tracking-wider text-pc-text-muted">
+                <tr className="border-b border-pc-border text-left text-xs uppercase tracking-wider text-pc-fg-muted">
                   <th className="px-5 py-3 font-medium">{t('pairing.name')}</th>
                   <th className="px-5 py-3 font-medium">{t('pairing.type')}</th>
                   <th className="px-5 py-3 font-medium">{t('pairing.paired')}</th>
@@ -189,19 +189,19 @@ export default function Pairing() {
                     key={device.id}
                     className="transition-colors hover:bg-pc-elevated/50"
                   >
-                    <td className="px-5 py-3 text-pc-text">
+                    <td className="px-5 py-3 text-pc-fg">
                       {device.name || t('pairing.unnamed')}
                     </td>
-                    <td className="px-5 py-3 text-pc-text-secondary">
+                    <td className="px-5 py-3 text-pc-fg-secondary">
                       {device.device_type || t('pairing.unknown')}
                     </td>
-                    <td className="px-5 py-3 text-xs text-pc-text-muted">
+                    <td className="px-5 py-3 text-xs text-pc-fg-muted">
                       {new Date(device.paired_at).toLocaleDateString()}
                     </td>
-                    <td className="px-5 py-3 text-xs text-pc-text-muted">
+                    <td className="px-5 py-3 text-xs text-pc-fg-muted">
                       {new Date(device.last_seen).toLocaleString()}
                     </td>
-                    <td className="px-5 py-3 font-mono text-xs text-pc-text-secondary">
+                    <td className="px-5 py-3 font-mono text-xs text-pc-fg-secondary">
                       {device.ip_address || '-'}
                     </td>
                     <td className="px-5 py-3 text-right">
@@ -211,7 +211,7 @@ export default function Pairing() {
                         onClick={() => setPendingRevoke(device)}
                         aria-label={t('pairing.actions')}
                       >
-                        <Trash2 className="h-4 w-4" />
+                        <Trash2 className="size-4" />
                       </Button>
                     </td>
                   </tr>
@@ -229,7 +229,7 @@ export default function Pairing() {
         message={
           <>
             {t('pairing.revoke_message_prefix')}{' '}
-            <span className="text-pc-text-secondary">
+            <span className="text-pc-fg-secondary">
               {pendingRevoke?.name || t('pairing.this_device')}
             </span>
             {t('pairing.revoke_message_suffix')}

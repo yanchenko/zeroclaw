@@ -104,11 +104,7 @@ export default function SectionPicker({
     return (
       <div className="flex items-center justify-center py-12">
         <div
-          className="h-8 w-8 border-2 rounded-full animate-spin"
-          style={{
-            borderColor: "var(--pc-border)",
-            borderTopColor: "var(--pc-accent)",
-          }}
+          className="size-8 loading-ring"
         />
       </div>
     );
@@ -116,10 +112,10 @@ export default function SectionPicker({
 
   return (
     <div className="flex flex-col gap-4">
-      {help && <p className="text-sm text-pc-text-secondary">{help}</p>}
+      {help && <p className="text-sm text-pc-fg-secondary">{help}</p>}
 
       {error && (
-        <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error animate-fade-in">
+        <div className="error-panel p-3 animate-fade-in">
           {error}
         </div>
       )}
@@ -134,15 +130,15 @@ export default function SectionPicker({
         }}
         onKeyDown={handleKey}
         placeholder={t("section_picker.filter_placeholder")}
-        className="w-full px-3 py-2.5 text-sm rounded-[var(--radius-md)] bg-pc-input border border-pc-border text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:border-pc-border-strong focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+        className="w-full px-3 py-2.5 text-sm rounded-md bg-pc-input border border-pc-border text-pc-fg placeholder:text-pc-fg-faint focus-visible:outline-none focus-visible:border-pc-border-strong focus-visible:ring-2 focus-visible:ring-pc-focus"
       />
 
       <div
-        className="rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface divide-y divide-pc-border overflow-y-auto"
+        className="rounded-lg border border-pc-border bg-pc-surface divide-y divide-pc-border overflow-y-auto"
         style={{ maxHeight: "60vh" }}
       >
         {filtered.length === 0 ? (
-          <div className="px-4 py-6 text-sm text-center text-pc-text-muted">
+          <div className="px-4 py-6 text-sm text-center text-pc-fg-muted">
             {t("section_picker.no_matches")}
           </div>
         ) : (
@@ -158,23 +154,23 @@ export default function SectionPicker({
               ].join(" ")}
             >
               <div className="flex-1 min-w-0">
-                <div className="text-sm font-medium text-pc-text">
+                <div className="text-sm font-medium text-pc-fg">
                   {item.label}
                   {item.label !== item.key && (
-                    <code className="ml-2 text-xs text-pc-text-faint">
+                    <code className="ml-2 text-xs text-pc-fg-faint">
                       {item.key}
                     </code>
                   )}
                 </div>
                 {item.description && (
-                  <div className="text-xs mt-0.5 text-pc-text-muted">
+                  <div className="text-xs mt-0.5 text-pc-fg-muted">
                     {item.description}
                   </div>
                 )}
               </div>
               {item.badge && (
                 <Badge tone={badgeTone(item.badge)}>
-                  {badgeIsGood(item.badge) && <Check className="h-3 w-3" />}
+                  {badgeIsGood(item.badge) && <Check className="size-3" />}
                   {item.badge}
                 </Badge>
               )}
@@ -186,7 +182,7 @@ export default function SectionPicker({
       {onBack && (
         <div>
           <Button variant="ghost" size="md" onClick={onBack}>
-            <ArrowLeft className="h-4 w-4" />
+            <ArrowLeft className="size-4" />
             {t("common.back")}
           </Button>
         </div>

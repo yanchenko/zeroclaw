@@ -170,7 +170,7 @@ export default function Runs() {
         description={t('runs.subtitle')}
         actions={
           <div className="flex items-center gap-3">
-            <label className="flex items-center gap-1.5 text-xs text-pc-text-secondary">
+            <label className="flex items-center gap-1.5 text-xs text-pc-fg-secondary">
               <input
                 type="checkbox"
                 checked={activeOnly}
@@ -179,31 +179,31 @@ export default function Runs() {
               />
               {t('runs.active_only')}
             </label>
-            <span className="inline-flex items-center gap-1 text-xs text-pc-text-muted">
+            <span className="inline-flex items-center gap-1 text-xs text-pc-fg-muted">
               <Activity
-                className={`h-3.5 w-3.5 ${connected ? 'text-status-success' : 'text-pc-text-muted'}`}
+                className={`h-3.5 w-3.5 ${connected ? 'text-status-success' : 'text-pc-fg-muted'}`}
                 aria-hidden
               />
               {t('runs.live')}
             </span>
-            <span className="text-xs text-pc-text-muted">{count(shown.length)}</span>
+            <span className="text-xs text-pc-fg-muted">{count(shown.length)}</span>
           </div>
         }
       />
 
       {disabled ? (
-        <Card className="p-8 text-center text-sm text-pc-text-muted">{t('runs.disabled')}</Card>
+        <Card className="p-8 text-center text-sm text-pc-fg-muted">{t('runs.disabled')}</Card>
       ) : !ready ? (
         <div className="flex items-center justify-center py-16">
-          <Loader2 className="h-5 w-5 animate-spin text-pc-text-muted" aria-hidden />
+          <Loader2 className="size-5 animate-spin text-pc-fg-muted" aria-hidden />
         </div>
       ) : shown.length === 0 ? (
-        <Card className="p-8 text-center text-sm text-pc-text-muted">{t('runs.empty')}</Card>
+        <Card className="p-8 text-center text-sm text-pc-fg-muted">{t('runs.empty')}</Card>
       ) : (
         <Card className="overflow-hidden p-0">
           <table className="w-full text-sm">
             <thead>
-              <tr className="border-b border-pc-border text-left text-xs uppercase tracking-wide text-pc-text-muted">
+              <tr className="border-b border-pc-border text-left text-xs uppercase tracking-wide text-pc-fg-muted">
                 <th className="px-4 py-2.5 font-medium">{t('runs.col_sop')}</th>
                 <th className="px-4 py-2.5 font-medium">{t('runs.col_status')}</th>
                 <th className="px-4 py-2.5 font-medium">{t('runs.col_progress')}</th>
@@ -216,19 +216,19 @@ export default function Runs() {
             <tbody className="divide-y divide-pc-border">
               {shown.map((r) => (
                 <tr key={r.run_id} className="hover:bg-pc-elevated/50">
-                  <td className="px-4 py-2.5 font-medium text-pc-text">{r.sop_name}</td>
+                  <td className="px-4 py-2.5 font-medium text-pc-fg">{r.sop_name}</td>
                   <td className="px-4 py-2.5">
                     <Badge tone={runStatusBadge(r.status)}>
                       {t(`sops.run_status.${r.status}`)}
                     </Badge>
                   </td>
-                  <td className="px-4 py-2.5 tabular-nums text-pc-text-secondary">
+                  <td className="px-4 py-2.5 tabular-nums text-pc-fg-secondary">
                     {r.current_step}/{r.total_steps}
                   </td>
-                  <td className="px-4 py-2.5 text-pc-text-secondary">{r.trigger_source}</td>
-                  <td className="px-4 py-2.5 text-pc-text-muted">{formatRelative(r.started_at)}</td>
+                  <td className="px-4 py-2.5 text-pc-fg-secondary">{r.trigger_source}</td>
+                  <td className="px-4 py-2.5 text-pc-fg-muted">{formatRelative(r.started_at)}</td>
                   <td
-                    className="px-4 py-2.5 font-mono text-xs text-pc-text-muted"
+                    className="px-4 py-2.5 font-mono text-xs text-pc-fg-muted"
                     title={r.run_id}
                   >
                     {r.run_id.slice(0, 8)}
@@ -245,9 +245,9 @@ export default function Runs() {
                           className="inline-flex items-center gap-1 rounded border border-status-error/25 bg-status-error/10 px-2 py-1 text-xs text-status-error hover:bg-status-error/15 disabled:opacity-40"
                         >
                           {cancellingIds.has(r.run_id) || r.status === 'cancel_requested' ? (
-                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+                            <Loader2 className="size-3 animate-spin" aria-hidden />
                           ) : (
-                            <Square className="h-3 w-3" aria-hidden fill="currentColor" />
+                            <Square className="size-3" aria-hidden fill="currentColor" />
                           )}
                           {r.status === 'cancel_requested'
                             ? t('sops.stopping')
@@ -259,7 +259,7 @@ export default function Runs() {
                         className="inline-flex items-center gap-1 text-xs text-pc-accent hover:underline"
                       >
                         {t('runs.open')}
-                        <ExternalLink className="h-3 w-3" aria-hidden />
+                        <ExternalLink className="size-3" aria-hidden />
                       </Link>
                       {r.cancelError ? (
                         <span className="w-full text-xs text-status-error">

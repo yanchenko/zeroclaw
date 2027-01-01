@@ -172,13 +172,13 @@ export default function DirectoryPicker({ value, onSelect, onClose }: DirectoryP
     <div
       ref={panelRef}
       tabIndex={-1}
-      className="rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface shadow-[var(--pc-shadow-md)] overflow-hidden focus:outline-none"
+      className="rounded-lg border border-pc-border bg-pc-surface shadow-pc-md overflow-hidden focus:outline-none"
       role="dialog"
       aria-label={t('dir_picker.aria_label')}
     >
-      <div className="flex items-center gap-2 px-3 py-2 border-b border-pc-border text-xs text-pc-text-secondary">
-        <FolderOpen className="h-3.5 w-3.5 flex-shrink-0" />
-        <code className="flex-1 min-w-0 truncate text-pc-text">
+      <div className="flex items-center gap-2 px-3 py-2 border-b border-pc-border text-xs text-pc-fg-secondary">
+        <FolderOpen className="size-3.5 flex-shrink-0" />
+        <code className="flex-1 min-w-0 truncate text-pc-fg">
           shared/{cwd}
         </code>
         <button
@@ -186,18 +186,18 @@ export default function DirectoryPicker({ value, onSelect, onClose }: DirectoryP
           onClick={() => setCreating((v) => !v)}
           title={t('dir_picker.new_folder_here')}
           aria-label={t('dir_picker.new_folder_here')}
-          className="h-6 w-6 inline-flex items-center justify-center rounded-[var(--radius-sm)] text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface"
+          className="size-6 inline-flex items-center justify-center rounded-sm text-pc-fg-muted transition-colors hover:bg-pc-hover hover:text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface"
         >
-          <FolderPlus className="h-3.5 w-3.5" />
+          <FolderPlus className="size-3.5" />
         </button>
         <button
           type="button"
           onClick={reload}
           title={t('common.refresh')}
           aria-label={t('common.refresh')}
-          className="h-6 w-6 inline-flex items-center justify-center rounded-[var(--radius-sm)] text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface"
+          className="size-6 inline-flex items-center justify-center rounded-sm text-pc-fg-muted transition-colors hover:bg-pc-hover hover:text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface"
         >
-          <RefreshCw className="h-3.5 w-3.5" />
+          <RefreshCw className="size-3.5" />
         </button>
       </div>
 
@@ -245,9 +245,9 @@ export default function DirectoryPicker({ value, onSelect, onClose }: DirectoryP
             <button
               type="button"
               onClick={() => setCwd(parent)}
-              className="w-full flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-text-secondary transition-colors hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pc-focus)]"
+              className="w-full flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-fg-secondary transition-colors hover:bg-pc-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-pc-focus"
             >
-              <ArrowUp className="h-3.5 w-3.5 flex-shrink-0" />
+              <ArrowUp className="size-3.5 flex-shrink-0" />
               {t('dir_picker.up_one_level')}
             </button>
           </li>
@@ -255,16 +255,15 @@ export default function DirectoryPicker({ value, onSelect, onClose }: DirectoryP
         {loading ? (
           <li className="px-3 py-6 flex items-center justify-center">
             <div
-              className="h-5 w-5 border-2 rounded-full animate-spin"
-              style={{ borderColor: 'var(--pc-border)', borderTopColor: 'var(--pc-accent)' }}
+              className="size-5 loading-ring"
             />
           </li>
         ) : error ? (
-          <li className="px-3 py-3 text-xs text-status-error">
+          <li className="p-3 text-xs text-status-error">
             {error}
           </li>
         ) : entries.length === 0 ? (
-          <li className="px-3 py-3 text-xs italic text-pc-text-faint">
+          <li className="p-3 text-xs italic text-pc-fg-faint">
             {t('dir_picker.empty')}
           </li>
         ) : (
@@ -275,11 +274,11 @@ export default function DirectoryPicker({ value, onSelect, onClose }: DirectoryP
                   <button
                     type="button"
                     onClick={() => enterDir(entry.name)}
-                    className="flex-1 flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-text transition-colors hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pc-focus)]"
+                    className="flex-1 flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-fg transition-colors hover:bg-pc-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-pc-focus"
                   >
-                    <FolderOpen className="h-3.5 w-3.5 flex-shrink-0 text-pc-accent" />
+                    <FolderOpen className="size-3.5 flex-shrink-0 text-pc-accent" />
                     <span className="flex-1 min-w-0 truncate">{entry.name}</span>
-                    <ChevronRight className="h-3.5 w-3.5 flex-shrink-0 text-pc-text-muted" />
+                    <ChevronRight className="size-3.5 flex-shrink-0 text-pc-fg-muted" />
                   </button>
                   <button
                     type="button"
@@ -287,17 +286,17 @@ export default function DirectoryPicker({ value, onSelect, onClose }: DirectoryP
                     disabled={busyDir === entry.name}
                     title={`${t('dir_picker.delete_prefix')}shared/${cwd ? `${cwd}/` : ''}${entry.name}`}
                     aria-label={`${t('dir_picker.delete_prefix')}shared/${cwd ? `${cwd}/` : ''}${entry.name}`}
-                    className="px-2 text-status-error opacity-60 transition-colors hover:opacity-100 hover:bg-status-error/10 disabled:opacity-30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pc-focus)]"
+                    className="px-2 text-status-error opacity-60 transition-colors hover:opacity-100 hover:bg-status-error/10 disabled:opacity-30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-pc-focus"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <Trash2 className="size-3.5" />
                   </button>
                 </div>
               ) : (
-                <div className="flex items-center gap-2 px-3 py-2 text-sm text-pc-text-muted">
-                  <span className="h-3.5 w-3.5 flex-shrink-0" />
+                <div className="flex items-center gap-2 px-3 py-2 text-sm text-pc-fg-muted">
+                  <span className="size-3.5 flex-shrink-0" />
                   <span className="flex-1 min-w-0 truncate">{entry.name}</span>
                   {typeof entry.size === 'number' && (
-                    <span className="text-xs text-pc-text-faint">
+                    <span className="text-xs text-pc-fg-faint">
                       {formatBytes(entry.size)}
                     </span>
                   )}
@@ -309,7 +308,7 @@ export default function DirectoryPicker({ value, onSelect, onClose }: DirectoryP
       </ul>
 
       <div className="flex items-center justify-between gap-2 px-3 py-2 border-t border-pc-border">
-        <span className="text-xs text-pc-text-faint">
+        <span className="text-xs text-pc-fg-faint">
           {t('dir_picker.relative_hint_prefix')}<code>shared/</code>{t('dir_picker.relative_hint_suffix')}
         </span>
         <div className="flex items-center gap-2">
