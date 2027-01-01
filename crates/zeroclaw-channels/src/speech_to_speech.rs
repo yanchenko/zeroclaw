@@ -1606,14 +1606,17 @@ impl SpeechToSpeechChannel {
                 .ok_or_else(|| anyhow::Error::msg("media admission closed"))?;
             current.sender = Some(ReplySender::Owned(provider.reply_sender()));
         }
-        #[cfg(all(feature = "gemini-live-api", any(test, feature = "channel-telegram-account")))]
+        #[cfg(any(test, feature = "channel-telegram-account"))]
         let (mut ingress_ready, ingress) = if let Some(inbox) = media.live_text.take() {
-            let OwnedProvider::Gemini(session) = &provider else {
-                anyhow::bail!("provider user text capability unavailable");
+            let sender = match &provider {
+                #[cfg(feature = "gemini-live-api")]
+                OwnedProvider::Gemini(session) =>
+                    native_account_route::LiveTextWriter::Gemini(session.reply_sender()),
+                OwnedProvider::External(session) =>
+                    native_account_route::LiveTextWriter::Owned(session.control.clone()),
             };
             let (ready, opened) = tokio::sync::oneshot::channel();
             let stop = stop.clone();
-            let sender = session.reply_sender();
             (Some(ready), Some(async move {
                 tokio::select! {
                     biased;
@@ -1659,7 +1662,7 @@ impl SpeechToSpeechChannel {
                             Some(OwnedVoiceEvent::Activity) => {},
                             Some(OwnedVoiceEvent::Ready) if !ready => {
                                 ready = true;
-                                #[cfg(all(feature = "gemini-live-api", any(test, feature = "channel-telegram-account")))]
+                                #[cfg(any(test, feature = "channel-telegram-account"))]
                                 if let Some(ready) = ingress_ready.take() {
                                     let _ = ready.send(());
                                 }
@@ -1758,7 +1761,7 @@ impl SpeechToSpeechChannel {
                 }
             }
         };
-        #[cfg(all(feature = "gemini-live-api", any(test, feature = "channel-telegram-account")))]
+        #[cfg(any(test, feature = "channel-telegram-account"))]
         let result: Result<()> = if let Some(ingress) = ingress {
             let (result, ()) = tokio::join!(async {
                 let result = driver.await;
@@ -1769,7 +1772,7 @@ impl SpeechToSpeechChannel {
         } else {
             driver.await
         };
-        #[cfg(not(all(feature = "gemini-live-api", any(test, feature = "channel-telegram-account"))))]
+        #[cfg(not(any(test, feature = "channel-telegram-account")))]
         let result: Result<()> = driver.await;
         // Stop media and cancel the owned agent turn before draining the
         // original provider's bounded teardown. Keep the exact attachment
