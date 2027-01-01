@@ -581,8 +581,10 @@ mod tests {
     #[test]
     fn automatic_trust_rejects_privileged_or_unsafe_loader_context() {
         let safe = "Uid:	1001	1001	1001	1001
+CapInh:	0000000000000000
 CapPrm:	0000000000000000
 CapEff:	0000000000000000
+CapAmb:	0000000000000000
 NoNewPrivs:	1
 ";
         validate_process_status(safe).unwrap();
