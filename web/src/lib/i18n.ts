@@ -1543,6 +1543,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'agent.cmd_help_upload': 'Attach an image via the file picker',
     'agent.drop_to_attach': 'Drop images to attach',
     'agent.upload_failed': 'Image upload failed: {error}',
+    'agent.upload_interrupted': 'Unfinished image attachments were discarded because you switched conversations.',
     'agent.upload_not_image': '{name} is not an image — only PNG, JPEG, GIF, and WebP can be attached.',
     'agent.connecting': 'Connecting...',
     'agent.connection_error': 'Connection error. Attempting to reconnect...',
