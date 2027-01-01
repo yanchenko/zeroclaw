@@ -2272,8 +2272,8 @@ fn is_stop_command(content: &str) -> bool {
         return false;
     }
     let cmd = trimmed.split_whitespace().next().unwrap_or("");
-    let base = cmd.split('@').next().unwrap_or(cmd);
-    base.eq_ignore_ascii_case("/stop")
+    zeroclaw_commands::parse_command_token(cmd, zeroclaw_commands::CommandSurface::Channel)
+        .is_some_and(|parsed| parsed.command.id == zeroclaw_commands::BuiltinCommandId::Stop)
 }
 
 fn stop_reply_message(msg: &ChannelMessage, reply: impl Into<String>) -> SendMessage {
@@ -3162,20 +3162,6 @@ fn strip_tool_summary_prefix(text: &str) -> String {
     text.to_string()
 }
 
-fn supports_runtime_model_switch(channel_name: &str) -> bool {
-    matches!(
-        channel_name,
-        "telegram"
-            | "discord"
-            | "matrix"
-            | "slack"
-            | "wecom_ws"
-            | "whatsapp"
-            | "whatsapp-web"
-            | "whatsapp_web"
-    )
-}
-
 fn should_bypass_reply_intent_precheck(
     msg: &zeroclaw_api::channel::ChannelMessage,
     direct_message: bool,
@@ -3250,17 +3236,17 @@ fn resolve_channel_thinking(
 /// intercepts before the model (`/stop`, or a runtime command such as `/new`),
 /// which must reach it verbatim.
 #[cfg(any(feature = "channel-matrix", test))]
-pub(crate) fn context_insertion_point(channel_name: &str, content: &str) -> Option<usize> {
+pub(crate) fn context_insertion_point(model_switch: bool, content: &str) -> Option<usize> {
     let at = zeroclaw_runtime::agent::thinking::parse_thinking_directive(content)
         .map_or(0, |(_, rest)| content.len() - rest.len());
     let rest = content.get(at..)?;
     let control = rest.trim().is_empty()
         || is_stop_command(rest)
-        || parse_runtime_command(channel_name, rest).is_some();
+        || parse_runtime_command(model_switch, rest).is_some();
     (!control).then_some(at)
 }
 
-fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRuntimeCommand> {
+fn parse_runtime_command(model_switch: bool, content: &str) -> Option<ChannelRuntimeCommand> {
     let trimmed = content.trim();
     if !trimmed.starts_with('/') {
         return None;
@@ -3268,23 +3254,32 @@ fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRun
 
     let mut parts = trimmed.split_whitespace();
     let command_token = parts.next()?;
-    let base_command = command_token
-        .split('@')
-        .next()
-        .unwrap_or(command_token)
-        .to_ascii_lowercase();
+    use zeroclaw_commands::{BuiltinCommandId, CommandExecution, CommandSurface};
+    let spec =
+        zeroclaw_commands::parse_command_token(command_token, CommandSurface::Channel)?.command;
+    // Catalog aliases may belong to another surface. Retain the established
+    // canonical channel tokens (including the optional @bot suffix).
+    if spec.execution != CommandExecution::RuntimeCommand
+        || !command_token
+            .strip_prefix('/')?
+            .split('@')
+            .next()
+            .is_some_and(|token| token.eq_ignore_ascii_case(spec.name))
+    {
+        return None;
+    }
 
-    match base_command.as_str() {
+    match spec.id {
         // `/new` and bare `/clear` are available on every channel — no model-switch gate.
-        "/new" => Some(ChannelRuntimeCommand::NewSession),
-        "/clear" => {
+        BuiltinCommandId::New => Some(ChannelRuntimeCommand::NewSession),
+        BuiltinCommandId::Clear => {
             if parts.next().is_none() {
                 Some(ChannelRuntimeCommand::NewSession)
             } else {
                 None
             }
         }
-        "/thinking" => {
+        BuiltinCommandId::Thinking => {
             let arg = parts.next();
             if parts.next().is_some() {
                 Some(ChannelRuntimeCommand::InvalidThinking(
@@ -3298,7 +3293,7 @@ fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRun
             }
         }
         // Model/model_provider switching is channel-gated.
-        "/models" if supports_runtime_model_switch(channel_name) => {
+        BuiltinCommandId::Models if model_switch => {
             if let Some(model_provider) = parts.next() {
                 Some(ChannelRuntimeCommand::SetProvider(
                     model_provider.trim().to_string(),
@@ -3307,7 +3302,7 @@ fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRun
                 Some(ChannelRuntimeCommand::ShowProviders)
             }
         }
-        "/model" if supports_runtime_model_switch(channel_name) => {
+        BuiltinCommandId::Model if model_switch => {
             let rest: Vec<&str> = parts.collect();
             // An optional leading `--user|--agent` flag selects the override
             // scope; without it, bare `/model <ref>` keeps its existing
@@ -3328,9 +3323,7 @@ fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRun
                 (Some(scope), false) => Some(ChannelRuntimeCommand::SetModelScoped(scope, model)),
             }
         }
-        "/config" if supports_runtime_model_switch(channel_name) => {
-            Some(ChannelRuntimeCommand::ShowConfig)
-        }
+        BuiltinCommandId::Config if model_switch => Some(ChannelRuntimeCommand::ShowConfig),
         _ => None,
     }
 }
@@ -6162,7 +6155,9 @@ fn is_bare_model_picker_command(content: &str) -> bool {
     let base = command_parts.next().unwrap_or_default();
     let bot_name = command_parts.next();
     command_parts.next().is_none()
-        && base.eq_ignore_ascii_case("/model")
+        && base.starts_with('/')
+        && zeroclaw_commands::parse_command_token(base, zeroclaw_commands::CommandSurface::Channel)
+            .is_some_and(|parsed| parsed.command.id == zeroclaw_commands::BuiltinCommandId::Model)
         && bot_name.is_none_or(|name| !name.is_empty())
 }
 
@@ -6176,7 +6171,7 @@ async fn handle_runtime_command_if_needed(
     msg: &zeroclaw_api::channel::ChannelMessage,
     target_channel: Option<&Arc<dyn Channel>>,
 ) -> bool {
-    handle_runtime_command_for_delivery(ctx, msg, target_channel, &msg.id).await
+    handle_runtime_command_for_delivery(ctx, msg, target_channel, &msg.id, None).await
 }
 
 /// Handle a runtime command while keeping picker-delivery bookkeeping bound
@@ -6188,11 +6183,14 @@ async fn handle_runtime_command_for_delivery(
     msg: &zeroclaw_api::channel::ChannelMessage,
     target_channel: Option<&Arc<dyn Channel>>,
     delivery_message_id: &str,
+    bound_reply: Option<(&IngressReceipt, &CancellationToken)>,
 ) -> bool {
     #[cfg(not(feature = "channel-telegram"))]
     let _ = delivery_message_id;
 
-    let Some(command) = parse_runtime_command(&msg.channel, &msg.content) else {
+    let model_switch =
+        target_channel.is_some_and(|channel| channel.supports_runtime_model_switch());
+    let Some(command) = parse_runtime_command(model_switch, &msg.content) else {
         return false;
     };
 
@@ -6258,6 +6256,14 @@ async fn handle_runtime_command_for_delivery(
                     match get_or_create_provider(ctx, &provider_ref, None, &defaults_snapshot).await
                     {
                         Ok(_) => {
+                            if let Some((receipt, cancel)) = bound_reply
+                                && (cancel.is_cancelled()
+                                    || receipt.channel.inbound_media_status(&receipt.message).await
+                                        != zeroclaw_api::channel::DeferredMediaStatus::None
+                                    || cancel.is_cancelled())
+                            {
+                                return true;
+                            }
                             current.model_provider = provider_ref.clone();
                             current.automatic = false;
                             // A plain profile selection carries no route
@@ -6585,10 +6591,14 @@ async fn handle_runtime_command_for_delivery(
         ),
     };
 
-    if let Err(err) = channel
-        .send(&SendMessage::reply_to(msg, response).suppress_voice())
-        .await
-    {
+    let mut reply = SendMessage::reply_to(msg, response).suppress_voice();
+    let result = if let Some((_, cancel)) = bound_reply {
+        reply.cancellation_token = Some(cancel.clone());
+        channel.send_final(&reply).await
+    } else {
+        channel.send(&reply).await
+    };
+    if let Err(err) = result {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -9599,6 +9609,10 @@ impl ::zeroclaw_api::attribution::Attributable for ApprovalTypingChannel {
 // approval boundary instead of acting as a general channel facade.
 #[async_trait::async_trait]
 impl Channel for ApprovalTypingChannel {
+    fn supports_runtime_model_switch(&self) -> bool {
+        self.inner.supports_runtime_model_switch()
+    }
+
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -9753,7 +9767,8 @@ fn telegram_account_plain_message(msg: &ChannelMessage) -> bool {
         || msg.voice_origin
         || msg.content.trim().is_empty()
         || msg.content.len() > 16 * 1024
-        || msg.content.trim_start().starts_with('/')
+        || (msg.content.trim_start().starts_with('/')
+            && parse_runtime_command(true, &msg.content).is_none())
     {
         return false;
     }
@@ -9807,6 +9822,9 @@ async fn run_inbound_message_hook(
     };
 
     let private = is_private_account_namespace(&msg.channel);
+    let account = is_telegram_account_namespace(&msg.channel);
+    let literal_command =
+        (account && msg.content.trim_start().starts_with('/')).then(|| msg.content.clone());
     let envelope = private.then(|| (msg.channel.clone(), TelegramAccountEnvelope::capture(&msg)));
     match hooks.run_on_message_received(msg).await {
         zeroclaw_runtime::hooks::HookResult::Cancel(reason) => {
@@ -9823,6 +9841,11 @@ async fn run_inbound_message_hook(
                 if !private_account_message(&modified)
                     || modified.channel != kind
                     || TelegramAccountEnvelope::capture(&modified) != original
+                    || (account
+                        && match literal_command.as_ref() {
+                            Some(literal) => modified.content != *literal,
+                            None => modified.content.trim_start().starts_with('/'),
+                        })
                 {
                     return None;
                 }
@@ -9979,7 +10002,7 @@ fn strict_speech_message_shape(message: &ChannelMessage) -> bool {
         && !message.voice_origin
         && !message.content.trim().is_empty()
         && !is_stop_command(&message.content)
-        && parse_runtime_command(&message.channel, &message.content).is_none()
+        && parse_runtime_command(false, &message.content).is_none()
 }
 
 #[cfg(test)]
@@ -10027,6 +10050,8 @@ async fn process_channel_message_with_ingress(
     if cancellation_token.is_cancelled() {
         return;
     }
+    let account_command =
+        is_telegram_account_namespace(&msg.channel) && msg.content.trim_start().starts_with('/');
     if is_private_account_namespace(&msg.channel) {
         let Some(admitted) = &receipt else {
             return;
@@ -10039,6 +10064,12 @@ async fn process_channel_message_with_ingress(
             return;
         }
         let sanitize = zeroclaw_providers::multimodal::strip_media_markers;
+        if account_command
+            && (msg.content != inbound_content || sanitize(&msg.content) != msg.content)
+        {
+            admitted.control_returned("private_command_changed").await;
+            return;
+        }
         msg.content = sanitize(&msg.content);
         inbound_content = sanitize(&inbound_content);
         if !zeroclaw_providers::multimodal::parse_image_markers(&msg.content)
@@ -10074,6 +10105,10 @@ async fn process_channel_message_with_ingress(
         match receipt.channel.inbound_media_status(&receipt.message).await {
             DeferredMediaStatus::None => {}
             DeferredMediaStatus::Ready { kind, .. } => {
+                if account_command {
+                    receipt.control_returned("private_command_media").await;
+                    return;
+                }
                 // The existing hook saw caption text only. Do not route bytes
                 // around an installed content filter or a non-vision provider.
                 if ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
@@ -10110,6 +10145,7 @@ async fn process_channel_message_with_ingress(
         inbound_content,
         turn_lease,
         deferred_media.map(|(receipt, kind)| (receipt, kind, lifetime_tx)),
+        account_command.then(|| receipt.clone()).flatten(),
     );
     tokio::pin!(inner);
     if has_deferred_media {
@@ -10357,6 +10393,7 @@ async fn process_channel_message_with_delivery_id_inner(
         zeroclaw_api::channel::DeferredMediaKind,
         tokio::sync::oneshot::Sender<CancellationToken>,
     )>,
+    command_receipt: Option<IngressReceipt>,
 ) {
     if cancellation_token.is_cancelled() {
         return;
@@ -10377,6 +10414,31 @@ async fn process_channel_message_with_delivery_id_inner(
         sender: sender.as_str(),
         message_id: message_id.as_str(),
         => async move {
+            if let Some(command_receipt) = command_receipt {
+                if let Err(err) = maybe_apply_runtime_config_update(ctx.as_ref()).await {
+                    ::zeroclaw_log::record!(WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(serde_json::json!({"error": err.to_string()})),
+                        "Failed to apply runtime config update");
+                }
+                // A current owner receipt after runtime binding and awaited setup.
+                if cancellation_token.is_cancelled()
+                    || delivery_message_id != command_receipt.message.id
+                    || !find_channel_for_message(&ctx.channels_by_name, &msg)
+                        .is_some_and(|channel| Arc::ptr_eq(channel, &command_receipt.channel))
+                    || command_receipt.channel.inbound_media_status(&command_receipt.message).await
+                        != zeroclaw_api::channel::DeferredMediaStatus::None
+                    || cancellation_token.is_cancelled()
+                {
+                    return;
+                }
+                handle_runtime_command_for_delivery(
+                    ctx.as_ref(), &msg, Some(&command_receipt.channel), &delivery_message_id,
+                    Some((&command_receipt, &cancellation_token)),
+                ).await;
+                return;
+            }
             process_channel_message_body(
                 ctx,
                 msg,
@@ -11880,12 +11942,19 @@ async fn process_channel_message_body(
     if private_audio && cancellation_token.is_cancelled() {
         return;
     }
-    let command = handle_runtime_command_for_delivery(
-        ctx.as_ref(),
-        &msg,
-        target_channel.as_ref(),
-        &delivery_message_id,
-    );
+    let command = async {
+        if is_telegram_account_namespace(&msg.channel) {
+            return false;
+        }
+        handle_runtime_command_for_delivery(
+            ctx.as_ref(),
+            &msg,
+            target_channel.as_ref(),
+            &delivery_message_id,
+            None,
+        )
+        .await
+    };
     let handled = if private_audio {
         tokio::select! {
             biased;
@@ -15886,7 +15955,12 @@ async fn run_message_dispatch_loop_until_cancelled(
                 .as_ref()
                 .is_some_and(|receipt| receipt.channel.requires_individual_ingress())
             && !msg.passive_context
-            && parse_runtime_command(&msg.channel, &msg.content).is_none()
+            && parse_runtime_command(
+                find_channel_for_message(&ctx.channels_by_name, &msg)
+                    .is_some_and(|channel| channel.supports_runtime_model_switch()),
+                &msg.content,
+            )
+            .is_none()
         {
             let debounce_key =
                 message_debounce_key(runtime_conversation_history_key(ctx.as_ref(), &msg), &msg);
@@ -27911,6 +27985,7 @@ temperature = 0.3
     /// Identity is checked via `Arc::ptr_eq`, not by inspecting fields.
     struct NamedMockChannel {
         name: &'static str,
+        model_switch: bool,
     }
 
     #[derive(Default)]
@@ -27933,6 +28008,10 @@ temperature = 0.3
 
     #[async_trait::async_trait]
     impl Channel for ModelPickerRecordingChannel {
+        fn supports_runtime_model_switch(&self) -> bool {
+            true
+        }
+
         fn name(&self) -> &str {
             "telegram"
         }
@@ -27974,6 +28053,9 @@ temperature = 0.3
 
     #[async_trait::async_trait]
     impl Channel for NamedMockChannel {
+        fn supports_runtime_model_switch(&self) -> bool {
+            self.model_switch
+        }
         fn name(&self) -> &str {
             self.name
         }
@@ -27989,7 +28071,10 @@ temperature = 0.3
     }
 
     fn mock_channel(name: &'static str) -> Arc<dyn Channel> {
-        Arc::new(NamedMockChannel { name })
+        Arc::new(NamedMockChannel {
+            name,
+            model_switch: false,
+        })
     }
 
     struct MentionMockChannel {
@@ -32750,6 +32835,7 @@ api_key = "anthropic-key"
     /// `matrix` for the plain send.
     struct SendMessageRecordingChannel {
         channel_name: &'static str,
+        model_switch: bool,
         drafts: bool,
         sent_messages: tokio::sync::Mutex<Vec<SendMessage>>,
         finalized: tokio::sync::Mutex<Vec<(String, String, String, bool)>>,
@@ -32761,6 +32847,7 @@ api_key = "anthropic-key"
         fn default() -> Self {
             Self {
                 channel_name: "test-channel",
+                model_switch: false,
                 drafts: false,
                 peer_routes: false,
                 sent_messages: tokio::sync::Mutex::new(Vec::new()),
@@ -32774,6 +32861,7 @@ api_key = "anthropic-key"
         fn telegram(drafts: bool) -> Self {
             Self {
                 channel_name: "telegram",
+                model_switch: true,
                 drafts,
                 ..Self::default()
             }
@@ -32782,6 +32870,7 @@ api_key = "anthropic-key"
         fn matrix() -> Self {
             Self {
                 channel_name: "matrix",
+                model_switch: true,
                 ..Self::default()
             }
         }
@@ -32800,6 +32889,10 @@ api_key = "anthropic-key"
 
     #[async_trait::async_trait]
     impl Channel for SendMessageRecordingChannel {
+        fn supports_runtime_model_switch(&self) -> bool {
+            self.model_switch
+        }
+
         fn name(&self) -> &str {
             self.channel_name
         }
@@ -33164,6 +33257,10 @@ api_key = "anthropic-key"
 
     #[async_trait::async_trait]
     impl Channel for TelegramRecordingChannel {
+        fn supports_runtime_model_switch(&self) -> bool {
+            true
+        }
+
         fn name(&self) -> &str {
             "telegram"
         }
@@ -33251,6 +33348,10 @@ api_key = "anthropic-key"
 
     #[async_trait::async_trait]
     impl Channel for SlackRecordingChannel {
+        fn supports_runtime_model_switch(&self) -> bool {
+            true
+        }
+
         fn name(&self) -> &str {
             "slack"
         }
@@ -33292,6 +33393,10 @@ api_key = "anthropic-key"
 
     #[async_trait::async_trait]
     impl Channel for WhatsAppRecordingChannel {
+        fn supports_runtime_model_switch(&self) -> bool {
+            true
+        }
+
         fn name(&self) -> &str {
             "whatsapp"
         }
@@ -55354,14 +55459,10 @@ api_key = "other-key"
             "/think:off",
             "/think:high  ",
         ] {
-            assert_eq!(
-                context_insertion_point("matrix", control),
-                None,
-                "{control}"
-            );
+            assert_eq!(context_insertion_point(true, control), None, "{control}");
         }
         assert_eq!(
-            context_insertion_point("matrix", "/think:off explain briefly"),
+            context_insertion_point(true, "/think:off explain briefly"),
             Some("/think:off ".len()),
             "context goes after a leading thinking directive"
         );
@@ -55377,35 +55478,15 @@ api_key = "other-key"
             // it, which ingress cannot know, so it keeps its context.
             "approve it",
         ] {
-            assert_eq!(context_insertion_point("matrix", text), Some(0), "{text}");
+            assert_eq!(context_insertion_point(true, text), Some(0), "{text}");
         }
     }
 
     #[test]
-    fn parse_runtime_command_allows_model_switch_for_wecom_ws() {
-        assert_eq!(
-            parse_runtime_command("wecom_ws", "/models openrouter"),
-            Some(ChannelRuntimeCommand::SetProvider("openrouter".into()))
-        );
-        assert_eq!(
-            parse_runtime_command("wecom_ws", "/model qwen-max"),
-            Some(ChannelRuntimeCommand::SetModel("qwen-max".into()))
-        );
-    }
-
-    #[test]
-    fn parse_runtime_command_allows_model_switch_for_whatsapp_web() {
-        for channel in ["whatsapp", "whatsapp-web", "whatsapp_web"] {
-            assert_eq!(
-                parse_runtime_command(channel, "/models openrouter"),
-                Some(ChannelRuntimeCommand::SetProvider("openrouter".into())),
-                "{channel} should accept /models"
-            );
-            assert_eq!(
-                parse_runtime_command(channel, "/model qwen-max"),
-                Some(ChannelRuntimeCommand::SetModel("qwen-max".into())),
-                "{channel} should accept /model"
-            );
+    fn parse_runtime_model_switch_requires_adapter_support() {
+        for text in ["/model qwen-max", "/models openrouter", "/config"] {
+            assert!(parse_runtime_command(false, text).is_none(), "{text}");
+            assert!(parse_runtime_command(true, text).is_some(), "{text}");
         }
     }
 
@@ -55428,11 +55509,11 @@ api_key = "other-key"
     fn parse_runtime_command_parses_model_scope_flags() {
         use ChannelRuntimeCommand::{SetModel, SetModelScoped, ShowModel};
         assert_eq!(
-            parse_runtime_command("discord", "/model --user gpt-4o"),
+            parse_runtime_command(true, "/model --user gpt-4o"),
             Some(SetModelScoped(OverrideScope::User, "gpt-4o".into()))
         );
         assert_eq!(
-            parse_runtime_command("discord", "/model --agent claude-opus-4-8"),
+            parse_runtime_command(true, "/model --agent claude-opus-4-8"),
             Some(SetModelScoped(
                 OverrideScope::Agent,
                 "claude-opus-4-8".into()
@@ -55440,18 +55521,18 @@ api_key = "other-key"
         );
         // No flag → unchanged per-sender behavior.
         assert_eq!(
-            parse_runtime_command("discord", "/model gpt-4o"),
+            parse_runtime_command(true, "/model gpt-4o"),
             Some(SetModel("gpt-4o".into()))
         );
         // Bare /model, or a scope flag with no model id → show.
-        assert_eq!(parse_runtime_command("discord", "/model"), Some(ShowModel));
+        assert_eq!(parse_runtime_command(true, "/model"), Some(ShowModel));
         assert_eq!(
-            parse_runtime_command("discord", "/model --user"),
+            parse_runtime_command(true, "/model --user"),
             Some(ShowModel)
         );
         // A mistyped flag is NOT silently treated as a model id.
         assert_eq!(
-            parse_runtime_command("discord", "/model --useer gpt-4o"),
+            parse_runtime_command(true, "/model --useer gpt-4o"),
             Some(ShowModel)
         );
     }
@@ -55725,7 +55806,10 @@ api_key = "other-key"
             &snapshot,
         );
         msg.content = "/model auto".into();
-        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel { name: "discord" });
+        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel {
+            name: "discord",
+            model_switch: true,
+        });
 
         assert!(handle_runtime_command_if_needed(ctx.as_ref(), &msg, Some(&target)).await);
 
@@ -55761,7 +55845,10 @@ api_key = "other-key"
         msg.content = "/model auto".into();
         let sender_key = conversation_history_key(&msg);
         let snapshot = runtime_defaults_snapshot(&ctx);
-        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel { name: "discord" });
+        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel {
+            name: "discord",
+            model_switch: true,
+        });
 
         assert!(handle_runtime_command_if_needed(&ctx, &msg, Some(&target)).await);
 
@@ -55789,6 +55876,7 @@ api_key = "other-key"
         let mut ctx = channel_runtime_context_with_peer_groups(zeroclaw_dir, groups);
         let channel_impl = Arc::new(SendMessageRecordingChannel {
             channel_name: "discord",
+            model_switch: true,
             ..Default::default()
         });
         let channel: Arc<dyn Channel> = channel_impl.clone();
@@ -56142,14 +56230,14 @@ api_key = "other-key"
     #[test]
     fn parse_runtime_command_maps_clear_to_new_session() {
         assert_eq!(
-            parse_runtime_command("telegram", "/clear"),
+            parse_runtime_command(true, "/clear"),
             Some(ChannelRuntimeCommand::NewSession)
         );
         assert_eq!(
-            parse_runtime_command("telegram", "/clear@zeroclaw_bot"),
+            parse_runtime_command(true, "/clear@zeroclaw_bot"),
             Some(ChannelRuntimeCommand::NewSession)
         );
-        assert_eq!(parse_runtime_command("telegram", "/clear all"), None);
+        assert_eq!(parse_runtime_command(true, "/clear all"), None);
     }
 
     #[test]
@@ -59318,7 +59406,10 @@ api_key = "other-key"
             peer_group("discord.clamps", &["alice"], true),
         );
         let ctx = Arc::new(channel_runtime_context_with_peer_groups(tmp.path(), groups));
-        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel { name: "discord" });
+        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel {
+            name: "discord",
+            model_switch: true,
+        });
 
         let handled = handle_runtime_command_if_needed(
             ctx.as_ref(),
@@ -59348,7 +59439,10 @@ api_key = "other-key"
             peer_group("discord.clamps", &["alice"], true),
         );
         let ctx = Arc::new(channel_runtime_context_with_peer_groups(tmp.path(), groups));
-        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel { name: "discord" });
+        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel {
+            name: "discord",
+            model_switch: true,
+        });
 
         let handled = handle_runtime_command_if_needed(
             ctx.as_ref(),
@@ -59374,7 +59468,10 @@ api_key = "other-key"
             peer_group("discord.clamps", &["alice"], true),
         );
         let ctx = Arc::new(channel_runtime_context_with_peer_groups(tmp.path(), groups));
-        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel { name: "discord" });
+        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel {
+            name: "discord",
+            model_switch: true,
+        });
 
         assert!(
             handle_runtime_command_if_needed(
@@ -59406,7 +59503,10 @@ api_key = "other-key"
             tmp.path(),
             std::collections::HashMap::new(),
         ));
-        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel { name: "discord" });
+        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel {
+            name: "discord",
+            model_switch: true,
+        });
 
         let handled = handle_runtime_command_if_needed(
             ctx.as_ref(),
@@ -59671,7 +59771,10 @@ api_key = "other-key"
             tmp.path(),
             std::collections::HashMap::new(),
         ));
-        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel { name: "discord" });
+        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel {
+            name: "discord",
+            model_switch: true,
+        });
 
         let handled = handle_runtime_command_if_needed(
             ctx.as_ref(),
@@ -59691,21 +59794,21 @@ api_key = "other-key"
     #[test]
     fn parse_runtime_command_maps_thinking_levels() {
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking high"),
+            parse_runtime_command(true, "/thinking high"),
             Some(ChannelRuntimeCommand::SetThinking(Some(
                 ThinkingLevel::High
             )))
         );
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking max"),
+            parse_runtime_command(true, "/thinking max"),
             Some(ChannelRuntimeCommand::SetThinking(Some(ThinkingLevel::Max)))
         );
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking off"),
+            parse_runtime_command(true, "/thinking off"),
             Some(ChannelRuntimeCommand::SetThinking(Some(ThinkingLevel::Off)))
         );
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking on"),
+            parse_runtime_command(true, "/thinking on"),
             Some(ChannelRuntimeCommand::SetThinking(Some(
                 ThinkingLevel::High
             )))
@@ -59715,19 +59818,19 @@ api_key = "other-key"
     #[test]
     fn parse_runtime_command_maps_thinking_reset_and_invalid() {
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking"),
+            parse_runtime_command(true, "/thinking"),
             Some(ChannelRuntimeCommand::SetThinking(None))
         );
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking reset"),
+            parse_runtime_command(true, "/thinking reset"),
             Some(ChannelRuntimeCommand::SetThinking(None))
         );
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking banana"),
+            parse_runtime_command(true, "/thinking banana"),
             Some(ChannelRuntimeCommand::InvalidThinking("banana".into()))
         );
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking high now"),
+            parse_runtime_command(true, "/thinking high now"),
             Some(ChannelRuntimeCommand::InvalidThinking(
                 "too many arguments".into()
             ))
@@ -60132,7 +60235,7 @@ api_key = "other-key"
         for spec in crate::discord::builtin_slash_commands() {
             let line = format!("/{}", spec.name);
             assert!(
-                parse_runtime_command("discord", &line).is_some() || is_stop_command(&line),
+                parse_runtime_command(true, &line).is_some() || is_stop_command(&line),
                 "Discord registers {line} as a slash command but the channel runtime does not handle it"
             );
         }
