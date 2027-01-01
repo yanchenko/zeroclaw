@@ -68,7 +68,9 @@ pub fn web_entries(src: &str) -> anyhow::Result<Vec<(String, String)>> {
     for entry in resource.body {
         let message = match entry {
             ast::Entry::Message(message) => message,
-            ast::Entry::Comment(_) | ast::Entry::GroupComment(_) | ast::Entry::ResourceComment(_) => {
+            ast::Entry::Comment(_)
+            | ast::Entry::GroupComment(_)
+            | ast::Entry::ResourceComment(_) => {
                 continue;
             }
             _ => anyhow::bail!("unsupported web Fluent entry"),
@@ -77,7 +79,12 @@ pub fn web_entries(src: &str) -> anyhow::Result<Vec<(String, String)>> {
         anyhow::ensure!(
             id.strip_prefix("web-").is_some_and(|key| {
                 key.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                    && key.bytes().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_'))
+                    && key.split('-').all(|segment| {
+                        !segment.is_empty()
+                            && segment
+                                .bytes()
+                                .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+                    })
             }),
             "invalid web Fluent message ID {id}"
         );
@@ -199,12 +206,18 @@ mod web_tests {
     #[test]
     fn web_static_strings_roundtrip_literal_braces_whitespace_and_escapes() {
         let entries = vec![
-            ("web-sop-condition".into(), " {session_key} and \"quote\" \\ 😊 ".into()),
+            (
+                "web-sop-condition".into(),
+                " {session_key} and \"quote\" \\ 😊 ".into(),
+            ),
             ("web-plain".into(), "plain text".into()),
         ];
         let encoded = encode_web_entries(&entries).unwrap();
         assert_eq!(web_entries(&encoded).unwrap(), entries);
-        assert_eq!(web_entries("web-plain = hello { \"{name}\" }!\n").unwrap(), vec![("web-plain".into(), "hello {name}!".into())]);
+        assert_eq!(
+            web_entries("web-plain = hello { \"{name}\" }!\n").unwrap(),
+            vec![("web-plain".into(), "hello {name}!".into())]
+        );
     }
 
     #[test]
@@ -222,4 +235,5 @@ mod web_tests {
             assert!(web_entries(source).is_err(), "accepted {source:?}");
         }
     }
+
 }

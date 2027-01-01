@@ -20,14 +20,23 @@ pub fn run(
     let official = locales();
     let targets: Vec<String> = match locale {
         Some(l) => vec![l.to_string()],
-        None => official.iter().filter(|l| l.as_str() != "en").cloned().collect(),
+        None => official
+            .iter()
+            .filter(|l| l.as_str() != "en")
+            .cloned()
+            .collect(),
     };
     // The browser has its own existing locale directories; the runtime and
     // docs registry remains unchanged. Resolve before any provider work.
     let web_dir = root.join("web/locales");
     let selected_roots = fluent_catalog_roots_for(&root, catalog)?;
     let selected_web_targets = if selected_roots.contains(&web_dir) {
-        web_targets(&fluent_locales_in(&web_dir)?, &official, locale, catalog == Some("web"))?
+        web_targets(
+            &fluent_locales_in(&web_dir)?,
+            &official,
+            locale,
+            catalog == Some("web"),
+        )?
     } else {
         Vec::new()
     };
@@ -524,9 +533,18 @@ mod web_tests {
     fn web_targets_map_chinese_and_do_not_create_unregistered_dirs() {
         let available = ["en", "de", "fr", "zh"].map(str::to_owned);
         let official = ["en", "fr", "zh-CN"].map(str::to_owned);
-        assert_eq!(web_targets(&available, &official, None, false).unwrap(), vec!["fr", "zh"]);
-        assert_eq!(web_targets(&available, &official, None, true).unwrap(), vec!["de", "fr", "zh"]);
-        assert_eq!(web_targets(&available, &official, Some("zh-CN"), true).unwrap(), vec!["zh"]);
+        assert_eq!(
+            web_targets(&available, &official, None, false).unwrap(),
+            vec!["fr", "zh"]
+        );
+        assert_eq!(
+            web_targets(&available, &official, None, true).unwrap(),
+            vec!["de", "fr", "zh"]
+        );
+        assert_eq!(
+            web_targets(&available, &official, Some("zh-CN"), true).unwrap(),
+            vec!["zh"]
+        );
         assert!(web_targets(&available, &official, Some("xx"), true).is_err());
         assert!(web_targets(&available, &official, Some("../de"), true).is_err());
     }
