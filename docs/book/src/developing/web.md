@@ -51,6 +51,13 @@ describes a subdued foreground, while the utility prefix chooses the CSS
 property (`text-pc-fg-muted` or `bg-pc-fg-muted`). Keep the underlying
 `--pc-*` theme variables stable and avoid parallel aliases.
 
+Run `npm run check:styles` from `web/` after changing styles. CI checks
+CSS variable references in declarations and common literal style values, plus
+named design-token utilities, against the compiled stylesheet. Optional
+fallbacks are supported. Use complete, literal
+alternatives for dynamic Tailwind classes; this check cannot resolve arbitrary
+runtime strings or prove the final CSS cascade.
+
 ## Logic tests
 
 Tests for plain functions sit next to the code they cover and end in `.logic.test.ts`. `npm run test:logic` runs every such file under `src/` with Node's test runner, so a new one runs without being added to `package.json`. A `.logic.test.ts` file, and every module it imports, must therefore load under plain Node with type stripping:
