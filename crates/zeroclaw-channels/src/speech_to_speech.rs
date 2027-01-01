@@ -1947,6 +1947,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn owned_media_tool_cancellation_withdraws_unwritten_ack_after_consult_receipt_ends() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let ch = SpeechToSpeechChannel::new_owned("desk", "owner").unwrap();
+            let mut fake = FakeTransport::stalling_writes_after(1, true);
+            fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+            fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"old-call","args":{"prompt":"previous request"}}]}}"#.to_vec());
+            fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"unrelated_tool","id":"other-call","args":{}}]}}"#.to_vec());
+            fake.push_data(br#"{"toolCallCancellation":{"ids":["old-call","unknown-call"]}}"#.to_vec());
+            fake.push_data(br#"{"serverContent":{"turnComplete":true}}"#.to_vec());
+            let sent = fake.sent.clone();
+            let taken = fake.taken.clone();
+            let stall = fake.stall.clone();
+            let session = Session::connect_once_with_transport(client_config(&cfg()), fake)
+                .await
+                .unwrap();
+            let mut adapter = GeminiOwnedSession::new(session, CancellationToken::new()).unwrap();
+            assert!(matches!(adapter.next_event(&ch).await.unwrap(), Some(OwnedProviderEvent::Voice(OwnedVoiceEvent::Ready))));
+            assert!(matches!(adapter.next_event(&ch).await.unwrap(), Some(OwnedProviderEvent::Voice(OwnedVoiceEvent::Consult { id, .. })) if id == "old-call"));
+            assert!(matches!(adapter.next_event(&ch).await.unwrap(), Some(OwnedProviderEvent::Acknowledge(id)) if id == "other-call"));
+            // Reading the following frame proves cancellation has been queued
+            // for the adapter before the physical writer becomes blocked.
+            while taken.load(std::sync::atomic::Ordering::Relaxed) < 5 {
+                tokio::task::yield_now().await;
+            }
+            let sender = adapter.reply_sender();
+            let blocker = sender.send_client_text("earlier control write").await.unwrap();
+            assert!(wait_for_sent(&sent, "earlier control write").await);
+            // Both controls are admitted to the real driver's queue. Neither
+            // physical write has started, and the consult receipt no longer
+            // exists. Consume the cancellation through the actual adapter.
+            assert!(ch.session().is_none());
+            adapter.acknowledge(&ch, "old-call").await.unwrap();
+            adapter.acknowledge(&ch, "other-call").await.unwrap();
+            assert!(adapter.next_event(&ch).await.unwrap().is_some());
+            let barrier = sender.send_client_text("later control write").await.unwrap();
+            stall.add_permits(4);
+            assert_eq!(blocker.outcome().await.unwrap(), ControlOutcome::Written);
+            assert_eq!(barrier.outcome().await.unwrap(), ControlOutcome::Written);
+            let writes = sent.lock().unwrap();
+            assert!(!writes.iter().any(|frame| frame.contains("old-call")));
+            assert!(writes.iter().any(|frame| frame.contains("other-call")));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn owned_media_registered_listener_reserves_before_connect_and_revokes_exact_call() {
         tokio::time::timeout(Duration::from_secs(3), async {
             let ch = Arc::new(SpeechToSpeechChannel::new_owned("desk", "owner").unwrap());
