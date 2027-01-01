@@ -6,10 +6,26 @@ use std::path::{Path, PathBuf};
 pub fn run(catalog: Option<&str>) -> anyhow::Result<()> {
     let root = repo_root();
 
-    // Collect all en keys across every catalogue root.
+    // The dashboard has its own source/key grammar. Reuse its inverse gate
+    // rather than treating web keys as Rust tool strings.
+    if catalog.is_none() || catalog == Some("web") {
+        run_cmd(
+            std::process::Command::new("python3")
+                .arg(root.join("scripts/ci/unused_i18n_keys_gate.py"))
+                .arg(&root),
+        )?;
+        if catalog == Some("web") {
+            return Ok(());
+        }
+    }
+
+    // Collect English keys for the Rust catalogues.
     let mut en_keys: HashSet<String> = HashSet::new();
     let mut found_en = false;
     for locales_dir in fluent_catalog_roots_for(&root, catalog)? {
+        if locales_dir == root.join("web/locales") {
+            continue;
+        }
         let en_dir = locales_dir.join("en");
         if !en_dir.exists() {
             continue;

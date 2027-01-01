@@ -3,6 +3,7 @@ import { Plus, Undo2 } from 'lucide-react';
 import { t } from '@/lib/i18n';
 import {
   runStateTone,
+  runStateLabel,
   flowRoleTone,
   layoutGeometry,
   getGraphLegend,
@@ -1044,7 +1045,7 @@ export default function SopCanvas({
         ) : null}
         {state ? (
           <text x={12} y={64} fontSize="10" fill={nodeStateStroke(state)}>
-            {t(`sops.run_state.${state}`)}
+            {runStateLabel(state)}
             {runStateDesc.get(state) ? <title>{runStateDesc.get(state)}</title> : null}
           </text>
         ) : null}

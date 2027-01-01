@@ -1,3 +1,6 @@
+use crate::cmd::fluent::catalog::{
+    append_web_entries, encode_web_entries, parse_web_translation_response, web_entries,
+};
 use crate::util::*;
 use anyhow::Context as _;
 use std::path::{Path, PathBuf};
@@ -16,10 +19,35 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let root = repo_root();
 
+    let official = locales();
     let targets: Vec<String> = match locale {
         Some(l) => vec![l.to_string()],
-        None => locales().into_iter().filter(|l| l != "en").collect(),
+        None => official
+            .iter()
+            .filter(|l| l.as_str() != "en")
+            .cloned()
+            .collect(),
     };
+    // The browser has its own existing locale directories; the runtime and
+    // docs registry remains unchanged. Resolve before any provider work.
+    let web_dir = root.join("web/locales");
+    let selected_roots = fluent_catalog_roots_for(&root, catalog)?;
+    let selected_web_targets = if selected_roots.contains(&web_dir) {
+        web_targets(
+            &fluent_locales_in(&web_dir)?,
+            &official,
+            locale,
+            catalog == Some("web"),
+        )?
+    } else {
+        Vec::new()
+    };
+    if catalog.is_none() && locale.is_some_and(|l| !official.iter().any(|o| o == l)) {
+        anyhow::ensure!(
+            !selected_web_targets.is_empty(),
+            "unknown locale; register it explicitly before filling"
+        );
+    }
 
     let provider_name = model_provider.ok_or_else(|| {
         anyhow::Error::msg(
@@ -32,16 +60,27 @@ pub fn run(
     let batch_size = batch.unwrap_or(DEFAULT_BATCH_SIZE).max(1);
 
     let mut filled_any = false;
-    for locales_dir in fluent_catalog_roots_for(&root, catalog)? {
+    for locales_dir in selected_roots {
+        let web = locales_dir == web_dir;
+        let targets = if web {
+            &selected_web_targets
+        } else if catalog.is_none() && locale.is_some_and(|l| !official.iter().any(|o| o == l)) {
+            // A web-only locale must not create new runtime/TUI catalogues.
+            continue;
+        } else {
+            &targets
+        };
         let en_dir = locales_dir.join("en");
         if !en_dir.exists() {
             continue;
         }
         filled_any = true;
 
-        for target_locale in &targets {
+        for target_locale in targets {
             let target_dir = locales_dir.join(target_locale);
-            std::fs::create_dir_all(&target_dir)?;
+            if !web {
+                std::fs::create_dir_all(&target_dir)?;
+            }
 
             for ftl_path in ftl_files_in(&en_dir)? {
                 let filename = ftl_path.file_name().with_context(|| {
@@ -52,6 +91,18 @@ pub fn run(
                 })?;
                 let target_ftl = target_dir.join(filename);
 
+                if web {
+                    fill_web_ftl_file(
+                        &ftl_path,
+                        &target_ftl,
+                        target_locale,
+                        force,
+                        provider.as_ref(),
+                        &model,
+                        batch_size,
+                    )?;
+                    continue;
+                }
                 fill_ftl_file(
                     &ftl_path,
                     &target_ftl,
@@ -69,6 +120,157 @@ pub fn run(
         anyhow::bail!("no fluent catalogue roots with an en/ dir found");
     }
 
+    Ok(())
+}
+
+fn web_targets(
+    available: &[String],
+    official: &[String],
+    locale: Option<&str>,
+    web_only: bool,
+) -> anyhow::Result<Vec<String>> {
+    let alias = |locale: &str| {
+        if locale == "zh-CN" {
+            "zh".to_owned()
+        } else {
+            locale.to_owned()
+        }
+    };
+    if let Some(locale) = locale {
+        let target = alias(locale);
+        if available.contains(&target) && target != "en" {
+            return Ok(vec![target]);
+        }
+        anyhow::ensure!(
+            !web_only,
+            "unsupported web locale {locale}; register it first"
+        );
+        return Ok(Vec::new());
+    }
+    let mut targets = if web_only {
+        available.to_vec()
+    } else {
+        official
+            .iter()
+            .map(|locale| alias(locale))
+            .filter(|locale| available.contains(locale))
+            .collect()
+    };
+    targets.retain(|locale| locale != "en");
+    targets.sort();
+    targets.dedup();
+    Ok(targets)
+}
+
+fn validate_web_translation(original: &str, translated: &str) -> anyhow::Result<()> {
+    fn edges(value: &str) -> (&str, &str) {
+        let start = value.len() - value.trim_start().len();
+        let end = value.trim_end().len();
+        (&value[..start], &value[end..])
+    }
+    // Treat balanced brace groups (including nested templates) and unmatched
+    // literal braces as part of the original string, not Fluent variables.
+    fn placeholders(value: &str) -> Vec<&str> {
+        let mut groups = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0;
+        for (index, ch) in value.char_indices() {
+            match ch {
+                '{' => {
+                    if depth == 0 {
+                        start = index;
+                    }
+                    depth += 1;
+                }
+                '}' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        groups.push(&value[start..=index]);
+                    }
+                }
+                '}' => groups.push(&value[index..=index]),
+                _ => {}
+            }
+        }
+        if depth > 0 {
+            groups.push(&value[start..]);
+        }
+        groups.sort_unstable();
+        groups
+    }
+    anyhow::ensure!(!translated.trim().is_empty(), "empty translated web value");
+    anyhow::ensure!(
+        edges(original) == edges(translated),
+        "translated web value changed edge whitespace"
+    );
+    anyhow::ensure!(
+        placeholders(original) == placeholders(translated),
+        "translated web value changed literal placeholders"
+    );
+    Ok(())
+}
+
+fn fill_web_ftl_file(
+    en_path: &Path,
+    target_path: &Path,
+    locale: &str,
+    force: bool,
+    provider: &dyn ModelProvider,
+    model: &str,
+    batch_size: usize,
+) -> anyhow::Result<()> {
+    let en_entries = web_entries(&std::fs::read_to_string(en_path)?)?;
+    // Only registered existing web locale files may be filled.
+    let mut target_source = std::fs::read_to_string(target_path)?;
+    let mut target_entries = web_entries(&target_source)?;
+    let to_translate: Vec<_> = en_entries
+        .into_iter()
+        .filter(|(key, _)| force || !target_entries.iter().any(|(present, _)| present == key))
+        .collect();
+    for chunk in to_translate.chunks(batch_size) {
+        // Send the decoded display string, not the Fluent syntax/escapes.
+        let translated = call_api(provider, model, locale_display_name(locale), chunk, true)?;
+        anyhow::ensure!(
+            translated.len() == chunk.len(),
+            "incomplete web translation response"
+        );
+        for (key, value) in &translated {
+            let (_, original) = chunk
+                .iter()
+                .find(|(requested, _)| requested == key)
+                .ok_or_else(|| {
+                    anyhow::Error::msg(format!("unexpected web translation key {key}"))
+                })?;
+            validate_web_translation(original, value)?;
+        }
+        let encoded = if force {
+            for (key, value) in translated {
+                if let Some(entry) = target_entries
+                    .iter_mut()
+                    .find(|(present, _)| present == &key)
+                {
+                    entry.1 = value;
+                } else {
+                    target_entries.push((key, value));
+                }
+            }
+            encode_web_entries(&target_entries)?
+        } else {
+            let encoded = append_web_entries(&target_source, &translated)?;
+            target_entries.extend(translated);
+            encoded
+        };
+        // Validate the entire batch before atomically replacing the locale.
+        let temporary = target_path.with_extension(format!("ftl.{}.tmp", std::process::id()));
+        let result = std::fs::write(&temporary, &encoded)
+            .and_then(|()| std::fs::rename(&temporary, target_path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result?;
+        target_source = encoded;
+        println!("    wrote {}", target_path.display());
+    }
     Ok(())
 }
 
@@ -114,7 +316,7 @@ fn fill_ftl_file(
     let locale_name = locale_display_name(locale);
 
     for chunk in to_translate.chunks(batch_size) {
-        let translated = call_api(provider, model, locale_name, chunk)?;
+        let translated = call_api(provider, model, locale_name, chunk, false)?;
 
         // Merge: update existing or append new
         for (key, value) in translated {
@@ -138,13 +340,14 @@ fn call_api(
     model: &str,
     locale_name: &str,
     entries: &[(String, String)],
+    web: bool,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let input_obj: serde_json::Map<String, serde_json::Value> = entries
         .iter()
         .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
         .collect();
 
-    let system = format!(
+    let mut system = format!(
         "You are a translator. Translate UI strings from English to {locale_name}.\n\
          Rules:\n\
          - Return ONLY a JSON object mapping each key to its translated string value.\n\
@@ -153,6 +356,9 @@ fn call_api(
          - Preserve exactly: Fluent placeholders ({{ variable }}), special syntax, and escape sequences.\n\
          - Do NOT wrap output in markdown code fences."
     );
+    if web {
+        system.push_str("\nThese are decoded dashboard strings, not Fluent syntax. Preserve literal brace groups and leading/trailing whitespace exactly. Return every requested key and no others.");
+    }
     let user_content = serde_json::to_string(&input_obj)?;
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -176,6 +382,10 @@ fn call_api(
         .trim_start_matches('`')
         .trim_end_matches('`')
         .trim();
+
+    if web {
+        return parse_web_translation_response(json_str);
+    }
 
     let translations: serde_json::Value = serde_json::from_str(json_str).map_err(|e| {
         anyhow::Error::msg(format!("Failed to parse translation JSON: {e}\n{json_str}"))
@@ -332,6 +542,54 @@ fn locale_display_name(locale: &str) -> &str {
         "sv" | "sv-SE" => "Swedish",
         "tr" | "tr-TR" => "Turkish",
         "vi" | "vi-VN" => "Vietnamese",
+        "bn" => "Bengali",
+        "cs" => "Czech",
+        "da" => "Danish",
+        "el" => "Greek",
+        "fi" => "Finnish",
+        "he" => "Hebrew",
+        "hu" => "Hungarian",
+        "id" => "Indonesian",
+        "nb" => "Norwegian Bokmål",
+        "ro" => "Romanian",
+        "th" => "Thai",
+        "tl" => "Tagalog",
+        "uk" => "Ukrainian",
+        "ur" => "Urdu",
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod web_tests {
+    use super::*;
+
+    #[test]
+    fn web_targets_map_chinese_and_do_not_create_unregistered_dirs() {
+        let available = ["en", "de", "fr", "zh"].map(str::to_owned);
+        let official = ["en", "fr", "zh-CN"].map(str::to_owned);
+        assert_eq!(
+            web_targets(&available, &official, None, false).unwrap(),
+            vec!["fr", "zh"]
+        );
+        assert_eq!(
+            web_targets(&available, &official, None, true).unwrap(),
+            vec!["de", "fr", "zh"]
+        );
+        assert_eq!(
+            web_targets(&available, &official, Some("zh-CN"), true).unwrap(),
+            vec!["zh"]
+        );
+        assert!(web_targets(&available, &official, Some("xx"), true).is_err());
+        assert!(web_targets(&available, &official, Some("../de"), true).is_err());
+    }
+
+    #[test]
+    fn web_fill_preserves_literal_placeholders_and_edge_whitespace() {
+        let original = " {name} {path} {name}: ";
+        assert!(validate_web_translation(original, " {path} {name} {name}: ").is_ok());
+        assert!(validate_web_translation(original, " {name} {path}: ").is_err());
+        assert!(validate_web_translation(original, "{name} {path} {name}: ").is_err());
+        assert!(validate_web_translation(original, " {name} {path} {name}:  ").is_err());
     }
 }

@@ -10,9 +10,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Scan Rust source for user-facing strings and report en.ftl coverage
+    /// Scan source for user-facing strings and report English catalogue coverage
     Scan {
-        /// Restrict to one catalogue family (`runtime` or `zerocode`).
+        /// Restrict to one catalogue family (`runtime`, `zerocode`, or `web`).
         /// Defaults to all catalogues.
         #[arg(long)]
         catalog: Option<String>,
@@ -33,7 +33,7 @@ enum Cmd {
         /// ~/.zeroclaw). Mirrors `zeroclaw --config-dir`.
         #[arg(long)]
         config_dir: Option<String>,
-        /// Restrict to one catalogue family (`runtime` or `zerocode`).
+        /// Restrict to one catalogue family (`runtime`, `zerocode`, or `web`).
         /// Defaults to all catalogues.
         #[arg(long)]
         catalog: Option<String>,
@@ -43,14 +43,14 @@ enum Cmd {
     },
     /// Show translation coverage per locale
     Stats {
-        /// Restrict to one catalogue family (`runtime` or `zerocode`).
+        /// Restrict to one catalogue family (`runtime`, `zerocode`, or `web`).
         /// Defaults to all catalogues.
         #[arg(long)]
         catalog: Option<String>,
     },
     /// Validate .ftl syntax for all locales
     Check {
-        /// Restrict to one catalogue family (`runtime` or `zerocode`).
+        /// Restrict to one catalogue family (`runtime`, `zerocode`, or `web`).
         /// Defaults to all catalogues.
         #[arg(long)]
         catalog: Option<String>,

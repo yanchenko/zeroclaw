@@ -9,7 +9,7 @@ import MarkdownEditor from '@/components/MarkdownEditor';
 import ToolPicker from '@/components/ToolPicker';
 import { PlannedCallsEditor } from '@/components/SopCalls';
 import SopStepList from '@/components/SopStepList';
-import { t, optionalTranslation } from '@/lib/i18n';
+import { t, optionalTranslation, type TranslationKey } from '@/lib/i18n';
 import { loadAgentPickerSummaries } from '@/lib/agents';
 import {
   listSops,
@@ -36,6 +36,7 @@ import {
   sopPriorities,
   sopExecutionModes,
   sopStepKinds,
+  stepKindLabel,
   type WireRole,
   type SopSummary,
   type SopGraph,
@@ -354,7 +355,7 @@ function StepEditor({
         >
           {sopStepKinds.map((kind) => (
             <option key={kind} value={kind}>
-              {t(`sops.kind_${kind}`)}
+              {stepKindLabel(kind)}
             </option>
           ))}
         </select>
@@ -646,20 +647,37 @@ function blankTrigger(
 }
 
 // Registry-defined fields can have optional labels, hints and placeholders.
-function tOr(key: string, fallback: string | null): string | null {
-  return optionalTranslation(key) ?? fallback;
+// Unknown fields retain their server-defined name and no hint/placeholder.
+const TRIGGER_FIELD_KEYS: Partial<Record<string, {
+  label: TranslationKey;
+  hint?: TranslationKey;
+  placeholder?: TranslationKey;
+}>> = {
+  channel: { label: 'sops.trigger_channel' },
+  alias: { label: 'sops.trigger_alias' },
+  condition: { label: 'sops.trigger_condition', hint: 'sops.trigger_condition_hint', placeholder: 'sops.trigger_condition_placeholder' },
+  expression: { label: 'sops.trigger_expression', hint: 'sops.trigger_expression_hint', placeholder: 'sops.trigger_expression_placeholder' },
+  path: { label: 'sops.trigger_path', hint: 'sops.trigger_path_hint', placeholder: 'sops.trigger_path_placeholder' },
+  topic: { label: 'sops.trigger_topic', hint: 'sops.trigger_topic_hint', placeholder: 'sops.trigger_topic_placeholder' },
+  board: { label: 'sops.trigger_board' },
+  signal: { label: 'sops.trigger_signal' },
+  calendar_source: { label: 'sops.trigger_calendar_source' },
+  calendar_ids: { label: 'sops.trigger_calendar_ids' },
+  events: { label: 'sops.trigger_events' },
+};
+
+function triggerTranslation(key: TranslationKey | undefined): string | undefined {
+  return key ? optionalTranslation(key) : undefined;
 }
 
 function triggerFieldLabel(field: string): string {
-  return tOr(`sops.trigger_${field}`, field) ?? field;
+  return triggerTranslation(TRIGGER_FIELD_KEYS[field]?.label) ?? field;
 }
-
 function triggerFieldHint(field: string): string | null {
-  return tOr(`sops.trigger_${field}_hint`, null);
+  return triggerTranslation(TRIGGER_FIELD_KEYS[field]?.hint) ?? null;
 }
-
 function triggerFieldPlaceholder(field: string): string {
-  return tOr(`sops.trigger_${field}_placeholder`, null) ?? '';
+  return triggerTranslation(TRIGGER_FIELD_KEYS[field]?.placeholder) ?? '';
 }
 
 function TriggerFieldInput({

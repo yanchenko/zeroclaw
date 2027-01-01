@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Activity, ExternalLink, Loader2, Square } from 'lucide-react';
-import { cancelSop, isTerminalRunStatus, runStatusBadge, type SopRunSummary } from '@/lib/sops';
+import { cancelSop, isTerminalRunStatus, runStatusBadge, runStatusLabel, type SopRunSummary } from '@/lib/sops';
 import { basePath } from '@/lib/basePath';
 import { AUTH_EVENTS, getToken } from '@/lib/auth';
 import { routeSessionClose } from '@/lib/ws';
@@ -219,7 +219,7 @@ export default function Runs() {
                   <td className="px-4 py-2.5 font-medium text-pc-text">{r.sop_name}</td>
                   <td className="px-4 py-2.5">
                     <Badge tone={runStatusBadge(r.status)}>
-                      {t(`sops.run_status.${r.status}`)}
+                      {runStatusLabel(r.status)}
                     </Badge>
                   </td>
                   <td className="px-4 py-2.5 tabular-nums text-pc-text-secondary">

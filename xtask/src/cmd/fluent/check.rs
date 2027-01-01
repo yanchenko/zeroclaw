@@ -1,4 +1,4 @@
-use crate::cmd::fluent::catalog::message_ids;
+use crate::cmd::fluent::catalog::{message_ids, web_entries};
 use crate::util::*;
 use std::path::Path;
 
@@ -15,8 +15,22 @@ pub fn run(catalog: Option<&str>) -> anyhow::Result<()> {
         checked_any = true;
         for locale in fluent_locales_in(&locales_dir)? {
             let locale_dir = locales_dir.join(&locale);
-            for ftl_path in ftl_files_in(&locale_dir)? {
-                let errors = check_ftl_file(&ftl_path)?;
+            let files = ftl_files_in(&locale_dir)?;
+            if locales_dir == root.join("web/locales") {
+                anyhow::ensure!(
+                    files == [locale_dir.join("web.ftl")],
+                    "web locale {locale} must contain exactly web.ftl"
+                );
+            }
+            for ftl_path in files {
+                let errors = if locales_dir == root.join("web/locales") {
+                    match web_entries(&std::fs::read_to_string(&ftl_path)?) {
+                        Ok(_) => vec![],
+                        Err(err) => vec![(1, err.to_string())],
+                    }
+                } else {
+                    check_ftl_file(&ftl_path)?
+                };
                 if errors.is_empty() {
                     println!("ok  {}", ftl_path.display());
                 } else {

@@ -137,6 +137,8 @@
 # to their broader area without the i18n specialist on them.
 /crates/zeroclaw-i18n/src/lib.rs @Audacity88 @tidux
 /web/src/lib/i18n.ts                 @JordanTheJet @IftekharUddin
+/web/locales/                        @JordanTheJet @IftekharUddin
+/web/scripts/generate-i18n.mjs                 @JordanTheJet @IftekharUddin
 
 # ---------------------------------------------------------------------------
 # Other docs (Audacity-led + tidux). Must come BEFORE architecture-doc
