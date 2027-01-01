@@ -18,8 +18,8 @@ use serde::{Deserialize, Deserializer};
 use std::net::{IpAddr, SocketAddr};
 use zeroclaw_config::schema::{Config, TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT, TelegramAccountConfig};
 use zeroclaw_telegram_account_native::{
-    AccountOwnerRequired, BeginEnrollment, ConfigureCredentials, LoginMethod, MissingNativeLibrary,
-    WebAccountController,
+    AccountOwnerRequired, AuthenticateEnrollment, BeginEnrollment, ConfigureCredentials,
+    LoginMethod, MissingNativeLibrary, WebAccountController,
 };
 use zeroize::Zeroizing;
 
@@ -201,6 +201,63 @@ async fn configure_credentials(
         Err(error) if error.is::<AccountOwnerRequired>() => Ok(owner_required()),
         Err(error) => Err(unavailable(error)),
     }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Authenticate {
+    alias: String,
+    agent: String,
+    trusted_library_digest: String,
+    #[serde(default)]
+    login_method: LoginMethod,
+}
+async fn authenticate(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<Authenticate>,
+) -> HttpResult<Response> {
+    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    match controller
+        .begin_authentication(
+            &state.config,
+            AuthenticateEnrollment {
+                alias: form.alias,
+                agent: form.agent,
+                operator: id,
+                trusted_library_digest: form.trusted_library_digest,
+                login_method: form.login_method,
+            },
+        )
+        .await
+    {
+        Ok(()) => Ok(no_store(StatusCode::NO_CONTENT)),
+        Err(error) if error.is::<AccountOwnerRequired>() => Ok(owner_required()),
+        Err(error) => Err(unavailable(error)),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Access {
+    setup_id: String,
+    owner_identity: String,
+}
+async fn select_access(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<Access>,
+) -> HttpResult<Response> {
+    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller
+        .select_access(&state.config, &id, &form.setup_id, &form.owner_identity)
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(StatusCode::NO_CONTENT))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -458,6 +515,14 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
         .route(
             "/api/telegram-account/onboarding/credentials",
             post(configure_credentials),
+        )
+        .route(
+            "/api/telegram-account/onboarding/authenticate",
+            post(authenticate),
+        )
+        .route(
+            "/api/telegram-account/onboarding/access",
+            post(select_access),
         )
         .route("/api/telegram-account/onboarding/answer", post(answer))
         .route("/api/telegram-account/onboarding/confirm", post(confirm))

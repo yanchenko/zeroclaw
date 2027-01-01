@@ -4,7 +4,7 @@ use super::{
     DiscoveredEnrollment, EnrollmentScope, ExistingSessionParameters, LoginPrompt, LoginPromptKind,
     NativeAccountHost, NativeHostControl, ShutdownStatus,
     authenticated_bootstrap::{QrDisplay, QrMatrix, digest_library},
-    discover_local_enrollment,
+    enrollment::{AuthenticatedEnrollment, authenticate_local_enrollment},
     web_vault::{
         PendingCredentials, VAULT_FORMAT, Vault, VaultRecord, clear_grant_marker,
         clear_voice_grant_marker, new_database_key, private_dir,
@@ -436,6 +436,15 @@ pub struct ConfigureCredentials {
     pub trusted_library_digest: String,
 }
 
+/// Login form for a disabled account with separately prepared credentials.
+pub struct AuthenticateEnrollment {
+    pub alias: String,
+    pub agent: String,
+    pub operator: String,
+    pub trusted_library_digest: String,
+    pub login_method: LoginMethod,
+}
+
 /// Transient write-only form data. No Debug/Serialize implementation.
 pub struct BeginEnrollment {
     pub alias: String,
@@ -465,6 +474,7 @@ pub struct SetupStatus {
     #[serde(serialize_with = "serialize_status_candidate")]
     pub candidate: Option<EnrollmentScope>,
     pub verified_identity: Option<String>,
+    pub authenticated_self_id: Option<u64>,
     pub chat_allowed: bool,
     pub chat_consent_after_binding: bool,
     pub voice_allowed: bool,
@@ -498,6 +508,7 @@ struct Draft {
     prompts: mpsc::Receiver<LoginPrompt>,
     pending: Option<(String, LoginPrompt)>,
     qr: Option<watch::Receiver<Option<QrMatrix>>>,
+    authenticated: Option<AuthenticatedEnrollment>,
     candidate: Option<DiscoveredEnrollment>,
     record: Option<VaultRecord>,
 }
@@ -556,11 +567,15 @@ impl WebAccountController {
         let Some(draft) = state.draft.as_mut() else {
             return;
         };
-        let candidate_expired = matches!(phase, "confirm_owner" | "starting")
-            && draft
-                .candidate
-                .as_ref()
-                .is_some_and(|candidate| !candidate.is_current());
+        let candidate_expired = draft
+            .authenticated
+            .as_ref()
+            .is_some_and(|auth| !auth.is_current())
+            || matches!(phase, "confirm_owner" | "starting")
+                && draft
+                    .candidate
+                    .as_ref()
+                    .is_some_and(|candidate| !candidate.is_current());
         let stale = if candidate_expired || !operator_still_allowed(config, &draft.operator) {
             true
         } else if generation_closed || draft.config_revision != Some(revision) {
@@ -680,6 +695,10 @@ impl WebAccountController {
                 qr_matrix,
                 candidate: draft.record.as_ref().map(|record| record.scope.clone()),
                 verified_identity: draft.record.as_ref().map(|_| draft.owner_identity.clone()),
+                authenticated_self_id: draft
+                    .authenticated
+                    .as_ref()
+                    .map(AuthenticatedEnrollment::self_id),
                 chat_allowed: false,
                 chat_consent_after_binding: draft.plan.chat_consent_after_binding(config),
                 voice_allowed: false,
@@ -758,7 +777,9 @@ impl WebAccountController {
         );
         let plan = plan(&config, &form.alias, &form.agent)?;
         ensure!(
-            plan.existing.is_none() && plan.existing_enabled == Some(false),
+            plan.existing.is_none()
+                && !plan.preview.saved_credentials
+                && plan.existing_enabled == Some(false),
             "Telegram credentials require a disabled draft"
         );
         ensure!(
@@ -775,6 +796,56 @@ impl WebAccountController {
         Ok(())
     }
     pub async fn begin(&self, live: &LiveConfigHandle, form: BeginEnrollment) -> Result<()> {
+        self.begin_flow(live, form, false).await
+    }
+
+    pub async fn begin_authentication(
+        &self,
+        live: &LiveConfigHandle,
+        form: AuthenticateEnrollment,
+    ) -> Result<()> {
+        let api_id = {
+            let config = live.read();
+            ensure!(
+                operator_still_allowed(&config, &form.operator),
+                "Telegram local setup operator unavailable"
+            );
+            let plan = plan(&config, &form.alias, &form.agent)?;
+            ensure!(
+                plan.existing.is_none()
+                    && !plan.preview.saved_credentials
+                    && plan.existing_enabled == Some(false),
+                "Telegram authentication requires disabled unbound draft"
+            );
+            ensure!(
+                plan.preview.native_digest == form.trusted_library_digest,
+                "Telegram native trust confirmation stale"
+            );
+            read_pending_scope(&plan, &form.operator, None, "")?.api_id
+        };
+        self.begin_flow(
+            live,
+            BeginEnrollment {
+                alias: form.alias,
+                agent: form.agent,
+                operator: form.operator,
+                owner_identity: String::new(),
+                api_id,
+                api_hash: Zeroizing::new(String::new()),
+                trusted_library_digest: form.trusted_library_digest,
+                login_method: form.login_method,
+            },
+            true,
+        )
+        .await
+    }
+
+    async fn begin_flow(
+        &self,
+        live: &LiveConfigHandle,
+        form: BeginEnrollment,
+        auth_only: bool,
+    ) -> Result<()> {
         let mut state = self.0.lock().await;
         let (config, revision) = live.snapshot_with_revision();
         let config = &config;
@@ -799,36 +870,48 @@ impl WebAccountController {
                         && form.api_hash.is_empty())),
             "Telegram application credentials invalid"
         );
-        super::enrollment::PeerIdentity::parse(&form.owner_identity)?;
+        if !auth_only {
+            super::enrollment::PeerIdentity::parse(&form.owner_identity)?;
+        } else {
+            ensure!(
+                plan.existing.is_none()
+                    && !plan.preview.saved_credentials
+                    && plan.existing_enabled == Some(false),
+                "Telegram authentication requires disabled unbound draft"
+            );
+        }
         if let Some(expected) = plan.preview.existing_api_id {
             ensure!(
                 expected == form.api_id,
                 "Existing Telegram API ID must be preserved"
             );
         }
-        let (state_dir, key, generation, api_hash) = if let Some(existing) = plan.existing {
-            ensure!(
-                form.api_hash.is_empty(),
-                "Telegram managed repair uses stored credentials"
-            );
-            let old = saved_repair_record(&plan, &form, existing)?;
-            (
-                old.scope.state_directory.clone(),
-                Zeroizing::new(old.database_key.clone()),
-                existing.account_generation,
-                Zeroizing::new(old.api_hash.clone()),
-            )
-        } else {
-            let pending = prepare_pending(&plan, &form.operator, form.api_id, &form.api_hash)?;
-            let path = private_dir(&plan.state, false)?;
-            private_dir(&path.join("tdlib"), true)?;
-            (
-                path,
-                Zeroizing::new(pending.database_key.clone()),
-                pending.generation,
-                Zeroizing::new(pending.api_hash.clone()),
-            )
-        };
+        let (state_dir, key, generation, api_hash, expected_self_id) =
+            if let Some(existing) = plan.existing {
+                ensure!(
+                    form.api_hash.is_empty(),
+                    "Telegram managed repair uses stored credentials"
+                );
+                let old = saved_repair_record(&plan, &form, existing)?;
+                (
+                    old.scope.state_directory.clone(),
+                    Zeroizing::new(old.database_key.clone()),
+                    existing.account_generation,
+                    Zeroizing::new(old.api_hash.clone()),
+                    Some(existing.self_id),
+                )
+            } else {
+                let pending = prepare_pending(&plan, &form.operator, form.api_id, &form.api_hash)?;
+                let path = private_dir(&plan.state, false)?;
+                private_dir(&path.join("tdlib"), true)?;
+                (
+                    path,
+                    Zeroizing::new(pending.database_key.clone()),
+                    pending.generation,
+                    Zeroizing::new(pending.api_hash.clone()),
+                    pending.authenticated_self_id,
+                )
+            };
         let parameters = ExistingSessionParameters::new(
             plan.library.clone(),
             state_dir.join("tdlib"),
@@ -866,6 +949,7 @@ impl WebAccountController {
             prompts,
             pending: None,
             qr,
+            authenticated: None,
             candidate: None,
             record: None,
         });
@@ -877,72 +961,188 @@ impl WebAccountController {
             self.clone()
                 .watch_draft(live.clone(), task_id.clone(), task_cancel.clone(), revision);
         ::zeroclaw_spawn::spawn!(watcher);
-        // This task is intentionally retained if the HTTP request disconnects;
-        // the local setup ID, cancellation and native input deadlines own it.
+        // This task owns the exact setup through either legacy combined login
+        // or the new authenticated-unbound phase.
+        let task_live = live.clone();
         ::zeroclaw_spawn::spawn!(async move {
-            // SAFETY: exact digest was explicitly confirmed, checked again at
-            // load, and this controller admits one native process owner.
-            let candidate = unsafe {
-                discover_local_enrollment(parameters, &identity, generation, prompt_tx, task_cancel)
+            // SAFETY: exact digest was confirmed and checked before native load.
+            let authenticated = unsafe {
+                authenticate_local_enrollment(
+                    parameters,
+                    generation,
+                    expected_self_id,
+                    prompt_tx,
+                    task_cancel,
+                )
             }
             .await;
-            let mut state = task_controller.0.lock().await;
-            let Some(draft) = state.draft.as_mut().filter(|d| d.setup_id == task_id) else {
-                return;
+            let authenticated = {
+                let mut state = task_controller.0.lock().await;
+                let (config, revision) = task_live.snapshot_with_revision();
+                Self::recheck_draft(&mut state, &config, revision, false);
+                let Some(draft) = state.draft.as_mut().filter(|d| d.setup_id == task_id) else {
+                    return;
+                };
+                draft.pending = None;
+                draft.qr = None;
+                match authenticated {
+                    Ok(auth) if auth.is_current() => {
+                        let saved = draft.plan.existing.is_some()
+                            || record_authenticated_self(
+                                &draft.plan,
+                                &draft.operator,
+                                draft.api_id,
+                                &draft.api_hash,
+                                generation,
+                                auth.self_id(),
+                            )
+                            .is_ok();
+                        if !saved {
+                            draft.cancel.cancel();
+                            state.draft = None;
+                            state.phase = "restart_required";
+                            return;
+                        }
+                        if auth_only {
+                            // No protected EnrollmentScope, actor or consent exists yet.
+                            draft.authenticated = Some(auth);
+                            state.phase = "authenticated_unbound";
+                            return;
+                        }
+                        auth
+                    }
+                    _ => {
+                        draft.cancel.cancel();
+                        state.draft = None;
+                        state.phase = "restart_required";
+                        return;
+                    }
+                }
             };
-            draft.pending = None;
-            draft.qr = None;
-            match candidate {
-                Ok(candidate)
-                    if draft
-                        .plan
-                        .existing
-                        .is_none_or(|old| old == candidate.enrollment()) =>
-                {
-                    let found = candidate.enrollment();
-                    draft.record = Some(VaultRecord {
-                        scope: EnrollmentScope {
-                            alias: draft.plan.preview.alias.clone(),
-                            agent: draft.plan.preview.agent.clone(),
-                            operator: draft.operator.clone(),
-                            account_generation: found.account_generation,
-                            self_id: found.self_id,
-                            owner_id: found.owner_id,
-                            owner_chat_id: found.owner_chat_id,
-                            api_id: draft.api_id,
-                            native_library: draft.plan.library.clone(),
-                            native_digest: draft.plan.digest,
-                            state_directory: state_dir,
-                            voice_provider: draft.plan.voice_provider.clone(),
-                        },
-                        backend: VAULT_FORMAT.into(),
-                        api_hash: draft.api_hash.to_string(),
-                        database_key: draft.database_key.to_vec(),
-                        chat_allowed: false,
-                        grant_nonce: None,
-                        voice_grant: None,
-                    });
-                    draft.candidate = Some(candidate);
-                    state.phase = "confirm_owner";
-                }
-                result => {
-                    let unavailable = result.as_ref().err().is_some_and(|error| {
-                        error
-                            .downcast_ref::<super::enrollment::PeerVerificationFailed>()
-                            .is_some()
-                    });
-                    draft.cancel.cancel();
-                    state.draft = None;
-                    state.phase = if unavailable {
-                        "peer_unavailable"
-                    } else {
-                        "restart_required"
-                    };
-                }
-            }
+            let candidate = authenticated.select(&identity).await;
+            task_controller
+                .finish_peer_discovery(&task_live, &task_id, candidate)
+                .await;
         });
         Ok(())
     }
+
+    /// Separate access decision. The exact pending native thread proves the
+    /// operator-selected user and private chat before any grant can be minted.
+    pub async fn select_access(
+        &self,
+        live: &LiveConfigHandle,
+        operator: &str,
+        setup_id: &str,
+        identity: &str,
+    ) -> Result<()> {
+        super::enrollment::PeerIdentity::parse(identity)?;
+        let mut state = self.0.lock().await;
+        let (config, revision) = live.snapshot_with_revision();
+        Self::recheck_draft(&mut state, &config, revision, false);
+        ensure!(
+            operator_still_allowed(&config, operator),
+            "Telegram local setup operator unavailable"
+        );
+        ensure!(
+            state.phase == "authenticated_unbound",
+            "Telegram account is not awaiting access selection"
+        );
+        let draft = state
+            .draft
+            .as_mut()
+            .filter(|draft| draft.operator == operator && draft.setup_id == setup_id)
+            .ok_or_else(|| anyhow::Error::msg("Telegram authenticated setup absent"))?;
+        let Some(auth) = draft
+            .authenticated
+            .take()
+            .filter(AuthenticatedEnrollment::is_current)
+        else {
+            draft.cancel.cancel();
+            state.draft = None;
+            state.phase = "restart_required";
+            anyhow::bail!("Telegram authenticated setup stale");
+        };
+        draft.owner_identity = identity.into();
+        state.phase = "discovering_owner";
+        let task_controller = self.clone();
+        let task_live = live.clone();
+        let task_id = setup_id.to_owned();
+        let identity = identity.to_owned();
+        ::zeroclaw_spawn::spawn!(async move {
+            let candidate = auth.select(&identity).await;
+            task_controller
+                .finish_peer_discovery(&task_live, &task_id, candidate)
+                .await;
+        });
+        Ok(())
+    }
+
+    async fn finish_peer_discovery(
+        &self,
+        live: &LiveConfigHandle,
+        setup_id: &str,
+        candidate: Result<DiscoveredEnrollment>,
+    ) {
+        let mut state = self.0.lock().await;
+        let (config, revision) = live.snapshot_with_revision();
+        Self::recheck_draft(&mut state, &config, revision, false);
+        let Some(draft) = state.draft.as_mut().filter(|d| d.setup_id == setup_id) else {
+            return;
+        };
+        draft.pending = None;
+        draft.qr = None;
+        match candidate {
+            Ok(candidate)
+                if candidate.is_current()
+                    && draft
+                        .plan
+                        .existing
+                        .is_none_or(|old| old == candidate.enrollment()) =>
+            {
+                let found = candidate.enrollment();
+                draft.record = Some(VaultRecord {
+                    scope: EnrollmentScope {
+                        alias: draft.plan.preview.alias.clone(),
+                        agent: draft.plan.preview.agent.clone(),
+                        operator: draft.operator.clone(),
+                        account_generation: found.account_generation,
+                        self_id: found.self_id,
+                        owner_id: found.owner_id,
+                        owner_chat_id: found.owner_chat_id,
+                        api_id: draft.api_id,
+                        native_library: draft.plan.library.clone(),
+                        native_digest: draft.plan.digest,
+                        state_directory: draft.plan.state.clone(),
+                        voice_provider: draft.plan.voice_provider.clone(),
+                    },
+                    backend: VAULT_FORMAT.into(),
+                    api_hash: draft.api_hash.to_string(),
+                    database_key: draft.database_key.to_vec(),
+                    chat_allowed: false,
+                    grant_nonce: None,
+                    voice_grant: None,
+                });
+                draft.candidate = Some(candidate);
+                state.phase = "confirm_owner";
+            }
+            result => {
+                let unavailable = result.as_ref().err().is_some_and(|error| {
+                    error
+                        .downcast_ref::<super::enrollment::PeerVerificationFailed>()
+                        .is_some()
+                });
+                draft.cancel.cancel();
+                state.draft = None;
+                state.phase = if unavailable {
+                    "peer_unavailable"
+                } else {
+                    "restart_required"
+                };
+            }
+        }
+    }
+
     pub async fn answer(
         &self,
         config: &Config,
@@ -1491,6 +1691,7 @@ fn empty_status(phase: &'static str) -> SetupStatus {
         qr_matrix: None,
         candidate: None,
         verified_identity: None,
+        authenticated_self_id: None,
         chat_allowed: false,
         chat_consent_after_binding: false,
         voice_allowed: false,
@@ -1966,6 +2167,7 @@ mod tests {
                 prompts,
                 pending: None,
                 qr: None,
+                authenticated: None,
                 candidate: None,
                 record: Some(record),
             },
