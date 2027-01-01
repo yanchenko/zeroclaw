@@ -340,6 +340,10 @@ voice-wake = ["dep:cpal"]
 libc = "0.2"
 
 [dev-dependencies]
+# The isolated Grok TLS security test captures both raw logging sinks.
+log = "0.4"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 httparse = "=1.10.1"
 tokio-websockets = { version = "=0.13.4", default-features = false, features = ["client", "server", "ring", "rand"] }
 # Enables the runtime crate's test-only `ScopedToolRegistry::from_raw_for_test`

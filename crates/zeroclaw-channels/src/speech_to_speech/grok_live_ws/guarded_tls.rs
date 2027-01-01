@@ -271,6 +271,10 @@ impl Write for TraceWriter {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_macros,
+    reason = "the isolated fixture must verify both raw TRACE capture sinks"
+)]
 fn grok_api_guarded_tls_and_trace_sentinel() {
     if std::env::var_os(CHILD).is_none() {
         let test = format!(
