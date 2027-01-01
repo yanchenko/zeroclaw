@@ -4668,6 +4668,17 @@ impl Channel for TelegramAccountChannel {
             outbound_text: Unsupported,
             final_text_reply: Implemented,
             free_form_ask: Unsupported,
+            draft_updates: Implemented,
+            explicit_reaction_add: Implemented,
+            reaction_remove: Unsupported,
+            outbound_attachments: Unsupported,
+            final_reply_attachment: Implemented,
+            final_reply_sticker: Unsupported,
+            bound_text_question: Unsupported,
+            turn_approval: Unsupported,
+            sop_approval: Unsupported,
+            typing_indicator: Implemented,
+            automatic_ack: Unsupported,
         })
     }
 
@@ -5996,13 +6007,10 @@ mod tests {
             .await
             .unwrap();
         assert!(report.success);
-        assert_eq!(
-            report.output.data().unwrap()["native_poll"]["readiness"],
-            "blocked"
-        );
-        assert_eq!(
-            report.output.data().unwrap()["outbound_text"]["implementation"],
-            "unsupported"
+        crate::channel_capability_contract::assert_discovery_report(
+            report.output.data().unwrap(),
+            true,
+            "blocked",
         );
         assert!(!channel.supports_outbound_send());
         assert!(!channel.supports_free_form_ask());
@@ -6061,9 +6069,10 @@ mod tests {
             .await
             .unwrap();
         assert!(report.success);
-        assert_eq!(
-            report.output.data().unwrap()["native_poll"]["readiness"],
-            "unknown"
+        crate::channel_capability_contract::assert_discovery_report(
+            report.output.data().unwrap(),
+            true,
+            "unknown",
         );
         assert_eq!(channel.native_poll_readiness("42").await, Some(Unknown));
         assert_eq!(channel.native_poll_readiness("99").await, Some(Blocked));
