@@ -553,15 +553,28 @@ jobs:
               if pkg == 'zeroclaw' and profiles:
                   continue  # root wiring check; special tests cover changed owning package
               tests.add((pkg, 'package', ''))
+          # Dashboard assets count even if the Rust planner ignores their
+          # extension. For a web-only delta, drop only the generic fallback
+          # Rust package/test, never an owning API or special profile.
+          generic_web = any(f.startswith('web/') for f in files)
+          pure_web = generic_web and all(f.startswith(('web/', 'docs/')) for f in files)
+          if (tier == 'fast' and pure_web and not profiles and pkgs == {'zeroclaw'}
+                  and tests == {('zeroclaw', 'package', '')}):
+              pkgs.clear()
+              tests.clear()
           plan = {'packages': sorted(pkgs), 'tests': sorted(tests), 'profiles': sorted(profiles)}
           if voice_modes:
               plan['voice_modes'] = voice_modes
           lanes = ['format'] + (['fast'] if tier == 'fast' and (pkgs or profiles) else [])
           if tier == 'fast' and 'telegram-account-onboarding-ui' in profiles:
               lanes.append('web')
+          elif tier == 'fast' and generic_web:
+              lanes.append('web-suite')
           if tier == 'fast' and voice_modes:
               lanes.append('voice-modes')
           coverage = 'checks + targeted tests' if len(lanes) > 1 else 'format only'
+          if 'web-suite' in lanes:
+              coverage = 'checks + Rust/web tests' if 'fast' in lanes else 'checks + dashboard suite'
           if tier == 'full':
               coverage = 'full required checks'
           # The policy commit binds both trusted workflow files and the runner recipe.
@@ -719,7 +732,7 @@ jobs:
           submodules: false
           fetch-depth: 1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
-        if: matrix.lane == 'web'
+        if: matrix.lane == 'web' || matrix.lane == 'web-suite'
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
@@ -741,6 +754,85 @@ jobs:
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
+      - name: Free room for exact dashboard validation
+        if: matrix.lane == 'web-suite'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk
+          df -h .
+      - name: Validate exact Draft web suite
+        if: matrix.lane == 'web-suite'
+        env:
+          EXPECTED: ${{ needs.resolve.outputs.sha }}
+          REQUIRE_CHROMIUM: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          test "$REQUIRE_CHROMIUM" = 1
+          # Use the source tree's manifest, never its workflow YAML. The
+          # canonical suite is selected only by its tracked coverage guard
+          # and matching npm lifecycle; a half-present contract is an error.
+          tracked=0
+          marker=web/scripts/test-suite-coverage.test.mjs
+          if git ls-files --error-unmatch -- web/scripts/test-suite-coverage.test.mjs >/dev/null 2>&1; then
+            tracked=1
+          fi
+          if [[ -e "$marker" || -L "$marker" ]]; then
+            [[ "$tracked" == 1 && -f "$marker" && ! -L "$marker" ]]
+          else
+            [[ "$tracked" == 0 ]]
+          fi
+          selection=$(cd web && COVERAGE_TRACKED="$tracked" node --input-type=module - <<'JS'
+          import { readFileSync } from "node:fs";
+          const { scripts } = JSON.parse(readFileSync("package.json", "utf8"));
+          const declared = (name) => Object.hasOwn(scripts, name);
+          const requireScript = (name) => {
+            if (typeof scripts[name] !== "string" || !scripts[name].trim()) {
+              throw new Error("Missing or empty npm script: " + name);
+            }
+          };
+          if (declared("pretest")) requireScript("pretest");
+          const pretest = scripts.pretest ?? "";
+          const canonical = pretest === "node --test scripts/test-suite-coverage.test.mjs";
+          if (canonical !== (process.env.COVERAGE_TRACKED === "1") ||
+              canonical !== pretest.includes("test-suite-coverage.test.mjs")) {
+            throw new Error("Incomplete canonical npm test coverage contract");
+          }
+          if (canonical) requireScript("test");
+          const lint = declared("lint");
+          if (lint) requireScript("lint");
+          const contexts = !canonical && declared("pretest:contexts");
+          if (!canonical && (contexts || pretest.includes("npm run pretest:contexts"))) {
+            requireScript("pretest:contexts");
+          }
+          console.log([canonical ? "canonical" : "legacy", lint ? "lint" : "none",
+                       contexts ? "contexts" : "none"].join(" "));
+          JS
+          )
+          read -r suite lint contexts extra <<<"$selection"
+          [[ "$suite" =~ ^(canonical|legacy)$ && "$lint" =~ ^(lint|none)$ &&
+             "$contexts" =~ ^(contexts|none)$ && -z "$extra" ]]
+          (cd web && npm ci --ignore-scripts)
+          if [[ "$lint" == lint ]]; then (cd web && npm run lint); fi
+          cargo web check
+          browser_available() {
+            command -v chromium >/dev/null 2>&1 || command -v google-chrome >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1
+          }
+          if ! browser_available; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq chromium-browser || sudo apt-get install -y -qq chromium
+          fi
+          browser_available
+          if [[ "$suite" == canonical ]]; then
+            (cd web && npm test)
+          else
+            # Preserve the old hosted coverage and the DOM pretest that
+            # the old hosted job omitted. Do not repeat the whole pretest
+            # lifecycle: notably, turnStream already runs under test:logic.
+            if [[ "$contexts" == contexts ]]; then (cd web && npm run pretest:contexts); fi
+            for task in test:logic test:permissions test:config-draft-save-all test:contexts test:sops test:sop-editor test:voice test:auth test:canvas; do
+              (cd web && npm run "$task")
+            done
+          fi
       - name: Prepare standard hosted runner
         if: matrix.lane == 'fast' || matrix.lane == 'voice-modes'
         env:
@@ -811,7 +903,7 @@ jobs:
           df -h .
           mkdir -p web/dist && touch web/dist/.gitkeep
       - name: Validate exact Draft PR head
-        if: matrix.lane != 'web'
+        if: matrix.lane != 'web' && matrix.lane != 'web-suite'
         env:
           LANE: ${{ matrix.lane }}
           EXPECTED: ${{ needs.resolve.outputs.sha }}
