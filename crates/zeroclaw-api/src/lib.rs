@@ -36,6 +36,9 @@ pub mod schema;
 pub mod session_events;
 pub mod session_keys;
 pub mod task;
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub mod telegram_sticker_test_cases;
 pub mod tool;
 pub mod tool_carrier;
 pub mod tts;
