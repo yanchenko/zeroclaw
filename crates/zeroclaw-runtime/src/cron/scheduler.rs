@@ -2253,10 +2253,23 @@ fn validated_delivery_owner<'a>(
     if zeroclaw_config::cron_delivery::is_private_account_delivery_namespace(channel.trim()) {
         let alias = zeroclaw_config::cron_delivery::telegram_account_delivery_alias(channel)
             .ok_or_else(|| {
-                anyhow::anyhow!("Telegram Account delivery requires an exact text route")
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                    "Telegram Account delivery requires an exact text route"
+                );
+                anyhow::Error::msg("Telegram Account delivery requires an exact text route")
             })?;
-        let owner = owner
-            .ok_or_else(|| anyhow::anyhow!("Telegram Account delivery requires a job owner"))?;
+        let owner = owner.ok_or_else(|| {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                "Telegram Account delivery requires a job owner"
+            );
+            anyhow::Error::msg("Telegram Account delivery requires a job owner")
+        })?;
         let profile = config.telegram_account_web_profile(alias, owner)?;
         anyhow::ensure!(
             target == profile.owner_chat_id.to_string() && job.delivery.thread_id.is_none(),
