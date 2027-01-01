@@ -58,16 +58,28 @@ pub(crate) async fn answer_through_request(
     dismissed: String,
 ) -> ToolResult {
     let timeout = std::time::Duration::from_secs(timeout_secs);
-    let answer = match channel.request_answer(question, choices, timeout).await {
+    report_answer(
+        channel.request_answer(question, choices, timeout).await,
+        channel_name,
+        format!("No response received within {timeout_secs} seconds"),
+        dismissed,
+    )
+}
+
+fn report_answer(
+    result: anyhow::Result<AskOutcome>,
+    channel_name: &str,
+    timeout_message: String,
+    dismissed: String,
+) -> ToolResult {
+    let answer = match result {
         Ok(AskOutcome::Answered(text)) => text,
         Ok(AskOutcome::Dismissed) => dismissed,
         Err(e) if e.is::<tokio::time::error::Elapsed>() => {
             return ToolResult {
                 success: false,
                 output: "TIMEOUT".to_string().into(),
-                error: Some(format!(
-                    "No response received within {timeout_secs} seconds"
-                )),
+                error: Some(timeout_message),
             };
         }
         Err(e) => {
@@ -188,6 +200,58 @@ impl Tool for AskUserTool {
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string());
 
+        // The ordinary Telegram account has no unbound question surface.
+        // A trusted runtime envelope selects the exact instance before any
+        // generic channel default/selection; the account actor independently
+        // verifies receipt, owner, current grant and effective agent.
+        use zeroclaw_api::ingress::Transport;
+        if let Some(ingress) = zeroclaw_api::current_turn_ingress()
+            && let Transport::Channel { kind, alias } = &ingress.transport
+            && kind == "telegram_account"
+        {
+            let exact = format!("{kind}.{alias}");
+            let permitted_target = match args.get("channel") {
+                None | Some(serde_json::Value::Null) => true,
+                Some(serde_json::Value::String(value)) => {
+                    matches!(value.trim(), "" | "telegram_account") || value.trim() == exact
+                }
+                _ => false,
+            };
+            let channel = if permitted_target {
+                self.channels.read().get(&exact).cloned()
+            } else {
+                None
+            };
+            let result = match channel {
+                Some(channel) if channel.name() == kind.as_str() => {
+                    channel
+                        .request_bound_text_answer(
+                            &question,
+                            choices.as_deref().unwrap_or_default(),
+                            std::time::Duration::from_secs(timeout_secs),
+                        )
+                        .await
+                }
+                _ => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                        "ask_user: current Telegram Account question route unavailable or conflicting"
+                    );
+                    Err(anyhow::Error::msg(
+                        "Current Telegram Account question route unavailable or conflicting",
+                    ))
+                }
+            };
+            return Ok(report_answer(
+                result,
+                &exact,
+                "No response before the current Telegram Account question expired".into(),
+                crate::i18n::get_required_tool_string("tool-ask-user-result-dismissed"),
+            ));
+        }
+
         // Resolve channel from handle — block-scoped to drop the RwLock guard
         // before any `.await` (parking_lot guards are !Send).
         let (channel_name, channel): (String, Arc<dyn Channel>) = {
@@ -231,6 +295,17 @@ impl Tool for AskUserTool {
                 (name.clone(), ch.clone())
             }
         };
+
+        if channel.name() == "telegram_account" {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(
+                    "Telegram Account questions require the current admitted owner text turn"
+                        .into(),
+                ),
+            });
+        }
 
         if channel.supports_request_answer() {
             return Ok(answer_through_request(

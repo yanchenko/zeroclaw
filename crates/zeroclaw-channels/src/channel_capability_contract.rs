@@ -48,7 +48,7 @@ pub(crate) fn assert_discovery_report(report: &Value, account: bool, poll_readin
             "bound_text_question",
             "current_turn",
             "unsupported",
-            "unsupported",
+            "implemented",
         ),
         (
             "turn_approval",
