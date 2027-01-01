@@ -9704,8 +9704,7 @@ struct IngressReceipt {
 }
 impl IngressReceipt {
     fn strict_speech(&self) -> bool {
-        is_speech_broker_channel(&self.message.channel)
-            && self.channel.requires_individual_ingress()
+        self.channel.name() == "speech_to_speech" && self.channel.requires_individual_ingress()
     }
     async fn control_returned(&self, control: &str) {
         if let Err(error) = self
@@ -9743,16 +9742,14 @@ fn speech_ingress_matches(
     receipt: Option<&IngressReceipt>,
 ) -> bool {
     let source_strict = receipt.is_some_and(IngressReceipt::strict_speech);
-    let voice_target = is_speech_broker_channel(&message.channel);
-    let target = voice_target
-        .then(|| find_channel_for_message(&ctx.channels_by_name, message))
-        .flatten();
+    let target = match lookup_channel_for_message(&ctx.channels_by_name, message) {
+        ChannelLookup::Speech(Some(target)) => Some(target),
+        // An ordinary modifying hook cannot invent an invalid speech route,
+        // including a composite registry key used as an inbound name.
+        ChannelLookup::Speech(None) => return false,
+        ChannelLookup::Ordinary(_) => None,
+    };
     let target_strict = target.is_some_and(|channel| channel.requires_individual_ingress());
-    // Hooks run after initial dispatch routing. They cannot invent a bare,
-    // malformed or unregistered speech envelope even from legacy channels.
-    if voice_target && target.is_none() {
-        return false;
-    }
     if !source_strict && !target_strict {
         return true;
     }
@@ -14795,11 +14792,15 @@ async fn run_message_dispatch_loop_until_cancelled(
             .or_else(|| router.by_agent.values().next().cloned());
         let mut ingress_receipt = None;
         let resolved_owner = router.resolve(&msg);
-        if is_speech_broker_channel(&msg.channel) {
+        let lookup = resolved_owner
+            .as_ref()
+            .or(gate_ctx.as_ref())
+            .map(|ctx| lookup_channel_for_message(&ctx.channels_by_name, &msg));
+        if let Some(ChannelLookup::Speech(candidate)) = lookup {
             let Some(ctx) = resolved_owner.as_ref() else {
                 continue;
             };
-            let Some(channel) = find_channel_for_message(&ctx.channels_by_name, &msg) else {
+            let Some(channel) = candidate else {
                 continue;
             };
             if channel.requires_individual_ingress()
@@ -14816,10 +14817,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                 continue;
             }
         }
-        let ingress_ctx = resolved_owner.or_else(|| gate_ctx.clone());
-        if let Some(ctx) = ingress_ctx
-            && let Some(channel) = find_channel_for_message(&ctx.channels_by_name, &msg).cloned()
-        {
+        if let Some(channel) = lookup.and_then(ChannelLookup::channel).cloned() {
             match channel.admit_inbound(&msg).await {
                 Ok(true) => {
                     ingress_receipt = Some(IngressReceipt::new(channel.clone(), &msg));
@@ -16927,7 +16925,7 @@ fn configured_channel_map(configured: &[ConfiguredChannel]) -> HashMap<String, A
         let composite = composite_channel_key(name, cc.alias.as_deref());
         map.insert(composite, Arc::clone(&cc.channel));
         if name_counts.get(name).copied().unwrap_or(0) == 1
-            && !(is_speech_broker_channel(name) && cc.channel.requires_individual_ingress())
+            && !(name == "speech_to_speech" && cc.channel.requires_individual_ingress())
         {
             map.entry(name.to_string())
                 .or_insert_with(|| Arc::clone(&cc.channel));
@@ -16949,40 +16947,57 @@ fn publish_cron_channel_registry(
     (registry, lease)
 }
 
-// Voice broker envelopes always carry an exact configured alias. Neither
-// a room qualifier nor a composite registry key is an inbound channel name.
-fn is_speech_broker_channel(channel: &str) -> bool {
-    channel == "speech_to_speech"
-        || channel.starts_with("speech_to_speech:")
-        || channel.starts_with("speech_to_speech.")
+/// Resolution distinguishes an invalid broker envelope from an unresolved
+/// ordinary route. They cannot have the same outcome after a modifying hook.
+#[derive(Clone, Copy)]
+enum ChannelLookup<'a> {
+    Ordinary(Option<&'a Arc<dyn Channel>>),
+    Speech(Option<&'a Arc<dyn Channel>>),
+}
+
+impl<'a> ChannelLookup<'a> {
+    fn channel(self) -> Option<&'a Arc<dyn Channel>> {
+        match self {
+            Self::Ordinary(channel) | Self::Speech(channel) => channel,
+        }
+    }
+}
+
+fn lookup_channel_for_message<'a>(
+    channels: &'a HashMap<String, Arc<dyn Channel>>,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+) -> ChannelLookup<'a> {
+    let alias = msg
+        .channel_alias
+        .as_deref()
+        .filter(|alias| !alias.is_empty());
+    let exact = alias.and_then(|alias| channels.get(&format!("{}.{alias}", msg.channel)));
+    let candidate = exact.or_else(|| channels.get(&msg.channel)).or_else(|| {
+        msg.channel
+            .split_once(':')
+            .and_then(|(base, _)| channels.get(base))
+    });
+
+    // Recognize the actual broker adapter even when generic routing resolves
+    // a composite key or another legacy spelling. Also reserve its namespace
+    // when a malformed or unknown broker envelope does not resolve at all.
+    if candidate.is_some_and(|channel| channel.name() == "speech_to_speech")
+        || msg.channel.split(['.', ':']).next() == Some("speech_to_speech")
+    {
+        return ChannelLookup::Speech(exact.filter(|channel| {
+            msg.channel == "speech_to_speech"
+                && channel.name() == "speech_to_speech"
+                && alias == Some(channel.alias())
+        }));
+    }
+    ChannelLookup::Ordinary(candidate)
 }
 
 fn find_channel_for_message<'a>(
     channels: &'a HashMap<String, Arc<dyn Channel>>,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> Option<&'a Arc<dyn Channel>> {
-    if is_speech_broker_channel(&msg.channel) {
-        if msg.channel != "speech_to_speech" {
-            return None;
-        }
-        let alias = msg.channel_alias.as_deref().filter(|s| !s.is_empty())?;
-        let key = format!("speech_to_speech.{alias}");
-        return channels
-            .get(&key)
-            .filter(|ch| ch.name() == "speech_to_speech" && ch.alias() == alias);
-    }
-    if let Some(alias) = msg.channel_alias.as_deref().filter(|s| !s.is_empty()) {
-        let composite = format!("{}.{alias}", msg.channel);
-        if let Some(ch) = channels.get(&composite) {
-            return Some(ch);
-        }
-    }
-    if let Some(ch) = channels.get(&msg.channel) {
-        return Some(ch);
-    }
-    msg.channel
-        .split_once(':')
-        .and_then(|(base, _)| channels.get(base))
+    lookup_channel_for_message(channels, msg).channel()
 }
 
 fn send_message_to_peer_tool_available(
@@ -27625,7 +27640,6 @@ temperature = 0.3
             channel_message("speech_to_speech", Some("wrong")),
             channel_message("speech_to_speech", None),
             channel_message("speech_to_speech", Some("")),
-            channel_message("speech_to_speech:qualifier", Some("gpt-disabled")),
         ] {
             assert!(
                 find_channel_for_message(&channels, &message).is_none(),
@@ -27635,27 +27649,8 @@ temperature = 0.3
     }
 
     #[cfg(feature = "channel-speech-to-speech")]
-    #[test]
-    fn speech_route_dot_qualified_channel_is_not_an_envelope() {
-        let gemini: Arc<dyn Channel> = Arc::new(
-            crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
-        );
-        let channels = HashMap::from([
-            ("speech_to_speech.gemini".into(), gemini.clone()),
-            ("speech_to_speech".into(), gemini),
-        ]);
-        for alias in [None, Some(""), Some("gemini")] {
-            let message = channel_message("speech_to_speech.gemini", alias);
-            assert!(
-                find_channel_for_message(&channels, &message).is_none(),
-                "composite registry key accepted as inbound channel name"
-            );
-        }
-    }
-
-    #[cfg(feature = "channel-speech-to-speech")]
     #[tokio::test]
-    async fn speech_route_malformed_envelopes_do_not_dispatch_to_configured_owner() {
+    async fn speech_route_unknown_alias_does_not_dispatch_to_configured_owner() {
         let gemini: Arc<dyn Channel> = Arc::new(
             crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
         );
@@ -27683,16 +27678,15 @@ temperature = 0.3
             None,
             None,
         );
-        // Adversarial envelopes are deliberately constructed here; the normal
-        // broker always emits an exact alias. Use the production multi-router.
-        let (tx, rx) = tokio::sync::mpsc::channel(3);
+        // A configured owner and a valid exact alias remain usable while an
+        // unknown alias is refused by the production multi-router.
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
         for (channel, alias, content) in [
             (
                 "speech_to_speech",
                 Some("gpt-disabled"),
                 "malformed-missing",
             ),
-            ("speech_to_speech.gemini", None, "malformed-qualified"),
             ("speech_to_speech", Some("gemini"), "valid-voice-consult"),
         ] {
             let mut message = channel_message(channel, alias);

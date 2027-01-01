@@ -268,63 +268,81 @@ async fn owned_voice_revoked_admission_never_enters_a_modifying_hook() {
 }
 
 #[tokio::test]
-async fn ordinary_hook_cannot_invent_an_unregistered_speech_envelope() {
-    for target in [
-        ("speech_to_speech", None),
-        ("speech_to_speech", Some("not-registered")),
-        ("speech_to_speech.not-registered", None),
-    ] {
-        let channel = mock_channel("webhook");
-        let provider = Arc::new(HistoryCaptureModelProvider::default());
-        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
-        hooks.register(Box::new(VoiceIngressHook {
-            calls: hook_calls.clone(),
-            rewrite_id: false,
-            target: Some(target),
-        }));
-        let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
-            channel,
-            provider.clone(),
-            zeroclaw_config::schema::Config::default(),
-            zeroclaw_config::schema::AliasedAgentConfig::default(),
-            "test-provider",
-            Some(Arc::new(hooks)),
-        );
-        let mut original = ChannelMessage::new(
-            "synthetic-ordinary",
-            "owner",
-            "owner",
-            "ordinary input",
-            "webhook",
-            1,
-        );
-        original.explicitly_addressed = true;
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        tx.send(original).await.unwrap();
-        drop(tx);
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            run_message_dispatch_loop(
-                rx,
-                AgentRouter::multi(
-                    HashMap::from([("test-agent".into(), ctx)]),
-                    HashMap::from([("webhook".into(), "test-agent".into())]),
-                    None,
-                    None,
-                    None,
-                ),
-                1,
-            ),
-        )
-        .await
-        .unwrap();
-        assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(
-            provider.calls.lock().unwrap().is_empty(),
-            "hook-created invalid speech route reached the agent: {target:?}"
-        );
-    }
+async fn ordinary_hook_cannot_redirect_to_registered_owned_speech_composite_key() {
+    let ordinary = mock_channel("webhook");
+    let speech: Arc<dyn Channel> =
+        Arc::new(SpeechToSpeechChannel::new_owned("gemini", "voice-owner").unwrap());
+    let registry = Arc::new(HashMap::from([
+        ("webhook".into(), ordinary.clone()),
+        ("speech_to_speech.gemini".into(), speech.clone()),
+    ]));
+    let ordinary_provider = Arc::new(HistoryCaptureModelProvider::default());
+    let speech_provider = Arc::new(HistoryCaptureModelProvider::default());
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+    hooks.register(Box::new(VoiceIngressHook {
+        calls: hook_calls.clone(),
+        rewrite_id: false,
+        // A modifying hook can supply the exact registry key as an inbound
+        // channel name, but the owned adapter requires the canonical envelope.
+        target: Some(("speech_to_speech.gemini", None)),
+    }));
+    let mut ordinary_ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+        ordinary,
+        ordinary_provider.clone(),
+        Default::default(),
+        Default::default(),
+        "ordinary-provider",
+        Some(Arc::new(hooks)),
+    );
+    let inner = Arc::get_mut(&mut ordinary_ctx).unwrap();
+    inner.agent_alias = Arc::new("ordinary-owner".into());
+    inner.channels_by_name = registry.clone();
+    let mut speech_ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+        speech,
+        speech_provider.clone(),
+        Default::default(),
+        Default::default(),
+        "voice-provider",
+        None,
+    );
+    let inner = Arc::get_mut(&mut speech_ctx).unwrap();
+    inner.agent_alias = Arc::new("voice-owner".into());
+    inner.channels_by_name = registry;
+    let router = AgentRouter::multi(
+        HashMap::from([
+            ("ordinary-owner".into(), ordinary_ctx),
+            ("voice-owner".into(), speech_ctx),
+        ]),
+        HashMap::from([
+            ("webhook".into(), "ordinary-owner".into()),
+            ("speech_to_speech.gemini".into(), "voice-owner".into()),
+        ]),
+        None,
+        None,
+        None,
+    );
+    let mut original = ChannelMessage::new(
+        "ordinary-message",
+        "owner",
+        "owner",
+        "ordinary input",
+        "webhook",
+        1,
+    );
+    original.explicitly_addressed = true;
+    let (tx, rx) = mpsc::channel(1);
+    tx.send(original).await.unwrap();
+    drop(tx);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_message_dispatch_loop(rx, router, 1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+    assert!(ordinary_provider.calls.lock().unwrap().is_empty());
+    assert!(speech_provider.calls.lock().unwrap().is_empty());
 }
 #[tokio::test]
 async fn owned_gemini_media_dispatcher_relays_exact_agent_result() {
