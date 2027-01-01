@@ -40,6 +40,7 @@ struct NativeTrustPin {
     tdlib_version: String,
     tdlib_commit: String,
     dependency_policy: String,
+    loader_cache_sha256: String,
     dependencies: Vec<DependencyPin>,
 }
 
@@ -73,7 +74,8 @@ impl NativeTrustPin {
                 && self.sha256 == hex(actual_hash)
                 && self.tdlib_version == tdlib_native::TD_VERSION
                 && self.tdlib_commit == tdlib_native::TD_COMMIT
-                && self.dependency_policy == "linux-root-protected-system-no-rpath-v1",
+                && self.dependency_policy == "linux-root-protected-system-no-rpath-v1"
+                && valid_digest(&self.loader_cache_sha256),
             "TDLib installed pin mismatch"
         );
         ensure!(
@@ -179,6 +181,9 @@ fn verify_linux_installation(library: &Path) -> Result<[u8; 32]> {
             "TDLib system preload configured"
         );
     }
+    protected_file(&std::env::current_exe()?)?;
+    let loader_cache = Path::new("/etc/ld.so.cache");
+    protected_file(loader_cache)?;
     let manifest = Path::new(TRUST_MANIFEST);
     protected_file(manifest)?;
     ensure!(
@@ -189,6 +194,10 @@ fn verify_linux_installation(library: &Path) -> Result<[u8; 32]> {
     protected_file(library)?;
     let digest = digest_library(library)?;
     pin.validate(library, &digest)?;
+    ensure!(
+        pin.loader_cache_sha256 == hex(&digest_library(loader_cache)?),
+        "TDLib system loader cache changed"
+    );
     for dependency in pin.dependencies {
         protected_file(&dependency.path)?;
         ensure!(
@@ -212,6 +221,7 @@ mod tests {
             "tdlib_version":tdlib_native::TD_VERSION,
             "tdlib_commit":tdlib_native::TD_COMMIT,
             "dependency_policy":"linux-root-protected-system-no-rpath-v1",
+            "loader_cache_sha256":"c".repeat(64),
             "dependencies":[{"path":"/usr/lib/x86_64-linux-gnu/libc.so.6","sha256":"b".repeat(64)}]
         })
     }

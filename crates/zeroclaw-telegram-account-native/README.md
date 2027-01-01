@@ -48,3 +48,50 @@ actor capture and bound final receipts, and the actual shared dispatcher
 registration. They do not load TDLib or log in. Actual library compatibility
 and live existing-session operation require a separately authorized local
 smoke test. No live feature claim is made by these fixtures.
+
+
+## Administrator-managed TDLib trust for the web login-only flow (Linux)
+
+A hash displayed in the dashboard describes the local file; it is not approval
+to execute it. The login-only route requires an independently trusted Linux
+installation. The older explicit setup route remains during migration.
+
+The OS administrator must independently verify the native artifact's provenance,
+including the CI source/run and archive receipt, and obtain expected binary and
+manifest SHA-256 values through that verification. Do **not** calculate the
+expected values from the same unverified files merely to satisfy the installer.
+
+Install the ZeroClaw executable in a root-owned, non-service-writable canonical
+path without native loader RPATH/RUNPATH. Configure its systemd unit to run as
+a non-root user with no capabilities, NoNewPrivileges=yes, and
+UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_ORIGIN_PATH. The
+administrator's installer statically inspects the exact verified TDLib bytes
+and transitive system dependencies using readelf and the protected loader
+cache. It does not use ldd or execute the library during this validation.
+
+Run the trusted installer as root with the independently verified inputs and
+the TDLib version/commit pinned by the deployed wrapper:
+
+    scripts/install-trusted-tdlib.py \
+      --artifact-dir /path/to/verified/native/artifact \
+      --expected-manifest-sha256 VERIFIED_MANIFEST_SHA256 \
+      --expected-binary-sha256 VERIFIED_LIBRARY_SHA256 \
+      --expected-tdlib-version PINNED_VERSION \
+      --expected-tdlib-commit PINNED_COMMIT \
+      --service-unit zeroclaw.service \
+      --service-executable /usr/local/bin/zeroclaw
+
+The installer stops that explicitly named service and leaves it stopped. It installs
+the binary under /usr/local/lib/zeroclaw/tdlib/libtdjson.so and trusted pin
+under /etc/zeroclaw/tdlib-native-trust.json; the service user cannot modify
+or replace their path ancestors. Configure the account's local native library
+path to that exact installed artifact before restarting. Existing protected
+enrollments and pending login scopes must not silently move to another library
+or digest: if an existing exact scope does not match, use an explicit repair
+or enrollment procedure instead.
+
+The runtime refuses automatic trust before native load on unsupported platforms,
+missing/changed pins, writable paths, dependency or loader cache changes, or
+unsafe process/loader context. After system-library updates the administrator
+must explicitly revalidate/reinstall the trusted pin. An unsigned adjacent
+manifest or a binary's post-load reported version is not a trust anchor.
