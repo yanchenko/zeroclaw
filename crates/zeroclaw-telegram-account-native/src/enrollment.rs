@@ -19,7 +19,10 @@ use std::{
 };
 use tdlib_native::{
     Request,
-    api::functions::{CreatePrivateChat, GetChat, GetMe, GetUser, SearchPublicChat},
+    api::{
+        functions::{CreatePrivateChat, GetChat, GetMe, GetUser, LoadChats, SearchPublicChat},
+        types::ChatList,
+    },
     native::{ClientId, Error, Native, ProjectedEvent},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -198,6 +201,57 @@ fn metadata<R: Request, P: DeserializeOwned>(
     result
 }
 
+// GetUser is offline for ordinary accounts. A newly authenticated TDLib
+// client may not have loaded even recent chats yet. Only a correlated 400
+// from that exact lookup permits bounded chat-list hydration. Other errors
+// (including auth loss, cancellation and malformed metadata) stay terminal.
+fn numeric_user_with_hydration<T>(
+    context: &mut T,
+    mut get_user: impl FnMut(&mut T) -> Result<UserMeta>,
+    mut load_chats: impl FnMut(&mut T, LoadChats) -> Result<()>,
+) -> Result<UserMeta> {
+    let mut missing = match get_user(context) {
+        Ok(user) => return Ok(user),
+        Err(error) if error.downcast_ref::<Error>() == Some(&Error::Server { code: 400 }) => error,
+        Err(error) => return Err(error),
+    };
+    // LoadChats may return fewer chats than requested. Retry the same exact
+    // GetUser after each load; never enumerate histories or infer authority
+    // from other users/chats. All production calls share the discovery deadline.
+    for chat_list in [None, Some(Box::new(ChatList::ChatListArchive))] {
+        for _ in 0..2 {
+            let exhausted = match load_chats(
+                context,
+                LoadChats {
+                    chat_list: chat_list.clone(),
+                    limit: 50,
+                },
+            ) {
+                Ok(()) => false,
+                Err(error)
+                    if error.downcast_ref::<Error>() == Some(&Error::Server { code: 404 }) =>
+                {
+                    true
+                }
+                Err(error) => return Err(error),
+            };
+            match get_user(context) {
+                Ok(user) => return Ok(user),
+                Err(error)
+                    if error.downcast_ref::<Error>() == Some(&Error::Server { code: 400 }) =>
+                {
+                    missing = error
+                }
+                Err(error) => return Err(error),
+            }
+            if exhausted {
+                break;
+            }
+        }
+    }
+    Err(missing)
+}
+
 fn discover(
     native: &mut Native,
     client: ClientId,
@@ -214,15 +268,25 @@ fn discover(
                 *owner_id != self_id,
                 "Telegram private peer must be distinct"
             );
-            let user: UserMeta = metadata(
+            let user = numeric_user_with_hydration(
                 native,
-                client,
-                GetUser {
-                    user_id: super::id(*owner_id)?,
+                |native| {
+                    metadata(
+                        native,
+                        client,
+                        GetUser {
+                            user_id: super::id(*owner_id)?,
+                        },
+                        "user",
+                        cancel,
+                        deadline,
+                    )
                 },
-                "user",
-                cancel,
-                deadline,
+                |native, request| {
+                    let _: serde::de::IgnoredAny =
+                        metadata(native, client, request, "ok", cancel, deadline)?;
+                    Ok(())
+                },
             )?;
             user.check(*owner_id)?;
             // GetUser is offline for ordinary accounts. Do not force-create a
