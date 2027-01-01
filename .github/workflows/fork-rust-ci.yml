@@ -394,6 +394,8 @@ jobs:
               any(f.startswith(('crates/zeroclaw-channels/src/speech_to_speech',
                                 'crates/zeroclaw-channels/src/orchestrator/tests/owned_',
                                 'crates/zeroclaw-providers/src/auth/gpt_api_voice',
+                                'crates/zeroclaw-providers/src/auth/gpt_subscription_voice',
+                                'crates/zeroclaw-providers/src/auth/grok_voice_subscription',
                                 'crates/zeroclaw-gemini-live/')) for f in files)
               or any(row['filename'] in mode_paths and any(marker in (row.get('patch') or '')
                      for marker in mode_markers) for row in rows)
@@ -952,16 +954,34 @@ jobs:
                 # feature set. Missing/zero matching targets fail checked_tests.
                 # The combined comma-separated graph has no duplicate fixture.
                 case "$mode" in
-                  speech-to-speech-core) t=owned_voice_integration;;
-                  gemini-live-api) t=owned_gemini_integration;;
-                  gpt-live-api) t=owned_gpt_api_integration;;
-                  grok-live-api) t=owned_grok_api_integration;;
-                  gpt-live-subscription) t=owned_gpt_integration;;
-                  grok-live-subscription) t=owned_grok_integration;;
+                  speech-to-speech-core) t=owned_voice_integration::;;
+                  gemini-live-api) t=owned_gemini_integration::;;
+                  gpt-live-api) t=owned_gpt_api_integration::;;
+                  grok-live-api)
+                    # The subscription slice renames the shared owned transport
+                    # fixture. Older API-only slices still own the original.
+                    if [[ -f crates/zeroclaw-channels/src/orchestrator/tests/owned_grok_transport_integration.rs ]]; then
+                      t=owned_grok_transport_integration::
+                    else
+                      t=owned_grok_api_integration::
+                    fi
+                    ;;
+                  gpt-live-subscription) t=owned_gpt_subscription_integration::;;
+                  # Exercise the actual subscription mint and minted bearer on
+                  # the shared socket, not the credential-neutral API fixture twice.
+                  grok-live-subscription) t=speech_to_speech::grok_live_ws::subscription::tests::grok_subscription_;;
                   ''|*,*) continue;;
                   *) exit 2;;
                 esac
-                checked_tests --locked -p zeroclaw-channels "${mode_flags[@]}" --lib "$t::"
+                checked_tests --locked -p zeroclaw-channels "${mode_flags[@]}" --lib "$t"
+                case "$mode" in
+                  gpt-live-subscription)
+                    checked_tests --locked -p zeroclaw-providers "${mode_flags[@]}" --lib auth::gpt_subscription_voice::tests::gpt_subscription_
+                    ;;
+                  grok-live-subscription)
+                    checked_tests --locked -p zeroclaw-providers "${mode_flags[@]}" --lib auth::grok_voice_subscription::tests::grok_consent_requires_exact_profile_scope_and_unrotated_token -- --exact
+                    ;;
+                esac
               done
               ;;
             fast)
@@ -1037,7 +1057,12 @@ jobs:
                 if [[ -f crates/zeroclaw-channels/src/telegram_account.rs ]]; then fast_test zeroclaw-channels --lib telegram_account; fi
               fi
               if has_profile voice; then
-                fast_test zeroclaw-channels --lib speech_to_speech::
+                if jq -e '(.voice_modes // []) | index("grok-live-subscription") != null' <<<"$PLAN" >/dev/null; then
+                  # The isolated subscription lane owns these mint/upgrade tests.
+                  fast_test zeroclaw-channels --lib speech_to_speech:: -- --skip speech_to_speech::grok_live_ws::subscription::tests::grok_subscription_
+                else
+                  fast_test zeroclaw-channels --lib speech_to_speech::
+                fi
                 if ! jq -e '.voice_modes != null' <<<"$PLAN" >/dev/null; then
                   for t in owned_gemini_integration owned_gpt_api_integration owned_gpt_integration owned_grok_integration; do
                     if [[ -f "crates/zeroclaw-channels/src/orchestrator/tests/$t.rs" ]]; then fast_test zeroclaw-channels --lib "$t::"; fi
