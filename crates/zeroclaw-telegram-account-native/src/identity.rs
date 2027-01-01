@@ -131,11 +131,15 @@ impl ChatMeta {
         self.permissions.can_send_voice_notes
     }
     pub(super) fn check(&self, enrolled: AccountEnrollment) -> Result<()> {
+        self.check_private(enrolled.owner_id, enrolled.owner_chat_id)
+    }
+
+    pub(super) fn check_private(&self, user_id: u64, chat_id: u64) -> Result<()> {
         ensure!(
             self.kind == "chat"
-                && self.id == id(enrolled.owner_chat_id)?
+                && self.id == id(chat_id)?
                 && self.chat_type.kind == "chatTypePrivate"
-                && self.chat_type.user_id == id(enrolled.owner_id)?
+                && self.chat_type.user_id == id(user_id)?
                 && !self.has_protected_content
                 && self.message_auto_delete_time == 0
                 && self.block_list.is_none()
@@ -194,6 +198,8 @@ mod tests {
         assert!(me.check(OWNER.self_id).is_ok());
         assert!(owner.check(OWNER.owner_id).is_ok());
         assert!(chat.check(OWNER).is_ok());
+        assert!(chat.check_private(42, 43).is_err());
+        assert!(chat.check_private(43, 42).is_err());
         assert!(owner.check(OWNER.self_id).is_err());
         assert!(me.check(OWNER.owner_id).is_err());
         let denied = user(42).replace("\"have_access\":true", "\"have_access\":false");
@@ -344,13 +350,22 @@ pub(super) mod updates {
                 .and_then(|meta| meta.user_full_info.restriction());
             return Ok(IdentityEvent::VoicePrivacy(restriction));
         }
+        classify_private_chat(update, enrolled.owner_id, enrolled.owner_chat_id)
+    }
+
+    fn classify_private_chat(
+        update: &impl MetadataUpdate,
+        user_id: u64,
+        chat_id: u64,
+    ) -> WireResult<IdentityEvent> {
+        let kind = update.kind();
         if kind == "updateNewChat" {
             let peer = update.project::<ChatId>()?.chat.id.get();
-            if i64::try_from(enrolled.owner_chat_id).ok() != Some(peer) {
+            if i64::try_from(chat_id).ok() != Some(peer) {
                 return Ok(IdentityEvent::Other);
             }
             let chat = update.project::<ChatUpdate>()?.chat;
-            return Ok(if chat.check(enrolled).is_ok() {
+            return Ok(if chat.check_private(user_id, chat_id).is_ok() {
                 IdentityEvent::ChatMediaPermissions(
                     chat.document_permission(),
                     chat.voice_note_permission(),
@@ -372,7 +387,7 @@ pub(super) mod updates {
             return Ok(IdentityEvent::Other);
         }
         let scope = update.project::<ChatScope>()?;
-        if i64::try_from(enrolled.owner_chat_id).ok() != Some(scope.chat_id.get()) {
+        if i64::try_from(chat_id).ok() != Some(scope.chat_id.get()) {
             return Ok(IdentityEvent::Other);
         }
         let allowed = match kind {
@@ -412,6 +427,43 @@ pub(super) mod updates {
             IdentityEvent::Revoke
         })
     }
+
+    /// Restrictive metadata for one known configured private peer. Unknown
+    /// updates never decode a body or mutate another peer's authority.
+    pub(crate) fn trusted_peer_restriction(
+        update: &impl MetadataUpdate,
+        known: &std::collections::BTreeSet<u64>,
+    ) -> WireResult<Option<u64>> {
+        let id = match update.kind() {
+            "updateUser" => update.project::<UserId>()?.user.id.get(),
+            "updateNewChat" => update.project::<ChatId>()?.chat.id.get(),
+            "updateChatPermissions"
+            | "updateChatHasProtectedContent"
+            | "updateChatMessageAutoDeleteTime"
+            | "updateChatBlockList"
+            | "updateChatBusinessBotManageBar"
+            | "updateChatMessageSender"
+            | "updateChatIsMarkedAsSpam" => update.project::<ChatScope>()?.chat_id.get(),
+            _ => return Ok(None),
+        };
+        let Ok(id) = u64::try_from(id) else {
+            return Ok(None);
+        };
+        if !known.contains(&id) {
+            return Ok(None);
+        }
+        let denied = if update.kind() == "updateUser" {
+            !update
+                .project::<UserUpdate>()
+                .is_ok_and(|meta| meta.user.check(id).is_ok())
+        } else {
+            !matches!(
+                classify_private_chat(update, id, id),
+                Ok(IdentityEvent::Unchanged | IdentityEvent::ChatMediaPermissions(..))
+            )
+        };
+        Ok(denied.then_some(id))
+    }
 }
 
 #[cfg(test)]
@@ -437,6 +489,43 @@ mod update_tests {
         owner_id: 42,
         owner_chat_id: 42,
     };
+    #[test]
+    fn trusted_private_peer_restrictions_retire_only_the_exact_peer() {
+        let known = [43, 44].into_iter().collect();
+        for (kind, wire, expected) in [
+            (
+                "updateChatBlockList",
+                r#"{"chat_id":43,"block_list":{"@type":"blockListMain"}}"#,
+                Some(43),
+            ),
+            (
+                "updateChatBlockList",
+                r#"{"chat_id":44,"block_list":null}"#,
+                None,
+            ),
+            (
+                "updateChatBlockList",
+                r#"{"chat_id":42,"block_list":{"ignored":1e9999}}"#,
+                None,
+            ),
+            (
+                "updateChatPermissions",
+                r#"{"chat_id":44,"permissions":{"@type":"chatPermissions","can_send_basic_messages":false}}"#,
+                Some(44),
+            ),
+            (
+                "updateUser",
+                r#"{"user":{"@type":"user","id":43,"type":{"@type":"userTypeBot"},"have_access":true,"is_support":false,"paid_message_star_count":0}}"#,
+                Some(43),
+            ),
+        ] {
+            assert_eq!(
+                trusted_peer_restriction(&Fixture { kind, wire }, &known).unwrap(),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn native_identity_updates_fail_closed_for_relevant_changes_and_malformed_fields() {
         use IdentityEvent::*;

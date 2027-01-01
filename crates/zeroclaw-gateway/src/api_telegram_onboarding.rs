@@ -246,6 +246,8 @@ fn confirmed_profile(
         voice_provider: scope.voice_provider.clone(),
         excluded_tools: existing.map_or_else(Vec::new, |profile| profile.excluded_tools.clone()),
         stream_mode: existing.map_or_else(Default::default, |profile| profile.stream_mode),
+        trusted_dm_users: existing
+            .map_or_else(Vec::new, |profile| profile.trusted_dm_users.clone()),
         web_vault: Some(TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT.into()),
     }
 }
@@ -852,10 +854,12 @@ mod tests {
         let existing = TelegramAccountConfig {
             stream_mode: zeroclaw_config::schema::StreamMode::Partial,
             excluded_tools: vec!["shell".into(), "http_request".into()],
+            trusted_dm_users: vec!["43".into()],
             ..Default::default()
         };
         let profile = confirmed_profile(&scope, Some(&existing));
         assert_eq!(profile.excluded_tools, existing.excluded_tools);
+        assert_eq!(profile.trusted_dm_users, existing.trusted_dm_users);
         assert_eq!(profile.stream_mode, existing.stream_mode);
         assert_eq!(
             confirmed_profile(&scope, None).stream_mode,

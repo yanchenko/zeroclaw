@@ -6,10 +6,12 @@ use tdlib_native::{
     Int53, Int64,
     native::{ClientId, ProjectedUpdate},
 };
+#[cfg(all(test, unix))]
+use zeroclaw_channels::telegram_account::AccountEnrollment;
 use zeroclaw_channels::telegram_account::{
-    AccountEnrollment, DeferredMediaDescriptor, DeferredMediaKind, MAX_ACCOUNT_EVENT_AGE_SECS,
-    MAX_ACCOUNT_TEXT_BYTES, SelectiveMediaReceipt, SelectiveReceiveWindow, SelectiveTextReceipt,
-    TelegramAccountChannel, TextUpdate,
+    DeferredMediaDescriptor, DeferredMediaKind, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES,
+    SelectiveMediaReceipt, SelectiveReceiveWindow, SelectiveTextReceipt, TelegramAccountChannel,
+    TextUpdate,
 };
 use zeroclaw_channels::telegram_checklist::{
     ChecklistTask, bounded_task_count, describe as describe_checklist,
@@ -186,6 +188,8 @@ enum TextKind {
 }
 #[derive(Clone, Copy)]
 struct MessageHeader {
+    chat_id: u64,
+    sender_id: u64,
     message_id: u64,
     sent_at_secs: u64,
     kind: TextKind,
@@ -193,7 +197,7 @@ struct MessageHeader {
 impl Envelope {
     fn validate(
         self,
-        enrolled: AccountEnrollment,
+        peer: (u64, u64),
         now_secs: u64,
         allow_live_attachments: bool,
     ) -> Result<MessageHeader> {
@@ -201,9 +205,9 @@ impl Envelope {
         ensure!(
             self.kind == "updateNewMessage"
                 && m.kind == "message"
-                && m.chat_id == super::id(enrolled.owner_chat_id)?
+                && m.chat_id == super::id(peer.0)?
                 && m.sender_id.kind == "messageSenderUser"
-                && m.sender_id.user_id == super::id(enrolled.owner_id)?,
+                && m.sender_id.user_id == super::id(peer.1)?,
             "account wrong peer or update"
         );
         ensure!(m.id.get() > 0, "account message predicate message_id");
@@ -497,6 +501,8 @@ impl Envelope {
             "account message predicate link_preview_options"
         );
         let header = MessageHeader {
+            chat_id: peer.0,
+            sender_id: peer.1,
             message_id: u64::try_from(m.id.get())?,
             sent_at_secs: u64::try_from(m.date)?,
             kind,
@@ -516,7 +522,7 @@ impl MessageHeader {
         );
         Ok(())
     }
-    fn into_text(self, enrolled: AccountEnrollment, body: String) -> Result<TextUpdate> {
+    fn into_text(self, body: String) -> Result<TextUpdate> {
         ensure!(
             !matches!(self.kind, TextKind::Media(_) | TextKind::LiveAttachment(_)),
             "account live attachment body denied"
@@ -534,25 +540,25 @@ impl MessageHeader {
             // small text representation; no sticker, sound, or file fetch.
             ensure!(is_bounded_emoji(&body), "account regular emoji text denied");
         }
-        self.into_update(enrolled, body)
+        self.into_update(body)
     }
 
     #[cfg(feature = "native-calls")]
-    fn into_attachment_metadata(self, enrolled: AccountEnrollment) -> Result<TextUpdate> {
+    fn into_attachment_metadata(self) -> Result<TextUpdate> {
         let TextKind::LiveAttachment(kind) = self.kind else {
             anyhow::bail!("account live attachment metadata absent");
         };
-        self.into_update(enrolled, kind.describe().into())
+        self.into_update(kind.describe().into())
     }
 
-    fn into_update(self, enrolled: AccountEnrollment, body: String) -> Result<TextUpdate> {
+    fn into_update(self, body: String) -> Result<TextUpdate> {
         ensure!(
             body.len() <= MAX_ACCOUNT_TEXT_BYTES && !body.trim().is_empty(),
             "account plain text denied"
         );
         Ok(TextUpdate {
-            chat_id: enrolled.owner_chat_id,
-            sender_id: enrolled.owner_id,
+            chat_id: self.chat_id,
+            sender_id: self.sender_id,
             message_id: self.message_id,
             sent_at_secs: self.sent_at_secs,
             ordinary_private_human: true,
@@ -899,12 +905,20 @@ impl ChecklistContent {
 }
 
 trait ProjectionSource {
+    fn envelope(&self) -> Result<Envelope>;
+    #[cfg(all(test, unix))]
     fn header(
         &self,
         enrolled: AccountEnrollment,
         now_secs: u64,
         allow_live_attachments: bool,
-    ) -> Result<MessageHeader>;
+    ) -> Result<MessageHeader> {
+        self.envelope()?.validate(
+            (enrolled.owner_chat_id, enrolled.owner_id),
+            now_secs,
+            allow_live_attachments,
+        )
+    }
     fn body(&self, kind: TextKind) -> Result<String>;
     fn media(&self, kind: DeferredMediaKind) -> Result<(DeferredMediaDescriptor, String)>;
 }
@@ -915,7 +929,18 @@ fn capture_actor_message<S: ProjectionSource>(
     now_secs: u64,
 ) -> Result<ProjectedInbound> {
     let enrolled = window.enrollment();
-    let header = source.header(enrolled, now_secs, false)?;
+    let envelope = source.envelope()?;
+    let window = window.select_private_peer(
+        u64::try_from(envelope.message.chat_id.get())?,
+        u64::try_from(envelope.message.sender_id.user_id.get())?,
+    )?;
+    let peer = window.private_peer();
+    let header = envelope.validate(peer, now_secs, false)?;
+    ensure!(
+        peer == (enrolled.owner_chat_id, enrolled.owner_id)
+            || matches!(header.kind, TextKind::Plain | TextKind::RegularEmoji),
+        "account trusted private peer content denied"
+    );
     if let TextKind::Media(kind) = header.kind {
         let receipt = channel.capture_selective_media(
             window,
@@ -927,7 +952,7 @@ fn capture_actor_message<S: ProjectionSource>(
         let (descriptor, caption) = source.media(kind)?;
         return Ok(ProjectedInbound::Media(receipt, descriptor, caption));
     }
-    let (receipt, text) = capture_text_from_header(source, channel, window, header, enrolled)?;
+    let (receipt, text) = capture_text_from_header(source, channel, window, header)?;
     Ok(ProjectedInbound::Text(receipt, text))
 }
 fn capture_text_from_header<S: ProjectionSource>(
@@ -935,7 +960,6 @@ fn capture_text_from_header<S: ProjectionSource>(
     channel: &TelegramAccountChannel,
     window: SelectiveReceiveWindow,
     header: MessageHeader,
-    enrolled: AccountEnrollment,
 ) -> Result<(SelectiveTextReceipt, TextUpdate)> {
     ensure!(
         !matches!(
@@ -948,7 +972,7 @@ fn capture_text_from_header<S: ProjectionSource>(
         channel.capture_selective_receive(window, header.message_id, header.sent_at_secs)?;
     receipt.check_projection_deadline()?;
     let body = source.body(header.kind)?;
-    Ok((receipt, header.into_text(enrolled, body)?))
+    Ok((receipt, header.into_text(body)?))
 }
 
 #[cfg(feature = "native-calls")]
@@ -958,13 +982,17 @@ fn capture_actor_header<S: ProjectionSource>(
     window: SelectiveReceiveWindow,
     now_secs: u64,
     allow_live_attachments: bool,
-) -> Result<(MessageHeader, AccountEnrollment, SelectiveTextReceipt)> {
+) -> Result<(MessageHeader, SelectiveTextReceipt)> {
     let enrolled = window.enrollment();
-    let header = source.header(enrolled, now_secs, allow_live_attachments)?;
+    let header = source.envelope()?.validate(
+        (enrolled.owner_chat_id, enrolled.owner_id),
+        now_secs,
+        allow_live_attachments,
+    )?;
     let receipt =
         channel.capture_selective_receive(window, header.message_id, header.sent_at_secs)?;
     receipt.check_projection_deadline()?;
-    Ok((header, enrolled, receipt))
+    Ok((header, receipt))
 }
 
 #[cfg(feature = "native-calls")]
@@ -982,13 +1010,12 @@ fn capture_actor_live_input<S: ProjectionSource>(
     supports_text: bool,
 ) -> Result<LiveProjectedInput> {
     use zeroclaw_channels::telegram_account::LiveInputNotice;
-    let (header, enrolled, receipt) =
-        capture_actor_header(source, channel, window, now_secs, true)?;
+    let (header, receipt) = capture_actor_header(source, channel, window, now_secs, true)?;
     if matches!(header.kind, TextKind::LiveAttachment(_)) {
         return if supports_text {
             Ok(LiveProjectedInput::Text(
                 receipt,
-                header.into_attachment_metadata(enrolled)?,
+                header.into_attachment_metadata()?,
             ))
         } else {
             Ok(LiveProjectedInput::Notice(
@@ -1001,7 +1028,7 @@ fn capture_actor_live_input<S: ProjectionSource>(
             receipt,
         )));
     }
-    let text = header.into_text(enrolled, source.body(header.kind)?)?;
+    let text = header.into_text(source.body(header.kind)?)?;
     Ok(LiveProjectedInput::Text(receipt, text))
 }
 
@@ -1018,15 +1045,9 @@ fn capture_actor_text<S: ProjectionSource>(
     }
 }
 impl ProjectionSource for ProjectedUpdate<'_> {
-    fn header(
-        &self,
-        enrolled: AccountEnrollment,
-        now_secs: u64,
-        allow_live_attachments: bool,
-    ) -> Result<MessageHeader> {
+    fn envelope(&self) -> Result<Envelope> {
         self.project::<Envelope>()
-            .map_err(|_| anyhow::Error::msg("account native metadata malformed"))?
-            .validate(enrolled, now_secs, allow_live_attachments)
+            .map_err(|_| anyhow::Error::msg("account native metadata malformed"))
     }
     fn body(&self, kind: TextKind) -> Result<String> {
         match kind {
@@ -1140,15 +1161,9 @@ struct RawFixture<'a> {
 }
 #[cfg(all(test, unix))]
 impl ProjectionSource for RawFixture<'_> {
-    fn header(
-        &self,
-        enrolled: AccountEnrollment,
-        now_secs: u64,
-        allow_live_attachments: bool,
-    ) -> Result<MessageHeader> {
+    fn envelope(&self) -> Result<Envelope> {
         serde_json::from_str::<Envelope>(self.wire)
-            .map_err(|_| anyhow::Error::msg("fixture metadata malformed"))?
-            .validate(enrolled, now_secs, allow_live_attachments)
+            .map_err(|_| anyhow::Error::msg("fixture metadata malformed"))
     }
     fn body(&self, kind: TextKind) -> Result<String> {
         self.body_calls.set(self.body_calls.get() + 1);

@@ -315,10 +315,43 @@ impl<S: ReceiptStore> OwnerGate<S> {
         meta: &MessageMeta,
         now_secs: u64,
     ) -> Result<ReceiptKey, Denied> {
-        self.check_chat(captured)?;
-        if meta.chat_id != self.enrollment.owner_chat_id
-            || meta.sender_id != self.enrollment.owner_id
+        self.check_text_meta_for(
+            captured,
+            meta,
+            now_secs,
+            self.enrollment.owner_chat_id,
+            self.enrollment.owner_id,
+        )
+    }
+
+    /// Additional peer proof is issued and retired by the owning actor.
+    /// Only the ordinary text path uses this exact verified private peer.
+    pub(crate) fn check_trusted_text_meta(
+        &self,
+        captured: Authority,
+        meta: &MessageMeta,
+        now_secs: u64,
+        peer: &crate::telegram_account::TrustedPeerProof,
+    ) -> Result<ReceiptKey, Denied> {
+        if !peer.permits(captured, meta)
+            || peer.user_id() == self.enrollment.owner_id
+            || peer.user_id() == self.enrollment.self_id
         {
+            return Err(Denied::WrongPeer);
+        }
+        self.check_text_meta_for(captured, meta, now_secs, peer.user_id(), peer.user_id())
+    }
+
+    fn check_text_meta_for(
+        &self,
+        captured: Authority,
+        meta: &MessageMeta,
+        now_secs: u64,
+        chat_id: u64,
+        sender_id: u64,
+    ) -> Result<ReceiptKey, Denied> {
+        self.check_chat(captured)?;
+        if meta.chat_id != chat_id || meta.sender_id != sender_id {
             return Err(Denied::WrongPeer);
         }
         if !meta.ordinary_private_human || !meta.safe_unforwarded_non_ephemeral {
@@ -351,6 +384,27 @@ impl<S: ReceiptStore> OwnerGate<S> {
         text: String,
     ) -> Result<AdmittedText, Denied> {
         let key = self.check_text_meta(captured, meta, now_secs)?;
+        self.admit_checked_text(captured, key, text)
+    }
+
+    pub(crate) fn admit_trusted_text(
+        &mut self,
+        captured: Authority,
+        meta: &MessageMeta,
+        now_secs: u64,
+        text: String,
+        peer: &crate::telegram_account::TrustedPeerProof,
+    ) -> Result<AdmittedText, Denied> {
+        let key = self.check_trusted_text_meta(captured, meta, now_secs, peer)?;
+        self.admit_checked_text(captured, key, text)
+    }
+
+    fn admit_checked_text(
+        &mut self,
+        captured: Authority,
+        key: ReceiptKey,
+        text: String,
+    ) -> Result<AdmittedText, Denied> {
         if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
             return Err(Denied::InvalidMessage);
         }

@@ -10093,9 +10093,37 @@ async fn process_channel_message_with_ingress(
             }
         }
     }
+    // Additional private text peer authority is per receipt. Capture the
+    // same live revision before asking the channel for its current token.
+    let text_lifetime = if deferred_media.is_none()
+        && is_telegram_account_namespace(&msg.channel)
+        && let Some(receipt) = &receipt
+    {
+        let revision = ctx.live_config.revision();
+        match receipt
+            .channel
+            .inbound_text_lifetime(&receipt.message)
+            .await
+        {
+            Ok(Some(lifetime))
+                if !lifetime.is_cancelled() && ctx.live_config.revision() == revision =>
+            {
+                Some((lifetime, ctx.live_config.clone(), revision))
+            }
+            Ok(None) => None,
+            _ => {
+                receipt
+                    .control_returned("private_text_authority_denied")
+                    .await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
     // The dispatcher generation can be shared by unrelated turns. Only this
-    // receipt's child may be cancelled when its media authority expires.
-    let cancelled = if deferred_media.is_some() {
+    // receipt's child may be cancelled when its authority expires.
+    let cancelled = if deferred_media.is_some() || text_lifetime.is_some() {
         cancellation_token.child_token()
     } else {
         cancellation_token
@@ -10112,7 +10140,20 @@ async fn process_channel_message_with_ingress(
         deferred_media.map(|(receipt, kind)| (receipt, kind, lifetime_tx)),
     );
     tokio::pin!(inner);
-    if has_deferred_media {
+    if let Some((lifetime, live, revision)) = text_lifetime {
+        tokio::select! {
+            biased;
+            _ = lifetime.cancelled() => {
+                cancelled.cancel();
+                inner.await;
+            }
+            _ = live.changed_since(revision) => {
+                cancelled.cancel();
+                inner.await;
+            }
+            _ = &mut inner => {}
+        }
+    } else if has_deferred_media {
         tokio::select! {
             biased;
             lifetime = &mut lifetime_rx => {

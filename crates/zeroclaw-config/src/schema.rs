@@ -20390,6 +20390,17 @@ fn parse_trusted_group_scope(entry: &str) -> Result<TrustedGroupScope, TrustedGr
     }
 }
 
+/// Parse a positive Telegram user ID used by trusted DM policies.
+pub fn trusted_dm_user_id(entry: &str) -> Option<i64> {
+    entry.trim().parse::<i64>().ok().filter(|id| *id > 0)
+}
+
+fn exact_account_dm_user_id(entry: &str) -> Option<u64> {
+    trusted_dm_user_id(entry)
+        .and_then(|id| u64::try_from(id).ok())
+        .filter(|id| *id <= (1u64 << 53) - 1 && id.to_string() == entry)
+}
+
 /// The only supported local ordinary-account onboarding vault backend.
 pub const TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT: &str = "encrypted_file";
 
@@ -20414,6 +20425,11 @@ pub struct TelegramAccountConfig {
         schemars(schema_with = "telegram_account_stream_mode_schema")
     )]
     pub stream_mode: StreamMode,
+    /// Verified Telegram user IDs allowed private text conversations with the agent.
+    /// Changes take effect after the account reconnects.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub trusted_dm_users: Vec<String>,
     /// Stable enrollment namespace for durable receipts.
     #[serde(default)]
     #[tab(Connection)]
@@ -20470,6 +20486,26 @@ fn telegram_account_stream_mode_schema(_: &mut schemars::SchemaGenerator) -> sch
 }
 
 impl TelegramAccountConfig {
+    fn trusted_dm_ids(&self) -> Result<Vec<u64>> {
+        anyhow::ensure!(
+            self.trusted_dm_users.len() <= 64,
+            "Telegram Account trusted DM users exceed 64 entries"
+        );
+        let mut ids = Vec::new();
+        for entry in &self.trusted_dm_users {
+            let id = exact_account_dm_user_id(entry).ok_or_else(|| {
+                anyhow::Error::msg(
+                    "Telegram Account trusted DM users require exact positive numeric IDs",
+                )
+            })?;
+            anyhow::ensure!(id != self.self_id, "Telegram Account cannot trust itself");
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
     /// Validate only declaration shape. The native host must verify the
     /// protected enrollment, current owner binding and trusted library.
     fn validate_shape(&self, config: &Config, alias: &str) -> Result<()> {
@@ -20485,6 +20521,8 @@ impl TelegramAccountConfig {
             self.stream_mode != StreamMode::MultiMessage,
             "Telegram account stream mode must be off or partial"
         );
+        self.trusted_dm_ids()?;
+        config.telegram_account_trusted_dm_ids(alias)?;
         if !self.enabled {
             return Ok(());
         }
@@ -20568,6 +20606,35 @@ impl Config {
                 |entry, identity| entry == identity,
             )
         }))
+    }
+
+    /// Resolve additional private text IDs, separate from the protected owner.
+    /// Denies take precedence; unsupported deny identities fail closed.
+    pub fn telegram_account_trusted_dm_ids(&self, alias: &str) -> Result<Vec<u64>> {
+        let Some(profile) = self.channels.telegram_account.get(alias) else {
+            return Ok(Vec::new());
+        };
+        let mut ids = profile.trusted_dm_ids()?;
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        let peers = self.channel_external_peers("telegram_account", alias);
+        anyhow::ensure!(
+            peers
+                .iter()
+                .filter_map(|entry| peer_deny_identity(entry))
+                .all(|entry| {
+                    peer_is_wildcard(entry)
+                        || exact_account_dm_user_id(entry.trim().trim_start_matches('@')).is_some()
+                }),
+            "Telegram Account trusted DM denies require numeric IDs or wildcard"
+        );
+        ids.retain(|id| {
+            !peer_policy_denies(&peers, &[&id.to_string()], |entry, identity| {
+                entry == identity
+            })
+        });
+        Ok(ids)
     }
 
     fn telegram_account_owner(&self, alias: &str) -> Result<&str> {
@@ -20882,7 +20949,7 @@ impl TelegramConfig {
         for (index, entry) in self.trusted_dm_users.iter().enumerate() {
             let path = format!("channels.telegram.{alias}.trusted_dm_users[{index}]");
             let trimmed = entry.trim();
-            let valid = trimmed == "*" || trimmed.parse::<i64>().is_ok_and(|user_id| user_id > 0);
+            let valid = trimmed == "*" || trusted_dm_user_id(trimmed).is_some();
             if !valid {
                 validation_bail!(
                     InvalidFormat,
@@ -47260,6 +47327,7 @@ access_token = "tok"
                     "gpt_live.personal",
                 )),
                 stream_mode: StreamMode::Off,
+                trusted_dm_users: Vec::new(),
                 excluded_tools: Vec::new(),
                 web_vault: Some("encrypted_file".into()),
             },

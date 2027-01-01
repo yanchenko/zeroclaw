@@ -4,7 +4,7 @@ use super::{
     id,
     identity::{
         ChatMeta, UserMeta, VoicePrivacyMeta,
-        updates::{IdentityEvent, authorization_kind, classify},
+        updates::{IdentityEvent, authorization_kind, classify, trusted_peer_restriction},
     },
     selective::{ProjectedInbound, capture_projected_message},
     send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
@@ -14,7 +14,7 @@ use super::{
 use anyhow::{Result, ensure};
 use serde_json::value::RawValue;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     future::Future,
     sync::Arc,
     time::{Duration, Instant},
@@ -41,8 +41,8 @@ use tokio::{
 use zeroclaw_channels::telegram_account::{
     AccountDraftAction, AccountEnrollment, ClaimedDeferredMedia, DeferredMediaDescriptor,
     DeferredMediaOffer, IdentityTicket, NativeIdentityEpoch, NativeReactionOffer,
-    OutboundMediaKind, OutboundText, SelectiveMediaReceipt, SelectiveTextReceipt,
-    SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
+    NativeTrustedPeerTicket, OutboundMediaKind, OutboundText, SelectiveMediaReceipt,
+    SelectiveTextReceipt, SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 
 #[cfg(feature = "native-calls")]
@@ -319,7 +319,7 @@ struct NativeSend {
     epoch: NativeIdentityEpoch,
 }
 impl NativeSend {
-    fn reply(&mut self, reply: ProjectedReply<'_>, retired: &BTreeSet<i64>) {
+    fn reply(&mut self, reply: ProjectedReply<'_>, retired: &BTreeSet<(i64, i64)>) {
         if let Some(phase) = self.mutation.take() {
             self.mutation = match phase {
                 DraftMutationPhase::Properties(pending) if reply.matches(&pending) => {
@@ -371,7 +371,7 @@ impl NativeSend {
             return;
         }
         match reply.project::<_, MessageMeta>(&pending) {
-            Ok(meta) if !retired.contains(&meta.id.get()) => {
+            Ok(meta) if !retired.contains(&(meta.chat_id.get(), meta.id.get())) => {
                 if self.submission.bind_local_meta(meta).is_err() {
                     self.submission.unknown();
                 }
@@ -382,12 +382,12 @@ impl NativeSend {
     fn update(
         &mut self,
         update: &tdlib_native::native::ProjectedUpdate<'_>,
-        retired: &BTreeSet<i64>,
+        retired: &BTreeSet<(i64, i64)>,
     ) -> std::result::Result<(), Error> {
         match update.kind() {
             "updateMessageSendSucceeded" | "updateMessageSendFailed" => {
                 let meta = update.project::<TerminalMeta>()?;
-                if !retired.contains(&meta.old_message_id.get()) {
+                if !retired.contains(&(meta.message.chat_id.get(), meta.old_message_id.get())) {
                     self.submission.observe_terminal_meta(meta);
                 }
             }
@@ -404,7 +404,9 @@ impl NativeSend {
                         Some(DraftMutationPhase::Delete(_)) | None => {}
                     }
                 }
-                meta.message_ids.retain(|id| !retired.contains(&id.get()));
+                let chat_id = meta.chat_id.get();
+                meta.message_ids
+                    .retain(|id| !retired.contains(&(chat_id, id.get())));
                 self.submission.observe_delete_meta(meta);
             }
             _ => {}
@@ -647,7 +649,29 @@ impl NativeMedia {
         }
     }
 }
+enum TrustedPeerRequest {
+    User(Pending<User>),
+    Chat(Pending<Chat>),
+}
+
+struct TrustedPeerRead {
+    ticket: NativeTrustedPeerTicket,
+    request: TrustedPeerRequest,
+    deadline: Instant,
+}
+
+impl TrustedPeerRead {
+    fn retire(self, native: &mut Native) {
+        match self.request {
+            TrustedPeerRequest::User(pending) => native.retire(pending),
+            TrustedPeerRequest::Chat(pending) => native.retire(pending),
+        }
+    }
+}
+
 enum Decision {
+    TrustedPeerRead(bool),
+    TrustedPeerRetired(u64),
     Noop,
     Closed,
     Revoke,
@@ -705,6 +729,9 @@ pub(super) struct NativeOwner {
     runtime: Handle,
     verification: Option<Verification>,
     verified: Option<NativeIdentityEpoch>,
+    trusted_peer_queue: VecDeque<NativeTrustedPeerTicket>,
+    trusted_peer_read: Option<TrustedPeerRead>,
+    known_trusted_peers: BTreeSet<u64>,
     voice_permission: Option<bool>,
     voice_restriction: Option<bool>,
     voice_privacy_query: Option<(Pending<UserFullInfo>, Instant)>,
@@ -715,7 +742,7 @@ pub(super) struct NativeOwner {
     reaction: Option<NativeReaction>,
     unresolved_upload: Option<tempfile::TempDir>,
     next_sending_id: i32,
-    retired_temp: BTreeSet<i64>,
+    retired_temp: BTreeSet<(i64, i64)>,
     voice: Option<VoiceTransport>,
     #[cfg(feature = "native-calls")]
     live_outcomes: Option<LiveOutcomeLane>,
@@ -775,6 +802,9 @@ impl NativeOwner {
             runtime,
             verification: None,
             verified: None,
+            trusted_peer_queue: VecDeque::new(),
+            trusted_peer_read: None,
+            known_trusted_peers: BTreeSet::new(),
             voice_permission: None,
             voice_restriction: None,
             voice_privacy_query: None,
@@ -878,6 +908,17 @@ impl NativeOwner {
                         ),
                 )?,
             );
+            if let Some(epoch) = self.verified
+                && let Ok(tickets) = self
+                    .runtime
+                    .block_on(self.channel.begin_native_trusted_peer_verification(epoch))
+            {
+                self.known_trusted_peers = tickets
+                    .iter()
+                    .map(NativeTrustedPeerTicket::user_id)
+                    .collect();
+                self.trusted_peer_queue = tickets.into();
+            }
             self.voice_permission = batch.voice_permission;
             // Optional evidence is never a basic text startup dependency.
             if self.channel.tracks_voice_note_permission()
@@ -890,6 +931,110 @@ impl NativeOwner {
                 )
             {
                 self.voice_privacy_query = Some((pending, deadline));
+            }
+        }
+        Ok(())
+    }
+
+    fn retire_trusted_peer(&mut self, user_id: u64) {
+        self.known_trusted_peers.remove(&user_id);
+        self.trusted_peer_queue
+            .retain(|ticket| ticket.user_id() != user_id);
+        if self
+            .trusted_peer_read
+            .as_ref()
+            .is_some_and(|read| read.ticket.user_id() == user_id)
+            && let Some(read) = self.trusted_peer_read.take()
+        {
+            read.retire(&mut self.native);
+        }
+        if let Some(epoch) = self.verified {
+            // If actor retirement cannot be serialized, fail closed for the
+            // native host rather than risk retaining a stale extra proof.
+            if self
+                .runtime
+                .block_on(self.channel.retire_native_trusted_peer(epoch, user_id))
+                .is_err()
+            {
+                self.channel.seal_native_transport();
+            }
+        }
+    }
+
+    fn progress_trusted_peer_reads(&mut self) -> Result<()> {
+        if let Some(read) = &self.trusted_peer_read
+            && (Instant::now() >= read.deadline || !read.ticket.current())
+        {
+            self.retire_trusted_peer(read.ticket.user_id());
+        }
+        if self.trusted_peer_read.is_some()
+            || self.voice.as_ref().is_some_and(VoiceTransport::occupied)
+        {
+            return Ok(());
+        }
+        if let Some(ticket) = self.trusted_peer_queue.pop_front() {
+            let user_id = ticket.user_id();
+            if ticket.current()
+                && let Ok(pending) = self.native.send(
+                    self.client,
+                    &GetUser {
+                        user_id: id(user_id)?,
+                    },
+                )
+            {
+                self.trusted_peer_read = Some(TrustedPeerRead {
+                    ticket,
+                    request: TrustedPeerRequest::User(pending),
+                    deadline: Instant::now() + IDENTITY_TIMEOUT,
+                });
+            } else {
+                self.retire_trusted_peer(user_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_trusted_peer_read(&mut self, valid: bool) -> Result<()> {
+        let Some(read) = self.trusted_peer_read.take() else {
+            return Ok(());
+        };
+        let user_id = read.ticket.user_id();
+        if !valid || !read.ticket.current() || Instant::now() >= read.deadline {
+            read.retire(&mut self.native);
+            self.retire_trusted_peer(user_id);
+            return Ok(());
+        }
+        match read.request {
+            TrustedPeerRequest::User(_) => {
+                match self.native.send(
+                    self.client,
+                    &CreatePrivateChat {
+                        user_id: id(user_id)?,
+                        force: false,
+                    },
+                ) {
+                    Ok(pending) => {
+                        self.trusted_peer_read = Some(TrustedPeerRead {
+                            ticket: read.ticket,
+                            request: TrustedPeerRequest::Chat(pending),
+                            deadline: read.deadline,
+                        })
+                    }
+                    Err(_) => self.retire_trusted_peer(user_id),
+                }
+            }
+            TrustedPeerRequest::Chat(_) => {
+                if self
+                    .runtime
+                    .block_on(self.channel.verify_native_trusted_peer(
+                        read.ticket,
+                        user_id,
+                        user_id,
+                    ))
+                    .is_err()
+                {
+                    self.retire_trusted_peer(user_id);
+                }
             }
         }
         Ok(())
@@ -1003,6 +1148,11 @@ impl NativeOwner {
         }
         if let Some(batch) = self.verification.take() {
             batch.retire(&mut self.native);
+        }
+        self.trusted_peer_queue.clear();
+        self.known_trusted_peers.clear();
+        if let Some(read) = self.trusted_peer_read.take() {
+            read.retire(&mut self.native);
         }
         self.retire_send_on_shutdown();
         self.finish_reaction(false);
@@ -1490,6 +1640,7 @@ impl NativeOwner {
         {
             self.native.retire(pending);
         }
+        self.progress_trusted_peer_reads()?;
         // Capture before every native poll, never after seeing a buffered text.
         // Even with no grant, keep receiving identity/authorization metadata.
         // Select the interlocutor, not the message format. Once the exact
@@ -1538,6 +1689,8 @@ impl NativeOwner {
             .map_or(RECEIVE_TIMEOUT_MS, VoiceTransport::poll_interval_ms);
         let voice = &mut self.voice;
         let verification = &mut self.verification;
+        let trusted_peer_read = &self.trusted_peer_read;
+        let known_trusted_peers = &self.known_trusted_peers;
         let active_send = &mut self.send;
         let reaction = &mut self.reaction;
         let active_media = &mut self.media;
@@ -1570,6 +1723,12 @@ impl NativeOwner {
                                 None => Decision::Noop,
                             },
                         );
+                    }
+                    if !known_trusted_peers.is_empty()
+                        && let Some(user_id) =
+                            trusted_peer_restriction(&update, known_trusted_peers)?
+                    {
+                        return Ok(Decision::TrustedPeerRetired(user_id));
                     }
                     match classify(&update, enrolled)? {
                         // AuthenticatedNative already consumed exact Ready. A
@@ -1720,6 +1879,29 @@ impl NativeOwner {
                             };
                         return Ok(Decision::VoicePrivacy(restriction));
                     }
+                    if let Some(read) = trusted_peer_read {
+                        let user_id = read.ticket.user_id();
+                        let valid = match &read.request {
+                            TrustedPeerRequest::User(pending) if reply.matches(pending) => Some(
+                                read.ticket.current()
+                                    && reply.kind() == "user"
+                                    && reply
+                                        .project::<_, UserMeta>(pending)
+                                        .is_ok_and(|meta| meta.check(user_id).is_ok()),
+                            ),
+                            TrustedPeerRequest::Chat(pending) if reply.matches(pending) => Some(
+                                read.ticket.current()
+                                    && reply.kind() == "chat"
+                                    && reply.project::<_, ChatMeta>(pending).is_ok_and(|meta| {
+                                        meta.check_private(user_id, user_id).is_ok()
+                                    }),
+                            ),
+                            _ => None,
+                        };
+                        if let Some(valid) = valid {
+                            return Ok(Decision::TrustedPeerRead(valid));
+                        }
+                    }
                     if let Some(reaction) = reaction.as_mut().filter(|r| r.matches(&reply)) {
                         reaction.reply(reply, enrolled);
                     } else if let Some(SendPhase::Native(send)) = active_send.as_mut() {
@@ -1739,6 +1921,8 @@ impl NativeOwner {
             AfterReceive::Event(decision) => decision,
         };
         match decision {
+            Decision::TrustedPeerRead(valid) => self.finish_trusted_peer_read(valid)?,
+            Decision::TrustedPeerRetired(user_id) => self.retire_trusted_peer(user_id),
             Decision::Closed => {
                 self.closed = true;
                 self.lose_authority()?;

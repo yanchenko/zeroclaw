@@ -161,7 +161,7 @@ impl PreparedSend {
         sending_id: i32,
     ) -> Result<Self> {
         ensure!(
-            claim.chat_id() == owner.owner_chat_id
+            (claim.chat_id() == owner.owner_chat_id || claim.is_trusted_private_text())
                 && sending_id > 0
                 && claim.text().len() <= MAX_ACCOUNT_TEXT_BYTES
                 && (!claim.text().trim().is_empty()
@@ -450,8 +450,8 @@ impl PreparedSend {
             self.request.take()
         }
     }
-    pub(super) fn temp_id(&self) -> Option<i64> {
-        self.temp_id
+    pub(super) fn temp_id(&self) -> Option<(i64, i64)> {
+        self.temp_id.map(|id| (self.chat_id.get(), id))
     }
     pub(super) fn cancelled_or_expired(&self) -> bool {
         self.claim.cancelled_or_expired()
@@ -830,6 +830,321 @@ mod tests {
         );
         waiter.await.unwrap();
         actor.channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn verified_private_peer_uses_distinct_receipt_history_and_native_target() {
+        use crate::{
+            identity::{ChatMeta, UserMeta},
+            selective::{capture_fixture, raw_fixture},
+            test_support::now,
+        };
+        use zeroclaw_config::schema::{Config, TelegramAccountConfig};
+        let mut config = Config::default();
+        config.agents.insert("agent".into(), Default::default());
+        config.channels.telegram_account.insert(
+            "private".into(),
+            TelegramAccountConfig {
+                trusted_dm_users: vec!["43".into(), "44".into()],
+                ..Default::default()
+            },
+        );
+        let mut actor = Actor::open_with_voice_config(&config).await;
+        let tickets = actor
+            .channel
+            .begin_native_trusted_peer_verification(actor.epoch)
+            .await
+            .unwrap();
+        let mut tickets = tickets.into_iter();
+        let ticket = tickets.next().unwrap();
+        assert_eq!(ticket.user_id(), 43);
+        // The synthetic native transport supplies the same restrictive metadata
+        // checked by the production correlated reply path.
+        let user = serde_json::from_value::<UserMeta>(serde_json::json!({
+            "@type":"user","id":43,"type":{"@type":"userTypeRegular"},
+            "have_access":true,"is_support":false,"paid_message_star_count":0
+        }))
+        .unwrap();
+        let chat = serde_json::from_value::<ChatMeta>(serde_json::json!({
+            "@type":"chat","id":43,"type":{"@type":"chatTypePrivate","user_id":43},
+            "has_protected_content":false,"message_auto_delete_time":0,
+            "permissions":{"@type":"chatPermissions","can_send_basic_messages":true}
+        }))
+        .unwrap();
+        user.check(ticket.user_id()).unwrap();
+        chat.check_private(ticket.user_id(), ticket.user_id())
+            .unwrap();
+        actor
+            .channel
+            .verify_native_trusted_peer(ticket, 43, 43)
+            .await
+            .unwrap();
+        // Merely configured, never verified, remains unauthorized.
+        let second_ticket = tickets.next().unwrap();
+        assert_eq!(second_ticket.user_id(), 44);
+        assert!(tickets.next().is_none());
+        let floor = now();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while now() <= floor {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let channel = actor.channel.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let listener_channel = channel.clone();
+        let listener = ::zeroclaw_spawn::spawn!(async move { listener_channel.listen(tx).await });
+        let epoch = actor.epoch;
+        let (owner, trusted) = std::thread::spawn({
+            let channel = channel.clone();
+            move || {
+                let wire = |chat: u64, sender: u64| {
+                    let mut raw = raw_fixture(now());
+                    raw["message"]["chat_id"] = chat.into();
+                    raw["message"]["sender_id"]["user_id"] = sender.into();
+                    raw
+                };
+                assert!(capture_fixture(&channel, epoch, wire(44, 44)).is_err());
+                assert!(capture_fixture(&channel, epoch, wire(43, 42)).is_err());
+                (
+                    capture_fixture(&channel, epoch, wire(42, 42)).unwrap(),
+                    capture_fixture(&channel, epoch, wire(43, 43)).unwrap(),
+                )
+            }
+        })
+        .join()
+        .unwrap();
+        // Both chats use the same native message ID; durable receipt keys must differ.
+        assert_eq!(owner.1.message_id, trusted.1.message_id);
+        channel
+            .submit_selective_text(owner.0, owner.1)
+            .await
+            .unwrap();
+        channel
+            .submit_selective_text(trusted.0, trusted.1)
+            .await
+            .unwrap();
+        let owner = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let trusted = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.reply_target, "42");
+        assert_eq!(trusted.reply_target, "43");
+        assert_eq!(trusted.sender, "43");
+        let history = zeroclaw_channels::orchestrator::conversation_history_key;
+        assert_ne!(history(&owner), history(&trusted));
+        for (message, key) in [
+            (&owner, "history".to_owned()),
+            (&trusted, history(&trusted)),
+        ] {
+            assert!(channel.admit_inbound(message).await.unwrap());
+            let projection = zeroclaw_api::channel::ChannelMessage {
+                content: String::new(),
+                platform_sender_id: None,
+                ..message.clone()
+            };
+            channel
+                .inbound_runtime_bound(&projection, "agent", &key)
+                .await
+                .unwrap();
+        }
+        let mut wrong = ChannelSend::reply_to(&trusted, "wrong destination");
+        wrong.recipient = "42".into();
+        assert!(channel.send_final(&wrong).await.is_err());
+        assert!(actor.outbound.try_recv().is_err());
+
+        for (message, target, sending_id) in [(&owner, 42, 1), (&trusted, 43, 2)] {
+            let response = ChannelSend::reply_to(message, "bound reply");
+            let (result, ()) = tokio::join!(channel.send_final(&response), async {
+                let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut submission = crate::native_owner::prepare_send(
+                    channel.clone(),
+                    ENROLLMENT,
+                    epoch,
+                    offer,
+                    sending_id,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+                assert_eq!(wire["chat_id"], target);
+                submission.begin_native_handoff().unwrap();
+                let mut local = local(sending_id);
+                local.chat_id = Int53::new(target).unwrap();
+                submission.bind_local_meta(local).unwrap();
+                let mut terminal = success(456);
+                terminal.message.chat_id = Int53::new(target).unwrap();
+                submission.observe_terminal_meta(terminal);
+                assert_eq!(
+                    submission.complete_native(&channel, epoch).await.unwrap(),
+                    SubmissionOutcome::Delivered
+                );
+            });
+            result.unwrap();
+        }
+
+        // Verify the second configured peer with restrictive typed native metadata.
+        let user = serde_json::from_value::<UserMeta>(serde_json::json!({
+            "@type":"user","id":44,"type":{"@type":"userTypeRegular"},
+            "have_access":true,"is_support":false,"paid_message_star_count":0
+        }))
+        .unwrap();
+        let chat = serde_json::from_value::<ChatMeta>(serde_json::json!({
+            "@type":"chat","id":44,"type":{"@type":"chatTypePrivate","user_id":44},
+            "has_protected_content":false,"message_auto_delete_time":0,
+            "permissions":{"@type":"chatPermissions","can_send_basic_messages":true}
+        }))
+        .unwrap();
+        user.check(second_ticket.user_id()).unwrap();
+        chat.check_private(second_ticket.user_id(), second_ticket.user_id())
+            .unwrap();
+        channel
+            .verify_native_trusted_peer(second_ticket, 44, 44)
+            .await
+            .unwrap();
+        let floor = now();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while now() <= floor {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (receipt, update) = std::thread::spawn({
+            let channel = channel.clone();
+            move || {
+                let mut raw = raw_fixture(now());
+                raw["message"]["chat_id"] = 44.into();
+                raw["message"]["sender_id"]["user_id"] = 44.into();
+                capture_fixture(&channel, epoch, raw).unwrap()
+            }
+        })
+        .join()
+        .unwrap();
+        channel
+            .submit_selective_text(receipt, update)
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(channel.admit_inbound(&second).await.unwrap());
+        let second_projection = zeroclaw_api::channel::ChannelMessage {
+            content: String::new(),
+            platform_sender_id: None,
+            ..second.clone()
+        };
+        channel
+            .inbound_runtime_bound(&second_projection, "agent", &history(&second))
+            .await
+            .unwrap();
+        let lifetime = channel
+            .inbound_text_lifetime(&second_projection)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!lifetime.is_cancelled());
+        channel.retire_native_trusted_peer(epoch, 44).await.unwrap();
+        assert!(lifetime.is_cancelled());
+        assert_eq!(
+            channel.inbound_media_status(&second_projection).await,
+            zeroclaw_api::channel::DeferredMediaStatus::Blocked
+        );
+
+        // New input creates a real pending/active receipt. Remove and re-add
+        // the list before the prepared physical handoff; the old proof stays stale.
+        let (receipt, update) = std::thread::spawn({
+            let channel = channel.clone();
+            move || {
+                let mut raw = raw_fixture(now());
+                raw["message"]["id"] = 8.into();
+                raw["message"]["chat_id"] = 43.into();
+                raw["message"]["sender_id"]["user_id"] = 43.into();
+                capture_fixture(&channel, epoch, raw).unwrap()
+            }
+        })
+        .join()
+        .unwrap();
+        channel
+            .submit_selective_text(receipt, update)
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(channel.admit_inbound(&msg).await.unwrap());
+        let projection = zeroclaw_api::channel::ChannelMessage {
+            content: String::new(),
+            platform_sender_id: None,
+            ..msg.clone()
+        };
+        channel
+            .inbound_runtime_bound(&projection, "agent", &history(&msg))
+            .await
+            .unwrap();
+        assert_eq!(
+            channel.inbound_media_status(&projection).await,
+            zeroclaw_api::channel::DeferredMediaStatus::None
+        );
+        let receipt_lifetime = channel
+            .inbound_text_lifetime(&projection)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!receipt_lifetime.is_cancelled());
+        let response = ChannelSend::reply_to(&msg, "stale reply");
+        let (result, ()) = tokio::join!(channel.send_final(&response), async {
+            let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut submission =
+                crate::native_owner::prepare_send(channel.clone(), ENROLLMENT, epoch, offer, 3)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(submission.take_request().is_some());
+            let live = actor.live_tts.as_ref().unwrap();
+            let original = live.handle().snapshot();
+            let mut removed = original.clone();
+            removed
+                .channels
+                .telegram_account
+                .get_mut("private")
+                .unwrap()
+                .trusted_dm_users
+                .clear();
+            live.publish(live.next_revision().unwrap(), removed)
+                .unwrap();
+            live.publish(live.next_revision().unwrap(), original)
+                .unwrap();
+            assert_eq!(
+                channel.inbound_media_status(&projection).await,
+                zeroclaw_api::channel::DeferredMediaStatus::Blocked
+            );
+            assert!(channel.inbound_text_lifetime(&projection).await.is_err());
+            assert!(submission.begin_native_handoff().is_err());
+            assert_ne!(
+                submission.complete_native(&channel, epoch).await.unwrap(),
+                SubmissionOutcome::Delivered
+            );
+        });
+        assert!(result.is_err());
+        assert!(!channel.native_transport_is_sealed());
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
     }
 
     #[derive(Clone, Copy)]
