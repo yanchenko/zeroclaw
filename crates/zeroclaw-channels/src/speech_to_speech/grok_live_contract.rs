@@ -188,7 +188,8 @@ impl GrokContract {
         self.received_events += 1;
         let caller_observation = matches!(
             kind,
-            "input_audio_buffer.committed" | "conversation.item.input_audio_transcription.completed"
+            "input_audio_buffer.committed"
+                | "conversation.item.input_audio_transcription.completed"
         );
         if caller_observation {
             self.ready()?;
