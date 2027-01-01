@@ -747,6 +747,17 @@ jobs:
           if [[ "$LANE" == fast ]] && jq -e '.packages | index("zeroclaw-desktop") != null' <<<"$PLAN" >/dev/null; then
             sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
           fi
+          # Component e2e targets build their source fixtures for WASI. Install
+          # only when a selected plugin integration actually builds that target.
+          if [[ "$LANE" == fast ]]; then
+            while read -r target; do
+              [[ "$target" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || exit 2
+              if grep -Fq '"wasm32-wasip2"' "crates/zeroclaw-plugins/tests/$target.rs"; then
+                rustup target add wasm32-wasip2 --toolchain 1.100.1
+                break
+              fi
+            done < <(jq -r '.tests[] | select(.[0] == "zeroclaw-plugins" and .[1] == "crate-test") | .[2]' <<<"$PLAN")
+          fi
           # The opt-in native-calls crate links a deterministic ABI test fixture,
           # not a Telegram implementation or a deployable native library.
           if [[ "$LANE" == fast ]] && jq -e '.profiles | index("native-calls") != null' <<<"$PLAN" >/dev/null; then
@@ -850,6 +861,10 @@ jobs:
               if has_profile typing-wechat; then add_feature channel-wechat; fi
               if has_profile typing-mattermost; then add_feature channel-mattermost; fi
               if has_profile whatsapp-poll; then add_feature whatsapp-web; fi
+            elif [[ "$pkg" == zeroclaw-plugins ]]; then
+              # Host modules and component e2e tests are feature-gated.
+              # Match upstream's executable Cranelift plugin test lane.
+              add_feature plugins-wasm-cranelift
             elif [[ "$pkg" == zeroclaw-memory ]] && has_profile postgres; then add_feature memory-postgres
             elif [[ "$pkg" == zeroclaw-telegram-account-native ]]; then
               add_feature native-projection
