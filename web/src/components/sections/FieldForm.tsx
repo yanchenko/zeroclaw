@@ -311,6 +311,9 @@ function setupRequirement(
     if (leaf === "uri") return { label: t("fieldform.badge_endpoint_option"), tone: "choice" };
     return { label: t("fieldform.badge_optional"), tone: "optional" };
   }
+  if (/^channels\.telegram_account\.[^.]+\.native_library$/.test(entry.path)) {
+    return { label: t("fieldform.badge_optional"), tone: "optional" };
+  }
   const topLevelAgentField =
     entry.path.match(/^agents\.[^.]+\.([^.]+)$/)?.[1] ?? null;
   if (topLevelAgentField) {
@@ -2452,6 +2455,7 @@ function FieldRow({
             id={entry.path}
             type="text"
             value={value}
+            placeholder={entry.effective_default}
             onChange={(e) => onChange(e.target.value)}
             className="input-electric w-full px-3 py-2 text-sm"
           />

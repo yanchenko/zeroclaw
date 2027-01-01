@@ -197,6 +197,10 @@ pub struct ListEntry {
     pub type_hint: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<serde_json::Value>,
+    /// Server-derived effective value for an unset field. Display only; must
+    /// not be sent back as a configured value unless explicitly entered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_default: Option<String>,
     pub populated: bool,
     pub is_secret: bool,
     /// Whether this field was populated by a `ZEROCLAW_*` env-var override
@@ -2283,7 +2287,7 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
     // sqlite, etc. Keeps the form scoped to relevant inputs only.
     let excluded = field_visibility::excluded_paths(&config, prefix.unwrap_or(""));
 
-    let entries: Vec<ListEntry> = config
+    let mut entries: Vec<ListEntry> = config
         .prop_fields()
         .into_iter()
         .filter(|info| match prefix {
@@ -2308,6 +2312,7 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
                 kind: prop_kind_wire(info.kind),
                 type_hint: info.type_hint,
                 value,
+                effective_default: None,
                 populated,
                 is_secret: is_sensitive,
                 is_env_overridden,
@@ -2318,6 +2323,29 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
             }
         })
         .collect();
+
+    // Show the existing server-local default for an unenrolled account; do
+    // not save it or bypass the enrollment path/digest verification.
+    for entry in &mut entries {
+        if let Some(alias) = entry
+            .path
+            .strip_prefix("channels.telegram_account.")
+            .and_then(|path| path.strip_suffix(".native_library"))
+            && config
+                .channels
+                .telegram_account
+                .get(alias)
+                .is_some_and(|profile| profile.native_library.is_empty())
+        {
+            let path = config.telegram_account_native_library_path(alias);
+            if path.is_absolute()
+                && let Ok(path) = path.canonicalize()
+                && path.is_file()
+            {
+                entry.effective_default = Some(path.to_string_lossy().into_owned());
+            }
+        }
+    }
 
     let drifted = compute_drift(&config).await;
     axum::Json(ListResponse { entries, drifted }).into_response()
@@ -9074,6 +9102,7 @@ mod tests {
             kind: "string",
             type_hint: "Option<String>",
             value: None,
+            effective_default: None,
             populated: true,
             is_secret: true,
             is_env_overridden: false,
