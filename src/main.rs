@@ -11118,10 +11118,17 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     #[cfg(feature = "agent-runtime")]
     {
         zeroclaw_runtime::announcement::register_delivery_fn(Box::new(
-            |config, channel, target, thread_id, unfurl, output, addressing| {
+            |config, channel, target, thread_id, unfurl, output, addressing, agent_alias| {
                 Box::pin(async move {
-                    zeroclaw_channels::orchestrator::deliver_announcement_addressed(
-                        &config, &channel, &target, thread_id, unfurl, &output, addressing,
+                    zeroclaw_channels::orchestrator::deliver_announcement_addressed_for_agent(
+                        &config,
+                        &channel,
+                        &target,
+                        thread_id,
+                        unfurl,
+                        &output,
+                        addressing,
+                        agent_alias.as_deref(),
                     )
                     .await
                 })

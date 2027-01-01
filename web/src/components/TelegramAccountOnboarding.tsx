@@ -42,6 +42,7 @@ interface Status {
   summary?: { enabled: boolean; available: boolean; provider_ref: string; model: string; confirmation: string | null } | null;
   chat_consent_after_binding: boolean;
   verified_identity: string | null;
+  proactive_text_allowed: boolean;
 }
 const phases = new Set(['idle', 'needs_setup', 'connecting', 'login', 'qr', 'confirm_owner',
   'starting', 'verifying', 'connected', 'needs_consent', 'needs_reverification', 'restart_required', 'peer_unavailable', 'unavailable']);
@@ -175,6 +176,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
   const [loginMethod, setLoginMethod] = useState<'qr' | 'phone'>('qr');
   const [promptValue, setPromptValue] = useState('');
   const [allowChat, setAllowChat] = useState(false);
+  const [allowProactive, setAllowProactive] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<'failed' | 'native_library_missing' | null>(null);
   const [authVersion, setAuthVersion] = useState(0);
@@ -201,7 +203,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
 
   const clearInputs = useCallback(() => {
     setPreview(null); setApiId(''); setApiHash('');
-    setPromptValue(''); setTrust(false); setAllowChat(false); setIdentity(''); setLoginMethod('qr');
+    setPromptValue(''); setTrust(false); setAllowChat(false); setAllowProactive(false); setIdentity(''); setLoginMethod('qr');
     clearTranscript();
   }, [clearTranscript]);
   const invalidate = useCallback(() => {
@@ -234,7 +236,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
       if (next.phase === 'unavailable' || otherAlias) {
         statusSnapshot.current = null;
         clearInputs();
-        setStatus({phase:'unavailable',alias:null,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,chat_consent_after_binding:false,verified_identity:null});
+        setStatus({phase:'unavailable',alias:null,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,proactive_text_allowed:false,chat_consent_after_binding:false,verified_identity:null});
       } else {
         if (transcriptScopeRef.current !== null && transcriptScopeRef.current !== transcriptScope(next)) clearTranscript();
         statusSnapshot.current = next;
@@ -254,7 +256,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
         setFresh(false);
         clearInputs();
         setStatus(currentStatus => currentStatus ? {
-          phase:'unavailable',alias:null,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,chat_consent_after_binding:false,verified_identity:null,
+          phase:'unavailable',alias:null,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,proactive_text_allowed:false,chat_consent_after_binding:false,verified_identity:null,
         } : null);
         setError('failed');
       }
@@ -318,7 +320,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
     return () => { alive = false; };
   }, [available, authVersion]);
   useEffect(() => { setPromptValue(''); }, [status?.setup_id, status?.prompt_id]);
-  useEffect(() => { setAllowChat(false); }, [status?.setup_id, status?.candidate?.alias, status?.candidate?.agent,
+  useEffect(() => { setAllowChat(false); setAllowProactive(false); }, [status?.setup_id, status?.candidate?.alias, status?.candidate?.agent,
     status?.candidate?.self_id, status?.candidate?.owner_id, status?.candidate?.owner_chat_id]);
 
   const action = async <T,>(work: () => Promise<T>, applied?: (value: T) => void, afterRefresh?: (value: T) => void) => {
@@ -559,13 +561,16 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
             <p>{t('telegram_account.chat_id')}: {candidate.owner_chat_id}</p>
             <p>{t('telegram_account.agent')}: {candidate.agent}</p>
           </div>
-          {!status.chat_consent_after_binding && <label className="flex gap-2 text-sm"><input type="checkbox" checked={allowChat} onChange={e => setAllowChat(e.target.checked)} />{t('telegram_account.remember_chat')}</label>}
-          <Button disabled={busy} onClick={() => void action(() => post('/confirm', { setup_id: status.setup_id, allow_chat: !status.chat_consent_after_binding && allowChat }), () => onBound?.())}>{t('telegram_account.finish')}</Button>
+          {!status.chat_consent_after_binding && <>
+            <label className="flex gap-2 text-sm"><input type="checkbox" checked={allowChat} onChange={e => { setAllowChat(e.target.checked); if (!e.target.checked) setAllowProactive(false); }} />{t('telegram_account.remember_chat')}</label>
+            <label className="flex gap-2 text-sm"><input type="checkbox" checked={allowChat && allowProactive} disabled={!allowChat || busy} onChange={e => setAllowProactive(e.target.checked)} />{t('telegram_account.remember_proactive_text')}</label>
+          </>}
+          <Button disabled={busy} onClick={() => void action(() => post('/confirm', { setup_id: status.setup_id, allow_chat: !status.chat_consent_after_binding && allowChat, proactive_text_allowed: !status.chat_consent_after_binding && allowChat && allowProactive }), () => onBound?.())}>{t('telegram_account.finish')}</Button>
         </div>
       )}
       {fresh && status.setup_id && ['connecting', 'login', 'qr', 'confirm_owner'].includes(phase) && (
         <Button variant="ghost" disabled={busy} onClick={() => {
-          setPromptValue(''); setAllowChat(false);
+          setPromptValue(''); setAllowChat(false); setAllowProactive(false);
           void action(() => post('/cancel', { setup_id: status.setup_id }));
         }}>{t('common.cancel')}</Button>
       )}
@@ -587,8 +592,9 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
               variant={status.chat_allowed ? 'ghost' : 'primary'}
               aria-label={t(status.chat_allowed ? 'telegram_account.chat.disable' : 'telegram_account.chat.enable')}
               disabled={busy}
-              onClick={() => void action(() => post('/consent', { allow_chat: !status.chat_allowed }))}
+              onClick={() => void action(() => post('/consent', { allow_chat: !status.chat_allowed, proactive_text_allowed: false }))}
             >{t(status.chat_allowed ? 'entity_toggle.disable' : 'entity_toggle.enable')}</Button>
+            <label className="flex gap-2 text-sm"><input aria-label="Allow proactive text" type="checkbox" checked={status.chat_allowed && status.proactive_text_allowed === true} disabled={busy || !status.chat_allowed} onChange={e => { const value = e.target.checked; void action(() => post('/consent', { allow_chat: true, proactive_text_allowed: value })); }} />{t('telegram_account.remember_proactive_text')}</label>
           </div>
           {voiceStatusKnown ? <div className="space-y-2 border-t border-pc-border pt-3 text-sm">
             <p className="font-medium">{t('telegram_account.voice.title')}</p>

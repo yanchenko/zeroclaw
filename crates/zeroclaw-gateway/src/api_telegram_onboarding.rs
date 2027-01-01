@@ -228,6 +228,8 @@ async fn answer(
 struct Confirmation {
     setup_id: String,
     allow_chat: bool,
+    #[serde(default)]
+    proactive_text_allowed: bool,
 }
 /// Project the validated non-secret enrollment scope. Preserve operator
 /// tool restrictions from the exact existing profile; consent and credentials
@@ -337,7 +339,7 @@ async fn confirm(
     let mut prepared = None;
     let mut denial = None;
     match controller
-        .confirm(&before, &id, &form.setup_id, form.allow_chat, |scope| {
+        .confirm_with_proactive(&before, &id, &form.setup_id, form.allow_chat, form.proactive_text_allowed, |scope| {
             let (config, writes) = confirmed_config(&before, scope)?;
             let authorization = match authorize_config_write(&principal, writes, &guard) {
                 Ok(authorization) => authorization,
@@ -396,6 +398,8 @@ async fn cancel(
 #[serde(deny_unknown_fields)]
 struct Consent {
     allow_chat: bool,
+    #[serde(default)]
+    proactive_text_allowed: bool,
 }
 async fn consent(
     State(state): State<AppState>,
@@ -407,7 +411,12 @@ async fn consent(
 ) -> HttpResult<Response> {
     let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
     controller
-        .set_chat(&guard.current_config(), &id, form.allow_chat)
+        .set_chat_with_proactive(
+            &guard.current_config(),
+            &id,
+            form.allow_chat,
+            form.proactive_text_allowed,
+        )
         .await
         .map_err(unavailable)?;
     Ok(no_store(StatusCode::NO_CONTENT))
@@ -846,6 +855,12 @@ mod tests {
         let confirmation: Confirmation =
             serde_json::from_str(r#"{"setup_id":"fixture","allow_chat":false}"#).unwrap();
         assert!(!confirmation.allow_chat);
+        assert!(!confirmation.proactive_text_allowed);
+        let legacy: Consent = serde_json::from_str(r#"{"allow_chat":true}"#).unwrap();
+        assert!(!legacy.proactive_text_allowed);
+        let explicit: Consent =
+            serde_json::from_str(r#"{"allow_chat":true,"proactive_text_allowed":true}"#).unwrap();
+        assert!(explicit.proactive_text_allowed);
         assert!(
             serde_json::from_str::<Confirmation>(
                 r#"{"setup_id":"fixture","allow_chat":false,"capabilities":{"photos":true}}"#

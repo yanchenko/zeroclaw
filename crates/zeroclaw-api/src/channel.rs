@@ -1414,6 +1414,13 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         delivery == SendDelivery::Text && !message.force_voice
     }
 
+    /// Standalone delivery attributed to an authenticated agent by the caller.
+    /// A protected transport may implement this to compare the supplied agent
+    /// with its current enrollment before offering the ordinary send.
+    async fn send_from_agent(&self, _agent: &str, _message: &SendMessage) -> anyhow::Result<()> {
+        anyhow::bail!("agent-attributed outbound delivery unsupported")
+    }
+
     /// Send the completed assistant response for a turn.
     ///
     /// Most channels use the ordinary send path. Channels with delivery

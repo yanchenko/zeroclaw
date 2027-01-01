@@ -1433,7 +1433,7 @@ mod tests {
     /// orchestrator does, against a declaration taken from the channel name.
     fn install_emulated_delivery() {
         crate::announcement::register_delivery_fn(Box::new(
-            |_config, channel, target, _thread, _unfurl, output, addressing| {
+            |_config, channel, target, _thread, _unfurl, output, addressing, _agent_alias| {
                 Box::pin(async move {
                     addressing.check(channel.starts_with("routes."))?;
                     if channel == FAILING {

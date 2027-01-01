@@ -136,6 +136,8 @@ pub(super) struct VaultRecord {
     pub api_hash: String,
     pub database_key: Vec<u8>,
     pub chat_allowed: bool,
+    #[serde(default)]
+    pub proactive_text_allowed: bool,
     pub grant_nonce: Option<String>,
     #[serde(default)]
     pub voice_grant: Option<VoiceGrant>,
@@ -317,6 +319,7 @@ impl Vault {
         // positive grant. Only the marker-coupled operations below may.
         ensure!(
             !record.chat_allowed
+                && !record.proactive_text_allowed
                 && record.grant_nonce.is_none()
                 && record.voice_grant.is_none()
                 && record.summary_grant.is_none(),
@@ -402,6 +405,7 @@ impl Vault {
         self.read().is_ok_and(|current| {
             current.scope == record.scope
                 && current.chat_allowed
+                && current.proactive_text_allowed == record.proactive_text_allowed
                 && current.grant_nonce.as_deref() == Some(nonce)
         }) && self.marker_matches(CHAT_GRANT_MARKER, nonce)
     }
@@ -445,6 +449,7 @@ impl Vault {
             );
             if !self.remembered(&current) {
                 current.chat_allowed = false;
+                current.proactive_text_allowed = false;
                 current.grant_nonce = None;
             }
             if self.remembered_voice(&current).is_none() {
@@ -457,6 +462,7 @@ impl Vault {
         } else {
             ensure!(
                 !record.chat_allowed
+                    && !record.proactive_text_allowed
                     && record.grant_nonce.is_none()
                     && record.voice_grant.is_none()
                     && record.summary_grant.is_none(),
@@ -469,14 +475,15 @@ impl Vault {
     /// Store the exact protected record, then publish a fresh positive marker.
     /// An interrupted or failed publication cannot create a remembered grant.
     #[cfg(feature = "web-onboarding")]
-    pub fn remember(&self, record: &mut VaultRecord) -> Result<()> {
-        self.remember_with_publish(record, atomic_private_write)
+    pub fn remember(&self, record: &mut VaultRecord, proactive_text_allowed: bool) -> Result<()> {
+        self.remember_with_publish(record, proactive_text_allowed, atomic_private_write)
     }
 
     #[cfg(feature = "web-onboarding")]
     fn remember_with_publish(
         &self,
         record: &mut VaultRecord,
+        proactive_text_allowed: bool,
         publish: impl FnOnce(&Path, &str, &[u8]) -> Result<()>,
     ) -> Result<()> {
         self.refresh_protected_record(record)?;
@@ -490,6 +497,7 @@ impl Vault {
         let nonce = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         record.chat_allowed = true;
         record.summary_grant = None;
+        record.proactive_text_allowed = proactive_text_allowed;
         record.grant_nonce = Some(nonce.clone());
         self.write_protected(record)?;
         if publish(&self.root, CHAT_GRANT_MARKER, nonce.as_bytes()).is_err() {
@@ -498,6 +506,7 @@ impl Vault {
             // denies auto-restore. Never report success on uncertain storage.
             let marker = clear_grant_marker(&self.root);
             record.chat_allowed = false;
+            record.proactive_text_allowed = false;
             record.grant_nonce = None;
             let protected = self.write_protected(record);
             if marker.is_err() && protected.is_err() {
@@ -636,6 +645,7 @@ impl Vault {
         let mut record = self.read()?;
         ensure!(&record.scope == scope, "Telegram protected scope changed");
         record.chat_allowed = false;
+        record.proactive_text_allowed = false;
         record.grant_nonce = None;
         record.summary_grant = None;
         self.write_protected(&record)
@@ -894,6 +904,7 @@ mod tests {
             api_hash: "fixture-secret".into(),
             database_key: key.to_vec(),
             chat_allowed: false,
+            proactive_text_allowed: false,
             grant_nonce: None,
             voice_grant: None,
             summary_grant: None,
@@ -926,7 +937,30 @@ mod tests {
             assert_eq!(old_record.database_key.as_slice(), key.as_slice());
             assert!(!vault.remembered(&old_record));
         }
-        vault.remember(&mut record).unwrap();
+        vault.remember(&mut record, false).unwrap();
+        let mut legacy = serde_json::to_value(&record).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("proactive_text_allowed");
+        vault
+            .write_bytes(&serde_json::to_vec(&legacy).unwrap())
+            .unwrap();
+        let legacy = vault.read().unwrap();
+        assert!(vault.remembered(&legacy));
+        assert!(!legacy.proactive_text_allowed);
+        vault.remember(&mut record, true).unwrap();
+        let mut legacy = serde_json::to_value(&record).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("proactive_text_allowed");
+        let legacy = serde_json::from_value::<VaultRecord>(legacy).unwrap();
+        assert!(legacy.chat_allowed);
+        assert!(!legacy.proactive_text_allowed);
+        // A stale snapshot with a different bit cannot match the live marker.
+        assert!(!vault.remembered(&legacy));
+        assert!(vault.read().unwrap().proactive_text_allowed);
         let encrypted = fs::read_to_string(root.join("web-vault.enc")).unwrap();
         assert!(encrypted.starts_with("enc2:"));
         assert!(!encrypted.contains("fixture-secret"));
@@ -940,7 +974,7 @@ mod tests {
         clear_grant_marker(&root).unwrap();
         assert!(vault.read().unwrap().chat_allowed);
         assert!(!vault.remembered(&vault.read().unwrap()));
-        vault.remember(&mut record).unwrap();
+        vault.remember(&mut record, true).unwrap();
         // Conversely a failed marker removal cannot restore a revoked record.
         let stale_chat = vault.read().unwrap();
         vault.revoke_record(&record.scope).unwrap();
@@ -948,7 +982,7 @@ mod tests {
         assert!(!vault.remembered(&vault.read().unwrap()));
         // A marker rename can be visible even if a later directory sync
         // reports failure. The production remember helper must roll it back.
-        let failed = vault.remember_with_publish(&mut record, |root, name, bytes| {
+        let failed = vault.remember_with_publish(&mut record, true, |root, name, bytes| {
             atomic_private_write(root, name, bytes)?;
             Err(anyhow::Error::msg(
                 "injected post-rename durability failure",
@@ -957,9 +991,10 @@ mod tests {
         assert!(failed.is_err());
         assert!(!root.join(CHAT_GRANT_MARKER).exists());
         assert!(!vault.read().unwrap().chat_allowed);
+        assert!(!vault.read().unwrap().proactive_text_allowed);
         assert!(!vault.remembered(&vault.read().unwrap()));
         // Voice uses the same two independent positive halves, separate from Chat.
-        vault.remember(&mut record).unwrap();
+        vault.remember(&mut record, true).unwrap();
         let provider = record.scope.voice_provider.clone();
         let grant = || VoiceGrant {
             provider: provider.clone(),
@@ -1013,7 +1048,7 @@ mod tests {
         let summary = make_summary(&record);
         vault.remember_summary(&mut record, summary).unwrap();
         let stale_summary = vault.read().unwrap();
-        vault.remember(&mut record).unwrap();
+        vault.remember(&mut record, false).unwrap();
         assert!(vault.remembered_summary(&stale_summary).is_none());
         assert!(vault.remembered_summary(&vault.read().unwrap()).is_none());
         assert!(vault.remembered_voice(&vault.read().unwrap()).is_some());
@@ -1059,6 +1094,7 @@ mod tests {
         assert!(same_dir_wrong_alias.read().is_err());
         let mut no_grants = vault.read().unwrap();
         no_grants.chat_allowed = false;
+        no_grants.proactive_text_allowed = false;
         no_grants.grant_nonce = None;
         no_grants.voice_grant = None;
         assert!(same_dir_wrong_alias.write(&no_grants).is_err());

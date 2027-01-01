@@ -554,6 +554,7 @@ pub struct SetupStatus {
     pub verified_identity: Option<String>,
     pub chat_allowed: bool,
     pub chat_consent_after_binding: bool,
+    pub proactive_text_allowed: bool,
     pub voice_allowed: bool,
     pub voice_available: bool,
     pub voice_eligible: bool,
@@ -733,6 +734,8 @@ struct Active {
     #[cfg(feature = "native-calls")]
     installed_summary: Option<(SummaryGrant, ConfigRevision)>,
     voice_offer: Option<(String, NativeIncomingCallOffer)>,
+    proactive_text_allowed: bool,
+    chat_grant_nonce: Option<String>,
     operator_revision: Option<zeroclaw_config::live::ConfigRevision>,
     voice_verified_revision: watch::Sender<Option<ConfigRevision>>,
     login_id: String,
@@ -848,6 +851,8 @@ impl WebAccountController {
                 active.voice_allowed = false;
                 active.voice_presentation = None;
                 active.voice_offer = None;
+                active.proactive_text_allowed = false;
+                active.chat_grant_nonce = None;
                 active.pending = None;
                 active.qr = None;
                 active.control.stop();
@@ -927,6 +932,7 @@ impl WebAccountController {
                 verified_identity: draft.record.as_ref().map(|_| draft.owner_identity.clone()),
                 chat_allowed: false,
                 chat_consent_after_binding: draft.plan.chat_consent_after_binding(config),
+                proactive_text_allowed: false,
                 voice_allowed: false,
                 voice_available: false,
                 voice_eligible: false,
@@ -953,11 +959,14 @@ impl WebAccountController {
                 active.voice_verified_revision.send_replace(None);
                 active.voice_presentation = None;
                 active.voice_offer = None;
+                active.proactive_text_allowed = false;
+                active.chat_grant_nonce = None;
                 active.pending = None;
                 active.qr = None;
                 phase = "restart_required";
             } else if matches!(phase, "connected" | "needs_consent")
-                && !active.control.identity_available().await
+                && (!active.control.identity_available().await
+                    || (active.chat_allowed && !Self::active_grant_current(active)))
             {
                 active.voice_verified_revision.send_replace(None);
                 if active.retire_cancelled_generation() {
@@ -972,6 +981,8 @@ impl WebAccountController {
                         let durable_voice =
                             revoke_remembered_voice(&active.config_dir, &active.scope);
                         active.chat_allowed = false;
+                        active.proactive_text_allowed = false;
+                        active.chat_grant_nonce = None;
                         active.voice_allowed = false;
                         active.voice_offer = None;
                         if revoked.is_err()
@@ -1067,6 +1078,7 @@ impl WebAccountController {
             if !result.voice_eligible {
                 active.voice_presentation = None;
             }
+            result.proactive_text_allowed = result.chat_allowed && active.proactive_text_allowed;
             if expose_prompt && (prompt.is_some() || qr_matrix.is_some()) {
                 result.phase = if prompt.is_some() { "login" } else { "qr" };
                 result.setup_id = Some(active.login_id.clone());
@@ -1272,6 +1284,7 @@ impl WebAccountController {
                         api_hash: draft.api_hash.to_string(),
                         database_key: draft.database_key.to_vec(),
                         chat_allowed: false,
+                        proactive_text_allowed: false,
                         grant_nonce: None,
                         voice_grant: None,
                         summary_grant: None,
@@ -1375,6 +1388,23 @@ impl WebAccountController {
         allow_chat: bool,
         prepare_config: impl FnOnce(&EnrollmentScope) -> Result<()>,
     ) -> Result<EnrollmentScope> {
+        self.confirm_with_proactive(config, operator, setup_id, allow_chat, false, prepare_config)
+            .await
+    }
+
+    pub async fn confirm_with_proactive(
+        &self,
+        config: &Config,
+        operator: &str,
+        setup_id: &str,
+        allow_chat: bool,
+        proactive_text_allowed: bool,
+        prepare_config: impl FnOnce(&EnrollmentScope) -> Result<()>,
+    ) -> Result<EnrollmentScope> {
+        ensure!(
+            allow_chat || !proactive_text_allowed,
+            "Telegram proactive text requires Chat consent"
+        );
         let mut state = self.0.lock().await;
         ensure!(
             state.phase == "confirm_owner",
@@ -1434,10 +1464,11 @@ impl WebAccountController {
         record.voice_grant = None;
         record.summary_grant = None;
         if allow_chat {
-            vault.remember(record)?;
+            vault.remember(record, proactive_text_allowed)?;
         } else {
             clear_grant_marker(&record.scope.state_directory)?;
             record.chat_allowed = false;
+            record.proactive_text_allowed = false;
             record.grant_nonce = None;
             vault.write(record)?;
         }
@@ -1467,6 +1498,7 @@ impl WebAccountController {
             let voice = revoke_remembered_voice(&draft.plan.config_dir, &record.scope);
             usable &= chat.is_ok() && voice.is_ok();
             record.chat_allowed = false;
+            record.proactive_text_allowed = false;
             record.grant_nonce = None;
             record.voice_grant = None;
             record.summary_grant = None;
@@ -1496,6 +1528,8 @@ impl WebAccountController {
             active.chat_allowed = false;
             active.voice_allowed = false;
             active.voice_offer = None;
+            active.proactive_text_allowed = false;
+            active.chat_grant_nonce = None;
             state.phase = "restart_required";
             ensure!(
                 chat.is_ok() && voice.is_ok(),
@@ -1618,6 +1652,8 @@ impl WebAccountController {
             #[cfg(feature = "native-calls")]
             installed_summary: None,
             voice_offer: None,
+            proactive_text_allowed: false,
+            chat_grant_nonce: None,
             operator_revision: None,
             voice_verified_revision: watch::channel(None).0,
             login_id,
@@ -1637,6 +1673,21 @@ impl WebAccountController {
 
     /// Explicit current paired operator Chat grant/revoke; never Voice.
     pub async fn set_chat(&self, config: &Config, operator: &str, allow: bool) -> Result<()> {
+        self.set_chat_with_proactive(config, operator, allow, false)
+            .await
+    }
+
+    pub async fn set_chat_with_proactive(
+        &self,
+        config: &Config,
+        operator: &str,
+        allow: bool,
+        proactive_text_allowed: bool,
+    ) -> Result<()> {
+        ensure!(
+            allow || !proactive_text_allowed,
+            "Telegram proactive text requires Chat consent"
+        );
         ensure!(
             operator_still_allowed(config, operator),
             "Telegram operator unavailable"
@@ -1659,23 +1710,47 @@ impl WebAccountController {
                 active.control.identity_available().await,
                 "Telegram identity not verified"
             );
-            let vault = Vault::open(
-                &active.config_dir,
-                &active.scope.state_directory,
-                &active.scope.alias,
-            )?;
-            let mut record = vault.read()?;
-            ensure!(
-                record.scope == active.scope,
-                "Telegram protected scope changed"
-            );
-            let ticket = active.control.prepare_chat_consent().await?;
-            active.control.grant_chat_consent(ticket).await?;
-            if vault.remember(&mut record).is_err() {
+            // Retire the old live decision before touching protected storage.
+            // In particular, withdrawing proactive permission never waits on disk.
+            let revoked = active.control.revoke_chat_consent().await;
+            active.chat_allowed = false;
+            active.proactive_text_allowed = false;
+            active.chat_grant_nonce = None;
+            let result = async {
+                revoked?;
+                let vault = Vault::open(
+                    &active.config_dir,
+                    &active.scope.state_directory,
+                    &active.scope.alias,
+                )?;
+                let mut record = vault.read()?;
+                ensure!(
+                    record.scope == active.scope,
+                    "Telegram protected scope changed"
+                );
+                let ticket = active.control.prepare_chat_consent().await?;
+                vault.remember(&mut record, proactive_text_allowed)?;
+                active
+                    .control
+                    .grant_chat_consent(ticket, proactive_text_allowed)
+                    .await?;
+                ensure!(
+                    vault.remembered(&record),
+                    "Telegram Chat grant changed during activation"
+                );
+                Ok::<_, anyhow::Error>(record.grant_nonce.clone())
+            }
+            .await;
+            if let Ok(nonce) = result {
+                active.chat_grant_nonce = nonce;
+            } else {
                 active.voice_verified_revision.send_replace(None);
                 let _ = active.control.revoke_chat_consent().await;
+                let _ = revoke_remembered(&active.config_dir, &active.scope);
                 active.control.stop();
                 active.chat_allowed = false;
+                active.proactive_text_allowed = false;
+                active.chat_grant_nonce = None;
                 state.phase = "restart_required";
                 anyhow::bail!("Telegram remembered grant could not be stored");
             }
@@ -1684,6 +1759,8 @@ impl WebAccountController {
             let revoked = active.control.revoke_chat_consent().await;
             let durable = revoke_remembered(&active.config_dir, &active.scope);
             active.chat_allowed = false;
+            active.proactive_text_allowed = false;
+            active.chat_grant_nonce = None;
             if revoked.is_err() || durable.is_err() {
                 active.voice_verified_revision.send_replace(None);
                 active.control.stop();
@@ -1692,6 +1769,7 @@ impl WebAccountController {
             }
         }
         active.chat_allowed = allow;
+        active.proactive_text_allowed = allow && proactive_text_allowed;
         state.phase = if allow { "connected" } else { "needs_consent" };
         Ok(())
     }
@@ -2414,14 +2492,21 @@ impl WebAccountController {
             "Telegram protected scope changed"
         );
         active.chat_allowed = false;
+        active.proactive_text_allowed = false;
+        active.chat_grant_nonce = None;
         if vault.remembered(&record) {
             let ticket = active.control.prepare_chat_consent().await?;
-            active.control.grant_chat_consent(ticket).await?;
+            active
+                .control
+                .grant_chat_consent(ticket, record.proactive_text_allowed)
+                .await?;
             if live.revision() != revision || !vault.remembered(&record) {
                 let _ = active.control.revoke_chat_consent().await;
                 anyhow::bail!("Telegram Chat grant changed during restore");
             }
             active.chat_allowed = true;
+            active.proactive_text_allowed = record.proactive_text_allowed;
+            active.chat_grant_nonce = record.grant_nonce.clone();
         }
         active.voice_allowed = false;
         active.voice_verified_revision.send_replace(None);
@@ -2470,6 +2555,8 @@ impl WebAccountController {
             active.voice_allowed = false;
             active.voice_verified_revision.send_replace(None);
             active.voice_offer = None;
+            active.proactive_text_allowed = false;
+            active.chat_grant_nonce = None;
             active.pending = None;
             active.qr = None;
             state.phase = "restart_required";
@@ -2493,6 +2580,22 @@ impl WebAccountController {
         }
     }
 
+    fn active_grant_current(active: &Active) -> bool {
+        Vault::open(
+            &active.config_dir,
+            &active.scope.state_directory,
+            &active.scope.alias,
+        )
+        .and_then(|vault| {
+            let record = vault.read()?;
+            Ok(record.scope == active.scope
+                && record.proactive_text_allowed == active.proactive_text_allowed
+                && record.grant_nonce == active.chat_grant_nonce
+                && vault.remembered(&record))
+        })
+        .unwrap_or(false)
+    }
+
     async fn operator_current(&self, live: &zeroclaw_config::live::LiveConfigHandle) -> bool {
         let mut state = self.0.lock().await;
         let voice_phase = matches!(state.phase, "connected" | "needs_consent");
@@ -2505,6 +2608,8 @@ impl WebAccountController {
             active.voice_allowed = false;
             active.voice_verified_revision.send_replace(None);
             active.voice_offer = None;
+            active.proactive_text_allowed = false;
+            active.chat_grant_nonce = None;
             return false;
         }
         let (config, revision) = live.snapshot_with_revision();
@@ -2543,7 +2648,7 @@ impl WebAccountController {
         #[cfg(feature = "native-calls")]
         let mut summary_needs_sync = active.installed_summary.is_some();
         if active.chat_allowed {
-            let (current, _has_summary_record) = Vault::open(
+            let (_, _has_summary_record) = Vault::open(
                 &active.config_dir,
                 &active.scope.state_directory,
                 &active.scope.alias,
@@ -2560,6 +2665,7 @@ impl WebAccountController {
             {
                 summary_needs_sync |= _has_summary_record;
             }
+            let current = Self::active_grant_current(active);
             if !current || !active.control.identity_available().await {
                 if current && active.retire_cancelled_generation() {
                     state.phase = "restart_required";
@@ -2572,6 +2678,8 @@ impl WebAccountController {
                 }
                 let durable = revoke_remembered(&active.config_dir, &active.scope);
                 active.chat_allowed = false;
+                active.proactive_text_allowed = false;
+                active.chat_grant_nonce = None;
                 if revoked.is_err() || durable.is_err() {
                     active.voice_verified_revision.send_replace(None);
                     active.control.stop();
@@ -2651,6 +2759,7 @@ fn empty_status(phase: &'static str) -> SetupStatus {
         verified_identity: None,
         chat_allowed: false,
         chat_consent_after_binding: false,
+        proactive_text_allowed: false,
         voice_allowed: false,
         voice_available: false,
         voice_eligible: false,
@@ -2981,7 +3090,7 @@ mod tests {
             &scope.alias,
         )
         .unwrap();
-        vault.remember(&mut record).unwrap();
+        vault.remember(&mut record, false).unwrap();
         let config = Box::new(committed_config(&config, &scope));
         (_dir, config, scope, vault, reference)
     }
@@ -3809,7 +3918,7 @@ mod tests {
                 &scope.alias,
             )
             .unwrap();
-            vault.remember(&mut record).unwrap();
+            vault.remember(&mut record, false).unwrap();
             let config = committed_config(&config, &scope);
             let live = zeroclaw_config::live::LiveConfig::new(config.clone());
             let auth = AuthService::from_config(&config);
@@ -4154,6 +4263,7 @@ mod tests {
             api_hash: "0123456789abcdef0123456789abcdef".into(),
             database_key: vec![7; 32],
             chat_allowed: false,
+            proactive_text_allowed: false,
             grant_nonce: None,
             voice_grant: None,
             summary_grant: None,
@@ -4550,7 +4660,7 @@ mod tests {
                 &old.scope.alias,
             )
             .unwrap();
-            vault.remember(&mut old).unwrap();
+            vault.remember(&mut old, false).unwrap();
             if let Some(provider) = old_selection.clone() {
                 vault
                     .remember_voice(
@@ -4676,7 +4786,7 @@ mod tests {
             &scope.alias,
         )
         .unwrap();
-        vault.remember(record).unwrap();
+        vault.remember(record, false).unwrap();
         let mut revoked = committed_config(&cfg, &scope);
         revoked.peer_groups.clear();
         let (mut repair, _tx) = draft(&revoked);
@@ -4777,7 +4887,7 @@ mod tests {
         assert!(!vault.record_exists().unwrap());
         assert_eq!(
             controller
-                .confirm(&cfg, "shared-operator", "setup-fixture", true, |_| Ok(()))
+                .confirm_with_proactive(&cfg, "shared-operator", "setup-fixture", true, true, |_| Ok(()))
                 .await
                 .unwrap(),
             scope
@@ -4790,6 +4900,7 @@ mod tests {
         .unwrap();
         let persisted = vault.read().unwrap();
         assert_eq!(persisted.scope, scope);
+        assert!(persisted.proactive_text_allowed);
         assert!(persisted.voice_grant.is_none());
         assert!(vault.remembered(&persisted));
         assert!(
@@ -4959,7 +5070,7 @@ mod tests {
             &scope.alias,
         )
         .unwrap();
-        vault.remember(&mut record).unwrap();
+        vault.remember(&mut record, true).unwrap();
         let cfg = committed_config(&cfg, &scope);
         let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
         let host = NativeAccountHost::open(
@@ -5006,6 +5117,8 @@ mod tests {
                 #[cfg(feature = "native-calls")]
                 installed_summary: None,
                 voice_offer: None,
+                proactive_text_allowed: false,
+                chat_grant_nonce: None,
                 operator_revision: None,
                 voice_verified_revision: watch::channel(None).0,
                 login_id: "fixture".into(),
@@ -5021,8 +5134,18 @@ mod tests {
             serde_json::to_value(&status).unwrap()["candidate"]["account_generation"],
             "9007199254740993",
         );
+        assert!(
+            controller
+                .status(&live.handle(), "shared-operator")
+                .await
+                .proactive_text_allowed
+        );
         assert!(channel.begin_native_call_observation(epoch).await.is_err());
-        vault.revoke_record(&scope).unwrap();
+        assert!(vault.read().unwrap().proactive_text_allowed);
+        assert!(controller.operator_current(&live.handle()).await);
+        // A durable bit change is not a new live grant. The monitor revokes
+        // the old authority and never promotes or restores the changed bit.
+        vault.remember(&mut record, false).unwrap();
         assert!(controller.operator_current(&live.handle()).await);
         assert!(
             !controller
@@ -5031,7 +5154,35 @@ mod tests {
                 .chat_allowed
         );
         controller
+            .set_chat_with_proactive(&cfg, "shared-operator", true, true)
+            .await
+            .unwrap();
+        controller
             .set_chat(&cfg, "shared-operator", true)
+            .await
+            .unwrap();
+        assert!(!vault.read().unwrap().proactive_text_allowed);
+        assert!(
+            !controller
+                .status(&live.handle(), "shared-operator")
+                .await
+                .proactive_text_allowed
+        );
+        controller
+            .set_chat_with_proactive(&cfg, "shared-operator", true, true)
+            .await
+            .unwrap();
+        vault.revoke_record(&scope).unwrap();
+        assert!(!vault.read().unwrap().proactive_text_allowed);
+        assert!(controller.operator_current(&live.handle()).await);
+        assert!(
+            !controller
+                .status(&live.handle(), "shared-operator")
+                .await
+                .chat_allowed
+        );
+        controller
+            .set_chat_with_proactive(&cfg, "shared-operator", true, true)
             .await
             .unwrap();
         let mut changed = cfg.clone();
@@ -5044,6 +5195,7 @@ mod tests {
             .unwrap();
         assert!(!controller.operator_current(&live.handle()).await);
         assert!(!vault.remembered(&vault.read().unwrap()));
+        assert!(!vault.read().unwrap().proactive_text_allowed);
         assert!(!host.control().identity_available().await);
         drop(host);
         channel.close().await.unwrap();

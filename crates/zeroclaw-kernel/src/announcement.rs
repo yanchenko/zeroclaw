@@ -9,9 +9,10 @@ use zeroclaw_config::schema::Config;
 /// The fourth `Option<String>` is the optional thread/conversation id propagated
 /// to channels whose outbound `thread_id` is distinct from the recipient (webhook).
 /// The fifth is the message's link-preview choice, which only Slack reads.
-/// The last argument says how the recipient relates to an external peer, so
+/// The seventh argument says how the recipient relates to an external peer, so
 /// the delivering channel's peer-route declaration can be checked before
 /// sending (see `PeerAddressing`); announcements pass `PeerAddressing::Direct`.
+/// The final argument carries the owning agent for a scoped announcement.
 pub type DeliveryFn = Box<
     dyn Fn(
             Config,
@@ -21,6 +22,7 @@ pub type DeliveryFn = Box<
             zeroclaw_api::channel::LinkUnfurl,
             String,
             PeerAddressing,
+            Option<String>,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
         + Send
         + Sync,
@@ -69,6 +71,24 @@ pub async fn deliver_announcement_addressed(
     output: &str,
     addressing: PeerAddressing,
 ) -> Result<()> {
+    deliver_announcement_addressed_for_agent(
+        config, channel, target, thread_id, unfurl, output, addressing, None,
+    )
+    .await
+}
+
+/// Deliver an announcement with the trusted owning agent resolved by its caller.
+#[allow(clippy::too_many_arguments)]
+pub async fn deliver_announcement_addressed_for_agent(
+    config: &Config,
+    channel: &str,
+    target: &str,
+    thread_id: Option<&str>,
+    unfurl: zeroclaw_api::channel::LinkUnfurl,
+    output: &str,
+    addressing: PeerAddressing,
+    agent_alias: Option<&str>,
+) -> Result<()> {
     if let Some(f) = DELIVERY_FN.get() {
         f(
             config.clone(),
@@ -78,9 +98,14 @@ pub async fn deliver_announcement_addressed(
             unfurl,
             output.to_string(),
             addressing,
+            agent_alias.map(str::to_string),
         )
         .await
     } else {
+        anyhow::ensure!(
+            !zeroclaw_config::cron_delivery::is_private_account_delivery_namespace(channel.trim()),
+            "Telegram Account delivery handler is unavailable"
+        );
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
