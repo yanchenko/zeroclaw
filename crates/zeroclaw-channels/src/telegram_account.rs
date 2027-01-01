@@ -4952,7 +4952,8 @@ impl TelegramAccountChannel {
                     .ok_or_else(|| anyhow::Error::msg("account draft delivery unconfirmed"))?;
                 let finalize = matches!(&mutation, DraftMutation::Finalize(_));
                 let preview = matches!(&mutation, DraftMutation::Preview(_));
-                if matches!(&mutation, DraftMutation::Lifecycle(_)) && draft.answer_preview_started {
+                if matches!(&mutation, DraftMutation::Lifecycle(_)) && draft.answer_preview_started
+                {
                     return Ok(None);
                 }
                 let (text, action, cancel) = match mutation {
@@ -7124,7 +7125,9 @@ mod tests {
             assert_eq!(claim.draft_action(), Some(AccountDraftAction::Create));
             assert_eq!(
                 claim.text(),
-                zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-progress-received")
+                zeroclaw_runtime::i18n::get_required_cli_string(
+                    "channel-runtime-progress-received"
+                )
             );
             channel.validate_native_claim(epoch, &claim).await.unwrap();
             claim.begin_native_handoff().unwrap();
