@@ -4,7 +4,7 @@ Every model provider lives at `[providers.models.<type>.<alias>]`. `<type>` is a
 
 ## Named speech-to-speech providers
 
-Configure Gemini Live under `providers.speech_to_speech.gemini_live.<alias>`:
+Build with the optional `gemini-live-api` feature (the existing `channel-speech-to-speech` flag remains an alias). Configure Gemini Live under `providers.speech_to_speech.gemini_live.<alias>`:
 
 ```toml
 [providers.speech_to_speech.gemini_live.default]
