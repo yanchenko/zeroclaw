@@ -9,6 +9,8 @@ pub fn compiled_speech_provider_modes() -> &'static [&'static str] {
     &[
         #[cfg(feature = "gemini-live-api")]
         "gemini_live",
+        #[cfg(feature = "gpt-live-api")]
+        "gpt_live",
     ]
 }
 
@@ -491,10 +493,14 @@ mod tests {
 #[cfg(test)]
 mod speech_provider_mode_tests {
     #[test]
-    fn gemini_availability_matches_own_build_feature() {
+    fn availability_matches_own_build_features() {
         assert_eq!(
             super::compiled_speech_provider_modes().contains(&"gemini_live"),
             cfg!(feature = "gemini-live-api"),
+        );
+        assert_eq!(
+            super::compiled_speech_provider_modes().contains(&"gpt_live"),
+            cfg!(feature = "gpt-live-api"),
         );
     }
 }

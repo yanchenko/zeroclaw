@@ -1,4 +1,5 @@
 //! Real dispatcher and Gemini fake wire transport; no network.
+use super::owned_voice_integration::RevokedConsultProvider;
 use super::*;
 use crate::speech_to_speech::{SpeechToSpeechChannel, media::admitted_call_media};
 use tokio::sync::mpsc;
@@ -530,79 +531,6 @@ api_key = "invalid-alias-key"
     tokio::time::timeout(Duration::from_secs(10), scenario)
         .await
         .unwrap();
-}
-
-/// The first delegated text turn is parked before it can offer a tool. A
-/// second call must still use the same registered dispatcher after it ends.
-#[derive(Default)]
-struct RevokedConsultProvider {
-    calls: AtomicUsize,
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-    dropped: tokio::sync::Notify,
-    released_reply: Option<&'static str>,
-    park_replacement: bool,
-    replacement_entered: tokio::sync::Notify,
-    replacement_release: tokio::sync::Notify,
-}
-
-struct ParkedConsult<'a>(&'a tokio::sync::Notify);
-
-impl Drop for ParkedConsult<'_> {
-    fn drop(&mut self) {
-        self.0.notify_one();
-    }
-}
-
-#[async_trait::async_trait]
-impl ModelProvider for RevokedConsultProvider {
-    async fn chat_with_system(
-        &self,
-        _: Option<&str>,
-        _: &str,
-        _: &str,
-        _: Option<f64>,
-    ) -> anyhow::Result<String> {
-        Ok("REPLY".into())
-    }
-
-    async fn chat_with_history(
-        &self,
-        messages: &[ChatMessage],
-        model: &str,
-        temperature: Option<f64>,
-    ) -> anyhow::Result<String> {
-        if let Some(verdict) =
-            answer_reply_intent_precheck(self, messages, model, temperature).await
-        {
-            return verdict;
-        }
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            let _parked = ParkedConsult(&self.dropped);
-            self.entered.notify_one();
-            self.release.notified().await;
-            return Ok(self
-                .released_reply
-                .map_or_else(tool_call_payload, str::to_owned));
-        }
-        if self.park_replacement {
-            self.replacement_entered.notify_one();
-            self.replacement_release.notified().await;
-        }
-        Ok("replacement-call-result".into())
-    }
-}
-
-impl zeroclaw_api::attribution::Attributable for RevokedConsultProvider {
-    fn role(&self) -> zeroclaw_api::attribution::Role {
-        zeroclaw_api::attribution::Role::Provider(zeroclaw_api::attribution::ProviderKind::Model(
-            zeroclaw_api::attribution::ModelProviderKind::Custom,
-        ))
-    }
-
-    fn alias(&self) -> &str {
-        "RevokedConsultProvider"
-    }
 }
 
 #[tokio::test]

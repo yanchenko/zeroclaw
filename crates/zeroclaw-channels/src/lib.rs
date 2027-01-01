@@ -86,7 +86,7 @@ pub mod sendblue;
 pub mod signal;
 #[cfg(feature = "channel-slack")]
 pub mod slack;
-#[cfg(feature = "gemini-live-api")]
+#[cfg(feature = "speech-to-speech-core")]
 pub mod speech_to_speech;
 #[cfg(feature = "channel-telegram")]
 pub mod telegram;

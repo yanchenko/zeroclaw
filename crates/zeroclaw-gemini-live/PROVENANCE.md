@@ -27,3 +27,7 @@ send latency) are verbatim-preserved from the upstream `kutsu` code, not
 ZeroClaw additions — kept as-is rather than rewritten to ZeroClaw's own
 logging conventions so the crate stays a faithful, diffable vendor of the
 origin commit above.
+
+The ZeroClaw integration shares the atomic write-admission primitive with
+other owned Speech-to-Speech transports through `zeroclaw-api`. Gemini's
+wire protocol, control receipts and freshness checks remain in this crate.

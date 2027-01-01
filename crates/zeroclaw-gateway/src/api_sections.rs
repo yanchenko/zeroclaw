@@ -1786,16 +1786,17 @@ mod tests {
             ..Default::default()
         };
         std::fs::create_dir_all(&cfg.data_dir).unwrap();
-        cfg.providers.speech_to_speech.gemini_live.insert(
-            "stored".into(),
-            zeroclaw_config::providers::GeminiLiveSpeechProviderConfig {
-                api_key: Some("fixture-stored-gemini-key".into()),
-                ..Default::default()
-            },
-        );
+        let slots = zeroclaw_config::providers::SpeechToSpeechProviders::slot_names();
+        for mode in slots {
+            let path = format!("providers.speech_to_speech.{mode}");
+            cfg.create_map_key(&path, "stored").unwrap();
+            let key = format!("{path}.stored.api_key");
+            if Config::prop_is_secret(&key) {
+                cfg.set_prop(&key, &format!("fixture-stored-{mode}-key"))
+                    .unwrap();
+            }
+        }
         cfg.save().await.unwrap();
-        let disk_before = std::fs::read(&config_path).unwrap();
-        let live_before = toml::Value::try_from(&cfg).unwrap();
         let state = section_test_state(cfg);
         let auth = Arc::new(
             GatewayInboundAuth::from_config(&state.config.read(), state.pairing.clone()).unwrap(),
@@ -1822,9 +1823,9 @@ mod tests {
                 serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
             )
         };
-        let compiled =
-            zeroclaw_channels::listing::compiled_speech_provider_modes().contains(&"gemini_live");
-        assert!(!cfg!(feature = "gemini-live-api") || compiled);
+        let compiled = zeroclaw_channels::listing::compiled_speech_provider_modes();
+        assert!(!cfg!(feature = "gemini-live-api") || compiled.contains(&"gemini_live"));
+        assert!(!cfg!(feature = "gpt-live-api") || compiled.contains(&"gpt_live"));
         let (status, sections) = request(Method::GET, "/api/config/sections", None).await;
         assert_eq!(status, StatusCode::OK);
         let sections: ConfigSectionsResult = serde_json::from_value(sections).unwrap();
@@ -1833,7 +1834,7 @@ mod tests {
                 .sections
                 .iter()
                 .any(|entry| entry.key == "providers.speech_to_speech"),
-            compiled
+            !compiled.is_empty()
         );
         let (status, picker) = request(
             Method::GET,
@@ -1842,89 +1843,93 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let items = picker["items"].as_array().unwrap();
-        assert_eq!(
-            items.iter().any(|item| item["key"] == "gemini_live"),
-            compiled
-        );
+        let mut actual = picker["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["key"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        actual.sort_unstable();
+        let mut expected = compiled.to_vec();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
 
-        let expected = if compiled {
-            StatusCode::OK
-        } else {
-            StatusCode::BAD_REQUEST
-        };
-        let (selected, _) = request(
-            Method::POST,
-            "/api/config/sections/providers.speech_to_speech/items/gemini_live",
-            Some(r#"{"alias":"selected"}"#),
-        )
-        .await;
-        assert_eq!(selected, expected);
-        let (created, _) = request(
-            Method::POST,
-            "/api/config/map-key?path=providers.speech_to_speech.gemini_live&key=created",
-            None,
-        )
-        .await;
-        assert_eq!(created, expected);
-        if !compiled {
-            assert_eq!(std::fs::read(&config_path).unwrap(), disk_before);
-            assert_eq!(
-                toml::Value::try_from(&*state.config.read()).unwrap(),
-                live_before
-            );
-        } else {
-            let cfg = state.config.read();
+        for &mode in slots {
+            let available = compiled.contains(&mode);
+            let path = format!("providers.speech_to_speech.{mode}");
+            let disk_before = std::fs::read(&config_path).unwrap();
+            let live_before = toml::Value::try_from(&*state.config.read()).unwrap();
+            let expected_status = if available {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            let (selected, _) = request(
+                Method::POST,
+                &format!("/api/config/sections/providers.speech_to_speech/items/{mode}"),
+                Some(r#"{"alias":"selected"}"#),
+            )
+            .await;
+            assert_eq!(selected, expected_status, "{mode} select");
+            let (created, _) = request(
+                Method::POST,
+                &format!("/api/config/map-key?path={path}&key=created"),
+                None,
+            )
+            .await;
+            assert_eq!(created, expected_status, "{mode} create");
+            if !available {
+                assert_eq!(std::fs::read(&config_path).unwrap(), disk_before, "{mode}");
+                assert_eq!(
+                    toml::Value::try_from(&*state.config.read()).unwrap(),
+                    live_before,
+                    "{mode}"
+                );
+            } else {
+                let cfg = state.config.read();
+                let keys = cfg.get_map_keys(&path).unwrap();
+                assert!(keys.iter().any(|key| key == "selected"));
+                assert!(keys.iter().any(|key| key == "created"));
+                assert_ne!(std::fs::read(&config_path).unwrap(), disk_before);
+            }
+            let (status, keys) = request(
+                Method::GET,
+                &format!("/api/config/map-keys?path={path}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
             assert!(
-                cfg.providers
-                    .speech_to_speech
-                    .gemini_live
-                    .contains_key("selected")
+                keys["keys"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|key| key == "stored")
             );
+            let persisted = toml::Value::try_from(&*state.config.read()).unwrap();
+            if Config::prop_is_secret(&format!("{path}.stored.api_key")) {
+                assert_eq!(
+                    persisted["providers"]["speech_to_speech"][mode]["stored"]["api_key"].as_str(),
+                    Some(format!("fixture-stored-{mode}-key").as_str()),
+                );
+            }
+            let (status, _) = request(
+                Method::DELETE,
+                &format!("/api/config/map-key?path={path}&key=stored"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{mode} delete");
             assert!(
-                cfg.providers
-                    .speech_to_speech
-                    .gemini_live
-                    .contains_key("created")
+                !state
+                    .config
+                    .read()
+                    .get_map_keys(&path)
+                    .unwrap()
+                    .iter()
+                    .any(|key| key == "stored")
             );
-            assert_ne!(std::fs::read(&config_path).unwrap(), disk_before);
         }
-        let (status, keys) = request(
-            Method::GET,
-            "/api/config/map-keys?path=providers.speech_to_speech.gemini_live",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(
-            keys["keys"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|key| key == "stored")
-        );
-        assert_eq!(
-            state.config.read().providers.speech_to_speech.gemini_live["stored"]
-                .api_key
-                .as_deref(),
-            Some("fixture-stored-gemini-key")
-        );
-        let (status, _) = request(
-            Method::DELETE,
-            "/api/config/map-key?path=providers.speech_to_speech.gemini_live&key=stored",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(
-            !state
-                .config
-                .read()
-                .providers
-                .speech_to_speech
-                .gemini_live
-                .contains_key("stored")
-        );
     }
 
     #[tokio::test]

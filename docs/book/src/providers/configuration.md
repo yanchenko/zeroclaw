@@ -27,6 +27,22 @@ Existing `channels.speech_to_speech` configuration remains supported. Gemini
 Live receives caller audio, transcripts and prompts; provider retention and
 [usage charges](../channels/voice.md#speech-to-speech-broker-gemini-live) apply.
 
+### GPT Live (OpenAI API)
+
+Build with the optional `gpt-live-api` feature (`gpt-live-rtc` remains an alias), then configure:
+
+```toml
+[providers.speech_to_speech.gpt_live.default]
+model = "gpt-live-1.2"
+voice = "marin"
+api_key = "YOUR_OPENAI_API_KEY"
+```
+
+The trusted host selects `gpt_live.default` when admitting a call. The provider
+uses the [OpenAI Live API](https://developers.openai.com/api/docs/guides/live-conversations)
+with client delegation and `store = false`. A project API key is required;
+OpenAI usage charges apply. The WebRTC transport requires direct connectivity.
+
 ## Minimal working example
 
 The smallest config that loads clean has four section headers: a provider entry, an agent that references it, and a risk profile the agent gates against. Configure them through the gateway, zerocode, or `zeroclaw config set`; the [config reference](../reference/config.md#providers) has the full field index.

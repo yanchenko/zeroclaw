@@ -932,6 +932,149 @@ pub struct GeminiLiveSpeechProviderConfig {
     pub api_key: Option<String>,
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub enum GptLiveModel {
+    #[serde(rename = "gpt-live-1.2")]
+    #[default]
+    GptLive12,
+    #[serde(rename = "gpt-live-1.1")]
+    GptLive11,
+}
+impl GptLiveModel {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GptLive12 => "gpt-live-1.2",
+            Self::GptLive11 => "gpt-live-1.1",
+        }
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub enum GptLiveVoice {
+    #[serde(rename = "aabha")]
+    Aabha,
+    #[serde(rename = "alloy")]
+    Alloy,
+    #[serde(rename = "ash")]
+    Ash,
+    #[serde(rename = "bailin")]
+    Bailin,
+    #[serde(rename = "ballad")]
+    Ballad,
+    #[serde(rename = "beacon")]
+    Beacon,
+    #[serde(rename = "bossa")]
+    Bossa,
+    #[serde(rename = "brise")]
+    Brise,
+    #[serde(rename = "calandria")]
+    Calandria,
+    #[serde(rename = "cedar")]
+    Cedar,
+    #[serde(rename = "cinder")]
+    Cinder,
+    #[serde(rename = "compas")]
+    Compas,
+    #[serde(rename = "coral")]
+    Coral,
+    #[serde(rename = "delta")]
+    Delta,
+    #[serde(rename = "destello")]
+    Destello,
+    #[serde(rename = "echo")]
+    Echo,
+    #[serde(rename = "flitz")]
+    Flitz,
+    #[serde(rename = "gleam")]
+    Gleam,
+    #[serde(rename = "halo")]
+    Halo,
+    #[serde(rename = "harema")]
+    Harema,
+    #[serde(rename = "hornero")]
+    Hornero,
+    #[serde(rename = "juni")]
+    Juni,
+    #[serde(rename = "lino")]
+    Lino,
+    #[serde(rename = "luciernaga")]
+    Luciernaga,
+    #[serde(rename = "marin")]
+    #[default]
+    Marin,
+    #[serde(rename = "meridian")]
+    Meridian,
+    #[serde(rename = "nader")]
+    Nader,
+    #[serde(rename = "nira")]
+    Nira,
+    #[serde(rename = "noeul")]
+    Noeul,
+    #[serde(rename = "nuri")]
+    Nuri,
+    #[serde(rename = "orkun")]
+    Orkun,
+    #[serde(rename = "pearl")]
+    Pearl,
+    #[serde(rename = "quartz")]
+    Quartz,
+    #[serde(rename = "ripple")]
+    Ripple,
+    #[serde(rename = "sage")]
+    Sage,
+    #[serde(rename = "sandeul")]
+    Sandeul,
+    #[serde(rename = "senda")]
+    Senda,
+    #[serde(rename = "shida")]
+    Shida,
+    #[serde(rename = "shimmer")]
+    Shimmer,
+    #[serde(rename = "sillage")]
+    Sillage,
+    #[serde(rename = "stone")]
+    Stone,
+    #[serde(rename = "tanyang")]
+    Tanyang,
+    #[serde(rename = "tempo")]
+    Tempo,
+    #[serde(rename = "verse")]
+    Verse,
+    #[serde(rename = "vesper")]
+    Vesper,
+    #[serde(rename = "willow")]
+    Willow,
+    #[serde(rename = "yaz")]
+    Yaz,
+    #[serde(rename = "yomna")]
+    Yomna,
+}
+/// Named GPT Live profile for the official OpenAI API.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.speech_to_speech.gpt_live"]
+pub struct GptLiveSpeechProviderConfig {
+    /// Live model.
+    #[serde(default)]
+    pub model: GptLiveModel,
+    /// Built-in Live voice.
+    #[serde(default)]
+    pub voice: GptLiveVoice,
+    /// OpenAI API key for this exact profile.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub api_key: Option<String>,
+}
+
 /// Named provider profiles do not activate a channel or authorize a call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -940,28 +1083,37 @@ pub struct SpeechToSpeechProviders {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub gemini_live: HashMap<String, GeminiLiveSpeechProviderConfig>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub gpt_live: HashMap<String, GptLiveSpeechProviderConfig>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum SpeechToSpeechProviderEntry<'a> {
     GeminiLive(&'a GeminiLiveSpeechProviderConfig),
+    GptLive(&'a GptLiveSpeechProviderConfig),
 }
 
 impl SpeechToSpeechProviders {
     #[must_use]
     pub fn slot_names() -> &'static [&'static str] {
-        &["gemini_live"]
+        &["gemini_live", "gpt_live"]
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.gemini_live.is_empty()
+        self.gemini_live.is_empty() && self.gpt_live.is_empty()
     }
 
     pub fn iter_aliases(&self) -> impl Iterator<Item = (&'static str, &str)> {
         self.gemini_live
             .keys()
             .map(|alias| ("gemini_live", alias.as_str()))
+            .chain(
+                self.gpt_live
+                    .keys()
+                    .map(|alias| ("gpt_live", alias.as_str())),
+            )
     }
 
     /// Resolve only an exact family.alias reference, without a default fallback.
@@ -971,12 +1123,20 @@ impl SpeechToSpeechProviders {
         reference: &SpeechToSpeechProviderRef,
     ) -> Option<SpeechToSpeechProviderEntry<'_>> {
         let (family, alias) = reference.as_str().split_once('.')?;
-        if family != "gemini_live" || crate::helpers::validate_alias_key(alias).is_err() {
+        if crate::helpers::validate_alias_key(alias).is_err() {
             return None;
         }
-        self.gemini_live
-            .get(alias)
-            .map(SpeechToSpeechProviderEntry::GeminiLive)
+        match family {
+            "gemini_live" => self
+                .gemini_live
+                .get(alias)
+                .map(SpeechToSpeechProviderEntry::GeminiLive),
+            "gpt_live" => self
+                .gpt_live
+                .get(alias)
+                .map(SpeechToSpeechProviderEntry::GptLive),
+            _ => None,
+        }
     }
 }
 

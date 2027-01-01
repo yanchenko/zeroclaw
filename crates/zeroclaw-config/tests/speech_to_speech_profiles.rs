@@ -1,5 +1,7 @@
 use zeroclaw_config::{
-    providers::{SpeechToSpeechProviderEntry, SpeechToSpeechProviderRef},
+    providers::{
+        GptLiveModel, GptLiveVoice, SpeechToSpeechProviderEntry, SpeechToSpeechProviderRef,
+    },
     schema::{Config, ModelKind},
     traits::{AliasSource, CredentialSurfaceClass, HasPropKind, PropKind},
 };
@@ -15,10 +17,17 @@ api_key = "fixture-gemini-key"
 
 [providers.speech_to_speech.gemini_live.work]
 api_key = "fixture-work-key"
+
+[providers.speech_to_speech.gpt_live.default]
+api_key = "fixture-gpt-key"
+[providers.speech_to_speech.gpt_live.work]
+model = "gpt-live-1.1"
+voice = "cedar"
+api_key = "fixture-gpt-work-key"
 "#;
 
 #[test]
-fn named_gemini_profiles_round_trip_with_exact_family_alias_and_defaults() {
+fn named_speech_profiles_round_trip_with_exact_family_alias_and_defaults() {
     let config: Config = toml::from_str(PROFILE_TOML).unwrap();
     assert!(Config::unknown_provider_families(PROFILE_TOML).is_empty());
     let serialized = toml::to_string(&config).unwrap();
@@ -44,7 +53,28 @@ fn named_gemini_profiles_round_trip_with_exact_family_alias_and_defaults() {
     };
     assert_eq!(work.model_kind, ModelKind::NativeAudio);
     assert!(work.model.is_none() && work.voice.is_none() && work.temperature.is_none());
-    for invalid in ["personal", "", "gemini_live.missing", "gpt_live.personal"] {
+    let Some(SpeechToSpeechProviderEntry::GptLive(gpt_default)) =
+        providers.find(&SpeechToSpeechProviderRef::new("gpt_live.default"))
+    else {
+        panic!("expected exact GPT profile");
+    };
+    assert_eq!(gpt_default.model, GptLiveModel::GptLive12);
+    assert_eq!(gpt_default.voice, GptLiveVoice::Marin);
+    let Some(SpeechToSpeechProviderEntry::GptLive(gpt_work)) =
+        providers.find(&SpeechToSpeechProviderRef::new("gpt_live.work"))
+    else {
+        panic!("expected GPT work profile");
+    };
+    assert_eq!(gpt_work.model, GptLiveModel::GptLive11);
+    assert_eq!(gpt_work.voice, GptLiveVoice::Cedar);
+    assert_eq!(gpt_work.api_key.as_deref(), Some("fixture-gpt-work-key"));
+    for invalid in [
+        "personal",
+        "",
+        "gemini_live.missing",
+        "gpt_live.personal",
+        "work",
+    ] {
         assert!(
             providers
                 .find(&SpeechToSpeechProviderRef::new(invalid))
@@ -53,7 +83,12 @@ fn named_gemini_profiles_round_trip_with_exact_family_alias_and_defaults() {
     }
     assert_eq!(
         reloaded.resolve_alias_source(AliasSource::SpeechToSpeechProviders),
-        ["gemini_live.personal", "gemini_live.work"]
+        [
+            "gemini_live.personal",
+            "gemini_live.work",
+            "gpt_live.default",
+            "gpt_live.work"
+        ]
     );
     assert_eq!(SpeechToSpeechProviderRef::PROP_KIND, PropKind::AliasRef);
     assert_eq!(
@@ -91,7 +126,7 @@ voice = "legacy-voice"
 }
 
 #[tokio::test]
-async fn named_gemini_key_uses_existing_encrypted_save_and_load() {
+async fn named_speech_keys_use_existing_encrypted_save_and_load() {
     let tmp = tempfile::TempDir::new().unwrap();
     let mut config: Config = toml::from_str(PROFILE_TOML).unwrap();
     config.config_path = tmp.path().join("config.toml");
@@ -114,6 +149,8 @@ async fn named_gemini_key_uses_existing_encrypted_save_and_load() {
         .unwrap();
     assert!(!saved.contains("fixture-gemini-key"));
     assert!(!saved.contains("fixture-work-key"));
+    assert!(!saved.contains("fixture-gpt-key"));
+    assert!(!saved.contains("fixture-gpt-work-key"));
     let raw: Config = toml::from_str(&saved).unwrap();
     assert!(
         raw.providers.speech_to_speech.gemini_live["personal"]
@@ -134,10 +171,28 @@ async fn named_gemini_key_uses_existing_encrypted_save_and_load() {
             .as_deref(),
         Some("fixture-gemini-key")
     );
+    assert_eq!(
+        reloaded.providers.speech_to_speech.gpt_live["default"]
+            .api_key
+            .as_deref(),
+        Some("fixture-gpt-key")
+    );
+    assert!(Config::prop_is_secret(
+        "providers.speech_to_speech.gpt_live.default.api_key"
+    ));
     assert!(
         !reloaded
             .get_prop(key_path)
             .unwrap()
             .contains("fixture-gemini-key")
     );
+}
+
+#[test]
+fn gpt_live_profile_rejects_unknown_model_and_voice() {
+    for field in ["model", "voice"] {
+        let raw =
+            format!("[providers.speech_to_speech.gpt_live.default]\n{field} = \"unsupported\"");
+        assert!(toml::from_str::<Config>(&raw).is_err());
+    }
 }

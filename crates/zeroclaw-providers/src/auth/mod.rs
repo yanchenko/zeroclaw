@@ -2,6 +2,8 @@ pub mod anthropic_token;
 pub mod dpop;
 pub mod email_oauth2;
 pub mod gemini_oauth;
+#[cfg(feature = "gpt-live-api")]
+pub mod gpt_api_voice;
 pub mod oauth_common;
 pub mod openai_oauth;
 pub mod profiles;
