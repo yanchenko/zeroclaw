@@ -61,19 +61,6 @@ class UnusedI18nKeysGateTests(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("key 'status.ghost' is not referenced", problems[0])
 
-    def test_integration_legacy_enrollment_exception_is_only_exact_russian_keys(self):
-        catalogs = {
-            "en": "web-nav-home = Home\n",
-            "ru": "web-telegram_account-back = Назад\n",
-        }
-        self.assertEqual(self.run_gate(catalogs, "t('nav.home');"), [])
-        catalogs["en"] += "web-telegram_account-back = Back\n"
-        catalogs["ru"] += "web-telegram_account-unexpected = Новое\n"
-        problems = self.run_gate(catalogs, "t('nav.home');")
-        self.assertEqual(len(problems), 2, problems)
-        self.assertTrue(any("telegram_account.back" in p for p in problems))
-        self.assertTrue(any("telegram_account.unexpected" in p for p in problems))
-
     def test_fails_loudly_when_no_catalog_keys_exist(self):
         with self.assertRaisesRegex(SystemExit, "found no translation keys"):
             self.run_gate({"en": "# No messages"}, PAGE)

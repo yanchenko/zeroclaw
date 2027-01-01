@@ -94,7 +94,14 @@ pub(super) fn digest_library(path: &std::path::Path) -> Result<[u8; 32]> {
     );
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let mut file = std::fs::File::open(canonical)?;
+    let file = std::fs::File::open(canonical)?;
+    let maximum = 512 * 1024 * 1024;
+    ensure!(
+        file.metadata()?.len() <= maximum,
+        "Telegram native library exceeds bound"
+    );
+    let mut file = file.take(maximum + 1);
+    let mut total = 0u64;
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 32768];
     loop {
@@ -102,6 +109,8 @@ pub(super) fn digest_library(path: &std::path::Path) -> Result<[u8; 32]> {
         if n == 0 {
             break;
         }
+        total += n as u64;
+        ensure!(total <= maximum, "Telegram native library exceeds bound");
         digest.update(&buffer[..n]);
     }
     Ok(digest.finalize().into())
@@ -244,6 +253,8 @@ pub struct ExistingSessionParameters {
     #[cfg(feature = "web-onboarding")]
     library_digest: Option<[u8; 32]>,
     #[cfg(feature = "web-onboarding")]
+    installed_trust: bool,
+    #[cfg(feature = "web-onboarding")]
     qr: Option<QrDisplay>,
 }
 impl ExistingSessionParameters {
@@ -287,6 +298,8 @@ impl ExistingSessionParameters {
             #[cfg(feature = "web-onboarding")]
             library_digest: None,
             #[cfg(feature = "web-onboarding")]
+            installed_trust: false,
+            #[cfg(feature = "web-onboarding")]
             qr: None,
         })
     }
@@ -294,6 +307,12 @@ impl ExistingSessionParameters {
     #[cfg(feature = "web-onboarding")]
     pub fn with_library_digest(mut self, digest: [u8; 32]) -> Self {
         self.library_digest = Some(digest);
+        self
+    }
+
+    #[cfg(feature = "web-onboarding")]
+    pub(super) fn require_installed_trust(mut self) -> Self {
+        self.installed_trust = true;
         self
     }
 
@@ -312,7 +331,13 @@ impl ExistingSessionParameters {
 
     #[cfg(feature = "web-onboarding")]
     fn verify_library_digest(&self) -> Result<()> {
-        if let Some(expected) = self.library_digest {
+        if self.installed_trust {
+            let verified = super::native_trust::verify_installed_trust(&self.library)?;
+            ensure!(
+                self.library_digest == Some(verified),
+                "Telegram native library trust changed before load"
+            );
+        } else if let Some(expected) = self.library_digest {
             ensure!(
                 digest_library(&self.library)? == expected,
                 "Telegram native library trust changed before load"

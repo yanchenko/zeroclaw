@@ -1,3 +1,4 @@
+import { TelegramAccountOnboarding } from "@/components/TelegramAccountOnboarding";
 import HttpCredentials from "@/components/sections/HttpCredentials";
 import PluginTlsCredentials from "../components/sections/PluginTlsCredentials";
 // Schema-driven config editor. Bare /config opens the section navigator, with
@@ -308,6 +309,13 @@ export default function Config() {
       // Pre-scoped operator-bind tab on a pairing channel's own page, so you
       // can authorize a user (no /bind message) right where you configured it.
       const channelExtraTabs: SectionTabSpec[] = [];
+      if (activeSection.key === "channels" && typeParam === "telegram_account") {
+        for (const [key, label] of [["credentials", t("telegram_account.tab.credentials")], ["access", t("telegram_account.tab.access")], ["native", t("telegram_account.tab.native")]] as const) {
+          channelExtraTabs.push({ key, label, render: () => (
+            <TelegramAccountOnboarding key={key} channelAlias={aliasParam} view={key} onBound={fetchDrift} />
+          ) });
+        }
+      }
       if (activeSection.key === "channels" && typeParam === "xmpp") {
         channelExtraTabs.push({
           key: "allowed_users",
@@ -321,7 +329,7 @@ export default function Config() {
       ) {
         channelExtraTabs.push({
           key: "bind",
-          label: "Bind identity",
+          label: typeParam === "telegram_account" ? t("telegram_account.tab.bind") : "Bind identity",
           render: () => (
             <BindChannelForm
               key={`${reloadKey}-${typeParam}-${aliasParam}-bind`}
@@ -999,7 +1007,7 @@ function isDirectChannelSetting(path: string): boolean {
 /** The enrollment flow manages Telegram account state and identity. */
 function configFormEntries(entries: ListResponseEntry[], prefix: string): ListResponseEntry[] {
   if (!prefix.startsWith("channels.telegram_account.")) return entries;
-  return entries.filter((entry) => entry.tab !== "Connection" || entry.path === `${prefix}.native_library`);
+  return entries.filter((entry) => entry.tab !== "Connection");
 }
 
 /**

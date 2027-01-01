@@ -19,7 +19,9 @@ use std::net::{IpAddr, SocketAddr};
 use zeroclaw_config::schema::{Config, TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT, TelegramAccountConfig};
 use zeroclaw_runtime::agent::voice_summary::{VOICE_SUMMARY_TIMEOUT, summarize};
 use zeroclaw_telegram_account_native::{
-    AccountOwnerRequired, BeginEnrollment, LoginMethod, MissingNativeLibrary, WebAccountController,
+    AccountOwnerRequired, AuthenticateEnrollment, ConfigureCredentials, LoginMethod,
+    MissingNativeLibrary, NativeInstallationTrustRequired, PendingSetupIncompatible,
+    WebAccountController,
 };
 use zeroize::Zeroizing;
 
@@ -133,6 +135,36 @@ fn owner_required() -> Response {
         })),
     ))
 }
+fn native_preflight_error(error: anyhow::Error) -> HttpResult<Response> {
+    if error.is::<AccountOwnerRequired>() {
+        return Ok(owner_required());
+    }
+    if error.is::<MissingNativeLibrary>() {
+        return Ok(no_store((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "telegram_native_library_missing", "message": "TDLib library missing"
+            })),
+        )));
+    }
+    if error.is::<NativeInstallationTrustRequired>() {
+        return Ok(no_store((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "telegram_native_trust_required", "message": "TDLib installation is not independently trusted"
+            })),
+        )));
+    }
+    if error.is::<PendingSetupIncompatible>() {
+        return Ok(no_store((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "telegram_pending_incompatible", "message": "Telegram existing pending setup cannot be resumed"
+            })),
+        )));
+    }
+    Err(unavailable(error))
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Preview {
@@ -150,6 +182,13 @@ async fn preview(
     Json(form): Json<Preview>,
 ) -> HttpResult<Response> {
     let (_id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    if let Err(error) = controller.verify_web_installation(
+        &guard.current_config(),
+        &form.alias,
+        form.agent.as_deref(),
+    ) {
+        return native_preflight_error(error);
+    }
     match controller.preview(&guard.current_config(), &form.alias, form.agent.as_deref()) {
         Ok(result) => Ok(no_store(Json(result))),
         Err(error) if error.is::<AccountOwnerRequired>() => Ok(owner_required()),
@@ -165,48 +204,151 @@ async fn preview(
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Begin {
+struct NativeStatusQuery {
     alias: String,
-    agent: String,
-    owner_identity: String,
-    api_id: i32,
-    #[serde(deserialize_with = "secret")]
-    api_hash: Zeroizing<String>,
-    trusted_library_digest: String,
-    #[serde(default)]
-    login_method: LoginMethod,
 }
-async fn begin(
+async fn native_status(
     State(state): State<AppState>,
     Extension(controller): Extension<WebAccountController>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     principal: RequestPrincipal,
-    form: Result<Json<Begin>, axum::extract::rejection::JsonRejection>,
+    Json(form): Json<NativeStatusQuery>,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller
+        .native_library_status(&guard.current_config(), &form.alias, &id)
+        .map(|status| no_store(Json(status)))
+        .map_err(unavailable)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialStatusQuery {
+    alias: String,
+    agent: String,
+}
+async fn credential_status(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<CredentialStatusQuery>,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    if let Err(error) =
+        controller.verify_web_installation(&guard.current_config(), &form.alias, Some(&form.agent))
+    {
+        return native_preflight_error(error);
+    }
+    match controller.credential_status(&guard.current_config(), &form.alias, &form.agent, &id) {
+        Ok(status) => Ok(no_store(Json(status))),
+        Err(error) => native_preflight_error(error),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Credentials {
+    alias: String,
+    agent: String,
+    api_id: i32,
+    #[serde(deserialize_with = "secret")]
+    api_hash: Zeroizing<String>,
+    trusted_library_digest: String,
+}
+async fn configure_credentials(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    form: Result<Json<Credentials>, axum::extract::rejection::JsonRejection>,
 ) -> HttpResult<Response> {
     let Json(form) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
-    // Zeroize every write-only form secret even when authorization fails.
-    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
-    let result = controller
-        .begin(
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    if let Err(error) =
+        controller.verify_web_installation(&guard.current_config(), &form.alias, Some(&form.agent))
+    {
+        return native_preflight_error(error);
+    }
+    match controller
+        .configure_credentials(
             &state.config,
-            BeginEnrollment {
+            ConfigureCredentials {
                 alias: form.alias,
                 agent: form.agent,
                 operator: id,
-                owner_identity: form.owner_identity,
                 api_id: form.api_id,
                 api_hash: form.api_hash,
+                trusted_library_digest: form.trusted_library_digest,
+            },
+        )
+        .await
+    {
+        Ok(()) => Ok(no_store(StatusCode::NO_CONTENT)),
+        Err(error) => native_preflight_error(error),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Authenticate {
+    alias: String,
+    agent: String,
+    trusted_library_digest: String,
+    #[serde(default)]
+    login_method: LoginMethod,
+}
+async fn authenticate(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<Authenticate>,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    if let Err(error) =
+        controller.verify_web_installation(&guard.current_config(), &form.alias, Some(&form.agent))
+    {
+        return native_preflight_error(error);
+    }
+    match controller
+        .begin_authentication(
+            &state.config,
+            AuthenticateEnrollment {
+                alias: form.alias,
+                agent: form.agent,
+                operator: id,
                 trusted_library_digest: form.trusted_library_digest,
                 login_method: form.login_method,
             },
         )
-        .await;
-    match result {
-        Ok(()) => {}
-        Err(error) if error.is::<AccountOwnerRequired>() => return Ok(owner_required()),
-        Err(error) => return Err(unavailable(error)),
+        .await
+    {
+        Ok(()) => Ok(no_store(StatusCode::NO_CONTENT)),
+        Err(error) => native_preflight_error(error),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Access {
+    setup_id: String,
+    owner_identity: String,
+}
+async fn select_access(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<Access>,
+) -> HttpResult<Response> {
+    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller
+        .select_access(&state.config, &id, &form.setup_id, &form.owner_identity)
+        .await
+        .map_err(unavailable)?;
     Ok(no_store(StatusCode::NO_CONTENT))
 }
 #[derive(Deserialize)]
@@ -677,7 +819,26 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
     Router::new()
         .route("/api/telegram-account/onboarding/status", get(status))
         .route("/api/telegram-account/onboarding/preview", post(preview))
-        .route("/api/telegram-account/onboarding/begin", post(begin))
+        .route(
+            "/api/telegram-account/onboarding/credentials",
+            post(configure_credentials),
+        )
+        .route(
+            "/api/telegram-account/onboarding/native/status",
+            post(native_status),
+        )
+        .route(
+            "/api/telegram-account/onboarding/credentials/status",
+            post(credential_status),
+        )
+        .route(
+            "/api/telegram-account/onboarding/authenticate",
+            post(authenticate),
+        )
+        .route(
+            "/api/telegram-account/onboarding/access",
+            post(select_access),
+        )
         .route("/api/telegram-account/onboarding/answer", post(answer))
         .route("/api/telegram-account/onboarding/confirm", post(confirm))
         .route("/api/telegram-account/onboarding/cancel", post(cancel))
@@ -1256,11 +1417,17 @@ mod tests {
             Some("http://localhost:42617"),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-store"
         );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+            "telegram_native_trust_required"
+        );
+        assert!(!root.join("enrollment").exists());
 
         // A local reverse proxy is not direct enrollment transport.
         let mut request = Request::builder()

@@ -4,10 +4,9 @@ import { Puzzle, Check, Zap, ArrowRight } from 'lucide-react';
 import type { Integration } from '@/types/api';
 import { getIntegrations } from '@/lib/api';
 import { t, type TranslationKey } from '@/lib/i18n';
-import { Badge, Card, PageHeader } from '@/components/ui';
+import { Badge, Button, Card, PageHeader } from '@/components/ui';
 import type { BadgeTone } from '@/components/ui';
 import { configHref } from '@/pages/integrations.logic';
-import { TelegramAccountOnboarding } from '@/components/TelegramAccountOnboarding';
 
 function statusBadge(status: Integration['status']) {
   switch (status) {
@@ -94,7 +93,11 @@ export default function Integrations() {
         actions={<Badge tone="neutral">{integrations.length}</Badge>}
       />
 
-      <TelegramAccountOnboarding />
+      <Card className="p-4 space-y-2">
+        <h2 className="font-semibold">{t('telegram_account.title')}</h2>
+        <p className="text-sm text-pc-text-muted">{t('telegram_account.owner_required')}</p>
+        <Button variant="ghost" onClick={()=>navigate('/config/channels/telegram_account')}>{t('telegram_account.settings')}</Button>
+      </Card>
 
       {error ? (
         <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error">

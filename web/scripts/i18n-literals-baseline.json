@@ -138,6 +138,5 @@
   ["src/pages/Sops.tsx","prop:placeholder","path.to.field",1,"technical: expression or field path example"],
   ["src/pages/Tools.tsx","text","allowed_tools",1,"technical: configuration, filesystem or event identifier"],
   ["src/pages/Tools.tsx","text","excluded_tools",1,"technical: configuration, filesystem or event identifier"],
-  ["src/pages/Tools.tsx","text","risk_profiles.&lt;name&gt;.allowed_tools",1,"technical: configuration, filesystem or event identifier"],
-  ["src/components/TelegramAccountOnboarding.tsx","text","SHA-256:",1,"technical: cryptographic digest algorithm identifier"]
+  ["src/pages/Tools.tsx","text","risk_profiles.&lt;name&gt;.allowed_tools",1,"technical: configuration, filesystem or event identifier"]
 ]
