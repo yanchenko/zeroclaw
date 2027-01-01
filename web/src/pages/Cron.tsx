@@ -38,7 +38,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useId, useState } from 'react';
 
 function formatDate(iso: string | null): string {
   if (!iso) return '-';
@@ -207,6 +207,8 @@ export default function Cron() {
   // Unified modal: null = closed, 'add' = adding, CronJob = editing
   const [modalJob, setModalJob] = useState<CronJob | 'add' | null>(null);
 
+  const formId = useId();
+
   // Shared form state for both add and edit
   const [formName, setFormName] = useState('');
   const [formSchedule, setFormSchedule] = useState(CRON_DEFAULT_EXPRESSION);
@@ -231,6 +233,7 @@ export default function Cron() {
 
   const isEditing = modalJob !== null && modalJob !== 'add';
   const editingJob = isEditing ? (modalJob as CronJob) : null;
+  const AgentCaption = isEditing ? 'span' : 'label';
   const canEditSchedule =
     modalJob === 'add' ||
     (editingJob !== null && getGuidedCronExpression(editingJob.schedule) !== undefined);
@@ -668,9 +671,9 @@ export default function Cron() {
             )}
             <div className="space-y-4">
               <div>
-                <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                <span id={`${formId}-job-type`} className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                   {t('cron.job_type')}
-                </label>
+                </span>
                 {isEditing ? (
                   <span
                     className={[
@@ -683,7 +686,7 @@ export default function Cron() {
                     {t(formJobType === 'shell' ? 'cron.job_type_shell' : 'cron.job_type_agent')}
                   </span>
                 ) : (
-                  <div className="flex gap-2">
+                  <div role="group" aria-labelledby={`${formId}-job-type`} className="flex gap-2">
                     <button
                       type="button"
                       onClick={() => setFormJobType('shell')}
@@ -708,9 +711,9 @@ export default function Cron() {
                 )}
               </div>
               <div>
-                <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                <AgentCaption htmlFor={isEditing ? undefined : `${formId}-agent`} className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                   {t('cron.agent_label')} {!isEditing && <span className="text-status-error">*</span>}
-                </label>
+                </AgentCaption>
                 {isEditing ? (
                   // patchCronJob does NOT accept `agent`, so on edit this is a
                   // read-only display of the job's current agent — shown (not
@@ -721,6 +724,7 @@ export default function Cron() {
                 ) : (
                   <>
                     <select
+                      id={`${formId}-agent`}
                       value={formAgent}
                       onChange={(e) => setFormAgent(e.target.value)}
                       className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm appearance-none cursor-pointer"
@@ -742,16 +746,16 @@ export default function Cron() {
                 )}
               </div>
               <div>
-                <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                <label htmlFor={`${formId}-name`} className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                   {t('cron.name_optional')}
                 </label>
-                <input type="text" value={formName} onChange={(e) => setFormName(e.target.value)} placeholder={t('cron.name_placeholder')} className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm" />
+                <input id={`${formId}-name`} type="text" value={formName} onChange={(e) => setFormName(e.target.value)} placeholder={t('cron.name_placeholder')} className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm" />
               </div>
-              <div>
-                <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+              <div role={canEditSchedule ? 'group' : undefined} aria-labelledby={canEditSchedule ? `${formId}-schedule` : undefined}>
+                <span id={`${formId}-schedule`} className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                   {t('cron.schedule_required')}
                   {canEditSchedule && <span className="text-status-error"> *</span>}
-                </label>
+                </span>
                 {canEditSchedule ? (
                   <CronFieldsInput
                     value={formSchedule}
@@ -774,19 +778,20 @@ export default function Cron() {
               </div>
               {canEditTimezone && (
                 <div>
-                  <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                  <label htmlFor={`${formId}-timezone`} className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                     {t('cron.timezone')}
                   </label>
-                  <input type="text" value={formTimezone} onChange={(e) => setFormTimezone(e.target.value)} placeholder={t('cron.timezone_placeholder')} className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm font-mono" />
+                  <input id={`${formId}-timezone`} type="text" value={formTimezone} onChange={(e) => setFormTimezone(e.target.value)} placeholder={t('cron.timezone_placeholder')} className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2.5 text-sm font-mono" />
                 </div>
               )}
 
               {formJobType === 'shell' ? (
                 <div>
-                  <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                  <label htmlFor={`${formId}-command`} className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                     {t('cron.command_required')} <span className="text-status-error">*</span>
                   </label>
                   <textarea
+                    id={`${formId}-command`}
                     value={formCommand}
                     onChange={(e) => setFormCommand(e.target.value)}
                     placeholder={t('cron.command_placeholder')}
@@ -797,10 +802,11 @@ export default function Cron() {
               ) : (
                 <>
                   <div>
-                    <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                    <label htmlFor={`${formId}-prompt`} className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                       {t('cron.prompt_required')} <span className="text-status-error">*</span>
                     </label>
                     <textarea
+                      id={`${formId}-prompt`}
                       value={formPrompt}
                       onChange={(e) => setFormPrompt(e.target.value)}
                       placeholder={t('cron.prompt_placeholder')}
@@ -816,25 +822,25 @@ export default function Cron() {
                   {isEditing ? (
                     <>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <span className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                           {t('cron.model_optional')}
-                        </label>
+                        </span>
                         <span className="inline-flex items-center px-3 py-2 rounded-[var(--radius-md)] text-sm font-medium border border-pc-border text-pc-text-secondary font-mono">
                           {formModel.trim() || t('cron.model_default')}
                         </span>
                       </div>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <span className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                           {t('cron.session_target')}
-                        </label>
+                        </span>
                         <span className="inline-flex items-center px-3 py-2 rounded-[var(--radius-md)] text-sm font-medium border border-pc-border text-pc-text-secondary">
                           {t(formSessionTarget === 'main' ? 'cron.session_main' : 'cron.session_isolated')}
                         </span>
                       </div>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <span className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                           {t('cron.allowed_tools_optional')}
-                        </label>
+                        </span>
                         <span className="inline-flex items-center px-3 py-2 rounded-[var(--radius-md)] text-sm font-medium border border-pc-border text-pc-text-secondary font-mono break-all">
                           {formAllowedTools.trim() || t('cron.all_tools')}
                         </span>
@@ -843,10 +849,11 @@ export default function Cron() {
                   ) : (
                     <>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <label htmlFor={`${formId}-model`} className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                           {t('cron.model_optional')}
                         </label>
                         <input
+                          id={`${formId}-model`}
                           type="text"
                           value={formModel}
                           onChange={(e) => setFormModel(e.target.value)}
@@ -855,10 +862,10 @@ export default function Cron() {
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <span id={`${formId}-session-target`} className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                           {t('cron.session_target')}
-                        </label>
-                        <div className="flex gap-2">
+                        </span>
+                        <div role="group" aria-labelledby={`${formId}-session-target`} className="flex gap-2">
                           <button
                             type="button"
                             onClick={() => setFormSessionTarget('isolated')}
@@ -882,7 +889,7 @@ export default function Cron() {
                         </div>
                       </div>
                       <div>
-                        <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                        <label htmlFor={`${formId}-allowed-tools`} className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                           {t('cron.allowed_tools_optional')}
                         </label>
                         {/* The form keeps `formAllowedTools` as the canonical
@@ -892,7 +899,7 @@ export default function Cron() {
                             string[] and writes the selection back joined with
                             ', '. */}
                         <ToolPicker
-                          id="cron-allowed-tools"
+                          id={`${formId}-allowed-tools`}
                           agent={formAgent || undefined}
                           value={formAllowedTools
                             .split(',')
@@ -933,9 +940,9 @@ export default function Cron() {
                 // delivery config renders read-only (populated from the job)
                 // instead of being hidden.
                 <div className="border-t border-pc-border pt-4">
-                  <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                  <span className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                     {t('cron.delivery')}
-                  </label>
+                  </span>
                   {formDeliveryMode === 'announce' ? (
                     <div className="space-y-1.5 text-sm">
                       <div className="flex items-center gap-2">
@@ -965,10 +972,10 @@ export default function Cron() {
                   </p>
                 </div>
               ) : (
-                <div className="border-t border-pc-border pt-4">
-                  <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
+                <div role="group" aria-labelledby={`${formId}-delivery`} className="border-t border-pc-border pt-4">
+                  <span id={`${formId}-delivery`} className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
                     {t('cron.delivery')}
-                  </label>
+                  </span>
                   <div className="flex gap-2 mb-2">
                     <button
                       type="button"
@@ -994,6 +1001,7 @@ export default function Cron() {
                   {formDeliveryMode === 'announce' && (
                     <div className="space-y-2">
                       <select
+                        aria-label={t('cron.delivery_channel')}
                         value={formDeliveryChannel}
                         onChange={(e) => setFormDeliveryChannel(e.target.value)}
                         className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 w-full px-3 py-2 text-sm appearance-none cursor-pointer"
@@ -1012,6 +1020,7 @@ export default function Cron() {
                       </select>
                       <input
                         type="text"
+                        aria-label={t('cron.delivery_to')}
                         value={formDeliveryTo}
                         onChange={(e) => setFormDeliveryTo(e.target.value)}
                         placeholder={t('cron.delivery_to_placeholder')}
