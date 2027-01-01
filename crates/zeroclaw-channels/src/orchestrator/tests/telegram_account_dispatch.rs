@@ -2067,14 +2067,15 @@ async fn telegram_account_sop_gate_delivers_and_resolves_durable_owner_vote() {
         alias: Some(ALIAS.into()),
         channel: f.channel.clone(),
     }]);
-    let recovery = tokio::spawn(recover_native_sop_gates_once(
+    let recovery = recover_native_sop_gates_once(
         f.channel.clone(),
         engine.clone(),
         key.clone(),
         "42".into(),
         candidates,
         CancellationToken::new(),
-    ));
+    );
+    let recovery = ::zeroclaw_spawn::spawn!(recovery);
     assert_eq!(f.sent_count(), 0);
     let ticket = f.prepare_native_chat_consent().await.unwrap();
     f.grant_native_chat_consent_with_proactive(ticket, true)

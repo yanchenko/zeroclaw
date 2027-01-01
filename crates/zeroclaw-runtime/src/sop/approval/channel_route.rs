@@ -395,10 +395,15 @@ impl ApprovalRouteAdapter for ChannelRouteAdapter {
     ) -> anyhow::Result<()> {
         let (channel_key, msg) = build_delivery(kind, route, notice)?;
         if zeroclaw_config::cron_delivery::is_private_account_delivery_namespace(&channel_key) {
-            let resolver = self
-                .protected_gate_resolver
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("protected SOP gate route unavailable"))?;
+            let resolver = self.protected_gate_resolver.clone().ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                    "protected SOP gate route unavailable"
+                );
+                anyhow::Error::msg("protected SOP gate route unavailable")
+            })?;
             // Resolve the exact native registration before spawning, so a
             // notice from before registration cannot race into a later one.
             let (channel, agent, authority) =
