@@ -6703,6 +6703,24 @@ impl Config {
             .unwrap_or_else(|| std::path::PathBuf::from("."))
     }
 
+    /// Trusted server-local TDLib candidate. Enrollment verifies the canonical
+    /// path and digest before opening it.
+    #[must_use]
+    pub fn telegram_account_native_library_path(&self, alias: &str) -> std::path::PathBuf {
+        if let Some(profile) = self.channels.telegram_account.get(alias)
+            && !profile.native_library.is_empty()
+        {
+            return std::path::PathBuf::from(&profile.native_library);
+        }
+        self.install_root_dir()
+            .join("lib")
+            .join(if cfg!(target_os = "macos") {
+                "libtdjson.dylib"
+            } else {
+                "libtdjson.so"
+            })
+    }
+
     /// Resolve an aliased-agent config by alias. `None` when the alias
     /// isn't configured; callers should treat this as a config error
     /// rather than synthesizing a default.
@@ -20647,7 +20665,8 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Connection)]
     pub api_id: i32,
-    /// Trusted absolute TDLib native library path.
+    /// Absolute TDLib library override. Leave empty before enrollment to use the installed library.
+    /// If it is missing, install TDLib in the server installation lib directory before enrollment.
     #[serde(default)]
     #[tab(Connection)]
     pub native_library: String,

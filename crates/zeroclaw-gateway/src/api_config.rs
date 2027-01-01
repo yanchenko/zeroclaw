@@ -197,6 +197,10 @@ pub struct ListEntry {
     pub type_hint: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<serde_json::Value>,
+    /// Server-derived effective value for an unset field. Display only; must
+    /// not be sent back as a configured value unless explicitly entered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_default: Option<String>,
     pub populated: bool,
     pub is_secret: bool,
     /// Whether this field was populated by a `ZEROCLAW_*` env-var override
@@ -2311,6 +2315,7 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
                 kind: prop_kind_wire(info.kind),
                 type_hint: info.type_hint,
                 value,
+                effective_default: None,
                 populated,
                 is_secret: is_sensitive,
                 is_env_overridden,
@@ -2356,6 +2361,29 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
                         .cloned()
                         .collect(),
                 );
+            }
+        }
+    }
+
+    // Show the existing server-local default for an unenrolled account; do
+    // not save it or bypass the enrollment path/digest verification.
+    for entry in &mut entries {
+        if let Some(alias) = entry
+            .path
+            .strip_prefix("channels.telegram_account.")
+            .and_then(|path| path.strip_suffix(".native_library"))
+            && config
+                .channels
+                .telegram_account
+                .get(alias)
+                .is_some_and(|profile| profile.native_library.is_empty())
+        {
+            let path = config.telegram_account_native_library_path(alias);
+            if path.is_absolute()
+                && let Ok(path) = path.canonicalize()
+                && path.is_file()
+            {
+                entry.effective_default = Some(path.to_string_lossy().into_owned());
             }
         }
     }
@@ -9208,6 +9236,7 @@ mod tests {
             kind: "string",
             type_hint: "Option<String>",
             value: None,
+            effective_default: None,
             populated: true,
             is_secret: true,
             is_env_overridden: false,

@@ -425,17 +425,7 @@ fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
     }
     // Native code paths are not accepted from an HTTP request. Reuse an
     // explicitly configured local profile or the installed trusted location.
-    let library = match profile.filter(|p| !p.native_library.is_empty()) {
-        Some(profile) => PathBuf::from(&profile.native_library),
-        None => config
-            .install_root_dir()
-            .join("lib")
-            .join(if cfg!(target_os = "macos") {
-                "libtdjson.dylib"
-            } else {
-                "libtdjson.so"
-            }),
-    };
+    let library = config.telegram_account_native_library_path(alias);
     ensure!(
         library.is_absolute(),
         "Telegram native library path must be absolute"
