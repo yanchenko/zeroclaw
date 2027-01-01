@@ -1,6 +1,35 @@
-# Fork upstream submission lifecycle
+# Fork PR authoring and upstream submission lifecycle
 
 This document applies only to the `yanchenko/zeroclaw` fork. It is maintained on `tracking/upstream-submissions`; never merge this tracking branch into product or upstream branches.
+
+## Agent isolation and PR descriptions (all fork and upstream PRs)
+
+This is mandatory for every new task and every new or substantively updated PR in
+this project, including internal Draft PRs in the fork.
+
+- Start a fresh agent with no inherited conversation context for each independent
+  task or PR. Give it only the scoped requirements, exact source/base, relevant
+  dependencies, project rules and acceptance checks. Reuse an agent only for
+  a genuine continuation or correction of the same task/PR.
+- Write the PR for its reviewers, not as an activity report. Use the repository's
+  applicable template; keep only the reason, meaningful changes and scope,
+  compatibility/security/rollback where relevant, reproducible checks and honest
+  evidence gaps. Do not add invented sections such as "Unslop", internal review
+  or skill names, agent handoffs, failed intermediate attempts, temporary test
+  setup/cleanup, or process narration. Include a technical design decision only
+  when it materially helps a reviewer understand the actual diff.
+- Before any create or substantive title/body edit, have a separate fresh-context
+  reviewer compare the proposed title/body against the exact current head/base,
+  diff, applicable template, linked dependencies and actual CI evidence. Review
+  the description independently of the implementation/review history. Reject
+  mixed-task details, stale status, unsupported claims and unnecessary prose;
+  fix them before publishing. A Draft may honestly say checks are pending.
+  When current CI completes or the head changes, refresh the material testing
+  evidence without copying logs or claiming a full gate from a fast check.
+- The coordinator owns final wording and verification of the published body.
+  This is a lightweight editorial gate, not an additional CI build or an
+  arbitrary word cap. Upstream submissions also require the exact preflight
+  receipt described below.
 
 ## Mandatory pre-submission description check
 
