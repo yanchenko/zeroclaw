@@ -6074,6 +6074,10 @@ impl Attributable for TelegramAccountChannel {
 }
 #[async_trait::async_trait]
 impl Channel for TelegramAccountChannel {
+    fn supports_runtime_model_switch(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         KIND
     }

@@ -1532,6 +1532,13 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         Ok(false)
     }
 
+    /// Whether this adapter supports selecting the owning agent's text model,
+    /// provider and visible configuration through ordinary runtime commands.
+    /// This is transport support, not authority to change agent-wide settings.
+    fn supports_runtime_model_switch(&self) -> bool {
+        false
+    }
+
     /// Listener health as the channel itself last observed it.
     ///
     /// `health_check` is an *active* probe: implementations reach the remote
@@ -1618,12 +1625,14 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         self.send(&SendMessage::new(trimmed, recipient)).await
     }
 
-    /// Signal that the bot is processing a response (e.g. "typing" indicator).
+    /// Send one bounded typing-indicator refresh. The caller owns refresh
+    /// cadence and cancellation; implementations must not start recurring tasks.
     async fn start_typing(&self, _recipient: &str) -> anyhow::Result<()> {
         Ok(())
     }
 
-    /// Stop any active typing indicator.
+    /// Stop the typing indicator if the transport supports explicit cancellation.
+    /// A transport with expiring indicators may implement this as a no-op.
     async fn stop_typing(&self, _recipient: &str) -> anyhow::Result<()> {
         Ok(())
     }

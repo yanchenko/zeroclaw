@@ -1436,6 +1436,9 @@ impl ConversationLaneRegistry {
                 .is_some_and(|registration| registration.cancellation.is_cancelled())
         {
             if !self.cancel.is_cancelled()
+                && !(turn.msg.channel == TELEGRAM_ACCOUNT_KIND
+                    && turn.registration.is_some()
+                    && turn_cancel.is_cancelled())
                 && let Some(receipt) = &turn.ingress_receipt
             {
                 receipt.control_returned("queued_cancelled").await;
@@ -1464,9 +1467,21 @@ impl ConversationLaneRegistry {
         // The execution permit is taken here and nowhere earlier: waiting
         // in a conversation-local queue must never consume the global
         // in-flight budget.
+        let native_registration = (turn.msg.channel == TELEGRAM_ACCOUNT_KIND)
+            .then_some(turn.registration.as_ref())
+            .flatten();
+        let permit_cancel =
+            native_registration.map_or(&turn_cancel, |registration| &registration.cancellation);
         let permit = match tokio::select! {
             biased;
-            () = turn_cancel.cancelled() => return,
+            () = permit_cancel.cancelled() => {
+                if native_registration.is_some() && !turn_cancel.is_cancelled() && !self.cancel.is_cancelled()
+                    && let Some(receipt) = &turn.ingress_receipt
+                {
+                    receipt.control_returned("queued_cancelled").await;
+                }
+                return;
+            },
             permit = Arc::clone(&self.semaphore).acquire_owned() => permit,
         } {
             Ok(permit) => permit,
@@ -1634,6 +1649,15 @@ async fn route_inbound_slot(
     };
 
     let scoped_native_cancel = lanes.native_turn_cancel(&turn).cloned();
+    let native_account_turn =
+        turn.msg.channel == TELEGRAM_ACCOUNT_KIND && turn.registration.is_some();
+    let hook_cancel = if native_account_turn {
+        turn.registration
+            .as_ref()
+            .map(|registration| registration.cancellation.clone())
+    } else {
+        scoped_native_cancel.clone()
+    };
     if scoped_native_cancel
         .as_ref()
         .is_some_and(CancellationToken::is_cancelled)
@@ -1643,6 +1667,10 @@ async fn route_inbound_slot(
             .is_some_and(|registration| registration.cancellation.is_cancelled())
     {
         if !lanes.cancel.is_cancelled()
+            && !(native_account_turn
+                && scoped_native_cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled))
             && let Some(receipt) = &turn.ingress_receipt
         {
             receipt.control_returned("queued_cancelled").await;
@@ -1705,7 +1733,7 @@ async fn route_inbound_slot(
                 }
                 hooked = run_inbound_message_hook(&ctx, turn.msg) => hooked,
             }
-        } else if let Some(cancel) = scoped_native_cancel.as_ref() {
+        } else if let Some(cancel) = hook_cancel.as_ref() {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => None,
@@ -1716,7 +1744,13 @@ async fn route_inbound_slot(
         }
     };
     let Some(hooked) = hooked else {
-        if let Some(receipt) = &turn.ingress_receipt {
+        if !(native_account_turn
+            && (lanes.cancel.is_cancelled()
+                || scoped_native_cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)))
+            && let Some(receipt) = &turn.ingress_receipt
+        {
             receipt.control_returned("hook_cancelled").await;
         }
         return;
@@ -1742,6 +1776,10 @@ async fn route_inbound_slot(
         LaneAdmission::Enqueued => {}
         LaneAdmission::Refused(refused) => {
             if !lanes.cancel.is_cancelled()
+                && !(native_account_turn
+                    && scoped_native_cancel
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled))
                 && let Some(receipt) = &refused.ingress_receipt
             {
                 receipt.control_returned("lane_refused").await;
@@ -1758,6 +1796,10 @@ async fn route_inbound_slot(
         // completion for any waiting successor) and its admission permit.
         LaneAdmission::Canceled(canceled) => {
             if !lanes.cancel.is_cancelled()
+                && !(native_account_turn
+                    && scoped_native_cancel
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled))
                 && let Some(receipt) = &canceled.ingress_receipt
             {
                 receipt.control_returned("queued_cancelled").await;
@@ -1886,6 +1928,9 @@ fn spawn_debounce_forwarder(
 struct InFlightSenderTaskState {
     task_id: u64,
     cancellation: CancellationToken,
+    /// The admitted native adapter, so a replaced account instance cannot
+    /// cancel a different generation's turn through the same route key.
+    native_account: Option<Arc<dyn Channel>>,
     completion: Arc<InFlightTaskCompletion>,
     /// The debounce bucket this turn's payload is retained in for as long as
     /// its window is open. A turn killed before its window fires leaves that
@@ -2288,13 +2333,37 @@ fn is_stop_command(content: &str) -> bool {
         return false;
     }
     let cmd = trimmed.split_whitespace().next().unwrap_or("");
-    let base = cmd.split('@').next().unwrap_or(cmd);
-    base.eq_ignore_ascii_case("/stop")
+    zeroclaw_commands::parse_command_token(cmd, zeroclaw_commands::CommandSurface::Channel)
+        .is_some_and(|parsed| parsed.command.id == zeroclaw_commands::BuiltinCommandId::Stop)
 }
 
 fn stop_reply_message(msg: &ChannelMessage, reply: impl Into<String>) -> SendMessage {
     // Operational /stop acks are system text, not conversational replies.
     SendMessage::reply_to(msg, reply).suppress_voice()
+}
+
+async fn send_native_stop_reply(
+    receipt: IngressReceipt,
+    mut reply: SendMessage,
+    generation: CancellationToken,
+) {
+    if generation.is_cancelled() {
+        return;
+    }
+    reply.cancellation_token = Some(generation.clone());
+    // The native final-reply lane owns the deadline and terminal receipt.
+    if let Err(error) = receipt.channel.send_final(&reply).await {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(serde_json::json!({"error":error.to_string()})),
+            "Account stop acknowledgment failed"
+        );
+    }
+    if !generation.is_cancelled() {
+        receipt.returned().await;
+    }
 }
 
 /// Every XML-ish element name that opens a tool-CALL envelope, longest first so
@@ -3178,20 +3247,6 @@ fn strip_tool_summary_prefix(text: &str) -> String {
     text.to_string()
 }
 
-fn supports_runtime_model_switch(channel_name: &str) -> bool {
-    matches!(
-        channel_name,
-        "telegram"
-            | "discord"
-            | "matrix"
-            | "slack"
-            | "wecom_ws"
-            | "whatsapp"
-            | "whatsapp-web"
-            | "whatsapp_web"
-    )
-}
-
 fn should_bypass_reply_intent_precheck(
     msg: &zeroclaw_api::channel::ChannelMessage,
     direct_message: bool,
@@ -3266,17 +3321,17 @@ fn resolve_channel_thinking(
 /// intercepts before the model (`/stop`, or a runtime command such as `/new`),
 /// which must reach it verbatim.
 #[cfg(any(feature = "channel-matrix", test))]
-pub(crate) fn context_insertion_point(channel_name: &str, content: &str) -> Option<usize> {
+pub(crate) fn context_insertion_point(model_switch: bool, content: &str) -> Option<usize> {
     let at = zeroclaw_runtime::agent::thinking::parse_thinking_directive(content)
         .map_or(0, |(_, rest)| content.len() - rest.len());
     let rest = content.get(at..)?;
     let control = rest.trim().is_empty()
         || is_stop_command(rest)
-        || parse_runtime_command(channel_name, rest).is_some();
+        || parse_runtime_command(model_switch, rest).is_some();
     (!control).then_some(at)
 }
 
-fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRuntimeCommand> {
+fn parse_runtime_command(model_switch: bool, content: &str) -> Option<ChannelRuntimeCommand> {
     let trimmed = content.trim();
     if !trimmed.starts_with('/') {
         return None;
@@ -3284,23 +3339,31 @@ fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRun
 
     let mut parts = trimmed.split_whitespace();
     let command_token = parts.next()?;
-    let base_command = command_token
-        .split('@')
-        .next()
-        .unwrap_or(command_token)
-        .to_ascii_lowercase();
+    use zeroclaw_commands::{BuiltinCommandId, CommandExecution, CommandSurface};
+    let spec =
+        zeroclaw_commands::parse_command_token(command_token, CommandSurface::Channel)?.command;
+    // Catalog aliases may belong to another surface. Retain the established
+    // canonical channel tokens (including the optional @bot suffix).
+    if spec.execution != CommandExecution::RuntimeCommand
+        || !command_token[1..]
+            .split('@')
+            .next()
+            .is_some_and(|token| token.eq_ignore_ascii_case(spec.name))
+    {
+        return None;
+    }
 
-    match base_command.as_str() {
+    match spec.id {
         // `/new` and bare `/clear` are available on every channel — no model-switch gate.
-        "/new" => Some(ChannelRuntimeCommand::NewSession),
-        "/clear" => {
+        BuiltinCommandId::New => Some(ChannelRuntimeCommand::NewSession),
+        BuiltinCommandId::Clear => {
             if parts.next().is_none() {
                 Some(ChannelRuntimeCommand::NewSession)
             } else {
                 None
             }
         }
-        "/thinking" => {
+        BuiltinCommandId::Thinking => {
             let arg = parts.next();
             if parts.next().is_some() {
                 Some(ChannelRuntimeCommand::InvalidThinking(
@@ -3314,7 +3377,7 @@ fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRun
             }
         }
         // Model/model_provider switching is channel-gated.
-        "/models" if supports_runtime_model_switch(channel_name) => {
+        BuiltinCommandId::Models if model_switch => {
             if let Some(model_provider) = parts.next() {
                 Some(ChannelRuntimeCommand::SetProvider(
                     model_provider.trim().to_string(),
@@ -3323,7 +3386,7 @@ fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRun
                 Some(ChannelRuntimeCommand::ShowProviders)
             }
         }
-        "/model" if supports_runtime_model_switch(channel_name) => {
+        BuiltinCommandId::Model if model_switch => {
             let rest: Vec<&str> = parts.collect();
             // An optional leading `--user|--agent` flag selects the override
             // scope; without it, bare `/model <ref>` keeps its existing
@@ -3344,9 +3407,7 @@ fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRun
                 (Some(scope), false) => Some(ChannelRuntimeCommand::SetModelScoped(scope, model)),
             }
         }
-        "/config" if supports_runtime_model_switch(channel_name) => {
-            Some(ChannelRuntimeCommand::ShowConfig)
-        }
+        BuiltinCommandId::Config if model_switch => Some(ChannelRuntimeCommand::ShowConfig),
         _ => None,
     }
 }
@@ -6182,7 +6243,9 @@ fn is_bare_model_picker_command(content: &str) -> bool {
     let base = command_parts.next().unwrap_or_default();
     let bot_name = command_parts.next();
     command_parts.next().is_none()
-        && base.eq_ignore_ascii_case("/model")
+        && base.starts_with('/')
+        && zeroclaw_commands::parse_command_token(base, zeroclaw_commands::CommandSurface::Channel)
+            .is_some_and(|parsed| parsed.command.id == zeroclaw_commands::BuiltinCommandId::Model)
         && bot_name.is_none_or(|name| !name.is_empty())
 }
 
@@ -6196,7 +6259,7 @@ async fn handle_runtime_command_if_needed(
     msg: &zeroclaw_api::channel::ChannelMessage,
     target_channel: Option<&Arc<dyn Channel>>,
 ) -> bool {
-    handle_runtime_command_for_delivery(ctx, msg, target_channel, &msg.id).await
+    handle_runtime_command_for_delivery(ctx, msg, target_channel, &msg.id, None).await
 }
 
 /// Handle a runtime command while keeping picker-delivery bookkeeping bound
@@ -6208,11 +6271,14 @@ async fn handle_runtime_command_for_delivery(
     msg: &zeroclaw_api::channel::ChannelMessage,
     target_channel: Option<&Arc<dyn Channel>>,
     delivery_message_id: &str,
+    bound_reply: Option<(&IngressReceipt, &CancellationToken)>,
 ) -> bool {
     #[cfg(not(feature = "channel-telegram"))]
     let _ = delivery_message_id;
 
-    let Some(command) = parse_runtime_command(&msg.channel, &msg.content) else {
+    let model_switch =
+        target_channel.is_some_and(|channel| channel.supports_runtime_model_switch());
+    let Some(command) = parse_runtime_command(model_switch, &msg.content) else {
         return false;
     };
 
@@ -6278,6 +6344,14 @@ async fn handle_runtime_command_for_delivery(
                     match get_or_create_provider(ctx, &provider_ref, None, &defaults_snapshot).await
                     {
                         Ok(_) => {
+                            if let Some((receipt, cancel)) = bound_reply
+                                && (cancel.is_cancelled()
+                                    || receipt.channel.inbound_media_status(&receipt.message).await
+                                        != zeroclaw_api::channel::DeferredMediaStatus::None
+                                    || cancel.is_cancelled())
+                            {
+                                return true;
+                            }
                             current.model_provider = provider_ref.clone();
                             current.automatic = false;
                             // A plain profile selection carries no route
@@ -6605,10 +6679,14 @@ async fn handle_runtime_command_for_delivery(
         ),
     };
 
-    if let Err(err) = channel
-        .send(&SendMessage::reply_to(msg, response).suppress_voice())
-        .await
-    {
+    let mut reply = SendMessage::reply_to(msg, response).suppress_voice();
+    let result = if let Some((_, cancel)) = bound_reply {
+        reply.cancellation_token = Some(cancel.clone());
+        channel.send_final(&reply).await
+    } else {
+        channel.send(&reply).await
+    };
+    if let Err(err) = result {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -9629,6 +9707,10 @@ impl ::zeroclaw_api::attribution::Attributable for ApprovalTypingChannel {
 // approval boundary instead of acting as a general channel facade.
 #[async_trait::async_trait]
 impl Channel for ApprovalTypingChannel {
+    fn supports_runtime_model_switch(&self) -> bool {
+        self.inner.supports_runtime_model_switch()
+    }
+
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -9816,8 +9898,8 @@ fn telegram_account_group_shape(msg: &ChannelMessage) -> bool {
         && msg.conversation_scope == ChannelConversationScope::ReplyTarget
 }
 
-/// Protected account surface remains plain text only. Control messages are
-/// not offered to the existing early SOP/stop handlers for this route.
+/// Protected account text is bounded; direct-message runtime controls are
+/// explicitly allowed without extending group control authority.
 fn telegram_account_text_envelope(msg: &ChannelMessage) -> bool {
     let scoped = telegram_account_group_shape(msg)
         || (msg.thread_ts.is_none()
@@ -9844,7 +9926,9 @@ fn telegram_account_text_envelope(msg: &ChannelMessage) -> bool {
         || msg.voice_origin
         || msg.content.trim().is_empty()
         || msg.content.len() > 16 * 1024
-        || msg.content.trim_start().starts_with('/'))
+        || (msg.content.trim_start().starts_with('/')
+            && (telegram_account_group_shape(msg)
+                || (!is_stop_command(&msg.content) && parse_runtime_command(true, &msg.content).is_none()))))
 }
 
 fn telegram_account_gate_text(msg: &ChannelMessage) -> bool {
@@ -9919,6 +10003,9 @@ async fn run_inbound_message_hook(
     };
 
     let private = is_private_account_namespace(&msg.channel);
+    let account = is_telegram_account_namespace(&msg.channel);
+    let literal_command =
+        (account && msg.content.trim_start().starts_with('/')).then(|| msg.content.clone());
     let envelope = private.then(|| (msg.channel.clone(), TelegramAccountEnvelope::capture(&msg)));
     match hooks.run_on_message_received(msg).await {
         zeroclaw_runtime::hooks::HookResult::Cancel(reason) => {
@@ -9935,6 +10022,11 @@ async fn run_inbound_message_hook(
                 if !private_account_message(&modified)
                     || modified.channel != kind
                     || TelegramAccountEnvelope::capture(&modified) != original
+                    || (account
+                        && match literal_command.as_ref() {
+                            Some(literal) => modified.content != *literal,
+                            None => modified.content.trim_start().starts_with('/'),
+                        })
                 {
                     return None;
                 }
@@ -10033,6 +10125,19 @@ impl IngressReceipt {
             );
         }
     }
+    async fn returned(&self) {
+        if let Err(error) = self.channel.inbound_returned(&self.message).await {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(
+                        serde_json::json!({"stage":"inbound_returned","error":error.to_string()})
+                    ),
+                "Channel ingress return receipt failed"
+            );
+        }
+    }
     fn new(channel: Arc<dyn Channel>, msg: &ChannelMessage) -> Self {
         let mut message = ChannelMessage::new(
             &msg.id,
@@ -10092,7 +10197,7 @@ fn strict_speech_message_shape(message: &ChannelMessage) -> bool {
     crate::speech_ingress::is_plain_sender_scoped(message)
         && !message.content.trim().is_empty()
         && !is_stop_command(&message.content)
-        && parse_runtime_command(&message.channel, &message.content).is_none()
+        && parse_runtime_command(false, &message.content).is_none()
 }
 
 #[cfg(test)]
@@ -10125,6 +10230,7 @@ async fn process_channel_message_with_delivery_id(
         inbound_content,
         turn_lease,
         receipt,
+        None,
     )
     .await;
 }
@@ -10136,10 +10242,23 @@ async fn process_channel_message_with_ingress(
     mut inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
     receipt: Option<IngressReceipt>,
+    native_generation: Option<CancellationToken>,
 ) {
     if cancellation_token.is_cancelled() {
+        if native_generation
+            .as_ref()
+            .is_some_and(|generation| !generation.is_cancelled())
+            && let Some(receipt) = &receipt
+        {
+            receipt.control_returned("queued_cancelled").await;
+        }
         return;
     }
+    let native_turn_cancel = native_generation
+        .as_ref()
+        .map(|_| cancellation_token.clone());
+    let account_command =
+        is_telegram_account_namespace(&msg.channel) && msg.content.trim_start().starts_with('/');
     if is_private_account_namespace(&msg.channel) {
         let Some(admitted) = &receipt else {
             return;
@@ -10152,6 +10271,12 @@ async fn process_channel_message_with_ingress(
             return;
         }
         let sanitize = zeroclaw_providers::multimodal::strip_media_markers;
+        if account_command
+            && (msg.content != inbound_content || sanitize(&msg.content) != msg.content)
+        {
+            admitted.control_returned("private_command_changed").await;
+            return;
+        }
         msg.content = sanitize(&msg.content);
         inbound_content = sanitize(&inbound_content);
         if !zeroclaw_providers::multimodal::parse_image_markers(&msg.content)
@@ -10187,6 +10312,10 @@ async fn process_channel_message_with_ingress(
         match receipt.channel.inbound_media_status(&receipt.message).await {
             DeferredMediaStatus::None => {}
             status @ DeferredMediaStatus::Ready { kind, .. } => {
+                if account_command {
+                    receipt.control_returned("private_command_media").await;
+                    return;
+                }
                 // The existing hook saw caption text only. Do not route bytes
                 // around an installed content filter or a non-vision provider.
                 if ctx.hooks.as_ref().is_some_and(|hooks| !hooks.is_empty())
@@ -10258,6 +10387,7 @@ async fn process_channel_message_with_ingress(
             .cloned(),
         receipt.as_ref().filter(|receipt| receipt.strict_speech()).cloned(),
         deferred_media.map(|(receipt, status)| (receipt, status, lifetime_tx)),
+        account_command.then(|| receipt.clone()).flatten(),
     );
     tokio::pin!(inner);
     if let Some((lifetime, live, revision)) = text_lifetime {
@@ -10295,19 +10425,19 @@ async fn process_channel_message_with_ingress(
     } else {
         inner.await;
     }
-    if !cancelled.is_cancelled()
-        && let Some(receipt) = receipt
-        && let Err(error) = receipt.channel.inbound_returned(&receipt.message).await
+    if native_turn_cancel
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+        && native_generation
+            .as_ref()
+            .is_some_and(|generation| !generation.is_cancelled())
+        && let Some(receipt) = &receipt
     {
-        ::zeroclaw_log::record!(
-            ERROR,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                .with_attrs(
-                    serde_json::json!({"stage":"inbound_returned","error":error.to_string()})
-                ),
-            "Channel ingress return receipt failed"
-        );
+        receipt.control_returned("stop").await;
+    } else if !cancelled.is_cancelled()
+        && let Some(receipt) = receipt
+    {
+        receipt.returned().await;
     }
 }
 
@@ -10520,6 +10650,7 @@ async fn process_channel_message_with_delivery_id_inner(
         zeroclaw_api::channel::DeferredMediaStatus,
         tokio::sync::oneshot::Sender<CancellationToken>,
     )>,
+    command_receipt: Option<IngressReceipt>,
 ) {
     if cancellation_token.is_cancelled() {
         return;
@@ -10540,6 +10671,31 @@ async fn process_channel_message_with_delivery_id_inner(
         sender: sender.as_str(),
         message_id: message_id.as_str(),
         => async move {
+            if let Some(command_receipt) = command_receipt {
+                if let Err(err) = maybe_apply_runtime_config_update(ctx.as_ref()).await {
+                    ::zeroclaw_log::record!(WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(serde_json::json!({"error": err.to_string()})),
+                        "Failed to apply runtime config update");
+                }
+                // A current owner receipt after runtime binding and awaited setup.
+                if cancellation_token.is_cancelled()
+                    || delivery_message_id != command_receipt.message.id
+                    || !find_channel_for_message(&ctx.channels_by_name, &msg)
+                        .is_some_and(|channel| Arc::ptr_eq(channel, &command_receipt.channel))
+                    || command_receipt.channel.inbound_media_status(&command_receipt.message).await
+                        != zeroclaw_api::channel::DeferredMediaStatus::None
+                    || cancellation_token.is_cancelled()
+                {
+                    return;
+                }
+                handle_runtime_command_for_delivery(
+                    ctx.as_ref(), &msg, Some(&command_receipt.channel), &delivery_message_id,
+                    Some((&command_receipt, &cancellation_token)),
+                ).await;
+                return;
+            }
             process_channel_message_body(
                 ctx,
                 msg,
@@ -12078,12 +12234,19 @@ async fn process_channel_message_body(
     if private_audio && cancellation_token.is_cancelled() {
         return;
     }
-    let command = handle_runtime_command_for_delivery(
-        ctx.as_ref(),
-        &msg,
-        target_channel.as_ref(),
-        &delivery_message_id,
-    );
+    let command = async {
+        if is_telegram_account_namespace(&msg.channel) {
+            return false;
+        }
+        handle_runtime_command_for_delivery(
+            ctx.as_ref(),
+            &msg,
+            target_channel.as_ref(),
+            &delivery_message_id,
+            None,
+        )
+        .await
+    };
     let handled = if private_audio {
         tokio::select! {
             biased;
@@ -15027,15 +15190,30 @@ async fn register_inbound_turn(
     generation_cancel: &CancellationToken,
     authority_cancellation: Option<CancellationToken>,
     native_generation_cancel: Option<&CancellationToken>,
+    ingress_receipt: Option<&IngressReceipt>,
 ) -> Option<TurnRegistration> {
     if msg.channel == "cli"
         || msg.passive_context
-        || (is_private_account_namespace(&msg.channel) && authority_cancellation.is_none())
+        || (is_native_account_voice_namespace(&msg.channel) && authority_cancellation.is_none())
     {
         return None;
     }
-
-    let interrupt_enabled = interrupt_on_new_message_enabled(ctx, msg);
+    let native_account = if is_telegram_account_namespace(&msg.channel) {
+        let receipt = ingress_receipt?;
+        if receipt.channel.name() != TELEGRAM_ACCOUNT_KIND
+            || receipt.message.id != msg.id
+            || !find_channel_for_message(&ctx.channels_by_name, msg)
+                .is_some_and(|channel| Arc::ptr_eq(channel, &receipt.channel))
+        {
+            return None;
+        }
+        Some(receipt.channel.clone())
+    } else {
+        None
+    };
+    // Ordinary Account deliberately does not acquire an implicit interrupt
+    // setting; /stop can cancel its registered work explicitly.
+    let interrupt_enabled = native_account.is_none() && interrupt_on_new_message_enabled(ctx, msg);
     let scope_key = runtime_interruption_scope_key(ctx.as_ref(), msg);
     // The payload this turn is waiting with lives in its debounce bucket until
     // the window fires. Recording the key here is what lets `/stop` reach that
@@ -15109,6 +15287,7 @@ async fn register_inbound_turn(
         states.push(InFlightSenderTaskState {
             task_id,
             cancellation: cancellation.clone(),
+            native_account,
             completion: Arc::clone(&completion),
             debounce_key,
             superseded_completions,
@@ -15209,6 +15388,7 @@ async fn run_conversation_turn(
             inbound_content,
             Some(Arc::clone(&turn_lease)),
             ingress_receipt,
+            None,
         )
         .await;
         dispatch_ownership.release();
@@ -15234,6 +15414,8 @@ async fn run_conversation_turn(
         return;
     }
 
+    let native_generation =
+        (msg.channel == TELEGRAM_ACCOUNT_KIND).then(|| generation_cancel.clone());
     process_channel_message_with_ingress(
         ctx,
         msg,
@@ -15242,6 +15424,7 @@ async fn run_conversation_turn(
         inbound_content,
         Some(Arc::clone(&turn_lease)),
         ingress_receipt,
+        native_generation,
     )
     .await;
     drop(registration);
@@ -16286,18 +16469,68 @@ async fn run_message_dispatch_loop_until_cancelled(
         // each cancelled turn removes its own entry when it releases.
         // A passive observation carries no turn of its own and must not cancel
         // the sender's live turns or answer in the room.
-        if !private
+        let native_stop = msg.channel == TELEGRAM_ACCOUNT_KIND;
+        if (!private || native_stop)
             && !strict_voice
             && msg.channel != "cli"
             && !msg.passive_context
             && is_stop_command(&msg.content)
         {
+            let bound_native_stop = if native_stop {
+                let Some(receipt) = &ingress_receipt else {
+                    continue;
+                };
+                let generation = lanes.native_cancel.as_ref().unwrap_or(&cancel).clone();
+                // This is an original admitted text control, not a hook or
+                // media-derived command. Acquire its own reply receipt before
+                // changing the exact owning conversation's cancellation state.
+                let history = runtime_conversation_history_key(ctx.as_ref(), &msg);
+                if cancel.is_cancelled()
+                    || generation.is_cancelled()
+                    || !matches!(
+                        receipt
+                            .channel
+                            .inbound_authority_current(&receipt.message)
+                            .await,
+                        Ok(true)
+                    )
+                    || receipt
+                        .channel
+                        .inbound_runtime_bound(&receipt.message, ctx.agent_alias.as_str(), &history)
+                        .await
+                        .is_err()
+                    || receipt.channel.inbound_media_status(&receipt.message).await
+                        != zeroclaw_api::channel::DeferredMediaStatus::None
+                    || cancel.is_cancelled()
+                    || generation.is_cancelled()
+                {
+                    if !cancel.is_cancelled() && !generation.is_cancelled() {
+                        receipt.control_returned("stop_denied").await;
+                    }
+                    continue;
+                }
+                Some((receipt.clone(), generation))
+            } else {
+                None
+            };
             let scope_key = runtime_interruption_scope_key(ctx.as_ref(), &msg);
             let states = {
                 let active = in_flight_by_sender
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                active.get(&scope_key).cloned()
+                active.get(&scope_key).map(|states| {
+                    states
+                        .iter()
+                        .filter(|state| match &bound_native_stop {
+                            Some((receipt, _)) => state
+                                .native_account
+                                .as_ref()
+                                .is_some_and(|channel| Arc::ptr_eq(channel, &receipt.channel)),
+                            None => state.native_account.is_none(),
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
             };
             let had_registered_turn = states.as_ref().is_some_and(|states| !states.is_empty());
             // A cancelled turn may be sitting inside an open debounce window:
@@ -16313,6 +16546,7 @@ async fn run_message_dispatch_loop_until_cancelled(
             // interruption scopes can have the same key open for a live turn.
             let debounce_keys: Vec<(String, u64)> = states
                 .as_ref()
+                .filter(|_| bound_native_stop.is_none())
                 .map(|states| {
                     states
                         .iter()
@@ -16338,43 +16572,45 @@ async fn run_message_dispatch_loop_until_cancelled(
             // another interruption scope — retiring the bucket blindly would
             // erase a payload this stop never cancelled. The buckets of the
             // cancelled turns follow, each one only if that turn still owns it.
-            let own_debounce_key =
-                message_debounce_key(runtime_conversation_history_key(ctx.as_ref(), &msg), &msg);
-            let mut cancelled_bucket = false;
-            if !debounce_bucket_owners.contains_key(&own_debounce_key) {
-                cancelled_bucket = ctx.debouncer.cancel(&own_debounce_key).await;
-                debounce_buckets.remove(&own_debounce_key);
-            }
-
-            for (debounce_key, owner) in &debounce_keys {
-                cancelled_bucket |= retire_owned_bucket(
-                    ctx.as_ref(),
-                    &mut debounce_buckets,
-                    &mut debounce_bucket_owners,
-                    debounce_key,
-                    *owner,
-                )
-                .await;
-            }
-
-            // A `/stop` keyed to a bucket that only a live turn of *another*
-            // interruption scope owns has nothing to cancel here: its text was
-            // folded into that turn while the turn was still debouncing.
-            // Answering "no in-flight task" would hide that the payload is on
-            // its way, so the folded case gets its own wording.
-            let stop_scope_key = runtime_interruption_scope_key(ctx.as_ref(), &msg);
-            let folded_into_another_scope = !had_registered_turn
-                && debounce_bucket_owners
-                    .get(&own_debounce_key)
-                    .is_some_and(|owner| {
-                        let active = in_flight_by_sender
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        active.iter().any(|(scope_key, states)| {
-                            scope_key != &stop_scope_key
-                                && states.iter().any(|state| state.task_id == *owner)
-                        })
-                    });
+            let (cancelled_bucket, folded_into_another_scope) = if bound_native_stop.is_some() {
+                // Exact Account ingress never enters a debounce bucket.
+                (false, false)
+            } else {
+                let own_debounce_key = message_debounce_key(
+                    runtime_conversation_history_key(ctx.as_ref(), &msg),
+                    &msg,
+                );
+                let mut cancelled_bucket = false;
+                if !debounce_bucket_owners.contains_key(&own_debounce_key) {
+                    cancelled_bucket = ctx.debouncer.cancel(&own_debounce_key).await;
+                    debounce_buckets.remove(&own_debounce_key);
+                }
+                for (debounce_key, owner) in &debounce_keys {
+                    cancelled_bucket |= retire_owned_bucket(
+                        ctx.as_ref(),
+                        &mut debounce_buckets,
+                        &mut debounce_bucket_owners,
+                        debounce_key,
+                        *owner,
+                    )
+                    .await;
+                }
+                // An open bucket owned by another interruption scope is
+                // folded into that turn and must not be retired here.
+                let folded_into_another_scope = !had_registered_turn
+                    && debounce_bucket_owners
+                        .get(&own_debounce_key)
+                        .is_some_and(|owner| {
+                            let active = in_flight_by_sender
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            active.iter().any(|(other, states)| {
+                                other != &scope_key
+                                    && states.iter().any(|state| state.task_id == *owner)
+                            })
+                        });
+                (cancelled_bucket, folded_into_another_scope)
+            };
 
             let reply = if had_registered_turn || cancelled_bucket {
                 zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-stop-sent")
@@ -16385,6 +16621,7 @@ async fn run_message_dispatch_loop_until_cancelled(
             } else {
                 zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-stop-no-task")
             };
+            let mut notice_owns_receipt = false;
             let channel = find_channel_for_message(&ctx.channels_by_name, &msg).cloned();
             if let Some(channel) = channel {
                 // `/stop` bypasses every admission budget so cancellation
@@ -16396,10 +16633,18 @@ async fn run_message_dispatch_loop_until_cancelled(
                 match Arc::clone(&stop_reply_budget).try_acquire_owned() {
                     Ok(reply_permit) => {
                         let send_msg = stop_reply_message(&msg, reply);
-                        notice_tasks.spawn(async move {
-                            let _reply_permit = reply_permit;
-                            send_notice_with_timeout(channel, send_msg, "stop_ack").await;
-                        });
+                        if let Some((receipt, generation)) = bound_native_stop.clone() {
+                            notice_owns_receipt = true;
+                            notice_tasks.spawn(async move {
+                                let _reply_permit = reply_permit;
+                                send_native_stop_reply(receipt, send_msg, generation).await;
+                            });
+                        } else {
+                            notice_tasks.spawn(async move {
+                                let _reply_permit = reply_permit;
+                                send_notice_with_timeout(channel, send_msg, "stop_ack").await;
+                            });
+                        }
                     }
                     Err(_) => {
                         ::zeroclaw_log::record!(
@@ -16422,7 +16667,12 @@ async fn run_message_dispatch_loop_until_cancelled(
                     "stop command: no registered channel found for reply"
                 );
             }
-            if let Some(receipt) = &ingress_receipt {
+            if !notice_owns_receipt
+                && bound_native_stop
+                    .as_ref()
+                    .is_none_or(|(_, generation)| !generation.is_cancelled())
+                && let Some(receipt) = &ingress_receipt
+            {
                 receipt.control_returned("stop").await;
             }
             continue;
@@ -16464,7 +16714,12 @@ async fn run_message_dispatch_loop_until_cancelled(
                 .as_ref()
                 .is_some_and(|receipt| receipt.channel.requires_individual_ingress())
             && !msg.passive_context
-            && parse_runtime_command(&msg.channel, &msg.content).is_none()
+            && parse_runtime_command(
+                find_channel_for_message(&ctx.channels_by_name, &msg)
+                    .is_some_and(|channel| channel.supports_runtime_model_switch()),
+                &msg.content,
+            )
+            .is_none()
         {
             let debounce_key =
                 message_debounce_key(runtime_conversation_history_key(ctx.as_ref(), &msg), &msg);
@@ -16544,6 +16799,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                         &cancel,
                         authority_cancellation,
                         lanes.native_cancel.as_ref().filter(|_| is_native_account_voice_namespace(&msg.channel)),
+                        None,
                     )
                     .await;
                     // This turn owns the bucket it just opened: the reserved
@@ -16615,14 +16871,20 @@ async fn run_message_dispatch_loop_until_cancelled(
 
         // Hook execution and final routing are detached and globally bounded,
         // so the loop remains free to receive `/stop` and interruptions.
+        let registration_parent = if is_telegram_account_namespace(&msg.channel) {
+            lanes.native_cancel.as_ref().unwrap_or(&cancel)
+        } else {
+            &cancel
+        };
         let registration = register_inbound_turn(
             &ctx,
             &msg,
             &in_flight_by_sender,
             &task_sequence,
-            &cancel,
+            registration_parent,
             authority_cancellation,
             lanes.native_cancel.as_ref().filter(|_| is_native_account_voice_namespace(&msg.channel)),
+            ingress_receipt.as_ref(),
         )
         .await;
         // Registering with interruption enabled cancels the turn this one
@@ -29020,6 +29282,7 @@ temperature = 0.3
     /// Identity is checked via `Arc::ptr_eq`, not by inspecting fields.
     struct NamedMockChannel {
         name: &'static str,
+        model_switch: bool,
     }
 
     #[derive(Default)]
@@ -29042,6 +29305,10 @@ temperature = 0.3
 
     #[async_trait::async_trait]
     impl Channel for ModelPickerRecordingChannel {
+        fn supports_runtime_model_switch(&self) -> bool {
+            true
+        }
+
         fn name(&self) -> &str {
             "telegram"
         }
@@ -29083,6 +29350,9 @@ temperature = 0.3
 
     #[async_trait::async_trait]
     impl Channel for NamedMockChannel {
+        fn supports_runtime_model_switch(&self) -> bool {
+            self.model_switch
+        }
         fn name(&self) -> &str {
             self.name
         }
@@ -29098,7 +29368,10 @@ temperature = 0.3
     }
 
     fn mock_channel(name: &'static str) -> Arc<dyn Channel> {
-        Arc::new(NamedMockChannel { name })
+        Arc::new(NamedMockChannel {
+            name,
+            model_switch: false,
+        })
     }
 
     struct MentionMockChannel {
@@ -34111,6 +34384,7 @@ api_key = "anthropic-key"
     /// `matrix` for the plain send.
     struct SendMessageRecordingChannel {
         channel_name: &'static str,
+        model_switch: bool,
         drafts: bool,
         sent_messages: tokio::sync::Mutex<Vec<SendMessage>>,
         finalized: tokio::sync::Mutex<Vec<(String, String, String, bool)>>,
@@ -34122,6 +34396,7 @@ api_key = "anthropic-key"
         fn default() -> Self {
             Self {
                 channel_name: "test-channel",
+                model_switch: false,
                 drafts: false,
                 peer_routes: false,
                 sent_messages: tokio::sync::Mutex::new(Vec::new()),
@@ -34135,6 +34410,7 @@ api_key = "anthropic-key"
         fn telegram(drafts: bool) -> Self {
             Self {
                 channel_name: "telegram",
+                model_switch: true,
                 drafts,
                 ..Self::default()
             }
@@ -34143,6 +34419,7 @@ api_key = "anthropic-key"
         fn matrix() -> Self {
             Self {
                 channel_name: "matrix",
+                model_switch: true,
                 ..Self::default()
             }
         }
@@ -34161,6 +34438,10 @@ api_key = "anthropic-key"
 
     #[async_trait::async_trait]
     impl Channel for SendMessageRecordingChannel {
+        fn supports_runtime_model_switch(&self) -> bool {
+            self.model_switch
+        }
+
         fn name(&self) -> &str {
             self.channel_name
         }
@@ -34533,6 +34814,10 @@ api_key = "anthropic-key"
 
     #[async_trait::async_trait]
     impl Channel for TelegramRecordingChannel {
+        fn supports_runtime_model_switch(&self) -> bool {
+            true
+        }
+
         fn name(&self) -> &str {
             "telegram"
         }
@@ -34620,6 +34905,10 @@ api_key = "anthropic-key"
 
     #[async_trait::async_trait]
     impl Channel for SlackRecordingChannel {
+        fn supports_runtime_model_switch(&self) -> bool {
+            true
+        }
+
         fn name(&self) -> &str {
             "slack"
         }
@@ -34661,6 +34950,10 @@ api_key = "anthropic-key"
 
     #[async_trait::async_trait]
     impl Channel for WhatsAppRecordingChannel {
+        fn supports_runtime_model_switch(&self) -> bool {
+            true
+        }
+
         fn name(&self) -> &str {
             "whatsapp"
         }
@@ -50895,6 +51188,225 @@ api_key = "other-key"
         assert_eq!(stops, 1, "stop_typing should be called once");
     }
 
+    #[cfg(feature = "channel-wechat")]
+    #[tokio::test]
+    async fn wechat_concurrent_tool_turns_keep_recipient_typing_until_final_delivery() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Use the real WeChat transport and tool-running turn path. Delay the
+        // post-tool model call so peer-b's turn is active after peer-a ends.
+        struct DelayedToolAnswer(Duration);
+
+        #[async_trait::async_trait]
+        impl ModelProvider for DelayedToolAnswer {
+            async fn chat_with_system(
+                &self,
+                system_prompt: Option<&str>,
+                message: &str,
+                model: &str,
+                temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                ToolCallingModelProvider
+                    .chat_with_system(system_prompt, message, model, temperature)
+                    .await
+            }
+
+            async fn chat_with_history(
+                &self,
+                messages: &[ChatMessage],
+                model: &str,
+                temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                let answer = ToolCallingModelProvider
+                    .chat_with_history(messages, model, temperature)
+                    .await?;
+                if messages
+                    .iter()
+                    .any(|msg| msg.role == "user" && msg.content.contains("[Tool results]"))
+                {
+                    tokio::time::sleep(self.0).await;
+                }
+                Ok(answer)
+            }
+        }
+
+        impl ::zeroclaw_api::attribution::Attributable for DelayedToolAnswer {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Attributable::role(&ToolCallingModelProvider)
+            }
+            fn alias(&self) -> &str {
+                "DelayedToolAnswer"
+            }
+        }
+
+        let server = MockServer::start().await;
+        let state = tempfile::tempdir().unwrap();
+        let channel = Arc::new(crate::wechat::tests::wechat_channel_for_mock(
+            state.path().join("state"),
+            server.uri(),
+        ));
+        for recipient in ["peer-a", "peer-b", "peer-c"] {
+            let context_token = format!("context-{recipient}");
+            crate::wechat::tests::seed_inbound_context_token(&channel, recipient, &context_token);
+            Mock::given(method("POST"))
+                .and(path("/ilink/bot/getconfig"))
+                .and(body_partial_json(serde_json::json!({
+                    "ilink_user_id": recipient,
+                    "context_token": context_token
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ret": 0, "typing_ticket": format!("ticket-{recipient}")}),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        // The platform receives the cancel request but takes a long time to
+        // acknowledge it. Best-effort cleanup must not hold up peer-a's reply.
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendtyping"))
+            .and(body_partial_json(serde_json::json!({
+                "ilink_user_id": "peer-a",
+                "status": 2
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ret": 0}))
+                    .set_delay(Duration::from_secs(8)),
+            )
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        for endpoint in ["sendtyping", "sendmessage"] {
+            Mock::given(method("POST"))
+                .and(path(format!("/ilink/bot/{endpoint}")))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"ret": 0})),
+                )
+                .mount(&server)
+                .await;
+        }
+
+        let turn = |recipient: &str, delay: Duration, show_tool_calls: bool| {
+            let mut config = zeroclaw_config::schema::Config::default();
+            config.channels.show_tool_calls = show_tool_calls;
+            let mut ctx = test_runtime_ctx_with_observer_and_tools(
+                channel.clone(),
+                Arc::new(DelayedToolAnswer(delay)),
+                config,
+                Default::default(),
+                "test-provider",
+                None,
+                Arc::new(NoopObserver),
+                vec![Box::new(MockPriceTool)],
+            );
+            // The generic test helper hardcodes true; production carries the
+            // configured value. The default is false.
+            Arc::get_mut(&mut ctx).unwrap().show_tool_calls = show_tool_calls;
+            process_channel_message(
+                ctx,
+                zeroclaw_api::channel::ChannelMessage {
+                    id: format!("msg-{recipient}"),
+                    sender: recipient.to_string(),
+                    reply_target: recipient.to_string(),
+                    channel: "wechat".into(),
+                    explicitly_addressed: true,
+                    ..message_sent_hook_test_message()
+                },
+                CancellationToken::new(),
+            )
+        };
+
+        let (peer_a_result, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                turn("peer-a", Duration::from_secs(1), false)
+            ),
+            turn(
+                "peer-b",
+                Duration::from_secs(CHANNEL_TYPING_REFRESH_INTERVAL_SECS + 2),
+                false
+            ),
+        );
+        assert!(
+            peer_a_result.is_ok(),
+            "slow native cancellation must not delay final delivery"
+        );
+
+        let requests = server.received_requests().await.unwrap();
+        let prior_request_count = requests.len();
+        let mut events = Vec::new();
+        for request in requests {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            match request.url.path() {
+                "/ilink/bot/sendtyping" => {
+                    let recipient = body["ilink_user_id"].as_str().unwrap();
+                    assert_eq!(body["typing_ticket"], format!("ticket-{recipient}"));
+                    events.push((recipient.to_owned(), body["status"].as_i64().unwrap()));
+                }
+                "/ilink/bot/sendmessage" => {
+                    let recipient = body["msg"]["to_user_id"].as_str().unwrap();
+                    assert_eq!(body["msg"]["context_token"], format!("context-{recipient}"));
+                    let items = body["msg"]["item_list"].as_array().unwrap();
+                    assert_eq!(items.len(), 1);
+                    assert_eq!(
+                        items[0]["text_item"]["text"],
+                        "BTC is currently around $65,000 based on latest tool output."
+                    );
+                    events.push((recipient.to_owned(), 0));
+                }
+                _ => {}
+            }
+        }
+        // Exact per-peer order and one final message; no fake draft or
+        // detached retry loop. peer-b must refresh after peer-a's final message.
+        for (recipient, expected) in [("peer-a", vec![1, 2, 0]), ("peer-b", vec![1, 1, 2, 0])] {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|(peer, _)| peer == recipient)
+                    .map(|(_, state)| *state)
+                    .collect::<Vec<_>>(),
+                expected,
+                "{events:?}",
+            );
+        }
+        let peer_a_final = events
+            .iter()
+            .position(|(peer, state)| peer == "peer-a" && *state == 0)
+            .unwrap();
+        assert!(
+            events[peer_a_final + 1..]
+                .iter()
+                .any(|(peer, state)| peer == "peer-b" && *state == 1)
+        );
+
+        // With the setting enabled, the ordinary turn is allowed to deliver
+        // tool progress as a native text message, followed by the final reply.
+        turn("peer-c", Duration::from_secs(1), true).await;
+        let requests = server.received_requests().await.unwrap();
+        let messages: Vec<String> = requests[prior_request_count..]
+            .iter()
+            .filter(|request| request.url.path() == "/ilink/bot/sendmessage")
+            .map(|request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["msg"]["to_user_id"], "peer-c");
+                assert_eq!(body["msg"]["context_token"], "context-peer-c");
+                let items = body["msg"]["item_list"].as_array().unwrap();
+                assert_eq!(items.len(), 1);
+                items[0]["text_item"]["text"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages[0].starts_with('\u{1F527}') && messages[0].contains("mock_price"));
+        assert_eq!(
+            messages[1],
+            "BTC is currently around $65,000 based on latest tool output."
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn aborting_a_channel_message_stops_typing_without_another_refresh() {
         let channel = Arc::new(RecordingChannel::default());
@@ -57576,14 +58088,10 @@ api_key = "other-key"
             "/think:off",
             "/think:high  ",
         ] {
-            assert_eq!(
-                context_insertion_point("matrix", control),
-                None,
-                "{control}"
-            );
+            assert_eq!(context_insertion_point(true, control), None, "{control}");
         }
         assert_eq!(
-            context_insertion_point("matrix", "/think:off explain briefly"),
+            context_insertion_point(true, "/think:off explain briefly"),
             Some("/think:off ".len()),
             "context goes after a leading thinking directive"
         );
@@ -57599,35 +58107,15 @@ api_key = "other-key"
             // it, which ingress cannot know, so it keeps its context.
             "approve it",
         ] {
-            assert_eq!(context_insertion_point("matrix", text), Some(0), "{text}");
+            assert_eq!(context_insertion_point(true, text), Some(0), "{text}");
         }
     }
 
     #[test]
-    fn parse_runtime_command_allows_model_switch_for_wecom_ws() {
-        assert_eq!(
-            parse_runtime_command("wecom_ws", "/models openrouter"),
-            Some(ChannelRuntimeCommand::SetProvider("openrouter".into()))
-        );
-        assert_eq!(
-            parse_runtime_command("wecom_ws", "/model qwen-max"),
-            Some(ChannelRuntimeCommand::SetModel("qwen-max".into()))
-        );
-    }
-
-    #[test]
-    fn parse_runtime_command_allows_model_switch_for_whatsapp_web() {
-        for channel in ["whatsapp", "whatsapp-web", "whatsapp_web"] {
-            assert_eq!(
-                parse_runtime_command(channel, "/models openrouter"),
-                Some(ChannelRuntimeCommand::SetProvider("openrouter".into())),
-                "{channel} should accept /models"
-            );
-            assert_eq!(
-                parse_runtime_command(channel, "/model qwen-max"),
-                Some(ChannelRuntimeCommand::SetModel("qwen-max".into())),
-                "{channel} should accept /model"
-            );
+    fn parse_runtime_model_switch_requires_adapter_support() {
+        for text in ["/model qwen-max", "/models openrouter", "/config"] {
+            assert!(parse_runtime_command(false, text).is_none(), "{text}");
+            assert!(parse_runtime_command(true, text).is_some(), "{text}");
         }
     }
 
@@ -57650,11 +58138,11 @@ api_key = "other-key"
     fn parse_runtime_command_parses_model_scope_flags() {
         use ChannelRuntimeCommand::{SetModel, SetModelScoped, ShowModel};
         assert_eq!(
-            parse_runtime_command("discord", "/model --user gpt-4o"),
+            parse_runtime_command(true, "/model --user gpt-4o"),
             Some(SetModelScoped(OverrideScope::User, "gpt-4o".into()))
         );
         assert_eq!(
-            parse_runtime_command("discord", "/model --agent claude-opus-4-8"),
+            parse_runtime_command(true, "/model --agent claude-opus-4-8"),
             Some(SetModelScoped(
                 OverrideScope::Agent,
                 "claude-opus-4-8".into()
@@ -57662,18 +58150,18 @@ api_key = "other-key"
         );
         // No flag → unchanged per-sender behavior.
         assert_eq!(
-            parse_runtime_command("discord", "/model gpt-4o"),
+            parse_runtime_command(true, "/model gpt-4o"),
             Some(SetModel("gpt-4o".into()))
         );
         // Bare /model, or a scope flag with no model id → show.
-        assert_eq!(parse_runtime_command("discord", "/model"), Some(ShowModel));
+        assert_eq!(parse_runtime_command(true, "/model"), Some(ShowModel));
         assert_eq!(
-            parse_runtime_command("discord", "/model --user"),
+            parse_runtime_command(true, "/model --user"),
             Some(ShowModel)
         );
         // A mistyped flag is NOT silently treated as a model id.
         assert_eq!(
-            parse_runtime_command("discord", "/model --useer gpt-4o"),
+            parse_runtime_command(true, "/model --useer gpt-4o"),
             Some(ShowModel)
         );
     }
@@ -57947,7 +58435,10 @@ api_key = "other-key"
             &snapshot,
         );
         msg.content = "/model auto".into();
-        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel { name: "discord" });
+        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel {
+            name: "discord",
+            model_switch: true,
+        });
 
         assert!(handle_runtime_command_if_needed(ctx.as_ref(), &msg, Some(&target)).await);
 
@@ -57983,7 +58474,10 @@ api_key = "other-key"
         msg.content = "/model auto".into();
         let sender_key = conversation_history_key(&msg);
         let snapshot = runtime_defaults_snapshot(&ctx);
-        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel { name: "discord" });
+        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel {
+            name: "discord",
+            model_switch: true,
+        });
 
         assert!(handle_runtime_command_if_needed(&ctx, &msg, Some(&target)).await);
 
@@ -58011,6 +58505,7 @@ api_key = "other-key"
         let mut ctx = channel_runtime_context_with_peer_groups(zeroclaw_dir, groups);
         let channel_impl = Arc::new(SendMessageRecordingChannel {
             channel_name: "discord",
+            model_switch: true,
             ..Default::default()
         });
         let channel: Arc<dyn Channel> = channel_impl.clone();
@@ -58364,14 +58859,14 @@ api_key = "other-key"
     #[test]
     fn parse_runtime_command_maps_clear_to_new_session() {
         assert_eq!(
-            parse_runtime_command("telegram", "/clear"),
+            parse_runtime_command(true, "/clear"),
             Some(ChannelRuntimeCommand::NewSession)
         );
         assert_eq!(
-            parse_runtime_command("telegram", "/clear@zeroclaw_bot"),
+            parse_runtime_command(true, "/clear@zeroclaw_bot"),
             Some(ChannelRuntimeCommand::NewSession)
         );
-        assert_eq!(parse_runtime_command("telegram", "/clear all"), None);
+        assert_eq!(parse_runtime_command(true, "/clear all"), None);
     }
 
     #[test]
@@ -61081,6 +61576,7 @@ api_key = "other-key"
             superseded: Some(InFlightSenderTaskState {
                 task_id: 0,
                 cancellation: previous_token.clone(),
+                native_account: None,
                 completion: Arc::clone(&previous_completion),
                 // No debounce window is open for this hand-built predecessor.
                 debounce_key: String::new(),
@@ -61661,7 +62157,10 @@ api_key = "other-key"
             peer_group("discord.clamps", &["alice"], true),
         );
         let ctx = Arc::new(channel_runtime_context_with_peer_groups(tmp.path(), groups));
-        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel { name: "discord" });
+        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel {
+            name: "discord",
+            model_switch: true,
+        });
 
         let handled = handle_runtime_command_if_needed(
             ctx.as_ref(),
@@ -61691,7 +62190,10 @@ api_key = "other-key"
             peer_group("discord.clamps", &["alice"], true),
         );
         let ctx = Arc::new(channel_runtime_context_with_peer_groups(tmp.path(), groups));
-        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel { name: "discord" });
+        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel {
+            name: "discord",
+            model_switch: true,
+        });
 
         let handled = handle_runtime_command_if_needed(
             ctx.as_ref(),
@@ -61717,7 +62219,10 @@ api_key = "other-key"
             peer_group("discord.clamps", &["alice"], true),
         );
         let ctx = Arc::new(channel_runtime_context_with_peer_groups(tmp.path(), groups));
-        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel { name: "discord" });
+        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel {
+            name: "discord",
+            model_switch: true,
+        });
 
         assert!(
             handle_runtime_command_if_needed(
@@ -61749,7 +62254,10 @@ api_key = "other-key"
             tmp.path(),
             std::collections::HashMap::new(),
         ));
-        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel { name: "discord" });
+        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel {
+            name: "discord",
+            model_switch: true,
+        });
 
         let handled = handle_runtime_command_if_needed(
             ctx.as_ref(),
@@ -62014,7 +62522,10 @@ api_key = "other-key"
             tmp.path(),
             std::collections::HashMap::new(),
         ));
-        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel { name: "discord" });
+        let target: Arc<dyn Channel> = Arc::new(NamedMockChannel {
+            name: "discord",
+            model_switch: true,
+        });
 
         let handled = handle_runtime_command_if_needed(
             ctx.as_ref(),
@@ -62034,21 +62545,21 @@ api_key = "other-key"
     #[test]
     fn parse_runtime_command_maps_thinking_levels() {
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking high"),
+            parse_runtime_command(true, "/thinking high"),
             Some(ChannelRuntimeCommand::SetThinking(Some(
                 ThinkingLevel::High
             )))
         );
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking max"),
+            parse_runtime_command(true, "/thinking max"),
             Some(ChannelRuntimeCommand::SetThinking(Some(ThinkingLevel::Max)))
         );
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking off"),
+            parse_runtime_command(true, "/thinking off"),
             Some(ChannelRuntimeCommand::SetThinking(Some(ThinkingLevel::Off)))
         );
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking on"),
+            parse_runtime_command(true, "/thinking on"),
             Some(ChannelRuntimeCommand::SetThinking(Some(
                 ThinkingLevel::High
             )))
@@ -62058,19 +62569,19 @@ api_key = "other-key"
     #[test]
     fn parse_runtime_command_maps_thinking_reset_and_invalid() {
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking"),
+            parse_runtime_command(true, "/thinking"),
             Some(ChannelRuntimeCommand::SetThinking(None))
         );
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking reset"),
+            parse_runtime_command(true, "/thinking reset"),
             Some(ChannelRuntimeCommand::SetThinking(None))
         );
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking banana"),
+            parse_runtime_command(true, "/thinking banana"),
             Some(ChannelRuntimeCommand::InvalidThinking("banana".into()))
         );
         assert_eq!(
-            parse_runtime_command("telegram", "/thinking high now"),
+            parse_runtime_command(true, "/thinking high now"),
             Some(ChannelRuntimeCommand::InvalidThinking(
                 "too many arguments".into()
             ))
@@ -62475,7 +62986,7 @@ api_key = "other-key"
         for spec in crate::discord::builtin_slash_commands() {
             let line = format!("/{}", spec.name);
             assert!(
-                parse_runtime_command("discord", &line).is_some() || is_stop_command(&line),
+                parse_runtime_command(true, &line).is_some() || is_stop_command(&line),
                 "Discord registers {line} as a slash command but the channel runtime does not handle it"
             );
         }

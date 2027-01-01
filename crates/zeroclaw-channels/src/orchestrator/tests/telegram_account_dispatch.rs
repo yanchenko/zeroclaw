@@ -1643,7 +1643,8 @@ async fn telegram_account_dispatch_cancelled_visible_draft_cleans_only_current_c
         let msg = f.candidate(7, "synthetic request").await.unwrap();
         assert!(f.admit_inbound(&msg).await.unwrap());
         let receipt = IngressReceipt::new(f.channel.clone(), &msg);
-        let cancel = CancellationToken::new();
+        let generation = CancellationToken::new();
+        let cancel = generation.child_token();
         let delivery_id = msg.id.clone();
         let text = msg.content.clone();
         let running = process_channel_message_with_ingress(
@@ -1654,6 +1655,7 @@ async fn telegram_account_dispatch_cancelled_visible_draft_cleans_only_current_c
             text,
             None,
             Some(receipt),
+            Some(generation.clone()),
         );
         tokio::time::timeout(std::time::Duration::from_secs(8), async {
             tokio::join!(running, async {
@@ -1670,6 +1672,7 @@ async fn telegram_account_dispatch_cancelled_visible_draft_cleans_only_current_c
         })
         .await
         .unwrap();
+        assert!(!generation.is_cancelled());
         let actions = f.draft_actions.lock().unwrap().clone();
         assert_eq!(
             actions,
@@ -2586,15 +2589,15 @@ async fn telegram_account_dispatch_malformed_namespace_and_control_denied() {
     colon.channel = "telegram_account:other".into();
     let mut alias = f.candidate(62, "synthetic question").await.unwrap();
     alias.channel_alias = None;
-    let stop = f.candidate(63, "/stop").await.unwrap();
+    let unsupported = f.candidate(63, "/help").await.unwrap();
     let approve = f.candidate(64, "approve synthetic-run#0").await.unwrap();
-    dispatch(ctx, vec![colon, alias, stop, approve]).await;
+    dispatch(ctx, vec![colon, alias, unsupported, approve]).await;
     assert_eq!(
         lifecycle_bracket_snapshot(&observer.events.lock().unwrap()),
         (vec![], vec![])
     );
     assert_eq!(f.sent_count(), 0);
-    // No prior durable claim for the rejected stop event.
+    // No prior durable claim for the unsupported command.
     let ctx = context(f.clone(), observer.clone(), None).await;
     let fresh = f
         .candidate(63, "ordinary synthetic question")
@@ -2602,6 +2605,132 @@ async fn telegram_account_dispatch_malformed_namespace_and_control_denied() {
         .unwrap();
     dispatch(ctx, vec![fresh]).await;
     assert_eq!(f.sent_count(), 1);
+}
+
+#[tokio::test]
+async fn telegram_account_runtime_commands_use_bound_reply_and_existing_model_state() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let provider = Arc::new(ModelCaptureModelProvider::default());
+    let mut ctx = context_with_provider(
+        f.clone(),
+        Arc::new(RecordingObserver::default()),
+        None,
+        provider.clone(),
+    )
+    .await;
+    let inner = Arc::get_mut(&mut ctx).unwrap();
+    let mut cfg = inner.prompt_config.as_ref().clone();
+    cfg.providers
+        .models
+        .ensure("openrouter", "default")
+        .unwrap();
+    inner.prompt_config = Arc::new(cfg.clone());
+    inner.live_config = zeroclaw_config::live::LiveConfig::new(cfg).handle();
+    inner
+        .provider_cache
+        .lock()
+        .unwrap()
+        .insert("openrouter.default".into(), provider.clone());
+
+    let switch = f.candidate(101, "/model selected-model").await.unwrap();
+    let key = runtime_conversation_history_key(&ctx, &switch);
+    dispatch(ctx.clone(), vec![switch.clone()]).await;
+    assert_eq!(
+        ctx.route_overrides.lock().unwrap()[&key].model,
+        "selected-model"
+    );
+    assert_eq!(f.sent_count(), 1);
+    // A duplicate native message cannot spend a second reply.
+    dispatch(ctx.clone(), vec![switch]).await;
+    assert_eq!(f.sent_count(), 1);
+
+    let commands = [
+        "/models openrouter",
+        "/model",
+        "/models",
+        "/config",
+        "/thinking high",
+        "/model --agent denied-model",
+        "/new",
+        "/clear",
+    ];
+    for (i, command) in commands.into_iter().enumerate() {
+        let message = f.candidate(102 + i as u64, command).await.unwrap();
+        dispatch(ctx.clone(), vec![message]).await;
+        assert_eq!(f.sent_count(), 2 + i, "{command}");
+        if command == "/models openrouter" {
+            assert_eq!(
+                ctx.route_overrides.lock().unwrap()[&key].model_provider,
+                "openrouter.default"
+            );
+        }
+        if command == "/thinking high" {
+            assert_eq!(
+                ctx.thinking_overrides.lock().unwrap().get(&key),
+                Some(&ThinkingLevel::High)
+            );
+        }
+    }
+    assert!(ctx.scope_overrides.lock().unwrap().is_empty());
+    assert!(!ctx.thinking_overrides.lock().unwrap().contains_key(&key));
+    assert!(ctx.pending_new_sessions.lock().unwrap().contains(&key));
+    // A command-looking caption must never execute or trigger a media read.
+    let mut media = f.take_native_media_receiver().await.unwrap();
+    let caption = f
+        .photo_candidate(
+            120,
+            "/model injected-caption",
+            DeferredMediaDescriptor::photo(7, 128, 128, 1, 1).unwrap(),
+        )
+        .await
+        .unwrap();
+    let before = f.sent_count();
+    dispatch(ctx.clone(), vec![caption]).await;
+    assert_eq!(f.sent_count(), before);
+    assert!(media.try_recv().is_err());
+    assert_eq!(provider.call_count.load(Ordering::SeqCst), 0);
+    let sent = f.sends.lock().unwrap();
+    assert!(sent.iter().any(|reply| reply.contains("selected-model")));
+    assert!(sent.iter().all(|reply| !reply.trim().is_empty()));
+}
+
+struct RewriteRuntimeCommand;
+#[async_trait::async_trait]
+impl zeroclaw_runtime::hooks::HookHandler for RewriteRuntimeCommand {
+    fn name(&self) -> &str {
+        "synthetic-command-rewrite"
+    }
+    async fn on_message_received(
+        &self,
+        mut msg: ChannelMessage,
+    ) -> zeroclaw_runtime::hooks::HookResult<ChannelMessage> {
+        msg.content = "/model injected-model".into();
+        zeroclaw_runtime::hooks::HookResult::Continue(msg)
+    }
+}
+
+#[tokio::test]
+async fn telegram_account_hook_cannot_create_or_change_runtime_command() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+    hooks.register(Box::new(RewriteRuntimeCommand));
+    let provider = Arc::new(ModelCaptureModelProvider::default());
+    let ctx = context_with_provider(
+        f.clone(),
+        Arc::new(RecordingObserver::default()),
+        Some(Arc::new(hooks)),
+        provider.clone(),
+    )
+    .await;
+    for (id, original) in [(110, "ordinary text"), (111, "/model requested-model")] {
+        let msg = f.candidate(id, original).await.unwrap();
+        dispatch(ctx.clone(), vec![msg]).await;
+    }
+    assert!(ctx.route_overrides.lock().unwrap().is_empty());
+    assert_eq!(provider.call_count.load(Ordering::SeqCst), 0);
+    assert_eq!(f.sent_count(), 0);
 }
 
 struct RevokeInsideHook(Arc<AccountFixture>);
@@ -4148,6 +4277,195 @@ fn gated_native_turn_provider() -> Arc<GatedCallSequenceProvider> {
         in_flight: Arc::new(AtomicUsize::new(0)),
         peak_in_flight: Arc::new(AtomicUsize::new(0)),
     })
+}
+
+#[tokio::test]
+async fn telegram_account_stop_cancels_active_and_queued_turns_and_keeps_chat_open() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("owner.sqlite")).await);
+    let provider = gated_native_turn_provider();
+    let ctx = context_with_provider(
+        f.clone(),
+        Arc::new(RecordingObserver::default()),
+        None,
+        provider.clone(),
+    )
+    .await;
+    let owner = ctx.agent_alias.to_string();
+    let router = AgentRouter::multi(
+        HashMap::from([(owner.clone(), ctx.clone())]),
+        HashMap::from([(format!("{KIND}.{ALIAS}"), owner)]),
+        None,
+        None,
+        None,
+    );
+    let generation = CancellationToken::new();
+    let native = generation.child_token();
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let dispatch_future = run_message_dispatch_loop_until_cancelled(
+        rx,
+        router,
+        1,
+        generation.clone(),
+        Some(native.clone()),
+    );
+    let running = ::zeroclaw_spawn::spawn!(dispatch_future);
+    tx.send(f.candidate(7, "active question").await.unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while provider.in_flight.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tx.send(f.candidate(8, "queued question").await.unwrap())
+        .await
+        .unwrap();
+    // A command-shaped caption is not authority to cancel the parked turn.
+    let caption = f
+        .photo_candidate(
+            9,
+            "/stop",
+            DeferredMediaDescriptor::photo(7, 128, 128, 1, 1).unwrap(),
+        )
+        .await
+        .unwrap();
+    tx.send(caption).await.unwrap();
+    let stop = f.candidate(10, "/stop").await.unwrap();
+    tx.send(stop.clone()).await.unwrap();
+    let expected = zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-stop-sent");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !f
+            .sends
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|reply| reply == &expected)
+            || provider.in_flight.load(Ordering::SeqCst) != 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("owner stop must acknowledge and release the active model");
+    assert!(!native.is_cancelled() && !generation.is_cancelled());
+    assert_eq!(f.sent_count(), 1);
+    assert!(!f.channel.native_transport_is_sealed());
+
+    tx.send(f.candidate(11, "next question").await.unwrap())
+        .await
+        .unwrap();
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        provider.history_calls.load(Ordering::SeqCst),
+        2,
+        "queued question was cancelled"
+    );
+    assert_eq!(provider.completed.lock().unwrap().len(), 1);
+    assert_eq!(
+        f.sends.lock().unwrap().as_slice(),
+        &[expected, "response-2".to_owned()]
+    );
+
+    // A repeated stop message cannot acknowledge twice. A fresh stop on an
+    // idle conversation reports that there is no work without closing Chat.
+    dispatch(ctx.clone(), vec![stop]).await;
+    assert_eq!(f.sent_count(), 2);
+    dispatch(ctx, vec![f.candidate(12, "/stop").await.unwrap()]).await;
+    let idle = zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-stop-no-task");
+    assert_eq!(f.sends.lock().unwrap().last(), Some(&idle));
+    f.close().await.unwrap();
+}
+
+struct ParkFirstAccountHook {
+    started: Arc<tokio::sync::Notify>,
+    calls: AtomicUsize,
+}
+#[async_trait::async_trait]
+impl zeroclaw_runtime::hooks::HookHandler for ParkFirstAccountHook {
+    fn name(&self) -> &str {
+        "account-parked-hook"
+    }
+    async fn on_message_received(
+        &self,
+        msg: ChannelMessage,
+    ) -> zeroclaw_runtime::hooks::HookResult<ChannelMessage> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.started.notify_one();
+            std::future::pending::<()>().await;
+        }
+        zeroclaw_runtime::hooks::HookResult::Continue(msg)
+    }
+}
+
+#[tokio::test]
+async fn telegram_account_stop_releases_awaited_hook_before_next_turn() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("owner.sqlite")).await);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+    hooks.register(Box::new(ParkFirstAccountHook {
+        started: started.clone(),
+        calls: AtomicUsize::new(0),
+    }));
+    let provider = Arc::new(ModelCaptureModelProvider::default());
+    let ctx = context_with_provider(
+        f.clone(),
+        Arc::new(RecordingObserver::default()),
+        Some(Arc::new(hooks)),
+        provider.clone(),
+    )
+    .await;
+    let owner = ctx.agent_alias.to_string();
+    let router = AgentRouter::multi(
+        HashMap::from([(owner.clone(), ctx)]),
+        HashMap::from([(format!("{KIND}.{ALIAS}"), owner)]),
+        None,
+        None,
+        None,
+    );
+    let generation = CancellationToken::new();
+    let native = generation.child_token();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let dispatch_future = run_message_dispatch_loop_until_cancelled(
+        rx,
+        router,
+        1,
+        generation.clone(),
+        Some(native.clone()),
+    );
+    let running = ::zeroclaw_spawn::spawn!(dispatch_future);
+    tx.send(f.candidate(7, "park in hook").await.unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    tx.send(f.candidate(8, "/stop").await.unwrap())
+        .await
+        .unwrap();
+    tx.send(f.candidate(9, "next question").await.unwrap())
+        .await
+        .unwrap();
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .expect("cancelled hook must release source order")
+        .unwrap();
+    let expected = zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-stop-sent");
+    let sent = f.sends.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(sent.contains(&expected));
+    assert_eq!(provider.call_count.load(Ordering::SeqCst), 1);
+    assert!(!native.is_cancelled() && !generation.is_cancelled());
+    drop(sent);
+    f.close().await.unwrap();
 }
 
 /// Exercise the real dispatcher with one execution permit. The native
