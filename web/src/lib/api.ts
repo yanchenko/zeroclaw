@@ -694,8 +694,11 @@ export async function patchConfig(
       ? { headers: { "X-ZeroClaw-Override-Drift": "true" } }
       : {}),
   });
-  // A post-save property list must not join a GET that started before commit.
-  if (result.saved) invalidateInFlightGet("/api/config/list", true);
+  // Post-save property/channel lists must not join a GET that started before commit.
+  if (result.saved) {
+    invalidateInFlightGet("/api/config/list", true);
+    invalidateInFlightGet("/api/channels");
+  }
   // Config structure changed: notify listeners (e.g. the ⌘K search index)
   // so they can invalidate caches. Decoupled via a browser event to avoid a
   // circular import (configSearch.ts imports from this module).

@@ -1566,32 +1566,29 @@ function ChannelsTab() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const { events } = useSSE({
-    filterTypes: ["channel_update", "channel_status"],
-    autoConnect: true,
-  });
+  const [revision, setRevision] = useState(0);
 
-  const loadChannels = useCallback(() => {
-    getChannels()
-      .then((data) => {
-        setChannels(data);
-        setLoading(false);
-      })
-      .catch((err) => {
-        setError(err.message);
-        setLoading(false);
-      });
-  }, []);
-
-  useEffect(() => {
-    loadChannels();
-  }, [loadChannels]);
-
-  // React to SSE events for real-time updates
-  useEffect(() => {
-    if (events.length === 0) return;
-    loadChannels();
-  }, [events.length, loadChannels]);
+  // Channel readiness is computed on demand (including listener health and
+  // persisted login), not published by the SSE stream. Refresh while visible,
+  // and re-arm immediately after a successful local toggle.
+  usePolling(
+    (isStale) => {
+      getChannels()
+        .then((data) => {
+          if (isStale()) return;
+          setChannels(data);
+          setError(null);
+          setLoading(false);
+        })
+        .catch((err) => {
+          if (isStale()) return;
+          setError(err.message);
+          setLoading(false);
+        });
+    },
+    5000,
+    [revision],
+  );
 
   if (loading) {
     return (
@@ -1716,7 +1713,7 @@ function ChannelsTab() {
             <EntityEnabledToggle
               prefix={`channels.${channel.type}.${channel.alias}`}
               enabled={channel.enabled}
-              onChange={() => loadChannels()}
+              onChange={() => setRevision((value) => value + 1)}
             />
           </div>
 
