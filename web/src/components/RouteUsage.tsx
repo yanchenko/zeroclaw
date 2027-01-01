@@ -313,9 +313,9 @@ export default function RouteUsage({
         }}
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
-        className="flex max-w-full items-center gap-1.5 px-2 h-7 rounded-[var(--radius-md)] text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary transition-colors hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+        className="flex max-w-full items-center gap-1.5 px-2 h-7 rounded-md text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary transition-colors hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
       >
-        <Gauge className="h-3 w-3 shrink-0" aria-hidden="true" />
+        <Gauge className="size-3 shrink-0" aria-hidden="true" />
         <span className="truncate">{t('agent.route_usage')}</span>
       </button>
 
@@ -323,7 +323,7 @@ export default function RouteUsage({
         <section
           id={panelId}
           aria-label={title}
-          className="absolute start-0 @xl/chat-header:start-auto @xl/chat-header:end-0 mt-1.5 z-50 w-80 max-w-[100cqw] max-h-[min(68dvh,33rem)] overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated p-3 text-xs shadow-[var(--pc-shadow-md)] flex flex-col gap-2"
+          className="absolute start-0 @xl/chat-header:start-auto @xl/chat-header:end-0 mt-1.5 z-50 w-80 max-w-[100cqw] max-h-[min(68dvh,33rem)] overflow-y-auto rounded-md border border-pc-border bg-pc-elevated p-3 text-xs shadow-[var(--pc-shadow-md)] flex flex-col gap-2"
         >
           <div className="flex items-center justify-between gap-2">
             <p className="min-w-0 [overflow-wrap:anywhere] text-pc-text">
