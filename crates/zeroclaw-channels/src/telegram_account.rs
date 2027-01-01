@@ -5017,8 +5017,12 @@ impl TelegramAccountChannel {
                     }
                 }
                 if claim.completion.send(verdict).is_err() {
-                    if let OutboundPurpose::ApprovalPrompt { id, .. } = &claim.purpose
+                    if let OutboundPurpose::ApprovalPrompt { id, nonce } = &claim.purpose
                         && let Some(active) = s.active.get_mut(id)
+                        && active.approval.as_ref().is_some_and(|approval| {
+                            approval.nonce == *nonce
+                                && Arc::ptr_eq(&approval.handoff, &claim.handoff)
+                        })
                     {
                         active.approval = None;
                     }
@@ -8387,6 +8391,102 @@ mod tests {
             LiveUserTextClaim::Claimed(_)
         ));
         channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_approval_completion_cannot_clear_newer_pending_prompt() {
+        let dir = private_test_dir();
+        let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let (msg, listener) = bound_text(&channel, epoch).await;
+        let request = ChannelApprovalRequest {
+            tool_name: "shell".into(),
+            arguments_summary: "pwd".into(),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: false,
+        };
+        let cancel = CancellationToken::new();
+        let mut old = Box::pin(channel.request_bound_text_approval(
+            &msg,
+            "42",
+            "agent",
+            "history",
+            &request,
+            cancel.clone(),
+        ));
+        assert!(matches!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(
+                old.as_mut(),
+                cx
+            )))
+            .await,
+            std::task::Poll::Pending
+        ));
+        let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+        channel.validate_native_claim(epoch, &claim).await.unwrap();
+        claim.begin_native_handoff().unwrap();
+
+        // A caller-owned deadline can drop the waiting future before the
+        // native owner reports terminal delivery. The original turn receipt
+        // remains current, and another request may already be queued.
+        drop(old);
+        let mut next = Box::pin(
+            channel.request_bound_text_approval(&msg, "42", "agent", "history", &request, cancel),
+        );
+        assert!(matches!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(
+                next.as_mut(),
+                cx
+            )))
+            .await,
+            std::task::Poll::Pending
+        ));
+        let next_offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let OutboundPurpose::ApprovalPrompt { id, nonce } = &next_offer.purpose else {
+            panic!("expected queued approval");
+        };
+        let (id, nonce, handoff) = (id.clone(), nonce.clone(), next_offer.handoff.clone());
+
+        assert_eq!(
+            channel
+                .complete_native_claim(epoch, claim, SubmissionOutcome::Delivered)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Unknown
+        );
+        let current = channel
+            .worker
+            .call(move |s| {
+                Ok(s.active
+                    .get(&id)
+                    .and_then(|active| active.approval.as_ref())
+                    .is_some_and(|approval| {
+                        approval.nonce == nonce && Arc::ptr_eq(&approval.handoff, &handoff)
+                    }))
+            })
+            .await
+            .unwrap();
+        assert!(
+            current,
+            "old completion must not clear the newer pending prompt"
+        );
+
+        // The sole native owner seals on Unknown; do not claim or replay the
+        // newer offer. The pending caller sees a runtime denial, not a grant.
+        channel.seal_native_transport();
+        let response = next.await.unwrap().unwrap();
+        assert_eq!(response.response, ChannelApprovalResponse::Deny);
+        assert_ne!(response.source, ApprovalSource::Operator);
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
     }
 
     #[tokio::test]
