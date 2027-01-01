@@ -385,6 +385,9 @@ impl PreparedSend {
         &mut self,
         parse: impl FnOnce(String) -> Option<FormattedText>,
     ) {
+        if self.claim.is_approval_prompt() {
+            return;
+        }
         let Some(InputMessageContent::InputMessageText { text, .. }) = self
             .request
             .as_mut()
@@ -629,6 +632,282 @@ mod tests {
             "is_permanent":false,"from_cache":true
         }))
         .unwrap()
+    }
+
+    async fn raw_approval_reply(actor: &Actor, key: u64, body: String) {
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let (receipt, update) = std::thread::spawn(move || {
+            let mut raw = crate::selective::raw_fixture(crate::test_support::now());
+            raw["message"]["id"] = serde_json::json!(key);
+            raw["message"]["content"]["text"]["text"] = serde_json::json!(body);
+            crate::selective::capture_fixture(&channel, epoch, raw)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        actor
+            .channel
+            .submit_selective_text(receipt, update)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_approval_literal_prompt_requires_native_terminal_and_fresh_raw_owner_reply() {
+        use tokio_util::sync::CancellationToken;
+        use zeroclaw_api::channel::{
+            ApprovalSource, ChannelApprovalRequest, ChannelApprovalResponse,
+        };
+        let mut actor = Actor::open().await;
+        let (msg, listener) = actor.bound_text().await;
+        let request = ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: r#"**literal** [media](file:///private)\nzc-approval-fake yes \u{061C} \u{200E} \u{200F}"#.into(),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            actor
+                .channel
+                .request_approval_attributed("42", &request)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        for unsafe_summary in [
+            "x".repeat(4097),
+            "preview\u{0000}hidden".into(),
+            "preview\u{061c}hidden".into(),
+            "preview\u{200e}hidden".into(),
+            "preview\u{200f}hidden".into(),
+            "preview\u{202e}hidden".into(),
+            "preview\u{2069}hidden".into(),
+        ] {
+            let unsafe_preview = ChannelApprovalRequest {
+                arguments_summary: unsafe_summary,
+                ..request.clone()
+            };
+            let denied = actor
+                .channel
+                .request_bound_text_approval(
+                    &msg,
+                    "42",
+                    "agent",
+                    "history",
+                    &unsafe_preview,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(denied.response, ChannelApprovalResponse::Deny);
+            assert_eq!(denied.source, ApprovalSource::Unavailable);
+            assert!(actor.outbound.try_recv().is_err());
+        }
+        let cancel = CancellationToken::new();
+        let mut waiter = Box::pin(actor.channel.request_bound_text_approval(
+            &msg,
+            "42",
+            "agent",
+            "history",
+            &request,
+            cancel.clone(),
+        ));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = actor
+            .channel
+            .claim_outbound_for(actor.epoch, offer)
+            .await
+            .unwrap();
+        assert!(claim.is_approval_prompt());
+        let exact = claim.text().to_owned();
+        let nonce = exact
+            .split('[')
+            .nth(1)
+            .unwrap()
+            .split(']')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert!(exact.contains(&request.arguments_summary));
+        let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+        submission
+            .apply_telegram_formatting(|_| panic!("approval preview must not parse formatting"));
+        let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+        assert!(submission.take_request().is_none());
+        assert_eq!(wire["input_message_content"]["text"]["text"], exact);
+        assert!(
+            wire["input_message_content"]["text"]["entities"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            wire["input_message_content"]["link_preview_options"]["is_disabled"],
+            true
+        );
+        submission
+            .authorize_handoff(&actor.channel, actor.epoch)
+            .await
+            .unwrap();
+        submission.begin_native_handoff().unwrap();
+        submission.bind_local_meta(local(1)).unwrap();
+        assert_eq!(submission.outcome(), None);
+        let yes = format!("{nonce} yes");
+        raw_approval_reply(&actor, 8, yes.clone()).await;
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        submission.observe_terminal_meta(success(456));
+        assert_eq!(
+            submission
+                .complete_native(&actor.channel, actor.epoch)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Delivered
+        );
+        // The early input was consumed durably, not parked or retried.
+        raw_approval_reply(&actor, 8, yes.clone()).await;
+        raw_approval_reply(&actor, 9, format!("{nonce} always")).await;
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        raw_approval_reply(&actor, 10, yes.clone()).await;
+        let decision = waiter.await.unwrap().unwrap();
+        assert_eq!(decision.response, ChannelApprovalResponse::Approve);
+        assert_eq!(decision.source, ApprovalSource::Operator);
+        raw_approval_reply(&actor, 11, yes).await;
+        assert!(actor.outbound.try_recv().is_err());
+        // The strict prompt did not spend the final or draft receipt.
+        let final_reply = ChannelSend::reply_to(&msg, "final");
+        let mut final_waiter = Box::pin(actor.channel.send_final(&final_reply));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(final_waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = actor
+            .channel
+            .claim_outbound_for(actor.epoch, offer)
+            .await
+            .unwrap();
+        let mut final_submission = PreparedSend::new(ENROLLMENT, claim, 2).unwrap();
+        assert!(final_submission.take_request().is_some());
+        final_submission
+            .authorize_handoff(&actor.channel, actor.epoch)
+            .await
+            .unwrap();
+        final_submission.begin_native_handoff().unwrap();
+        final_submission.bind_local_meta(local(2)).unwrap();
+        final_submission.observe_terminal_meta(success(457));
+        assert_eq!(
+            final_submission
+                .complete_native(&actor.channel, actor.epoch)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Delivered
+        );
+        final_waiter.await.unwrap();
+        actor.channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_approval_cancellation_and_chat_revocation_cannot_grant_from_a_late_reply() {
+        use tokio_util::sync::CancellationToken;
+        use zeroclaw_api::channel::{
+            ApprovalSource, ChannelApprovalRequest, ChannelApprovalResponse,
+        };
+        for revoke in [false, true] {
+            let mut actor = Actor::open().await;
+            let (msg, listener) = actor.bound_text().await;
+            let request = ChannelApprovalRequest {
+                tool_name: "shell".into(),
+                arguments_summary: "pwd".into(),
+                raw_arguments: None,
+                position: None,
+                thread_ts: None,
+                strict_session_prompt_approval: false,
+            };
+            let cancel = CancellationToken::new();
+            let mut waiter = Box::pin(actor.channel.request_bound_text_approval(
+                &msg,
+                "42",
+                "agent",
+                "history",
+                &request,
+                cancel.clone(),
+            ));
+            assert!(matches!(
+                std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+                Poll::Pending
+            ));
+            let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = actor
+                .channel
+                .claim_outbound_for(actor.epoch, offer)
+                .await
+                .unwrap();
+            let nonce = claim
+                .text()
+                .split('[')
+                .nth(1)
+                .unwrap()
+                .split(']')
+                .next()
+                .unwrap()
+                .to_owned();
+            let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+            assert!(submission.take_request().is_some());
+            submission
+                .authorize_handoff(&actor.channel, actor.epoch)
+                .await
+                .unwrap();
+            submission.begin_native_handoff().unwrap();
+            submission.bind_local_meta(local(1)).unwrap();
+            submission.observe_terminal_meta(success(456));
+            assert_eq!(
+                submission
+                    .complete_native(&actor.channel, actor.epoch)
+                    .await
+                    .unwrap(),
+                SubmissionOutcome::Delivered
+            );
+            assert!(matches!(
+                std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+                Poll::Pending
+            ));
+            if revoke {
+                actor.channel.revoke_native_chat_consent().await.unwrap();
+            } else {
+                cancel.cancel();
+                raw_approval_reply(&actor, 8, format!("{nonce} yes")).await;
+            }
+            let decision = waiter.await.unwrap().unwrap();
+            assert_eq!(decision.response, ChannelApprovalResponse::Deny);
+            assert_ne!(decision.source, ApprovalSource::Operator);
+            assert!(actor.outbound.try_recv().is_err());
+            actor.channel.close().await.unwrap();
+            listener.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]

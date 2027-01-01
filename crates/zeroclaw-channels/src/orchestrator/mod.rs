@@ -9574,12 +9574,17 @@ impl ScopedTypingController {
 
 struct ApprovalTypingChannel {
     inner: Arc<dyn Channel>,
-    typing: Arc<ScopedTypingController>,
+    typing: Option<Arc<ScopedTypingController>>,
+    bound: Option<(IngressReceipt, String, String, CancellationToken)>,
 }
 
 impl ApprovalTypingChannel {
     fn new(inner: Arc<dyn Channel>, typing: Arc<ScopedTypingController>) -> Self {
-        Self { inner, typing }
+        Self {
+            inner,
+            typing: Some(typing),
+            bound: None,
+        }
     }
 }
 
@@ -9635,11 +9640,43 @@ impl Channel for ApprovalTypingChannel {
         recipient: &str,
         request: &zeroclaw_api::channel::ChannelApprovalRequest,
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
-        self.typing.pause().await;
-        let response = self
-            .inner
-            .request_approval_attributed(recipient, request)
-            .await;
+        if let Some(typing) = &self.typing {
+            typing.pause().await;
+        }
+        let response = if let Some((receipt, agent, history, cancel)) = &self.bound {
+            // Nested or foreign turns cannot borrow this origin's approval
+            // authority even if a wrapper somehow survives into their scope.
+            let expected = channel_ingress_context(&receipt.message);
+            let current = zeroclaw_api::TOOL_LOOP_INGRESS
+                .try_with(|ingress| {
+                    ingress.as_ref().is_some_and(|ingress| {
+                        ingress.origin == expected.origin
+                            && ingress.source_class == expected.source_class
+                            && ingress.message_id == expected.message_id
+                            && ingress.sender == expected.sender
+                            && ingress.transport == expected.transport
+                    })
+                })
+                .unwrap_or(false);
+            if !current {
+                Ok(None)
+            } else {
+                self.inner
+                    .request_bound_text_approval(
+                        &receipt.message,
+                        recipient,
+                        agent,
+                        history,
+                        request,
+                        cancel.clone(),
+                    )
+                    .await
+            }
+        } else {
+            self.inner
+                .request_approval_attributed(recipient, request)
+                .await
+        };
         if response.as_ref().is_ok_and(|response| {
             // Unsupported approval is not a denial: the runtime may continue
             // under ordinary shell policy without granting approval.
@@ -9650,8 +9687,9 @@ impl Channel for ApprovalTypingChannel {
                         | zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove
                 )
             })
-        }) {
-            self.typing.resume().await;
+        }) && let Some(typing) = &self.typing
+        {
+            typing.resume().await;
         }
         response
     }
@@ -10109,6 +10147,12 @@ async fn process_channel_message_with_ingress(
         delivery_message_id,
         inbound_content,
         turn_lease,
+        receipt
+            .as_ref()
+            .filter(|receipt| {
+                deferred_media.is_none() && is_telegram_account_namespace(&receipt.message.channel)
+            })
+            .cloned(),
         deferred_media.map(|(receipt, kind)| (receipt, kind, lifetime_tx)),
     );
     tokio::pin!(inner);
@@ -10343,6 +10387,7 @@ async fn process_channel_message_with_delivery_id_inner(
     delivery_message_id: String,
     inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
+    approval_receipt: Option<IngressReceipt>,
     deferred_media: Option<(
         IngressReceipt,
         zeroclaw_api::channel::DeferredMediaKind,
@@ -10376,6 +10421,7 @@ async fn process_channel_message_with_delivery_id_inner(
                 delivery_message_id,
                 inbound_content,
                 turn_lease,
+                approval_receipt,
                 deferred_media,
             )
             .await;
@@ -11560,6 +11606,7 @@ async fn process_channel_message_body(
     delivery_message_id: String,
     inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
+    approval_receipt: Option<IngressReceipt>,
     deferred_media: Option<(
         IngressReceipt,
         zeroclaw_api::channel::DeferredMediaKind,
@@ -13062,15 +13109,32 @@ async fn process_channel_message_body(
     if let Some(typing) = typing_controller.as_ref() {
         typing.resume().await;
     }
-    let approval_channel: Option<Arc<dyn Channel>> =
-        match (target_channel.as_ref(), typing_controller.as_ref()) {
-            (Some(channel), Some(typing)) => Some(Arc::new(ApprovalTypingChannel::new(
+    let approval_channel: Option<Arc<dyn Channel>> = target_channel.as_ref().map(|channel| {
+        let bound = approval_receipt
+            .filter(|receipt| Arc::ptr_eq(channel, &receipt.channel))
+            .map(|receipt| {
+                (
+                    receipt,
+                    ctx.agent_alias.to_string(),
+                    runtime_conversation_history_key(ctx.as_ref(), &msg),
+                    cancellation_token.clone(),
+                )
+            });
+        if bound.is_some() {
+            Arc::new(ApprovalTypingChannel {
+                inner: Arc::clone(channel),
+                typing: typing_controller.clone(),
+                bound,
+            }) as Arc<dyn Channel>
+        } else if let Some(typing) = &typing_controller {
+            Arc::new(ApprovalTypingChannel::new(
                 Arc::clone(channel),
                 Arc::clone(typing),
-            ))),
-            (Some(channel), None) => Some(Arc::clone(channel)),
-            (None, _) => None,
-        };
+            ))
+        } else {
+            Arc::clone(channel)
+        }
+    });
     let active_risk_profile = ctx
         .prompt_config
         .risk_profile_for_agent(ctx.agent_alias.as_str());
