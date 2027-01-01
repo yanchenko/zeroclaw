@@ -3997,6 +3997,26 @@ impl Channel for TelegramAccountChannel {
         true
     }
 
+    fn capability_declaration(
+        &self,
+    ) -> Option<zeroclaw_api::channel::ChannelCapabilityDeclaration> {
+        use zeroclaw_api::channel::{CapabilityImplementation::*, ChannelCapabilityDeclaration};
+        Some(ChannelCapabilityDeclaration {
+            native_poll: Unsupported,
+            outbound_text: Unsupported,
+            final_text_reply: Implemented,
+            free_form_ask: Unsupported,
+        })
+    }
+
+    fn supports_outbound_send(&self) -> bool {
+        false
+    }
+
+    fn supports_free_form_ask(&self) -> bool {
+        false
+    }
+
     /// TDLib permits native polls in private chats only with bots or Saved
     /// Messages; this adapter verifies a distinct ordinary private human.
     async fn native_poll_readiness(
@@ -5414,8 +5434,58 @@ mod tests {
             ConversationCapabilityReadiness::{Blocked, Unknown},
             PollRequest,
         };
+        use zeroclaw_api::tool::{TelegramPollOrigin, Tool, ToolExecutionContext};
+        use zeroclaw_config::policy::SecurityPolicy;
+        use zeroclaw_tools::{channel_capabilities::ChannelCapabilitiesTool, poll::PollTool};
         let dir = private_test_dir();
         let (channel, mut outbound, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let adapter: Arc<dyn Channel> = channel.clone();
+        let map = Arc::new(parking_lot::RwLock::new(std::collections::HashMap::from([
+            ("telegram_account.private".to_owned(), adapter),
+        ])));
+        let security = Arc::new(SecurityPolicy::default());
+        let discovery = ChannelCapabilitiesTool::new(security.clone(), map.clone());
+        let context = ToolExecutionContext::default().with_telegram_poll_origin(Some(
+            TelegramPollOrigin::exact("telegram_account", "private", "42"),
+        ));
+        let report = discovery
+            .execute_with_context(serde_json::json!({}), &context)
+            .await
+            .unwrap();
+        assert!(report.success);
+        assert_eq!(
+            report.output.data().unwrap()["native_poll"]["readiness"],
+            "blocked"
+        );
+        assert_eq!(
+            report.output.data().unwrap()["outbound_text"]["implementation"],
+            "unsupported"
+        );
+        assert!(!channel.supports_outbound_send());
+        assert!(!channel.supports_free_form_ask());
+        let paced = crate::paced_channel::PacedChannel::wrap(
+            channel.clone(),
+            &zeroclaw_config::schema::TelegramConfig {
+                reply_min_interval_secs: 1,
+                reply_queue_depth_max: 4,
+                ..Default::default()
+            },
+        );
+        assert!(!paced.supports_outbound_send());
+        assert!(!paced.supports_free_form_ask());
+        assert_eq!(
+            paced.capability_declaration(),
+            channel.capability_declaration()
+        );
+        let poll = PollTool::new(security, map);
+        let result = poll
+            .execute_with_context(
+                serde_json::json!({"question":"Choose","options":["A","B"]}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(!result.success);
         assert_eq!(channel.native_poll_readiness("42").await, Some(Blocked));
         assert_eq!(channel.native_poll_readiness("99").await, Some(Blocked));
         assert!(
@@ -5443,6 +5513,15 @@ mod tests {
         channel.revoke_native_chat_consent().await.unwrap();
         assert_eq!(channel.native_poll_readiness("42").await, Some(Blocked));
         channel.invalidate_identity().await.unwrap();
+        let report = discovery
+            .execute_with_context(serde_json::json!({}), &context)
+            .await
+            .unwrap();
+        assert!(report.success);
+        assert_eq!(
+            report.output.data().unwrap()["native_poll"]["readiness"],
+            "unknown"
+        );
         assert_eq!(channel.native_poll_readiness("42").await, Some(Unknown));
         assert_eq!(channel.native_poll_readiness("99").await, Some(Blocked));
         assert!(outbound.try_recv().is_err());
