@@ -60,14 +60,34 @@ function findEditButton(document: Document, jobName: string): HTMLButtonElement 
   return button;
 }
 
-function findNameInput(document: Document): HTMLInputElement {
+function labelledControl(document: Document, text: string): HTMLElement {
   const label = Array.from(document.querySelectorAll('label')).find((candidate) =>
-    candidate.textContent?.toLowerCase().includes('name'),
+    candidate.textContent?.trim() === text,
   );
-  assert.ok(label, 'expected the job name label');
-  const input = label.parentElement?.querySelector('input');
-  assert.ok(input, 'expected the job name input');
+  assert.ok(label, `expected label ${text}`);
+  const control = label.control;
+  assert.ok(control, `expected a native form control associated with ${text}`);
+  return control;
+}
+
+function findNameInput(document: Document): HTMLInputElement {
+  const input = labelledControl(document, 'Name (optional)');
+  assert.ok(input instanceof HTMLInputElement, 'expected the job name input');
   return input;
+}
+
+function assertFormLabels(document: Document): void {
+  for (const label of document.querySelectorAll('label')) {
+    assert.ok(label.control, `orphan form label: ${label.textContent?.trim()}`);
+  }
+}
+
+function buttonByText(document: Document, text: string): HTMLButtonElement {
+  const button = Array.from(document.querySelectorAll('button')).find(
+    (candidate) => candidate.textContent?.trim() === text,
+  );
+  assert.ok(button, `expected button ${text}`);
+  return button;
 }
 
 function setInputValue(input: HTMLInputElement, value: string): void {
@@ -85,7 +105,7 @@ function flushEffects(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-test('editing an unsupported schedule sends only unrelated cron fields', async () => {
+test('cron add and edit forms', async (t) => {
   const originalFetch = globalThis.fetch;
   const domWindow = new Window({ url: 'http://localhost:42617/' });
   const document = domWindow.document as unknown as Document;
@@ -176,7 +196,14 @@ test('editing an unsupported schedule sends only unrelated cron fields', async (
       'every 3600000ms',
     ),
   ];
-  let jobs = fixtures;
+  const agentFixture: CronJob = {
+    ...cronJob('agent', 'agent job', { kind: 'cron', expr: '0 9 * * 1-5' }, '0 9 * * 1-5'),
+    job_type: 'agent',
+    prompt: 'Summarize the week',
+    model: 'example-model',
+    allowed_tools: ['file_read'],
+  };
+  let jobs = [...fixtures, agentFixture];
   const patchCalls: PatchCall[] = [];
   globalThis.fetch = async (input, init) => {
     const rawUrl =
@@ -194,6 +221,9 @@ test('editing an unsupported schedule sends only unrelated cron fields', async (
     }
     if (url.pathname === '/api/quickstart/state') {
       return jsonResponse({ agents: ['default'] });
+    }
+    if (url.pathname === '/api/tools' || url.pathname === '/api/cli-tools') {
+      return jsonResponse([]);
     }
     if (url.pathname === '/api/config/prop') {
       return jsonResponse({ path: url.searchParams.get('path') ?? '', value: '<unset>' });
@@ -241,49 +271,95 @@ test('editing an unsupported schedule sends only unrelated cron fields', async (
       await flushEffects();
     });
 
-    for (const fixture of fixtures) {
+    await t.test('editing an unsupported schedule sends only unrelated cron fields', async () => {
+      for (const fixture of fixtures) {
+        await act(async () => {
+          findEditButton(document, fixture.name ?? '').click();
+          await flushEffects();
+        });
+        const scheduleText =
+          fixture.schedule.kind === 'cron'
+            ? fixture.schedule.expr
+            : fixture.schedule.kind === 'at'
+              ? fixture.schedule.at
+              : String(fixture.schedule.every_ms);
+        assert.ok(
+          Array.from(document.querySelectorAll('code')).some(
+            (node) => node.textContent?.trim() === scheduleText,
+          ),
+          `expected read-only schedule ${scheduleText}`,
+        );
+
+        const nameInput = findNameInput(document);
+        assert.equal(labelledControl(document, 'Command *').tagName, 'TEXTAREA');
+        if (fixture.schedule.kind === 'cron') {
+          assert.equal(labelledControl(document, 'Timezone').tagName, 'INPUT');
+        }
+        assertFormLabels(document);
+        await act(async () => {
+          setInputValue(nameInput, `${fixture.name} edited`);
+        });
+        const save = Array.from(document.querySelectorAll('button')).find(
+          (button) => button.textContent?.trim() === 'Save',
+        );
+        assert.ok(save, 'expected the save button');
+        await act(async () => {
+          save.click();
+          await flushEffects();
+        });
+
+        const call = patchCalls[patchCalls.length - 1];
+        assert.ok(call, `expected a PATCH for ${fixture.id}`);
+        assert.equal(call.id, fixture.id);
+        assert.equal(call.body.name, `${fixture.name} edited`);
+        assert.equal(call.body.command, fixture.command);
+        assert.equal('schedule' in call.body, false);
+        assert.deepEqual(
+          jobs.find((job) => job.id === fixture.id)?.schedule,
+          fixture.schedule,
+          `unrelated edit must retain ${fixture.name}'s stored schedule`,
+        );
+      }
+    });
+
+    await t.test('add and agent edit controls expose their form labels', async () => {
       await act(async () => {
-        findEditButton(document, fixture.name ?? '').click();
+        buttonByText(document, 'Add Job').click();
         await flushEffects();
       });
-      const scheduleText =
-        fixture.schedule.kind === 'cron'
-          ? fixture.schedule.expr
-          : fixture.schedule.kind === 'at'
-            ? fixture.schedule.at
-            : String(fixture.schedule.every_ms);
-      assert.ok(
-        Array.from(document.querySelectorAll('code')).some(
-          (node) => node.textContent?.trim() === scheduleText,
-        ),
-        `expected read-only schedule ${scheduleText}`,
-      );
 
-      const nameInput = findNameInput(document);
+      assert.equal(labelledControl(document, 'Agent *').tagName, 'SELECT');
+      assert.equal(findNameInput(document).value, '');
+      assert.equal(labelledControl(document, 'Timezone').tagName, 'INPUT');
+      assert.equal(labelledControl(document, 'Command *').tagName, 'TEXTAREA');
+      for (const text of ['Minute', 'Hour', 'Day', 'Month', 'Week day']) {
+        assert.equal(labelledControl(document, text).tagName, 'INPUT');
+      }
+      assertFormLabels(document);
+
       await act(async () => {
-        setInputValue(nameInput, `${fixture.name} edited`);
-      });
-      const save = Array.from(document.querySelectorAll('button')).find(
-        (button) => button.textContent?.trim() === 'Save',
-      );
-      assert.ok(save, 'expected the save button');
-      await act(async () => {
-        save.click();
+        buttonByText(document, 'Agent').click();
+        buttonByText(document, 'announce').click();
         await flushEffects();
       });
+      assert.equal(labelledControl(document, 'Prompt *').tagName, 'TEXTAREA');
+      assert.equal(labelledControl(document, 'Model (optional)').tagName, 'INPUT');
+      assert.equal(labelledControl(document, 'Allowed Tools (optional)').getAttribute('role'), 'combobox');
+      assert.ok(document.querySelector('select[aria-label="channel"]'));
+      assert.ok(document.querySelector('input[aria-label="to"]'));
+      assertFormLabels(document);
+      await act(async () => buttonByText(document, 'Cancel').click());
 
-      const call = patchCalls[patchCalls.length - 1];
-      assert.ok(call, `expected a PATCH for ${fixture.id}`);
-      assert.equal(call.id, fixture.id);
-      assert.equal(call.body.name, `${fixture.name} edited`);
-      assert.equal(call.body.command, fixture.command);
-      assert.equal('schedule' in call.body, false);
-      assert.deepEqual(
-        jobs.find((job) => job.id === fixture.id)?.schedule,
-        fixture.schedule,
-        `unrelated edit must retain ${fixture.name}'s stored schedule`,
-      );
-    }
+      await act(async () => {
+        findEditButton(document, 'agent job').click();
+        await flushEffects();
+      });
+      assert.equal(findNameInput(document).value, 'agent job');
+      assert.equal(labelledControl(document, 'Prompt *').tagName, 'TEXTAREA');
+      assert.equal(labelledControl(document, 'Timezone').tagName, 'INPUT');
+      assert.equal(document.querySelector('select'), null, 'agent remains read-only on edit');
+      assertFormLabels(document);
+    });
   } finally {
     if (root) {
       await act(async () => {
