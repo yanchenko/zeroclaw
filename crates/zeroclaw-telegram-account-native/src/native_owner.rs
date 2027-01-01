@@ -2001,10 +2001,14 @@ impl NativeOwner {
                             return Ok(Decision::GroupDeleted(chat_id, ids));
                         }
                     }
-                    if let Some((kind, forum, denied)) = group_kind_update(&update)? {
+                    if let Some((kind, forum, denied)) =
+                        group_kind_update(&update).map_err(|_| Error::InvalidResponse)?
+                    {
                         return Ok(Decision::GroupKindChanged(kind, forum, denied));
                     }
-                    if let Some(chat_id) = group_restrictive_chat(&update, enrolled.self_id)? {
+                    if let Some(chat_id) = group_restrictive_chat(&update, enrolled.self_id)
+                        .map_err(|_| Error::InvalidResponse)?
+                    {
                         return Ok(Decision::GroupRetired(chat_id));
                     }
                     match classify(&update, enrolled)? {
@@ -2054,7 +2058,8 @@ impl NativeOwner {
                             }
                             if !voice_active {
                                 let now = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)?
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_err(|_| Error::InvalidResponse)?
                                     .as_secs();
                                 if let Ok(header) =
                                     GroupHeader::candidate(&update, enrolled.self_id, now)
