@@ -44,11 +44,11 @@ const monoSizes = [13, 14, 15, 16, 17];
 // accent-tinted token surface. Both carry a strong focus-visible ring.
 const chipBase =
   'border transition-colors duration-150 focus-visible:outline-none ' +
-  'focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] ' +
+  'focus-visible:ring-2 focus-visible:ring-pc-focus ' +
   'focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base cursor-pointer';
 const chipInactive =
   'border-pc-border text-pc-fg-muted bg-transparent ' +
-  'hover:bg-[var(--pc-hover)] hover:text-pc-fg';
+  'hover:bg-pc-hover hover:text-pc-fg';
 const chipActive =
   'border-pc-accent-dim bg-pc-accent/10 text-pc-accent-light';
 
@@ -83,11 +83,11 @@ function ThemePreviewCard({
         'flex flex-col gap-1.5 p-2 rounded-lg border text-left group',
         'min-w-0 w-full', // let the card shrink with the grid track on narrow screens
         'transition-colors duration-150 cursor-pointer',
-        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]',
+        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus',
         'focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base',
         active
           ? 'border-pc-accent bg-pc-accent/10'
-          : 'border-pc-border hover:bg-[var(--pc-hover)] hover:border-pc-border-strong',
+          : 'border-pc-border hover:bg-pc-hover hover:border-pc-border-strong',
       ].join(' ')}
       aria-pressed={active}
     >
@@ -218,7 +218,7 @@ export function SettingsModal({ open, onClose }: Props) {
       <div className="absolute inset-0 bg-pc-base/70 backdrop-blur-sm" />
       <div
         ref={panelRef}
-        className="relative flex flex-col w-full max-w-2xl mx-4 max-h-[90vh] rounded-xl border border-pc-border bg-pc-base shadow-[var(--pc-shadow-md)] animate-fade-in"
+        className="relative flex flex-col w-full max-w-2xl mx-4 max-h-[90vh] rounded-xl border border-pc-border bg-pc-base shadow-pc-md animate-fade-in"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex-shrink-0 flex items-center justify-between px-6 py-4 border-b border-pc-border">
@@ -230,7 +230,7 @@ export function SettingsModal({ open, onClose }: Props) {
             type="button"
             onClick={onClose}
             aria-label={t('common.close')}
-            className="size-11 -mr-2 rounded-md flex items-center justify-center text-pc-fg-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+            className="size-11 -mr-2 rounded-md flex items-center justify-center text-pc-fg-muted transition-colors hover:bg-pc-hover hover:text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
           >
             <X size={16} />
           </button>
@@ -306,7 +306,7 @@ export function SettingsModal({ open, onClose }: Props) {
                       key={opt.value}
                       type="button"
                       onClick={() => setAccent(opt.value)}
-                      className="relative flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full p-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+                      className="relative flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full p-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
                       aria-pressed={accent === opt.value}
                       aria-label={`${opt.value} ${t('settings.accent_suffix')}`}
                     >

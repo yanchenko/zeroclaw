@@ -914,7 +914,7 @@ export function AgentChatInner({
           {operator && (
             <Link
               to={`/agent/${encodeURIComponent(agentAlias)}/workspace`}
-              className="inline-flex items-center gap-1 px-2 h-6 rounded-md text-xs font-medium text-pc-fg-secondary transition-colors hover:text-pc-fg hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+              className="inline-flex items-center gap-1 px-2 h-6 rounded-md text-xs font-medium text-pc-fg-secondary transition-colors hover:text-pc-fg hover:bg-pc-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus"
               title={t('agentchat.open_workspace')}
             >
               <FolderOpen className="size-3.5" />
@@ -956,7 +956,7 @@ export function AgentChatInner({
                 aria-expanded={modelMenuOpen}
                 aria-controls={modelMenuOpen ? modelMenuId : undefined}
                 disabled={modelLoading || typing || (availableModels.length === 0 && currentModel === null)}
-                className="flex items-center gap-2 px-3 h-7 max-w-full rounded-md text-xs font-medium border border-pc-border bg-pc-elevated text-pc-fg-secondary transition-colors hover:text-pc-fg hover:border-pc-border-strong disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+                className="flex items-center gap-2 px-3 h-7 max-w-full rounded-md text-xs font-medium border border-pc-border bg-pc-elevated text-pc-fg-secondary transition-colors hover:text-pc-fg hover:border-pc-border-strong disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus"
               >
                 <span className="max-w-[180px] truncate">
                   {modelLoading
@@ -967,7 +967,7 @@ export function AgentChatInner({
               </button>
 
               {modelMenuOpen && (
-                <div id={modelMenuId} className="absolute end-0 mt-1.5 rounded-md border border-pc-border bg-pc-elevated shadow-[var(--pc-shadow-md)] z-50 py-1 min-w-[200px] max-h-60 overflow-y-auto">
+                <div id={modelMenuId} className="absolute end-0 mt-1.5 rounded-md border border-pc-border bg-pc-elevated shadow-pc-md z-50 py-1 min-w-[200px] max-h-60 overflow-y-auto">
                   {availableModels.map((model) => {
                     const isActive = model === currentModel;
                     return (
@@ -978,7 +978,7 @@ export function AgentChatInner({
                         className={`w-full text-left px-3 py-2 text-xs transition-colors ${
                           isActive
                             ? 'text-pc-accent bg-pc-accent/10'
-                            : 'text-pc-fg hover:bg-[var(--pc-hover)]'
+                            : 'text-pc-fg hover:bg-pc-hover'
                         }`}
                       >
                         {model}

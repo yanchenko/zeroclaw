@@ -366,7 +366,7 @@ export default function SectionNavigator({
           className={[
             "w-full flex items-center gap-2 rounded-sm mx-1.5 pl-5 pr-2.5 py-1.5",
             "text-sm text-left transition-colors truncate",
-            "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-inset",
+            "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-inset",
             sel
               ? "bg-pc-accent/10 text-pc-accent font-medium"
               : "text-pc-fg-secondary hover:bg-pc-elevated/60 hover:text-pc-fg",
@@ -389,7 +389,7 @@ export default function SectionNavigator({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t('section_nav.search_placeholder')}
-            className="w-full pl-8 pr-3 py-2 text-sm rounded-md bg-pc-input border border-pc-border text-pc-fg placeholder:text-pc-fg-faint focus-visible:outline-none focus-visible:border-pc-border-strong focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+            className="w-full pl-8 pr-3 py-2 text-sm rounded-md bg-pc-input border border-pc-border text-pc-fg placeholder:text-pc-fg-faint focus-visible:outline-none focus-visible:border-pc-border-strong focus-visible:ring-2 focus-visible:ring-pc-focus"
           />
         </div>
       </div>
@@ -419,7 +419,7 @@ export default function SectionNavigator({
                       className={[
                         "mx-1.5 flex items-center justify-between gap-2 rounded-sm",
                         "px-2.5 py-1.5 text-sm text-left transition-colors",
-                        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-inset",
+                        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-inset",
                         active
                           ? "bg-pc-accent/10 text-pc-accent font-medium"
                           : "text-pc-fg-secondary hover:bg-pc-elevated/60 hover:text-pc-fg",
@@ -444,7 +444,7 @@ export default function SectionNavigator({
                     className={[
                       "mx-1.5 flex items-center justify-between gap-2 rounded-sm",
                       "px-2.5 py-1.5 text-sm text-left transition-colors",
-                      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-inset",
+                      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-inset",
                       sel
                         ? "bg-pc-accent/10 text-pc-accent font-medium"
                         : "text-pc-fg-secondary hover:bg-pc-elevated/60 hover:text-pc-fg",
@@ -530,7 +530,7 @@ export default function SectionNavigator({
                         }
                         className={[
                           "flex-1 min-w-0 text-left text-sm py-1.5 pr-1 transition-colors truncate rounded-sm",
-                          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-inset",
+                          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-inset",
                           active || sectionSelected
                             ? "text-pc-accent font-medium"
                             : "text-pc-fg-secondary group-hover:text-pc-fg",

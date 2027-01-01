@@ -112,7 +112,7 @@ function PromptDialog({
       <div className="absolute inset-0 bg-pc-base/70 backdrop-blur-sm" />
       <div
         ref={panelRef}
-        className="relative w-full max-w-sm mx-4 rounded-xl border border-pc-border bg-pc-base shadow-[var(--pc-shadow-md)] animate-fade-in"
+        className="relative w-full max-w-sm mx-4 rounded-xl border border-pc-border bg-pc-base shadow-pc-md animate-fade-in"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-6 pt-5 pb-4 flex flex-col gap-3">
@@ -342,7 +342,7 @@ export default function AgentWorkspaceExplorer() {
                 <button
                   type="button"
                   onClick={() => setCwd(parent)}
-                  className="w-full flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-fg-secondary hover:bg-[var(--pc-hover)] transition-colors"
+                  className="w-full flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-fg-secondary hover:bg-pc-hover transition-colors"
                 >
                   <ArrowUp className="size-3.5 flex-shrink-0" />
                   {t('workspace.up_one_level')}
@@ -363,7 +363,7 @@ export default function AgentWorkspaceExplorer() {
                 const isSelected = selected === full && entry.kind === 'file';
                 return (
                   <li key={`${entry.kind}-${entry.name}`}>
-                    <div className={`flex items-stretch transition-colors ${isSelected ? 'bg-pc-accent/10' : 'hover:bg-[var(--pc-hover)]'}`}>
+                    <div className={`flex items-stretch transition-colors ${isSelected ? 'bg-pc-accent/10' : 'hover:bg-pc-hover'}`}>
                       <button
                         type="button"
                         onClick={() => {

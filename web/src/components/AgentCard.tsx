@@ -72,8 +72,8 @@ export default function AgentCard({ agent, onSelect, selected = false }: AgentCa
         'group w-full flex items-center gap-3 px-4 py-3 text-left',
         'border-b border-pc-border last:border-b-0',
         'transition-colors duration-150 cursor-pointer',
-        'hover:bg-[var(--pc-hover)]',
-        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pc-focus)]',
+        'hover:bg-pc-hover',
+        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-pc-focus',
         selected ? 'bg-pc-elevated' : '',
       ]
         .filter(Boolean)
@@ -144,7 +144,7 @@ export default function AgentCard({ agent, onSelect, selected = false }: AgentCa
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') openChat(e);
         }}
-        className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md flex-shrink-0 text-xs font-medium cursor-pointer bg-pc-accent/10 text-pc-accent hover:bg-pc-accent/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+        className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md flex-shrink-0 text-xs font-medium cursor-pointer bg-pc-accent/10 text-pc-accent hover:bg-pc-accent/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus"
       >
         <MessageSquare className="size-3.5" />
         <span className="hidden sm:inline">{t('agent.open_chat')}</span>

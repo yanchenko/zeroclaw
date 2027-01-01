@@ -130,7 +130,7 @@ export default function SectionPicker({
         }}
         onKeyDown={handleKey}
         placeholder={t("section_picker.filter_placeholder")}
-        className="w-full px-3 py-2.5 text-sm rounded-md bg-pc-input border border-pc-border text-pc-fg placeholder:text-pc-fg-faint focus-visible:outline-none focus-visible:border-pc-border-strong focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+        className="w-full px-3 py-2.5 text-sm rounded-md bg-pc-input border border-pc-border text-pc-fg placeholder:text-pc-fg-faint focus-visible:outline-none focus-visible:border-pc-border-strong focus-visible:ring-2 focus-visible:ring-pc-focus"
       />
 
       <div

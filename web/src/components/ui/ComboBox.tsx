@@ -170,7 +170,7 @@ export function ComboBox({
           ref={listRef}
           id={listboxId}
           role="listbox"
-          className="absolute z-30 mt-1 max-h-60 w-full overflow-y-auto rounded-md border border-pc-border bg-pc-surface p-1 shadow-[var(--pc-shadow-md)]"
+          className="absolute z-30 mt-1 max-h-60 w-full overflow-y-auto rounded-md border border-pc-border bg-pc-surface p-1 shadow-pc-md"
         >
           {filtered.length === 0 ? (
             <li className="px-3 py-2 text-xs text-pc-fg-muted">{emptyText}</li>

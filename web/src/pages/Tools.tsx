@@ -268,7 +268,7 @@ export default function Tools() {
               <select
                 value={selectedAgent}
                 onChange={(e) => setSelectedAgent(e.target.value)}
-                className="h-9 min-w-0 max-w-full rounded-md border border-pc-border bg-pc-input px-3 text-sm font-medium text-pc-fg-secondary transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30"
+                className="h-9 min-w-0 max-w-full rounded-md border border-pc-border bg-pc-input px-3 text-sm font-medium text-pc-fg-secondary transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-pc-focus/30"
                 aria-label={t('tools.agent_select_label')}
                 title={t('tools.agent_select_label')}
               >
@@ -287,14 +287,14 @@ export default function Tools() {
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder={t('tools.search')}
-                className="w-full h-9 pl-9 pr-3 text-sm rounded-md border border-pc-border bg-pc-input text-pc-fg placeholder:text-pc-fg-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30"
+                className="w-full h-9 pl-9 pr-3 text-sm rounded-md border border-pc-border bg-pc-input text-pc-fg placeholder:text-pc-fg-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-pc-focus/30"
               />
             </div>
             {/* Exit path: tool access is configured per risk profile, so send
                 the operator to the risk-profiles config section. */}
             <Link
               to="/config/risk_profiles"
-              className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-sm font-medium whitespace-nowrap rounded-md border border-pc-border bg-transparent text-pc-fg-secondary transition-colors duration-150 hover:bg-[var(--pc-hover)] hover:text-pc-fg hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+              className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-sm font-medium whitespace-nowrap rounded-md border border-pc-border bg-transparent text-pc-fg-secondary transition-colors duration-150 hover:bg-pc-hover hover:text-pc-fg hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
             >
               {t('tools.configure_access')}
               <ArrowRight className="size-3.5" />

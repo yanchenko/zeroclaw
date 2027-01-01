@@ -123,7 +123,7 @@ export default function Integrations() {
                 'px-3 h-7 inline-flex items-center rounded-md text-[13px] font-medium transition-colors cursor-pointer border',
                 active
                   ? 'bg-pc-accent border-transparent text-[#0b1220]'
-                  : 'bg-transparent border-pc-border text-pc-fg-secondary hover:bg-[var(--pc-hover)] hover:text-pc-fg hover:border-pc-border-strong',
+                  : 'bg-transparent border-pc-border text-pc-fg-secondary hover:bg-pc-hover hover:text-pc-fg hover:border-pc-border-strong',
               ].join(' ')}
             >
               {labelFor(cat)}
@@ -187,8 +187,8 @@ export default function Integrations() {
                     className={[
                       'group p-5 w-full text-left flex flex-col gap-3 cursor-pointer',
                       'bg-pc-surface border border-pc-border rounded-lg',
-                      'transition-colors hover:bg-[var(--pc-hover)] hover:border-pc-border-strong',
-                      'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]',
+                      'transition-colors hover:bg-pc-hover hover:border-pc-border-strong',
+                      'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus',
                       'focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base',
                     ].join(' ')}
                   >

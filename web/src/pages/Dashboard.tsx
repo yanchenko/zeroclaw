@@ -832,7 +832,7 @@ function OverviewTab({
                                 <button
                                   type="button"
                                   onClick={() => setHealthFix(fix)}
-                                  className="inline-flex h-6 flex-shrink-0 items-center gap-1 rounded-md border border-pc-border bg-transparent px-2 text-[11px] font-medium text-pc-fg-secondary transition-colors duration-150 hover:bg-[var(--pc-hover)] hover:text-pc-fg hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base cursor-pointer"
+                                  className="inline-flex h-6 flex-shrink-0 items-center gap-1 rounded-md border border-pc-border bg-transparent px-2 text-[11px] font-medium text-pc-fg-secondary transition-colors duration-150 hover:bg-pc-hover hover:text-pc-fg hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base cursor-pointer"
                                 >
                                   {t("dashboard.fix")}
                                   <ArrowRight className="size-3" />
@@ -1336,7 +1336,7 @@ function SessionsTab() {
                 <button
                   type="button"
                   onClick={() => openInspect(session)}
-                  className="p-1.5 rounded-lg hover:bg-[var(--pc-hover)]"
+                  className="p-1.5 rounded-lg hover:bg-pc-hover"
                   title={t("dashboard.view_messages")}
                   style={{ color: "var(--pc-text-muted)" }}
                 >
@@ -1346,7 +1346,7 @@ function SessionsTab() {
                   type="button"
                   onClick={() => setPendingDelete(session)}
                   disabled={deleting === session.session_key || !session.session_key.startsWith("gw_")}
-                  className="p-1.5 rounded-lg hover:bg-[var(--pc-hover)] disabled:opacity-50"
+                  className="p-1.5 rounded-lg hover:bg-pc-hover disabled:opacity-50"
                   title={t(session.session_key.startsWith("gw_") ? "dashboard.delete_session" : "dashboard.delete_unavailable")}
                   style={{ color: "var(--color-status-error)" }}
                 >
@@ -1414,7 +1414,7 @@ function SessionsTab() {
                   <button
                     type="button"
                     onClick={() => setInspectNewestFirst((v) => !v)}
-                    className="text-[10px] font-medium px-2 py-1 rounded-lg hover:bg-[var(--pc-hover)] border"
+                    className="text-[10px] font-medium px-2 py-1 rounded-lg hover:bg-pc-hover border"
                     style={{
                       color: "var(--pc-text-muted)",
                       borderColor: "var(--pc-border)",
@@ -1429,7 +1429,7 @@ function SessionsTab() {
                 <button
                   type="button"
                   onClick={() => setInspect(null)}
-                  className="p-1 rounded-lg hover:bg-[var(--pc-hover)]"
+                  className="p-1 rounded-lg hover:bg-pc-hover"
                   style={{ color: "var(--pc-text-muted)" }}
                   title={t("common.close")}
                 >
@@ -2600,7 +2600,7 @@ function MemoriesTab() {
                 type="button"
                 onClick={() => setPendingDelete(entry)}
                 disabled={deleting === entry.id}
-                className="p-1.5 rounded-lg hover:bg-[var(--pc-hover)] disabled:opacity-50 flex-shrink-0"
+                className="p-1.5 rounded-lg hover:bg-pc-hover disabled:opacity-50 flex-shrink-0"
                 title={t("dashboard.mem.delete")}
                 style={{ color: "var(--color-status-error)" }}
               >
@@ -2630,7 +2630,7 @@ function MemoriesTab() {
               <button
                 type="button"
                 onClick={() => setShowAddForm(false)}
-                className="p-1 rounded-lg hover:bg-[var(--pc-hover)]"
+                className="p-1 rounded-lg hover:bg-pc-hover"
                 style={{ color: "var(--pc-text-muted)" }}
               >
                 <X className="size-4" />
@@ -3081,7 +3081,7 @@ function AgentsSection() {
           {hiddenCount > 0 && (
             <Link
               to="/agents"
-              className="flex items-center justify-center gap-1.5 px-4 py-3 text-sm font-medium border-t border-pc-border text-pc-fg-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-fg"
+              className="flex items-center justify-center gap-1.5 px-4 py-3 text-sm font-medium border-t border-pc-border text-pc-fg-muted transition-colors hover:bg-pc-hover hover:text-pc-fg"
             >
               {t("dash.view_all")} · {hiddenCount}{" "}
               {hiddenCount === 1

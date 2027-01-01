@@ -172,7 +172,7 @@ export default function DirectoryPicker({ value, onSelect, onClose }: DirectoryP
     <div
       ref={panelRef}
       tabIndex={-1}
-      className="rounded-lg border border-pc-border bg-pc-surface shadow-[var(--pc-shadow-md)] overflow-hidden focus:outline-none"
+      className="rounded-lg border border-pc-border bg-pc-surface shadow-pc-md overflow-hidden focus:outline-none"
       role="dialog"
       aria-label={t('dir_picker.aria_label')}
     >
@@ -186,7 +186,7 @@ export default function DirectoryPicker({ value, onSelect, onClose }: DirectoryP
           onClick={() => setCreating((v) => !v)}
           title={t('dir_picker.new_folder_here')}
           aria-label={t('dir_picker.new_folder_here')}
-          className="size-6 inline-flex items-center justify-center rounded-sm text-pc-fg-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface"
+          className="size-6 inline-flex items-center justify-center rounded-sm text-pc-fg-muted transition-colors hover:bg-pc-hover hover:text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface"
         >
           <FolderPlus className="size-3.5" />
         </button>
@@ -195,7 +195,7 @@ export default function DirectoryPicker({ value, onSelect, onClose }: DirectoryP
           onClick={reload}
           title={t('common.refresh')}
           aria-label={t('common.refresh')}
-          className="size-6 inline-flex items-center justify-center rounded-sm text-pc-fg-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface"
+          className="size-6 inline-flex items-center justify-center rounded-sm text-pc-fg-muted transition-colors hover:bg-pc-hover hover:text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface"
         >
           <RefreshCw className="size-3.5" />
         </button>
@@ -245,7 +245,7 @@ export default function DirectoryPicker({ value, onSelect, onClose }: DirectoryP
             <button
               type="button"
               onClick={() => setCwd(parent)}
-              className="w-full flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-fg-secondary transition-colors hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pc-focus)]"
+              className="w-full flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-fg-secondary transition-colors hover:bg-pc-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-pc-focus"
             >
               <ArrowUp className="size-3.5 flex-shrink-0" />
               {t('dir_picker.up_one_level')}
@@ -274,7 +274,7 @@ export default function DirectoryPicker({ value, onSelect, onClose }: DirectoryP
                   <button
                     type="button"
                     onClick={() => enterDir(entry.name)}
-                    className="flex-1 flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-fg transition-colors hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pc-focus)]"
+                    className="flex-1 flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-fg transition-colors hover:bg-pc-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-pc-focus"
                   >
                     <FolderOpen className="size-3.5 flex-shrink-0 text-pc-accent" />
                     <span className="flex-1 min-w-0 truncate">{entry.name}</span>
@@ -286,7 +286,7 @@ export default function DirectoryPicker({ value, onSelect, onClose }: DirectoryP
                     disabled={busyDir === entry.name}
                     title={`${t('dir_picker.delete_prefix')}shared/${cwd ? `${cwd}/` : ''}${entry.name}`}
                     aria-label={`${t('dir_picker.delete_prefix')}shared/${cwd ? `${cwd}/` : ''}${entry.name}`}
-                    className="px-2 text-status-error opacity-60 transition-colors hover:opacity-100 hover:bg-status-error/10 disabled:opacity-30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pc-focus)]"
+                    className="px-2 text-status-error opacity-60 transition-colors hover:opacity-100 hover:bg-status-error/10 disabled:opacity-30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-pc-focus"
                   >
                     <Trash2 className="size-3.5" />
                   </button>

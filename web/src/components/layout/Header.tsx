@@ -112,7 +112,7 @@ export default function Header({ onMenuToggle, onOpenPalette }: HeaderProps) {
           <button
             type="button"
             onClick={onOpenPalette}
-            className="hidden sm:flex h-9 items-center gap-2 rounded-md border border-pc-border bg-pc-input pl-2.5 pr-2 text-sm text-pc-fg-muted transition-colors hover:border-pc-border-strong hover:text-pc-fg-secondary hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface"
+            className="hidden sm:flex h-9 items-center gap-2 rounded-md border border-pc-border bg-pc-input pl-2.5 pr-2 text-sm text-pc-fg-muted transition-colors hover:border-pc-border-strong hover:text-pc-fg-secondary hover:bg-pc-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface"
             aria-label={t('nav.cmdk.placeholder')}
           >
             <Search className="size-[20px] shrink-0" aria-hidden="true" />

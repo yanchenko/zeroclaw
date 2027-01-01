@@ -314,7 +314,7 @@ export default function ToolPermissionGrid({
               'relative inline-flex h-[22px] w-[38px] flex-shrink-0 items-center rounded-full border transition-colors',
               strict ? 'bg-pc-accent border-pc-accent' : 'bg-pc-input border-pc-border-strong',
               disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer',
-              'focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40',
+              'focus:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus/40',
             ].join(' ')}
           >
             <span
@@ -349,7 +349,7 @@ export default function ToolPermissionGrid({
           disabled={disabled || loading}
           placeholder={t('tool_picker.search_placeholder')}
           aria-label={t('tool_picker.search_placeholder')}
-          className="w-full h-9 pl-9 pr-3 text-sm rounded-md border border-pc-border bg-pc-input text-pc-fg placeholder:text-pc-fg-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 disabled:opacity-50 disabled:cursor-not-allowed"
+          className="w-full h-9 pl-9 pr-3 text-sm rounded-md border border-pc-border bg-pc-input text-pc-fg placeholder:text-pc-fg-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-pc-focus/30 disabled:opacity-50 disabled:cursor-not-allowed"
         />
       </div>
 
@@ -368,7 +368,7 @@ export default function ToolPermissionGrid({
             }}
             disabled={disabled}
             placeholder={t('tool_permission_grid.add_placeholder')}
-            className="min-w-0 flex-1 h-9 px-3 text-sm rounded-md border border-pc-border bg-pc-input text-pc-fg placeholder:text-pc-fg-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="min-w-0 flex-1 h-9 px-3 text-sm rounded-md border border-pc-border bg-pc-input text-pc-fg placeholder:text-pc-fg-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-pc-focus/30 disabled:opacity-50 disabled:cursor-not-allowed"
           />
           <div className="flex flex-wrap gap-1.5">
             <button
@@ -377,7 +377,7 @@ export default function ToolPermissionGrid({
               disabled={!canAddCustom || customNameIsApprovalOnlyWildcard}
               title={t('tool_permission_grid.add_deny_title')}
               aria-label={t('tool_permission_grid.add_deny_title')}
-              className="flex size-9 items-center justify-center rounded-md border border-status-error/30 text-status-error transition-colors hover:bg-status-error/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex size-9 items-center justify-center rounded-md border border-status-error/30 text-status-error transition-colors hover:bg-status-error/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus/40 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <X className="size-3.5" />
             </button>
@@ -387,7 +387,7 @@ export default function ToolPermissionGrid({
               disabled={!canAddCustom || customNameIsApprovalOnlyWildcard}
               title={t('tool_permission_grid.add_allow_title')}
               aria-label={t('tool_permission_grid.add_allow_title')}
-              className="flex size-9 items-center justify-center rounded-md border border-status-success/30 text-status-success transition-colors hover:bg-status-success/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex size-9 items-center justify-center rounded-md border border-status-success/30 text-status-success transition-colors hover:bg-status-success/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus/40 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Check className="size-3.5" />
             </button>
@@ -397,7 +397,7 @@ export default function ToolPermissionGrid({
               disabled={!canAddCustom}
               title={t('tool_permission_grid.add_ask_title')}
               aria-label={t('tool_permission_grid.add_ask_title')}
-              className="flex size-9 items-center justify-center rounded-md border border-status-warning/30 text-status-warning transition-colors hover:bg-status-warning/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex size-9 items-center justify-center rounded-md border border-status-warning/30 text-status-warning transition-colors hover:bg-status-warning/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus/40 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <AlertCircle className="size-3.5" />
             </button>
@@ -407,7 +407,7 @@ export default function ToolPermissionGrid({
               disabled={!canAddCustom}
               title={t('tool_permission_grid.add_auto_title')}
               aria-label={t('tool_permission_grid.add_auto_title')}
-              className="flex size-9 items-center justify-center rounded-md border border-pc-accent/30 text-pc-accent transition-colors hover:bg-pc-accent/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]/40 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex size-9 items-center justify-center rounded-md border border-pc-accent/30 text-pc-accent transition-colors hover:bg-pc-accent/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus/40 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Zap className="size-3.5" />
             </button>
@@ -626,7 +626,7 @@ function Segmented<T extends string>({
                 ? 'cursor-not-allowed opacity-40'
                 : 'cursor-pointer hover:bg-pc-elevated',
               active ? TONE_CLASSES[opt.tone] : 'text-pc-fg-faint',
-              'focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pc-focus)]/40',
+              'focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-pc-focus/40',
             ].join(' ')}
           >
             <Icon className="size-3.5" />

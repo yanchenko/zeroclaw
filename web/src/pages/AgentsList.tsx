@@ -83,7 +83,7 @@ function AvailableAgentsList() {
                 key={agent.alias}
                 to={`/agent/${encodeURIComponent(agent.alias)}`}
                 data-available-agent={agent.alias}
-                className={`${rowClass} transition-colors hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pc-focus)]`}
+                className={`${rowClass} transition-colors hover:bg-pc-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-pc-focus`}
               >
                 {identity}
                 <span className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md flex-shrink-0 text-xs font-medium bg-pc-accent/10 text-pc-accent">

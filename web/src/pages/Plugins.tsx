@@ -73,7 +73,7 @@ export default function Plugins() {
           <button
             type="button"
             onClick={() => setReload((value) => value + 1)}
-            className="rounded-sm border border-current px-3 py-1.5 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+            className="rounded-sm border border-current px-3 py-1.5 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus"
           >
             {t("common.retry")}
           </button>
@@ -169,10 +169,10 @@ export default function Plugins() {
               onClick={() => setFilter(option)}
               className={[
                 "inline-flex h-7 cursor-pointer items-center rounded-md border px-3 text-[13px] font-medium transition-colors",
-                "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]",
+                "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus",
                 active
                   ? "border-transparent bg-pc-accent text-[#0b1220]"
-                  : "border-pc-border bg-transparent text-pc-fg-secondary hover:border-pc-border-strong hover:bg-[var(--pc-hover)] hover:text-pc-fg",
+                  : "border-pc-border bg-transparent text-pc-fg-secondary hover:border-pc-border-strong hover:bg-pc-hover hover:text-pc-fg",
               ].join(" ")}
             >
               {t(`plugins.filter.${option}`)}

@@ -51,7 +51,7 @@ const ACTION_BASE =
   'inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-sm ' +
   'font-medium whitespace-nowrap rounded-md border ' +
   'transition-colors duration-150 select-none ' +
-  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] ' +
+  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus ' +
   'focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface';
 
 // A labelled group: a muted caption + icon over a wrapped set of facts. Reused
@@ -148,7 +148,7 @@ export default function AgentDrawer({
       {/* Panel: full-screen on mobile, right-side drawer on >= sm. */}
       <div
         ref={panelRef}
-        className="relative size-full sm:max-w-md flex flex-col bg-pc-base border-l border-pc-border shadow-[var(--pc-shadow-md)] animate-slide-in-right overflow-hidden"
+        className="relative size-full sm:max-w-md flex flex-col bg-pc-base border-l border-pc-border shadow-pc-md animate-slide-in-right overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-pc-border">
@@ -187,7 +187,7 @@ export default function AgentDrawer({
             onClick={onClose}
             aria-label={t('agent.close')}
             title={t('agent.close')}
-            className="size-8 flex-shrink-0 rounded-md flex items-center justify-center text-pc-fg-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+            className="size-8 flex-shrink-0 rounded-md flex items-center justify-center text-pc-fg-muted transition-colors hover:bg-pc-hover hover:text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
           >
             <X className="size-4" />
           </button>
@@ -202,7 +202,7 @@ export default function AgentDrawer({
               type="button"
               onClick={() => onToggle(agent)}
               disabled={toggling}
-              className="rounded-full transition-opacity disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+              className="rounded-full transition-opacity disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
               aria-pressed={agent.enabled}
               aria-label={agent.enabled ? t('agent.disable') : t('agent.enable')}
               title={agent.enabled ? t('agent.disable') : t('agent.enable')}
@@ -431,7 +431,7 @@ export default function AgentDrawer({
           </Link>
           <Link
             to={`/config/agents/${encodeURIComponent(agent.alias)}`}
-            className={`${ACTION_BASE} bg-transparent border-pc-border text-pc-fg-secondary hover:bg-[var(--pc-hover)] hover:text-pc-fg hover:border-pc-border-strong`}
+            className={`${ACTION_BASE} bg-transparent border-pc-border text-pc-fg-secondary hover:bg-pc-hover hover:text-pc-fg hover:border-pc-border-strong`}
           >
             <Pencil className="size-4" />
             {t('agent.edit')}

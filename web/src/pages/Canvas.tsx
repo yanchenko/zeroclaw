@@ -385,7 +385,7 @@ export default function Canvas() {
       </div>
 
       <div className="flex-1 flex gap-4 min-h-0">
-        <div className="flex-1 rounded-lg border border-pc-border bg-pc-base overflow-hidden shadow-[var(--pc-shadow-sm)]">
+        <div className="flex-1 rounded-lg border border-pc-border bg-pc-base overflow-hidden shadow-pc-sm">
           {currentFrame ? (
             <iframe
               sandbox={currentFrame.content_type === 'html' ? 'allow-scripts' : ''}
@@ -428,7 +428,7 @@ export default function Canvas() {
                         'w-full text-left px-2 py-1.5 rounded-sm text-xs transition-colors border',
                         active
                           ? 'bg-pc-accent/10 border-pc-accent/30'
-                          : 'border-transparent hover:bg-[var(--pc-hover)]',
+                          : 'border-transparent hover:bg-pc-hover',
                       ].join(' ')}
                     >
                       <div className="flex items-center justify-between">

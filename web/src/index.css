@@ -31,6 +31,14 @@
   --color-status-info: #0080ff;
 }
 
+/* Keep runtime interaction and elevation references in the generated utilities. */
+@theme inline {
+  --color-pc-focus: var(--pc-focus);
+  --color-pc-hover: var(--pc-hover);
+  --shadow-pc-sm: var(--pc-shadow-sm);
+  --shadow-pc-md: var(--pc-shadow-md);
+}
+
 :root {
   /* Status colors for reference */
   --color-status-success: #00e68a;

@@ -190,10 +190,10 @@ function RailNavItem({
           [
             railLinkClassName,
             'rounded-md transition-colors duration-150',
-            'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]',
+            'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus',
             isActive
               ? 'bg-pc-accent/10 text-pc-accent'
-              : 'text-pc-fg-muted hover:text-pc-fg-secondary hover:bg-[var(--pc-hover)]',
+              : 'text-pc-fg-muted hover:text-pc-fg-secondary hover:bg-pc-hover',
           ].join(' ')
         }
       >
@@ -265,7 +265,7 @@ function DrawerNavItem({
           'rounded-md text-sm font-medium transition-colors duration-150',
           isActive
             ? 'bg-pc-accent/10 text-pc-fg'
-            : 'text-pc-fg-muted hover:text-pc-fg-secondary hover:bg-[var(--pc-hover)]',
+            : 'text-pc-fg-muted hover:text-pc-fg-secondary hover:bg-pc-hover',
         ].join(' ')
       }
     >

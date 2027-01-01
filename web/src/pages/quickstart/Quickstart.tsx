@@ -613,7 +613,7 @@ function PresetSection({
                 className={`w-full flex items-center gap-3 px-4 py-3 text-left text-sm transition-colors ${
                   selected
                     ? "bg-pc-accent/[0.08] text-pc-fg"
-                    : "text-pc-fg hover:bg-[var(--pc-hover)]"
+                    : "text-pc-fg hover:bg-pc-hover"
                 }`}
               >
                 <div className="flex-1 min-w-0">

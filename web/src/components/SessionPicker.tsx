@@ -277,7 +277,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
         title={t('agent.sessions')}
-        className="flex items-center gap-2 px-3 h-7 max-w-full rounded-md text-xs font-medium border border-pc-border bg-pc-elevated text-pc-fg-secondary transition-colors hover:text-pc-fg hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+        className="flex items-center gap-2 px-3 h-7 max-w-full rounded-md text-xs font-medium border border-pc-border bg-pc-elevated text-pc-fg-secondary transition-colors hover:text-pc-fg hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus"
       >
         <MessagesSquare className="size-3.5 shrink-0" />
         <span className="max-w-[160px] truncate">{activeLabel}</span>
@@ -295,13 +295,13 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
           id={panelId}
           role="group"
           aria-label={t('agent.sessions')}
-          className="absolute start-0 @xl/chat-header:start-auto @xl/chat-header:end-0 mt-1.5 rounded-md border border-pc-border bg-pc-elevated shadow-[var(--pc-shadow-md)] z-50 py-1 w-[300px] max-w-[100cqw] max-h-80 overflow-y-auto"
+          className="absolute start-0 @xl/chat-header:start-auto @xl/chat-header:end-0 mt-1.5 rounded-md border border-pc-border bg-pc-elevated shadow-pc-md z-50 py-1 w-[300px] max-w-[100cqw] max-h-80 overflow-y-auto"
         >
           {storesConversations ? (
             <button
               type="button"
               onClick={handleNew}
-              className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-pc-fg transition-colors hover:bg-[var(--pc-hover)]"
+              className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-pc-fg transition-colors hover:bg-pc-hover"
             >
               <Plus className="size-3.5 text-pc-accent" />
               {t('agent.session_new')}
@@ -351,7 +351,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
                     aria-label={t('agent.session_rename')}
                     aria-invalid={renameFailed}
                     aria-describedby={renameFailed ? `session-rename-error-${row.id}` : undefined}
-                    className="w-full px-2 h-7 rounded-md text-xs border border-pc-border bg-pc-surface text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+                    className="w-full px-2 h-7 rounded-md text-xs border border-pc-border bg-pc-surface text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus"
                   />
                   {renameFailed && (
                     <p
@@ -367,7 +367,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
                       type="button"
                       onClick={resetRowActions}
                       aria-label={t('agent.session_rename_cancel')}
-                      className="p-1 rounded-md text-pc-fg-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-fg"
+                      className="p-1 rounded-md text-pc-fg-muted transition-colors hover:bg-pc-hover hover:text-pc-fg"
                     >
                       <X className="size-3.5" />
                     </button>
@@ -375,7 +375,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
                       type="button"
                       onClick={() => void commitRename(row.id)}
                       aria-label={t('agent.session_rename_save')}
-                      className="p-1 rounded-md text-pc-accent transition-colors hover:bg-[var(--pc-hover)]"
+                      className="p-1 rounded-md text-pc-accent transition-colors hover:bg-pc-hover"
                     >
                       <Check className="size-3.5" />
                     </button>
@@ -398,7 +398,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
                     <button
                       type="button"
                       onClick={resetRowActions}
-                      className="px-2 h-6 rounded-md text-[11px] text-pc-fg-secondary transition-colors hover:bg-[var(--pc-hover)]"
+                      className="px-2 h-6 rounded-md text-[11px] text-pc-fg-secondary transition-colors hover:bg-pc-hover"
                     >
                       {t('agent.session_delete_cancel')}
                     </button>
@@ -426,7 +426,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
               <div
                 key={row.id}
                 className={`group flex items-center gap-1 pr-2 transition-colors ${
-                  isActive ? 'bg-pc-accent/10' : takenElsewhere ? '' : 'hover:bg-[var(--pc-hover)]'
+                  isActive ? 'bg-pc-accent/10' : takenElsewhere ? '' : 'hover:bg-pc-hover'
                 }`}
               >
                 <button

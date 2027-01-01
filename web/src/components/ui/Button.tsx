@@ -12,7 +12,7 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 const base =
   'inline-flex items-center justify-center gap-1.5 font-medium whitespace-nowrap ' +
   'rounded-md border transition-colors duration-150 ' +
-  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] ' +
+  'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-focus ' +
   'focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base ' +
   'disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none ' +
   'cursor-pointer select-none';
@@ -29,10 +29,9 @@ const variants: Record<ButtonVariant, string> = {
     'bg-pc-accent border-transparent text-[#0b1220] hover:bg-pc-accent-light ' +
     'active:brightness-95',
   // Transparent until hovered — the calm default for secondary actions.
-  // `--pc-hover` has no @theme utility, so the hover bg uses an arbitrary value.
   ghost:
     'bg-transparent border-pc-border text-pc-fg-secondary ' +
-    'hover:bg-[var(--pc-hover)] hover:text-pc-fg hover:border-pc-border-strong',
+    'hover:bg-pc-hover hover:text-pc-fg hover:border-pc-border-strong',
   // Tinted destructive action.
   danger:
     'bg-status-error/10 border-status-error/25 text-status-error ' +

@@ -606,7 +606,7 @@ export default function AcpConsole() {
       )}
 
       <main className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
-        <Card padded={false} className="overflow-hidden flex min-h-[560px] flex-col shadow-[var(--pc-shadow-sm)]">
+        <Card padded={false} className="overflow-hidden flex min-h-[560px] flex-col shadow-pc-sm">
           <div className="border-b border-pc-border px-4 py-3 flex items-center justify-between">
             <div className="flex items-center gap-2 text-sm font-medium text-pc-fg-secondary">
               <Terminal className="size-4" />
@@ -667,7 +667,7 @@ export default function AcpConsole() {
         </Card>
 
         <aside className="flex min-h-0 flex-col gap-4">
-          <Card padded={false} className="overflow-hidden shadow-[var(--pc-shadow-sm)]">
+          <Card padded={false} className="overflow-hidden shadow-pc-sm">
             <div className="border-b border-pc-border px-4 py-3 flex items-center gap-2">
               <ShieldCheck className="size-4 text-pc-accent" />
               <h2 className="text-sm font-semibold text-pc-fg">
@@ -723,7 +723,7 @@ export default function AcpConsole() {
             </div>
           </Card>
 
-          <Card padded={false} className="overflow-hidden flex min-h-0 flex-1 flex-col shadow-[var(--pc-shadow-sm)]">
+          <Card padded={false} className="overflow-hidden flex min-h-0 flex-1 flex-col shadow-pc-sm">
             <div className="border-b border-pc-border px-4 py-3">
               <h2 className="text-sm font-semibold text-pc-fg">
                 {t('acp.protocol_log')}
