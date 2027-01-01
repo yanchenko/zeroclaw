@@ -71,10 +71,10 @@ The pipeline from `[cost.rates.*]` to a recorded `cost_usd` value is:
 
 2. **Recording inside the agent loop.** Every successful LLM response
    reaches `record_tool_loop_cost_usage(provider_name, model, usage)`
-   in `crates/zeroclaw-runtime/src/agent/cost.rs`. The function pulls
-   the pricing map slot for `provider_name`, calls `resolve_rates(map,
-   model)`, multiplies by token counts, and stores a `CostRecord` via
-   the global `CostTracker`.
+   in `crates/zeroclaw-kernel/src/agent/cost.rs`. A valid provider-reported
+   total cost takes precedence. Otherwise, the function pulls the pricing
+   map slot for `provider_name`, resolves rates, and multiplies by token
+   counts. It stores a `CostRecord` via the global `CostTracker`.
 
 3. **Per-dimension resolution and validation.** `resolve_rates_opt` tries the model id first, then the path-suffix
    form for `provider/model` strings (so `anthropic/claude-opus-4-7`
@@ -169,6 +169,7 @@ Each `TokenUsage` record carries two pricing-provenance fields:
   effective rate was unavailable. It is `0` for fully priced calls, including
   calls priced at a deliberately free `0.0` input or output rate and calls
   whose `0.0` cached-input rate fell back to the standard input rate.
+  It is also `0` when the provider reported a valid total cost.
 - `pricing_available`: compatibility summary of that provenance. New records
   set it to `false` when `unpriced_tokens > 0`.
 
@@ -177,12 +178,13 @@ Ledger rows written before these fields existed deserialize with
 row therefore does **not** prove that historical pricing was available; the
 missing provenance cannot be reconstructed safely after the fact.
 
-`cost_usd` is computed at record time from the rate sheet in effect
-**at that moment**. Records are immutable: if the operator adds
-rates after some requests have already been recorded, those existing
-records keep `cost_usd = 0`. Only requests made after the rate is
-configured (and the daemon reloaded so the orchestrator's pricing
-map rebuilds) carry a non-zero cost.
+`cost_usd` uses the provider-reported total when it is finite and
+non-negative (currently OpenRouter's `usage.cost`), including a reported
+zero. This reflects the amount charged to the OpenRouter account rather
+than an estimate from catalog rates. When reported cost is absent or invalid, the rate sheet and its
+existing fallbacks apply **at the time of recording**. Records are
+immutable: adding rates or enabling live pricing later does not change
+historical spend.
 
 This is the most common surprise after first enabling the rate sheet.
 The fix is to wait for new requests; there's no retroactive repricing.

@@ -463,11 +463,21 @@ fn price_usage(
         rates.cache_write_per_mtok.unwrap_or(0.0),
         rates.output_per_mtok.unwrap_or(0.0),
     );
-    // Preserve provider-reported totals without changing rate-sheet pricing or
-    // the recomputed `total_tokens = input + output` contract.
+    // Preserve provider-reported token totals without changing the recomputed
+    // `total_tokens = input + output` contract.
     cost_usage.reasoning_tokens = usage.reasoning_tokens;
     cost_usage.provider_total_tokens = usage.provider_total_tokens;
-    cost_usage.provider_cost_usd = usage.provider_cost_usd;
+    cost_usage.provider_cost_usd = usage
+        .provider_cost_usd
+        .filter(|cost| cost.is_finite() && *cost >= 0.0);
+    // Actual reported spend is authoritative, including a genuinely free
+    // request. Only absent or invalid spend falls back to token rates.
+    let unpriced = if let Some(cost) = cost_usage.provider_cost_usd {
+        cost_usage.cost_usd = cost;
+        UnpricedUsage::default()
+    } else {
+        unpriced
+    };
     Some((cost_usage, unpriced))
 }
 
@@ -2012,9 +2022,7 @@ mod tests {
             }))
             .expect("cost usage");
 
-        let expected = (1_000.0 * 0.27 / 1_000_000.0)
-            + (4_000.0 * 0.027 / 1_000_000.0)
-            + (200.0 * 1.10 / 1_000_000.0);
+        let expected = 0.0123;
         assert_eq!(total_tokens, 5_200);
         assert!((cost_usd - expected).abs() < 1e-12);
 

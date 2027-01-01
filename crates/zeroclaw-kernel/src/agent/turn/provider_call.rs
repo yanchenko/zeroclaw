@@ -1511,6 +1511,210 @@ mod streaming_fallback_tests {
             channel_thread_ts: None,
         }
     }
+
+    #[tokio::test]
+    async fn openrouter_reported_cost_reaches_usage_ledger_and_budget() {
+        use crate::cost::{BudgetCheck, CostRecord, CostTracker};
+        use axum::{Json, response::IntoResponse};
+        use zeroclaw_providers::openrouter::OpenRouterModelProvider;
+
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let model = "fixture/no-catalog:nitro";
+        let provider_ref = "openrouter.fixture";
+        // The same real HTTP response shapes are used for both completion modes.
+        let cases = [
+            (",\"cost\":0.01", false, Some(0.01), 0.01, 0),
+            (",\"cost\":0.01", true, Some(0.01), 0.01, 0),
+            (",\"cost\":0", true, Some(0.0), 0.0, 0),
+            ("", false, None, 0.0, 15),
+            ("", true, None, 0.000025, 0),
+            (",\"cost\":-1", true, None, 0.000025, 0),
+            (",\"cost\":\"unknown\"", true, None, 0.000025, 0),
+            (",\"cost\":1e309", true, None, 0.000025, 0),
+        ];
+        for (streaming, truncated) in [(false, false), (true, false), (true, true)] {
+            // One interrupted response suffices to exercise rejected-attempt accounting.
+            let cases = if truncated { &cases[..1] } else { &cases[..] };
+            for &(wire_cost, configured_rates, reported, expected, unpriced) in cases {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let app = Router::new().route(
+                    "/chat/completions",
+                    post(move |Json(payload): Json<serde_json::Value>| async move {
+                        let usage = format!(
+                            r#"{{"prompt_tokens":10,"completion_tokens":5{wire_cost}}}"#
+                        );
+                        if streaming {
+                            assert_eq!(payload["stream"], true);
+                            let finish_reason = if truncated { "null" } else { r#""stop""# };
+                            let done = if truncated { "" } else { "data: [DONE]\n\n" };
+                            (
+                                [("content-type", "text/event-stream")],
+                                format!(
+                                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"done\"}},\"finish_reason\":{finish_reason}}}]}}\n\ndata: {{\"choices\":[],\"usage\":{usage}}}\n\n{done}"
+                                ),
+                            ).into_response()
+                        } else {
+                            (
+                                [("content-type", "application/json")],
+                                format!(
+                                    r#"{{"choices":[{{"message":{{"content":"done"}}}}],"usage":{usage}}}"#
+                                ),
+                            ).into_response()
+                        }
+                    }),
+                );
+                let server =
+                    ::zeroclaw_spawn::spawn!(
+                        async move { axum::serve(listener, app).await.unwrap() }
+                    );
+                let provider = OpenRouterModelProvider::builder(provider_ref)
+                    .credential(Some("fixture-key"))
+                    .test_loopback_port(port)
+                    .build();
+                let workspace = tempfile::tempdir().unwrap();
+                let tracker = Arc::new(
+                    CostTracker::new(
+                        zeroclaw_config::schema::CostConfig {
+                            enabled: true,
+                            daily_limit_usd: 0.005,
+                            ..Default::default()
+                        },
+                        workspace.path(),
+                    )
+                    .unwrap(),
+                );
+                let pricing = if configured_rates {
+                    std::collections::HashMap::from([(
+                        provider_ref.to_string(),
+                        std::collections::HashMap::from([
+                            (format!("{model}.input"), 1.0),
+                            (format!("{model}.output"), 3.0),
+                        ]),
+                    )])
+                } else {
+                    Default::default()
+                };
+                let context = ToolLoopCostTrackingContext::new(tracker.clone(), Arc::new(pricing));
+                let messages = [ChatMessage::user("go")];
+                let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(16);
+                let ctx = TurnCtx {
+                    event_tx: truncated.then_some(&event_tx),
+                    ..recovery_test_ctx(&observer, &pacing)
+                };
+                let outcome = TOOL_LOOP_COST_TRACKING_CONTEXT
+                    .scope(
+                        Some(context.clone()),
+                        call_provider(
+                            &ctx,
+                            &provider,
+                            provider_ref,
+                            model,
+                            model,
+                            ChatRequest {
+                                messages: &messages,
+                                tools: None,
+                                thinking_level: None,
+                                thinking: None,
+                            },
+                            None,
+                            streaming,
+                            ToolRoundPolicy::Batch,
+                            0,
+                            None,
+                            &std::collections::HashSet::new(),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                server.abort();
+                let diagnostic =
+                    format!("streaming={streaming}, truncated={truncated}, usage.cost={wire_cost}");
+                assert_eq!(outcome.attempts.len(), 1, "{diagnostic}");
+                if truncated {
+                    let failure = outcome.chat_result.as_ref().unwrap_err();
+                    assert!(
+                        failure
+                            .downcast_ref::<StreamInterruptedAfterOutput>()
+                            .is_some(),
+                        "{diagnostic}"
+                    );
+                    assert!(
+                        matches!(
+                            event_rx.try_recv(),
+                            Ok(zeroclaw_api::agent::TurnEvent::Chunk { delta }) if delta == "done"
+                        ),
+                        "{diagnostic}"
+                    );
+                    assert!(outcome.accepted_route.is_none(), "{diagnostic}");
+                    assert!(
+                        matches!(
+                            outcome.attempts[0].outcome(),
+                            zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                                if usage.provider_cost_usd == reported
+                        ),
+                        "{diagnostic}"
+                    );
+                    TOOL_LOOP_COST_TRACKING_CONTEXT.sync_scope(Some(context), || {
+                        crate::agent::cost::settle_provider_attempts(&outcome.attempts, None)
+                    });
+                } else {
+                    let response = outcome.chat_result.unwrap();
+                    assert_eq!(response.text.as_deref(), Some("done"));
+                    TOOL_LOOP_COST_TRACKING_CONTEXT
+                        .scope(
+                            Some(context),
+                            super::super::parse_response::record_accepted_chat_response(
+                                &ctx,
+                                provider_ref,
+                                model,
+                                "done",
+                                &response.tool_calls,
+                                0,
+                                response.usage.as_ref(),
+                                &messages,
+                                Instant::now(),
+                                0,
+                                outcome.accepted_route.as_ref(),
+                            ),
+                        )
+                        .await;
+                }
+                let ledger =
+                    std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
+                let rows: Vec<CostRecord> = ledger
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(rows.len(), 1, "{diagnostic}");
+                let usage = &rows[0].usage;
+                assert_eq!(usage.provider_cost_usd, reported, "{diagnostic}");
+                assert!(
+                    (usage.cost_usd - expected).abs() < 1e-12,
+                    "{diagnostic}: {}",
+                    usage.cost_usd
+                );
+                assert_eq!(usage.total_tokens, 15, "{diagnostic}");
+                assert_eq!(usage.unpriced_tokens, unpriced, "{diagnostic}");
+                assert_eq!(usage.pricing_available, unpriced == 0, "{diagnostic}");
+                let summary = tracker.get_summary().unwrap();
+                assert!(
+                    (summary.daily_cost_usd - expected).abs() < 1e-12,
+                    "{diagnostic}"
+                );
+                assert_eq!(
+                    matches!(
+                        tracker.check_budget(0.0).unwrap(),
+                        BudgetCheck::Exceeded { .. }
+                    ),
+                    expected > 0.005,
+                    "{diagnostic}"
+                );
+            }
+        }
+    }
+
     struct NativeLevelRecoveryProvider {
         requests: std::sync::Mutex<
             Vec<(
