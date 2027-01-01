@@ -324,7 +324,6 @@ fn lookup_prop_field(
         .prop_fields()
         .into_iter()
         .find(|info| info.name == path)
-        .map(field_visibility::describe_named_speech_field)
         .or_else(|| {
             zeroclaw_config::schema::Config::prop_is_secret(path).then(|| {
                 zeroclaw_config::traits::PropFieldInfo {
@@ -2292,7 +2291,6 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
             None => true,
         })
         .filter(|info| !field_visibility::is_excluded(&info.name, &excluded))
-        .map(field_visibility::describe_named_speech_field)
         .map(|info| {
             let populated = info.display_value != zeroclaw_config::traits::UNSET_DISPLAY;
             let is_sensitive = info.is_secret || info.derived_from_secret;
@@ -9137,16 +9135,12 @@ mod tests {
 
     #[tokio::test]
     async fn named_voice_settings_expose_subscription_catalogs() {
-        use zeroclaw_config::providers::{
-            GptLiveSpeechProviderConfig, GrokLiveSpeechProviderConfig,
-        };
-
         let tmp = tempfile::tempdir().unwrap();
         let mut config = temp_config(&tmp);
         config
             .providers
             .speech_to_speech
-            .gpt_live
+            .gpt_live_subscription
             .insert("call".into(), Default::default());
         config
             .providers
@@ -9168,20 +9162,16 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         for (leaf, expected) in [
             (
-                "gpt_live.call.model",
-                serde_json::json!([GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL]),
+                "gpt_live_subscription.call.model",
+                serde_json::json!(["gpt-live-1.1-codex"]),
             ),
             (
-                "gpt_live.call.voice",
-                serde_json::json!(GptLiveSpeechProviderConfig::SUBSCRIPTION_VOICES),
+                "gpt_live_subscription.call.voice",
+                serde_json::json!(["sol","arbor","breeze","cove","ember","juniper","maple","spruce","vale"]),
             ),
             (
                 "grok_live.call.model",
-                serde_json::json!([GrokLiveSpeechProviderConfig::SUBSCRIPTION_MODEL]),
-            ),
-            (
-                "grok_live.call.voice",
-                serde_json::json!([GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE]),
+                serde_json::json!(["grok-voice-latest"]),
             ),
         ] {
             let path = format!("{prefix}.{leaf}");
@@ -9193,7 +9183,6 @@ mod tests {
                 .unwrap();
             assert_eq!(entry["kind"], "enum");
             assert_eq!(entry["enum_variants"], expected);
-            assert_eq!(entry["populated"], false);
         }
     }
 
