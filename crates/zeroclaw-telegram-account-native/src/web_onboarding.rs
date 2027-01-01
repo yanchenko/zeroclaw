@@ -3527,6 +3527,33 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn saved_untrusted_native_installation_cannot_claim_or_grant() {
+        let (_dir, cfg) = fixture();
+        let (mut pending, _tx) = draft(&cfg);
+        let record = pending.record.take().unwrap();
+        let scope = record.scope.clone();
+        let vault = Vault::open(
+            config_dir(&cfg).unwrap(),
+            &scope.state_directory,
+            &scope.alias,
+        )
+        .unwrap();
+        vault.write(&record).unwrap();
+        let config = committed_config(&cfg, &scope);
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let controller = WebAccountController::default();
+        assert!(!controller.has_claim_candidate(&config).await);
+        assert!(
+            matches!(controller.claim(&config, live.handle(), CancellationToken::new()).await,
+            Err(error) if error.is::<super::super::native_trust::NativeInstallationTrustRequired>())
+        );
+        let state = controller.0.lock().await;
+        assert!(!state.native_claimed && state.active.is_none());
+        assert!(!vault.remembered(&vault.read().unwrap()));
+        assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
+    }
+
     #[cfg(feature = "gpt-subscription-rtc")]
     #[tokio::test]
     async fn paired_voice_consent_is_restart_scoped_and_account_bound() {
@@ -3536,7 +3563,7 @@ mod tests {
         Box::pin(async {
             let first = WebAccountController::default();
             let mut managed = first
-                .claim(&config, live.handle(), CancellationToken::new())
+                .claim_synthetic_native(&config, live.handle(), CancellationToken::new())
                 .await
                 .unwrap()
                 .unwrap();
@@ -3663,7 +3690,7 @@ mod tests {
         Box::pin(async {
             let fresh = WebAccountController::default();
             let mut managed = fresh
-                .claim(&config, live.handle(), CancellationToken::new())
+                .claim_synthetic_native(&config, live.handle(), CancellationToken::new())
                 .await
                 .unwrap()
                 .unwrap();
@@ -3972,7 +3999,7 @@ mod tests {
                 let fresh = WebAccountController::default();
                 let generation = CancellationToken::new();
                 let mut managed = fresh
-                    .claim(&config, live.handle(), generation.clone())
+                    .claim_synthetic_native(&config, live.handle(), generation.clone())
                     .await
                     .unwrap()
                     .unwrap();
@@ -4042,7 +4069,7 @@ mod tests {
         Box::pin(async {
             let controller = WebAccountController::default();
             let managed = controller
-                .claim(&config, live.handle(), CancellationToken::new())
+                .claim_synthetic_native(&config, live.handle(), CancellationToken::new())
                 .await
                 .unwrap()
                 .unwrap();
@@ -4072,7 +4099,7 @@ mod tests {
         Box::pin(async {
             let fresh = WebAccountController::default();
             let mut managed = fresh
-                .claim(&config, live.handle(), CancellationToken::new())
+                .claim_synthetic_native(&config, live.handle(), CancellationToken::new())
                 .await
                 .unwrap()
                 .unwrap();
@@ -4161,7 +4188,7 @@ mod tests {
                 let fresh = WebAccountController::default();
                 let generation = CancellationToken::new();
                 let mut managed = fresh
-                    .claim(&config, live.handle(), generation.clone())
+                    .claim_synthetic_native(&config, live.handle(), generation.clone())
                     .await
                     .unwrap()
                     .unwrap();
@@ -4345,7 +4372,7 @@ mod tests {
             };
             let first = WebAccountController::default();
             let mut managed = first
-                .claim(&config, live.handle(), CancellationToken::new())
+                .claim_synthetic_native(&config, live.handle(), CancellationToken::new())
                 .await
                 .unwrap()
                 .unwrap();
@@ -4420,7 +4447,7 @@ mod tests {
 
             let fresh = WebAccountController::default();
             let mut managed = fresh
-                .claim(&config, live.handle(), CancellationToken::new())
+                .claim_synthetic_native(&config, live.handle(), CancellationToken::new())
                 .await
                 .unwrap()
                 .unwrap();
@@ -4530,7 +4557,7 @@ mod tests {
         let live = zeroclaw_config::live::LiveConfig::new(config.clone());
         let controller = WebAccountController::default();
         let managed = controller
-            .claim(&config, live.handle(), CancellationToken::new())
+            .claim_synthetic_native(&config, live.handle(), CancellationToken::new())
             .await
             .unwrap()
             .unwrap();
