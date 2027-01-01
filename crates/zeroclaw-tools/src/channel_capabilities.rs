@@ -5,7 +5,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use zeroclaw_api::channel::{CapabilityImplementation, ConversationCapabilityReadiness};
+use zeroclaw_api::attribution::{ChannelKind, Role};
+use zeroclaw_api::channel::{CapabilityImplementation, Channel, ConversationCapabilityReadiness};
+use zeroclaw_api::ingress::{SourceClass, Transport, TurnOrigin};
 use zeroclaw_api::tool::{TelegramPollOrigin, Tool, ToolExecutionContext, ToolOutput, ToolResult};
 use zeroclaw_config::policy::{SecurityPolicy, ToolOperation};
 
@@ -61,6 +63,28 @@ impl ChannelCapabilitiesTool {
     pub fn new(security: Arc<SecurityPolicy>, channels: ChannelMapHandle) -> Self {
         Self { security, channels }
     }
+
+    /// Resolve only the host-stamped route, never a guest name or caller target.
+    fn current_plugin(&self) -> Option<(String, Arc<dyn Channel>)> {
+        let ingress = zeroclaw_api::current_turn_ingress()?;
+        if ingress.source_class != SourceClass::External
+            || !matches!(ingress.origin, TurnOrigin::Channel | TurnOrigin::SubTurn)
+        {
+            return None;
+        }
+        let Transport::Channel { kind, alias } = ingress.transport else {
+            return None;
+        };
+        if kind.is_empty() || alias.is_empty() {
+            return None;
+        }
+        let channel = format!("{kind}.{alias}");
+        let adapter = self.channels.read().get(&channel).cloned()?;
+        (adapter.role() == Role::Channel(ChannelKind::Plugin)
+            && adapter.name() == kind
+            && adapter.alias() == alias)
+            .then_some((channel, adapter))
+    }
 }
 
 fn failure(key: &str) -> ToolResult {
@@ -97,22 +121,36 @@ impl Tool for ChannelCapabilitiesTool {
         let Some(context) = ToolExecutionContext::current() else {
             return Ok(failure("tool-channel-capabilities-unavailable"));
         };
-        let Some(
-            origin @ TelegramPollOrigin::Exact {
-                kind,
-                channel,
-                recipient,
-            },
-        ) = context.telegram_poll_origin()
-        else {
-            return Ok(failure("tool-channel-capabilities-unavailable"));
+        let plugin = self.current_plugin();
+        let (channel, adapter, recipient) = if let Some((channel, adapter)) = plugin {
+            (channel, adapter, None)
+        } else {
+            let Some(
+                origin @ TelegramPollOrigin::Exact {
+                    kind,
+                    channel,
+                    recipient,
+                },
+            ) = context.telegram_poll_origin()
+            else {
+                return Ok(failure("tool-channel-capabilities-unavailable"));
+            };
+            if !matches!(kind.as_str(), "telegram" | "telegram_account")
+                || recipient.is_empty()
+                || recipient.trim() != recipient
+            {
+                return Ok(failure("tool-channel-capabilities-unavailable"));
+            }
+            let adapter = self.channels.read().get(channel).cloned();
+            let Some(adapter) = adapter.filter(|adapter| {
+                adapter.role() != Role::Channel(ChannelKind::Plugin)
+                    && adapter.name() == kind.as_str()
+                    && origin.matches_instance(kind, adapter.alias())
+            }) else {
+                return Ok(failure("tool-channel-capabilities-unavailable"));
+            };
+            (channel.clone(), adapter, Some(recipient.as_str()))
         };
-        if !matches!(kind.as_str(), "telegram" | "telegram_account")
-            || recipient.is_empty()
-            || recipient.trim() != recipient
-        {
-            return Ok(failure("tool-channel-capabilities-unavailable"));
-        }
         if self
             .security
             .enforce_tool_operation(ToolOperation::Read, self.name())
@@ -120,29 +158,32 @@ impl Tool for ChannelCapabilitiesTool {
         {
             return Ok(failure("tool-channel-capabilities-denied"));
         }
-        let adapter = self.channels.read().get(channel).cloned();
-        let Some(adapter) = adapter.filter(|adapter| {
-            adapter.name() == kind.as_str() && origin.matches_instance(kind, adapter.alias())
-        }) else {
-            return Ok(failure("tool-channel-capabilities-unavailable"));
-        };
         let Some(declaration) = adapter.capability_declaration() else {
             return Ok(failure("tool-channel-capabilities-unavailable"));
         };
 
         let cancel = context.cancellation_token().cloned().unwrap_or_default();
-        let readiness = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ok(failure("tool-channel-capabilities-unavailable")),
-            result = tokio::time::timeout(Duration::from_secs(5), adapter.native_poll_readiness(recipient)) =>
-                result.unwrap_or(Some(ConversationCapabilityReadiness::Unknown)),
-        };
-        let readiness = match readiness {
-            Some(ConversationCapabilityReadiness::Available) => DiscoveryReadiness::Available,
-            Some(ConversationCapabilityReadiness::Unsupported) => DiscoveryReadiness::Unsupported,
-            Some(ConversationCapabilityReadiness::Blocked) => DiscoveryReadiness::Blocked,
-            Some(ConversationCapabilityReadiness::Unknown) => DiscoveryReadiness::Unknown,
-            None => DiscoveryReadiness::Legacy,
+        let readiness = if let Some(recipient) = recipient {
+            let readiness = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(failure("tool-channel-capabilities-unavailable")),
+                result = tokio::time::timeout(Duration::from_secs(5), adapter.native_poll_readiness(recipient)) =>
+                    result.unwrap_or(Some(ConversationCapabilityReadiness::Unknown)),
+            };
+            match readiness {
+                Some(ConversationCapabilityReadiness::Available) => DiscoveryReadiness::Available,
+                Some(ConversationCapabilityReadiness::Unsupported) => {
+                    DiscoveryReadiness::Unsupported
+                }
+                Some(ConversationCapabilityReadiness::Blocked) => DiscoveryReadiness::Blocked,
+                Some(ConversationCapabilityReadiness::Unknown) => DiscoveryReadiness::Unknown,
+                None => DiscoveryReadiness::Legacy,
+            }
+        } else {
+            if cancel.is_cancelled() {
+                return Ok(failure("tool-channel-capabilities-unavailable"));
+            }
+            DiscoveryReadiness::NotEvaluated
         };
         use CapabilityScope::*;
         let declared = CapabilityStatus::declared;
@@ -150,6 +191,8 @@ impl Tool for ChannelCapabilitiesTool {
             success: true,
             output: ToolOutput::json(json!({
                 "channel": channel,
+                "point_in_time": true,
+                "grants_access": false,
                 "native_poll": CapabilityStatus {
                     implementation: declaration.native_poll,
                     scope: Conversation,
