@@ -6,8 +6,17 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 async fn owned_grok_real_socket_requires_exact_tracked_consumption() {
+    owned_grok_real_socket(true).await;
+}
+
+#[tokio::test]
+async fn owned_grok_missing_assistant_final_marks_gap_without_closing() {
+    owned_grok_real_socket(false).await;
+}
+
+async fn owned_grok_real_socket(final_available: bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
-        use crate::speech_to_speech::{grok_live_ws::registered_grok_loopback, media::{admitted_tracked_call_media, pcm48k::{Pcm48kBridge, CaptureDisposition}}};
+        use crate::speech_to_speech::{grok_live_ws::registered_grok_loopback, media::{admitted_tracked_call_media, pcm48k::{Pcm48kBridge, CaptureDisposition}}, voice_transcript::TranscriptRole};
         use futures_util::{SinkExt, StreamExt};
         use serde_json::{json, Value};
         use tokio_websockets::{Message, ServerBuilder};
@@ -23,7 +32,8 @@ async fn owned_grok_real_socket_requires_exact_tracked_consumption() {
         let inner=Arc::get_mut(&mut ctx).unwrap(); inner.agent_alias=Arc::new("fixture-owner".into()); inner.channels_by_name=Arc::new(registry);
         let router=AgentRouter::multi(HashMap::from([("fixture-owner".into(),ctx)]), HashMap::from([(key,"fixture-owner".into())]),None,None,None);
         let owner=CancellationToken::new();
-        let (endpoint,media)=admitted_tracked_call_media("grok_fixture", &owner).unwrap();
+        let (endpoint,mut media)=admitted_tracked_call_media("grok_fixture", &owner).unwrap();
+        let mut observation=media.observe_transcript().unwrap();
         let mut bridge=Pcm48kBridge::new(endpoint);
         let (from_call,mut pending)=mpsc::channel(1);
         let listener={let call=call.clone();
@@ -48,7 +58,18 @@ async fn owned_grok_real_socket_requires_exact_tracked_consumption() {
             let bytes=STANDARD.decode(input["audio"].as_str().unwrap()).unwrap();
         assert_eq!(bytes.len(),640);
         assert!(bytes.iter().any(|x|*x!=0));
-            for event in [json!({"type":"response.created","event_id":"r","response":{"id":"r"}}), json!({"type":"response.output_audio.delta","event_id":"a","response_id":"r","delta":STANDARD.encode([7u8,0].repeat(480))}), json!({"type":"response.function_call_arguments.done","event_id":"f","response_id":"r","call_id":"call","name":"consult_agent","arguments":"{\"prompt\":\"grok-owner-fact-932\"}"}), json!({"type":"response.done","event_id":"d","response":{"id":"r","status":"completed"}})] {ws.send(wire(event)).await.unwrap();}
+            // No caller row without exact input-item authority. A completed
+            // audio response can also omit its final transcript entirely.
+            if final_available {
+                ws.send(wire(json!({"type":"conversation.item.input_audio_transcription.completed","event_id":"caller","item_id":"unbound","transcript":"not verified"}))).await.unwrap();
+            }
+            ws.send(wire(json!({"type":"response.created","event_id":"r","response":{"id":"r"}}))).await.unwrap();
+            ws.send(wire(json!({"type":"response.output_audio.delta","event_id":"a","response_id":"r","delta":STANDARD.encode([7u8,0].repeat(480))}))).await.unwrap();
+            if final_available {
+                ws.send(wire(json!({"type":"response.output_audio_transcript.delta","event_id":"td","response_id":"r","delta":"not final"}))).await.unwrap();
+                ws.send(wire(json!({"type":"response.output_audio_transcript.done","event_id":"t","response_id":"r","transcript":"provider-reported answer"}))).await.unwrap();
+            }
+            for event in [json!({"type":"response.function_call_arguments.done","event_id":"f","response_id":"r","call_id":"call","name":"consult_agent","arguments":"{\"prompt\":\"grok-owner-fact-932\"}"}), json!({"type":"response.done","event_id":"d","response":{"id":"r","status":"completed"}})] {ws.send(wire(event)).await.unwrap();}
             let reply:Value=serde_json::from_str(ws.next().await.unwrap().unwrap().as_text().unwrap()).unwrap();
         assert_eq!(reply["item"]["call_id"],"call");
         assert!(reply["item"]["output"].as_str().unwrap().contains("response-1"));
@@ -94,6 +115,20 @@ async fn owned_grok_real_socket_requires_exact_tracked_consumption() {
         listener.abort();
         let _=listener.await;
         assert!(bridge.is_closed());
+        let snapshot=observation.take_snapshot().expect("sealed transcript observation");
+        if final_available {
+            assert_eq!(snapshot.turns.len(),1);
+            assert_eq!(snapshot.turns[0].role,TranscriptRole::Assistant);
+            assert_eq!(snapshot.turns[0].text,"provider-reported answer");
+            assert!(snapshot.turns[0].finalized);
+        } else {
+            assert!(snapshot.turns.is_empty());
+        }
+        assert!(snapshot.missing_caller);
+        assert_eq!(snapshot.missing_assistant,!final_available);
+        assert!(snapshot.gap);
+        assert!(snapshot.coverage_unknown);
+        assert!(observation.take_snapshot().is_none());
         let calls=model.calls.lock().unwrap();
         assert_eq!(calls.len(),1);
         assert!(format!("{:?}",calls[0]).contains("grok-owner-fact-932"));
