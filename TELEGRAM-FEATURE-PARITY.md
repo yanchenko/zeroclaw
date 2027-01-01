@@ -46,7 +46,7 @@
 
 ## Test strategy
 
-Use common semantic scenarios and existing production contracts. Shared code is linked in the feature rows: dispatcher, text renderer, sticker/checklist normalizers, Ogg/Opus parser, send_via staging, Channel readiness/poll tool, runtime command handlers and live channel registry. Shared-testing first slice is published on the #65 base ([exact reviewed commit 72706497](https://github.com/yanchenko/zeroclaw/commit/72706497657804a1033428ec10b44ff7883f2eaf)); the Draft PR description and hosted validation are pending. Four existing runners preserved. No test-pass claim.
+Use common semantic scenarios and existing production contracts. Shared code is linked in the feature rows: dispatcher, text renderer, sticker/checklist normalizers, Ogg/Opus parser, send_via staging, Channel readiness/poll tool, runtime command handlers and live channel registry. Shared-testing first slice is now part of the existing [Draft #65](https://github.com/yanchenko/zeroclaw/pull/65) ([exact reviewed commit 72706497](https://github.com/yanchenko/zeroclaw/commit/72706497657804a1033428ec10b44ff7883f2eaf)); four existing runners preserved, fixture/expectations shared, hosted verification pending. No separate PR or test-pass claim.
 
 | Transport-specific coverage to retain | Reason |
 |---|---|
@@ -113,3 +113,9 @@ GitHub exact-commit combined status queried at snapshot. Fast is scoped fork CI;
 
 Refresh exact commit URLs, statuses and live evidence when branches change. Do not sum overlapping tests or infer integration coverage across independent branches.
 
+### Latest implementation checkpoints
+
+- #65 test consolidation was fast-forwarded to `72706497`; [exact-head Fast pending](https://github.com/yanchenko/zeroclaw/actions/runs/53099557966). Earlier #65 green applies to `522e211e` only.
+- #105 latest `aab7f3b8` corrects a real final-reply failure caused by an invented native thread ID; [new Fast pending](https://github.com/yanchenko/zeroclaw/actions/runs/53098876121). #107 inherited it in [`ac59e714`](https://github.com/yanchenko/zeroclaw/commit/ac59e714a80ad5b2c8fdd0a2549f53e1a3a717dc), exact question patch preserved; new CI pending.
+- Trusted groups and Account SOP approvals are both approved for separate implementation, not yet published as complete features. Group work preserves signed chat receipt identity and needs a guarded TDLib reply projection; SOP work uses the existing durable broker and is under independent review.
+- Provider-first restructuring is approved: see [the voice roadmap](./VOICE-PROVIDER-ROADMAP.md).
