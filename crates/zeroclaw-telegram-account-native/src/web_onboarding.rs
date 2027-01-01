@@ -823,7 +823,8 @@ impl WebAccountController {
         let requested = config.telegram_account_native_library_path(alias);
         let library = requested.canonicalize().unwrap_or(requested);
         let digest = super::native_trust::installed_diagnostic_digest(&library);
-        let trusted = super::native_trust::verify_installed_trust(&library)
+        let trusted = super::native_trust::verify_declared_trust(&library)
+            .and_then(|_| super::native_trust::verify_installed_trust(&library))
             .ok()
             .is_some_and(|verified| digest == Some(verified));
         Ok(NativeLibraryStatus {
