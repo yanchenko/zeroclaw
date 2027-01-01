@@ -335,3 +335,28 @@ fn locale_display_name(locale: &str) -> &str {
         other => other,
     }
 }
+
+#[cfg(test)]
+mod web_tests {
+    use super::*;
+
+    #[test]
+    fn web_targets_map_chinese_and_do_not_create_unregistered_dirs() {
+        let available = ["en", "de", "fr", "zh"].map(str::to_owned);
+        let official = ["en", "fr", "zh-CN"].map(str::to_owned);
+        assert_eq!(web_targets(&available, &official, None, false).unwrap(), vec!["fr", "zh"]);
+        assert_eq!(web_targets(&available, &official, None, true).unwrap(), vec!["de", "fr", "zh"]);
+        assert_eq!(web_targets(&available, &official, Some("zh-CN"), true).unwrap(), vec!["zh"]);
+        assert!(web_targets(&available, &official, Some("xx"), true).is_err());
+        assert!(web_targets(&available, &official, Some("../de"), true).is_err());
+    }
+
+    #[test]
+    fn web_fill_preserves_literal_placeholders_and_edge_whitespace() {
+        let original = " {name} {path} {name}: ";
+        assert!(validate_web_translation(original, " {path} {name} {name}: ").is_ok());
+        assert!(validate_web_translation(original, " {name} {path}: ").is_err());
+        assert!(validate_web_translation(original, "{name} {path} {name}: ").is_err());
+        assert!(validate_web_translation(original, " {name} {path} {name}:  ").is_err());
+    }
+}

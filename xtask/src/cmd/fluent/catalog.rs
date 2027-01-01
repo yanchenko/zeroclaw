@@ -107,3 +107,33 @@ bad key = nope
         assert_eq!(errors[0].line, 3);
     }
 }
+
+#[cfg(test)]
+mod web_tests {
+    use super::*;
+
+    #[test]
+    fn web_static_strings_roundtrip_literal_braces_whitespace_and_escapes() {
+        let entries = vec![
+            ("web-sop-condition".into(), " {session_key} and \"quote\" \\ 😊 ".into()),
+            ("web-plain".into(), "plain text".into()),
+        ];
+        let encoded = encode_web_entries(&entries).unwrap();
+        assert_eq!(web_entries(&encoded).unwrap(), entries);
+        assert_eq!(web_entries("web-plain = hello { \"{name}\" }!\n").unwrap(), vec![("web-plain".into(), "hello {name}!".into())]);
+    }
+
+    #[test]
+    fn web_rejects_invalid_static_catalogs() {
+        for source in [
+            "web-example = first\nweb-example = second\n",
+            "web-example = { $dynamic }\n",
+            "web-example = { \" \" }\n",
+            "web-example = hi\n    .tooltip = hint\n",
+            "bad-key = unsupported namespace\n",
+            "web-example = { broken\n",
+        ] {
+            assert!(web_entries(source).is_err(), "accepted {source:?}");
+        }
+    }
+}
