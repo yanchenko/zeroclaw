@@ -458,7 +458,9 @@ impl ModelProvider for RevokedConsultProvider {
             let _parked = ParkedConsult(&self.dropped);
             self.entered.notify_one();
             self.release.notified().await;
-            return Ok(self.released_reply.map_or_else(tool_call_payload, str::to_owned));
+            return Ok(self
+                .released_reply
+                .map_or_else(tool_call_payload, str::to_owned));
         }
         if self.park_replacement {
             self.replacement_entered.notify_one();
@@ -593,7 +595,6 @@ async fn owned_gemini_hangup_cancels_bound_consult_and_next_call_works() {
     .unwrap();
 }
 
-
 /// Let the test release successive real wire frames only after the ordinary
 /// dispatcher has bound the consult. FakeTransport still handles the wire.
 struct GatedGeminiTransport {
@@ -605,7 +606,9 @@ impl zeroclaw_gemini_live::transport::Transport for GatedGeminiTransport {
     fn send_text(
         &mut self,
         text: String,
-    ) -> impl std::future::Future<Output = Result<(), zeroclaw_gemini_live::transport::TransportError>> + Send {
+    ) -> impl std::future::Future<
+        Output = Result<(), zeroclaw_gemini_live::transport::TransportError>,
+    > + Send {
         zeroclaw_gemini_live::transport::Transport::send_text(&mut self.fake, text)
     }
 

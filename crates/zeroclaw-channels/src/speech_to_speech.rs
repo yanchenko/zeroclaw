@@ -324,7 +324,10 @@ impl Drop for MediaRelayGuard<'_> {
     fn drop(&mut self) {
         let active = self.channel.session();
         if let Some(current) = active.as_ref().filter(|a| a.id == self.session_id)
-            && current.media_receipt.as_ref().is_some_and(|r| r.message.id == self.message_id)
+            && current
+                .media_receipt
+                .as_ref()
+                .is_some_and(|r| r.message.id == self.message_id)
             && let Some(stop) = &current.media_stop
         {
             stop.cancel();
@@ -1433,7 +1436,10 @@ impl SpeechToSpeechChannel {
                 {
                     let mut active = self.session();
                     if let Some(current) = active.as_mut().filter(|a| a.id == release.session_id)
-                        && current.media_receipt.as_ref().is_some_and(|r| r.message.id == release.message_id)
+                        && current
+                            .media_receipt
+                            .as_ref()
+                            .is_some_and(|r| r.message.id == release.message_id)
                     {
                         current.media_receipt = None;
                     }
