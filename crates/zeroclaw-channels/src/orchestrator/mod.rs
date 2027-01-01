@@ -9730,7 +9730,7 @@ fn is_telegram_account_namespace(kind: &str) -> bool {
 /// Strict native text envelope shared by ordinary turns and the narrow gate
 /// control path. Other controls remain excluded.
 fn telegram_account_text_envelope(msg: &ChannelMessage) -> bool {
-    if msg.channel != TELEGRAM_ACCOUNT_KIND
+    !(msg.channel != TELEGRAM_ACCOUNT_KIND
         || msg.channel_alias.as_deref().is_none_or(|a| a.is_empty())
         || msg.id.is_empty()
         || msg.sender.is_empty()
@@ -9752,11 +9752,7 @@ fn telegram_account_text_envelope(msg: &ChannelMessage) -> bool {
         || msg.voice_origin
         || msg.content.trim().is_empty()
         || msg.content.len() > 16 * 1024
-        || msg.content.trim_start().starts_with('/')
-    {
-        return false;
-    }
-    true
+        || msg.content.trim_start().starts_with('/'))
 }
 
 fn telegram_account_gate_text(msg: &ChannelMessage) -> bool {
