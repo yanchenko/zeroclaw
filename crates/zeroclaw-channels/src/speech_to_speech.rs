@@ -329,7 +329,10 @@ impl Drop for MediaRelayGuard<'_> {
     fn drop(&mut self) {
         let active = self.channel.session();
         if let Some(current) = active.as_ref().filter(|a| a.id == self.session_id)
-            && current.media_receipt.as_ref().is_some_and(|r| r.message.id == self.message_id)
+            && current
+                .media_receipt
+                .as_ref()
+                .is_some_and(|r| r.message.id == self.message_id)
             && let Some(stop) = &current.media_stop
         {
             stop.cancel();
@@ -1545,7 +1548,10 @@ impl SpeechToSpeechChannel {
                 {
                     let mut active = self.session();
                     if let Some(current) = active.as_mut().filter(|a| a.id == release.session_id)
-                        && current.media_receipt.as_ref().is_some_and(|r| r.message.id == release.message_id)
+                        && current
+                            .media_receipt
+                            .as_ref()
+                            .is_some_and(|r| r.message.id == release.message_id)
                     {
                         current.media_receipt = None;
                     }
@@ -1659,6 +1665,20 @@ impl Channel for SpeechToSpeechChannel {
         // A child preserves the direction of cancellation: /stop must not
         // cancel another media owner by cancelling its agent turn token.
         Some(receipt.stop.child_token())
+    }
+
+    fn inbound_effect_guard<'a>(
+        &'a self,
+        message: &ChannelMessage,
+    ) -> Option<Box<dyn zeroclaw_api::channel::InboundEffectGuard + 'a>> {
+        let mut active = self.session();
+        let receipt = current_media_receipt(&mut active, message)?;
+        if receipt.stage != MediaReceiptStage::Bound || receipt.stop.is_cancelled() {
+            return None;
+        }
+        // Hold the exact generation through synchronous effect admission.
+        // Session teardown and provider cancellation take this same lock.
+        Some(Box::new(active))
     }
 
     async fn inbound_runtime_bound(
