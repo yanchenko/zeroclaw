@@ -31,7 +31,7 @@ use zeroclaw_api::{
     attribution::{Attributable, ChannelKind, Role},
     channel::{
         Channel, ChannelConversationScope, ChannelMessage, ConversationCapabilityReadiness,
-        DeferredMediaStatus, FinalStickerPolicy, SendMessage, StickerSelection,
+        DeferredMediaStatus, FinalStickerPolicy, ProgressEvent, SendMessage, StickerSelection,
     },
     media::MediaAttachment,
 };
@@ -1327,6 +1327,7 @@ struct ActiveDraft {
     revision: u64,
     pending: Option<PendingDraftAction>,
     confirmed: Option<ConfirmedDraft>,
+    answer_preview_started: bool,
     edits_blocked: bool,
     closed: bool,
 }
@@ -1368,6 +1369,7 @@ impl ActiveDraft {
 }
 
 enum DraftMutation {
+    Lifecycle(String),
     Preview(String),
     Finalize(String),
     Cancel,
@@ -4890,7 +4892,7 @@ impl TelegramAccountChannel {
                     // one attempted preview so only the ordinary final may
                     // use this receipt; do not accept repeat draft requests.
                     if active.draft.is_some() || !handoff.is_unoffered() { return Ok(false); }
-                    active.draft = Some(ActiveDraft { cancel, revision: 0, pending: None, confirmed: None, edits_blocked: false, closed: true });
+                    active.draft = Some(ActiveDraft { cancel, revision: 0, pending: None, confirmed: None, answer_preview_started: false, edits_blocked: false, closed: true });
                     return Ok(true);
                 }
                 let safe = active.draft.as_ref().is_some_and(|draft| {
@@ -4949,6 +4951,10 @@ impl TelegramAccountChannel {
                     .as_ref()
                     .ok_or_else(|| anyhow::Error::msg("account draft delivery unconfirmed"))?;
                 let finalize = matches!(&mutation, DraftMutation::Finalize(_));
+                let preview = matches!(&mutation, DraftMutation::Preview(_));
+                if matches!(&mutation, DraftMutation::Lifecycle(_)) && draft.answer_preview_started {
+                    return Ok(None);
+                }
                 let (text, action, cancel) = match mutation {
                     DraftMutation::Cancel => (
                         String::new(),
@@ -4957,7 +4963,9 @@ impl TelegramAccountChannel {
                         },
                         None,
                     ),
-                    DraftMutation::Preview(text) | DraftMutation::Finalize(text) => {
+                    DraftMutation::Lifecycle(text)
+                    | DraftMutation::Preview(text)
+                    | DraftMutation::Finalize(text) => {
                         ensure!(
                             !draft
                                 .cancel
@@ -4969,6 +4977,12 @@ impl TelegramAccountChannel {
                             !text.trim().is_empty() && text.len() <= MAX_ACCOUNT_TEXT_BYTES,
                             "account draft text denied"
                         );
+                        // Even a coalesced answer preview ends lifecycle chrome.
+                        // Its text may coincide with a localized status, so
+                        // last_text alone cannot distinguish the two phases.
+                        if preview {
+                            draft.answer_preview_started = true;
+                        }
                         if text == confirmed.last_text {
                             if finalize {
                                 draft.closed = true;
@@ -6032,7 +6046,15 @@ impl Channel for TelegramAccountChannel {
         );
         let id = self.outbound_receipt(message, false)?;
         let handle = id.clone();
-        let text = message.content.clone();
+        // The dispatcher immediately emits Received/Planning, while a newly
+        // confirmed draft is rate-limited. Show the first status in the
+        // canonical placeholder itself rather than adding an early edit.
+        let is_placeholder = message.content == zeroclaw_runtime::agent::loop_::DRAFT_PLACEHOLDER;
+        let text = if is_placeholder {
+            crate::util::localized_lifecycle_progress(ProgressEvent::Received)
+        } else {
+            message.content.clone()
+        };
         let cancel = message.cancellation_token.clone();
         let cancel_before = cancel.clone();
         let handoff = Arc::new(OutboundHandoff::default());
@@ -6094,6 +6116,7 @@ impl Channel for TelegramAccountChannel {
                         handoff: offer_handoff,
                     }),
                     confirmed: None,
+                    answer_preview_started: !is_placeholder,
                     edits_blocked: false,
                     closed: false,
                 });
@@ -6134,6 +6157,24 @@ impl Channel for TelegramAccountChannel {
     async fn update_draft(&self, recipient: &str, draft_id: &str, text: &str) -> Result<()> {
         self.mutate_draft(recipient, draft_id, DraftMutation::Preview(text.to_owned()))
             .await
+    }
+    // Raw tool status remains the trait's no-op. Only typed lifecycle
+    // events rendered from the trusted Fluent catalog can reach a draft.
+    async fn update_draft_lifecycle(
+        &self,
+        recipient: &str,
+        draft_id: &str,
+        event: ProgressEvent,
+    ) -> Result<()> {
+        if !self.supports_draft_updates() {
+            return Ok(());
+        }
+        self.mutate_draft(
+            recipient,
+            draft_id,
+            DraftMutation::Lifecycle(crate::util::localized_lifecycle_progress(event)),
+        )
+        .await
     }
     async fn finalize_draft(
         &self,
@@ -7121,6 +7162,18 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(
+            channel
+                .update_draft_lifecycle("99", &draft, ProgressEvent::RunningTool)
+                .await
+                .is_err()
+        );
+        assert!(
+            channel
+                .update_draft_lifecycle("42", "456", ProgressEvent::RunningTool)
+                .await
+                .is_err()
+        );
         channel
             .update_draft("42", &draft, "too soon")
             .await
@@ -7163,7 +7216,7 @@ mod tests {
         );
         assert!(channel.cancel_draft("42", &draft).await.is_err());
         let _ = channel
-            .update_draft_lifecycle("42", &draft, zeroclaw_api::channel::ProgressEvent::FinalizingResponse)
+            .update_draft_lifecycle("42", &draft, ProgressEvent::FinalizingResponse)
             .await;
         assert!(outbound.try_recv().is_err());
         channel.close().await.unwrap();
