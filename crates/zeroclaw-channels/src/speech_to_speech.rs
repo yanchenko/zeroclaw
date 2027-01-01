@@ -263,6 +263,8 @@ enum MediaReceiptStage {
 struct MediaReceipt {
     message: ChannelMessage,
     stage: MediaReceiptStage,
+    provider_call_id: String,
+    stop: CancellationToken,
 }
 
 struct ActiveSession {
@@ -305,6 +307,28 @@ impl SessionAttachment<'_> {
 impl Drop for SessionAttachment<'_> {
     fn drop(&mut self) {
         drop(self.detach());
+    }
+}
+
+/// A failed or abandoned reply still revokes its own call if its
+/// delegation remains current. Exact provider cancellation can remove that
+/// delegation while the reply is in flight; an old relay must never revoke
+/// a new one.
+struct MediaRelayGuard<'a> {
+    channel: &'a SpeechToSpeechChannel,
+    session_id: &'a str,
+    message_id: &'a str,
+}
+
+impl Drop for MediaRelayGuard<'_> {
+    fn drop(&mut self) {
+        let active = self.channel.session();
+        if let Some(current) = active.as_ref().filter(|a| a.id == self.session_id)
+            && current.media_receipt.as_ref().is_some_and(|r| r.message.id == self.message_id)
+            && let Some(stop) = &current.media_stop
+        {
+            stop.cancel();
+        }
     }
 }
 
@@ -929,6 +953,7 @@ impl SpeechToSpeechChannel {
                     idle_until = tokio::time::Instant::now() + self.idle_timeout;
                     match event {
                         Some(Event::ToolCall { name, id, args }) => {
+                            let mut ack_stop = media_stop.clone();
                             if name == "consult_agent" {
                                 let prompt = args
                                     .get("prompt")
@@ -941,12 +966,20 @@ impl SpeechToSpeechChannel {
                                         && a.media_stop.as_ref().is_some_and(|stop| !stop.is_cancelled())) else {
                                         break Ok(());
                                     };
-                                    if current.media_receipt.is_some() || prompt.trim().is_empty() || prompt.len() > 16_384 {
+                                    if current.media_receipt.is_some() || prompt.trim().is_empty() || prompt.len() > 16_384
+                                        || id.is_empty() || id.len() > 16_384 || id.contains('\0')
+                                    {
                                         break Err(anyhow::Error::msg("invalid or overlapping media delegation"));
                                     }
+                                    let Some(stop) = current.media_stop.as_ref().map(CancellationToken::child_token) else {
+                                        break Ok(());
+                                    };
+                                    ack_stop = Some(stop.clone());
                                     current.media_receipt = Some(MediaReceipt {
                                         message: msg.clone(),
                                         stage: MediaReceiptStage::Offered,
+                                        provider_call_id: id.clone(),
+                                        stop,
                                     });
                                 }
                                 let dispatched = tokio::select! {
@@ -993,7 +1026,7 @@ impl SpeechToSpeechChannel {
                                     break Ok(());
                                 }
                                 result = async {
-                                    if let Some(stop) = &media_stop {
+                                    if let Some(stop) = &ack_stop {
                                         let expires = std::time::Instant::now() + CONTROL_ACK_TIMEOUT;
                                         session.send_tool_response_guarded(&id, expires, stop.clone()).await
                                     } else {
@@ -1037,6 +1070,33 @@ impl SpeechToSpeechChannel {
                             }
                             if name == "end_session" {
                                 break Ok(());
+                            }
+                        }
+                        Some(Event::ToolCallCancelled { ids }) if media.is_some() => {
+                            let cancelled = {
+                                let mut active = self.session();
+                                let Some(current) = active.as_mut().filter(|a| a.id == attachment.id) else {
+                                    break Ok(());
+                                };
+                                if current.media_receipt.as_ref().is_some_and(|r| ids.contains(&r.provider_call_id)) {
+                                    current.media_receipt.take().map(|receipt| {
+                                        receipt.stop.cancel();
+                                        receipt.provider_call_id
+                                    })
+                                } else {
+                                    None
+                                }
+                            };
+                            // A cancelled consult no longer needs an ACK. If
+                            // already started, report that write's uncertainty,
+                            // not a failure to answer an abandoned function call.
+                            if let Some(id) = cancelled
+                                && let Some(index) = acks.iter().position(|(call_id, _)| *call_id == id)
+                            {
+                                let (_, receipt) = acks.remove(index);
+                                if matches!(receipt.expire(), Expiry::InFlight | Expiry::Decided(ControlOutcome::Unknown)) {
+                                    self.note_unknown_ack(&id);
+                                }
                             }
                         }
                         Some(Event::SessionOpened { is_reconnect, .. }) if media.is_some() => {
@@ -1211,6 +1271,7 @@ impl SpeechToSpeechChannel {
                         .clone()
                         .ok_or_else(|| anyhow::Error::msg("media provider not connected"))?;
                     let expected = format!("{}:{}", self.alias, active.id);
+                    let mut receipt_stop = None;
                     if let Some(stop) = &active.media_stop {
                         anyhow::ensure!(
                             !stop.is_cancelled() && message.recipient == expected,
@@ -1227,6 +1288,7 @@ impl SpeechToSpeechChannel {
                             "wrong or stale media delegation"
                         );
                         receipt.stage = MediaReceiptStage::Relaying;
+                        receipt_stop = Some(receipt.stop.clone());
                     }
                     // An empty recipient means the caller did not route by
                     // reply target at all (internal notices); those still go
@@ -1250,15 +1312,20 @@ impl SpeechToSpeechChannel {
                         );
                         return Ok(());
                     }
-                    Some((sender, active.id.clone(), active.media_stop.clone()))
+                    Some((sender, active.id.clone(), receipt_stop))
                 }
                 None => None,
             }
         };
         match sender {
-            Some((sender, session_id, media_stop)) => {
-                // A cancelled relay must not leave a claimed receipt usable.
-                let release = media_stop.clone().map(CancellationToken::drop_guard);
+            Some((sender, session_id, receipt_stop)) => {
+                // Failed or dropped relay revokes only if its receipt remains
+                // current. A provider-cancelled receipt has already expired.
+                let release = receipt_stop.as_ref().map(|_| MediaRelayGuard {
+                    channel: self,
+                    session_id: &session_id,
+                    message_id: message.in_reply_to.as_deref().unwrap_or_default(),
+                });
                 // One budget for the whole relay, not just for the write.
                 // Getting into the driver's bounded command queue is itself a
                 // wait, and it happens before any receipt exists to time out:
@@ -1268,13 +1335,12 @@ impl SpeechToSpeechChannel {
                 let deadline = tokio::time::Instant::now() + CONTROL_ACK_TIMEOUT;
                 let queued = tokio::select! {
                     biased;
-                    _ = media_cancelled(media_stop.as_ref()) => anyhow::bail!("media call revoked"),
-                    _ = media_cancelled(message.cancellation_token.as_ref().filter(|_| media_stop.is_some())) => {
-                        if let Some(stop) = &media_stop { stop.cancel(); }
+                    _ = media_cancelled(receipt_stop.as_ref()) => anyhow::bail!("media delegation revoked before reply admission"),
+                    _ = media_cancelled(message.cancellation_token.as_ref().filter(|_| receipt_stop.is_some())) => {
                         anyhow::bail!("media reply cancelled");
                     }
                     result = tokio::time::timeout_at(deadline, async {
-                        if let Some(stop) = &media_stop {
+                        if let Some(stop) = &receipt_stop {
                             sender.send_client_text_guarded(&message.content, deadline.into_std(), stop.clone(),
                                 message.cancellation_token.clone()).await
                         } else {
@@ -1297,7 +1363,7 @@ impl SpeechToSpeechChannel {
                     // The driver ended between attach and this call: a reply
                     // arriving after hangup is a race, not a failure.
                     Ok(Err(SessionError::Closed)) => {
-                        anyhow::ensure!(media_stop.is_none(), "media provider closed");
+                        anyhow::ensure!(receipt_stop.is_none(), "media provider closed");
                         ::zeroclaw_log::record!(
                             DEBUG,
                             ::zeroclaw_log::Event::new(
@@ -1318,9 +1384,19 @@ impl SpeechToSpeechChannel {
                 };
                 let settled = tokio::select! {
                     biased;
-                    _ = media_cancelled(media_stop.as_ref()) => anyhow::bail!("media call revoked; reply unconfirmed"),
-                    _ = media_cancelled(message.cancellation_token.as_ref().filter(|_| media_stop.is_some())) => {
-                        if let Some(stop) = &media_stop { stop.cancel(); }
+                    _ = media_cancelled(receipt_stop.as_ref()) => {
+                        match receipt.expire() {
+                            Expiry::Unwritten | Expiry::Decided(ControlOutcome::Discarded) =>
+                                anyhow::bail!("media delegation revoked; reply not written"),
+                            Expiry::Decided(ControlOutcome::Written) =>
+                                anyhow::bail!("media delegation revoked; reply was already written"),
+                            Expiry::Decided(ControlOutcome::Failed(reason)) =>
+                                anyhow::bail!("media delegation revoked; provider refused reply: {reason}"),
+                            Expiry::InFlight | Expiry::Decided(ControlOutcome::Unknown) =>
+                                anyhow::bail!("media delegation revoked; reply delivery unknown"),
+                        }
+                    }
+                    _ = media_cancelled(message.cancellation_token.as_ref().filter(|_| receipt_stop.is_some())) => {
                         anyhow::bail!("media reply cancelled; delivery unconfirmed");
                     }
                     result = tokio::time::timeout_at(deadline, receipt.wait()) => result,
@@ -1348,20 +1424,15 @@ impl SpeechToSpeechChannel {
                         ))),
                     },
                 };
-                if let Some(stop) = &media_stop {
-                    if result.is_err() {
-                        stop.cancel();
-                    } else {
-                        let mut active = self.session();
-                        if let Some(current) = active.as_mut().filter(|a| a.id == session_id) {
-                            current.media_receipt = None;
-                        }
-                    }
-                }
                 if result.is_ok()
-                    && let Some(release) = release
+                    && let Some(release) = &release
                 {
-                    release.disarm();
+                    let mut active = self.session();
+                    if let Some(current) = active.as_mut().filter(|a| a.id == release.session_id)
+                        && current.media_receipt.as_ref().is_some_and(|r| r.message.id == release.message_id)
+                    {
+                        current.media_receipt = None;
+                    }
                 }
                 result
             }
@@ -1471,7 +1542,7 @@ impl Channel for SpeechToSpeechChannel {
         // This receipt and stop token belong to the same locked generation.
         // A child preserves the direction of cancellation: /stop must not
         // cancel another media owner by cancelling its agent turn token.
-        Some(active.as_ref()?.media_stop.as_ref()?.child_token())
+        Some(receipt.stop.child_token())
     }
 
     async fn inbound_runtime_bound(
