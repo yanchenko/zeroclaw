@@ -954,6 +954,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(peer.send_control_at(r#"{"type":"expired.control"}"#.into(), Instant::now() - Duration::from_millis(1)).await.is_err());
         peer.send_control(r#"{"type":"test.control"}"#.into())
             .await
             .unwrap();

@@ -1985,6 +1985,12 @@ mod tests {
                 .unwrap(),
             Some(OwnedVoiceEvent::Ready)
         ));
+        assert_eq!(
+            session.control.send_user_context("unverified official API caller protocol", Instant::now()+Duration::from_secs(1)).await.unwrap(),
+            CaptureWriteOutcome::DroppedBeforeWrite
+        );
+        assert!(message_rx.try_recv().is_err());
+        assert!(!owner.is_cancelled());
         // A long non-delegating dialogue is normal. Drain each admitted
         // activity before sending the next fragment so this exercises the
         // transcript budget rather than bounded transport queue overflow.
@@ -2114,6 +2120,150 @@ mod tests {
         .await
         .unwrap();
         assert!(message_rx.try_recv().is_err());
+        let _ = answer.peer.close().await;
+    }
+
+    #[cfg(feature = "gpt-live-subscription")]
+    #[tokio::test]
+    async fn gpt_context_expiry_and_full_mailbox_are_known_unoffered() {
+        let stop = CancellationToken::new();
+        let (commands, mut input) = mpsc::channel(1);
+        let control = Control {
+            commands,
+            stop: stop.clone(),
+            allow_user_context: true,
+        };
+        let deadline = Instant::now() + Duration::from_millis(20);
+        assert_eq!(
+            control
+                .send_user_context("expired context", deadline)
+                .await
+                .unwrap(),
+            CaptureWriteOutcome::DroppedBeforeWrite,
+        );
+        assert_eq!(
+            control
+                .send_user_context("full mailbox", Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap(),
+            CaptureWriteOutcome::DroppedBeforeWrite,
+        );
+        let queued = input.try_recv().unwrap();
+        let Payload::UserContext(packet) = queued.payload else {
+            panic!("wrong payload");
+        };
+        assert_eq!(packet.text, "expired context");
+        assert!(!packet.admission.claim());
+        assert!(input.try_recv().is_err());
+        assert!(!stop.is_cancelled());
+        let next =
+            control.send_user_context("fresh context", Instant::now() + Duration::from_secs(1));
+        let respond = async {
+            let cmd = input.recv().await.unwrap();
+            let Payload::UserContext(packet) = cmd.payload else {
+                panic!("wrong payload");
+            };
+            assert_eq!(packet.text, "fresh context");
+            assert!(packet.admission.claim());
+            cmd.written.send(Ok(CaptureWriteOutcome::Written)).unwrap();
+        };
+        let (result, ()) = tokio::join!(next, respond);
+        assert_eq!(result.unwrap(), CaptureWriteOutcome::Written);
+        assert!(!stop.is_cancelled());
+    }
+
+    #[cfg(feature = "gpt-live-subscription")]
+    #[tokio::test]
+    async fn gpt_context_expiry_after_physical_claim_seals_unknown_generation() {
+        let stop = CancellationToken::new();
+        let (commands, mut input) = mpsc::channel(1);
+        let control = Control {
+            commands,
+            stop: stop.clone(),
+            allow_user_context: true,
+        };
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let waiting = control.send_user_context("claimed context", deadline);
+        let claim = async {
+            let cmd = input.recv().await.unwrap();
+            let Payload::UserContext(packet) = cmd.payload else {
+                panic!("wrong payload");
+            };
+            assert!(packet.admission.claim());
+            tokio::time::sleep_until(deadline.into()).await;
+            // The physical writer owns the state, so expiry cannot
+            // truthfully report a known unoffered context.
+            assert!(!packet.admission.expire_unwritten());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            drop(cmd.written);
+        };
+        let (result, ()) = tokio::join!(waiting, claim);
+        assert!(result.is_err());
+        assert!(stop.is_cancelled());
+    }
+
+    #[cfg(feature = "gpt-live-subscription")]
+    #[tokio::test]
+    async fn gpt_subscription_caller_context_writes_only_confirmed_dialect_and_keeps_media() {
+        use super::super::{GptLivePeer, SubscriptionSessionMetadata, answer_peer, local_settings};
+        use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+        let owner = CancellationToken::new();
+        let mut answer = answer_peer().await;
+        let remote = answer.peer.clone();
+        let (channel_tx, mut channel_rx) = mpsc::channel(1);
+        let (message_tx, mut message_rx) = mpsc::channel(2);
+        remote.on_data_channel(Box::new(move |channel| {
+            let tx = message_tx.clone();
+            channel.on_message(Box::new(move |message| {
+                let tx = tx.clone();
+                Box::pin(async move {
+                    tx.send(serde_json::from_slice::<Value>(&message.data).unwrap()).await.unwrap();
+                })
+            }));
+            let tx = channel_tx.clone();
+            let opened = channel.clone();
+            channel.on_open(Box::new(move || {
+                let (tx, opened) = (tx.clone(), opened.clone());
+                Box::pin(async move { tx.send(opened).await.unwrap(); })
+            }));
+            Box::pin(async {})
+        }));
+        let (peer, meta) = GptLivePeer::connect_with_metadata(
+            &owner,
+            move |offer| async move {
+                remote.set_remote_description(RTCSessionDescription::offer(offer)?).await?;
+                let response = remote.create_answer(None).await?;
+                let mut gathered = remote.gathering_complete_promise().await;
+                remote.set_local_description(response).await?;
+                let _ = gathered.recv().await;
+                Ok((remote.local_description().await.unwrap().sdp,
+                    SubscriptionSessionMetadata { call_id: "native-fixture".into() }))
+            },
+            local_settings(),
+        ).await.unwrap();
+        let mut session = start(peer, owner.clone(), DriverProtocol::Subscription(subscription::SubscriptionProtocol::new(meta.call_id)), None);
+        let channel = tokio::time::timeout(Duration::from_secs(3), channel_rx.recv()).await.unwrap().unwrap();
+        channel.send_text(json!({"type":"session.started","session":{"id":"fixture"}}).to_string()).await.unwrap();
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(3), session.events.recv()).await.unwrap(), Some(OwnedVoiceEvent::Ready)));
+
+        assert_eq!(session.control.send_user_context("expired context", Instant::now()).await.unwrap(),
+            CaptureWriteOutcome::DroppedBeforeWrite);
+        assert_eq!(session.control.send_user_context("caller typed text", Instant::now()+Duration::from_secs(2)).await.unwrap(),
+            CaptureWriteOutcome::Written);
+        let frame = tokio::time::timeout(Duration::from_secs(3), message_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(frame, json!({"type":"session.context.append","content":[{"type":"input_text","text":"caller typed text"}]}));
+        assert!(session.events.try_recv().is_err()); // no locally fabricated caller speech or consultation
+        assert_eq!(session.control.send_capture(
+            std::array::from_fn(|i| if i%32<16 {5000} else {-5000}),
+            Instant::now()+Duration::from_secs(2)).await.unwrap(), CaptureWriteOutcome::Written);
+        let (_, pcm) = tokio::time::timeout(Duration::from_secs(3), answer.capture.recv()).await.unwrap().unwrap();
+        assert!(pcm.iter().any(|&sample|sample!=0));
+        answer.send_audio().await;
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(3), session.events.recv()).await.unwrap(), Some(OwnedVoiceEvent::Audio(samples)) if samples.iter().any(|&sample|sample!=0)));
+        assert!(!owner.is_cancelled());
+        assert!(message_rx.try_recv().is_err());
+        owner.cancel();
+        drop(session);
         let _ = answer.peer.close().await;
     }
 
