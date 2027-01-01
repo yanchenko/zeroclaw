@@ -2,6 +2,7 @@ import { apiFetch } from './api';
 import type { components } from './api-generated';
 import { fieldHelp } from './api-descriptions';
 import { enumMembers } from './api-enums';
+import { t, type TranslationKey } from './i18n';
 
 type Schemas = components['schemas'];
 
@@ -70,6 +71,43 @@ export type ConditionValueType = Schemas['ConditionValueType'];
 export type NodeRunOverlay = Schemas['NodeRunOverlay'];
 export type NodeRunState = Schemas['NodeRunState'];
 export type SopRunStatus = Schemas['SopRunStatus'];
+const STEP_KIND_KEYS: Record<SopStepKind, TranslationKey> = {
+  execute: 'sops.kind_execute',
+  checkpoint: 'sops.kind_checkpoint',
+  capability: 'sops.kind_capability',
+};
+const RUN_STATE_KEYS: Record<NodeRunState, TranslationKey> = {
+  pending: 'sops.run_state.pending',
+  active: 'sops.run_state.active',
+  completed: 'sops.run_state.completed',
+  failed: 'sops.run_state.failed',
+  skipped: 'sops.run_state.skipped',
+};
+const RUN_STATUS_KEYS: Record<SopRunStatus, TranslationKey> = {
+  pending: 'sops.run_status.pending',
+  running: 'sops.run_status.running',
+  cancel_requested: 'sops.run_status.cancel_requested',
+  waiting_approval: 'sops.run_status.waiting_approval',
+  paused_checkpoint: 'sops.run_status.paused_checkpoint',
+  completed: 'sops.run_status.completed',
+  failed: 'sops.run_status.failed',
+  cancelled: 'sops.run_status.cancelled',
+};
+
+// Older clients still show the original raw key for unknown server values.
+export function stepKindLabel(kind: SopStepKind): string {
+  const key = STEP_KIND_KEYS[kind];
+  return typeof key === 'string' ? t(key) : `sops.kind_${kind}`;
+}
+export function runStateLabel(state: NodeRunState): string {
+  const key = RUN_STATE_KEYS[state];
+  return typeof key === 'string' ? t(key) : `sops.run_state.${state}`;
+}
+export function runStatusLabel(status: SopRunStatus): string {
+  const key = RUN_STATUS_KEYS[status];
+  return typeof key === 'string' ? t(key) : `sops.run_status.${status}`;
+}
+
 export type GraphLegend = Schemas['GraphLegend'];
 export type LegendEntry = Schemas['LegendEntry'];
 

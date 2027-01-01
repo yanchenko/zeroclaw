@@ -240,6 +240,7 @@ pub fn fluent_catalog_roots_named(root: &Path) -> Vec<(&'static str, PathBuf)> {
     vec![
         ("runtime", root.join("crates/zeroclaw-i18n/locales")),
         ("zerocode", root.join("apps/zerocode/locales")),
+        ("web", root.join("web/locales")),
     ]
 }
 

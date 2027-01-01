@@ -7,7 +7,7 @@ import type {
   PluginCatalogIssue,
   PluginsResponse,
 } from "@/lib/api";
-import { t } from "@/lib/i18n";
+import { t, type TranslationKey } from "@/lib/i18n";
 import {
   catalogCapabilities,
   catalogDescription,
@@ -21,6 +21,12 @@ const FILTERS: readonly PluginCatalogFilter[] = [
   "installed",
   "available",
 ];
+
+const FILTER_LABELS: Record<PluginCatalogFilter, TranslationKey> = {
+  all: "plugins.filter.all",
+  installed: "plugins.filter.installed",
+  available: "plugins.filter.available",
+};
 
 function issueLabel(issue: PluginCatalogIssue): string {
   if (issue.source === "installed" && issue.code === "discovery_failed") {
@@ -175,7 +181,7 @@ export default function Plugins() {
                   : "border-pc-border bg-transparent text-pc-fg-secondary hover:border-pc-border-strong hover:bg-pc-hover hover:text-pc-fg",
               ].join(" ")}
             >
-              {t(`plugins.filter.${option}`)}
+              {t(FILTER_LABELS[option])}
             </button>
           );
         })}

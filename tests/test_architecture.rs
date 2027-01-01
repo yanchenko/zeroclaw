@@ -46,3 +46,5 @@ mod gateway_feature_edges;
 
 #[path = "architecture/channel_typing_lifecycle.rs"]
 mod channel_typing_lifecycle;
+#[path = "architecture/web_localization.rs"]
+mod web_localization;

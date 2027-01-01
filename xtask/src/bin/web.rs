@@ -56,7 +56,7 @@ fn main() -> Result<()> {
         }
         Cmd::Check => {
             gen_api(&web_dir, &spec_path)?;
-            npx(&web_dir, &["tsc", "-b"])
+            npm_run(&web_dir, "typecheck")
         }
     }
 }
@@ -108,13 +108,6 @@ fn npm_run(web_dir: &Path, script: &str) -> Result<()> {
             .current_dir(web_dir)
             .args(["run", script]),
     )
-}
-
-fn npx(web_dir: &Path, args: &[&str]) -> Result<()> {
-    println!("==> npx {}", args.join(" "));
-    let mut cmd = Command::new(bin("npx"));
-    cmd.current_dir(web_dir).arg("--no-install").args(args);
-    run_cmd(&mut cmd)
 }
 
 /// Hermetic spec dump for Nix builds: writes `openapi.json` plus the two

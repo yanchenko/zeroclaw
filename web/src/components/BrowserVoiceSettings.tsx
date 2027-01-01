@@ -1,8 +1,18 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { SUPPORTED_LOCALES, t, tLocale } from '@/lib/i18n';
+import { SUPPORTED_LOCALES, t, tLocale, type TranslationKey } from '@/lib/i18n';
 import { apiFetch } from '@/lib/api';
 import { Button, Select } from '@/components/ui';
 import { playVoice, releaseVoice, voicePlaybackBusy, useGlobalVoiceTimeout, saveGlobalVoiceTimeout, localRecognitionStatus, recognitionConstructor, saveVoicePreferences, useBrowserVoices, useOidcVoiceSession, useUsableOidcVoiceSession, useVoicePreferences, type VoicePreferences } from '@/lib/browserVoice';
+
+type LocalStatus = 'checking' | Awaited<ReturnType<typeof localRecognitionStatus>>;
+
+const LOCAL_STATUS_LABELS: Record<LocalStatus, TranslationKey> = {
+  checking: 'voice.status_checking',
+  unavailable: 'voice.status_unavailable',
+  available: 'voice.status_available',
+  downloadable: 'voice.status_downloadable',
+  downloading: 'voice.status_downloading',
+};
 
 interface PairedDevice { id: string; name: string | null; device_type: string | null }
 interface DeviceInventory { devices: PairedDevice[]; current_device_id: string | null }
@@ -70,7 +80,7 @@ function VoiceSettings({ oidc, admin, usable }: { oidc: boolean; admin: boolean;
   };
   const [saving, setSaving] = useState(false);
   const voices = useBrowserVoices();
-  const [localStatus, setLocalStatus] = useState<'checking' | Awaited<ReturnType<typeof localRecognitionStatus>>>('checking');
+  const [localStatus, setLocalStatus] = useState<LocalStatus>('checking');
   const [error, setError] = useState('');
   const [installing, setInstalling] = useState(false);
   const sample = useRef<SpeechSynthesisUtterance | null>(null);
@@ -170,7 +180,7 @@ function VoiceSettings({ oidc, admin, usable }: { oidc: boolean; admin: boolean;
             ]}
           />
         </div>
-        {currentDevice && <p role="status">{t('voice.local_status')} {t(`voice.status_${localStatus}`)}</p>}
+        {currentDevice && <p role="status">{t('voice.local_status')} {t(LOCAL_STATUS_LABELS[localStatus])}</p>}
         {currentDevice && <p>{recognitionConstructor() && window.isSecureContext ? t('voice.browser_available') : t('voice.unsupported')}</p>}
         {prefs.recognition === 'browser' && <p className="text-status-warning">{t('voice.remote_warning')}</p>}
         {currentDevice && (localStatus === 'downloadable' || localStatus === 'downloading') && <Button size="sm" disabled={installing || localStatus === 'downloading'} onClick={() => void install()}>{t('voice.install')}</Button>}

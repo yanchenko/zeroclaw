@@ -5,6 +5,7 @@ import {
   overlayCallsByStep,
   overlayStateByStep,
   runStateBadge,
+  runStateLabel,
   type GraphPin,
   type RunOverlay,
   type SopGraph,
@@ -46,7 +47,7 @@ export default function SopStepList({
                   <span className="font-medium text-pc-fg">{node.title}</span>
                   {state ? (
                     <Badge tone={runStateBadge(state)}>
-                      {t(`sops.run_state.${state}`)}
+                      {runStateLabel(state)}
                     </Badge>
                   ) : null}
                 </div>

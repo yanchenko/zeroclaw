@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { translations } from "../../lib/i18n.generated.ts";
 import test from "node:test";
 import React, { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -248,28 +248,20 @@ test("a gateway-provided pairing code uses the localized ready state", async () 
 });
 
 test("every shipped locale has the sign-in strings, placeholders intact", () => {
-  const source = readFileSync(new URL("../../lib/i18n.ts", import.meta.url), "utf8");
-  const blocks = new Map<string, string>();
-  const header = /^ {2}([a-z]{2}): \{$/gm;
-  const starts = [...source.matchAll(header)];
-  starts.forEach((match, i) => {
-    const end = starts[i + 1]?.index ?? source.length;
-    blocks.set(match[1] ?? "", source.slice(match.index ?? 0, end));
-  });
-  assert.equal(blocks.size, 31);
-  const en = blocks.get("en") ?? "";
-  const keys = [...en.matchAll(/^ {4}'(auth\.(?:signin|account|reauth|sign_out|not_available)[a-z_.]*)'/gm)].map(
-    (m) => m[1] ?? "",
+  const catalogs: Record<string, Record<string, string>> = translations;
+  assert.equal(Object.keys(catalogs).length, 31);
+  const en = translations.en;
+  const keys = Object.keys(en).filter(
+    (key) => /^auth\.(?:signin|account|reauth|sign_out|not_available)[a-z_.]*$/.test(key),
   );
   assert.equal(keys.length, 26);
-  for (const [locale, block] of blocks) {
+  for (const [locale, catalog] of Object.entries(catalogs)) {
     for (const key of keys) {
-      const line = block.split("\n").find((l) => l.startsWith(`    '${key}':`));
-      assert.ok(line, `${locale} lacks ${key}`);
-      const enLine = en.split("\n").find((l) => l.startsWith(`    '${key}':`)) ?? "";
+      const value = catalog[key];
+      assert.ok(value, `${locale} lacks ${key}`);
       for (const placeholder of ["{provider}", "{command}"]) {
-        if (enLine.includes(placeholder)) {
-          assert.ok(line.includes(placeholder), `${locale} ${key} lost ${placeholder}`);
+        if (catalogs.en?.[key]?.includes(placeholder)) {
+          assert.ok(value.includes(placeholder), `${locale} ${key} lost ${placeholder}`);
         }
       }
     }

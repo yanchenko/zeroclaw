@@ -4,7 +4,7 @@ ZeroClaw has two independent translation layers:
 
 | Layer | Format | What it covers |
 |---|---|---|
-| **App strings** | Mozilla Fluent (`.ftl`) | CLI help text, command descriptions, runtime messages |
+| **App strings** | Mozilla Fluent (`.ftl`) | CLI help text, command descriptions, runtime messages, ZeroCode and the web dashboard |
 | **Docs** | gettext (`.po`) | Everything in this mdBook |
 
 For the source-of-truth, storage, loading, fallback, and release boundaries behind these procedures, see [Localization catalog lifecycle](../architecture/localization-catalog-lifecycle.md). The generated English references that feed docs extraction are mapped in [Generated documentation pipeline](../architecture/generated-documentation-pipeline.md).
@@ -49,7 +49,10 @@ App strings live in `crates/zeroclaw-i18n/locales/`. English is the source of tr
 > - **Disk overlay:** A catalog at `<config-dir>/data/ftl/<locale>/` overrides an embedded CLI value and supplies translated runtime/tool values. `zeroclaw locales fetch` populates this shared directory.
 > - **Consumption caveat:** Filling and committing an `.ftl` file updates tracked catalog source, but a consumer uses it only when its loader embeds that catalog or the file is installed where that loader reads it.
 >
-> The `apps/zerocode` TUI maintains an independent Fluent catalogue (`apps/zerocode/locales/`), see [zerocode strings](#zerocode-strings-fluent-independent) below. `cargo fluent` walks **both** catalogue roots (runtime + zerocode), so every subcommand below covers both by default.
+> ZeroCode and the web dashboard maintain independent Fluent catalogs at
+`apps/zerocode/locales/` and `web/locales/`. By default, `cargo fluent` walks
+all three catalog roots. Web catalog commands preserve the dashboard's
+independent set of supported languages (see [web dashboard strings](#web-dashboard-strings-fluent)).
 
 <div class="os-tabs-src">
 
@@ -57,16 +60,16 @@ App strings live in `crates/zeroclaw-i18n/locales/`. English is the source of tr
 
 ```sh
 cargo fluent stats                                                   # coverage per locale, per catalogue
-cargo fluent check                                                   # validate .ftl syntax across both catalogues
+cargo fluent check                                                   # validate .ftl syntax across all catalogues
 cargo fluent fill --locale ja --model-provider anthropic.<alias>             # fill missing keys (default batch 50)
 cargo fluent fill --locale ja --model-provider anthropic.<alias> --batch 10  # smaller batches: fewer entries per request (eases rate limits / truncation)
 cargo fluent fill --locale ja --model-provider anthropic.<alias> --force     # retranslate everything
-cargo fluent scan                                                    # find stale or missing keys vs Rust source
+cargo fluent scan                                                    # check source references and Rust tool names
 ```
 
 </div>
 
-**Scoping to one catalogue**: every subcommand takes `--catalog <runtime|zerocode>` (default: both). To translate only the TUI:
+**Scoping to one catalogue**: every subcommand takes `--catalog <runtime|zerocode|web>` (default: all). To translate only the TUI:
 
 <div class="os-tabs-src">
 
@@ -81,7 +84,7 @@ cargo fluent check --catalog zerocode                                # syntax-ch
 
 An unknown `--catalog` value errors with the valid choices.
 
-`fill` generates `<locale>/<domain>.ftl` for every selected catalogue root that has an `en/` directory: the runtime's `cli.ftl`/`tools.ftl` and zerocode's `zerocode.ftl`.
+`fill` generates `<locale>/<domain>.ftl` for each selected runtime or ZeroCode catalog. For the web dashboard, fill updates its existing `<locale>/web.ftl` files.
 
 **Provider resolution is shared with the runtime.** `--model-provider` accepts any alias configured under `[providers.models.<kind>.<alias>]`: a bare alias (`<alias>`) or a `kind.alias` qualifier (`anthropic.<alias>`) when ambiguous. The tool builds the actual runtime provider, so the endpoint, auth header, and wire protocol are resolved per family (Anthropic `/v1/messages` + `x-api-key`, OpenAI-compatible `/v1/chat/completions` + `Bearer`, etc.): nothing is assumed. Encrypted `api_key` values are decrypted through the canonical `SecretStore`. Use `--config-dir <dir>` (mirrors `zeroclaw --config-dir`) to read config + `.secret-key` from a non-default location; defaults to `~/.zeroclaw` then `~/.config/zeroclaw`.
 
@@ -127,6 +130,70 @@ Locale comes from a top-level `locale` field in zerocode's config. When unset, `
 
 `cargo fluent` walks the zerocode catalogue alongside the runtime one, so no separate fill command is needed. Running `cargo fluent fill --locale <code> --model-provider <alias>` generates `apps/zerocode/locales/<code>/zerocode.ftl` in the same pass that fills the runtime catalogue. `cargo fluent check` and `cargo fluent stats` likewise report zerocode; `scan` indexes `apps/` so `zc-` key references resolve against zerocode's source. To exercise the translation in zerocode, install it through `zeroclaw locales fetch` or place it under one of the two disk-search roots above.
 
+## Web dashboard strings (Fluent)
+
+`web/locales/en/web.ftl` is the source of truth for required dashboard labels.
+Translated entries live beside it in `web/locales/<locale>/web.ftl`. The frontend
+supports its existing browser locale list independently of the five-language
+runtime/docs registry. The browser's `zh` catalog corresponds to the
+registry's `zh-CN`.
+
+The build compiles Fluent's static message values into the ignored
+`web/src/lib/i18n.generated.ts` lookup, with keys derived from English. It embeds
+the same synchronous translation map in the Vite bundle rather than fetching
+catalogs at runtime. Existing `t(key)` and `tLocale(key, locale)` calls use
+selected-language values, then English, then the raw key for an incompatible
+runtime value; optional backend labels use their explicit fallback.
+
+- IDs have the form `web-<domain>-<name>` (each former dot becomes a hyphen;
+  underscores are preserved). For example, `web-common-cancel = Cancel`
+  corresponds to `t('common.cancel')`. Empty or ambiguous ID segments are
+  rejected.
+- Keep existing literal interpolation tokens intact, e.g.
+  `web-agent-cmd_unknown = Unknown command { "{cmd}" }`. Callers still replace
+  those tokens themselves. Generation rejects missing, extra or altered literal
+  interpolation tokens and nested binding examples in translated messages;
+  their order may change to suit the language. Quote significant edge whitespace in a string-literal
+  placeable, e.g. `web-agent-open_config_prefix = Open{ " " }`. The static
+  adapter rejects variables, selectors, message references and attributes
+  until callers adopt a formatting API for them; they must not silently turn
+  into broken display strings.
+- Required references must typecheck against English. Use finite typed maps for
+  computed UI labels, not broad dynamic namespaces. Missing translated entries
+  are valid and fall back to English. Empty defined entries and unused messages
+  in any locale fail validation.
+- New direct React JSX presentation strings must use a catalog lookup. The
+  TypeScript AST gate checks JSX text, direct string expressions (including
+  conditional branches) and user-facing props such as title, label, placeholder
+  and aria-label. It does not infer arbitrary data flow or translate backend
+  metadata (tracked separately). Existing untranslated literals are recorded
+  with exact file, kind, text and occurrence count; when removing them, reduce
+  their recorded count. Technical literals require a narrowly documented reason
+  in the baseline. Do not regenerate the baseline to accept new prose.
+
+```sh
+cargo fluent stats --catalog web
+cargo fluent check --catalog web
+cargo fluent scan --catalog web
+cargo web check
+```
+
+For a dedicated translation pass, `cargo fluent fill --catalog web --locale de
+--model-provider <alias>` fills missing entries while preserving existing
+values and literal placeholders. Explicitly selecting the web catalog without
+`--locale` fills all existing non-English web catalogs; unscoped fill without
+`--locale` uses the normal registered release locale set. Use a scoped locale
+when you do not intend a full pass. Adding a browser language also requires its
+catalog and display name in `SUPPORTED_LOCALES`; it does not silently create
+a runtime/docs locale.
+
+`cargo web build`, `cargo web check`, `cargo web dev` and the supported npm
+test/build commands generate the map explicitly after dependency installation
+with lifecycle scripts disabled. Vite regenerates the map when a catalog is edited during development;
+invalid catalogs report an error and retain the last valid map. For a
+standalone frontend script, run `npm run generate:i18n` in `web/` first.
+The generated file is not committed.
+
 ## Filling doc translations (gettext)
 
 Doc translations live in `docs/book/po/`. `cargo mdbook sync` runs extract → merge → strip obsolete → AI-fill in one step. Without `--model-provider`, sync still runs extract + merge and reports how many strings need translation: partial translations fall back to English at render time.
@@ -159,7 +226,7 @@ Maintainers should accept the routine English docs exception documented in [Buil
 
 ## Adding a new locale
 
-1. Edit `locales.toml` at the repo root, the **only** file you need to touch:
+1. For runtime/docs, edit `locales.toml` at the repo root. Browser language availability is configured separately as described above.
 
 2. Translate the app strings:
 
@@ -185,7 +252,7 @@ Maintainers should accept the routine English docs exception documented in [Buil
 
    </div>
 
-4. The `cargo fluent fill` run in step 2 already generates `apps/zerocode/locales/<code>/zerocode.ftl` in the same pass, since `cargo fluent` walks both the runtime and zerocode catalogues. No manual zerocode step is needed; verify coverage with `cargo fluent stats`.
+4. The `cargo fluent fill` run in step 2 already generates `apps/zerocode/locales/<code>/zerocode.ftl` in the same pass, since `cargo fluent` walks the selected runtime, zerocode and existing web catalogs. No manual zerocode step is needed; verify coverage with `cargo fluent stats`.
 
 Everything else, `lang-switcher.js`, CI deploy target list, `cargo mdbook locales` output, reads from `locales.toml` automatically.
 

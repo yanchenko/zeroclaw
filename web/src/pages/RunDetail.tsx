@@ -14,6 +14,7 @@ import {
   isTerminalRunStatus,
   overlayStateByStep,
   runStatusBadge,
+  runStatusLabel,
   type Sop,
   type SopGraph,
 } from '@/lib/sops';
@@ -167,7 +168,7 @@ export default function RunDetail() {
       {overlay ? (
         <Card className="flex flex-wrap items-center gap-3 p-3">
           <Badge tone={runStatusBadge(overlay.status)}>
-            {t(`sops.run_status.${overlay.status}`)}
+            {runStatusLabel(overlay.status)}
           </Badge>
           <span className="tabular-nums text-sm text-pc-fg-secondary">
             {t('run_detail.progress')} {overlay.current_step}/{overlay.total_steps}
