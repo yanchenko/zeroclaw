@@ -1574,6 +1574,76 @@ mod tests {
         (dir, cfg)
     }
 
+    #[tokio::test]
+    async fn separate_application_credentials_prepare_encrypted_pending_without_native_claim() {
+        let (_dir, cfg) = fixture();
+        let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+        let controller = WebAccountController::default();
+        let preview = controller.preview(&cfg, "private", None).unwrap();
+        let form = |operator: &str, api_id, secret: &str| ConfigureCredentials {
+            alias: "private".into(),
+            agent: "agent".into(),
+            operator: operator.into(),
+            api_id,
+            api_hash: Zeroizing::new(secret.into()),
+            trusted_library_digest: preview.native_digest.clone(),
+        };
+        let hash = "0123456789abcdef0123456789abcdef";
+        assert!(
+            controller
+                .configure_credentials(&live.handle(), form("not-paired", 1, hash))
+                .await
+                .is_err()
+        );
+        controller
+            .configure_credentials(&live.handle(), form("shared-operator", 1, hash))
+            .await
+            .unwrap();
+        let plan = plan(&cfg, "private", "agent").unwrap();
+        let vault = Vault::open(config_dir(&cfg).unwrap(), &plan.state, "private").unwrap();
+        let pending = vault.read_pending().unwrap();
+        assert_eq!(pending.api_id, 1);
+        assert_eq!(pending.api_hash, hash);
+        assert_eq!(pending.operator, "shared-operator");
+        assert!(!vault.record_exists().unwrap());
+        assert!(!controller.0.lock().await.native_claimed);
+        assert!(!cfg.channels.telegram_account["private"].enabled);
+        assert!(
+            cfg.telegram_account_bound_peer("private")
+                .unwrap()
+                .is_none()
+        );
+        let raw = std::fs::read(plan.state.join("web-vault-pending.enc")).unwrap();
+        assert!(!raw.windows(hash.len()).any(|part| part == hash.as_bytes()));
+        controller
+            .configure_credentials(&live.handle(), form("shared-operator", 1, hash))
+            .await
+            .unwrap();
+        assert_eq!(vault.read_pending().unwrap().generation, pending.generation);
+        assert!(
+            controller
+                .configure_credentials(&live.handle(), form("other-operator", 1, hash))
+                .await
+                .is_err()
+        );
+        assert!(
+            controller
+                .configure_credentials(&live.handle(), form("shared-operator", 2, hash))
+                .await
+                .is_err()
+        );
+        assert!(
+            controller
+                .configure_credentials(
+                    &live.handle(),
+                    form("shared-operator", 1, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(vault.read_pending().unwrap().generation, pending.generation);
+    }
+
     #[test]
     fn preview_uses_only_existing_explicit_enabled_account_route() {
         let (_dir, cfg) = fixture();
