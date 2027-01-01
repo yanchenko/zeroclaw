@@ -24536,6 +24536,8 @@ fixture output",
     mod owned_gemini_integration;
     #[cfg(feature = "gpt-live-api")]
     mod owned_gpt_api_integration;
+    #[cfg(feature = "grok-live-api")]
+    mod owned_grok_api_integration;
     #[cfg(feature = "speech-to-speech-core")]
     mod owned_voice_integration;
     mod turn_delegate_cancellation;

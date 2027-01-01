@@ -11,6 +11,8 @@ pub fn compiled_speech_provider_modes() -> &'static [&'static str] {
         "gemini_live",
         #[cfg(feature = "gpt-live-api")]
         "gpt_live",
+        #[cfg(feature = "grok-live-api")]
+        "grok_live",
     ]
 }
 
@@ -501,6 +503,10 @@ mod speech_provider_mode_tests {
         assert_eq!(
             super::compiled_speech_provider_modes().contains(&"gpt_live"),
             cfg!(feature = "gpt-live-api"),
+        );
+        assert_eq!(
+            super::compiled_speech_provider_modes().contains(&"grok_live"),
+            cfg!(feature = "grok-live-api"),
         );
     }
 }

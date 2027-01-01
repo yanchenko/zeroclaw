@@ -11967,9 +11967,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-websockets"
-version = "0.13.3"
+version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d52efb639344a7c6adb8e62c6f3d2c19c001ff1b79a5041ba1c6ed42e19c6aa5"
+checksum = "9c0b2bf81da5942ea4a3754b29770ad29a37c37b87de363977814d1c8773cee8"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -15546,12 +15546,14 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac 0.12.1",
+ "httparse",
  "image",
  "jid",
  "jsonwebtoken",
  "lapin",
  "lettre",
  "libc",
+ "log",
  "lru 0.18.4",
  "mail-parser",
  "matrix-sdk",
@@ -15594,8 +15596,11 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite 0.29.0",
  "tokio-util",
+ "tokio-websockets",
  "tokio-xmpp",
  "toml 1.1.2+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
  "url",
  "urlencoding",
  "uuid",

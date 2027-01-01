@@ -43,6 +43,26 @@ uses the [OpenAI Live API](https://developers.openai.com/api/docs/guides/live-co
 with client delegation and `store = false`. A project API key is required;
 OpenAI usage charges apply. The WebRTC transport requires direct connectivity.
 
+### Grok Live (official API)
+
+Configure the usage-billed Grok Realtime API (`--features grok-live-api`; `grok-live-ws` remains an alias):
+
+```toml
+[providers.speech_to_speech.grok_live.default]
+api_key = "YOUR_GROK_KEY"
+model = "grok-voice-latest"
+voice = "eve"
+```
+
+The API accepts `grok-voice-latest` or `grok-voice-3.0` and built-in
+[voice IDs](https://docs.grok.com/developers/model-capabilities/audio/text-to-speech#voices).
+An admitted host with ordered PCM consumption receipts uses
+`SpeechToSpeechChannel::run_registered_named_grok`. This connector requires
+a direct connection, supports calls up to 15 minutes and never switches
+credential modes. During the initial integration, overlapping responses
+or interrupted provider turns terminate the session; interruption without
+ending the call remains an acceptance gap.
+
 ## Minimal working example
 
 The smallest config that loads clean has four section headers: a provider entry, an agent that references it, and a risk profile the agent gates against. Configure them through the gateway, zerocode, or `zeroclaw config set`; the [config reference](../reference/config.md#providers) has the full field index.

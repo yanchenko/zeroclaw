@@ -20,10 +20,16 @@ use tokio_util::sync::CancellationToken;
 mod gemini_owned;
 #[cfg(feature = "gpt-live-api")]
 pub mod gpt_live_rtc;
+#[cfg(feature = "grok-live-api")]
+mod grok_live_contract;
+#[cfg(feature = "grok-live-api")]
+pub(crate) mod grok_live_ws;
 pub mod media;
 pub mod owned_provider;
-#[cfg(feature = "gpt-live-api")]
+#[cfg(any(feature = "gpt-live-api", feature = "grok-live-api"))]
 mod voice_wire_json;
+#[cfg(feature = "grok-live-api")]
+mod websocket_upgrade_guard;
 #[cfg(feature = "gemini-live-api")]
 use gemini_owned::GeminiOwnedSession;
 use owned_provider::{
@@ -38,10 +44,14 @@ const GEMINI_ENDPOINT: &str = "wss://generativelanguage.googleapis.com/";
 use zeroclaw_api::channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage};
 use zeroclaw_config::paths::{normalize_lexical, resolve_under};
 #[cfg(feature = "gemini-live-api")]
-use zeroclaw_config::providers::{SpeechToSpeechProviderEntry, SpeechToSpeechProviderRef};
-use zeroclaw_config::schema::SpeechToSpeechConfig;
+use zeroclaw_config::providers::SpeechToSpeechProviderEntry;
+#[cfg(any(feature = "gemini-live-api", feature = "grok-live-api"))]
+use zeroclaw_config::providers::SpeechToSpeechProviderRef;
+#[cfg(any(feature = "gemini-live-api", feature = "grok-live-api"))]
+use zeroclaw_config::schema::Config;
 #[cfg(feature = "gemini-live-api")]
-use zeroclaw_config::schema::{Config, ModelKind};
+use zeroclaw_config::schema::ModelKind;
+use zeroclaw_config::schema::SpeechToSpeechConfig;
 #[cfg(feature = "gemini-live-api")]
 use zeroclaw_gemini_live::session::{
     ClientConfig, ClientTextSender, ControlOutcome, ControlReceipt, Event, Expiry, Session,
@@ -94,38 +104,55 @@ pub fn build_broker_setup(cfg: &SpeechToSpeechConfig, persona: &str) -> SetupCon
         language,
         system_instruction: persona.to_string(),
         temperature: cfg.temperature.unwrap_or(0.8),
-        functions: vec![
-            FunctionDecl {
-                name: "consult_agent".into(),
-                description: "Relay the caller's request to the real agent and speak back \
-                              its reply. Call this whenever the caller asks for something \
-                              that requires the agent's knowledge or actions; you cannot \
-                              satisfy it yourself."
-                    .into(),
-                parameters: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "prompt": {
-                            "type": "string",
-                            "description": "The caller's request, restated for the agent."
-                        }
-                    },
-                    "required": ["prompt"]
-                }),
-            },
-            FunctionDecl {
-                name: "end_session".into(),
-                description: "Call this exactly once, when the call is over and it is time \
-                              to hang up."
-                    .into(),
-                parameters: serde_json::json!({ "type": "object", "properties": {} }),
-            },
-        ],
+        functions: broker_tools()
+            .into_iter()
+            .map(|tool| FunctionDecl {
+                name: tool.name.into(),
+                description: tool.description.into(),
+                parameters: tool.parameters,
+            })
+            .collect(),
         // Warm resumption is a later task's concern (the session driver
         // owns the handle across reconnects); a fresh broker setup always
         // starts unresumed.
         resume_handle: None,
     }
+}
+
+#[cfg(any(feature = "gemini-live-api", feature = "grok-live-api"))]
+struct BrokerTool {
+    name: &'static str,
+    description: &'static str,
+    parameters: serde_json::Value,
+}
+
+#[cfg(any(feature = "gemini-live-api", feature = "grok-live-api"))]
+fn broker_tools() -> Vec<BrokerTool> {
+    vec![
+        BrokerTool {
+            name: "consult_agent",
+            description: "Relay the caller's request to the real agent and speak back \
+                          its reply. Call this whenever the caller asks for something \
+                          that requires the agent's knowledge or actions; you cannot \
+                          satisfy it yourself.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "The caller's request, restated for the agent."
+                    }
+                },
+                "required": ["prompt"]
+            }),
+        },
+        BrokerTool {
+            name: "end_session",
+            description: "Call this exactly once, when the call is over and it is time \
+                          to hang up.",
+            parameters: serde_json::json!({ "type": "object", "properties": {} }),
+        },
+    ]
 }
 
 /// The per-`model_kind` default voice used when `cfg.voice` is unset —
@@ -368,7 +395,7 @@ impl OwnedProvider {
                 Some(OwnedVoiceTerminal::Failed(reason)) => {
                     anyhow::bail!("media provider failed: {reason}")
                 }
-                None => Ok(()),
+                Some(OwnedVoiceTerminal::Completed) | None => Ok(()),
             },
             #[cfg(feature = "gemini-live-api")]
             Self::Gemini(_) => Ok(()),
@@ -1304,6 +1331,20 @@ impl SpeechToSpeechChannel {
             .await
     }
 
+    /// Connect an explicit Grok API profile to the registered media owner.
+    /// The host is responsible for current admission and authorization.
+    #[cfg(feature = "grok-live-api")]
+    pub async fn run_registered_named_grok(
+        &self,
+        media: media::AdmittedCallMedia,
+        config: &Config,
+        selected: &SpeechToSpeechProviderRef,
+        persona: &str,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        grok_live_ws::run_named_api(self, media, config, selected, persona, deadline).await
+    }
+
     /// Drive one already admitted call through the exact supervised broker
     /// listener. The connector is invoked only after the listener and call
     /// generation are reserved, and must return a single-connection Session.
@@ -1515,6 +1556,9 @@ impl SpeechToSpeechChannel {
                             Some(OwnedVoiceEvent::TurnComplete) if ready => {
                                 media.finish_turn()?;
                                 interrupted = false;
+                            }
+                            Some(OwnedVoiceEvent::TurnCompleteTracked { consumed }) if ready && !interrupted => {
+                                media.finish_turn_tracked(consumed)?;
                             }
                             Some(OwnedVoiceEvent::EndRequested) if ready => {
                                 {
