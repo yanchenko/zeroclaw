@@ -3387,7 +3387,7 @@ async fn telegram_account_trusted_text_revocation_cancels_only_parked_peer_turn(
             None,
         );
         let guest = f
-            .private_candidate(7, "park trusted private turn")
+            .private_candidate(43, 7, "park trusted private turn")
             .await
             .unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(2);
