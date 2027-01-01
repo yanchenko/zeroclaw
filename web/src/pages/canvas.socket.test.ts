@@ -32,6 +32,24 @@ class FakeWebSocket {
     this.onopen?.();
   }
 
+  frame(frameId: string, content = frameId, contentType = "text"): void {
+    assert.equal(this.readyState, FakeWebSocket.OPEN);
+    this.onmessage?.({
+      data: JSON.stringify({
+        type: "frame",
+        canvas_id: decodeURIComponent(this.url.split("/").pop()!),
+        frame: { frame_id: frameId, content_type: contentType, content, timestamp: "2027-01-01T00:00:00Z" },
+      }),
+    });
+  }
+
+  acknowledge(): void {
+    assert.equal(this.readyState, FakeWebSocket.OPEN);
+    this.onmessage?.({
+      data: JSON.stringify({ type: "connected", canvas_id: decodeURIComponent(this.url.split("/").pop()!) }),
+    });
+  }
+
   serverClose(code: number): void {
     if (this.readyState === 3) return;
     this.readyState = 3;
@@ -47,21 +65,26 @@ const fakeWindow = Object.assign(new EventTarget(), {
   setInterval: (fn: () => void, ms: number) => setInterval(fn, ms),
   clearInterval: (id: ReturnType<typeof setInterval>) => clearInterval(id),
 });
-const fakeDocument = Object.assign(new EventTarget(), { hidden: false });
+const fakeDocument = Object.assign(new EventTarget(), { hidden: false, documentElement: {} });
 Object.assign(globalThis, {
   window: fakeWindow,
   document: fakeDocument,
   location,
   WebSocket: FakeWebSocket,
+  getComputedStyle: () => ({ getPropertyValue: () => "" }),
   React,
 });
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
-globalThis.fetch = async () =>
-  new Response(JSON.stringify({ canvases: [] }), {
-    status: 200,
+function jsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+const canvasListFetch = async () => jsonResponse({ canvases: ["default", "other"] });
+globalThis.fetch = canvasListFetch;
 
 const auth = await import("../lib/auth.ts");
 const { default: Canvas } = await import("./Canvas.tsx");
@@ -125,7 +148,70 @@ async function switchCanvas(id: string): Promise<void> {
   await act(async () => canvasInput().props.onKeyDown({ key: "Enter" }));
 }
 
+function canvasButton(label: string): ReactTestInstance {
+  assert.ok(renderer);
+  return renderer.root.find((n) => n.type === "button" &&
+    (n.props.title === label || n.children.includes(label)));
+}
+
+async function clickButton(label: string): Promise<void> {
+  await act(async () => canvasButton(label).props.onClick());
+}
+
+function displayedFrame(): string | undefined {
+  assert.ok(renderer);
+  return renderer.root.findAllByType("iframe")[0]?.props.srcDoc;
+}
+
+function historyCount(): string {
+  assert.ok(renderer);
+  const heading = renderer.root.findAllByType("div").find((n) => n.children.includes("Frame History"));
+  assert.ok(heading);
+  return heading.children.join("");
+}
+
+async function showTwoFrames(): Promise<void> {
+  await mountCanvas();
+  await openLast();
+  await act(async () => {
+    last().frame("first");
+    last().frame("second");
+  });
+  await clickButton("Toggle history");
+  assert.match(displayedFrame() ?? "", /second/);
+  assert.match(historyCount(), /2/);
+}
+
+async function beginDeferredClear() {
+  let resolve!: (response: Response) => void;
+  const pending = new Promise<Response>((settle) => { resolve = settle; });
+  const requests: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    if (init?.method === "DELETE") {
+      requests.push(String(input));
+      return pending;
+    }
+    return canvasListFetch();
+  };
+  await clickButton("Clear canvas");
+  let completion!: Promise<void>;
+  await act(async () => {
+    completion = canvasButton("Confirm clear").props.onClick();
+  });
+  assert.equal(requests.length, 1);
+  assert.match(requests[0]!, /\/api\/canvas\/default$/);
+  return async (status = 200) => {
+    await act(async () => {
+      resolve(status === 200
+        ? jsonResponse({ canvas_id: "default", status: "cleared", save_failed: false })
+        : jsonResponse({ error: "clear failed" }, status));
+      await completion;
+    });
+  };
+}
+
 beforeEach(() => {
+  globalThis.fetch = canvasListFetch;
   FakeWebSocket.instances = [];
   auth.setOidcSession({
     kind: "oidc",
@@ -289,4 +375,144 @@ test("unmount closes the socket and cancels a pending reconnect", async () => {
   await resume();
   await pastRetry();
   assert.equal(sockets(), 1);
+});
+
+
+test("re-entering the active Canvas ID preserves its selected frame and history", async () => {
+  await showTwoFrames();
+  assert.ok(renderer);
+  const firstEntry = renderer.root.find((n) => n.type === "div" && n.children.includes("first"));
+  await act(async () => firstEntry.parent!.props.onClick());
+  assert.match(displayedFrame() ?? "", /first/);
+  await switchCanvas("  default  ");
+  assert.match(displayedFrame() ?? "", /first/);
+  assert.match(historyCount(), /2/);
+  assert.equal(sockets(), 1);
+});
+
+test("clicking the active Canvas chip preserves its frame and history", async () => {
+  await showTwoFrames();
+  await clickButton("default");
+  assert.match(displayedFrame() ?? "", /second/);
+  assert.match(historyCount(), /2/);
+  assert.equal(sockets(), 1);
+});
+
+test("a clear response from a previous Canvas cannot erase the active Canvas", async () => {
+  await showTwoFrames();
+  const finishClear = await beginDeferredClear();
+  await act(async () => last().frame("clear-a", "", "clear"));
+  assert.equal(displayedFrame(), undefined);
+  await clickButton("other");
+  await openLast();
+  await act(async () => last().frame("other-content"));
+  await finishClear();
+  assert.match(displayedFrame() ?? "", /other-content/);
+  assert.match(historyCount(), /1/);
+});
+
+test("switching away and back does not let an old clear response erase the replacement feed", async () => {
+  await showTwoFrames();
+  const finishClear = await beginDeferredClear();
+  await act(async () => last().frame("clear-a", "", "clear"));
+  await switchCanvas("other");
+  await openLast();
+  await switchCanvas("default");
+  await openLast();
+  // The new connection receives the gateway's current snapshot.
+  await act(async () => last().frame("new-snapshot"));
+  await finishClear();
+  assert.match(displayedFrame() ?? "", /new-snapshot/);
+  assert.match(historyCount(), /1/);
+});
+
+for (const dropped of [false, true]) {
+  test(`a frame rendered after the clear broadcast survives its delayed HTTP response (${dropped ? "disconnected" : "connected"})`, async () => {
+    await showTwoFrames();
+    const finishClear = await beginDeferredClear();
+    await act(async () => last().frame("clear-a", "", "clear"));
+    assert.equal(displayedFrame(), undefined);
+    await act(async () => last().frame("new-after-clear"));
+    if (dropped) await act(async () => last().serverClose(1006));
+    await finishClear();
+    assert.match(displayedFrame() ?? "", /new-after-clear/);
+    assert.match(historyCount(), /1/);
+  });
+}
+
+for (const snapshot of [false, true]) {
+  test(`a clear response after Reconnect respects the replacement feed (${snapshot ? "new snapshot" : "no snapshot"})`, async () => {
+    await showTwoFrames();
+    const finishClear = await beginDeferredClear();
+    // The gateway cleared the store while no socket was subscribed, so the
+    // new socket receives either the latest render or no initial frame.
+    await clickButton("Reconnect");
+    await openLast();
+    if (snapshot) {
+      await act(async () => last().frame("replacement-snapshot"));
+    }
+    await finishClear();
+    if (snapshot) {
+      assert.match(displayedFrame() ?? "", /replacement-snapshot/);
+      // Reconnect ordinarily retains locally received history.
+      assert.match(historyCount(), /3/);
+    } else {
+      assert.equal(displayedFrame(), undefined);
+      assert.match(historyCount(), /0/);
+    }
+  });
+}
+
+test("clearing while disconnected still empties the displayed frame on HTTP success", async () => {
+  await showTwoFrames();
+  await act(async () => last().serverClose(1006));
+  const finishClear = await beginDeferredClear();
+  await finishClear();
+  assert.equal(displayedFrame(), undefined);
+  assert.match(historyCount(), /0/);
+});
+
+test("a clear failure from a previous Canvas does not display an error on the new Canvas", async () => {
+  await showTwoFrames();
+  const finishClear = await beginDeferredClear();
+  await switchCanvas("other");
+  await openLast();
+  await act(async () => last().frame("other-content"));
+  await finishClear(500);
+  assert.match(displayedFrame() ?? "", /other-content/);
+  assert.ok(renderer);
+  assert.equal(renderer.root.findAll((n) => n.props.role === "alert").length, 0);
+});
+
+
+test("a replacement snapshot survives socket loss before the delayed clear response", async () => {
+  await showTwoFrames();
+  const finishClear = await beginDeferredClear();
+  await clickButton("Reconnect");
+  // The gateway cleared before the replacement subscribed. It then rendered
+  // a new snapshot, sent it before the connected acknowledgement, and lost
+  // the socket while the DELETE response was still in flight.
+  await openLast();
+  await act(async () => {
+    last().frame("replacement-after-clear");
+    last().acknowledge();
+    last().serverClose(1006);
+  });
+  await finishClear();
+  assert.match(displayedFrame() ?? "", /replacement-after-clear/);
+  assert.match(historyCount(), /3/);
+});
+
+test("a clear started while Reconnect is connecting empties the retained display when no snapshot arrives", async () => {
+  await showTwoFrames();
+  await clickButton("Reconnect");
+  assert.equal(last().readyState, 0);
+  const finishClear = await beginDeferredClear();
+  // The server clears the store before subscribing this connecting socket:
+  // the empty store sends only its connected acknowledgement, not a frame.
+  await openLast();
+  await act(async () => last().acknowledge());
+  await finishClear();
+  assert.equal(displayedFrame(), undefined);
+  assert.match(historyCount(), /0/);
 });

@@ -33,6 +33,10 @@ export default function Canvas() {
   const [clearArmed, setClearArmed] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  // A selection owns the display across reconnects, but not across switches.
+  // Record which feed supplied a frame and whether it already cleared the
+  // display, so a slower DELETE response cannot override newer stream state.
+  const displayOwnerRef = useRef({ lastFrameSocket: null as WebSocket | null, clearVersion: 0 });
   const armTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const errorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -57,6 +61,7 @@ export default function Canvas() {
     return () => {
       if (armTimerRef.current) clearTimeout(armTimerRef.current);
       if (errorTimerRef.current) clearTimeout(errorTimerRef.current);
+      displayOwnerRef.current = { lastFrameSocket: null, clearVersion: 0 };
     };
   }, []);
 
@@ -87,6 +92,7 @@ export default function Canvas() {
     const token = getToken();
     const protocols = token ? ['zeroclaw.v1', `bearer.${token}`] : ['zeroclaw.v1'];
     const ws = new WebSocket(getWsUrl(id), protocols);
+    const owner = displayOwnerRef.current;
 
     let opened = false;
     ws.onopen = () => {
@@ -111,10 +117,13 @@ export default function Canvas() {
     };
 
     ws.onmessage = (event) => {
+      if (wsRef.current !== ws || displayOwnerRef.current !== owner) return;
       try {
         const msg: WsCanvasMessage = JSON.parse(event.data);
         if (msg.type === 'frame' && msg.frame) {
+          owner.lastFrameSocket = ws;
           if (msg.frame.content_type === 'clear') {
+            owner.clearVersion += 1;
             setCurrentFrame(null);
             setHistory([]);
           } else {
@@ -234,12 +243,13 @@ export default function Canvas() {
     return inertDoc;
   }, [currentFrame]);
 
-  const handleSwitchCanvas = () => {
-    const next = canvasIdInput.trim();
+  const selectCanvas = (next: string) => {
     if (!next) return;
     setActionError(null);
     disarmClear();
+    if (next === canvasId) return;
     try {
+      displayOwnerRef.current = { lastFrameSocket: null, clearVersion: 0 };
       setCanvasId(next);
       setCurrentFrame(null);
       setHistory([]);
@@ -247,6 +257,8 @@ export default function Canvas() {
       showActionError(`${t('canvas.switch_failed')}${err instanceof Error ? err.message : t('canvas.unknown_error')}`);
     }
   };
+
+  const handleSwitchCanvas = () => selectCanvas(canvasIdInput.trim());
 
   const handleReconnect = () => {
     setActionError(null);
@@ -273,14 +285,26 @@ export default function Canvas() {
     }
 
     disarmClear();
+    const owner = displayOwnerRef.current;
+    const frameSocket = owner.lastFrameSocket;
+    const clearVersion = owner.clearVersion;
     try {
       await apiFetch(`/api/canvas/${encodeURIComponent(canvasId)}`, {
         method: 'DELETE',
       });
+      // An observed clear frame has already reset the display. If a
+      // replacement feed supplied a frame meanwhile, keep that presentation
+      // even if its socket has since closed. Otherwise the HTTP result can
+      // clear the old display; an open socket alone does not imply a snapshot.
+      if (displayOwnerRef.current !== owner ||
+          owner.clearVersion !== clearVersion ||
+          owner.lastFrameSocket !== frameSocket) return;
       setCurrentFrame(null);
       setHistory([]);
     } catch (err) {
-      showActionError(`${t('canvas.clear_failed')}${err instanceof Error ? err.message : t('canvas.unknown_error')}`);
+      if (displayOwnerRef.current === owner) {
+        showActionError(`${t('canvas.clear_failed')}${err instanceof Error ? err.message : t('canvas.unknown_error')}`);
+      }
     }
   };
 
@@ -366,9 +390,7 @@ export default function Canvas() {
                   key={id}
                   onClick={() => {
                     setCanvasIdInput(id);
-                    setCanvasId(id);
-                    setCurrentFrame(null);
-                    setHistory([]);
+                    selectCanvas(id);
                   }}
                   className={[
                     'px-2 py-1 rounded-[var(--radius-sm)] text-xs font-mono border transition-colors',
