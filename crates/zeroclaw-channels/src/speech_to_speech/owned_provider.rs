@@ -127,11 +127,13 @@ pub trait OwnedVoiceControl: Send + Sync {
     ) -> Result<()>;
 }
 
-/// An unsolicited provider termination, published before sealing the exact
+/// A provider termination, published before sealing the exact
 /// generation. Ordinary caller revocation leaves this status unset.
 /// Failure categories are static and contain no provider payload or secret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnedVoiceTerminal {
+    /// The exact provider-directed end transition completed locally.
+    Completed,
     Closed,
     Failed(&'static str),
 }
@@ -162,7 +164,7 @@ impl OwnedVoiceSession {
         }
     }
 
-    /// The producer records an unexpected terminal cause before cancelling
+    /// The producer records a terminal cause before cancelling
     /// its still-live generation. A caller stop must not be rewritten as a
     /// provider failure during teardown.
     pub fn terminal_status(&self) -> Arc<OnceLock<OwnedVoiceTerminal>> {
