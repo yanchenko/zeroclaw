@@ -45,7 +45,7 @@ export interface AgentDrawerProps {
 // into config.
 const CHIP_CLASS =
   'inline-block font-mono text-[10px] px-2 py-0.5 rounded-full ' +
-  'bg-pc-elevated text-pc-text-secondary hover:text-pc-text transition-colors';
+  'bg-pc-elevated text-pc-fg-secondary hover:text-pc-fg transition-colors';
 
 const ACTION_BASE =
   'inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-sm ' +
@@ -67,11 +67,11 @@ function DetailGroup({
 }) {
   return (
     <div className="flex flex-col gap-1.5">
-      <span className="flex items-center gap-1.5 text-[11px] uppercase tracking-wide text-pc-text-faint">
+      <span className="flex items-center gap-1.5 text-[11px] uppercase tracking-wide text-pc-fg-faint">
         <Icon className="size-3 flex-shrink-0" />
         {label}
       </span>
-      <div className="flex flex-wrap items-center gap-1.5 text-sm text-pc-text-secondary">
+      <div className="flex flex-wrap items-center gap-1.5 text-sm text-pc-fg-secondary">
         {children}
       </div>
     </div>
@@ -160,7 +160,7 @@ export default function AgentDrawer({
               <EntityLink
                 kind="agent"
                 id={agent.alias}
-                className="block text-base font-semibold truncate text-pc-text hover:underline"
+                className="block text-base font-semibold truncate text-pc-fg hover:underline"
                 title={`${t('agent.open_config_prefix')}agents.${agent.alias}${t('agent.open_config_suffix')}`}
               >
                 {agent.alias}
@@ -169,13 +169,13 @@ export default function AgentDrawer({
                 <EntityLink
                   kind="model-provider"
                   id={agent.modelProvider}
-                  className="block text-xs truncate font-mono text-pc-text-muted hover:text-pc-text-secondary hover:underline"
+                  className="block text-xs truncate font-mono text-pc-fg-muted hover:text-pc-fg-secondary hover:underline"
                   title={`${t('agent.open_config_prefix')}providers.models.${agent.modelProvider}${t('agent.open_config_suffix')}`}
                 >
                   {agent.modelProvider}
                 </EntityLink>
               ) : (
-                <p className="text-xs truncate text-pc-text-muted">
+                <p className="text-xs truncate text-pc-fg-muted">
                   {t('agent.no_model_provider')}
                 </p>
               )}
@@ -187,7 +187,7 @@ export default function AgentDrawer({
             onClick={onClose}
             aria-label={t('agent.close')}
             title={t('agent.close')}
-            className="size-8 flex-shrink-0 rounded-md flex items-center justify-center text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+            className="size-8 flex-shrink-0 rounded-md flex items-center justify-center text-pc-fg-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
           >
             <X className="size-4" />
           </button>
@@ -195,7 +195,7 @@ export default function AgentDrawer({
 
         <div className="flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-5">
           <div className="flex items-center justify-between gap-3">
-            <span className="text-[11px] uppercase tracking-wide text-pc-text-faint">
+            <span className="text-[11px] uppercase tracking-wide text-pc-fg-faint">
               {t('common.status')}
             </span>
             <button
@@ -216,7 +216,7 @@ export default function AgentDrawer({
 
           <DetailGroup icon={Wifi} label={t('agent.section.channels')}>
             {channelCount === 0 ? (
-              <span className="text-pc-text-muted">{t('agent.none_bound')}</span>
+              <span className="text-pc-fg-muted">{t('agent.none_bound')}</span>
             ) : (
               agent.channels.map((ch) => (
                 <EntityLink
@@ -237,24 +237,24 @@ export default function AgentDrawer({
               <EntityLink
                 kind="risk-profile"
                 id={agent.riskProfile}
-                className="inline-flex items-center gap-1 hover:text-pc-text hover:underline"
+                className="inline-flex items-center gap-1 hover:text-pc-fg hover:underline"
                 title={t('agent.risk_profile_title')}
               >
                 {agent.riskProfile}
               </EntityLink>
             ) : (
               <span
-                className="text-pc-text-muted"
+                className="text-pc-fg-muted"
                 title={t('agent.risk_profile_title')}
               >
                 {t('agent.no_risk_profile')}
               </span>
             )}
-            <span className="text-pc-text-faint">·</span>
+            <span className="text-pc-fg-faint">·</span>
             <EntityLink
               kind="memory-backend"
               id=""
-              className="inline-flex items-center gap-1 hover:text-pc-text hover:underline"
+              className="inline-flex items-center gap-1 hover:text-pc-fg hover:underline"
               title={memoryBackendTitle}
             >
               <Database className="size-3 flex-shrink-0" />
@@ -262,11 +262,11 @@ export default function AgentDrawer({
             </EntityLink>
             {agent.runtimeProfile && (
               <>
-                <span className="text-pc-text-faint">·</span>
+                <span className="text-pc-fg-faint">·</span>
                 <EntityLink
                   kind="runtime-profile"
                   id={agent.runtimeProfile}
-                  className="inline-flex items-center gap-1 hover:text-pc-text hover:underline"
+                  className="inline-flex items-center gap-1 hover:text-pc-fg hover:underline"
                   title={t('agent.runtime_profile_title')}
                 >
                   <Zap className="size-3 flex-shrink-0" />
@@ -358,13 +358,13 @@ export default function AgentDrawer({
 
           <div className="grid grid-cols-3 gap-2 pt-4 border-t border-pc-border">
             <div className="min-w-0">
-              <div className="flex items-center gap-1 text-[11px] text-pc-text-faint">
+              <div className="flex items-center gap-1 text-[11px] text-pc-fg-faint">
                 <MessageSquare className="size-3 flex-shrink-0" />
                 {t('agent.stat.sessions')}
               </div>
-              <div className="mt-0.5 text-sm text-pc-text">
+              <div className="mt-0.5 text-sm text-pc-fg">
                 {agent.sessionCount === 0 ? (
-                  <span className="text-pc-text-muted">{t('agent.stat.none')}</span>
+                  <span className="text-pc-fg-muted">{t('agent.stat.none')}</span>
                 ) : (
                   <Link
                     to={`/?tab=sessions&agent=${encodeURIComponent(agent.alias)}`}
@@ -375,19 +375,19 @@ export default function AgentDrawer({
                   </Link>
                 )}
               </div>
-              <div className="text-[11px] text-pc-text-muted truncate">
+              <div className="text-[11px] text-pc-fg-muted truncate">
                 {formatRelative(agent.lastActivity)}
               </div>
             </div>
 
             <div className="min-w-0">
-              <div className="flex items-center gap-1 text-[11px] text-pc-text-faint">
+              <div className="flex items-center gap-1 text-[11px] text-pc-fg-faint">
                 <Brain className="size-3 flex-shrink-0" />
                 {t('agent.stat.memories')}
               </div>
-              <div className="mt-0.5 text-sm text-pc-text">
+              <div className="mt-0.5 text-sm text-pc-fg">
                 {agent.memoryCount === 0 ? (
-                  <span className="text-pc-text-muted">{t('agent.stat.none')}</span>
+                  <span className="text-pc-fg-muted">{t('agent.stat.none')}</span>
                 ) : (
                   <Link
                     to={`/?tab=memories&agent=${encodeURIComponent(agent.alias)}`}
@@ -408,11 +408,11 @@ export default function AgentDrawer({
                   : t('agent.cost_tracked_title')
               }
             >
-              <div className="flex items-center gap-1 text-[11px] text-pc-text-faint">
+              <div className="flex items-center gap-1 text-[11px] text-pc-fg-faint">
                 <DollarSign className="size-3 flex-shrink-0" />
                 {t('agent.stat.this_month')}
               </div>
-              <div className="mt-0.5 text-sm text-pc-text">
+              <div className="mt-0.5 text-sm text-pc-fg">
                 {formatUsd(agent.monthCostUsd)}
               </div>
             </div>
@@ -431,7 +431,7 @@ export default function AgentDrawer({
           </Link>
           <Link
             to={`/config/agents/${encodeURIComponent(agent.alias)}`}
-            className={`${ACTION_BASE} bg-transparent border-pc-border text-pc-text-secondary hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong`}
+            className={`${ACTION_BASE} bg-transparent border-pc-border text-pc-fg-secondary hover:bg-[var(--pc-hover)] hover:text-pc-fg hover:border-pc-border-strong`}
           >
             <Pencil className="size-4" />
             {t('agent.edit')}

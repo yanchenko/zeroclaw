@@ -193,7 +193,7 @@ function RailNavItem({
             'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]',
             isActive
               ? 'bg-pc-accent/10 text-pc-accent'
-              : 'text-pc-text-muted hover:text-pc-text-secondary hover:bg-[var(--pc-hover)]',
+              : 'text-pc-fg-muted hover:text-pc-fg-secondary hover:bg-[var(--pc-hover)]',
           ].join(' ')
         }
       >
@@ -210,7 +210,7 @@ function RailNavItem({
               className={`h-[22px] w-[22px] shrink-0 transition-colors ${
                 isActive
                   ? 'text-pc-accent'
-                  : 'group-hover:text-pc-text-secondary'
+                  : 'group-hover:text-pc-fg-secondary'
               }`}
             />
           </>
@@ -264,8 +264,8 @@ function DrawerNavItem({
           'group relative flex items-center justify-start gap-3 px-3 py-2',
           'rounded-md text-sm font-medium transition-colors duration-150',
           isActive
-            ? 'bg-pc-accent/10 text-pc-text'
-            : 'text-pc-text-muted hover:text-pc-text-secondary hover:bg-[var(--pc-hover)]',
+            ? 'bg-pc-accent/10 text-pc-fg'
+            : 'text-pc-fg-muted hover:text-pc-fg-secondary hover:bg-[var(--pc-hover)]',
         ].join(' ')
       }
     >
@@ -279,7 +279,7 @@ function DrawerNavItem({
           )}
           <Icon
             className={`h-[22px] w-[22px] shrink-0 transition-colors ${
-              isActive ? 'text-pc-accent' : 'group-hover:text-pc-text-secondary'
+              isActive ? 'text-pc-accent' : 'group-hover:text-pc-fg-secondary'
             }`}
           />
           <span className="whitespace-nowrap">{text}</span>
@@ -304,7 +304,7 @@ function DrawerGroup({ group, index, activePath, onClick }: {
     <div role="group" aria-labelledby={headingId} className="space-y-0.5">
       <h2
         id={headingId}
-        className="px-3 pt-3 pb-1 text-[10px] font-semibold uppercase tracking-wider select-none text-pc-text-faint"
+        className="px-3 pt-3 pb-1 text-[10px] font-semibold uppercase tracking-wider select-none text-pc-fg-faint"
       >
         {heading}
       </h2>
@@ -489,7 +489,7 @@ function DrawerLogo() {
         />
       </div>
       <span
-        className="text-sm font-semibold tracking-wide whitespace-nowrap text-pc-text"
+        className="text-sm font-semibold tracking-wide whitespace-nowrap text-pc-fg"
       >
         {t('sidebar.brand')}
       </span>

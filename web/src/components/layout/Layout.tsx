@@ -67,7 +67,7 @@ export default function Layout() {
   }, [pathname]);
 
   return (
-    <div className="h-[100dvh] overflow-hidden bg-pc-base text-pc-text">
+    <div className="h-[100dvh] overflow-hidden bg-pc-base text-pc-fg">
       {/* Fixed slim icon rail (desktop) + drawer (mobile). */}
       <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
 

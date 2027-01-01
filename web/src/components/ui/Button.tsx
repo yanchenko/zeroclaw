@@ -31,8 +31,8 @@ const variants: Record<ButtonVariant, string> = {
   // Transparent until hovered — the calm default for secondary actions.
   // `--pc-hover` has no @theme utility, so the hover bg uses an arbitrary value.
   ghost:
-    'bg-transparent border-pc-border text-pc-text-secondary ' +
-    'hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong',
+    'bg-transparent border-pc-border text-pc-fg-secondary ' +
+    'hover:bg-[var(--pc-hover)] hover:text-pc-fg hover:border-pc-border-strong',
   // Tinted destructive action.
   danger:
     'bg-status-error/10 border-status-error/25 text-status-error ' +

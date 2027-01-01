@@ -43,7 +43,7 @@ export default function SopStepList({
               </span>
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
-                  <span className="font-medium text-pc-text">{node.title}</span>
+                  <span className="font-medium text-pc-fg">{node.title}</span>
                   {state ? (
                     <Badge tone={runStateBadge(state)}>
                       {t(`sops.run_state.${state}`)}
@@ -51,7 +51,7 @@ export default function SopStepList({
                   ) : null}
                 </div>
                 {showPins ? (
-                  <div className="mt-0.5 text-xs text-pc-text-muted">
+                  <div className="mt-0.5 text-xs text-pc-fg-muted">
                     {t('sops.inputs')}:{' '}
                     {node.inputs.length === 0
                       ? '-'
@@ -65,7 +65,7 @@ export default function SopStepList({
                 ) : null}
                 {calls ? (
                   <div className="mt-2">
-                    <div className="mb-1 text-xs font-medium text-pc-text">
+                    <div className="mb-1 text-xs font-medium text-pc-fg">
                       {t('sops.captured_calls')}
                     </div>
                     <CapturedCallList calls={calls} />

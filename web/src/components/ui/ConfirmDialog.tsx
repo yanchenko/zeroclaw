@@ -108,11 +108,11 @@ export function ConfirmDialog({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-6 pt-5 pb-4 flex flex-col gap-2">
-          <h2 id={titleId} className="text-sm font-semibold text-pc-text">
+          <h2 id={titleId} className="text-sm font-semibold text-pc-fg">
             {title}
           </h2>
           {message != null && (
-            <div id={descId} className="text-xs leading-relaxed text-pc-text-muted">
+            <div id={descId} className="text-xs leading-relaxed text-pc-fg-muted">
               {message}
             </div>
           )}

@@ -22,7 +22,7 @@ function severityTone(severity: number): string {
   if (severity >= 17) return 'bg-status-error';
   if (severity >= 13) return 'bg-status-warning';
   if (severity >= 9) return 'bg-status-info';
-  return 'bg-pc-text-faint';
+  return 'bg-pc-fg-faint';
 }
 
 function formatTime(timestamp: string): string {
@@ -42,8 +42,8 @@ const kindTone: Record<RunLogKind, string> = {
   model: 'border-pc-accent/40 bg-pc-accent/10 text-pc-accent',
   tool: 'border-status-info/40 bg-status-info/10 text-status-info',
   step: 'border-status-success/40 bg-status-success/10 text-status-success',
-  run: 'border-pc-border bg-pc-surface text-pc-text-secondary',
-  event: 'border-pc-border bg-pc-input text-pc-text-muted',
+  run: 'border-pc-border bg-pc-surface text-pc-fg-secondary',
+  event: 'border-pc-border bg-pc-input text-pc-fg-muted',
 };
 
 function KindIcon({ kind }: { kind: RunLogKind }) {
@@ -65,7 +65,7 @@ function EventRow({ event }: { event: LogEvent }) {
 
   return (
     <li className="relative grid grid-cols-[5rem_minmax(0,1fr)] gap-3 pb-4 last:pb-0">
-      <div className="font-mono text-[11px] tabular-nums text-pc-text-faint">
+      <div className="font-mono text-[11px] tabular-nums text-pc-fg-faint">
         {formatTime(event['@timestamp'])}
       </div>
       <span
@@ -100,25 +100,25 @@ function EventRow({ event }: { event: LogEvent }) {
               <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] ${kindTone[presentation.kind]}`}>
                 {presentation.eyebrow}
               </span>
-              <span className="font-mono text-[10px] uppercase tracking-wide text-pc-text-faint">
+              <span className="font-mono text-[10px] uppercase tracking-wide text-pc-fg-faint">
                 {event.severity_text} · {event.event.category}.{event.event.action}
               </span>
             </span>
-            <span className="mt-1 block break-words text-sm font-medium leading-5 text-pc-text">
+            <span className="mt-1 block break-words text-sm font-medium leading-5 text-pc-fg">
               {presentation.title || t('run_detail.logs_no_message')}
             </span>
             {presentation.meta.length > 0 ? (
-              <span className="mt-1 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-pc-text-muted">
+              <span className="mt-1 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-pc-fg-muted">
                 {presentation.meta.map((item) => (
                   <span key={`${item.label}:${item.value}`}>
-                    <span className="text-pc-text-faint">{item.label}</span>{' '}
-                    <span className="text-pc-text-secondary">{item.value}</span>
+                    <span className="text-pc-fg-faint">{item.label}</span>{' '}
+                    <span className="text-pc-fg-secondary">{item.value}</span>
                   </span>
                 ))}
               </span>
             ) : null}
             {presentation.output ? (
-              <span className="mt-2 block max-w-3xl truncate rounded border-l-2 border-pc-accent/50 bg-pc-input px-2 py-1 font-mono text-[11px] text-pc-text-secondary">
+              <span className="mt-2 block max-w-3xl truncate rounded border-l-2 border-pc-accent/50 bg-pc-input px-2 py-1 font-mono text-[11px] text-pc-fg-secondary">
                 {presentation.output}
               </span>
             ) : null}
@@ -126,8 +126,8 @@ function EventRow({ event }: { event: LogEvent }) {
           <span
             className={`mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded border transition-colors ${
               hasDetails
-                ? 'border-pc-border bg-pc-surface text-pc-text-muted group-hover:border-pc-accent group-hover:text-pc-accent'
-                : 'border-transparent text-pc-text-faint'
+                ? 'border-pc-border bg-pc-surface text-pc-fg-muted group-hover:border-pc-accent group-hover:text-pc-accent'
+                : 'border-transparent text-pc-fg-faint'
             }`}
             aria-hidden
           >
@@ -137,7 +137,7 @@ function EventRow({ event }: { event: LogEvent }) {
           </span>
         </button>
         {expanded ? (
-          <pre className="mt-2 max-h-72 overflow-auto rounded border border-pc-border bg-pc-input p-3 text-[11px] leading-5 text-pc-text-secondary">
+          <pre className="mt-2 max-h-72 overflow-auto rounded border border-pc-border bg-pc-input p-3 text-[11px] leading-5 text-pc-fg-secondary">
             {JSON.stringify(
               {
                 trace_id: event.trace_id ?? undefined,
@@ -242,18 +242,18 @@ export default function RunLogsPanel({ runId, active }: RunLogsPanelProps) {
     <Card className="overflow-hidden p-0">
       <div className="flex flex-wrap items-center gap-3 border-b border-pc-border px-4 py-3">
         <div>
-          <h2 className="text-sm font-semibold text-pc-text">{t('run_detail.logs_title')}</h2>
-          <p className="mt-0.5 text-xs text-pc-text-muted">{t('run_detail.logs_subtitle')}</p>
+          <h2 className="text-sm font-semibold text-pc-fg">{t('run_detail.logs_title')}</h2>
+          <p className="mt-0.5 text-xs text-pc-fg-muted">{t('run_detail.logs_subtitle')}</p>
         </div>
         <div className="ml-auto flex items-center gap-3">
-          <span className="font-mono text-xs tabular-nums text-pc-text-muted">
+          <span className="font-mono text-xs tabular-nums text-pc-fg-muted">
             {events.length} {t('logs.events')}
           </span>
           <button
             type="button"
             onClick={() => void loadLatest(true)}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded border border-pc-border px-2 py-1 text-xs text-pc-text-secondary hover:bg-pc-elevated disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 rounded border border-pc-border px-2 py-1 text-xs text-pc-fg-secondary hover:bg-pc-elevated disabled:opacity-40"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden />
             {t('run_detail.logs_refresh')}
@@ -263,15 +263,15 @@ export default function RunLogsPanel({ runId, active }: RunLogsPanelProps) {
 
       {error ? <div className="border-b border-pc-border px-4 py-3 text-sm text-status-error">{error}</div> : null}
       {!persistenceEnabled ? (
-        <div className="px-4 py-8 text-center text-sm text-pc-text-muted">
+        <div className="px-4 py-8 text-center text-sm text-pc-fg-muted">
           {t('run_detail.logs_disabled')}
         </div>
       ) : loading && events.length === 0 ? (
-        <div className="px-4 py-8 text-center text-sm text-pc-text-muted">
+        <div className="px-4 py-8 text-center text-sm text-pc-fg-muted">
           {t('run_detail.logs_loading')}
         </div>
       ) : chronological.length === 0 ? (
-        <div className="px-4 py-8 text-center text-sm text-pc-text-muted">
+        <div className="px-4 py-8 text-center text-sm text-pc-fg-muted">
           {t('run_detail.logs_empty')}
         </div>
       ) : (

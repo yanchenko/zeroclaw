@@ -69,7 +69,7 @@ export default function ReloadBanner() {
     return (
       <div className="px-4 py-3 border-b border-status-info/20 bg-status-info/[0.06] flex items-start gap-3">
         <AlertTriangle className="size-4 flex-shrink-0 mt-0.5 text-status-info" />
-        <p className="text-sm font-medium text-pc-text">
+        <p className="text-sm font-medium text-pc-fg">
           {t('reload_banner.quickstart_saved')}
         </p>
       </div>
@@ -90,7 +90,7 @@ export default function ReloadBanner() {
     <div className="px-4 py-3 border-b border-status-warning/25 bg-status-warning/[0.06] flex items-center gap-3">
       <AlertTriangle className="size-4 flex-shrink-0 mt-0.5 text-status-warning" />
       <div className="flex-1 min-w-0">
-        <p className="text-sm font-medium text-pc-text">
+        <p className="text-sm font-medium text-pc-fg">
           {pendingReload && driftedCount > 0
             ? t('reload_banner.pending_and_drift')
             : pendingReload
@@ -98,12 +98,12 @@ export default function ReloadBanner() {
               : `${driftedCount} ${driftedCount === 1 ? t('reload_banner.path_singular') : t('reload_banner.path_plural')} ${t('reload_banner.differ_suffix')}`}
         </p>
         {driftedCount > 0 && (
-          <ul className="text-xs mt-1 flex flex-col gap-0.5 text-pc-text-muted">
+          <ul className="text-xs mt-1 flex flex-col gap-0.5 text-pc-fg-muted">
             {drifted.slice(0, 4).map((d) => (
               <li key={d.path} className="font-mono break-all">
                 {d.path}
                 {d.secret && (
-                  <span className="text-pc-text-faint">
+                  <span className="text-pc-fg-faint">
                     {' '}
                     {t('reload_banner.secret_label')}
                   </span>
@@ -111,7 +111,7 @@ export default function ReloadBanner() {
               </li>
             ))}
             {driftedCount > 4 && (
-              <li className="text-pc-text-faint">
+              <li className="text-pc-fg-faint">
                 {t('reload_banner.and_more_prefix')}
                 {driftedCount - 4}
                 {t('reload_banner.and_more_suffix')}
@@ -120,7 +120,7 @@ export default function ReloadBanner() {
           </ul>
         )}
         {!reloadAvailable && (
-          <p className="text-xs mt-1 text-pc-text-muted">
+          <p className="text-xs mt-1 text-pc-fg-muted">
             {t('reload_banner.remote_note_prefix')}{' '}
             <code className="font-mono">zeroclaw reload</code>
             {t('reload_banner.remote_note_suffix')}
@@ -135,7 +135,7 @@ export default function ReloadBanner() {
         onClick={() => setDismissedSig(sig)}
         aria-label={t('reload_banner.dismiss')}
         title={t('reload_banner.dismiss')}
-        className="flex-shrink-0 p-1 rounded-sm text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+        className="flex-shrink-0 p-1 rounded-sm text-pc-fg-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
       >
         <X className="size-4" />
       </button>

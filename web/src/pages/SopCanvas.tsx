@@ -255,11 +255,11 @@ function CanvasLegend({ legend }: { legend: GraphLegend | null }) {
       {open ? (
         <div className="rounded-lg border border-pc-border bg-pc-surface p-2 text-xs shadow-lg">
           <div className="mb-1 flex items-center justify-between gap-4">
-            <span className="font-medium text-pc-text">{t('sops.legend_title')}</span>
+            <span className="font-medium text-pc-fg">{t('sops.legend_title')}</span>
             <button
               type="button"
               onClick={() => setOpen(false)}
-              className="text-pc-text-muted hover:text-pc-text"
+              className="text-pc-fg-muted hover:text-pc-fg"
               aria-label={t('sops.cancel')}
             >
               ×
@@ -279,16 +279,16 @@ function CanvasLegend({ legend }: { legend: GraphLegend | null }) {
                     strokeDasharray={LEGEND_WIRE_DASH[row.key as FlowRole]}
                   />
                 </svg>
-                <span className="text-pc-text-secondary">{row.description}</span>
+                <span className="text-pc-fg-secondary">{row.description}</span>
               </div>
             ))}
             <div className="flex items-center gap-2" title={dataDesc}>
               <svg width="28" height="10" aria-hidden>
                 <line x1="0" y1="5" x2="28" y2="5" stroke={WIRE_STROKE.data} strokeWidth="2" strokeDasharray="2 3" />
               </svg>
-              <span className="text-pc-text-secondary">{dataDesc}</span>
+              <span className="text-pc-fg-secondary">{dataDesc}</span>
             </div>
-            <div className="mt-1 border-t border-pc-border pt-1 text-pc-text-muted">
+            <div className="mt-1 border-t border-pc-border pt-1 text-pc-fg-muted">
               {t('sops.legend_handles_hint')}
             </div>
           </div>
@@ -297,7 +297,7 @@ function CanvasLegend({ legend }: { legend: GraphLegend | null }) {
         <button
           type="button"
           onClick={() => setOpen(true)}
-          className="rounded border border-pc-border bg-pc-surface px-2 py-1 text-xs text-pc-text-muted hover:text-pc-text"
+          className="rounded border border-pc-border bg-pc-surface px-2 py-1 text-xs text-pc-fg-muted hover:text-pc-fg"
         >
           {t('sops.legend_title')}
         </button>
@@ -320,7 +320,7 @@ function MenuItem({
       type="button"
       onClick={onClick}
       className={`block w-full px-3 py-1.5 text-left hover:bg-pc-elevated ${
-        tone === 'danger' ? 'text-status-error' : 'text-pc-text'
+        tone === 'danger' ? 'text-status-error' : 'text-pc-fg'
       }`}
     >
       {label}
@@ -574,7 +574,7 @@ export default function SopCanvas({
               onClick={onUndo}
               disabled={!canUndo}
               title={t('sops.undo_hint')}
-              className="inline-flex items-center gap-1 rounded border border-pc-border bg-pc-surface px-2 py-1 text-xs text-pc-text-muted hover:text-pc-text disabled:cursor-not-allowed disabled:opacity-40"
+              className="inline-flex items-center gap-1 rounded border border-pc-border bg-pc-surface px-2 py-1 text-xs text-pc-fg-muted hover:text-pc-fg disabled:cursor-not-allowed disabled:opacity-40"
             >
               <Undo2 className="size-3.5" aria-hidden /> {t('sops.undo')}
             </button>
@@ -590,13 +590,13 @@ export default function SopCanvas({
       )}
       <CanvasLegend legend={legend} />
       {linkFrom !== null || dataLink !== null ? (
-        <div className="absolute left-2 top-2 z-10 rounded bg-pc-elevated px-2 py-1 text-xs text-pc-text">
+        <div className="absolute left-2 top-2 z-10 rounded bg-pc-elevated px-2 py-1 text-xs text-pc-fg">
           {t('sops.linking')}: {dataLink !== null ? dataWireTitle : roleLabel(linkKind)}.{' '}
           {t('sops.link_hint')}
           <button
             type="button"
             onClick={cancelLink}
-            className="ml-2 text-pc-text-muted underline"
+            className="ml-2 text-pc-fg-muted underline"
           >
             {t('sops.cancel')}
           </button>
@@ -1244,7 +1244,7 @@ export default function SopCanvas({
           width={NODE_W - 12}
           height={nodeHeight(node, ruleCount, expandedRows) - toolsBarTop(node, ruleCount) - 4}
         >
-          <div className="text-[10px] leading-tight text-pc-text-muted">
+          <div className="text-[10px] leading-tight text-pc-fg-muted">
             <button
               type="button"
               onPointerDown={(e) => e.stopPropagation()}
@@ -1257,10 +1257,10 @@ export default function SopCanvas({
                   return next;
                 });
               }}
-              className="flex w-full items-center gap-1 truncate text-left hover:text-pc-text"
+              className="flex w-full items-center gap-1 truncate text-left hover:text-pc-fg"
               title={t('sops.tools_accordion_hint')}
             >
-              <span className="text-pc-text-muted">{expanded ? '▾' : '▸'}</span>
+              <span className="text-pc-fg-muted">{expanded ? '▾' : '▸'}</span>
               {toolRows === 0 ? (
                 <span>{t('sops.no_tools')}</span>
               ) : (
@@ -1274,8 +1274,8 @@ export default function SopCanvas({
                 {allowedTools.map((name) => (
                   <li key={`allow-${name}`} className="flex items-center gap-1 truncate">
                     <span className="text-pc-accent-light">•</span>
-                    <span className="text-pc-text-secondary">{name}</span>
-                    <span className="text-pc-text-muted">— {t('sops.tool_allowed')}</span>
+                    <span className="text-pc-fg-secondary">{name}</span>
+                    <span className="text-pc-fg-muted">— {t('sops.tool_allowed')}</span>
                   </li>
                 ))}
                 {plannedCalls.map((call, ci) => {
@@ -1284,14 +1284,14 @@ export default function SopCanvas({
                     <li key={`call-${ci}`}>
                       <div className="flex items-center gap-1 truncate">
                         <span className="text-pc-accent">⚙</span>
-                        <span className="text-pc-text-secondary">{call.tool}</span>
+                        <span className="text-pc-fg-secondary">{call.tool}</span>
                       </div>
                       {argRows.length > 0 ? (
                         <ul className="ml-3 space-y-0.5">
                           {argRows.map(([k, v], ai) => (
                             <li key={`arg-${ci}-${ai}`} className="flex items-center gap-1 truncate">
-                              {k ? <span className="text-pc-text-muted">{k}:</span> : null}
-                              <span className="truncate text-pc-text-secondary">{v}</span>
+                              {k ? <span className="text-pc-fg-muted">{k}:</span> : null}
+                              <span className="truncate text-pc-fg-secondary">{v}</span>
                             </li>
                           ))}
                         </ul>

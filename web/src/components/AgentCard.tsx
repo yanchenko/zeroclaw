@@ -36,12 +36,12 @@ function RowFact({
 }) {
   return (
     <span
-      className="flex items-center gap-1 text-xs text-pc-text-secondary tabular-nums"
+      className="flex items-center gap-1 text-xs text-pc-fg-secondary tabular-nums"
       title={title}
     >
-      <Icon className="size-3.5 flex-shrink-0 text-pc-text-faint" />
-      <span className="font-medium text-pc-text">{value}</span>
-      <span className="hidden lg:inline text-pc-text-muted">{label}</span>
+      <Icon className="size-3.5 flex-shrink-0 text-pc-fg-faint" />
+      <span className="font-medium text-pc-fg">{value}</span>
+      <span className="hidden lg:inline text-pc-fg-muted">{label}</span>
     </span>
   );
 }
@@ -84,7 +84,7 @@ export default function AgentCard({ agent, onSelect, selected = false }: AgentCa
       </div>
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="text-sm font-semibold truncate text-pc-text">
+          <span className="text-sm font-semibold truncate text-pc-fg">
             {agent.alias}
           </span>
           <Badge tone={agent.enabled ? 'ok' : 'neutral'} className="flex-shrink-0">
@@ -92,7 +92,7 @@ export default function AgentCard({ agent, onSelect, selected = false }: AgentCa
             {agent.enabled ? t('agent.enabled') : t('agent.disabled')}
           </Badge>
         </div>
-        <span className="block text-xs truncate font-mono text-pc-text-muted">
+        <span className="block text-xs truncate font-mono text-pc-fg-muted">
           {agent.modelProvider || t('agent.no_model_provider')}
         </span>
       </div>
@@ -150,7 +150,7 @@ export default function AgentCard({ agent, onSelect, selected = false }: AgentCa
         <span className="hidden sm:inline">{t('agent.open_chat')}</span>
       </span>
 
-      <ChevronRight className="size-4 flex-shrink-0 text-pc-text-faint transition-colors group-hover:text-pc-text-muted" />
+      <ChevronRight className="size-4 flex-shrink-0 text-pc-fg-faint transition-colors group-hover:text-pc-fg-muted" />
     </button>
   );
 }

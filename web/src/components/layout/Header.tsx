@@ -99,7 +99,7 @@ export default function Header({ onMenuToggle, onOpenPalette }: HeaderProps) {
           {/* Page title — the primary on-screen label for the current section
               now that the rail is icon-only. Truncates (rather than pushing the
               action cluster) so the right-side icons never get squeezed. */}
-          <h1 className="h-9 leading-9 text-base sm:text-lg font-semibold tracking-tight truncate min-w-0 text-pc-text">{pageTitle}</h1>
+          <h1 className="h-9 leading-9 text-base sm:text-lg font-semibold tracking-tight truncate min-w-0 text-pc-fg">{pageTitle}</h1>
         </div>
 
         {/* Right-side controls. shrink-0 so the title yields first and these
@@ -112,12 +112,12 @@ export default function Header({ onMenuToggle, onOpenPalette }: HeaderProps) {
           <button
             type="button"
             onClick={onOpenPalette}
-            className="hidden sm:flex h-9 items-center gap-2 rounded-md border border-pc-border bg-pc-input pl-2.5 pr-2 text-sm text-pc-text-muted transition-colors hover:border-pc-border-strong hover:text-pc-text-secondary hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface"
+            className="hidden sm:flex h-9 items-center gap-2 rounded-md border border-pc-border bg-pc-input pl-2.5 pr-2 text-sm text-pc-fg-muted transition-colors hover:border-pc-border-strong hover:text-pc-fg-secondary hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-surface"
             aria-label={t('nav.cmdk.placeholder')}
           >
             <Search className="size-[20px] shrink-0" aria-hidden="true" />
             <span className="hidden md:inline w-32 text-left">{t('nav.cmdk.placeholder')}</span>
-            <kbd className="ml-1 flex items-center gap-0.5 rounded-sm border border-pc-border bg-pc-elevated px-1.5 py-0.5 text-[11px] font-mono text-pc-text-faint">
+            <kbd className="ml-1 flex items-center gap-0.5 rounded-sm border border-pc-border bg-pc-elevated px-1.5 py-0.5 text-[11px] font-mono text-pc-fg-faint">
               <span className="text-[13px] leading-none">⌘</span>K
             </kbd>
           </button>

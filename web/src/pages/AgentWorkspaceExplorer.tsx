@@ -116,10 +116,10 @@ function PromptDialog({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-6 pt-5 pb-4 flex flex-col gap-3">
-          <h2 id={titleId} className="text-sm font-semibold text-pc-text">
+          <h2 id={titleId} className="text-sm font-semibold text-pc-fg">
             {title}
           </h2>
-          {message && <p className="text-xs text-pc-text-muted">{message}</p>}
+          {message && <p className="text-xs text-pc-fg-muted">{message}</p>}
           <input
             ref={inputRef}
             type="text"
@@ -299,10 +299,10 @@ export default function AgentWorkspaceExplorer() {
             {t('workspace.back_to_chat_prefix')} ({alias})
           </Button>
         </Link>
-        <h1 className="text-lg font-semibold text-pc-text">
+        <h1 className="text-lg font-semibold text-pc-fg">
           {t('workspace.title')}
         </h1>
-        <code className="text-xs font-mono truncate text-pc-text-muted">
+        <code className="text-xs font-mono truncate text-pc-fg-muted">
           agents/{alias}/workspace/{cwd}
         </code>
         <div className="ml-auto inline-flex items-center gap-2">
@@ -342,7 +342,7 @@ export default function AgentWorkspaceExplorer() {
                 <button
                   type="button"
                   onClick={() => setCwd(parent)}
-                  className="w-full flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-text-secondary hover:bg-[var(--pc-hover)] transition-colors"
+                  className="w-full flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-fg-secondary hover:bg-[var(--pc-hover)] transition-colors"
                 >
                   <ArrowUp className="size-3.5 flex-shrink-0" />
                   {t('workspace.up_one_level')}
@@ -354,7 +354,7 @@ export default function AgentWorkspaceExplorer() {
                 <div className="size-5 loading-ring" />
               </li>
             ) : entries.length === 0 ? (
-              <li className="p-3 text-xs italic text-pc-text-faint">
+              <li className="p-3 text-xs italic text-pc-fg-faint">
                 {t('workspace.empty')}
               </li>
             ) : (
@@ -373,23 +373,23 @@ export default function AgentWorkspaceExplorer() {
                             void openFile(entry.name);
                           }
                         }}
-                        className="flex-1 flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-text min-w-0"
+                        className="flex-1 flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-fg min-w-0"
                       >
                         {entry.kind === 'dir' ? (
                           <FolderOpen className="size-3.5 flex-shrink-0 text-pc-accent" />
                         ) : (
-                          <FileText className="size-3.5 flex-shrink-0 text-pc-text-muted" />
+                          <FileText className="size-3.5 flex-shrink-0 text-pc-fg-muted" />
                         )}
                         <span className="flex-1 min-w-0 truncate">{entry.name}</span>
                         {entry.kind === 'file' && typeof entry.size === 'number' && (
-                          <span className="text-xs flex-shrink-0 text-pc-text-faint">
+                          <span className="text-xs flex-shrink-0 text-pc-fg-faint">
                             {formatBytes(entry.size)}
                           </span>
                         )}
                       </button>
                       {entry.protected ? (
                         <span
-                          className="px-2 flex items-center text-pc-text-faint"
+                          className="px-2 flex items-center text-pc-fg-faint"
                           title={t('workspace.protected_title')}
                         >
                           <Lock className="size-3.5" />
@@ -401,7 +401,7 @@ export default function AgentWorkspaceExplorer() {
                             onClick={() => setRenaming(entry.name)}
                             disabled={busy === full}
                             title={t('workspace.rename_move_title')}
-                            className="px-2 text-pc-text-muted hover:text-pc-text transition-colors disabled:opacity-30"
+                            className="px-2 text-pc-fg-muted hover:text-pc-fg transition-colors disabled:opacity-30"
                           >
                             <Edit2 className="size-3.5" />
                           </button>
@@ -410,7 +410,7 @@ export default function AgentWorkspaceExplorer() {
                             onClick={() => setPendingDelete({ name: entry.name, kind: entry.kind })}
                             disabled={busy === full}
                             title={t('common.delete')}
-                            className="px-2 text-pc-text-muted hover:text-status-error transition-colors disabled:opacity-30"
+                            className="px-2 text-pc-fg-muted hover:text-status-error transition-colors disabled:opacity-30"
                           >
                             <Trash2 className="size-3.5" />
                           </button>
@@ -431,13 +431,13 @@ export default function AgentWorkspaceExplorer() {
         >
           {selected ? (
             <>
-              <div className="flex items-center gap-2 px-4 py-2 border-b border-pc-border text-xs text-pc-text-secondary bg-pc-elevated">
+              <div className="flex items-center gap-2 px-4 py-2 border-b border-pc-border text-xs text-pc-fg-secondary bg-pc-elevated">
                 <FileText className="size-3.5 flex-shrink-0" />
-                <code className="flex-1 min-w-0 truncate font-mono text-pc-text">
+                <code className="flex-1 min-w-0 truncate font-mono text-pc-fg">
                   {selected}
                 </code>
                 {viewer && (
-                  <span className="text-pc-text-faint">
+                  <span className="text-pc-fg-faint">
                     {formatBytes(viewer.size)} · {viewer.encoding}
                   </span>
                 )}
@@ -451,11 +451,11 @@ export default function AgentWorkspaceExplorer() {
                   </p>
                 ) : viewer ? (
                   viewer.is_text ? (
-                    <pre className="text-xs font-mono whitespace-pre-wrap break-words text-pc-text">
+                    <pre className="text-xs font-mono whitespace-pre-wrap break-words text-pc-fg">
                       {viewer.content}
                     </pre>
                   ) : (
-                    <p className="text-sm text-pc-text-muted">
+                    <p className="text-sm text-pc-fg-muted">
                       {t('workspace.binary_file_prefix')} ({formatBytes(viewer.size)}).{' '}
                       {t('workspace.binary_file_suffix')}
                     </p>
@@ -464,7 +464,7 @@ export default function AgentWorkspaceExplorer() {
               </div>
             </>
           ) : (
-            <div className="flex-1 flex items-center justify-center text-sm text-pc-text-faint">
+            <div className="flex-1 flex items-center justify-center text-sm text-pc-fg-faint">
               {t('workspace.select_file_hint')}
             </div>
           )}
@@ -486,7 +486,7 @@ export default function AgentWorkspaceExplorer() {
               {pendingDelete.kind === 'dir'
                 ? t('workspace.kind_directory')
                 : t('workspace.kind_file')}{' '}
-              <span className="font-mono text-pc-text-secondary">
+              <span className="font-mono text-pc-fg-secondary">
                 {cwd ? `${cwd}/${pendingDelete.name}` : pendingDelete.name}
               </span>{' '}
               {t('workspace.delete_message_from')} {alias}

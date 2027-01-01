@@ -121,10 +121,10 @@ export function Select({
         onKeyDown={onKeyDown}
         className="input-electric flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-sm"
       >
-        <span className={selected ? "truncate" : "truncate text-pc-text-faint"}>
+        <span className={selected ? "truncate" : "truncate text-pc-fg-faint"}>
           {selected ? selected.label : (placeholder ?? "")}
         </span>
-        <ChevronsUpDown className="size-4 shrink-0 text-pc-text-muted" />
+        <ChevronsUpDown className="size-4 shrink-0 text-pc-fg-muted" />
       </button>
       {open && (
         <ul
@@ -148,8 +148,8 @@ export function Select({
                   className={[
                     "flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-sm transition-colors",
                     act
-                      ? "bg-pc-accent/10 text-pc-text"
-                      : "text-pc-text-secondary hover:bg-pc-elevated/60",
+                      ? "bg-pc-accent/10 text-pc-fg"
+                      : "text-pc-fg-secondary hover:bg-pc-elevated/60",
                   ].join(" ")}
                 >
                   <Check

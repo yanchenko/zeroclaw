@@ -133,10 +133,10 @@ export default function BindChannelForm({
   return (
     <Card className="max-w-2xl space-y-4 p-4">
       <div className="space-y-1">
-        <h3 className="text-sm font-semibold text-pc-text">
+        <h3 className="text-sm font-semibold text-pc-fg">
           Authorize a user (no /bind message)
         </h3>
-        <p className="text-xs text-pc-text-muted">
+        <p className="text-xs text-pc-fg-muted">
           Add someone&rsquo;s id to a Telegram, WeChat, or LINE channel&rsquo;s
           allowlist. They can message the bot immediately — no pairing code, no
           /bind.
@@ -144,14 +144,14 @@ export default function BindChannelForm({
       </div>
 
       {!prescoped && channels.length === 0 ? (
-        <p className="text-xs text-pc-text-faint">
+        <p className="text-xs text-pc-fg-faint">
           No Telegram, WeChat, or LINE channels are configured.
         </p>
       ) : (
         <>
           {!prescoped && (
             <label className="block space-y-1">
-              <span className="text-xs text-pc-text-muted">Channel</span>
+              <span className="text-xs text-pc-fg-muted">Channel</span>
               <Select
                 value={selected}
                 onChange={setSelected}
@@ -161,7 +161,7 @@ export default function BindChannelForm({
           )}
 
           <label className="block space-y-1">
-            <span className="text-xs text-pc-text-muted">
+            <span className="text-xs text-pc-fg-muted">
               Identity (e.g. Telegram numeric user id, or @username)
             </span>
             <input
@@ -178,11 +178,11 @@ export default function BindChannelForm({
 
           {cliCommand ? (
             <div className="space-y-1">
-              <span className="text-xs text-pc-text-muted">
+              <span className="text-xs text-pc-fg-muted">
                 Equivalent CLI command
               </span>
               <div className="flex items-center gap-2">
-                <code className="flex-1 overflow-x-auto rounded border border-pc-border bg-pc-base px-2 py-1.5 font-mono text-xs text-pc-text-muted">
+                <code className="flex-1 overflow-x-auto rounded border border-pc-border bg-pc-base px-2 py-1.5 font-mono text-xs text-pc-fg-muted">
                   {cliCommand}
                 </code>
                 <Button variant="ghost" size="sm" onClick={copyCli}>
@@ -208,7 +208,7 @@ export default function BindChannelForm({
           {status.kind === "ok" || status.kind === "err" ? (
             <p
               className={`text-xs ${
-                status.kind === "ok" ? "text-pc-text-muted" : "text-pc-text"
+                status.kind === "ok" ? "text-pc-fg-muted" : "text-pc-fg"
               }`}
             >
               {status.msg}

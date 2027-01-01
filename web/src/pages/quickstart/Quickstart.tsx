@@ -41,9 +41,9 @@ import { LabeledInput } from "./quickstart-form-controls";
 // Shared tokenized field control classes. Calm input surface with an accent
 // focus ring — replaces the legacy `input-electric` utility.
 const INPUT_CLASS =
-  "w-full h-9 px-3 rounded-md border border-pc-border bg-pc-input text-sm text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40";
+  "w-full h-9 px-3 rounded-md border border-pc-border bg-pc-input text-sm text-pc-fg placeholder:text-pc-fg-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40";
 const TEXTAREA_CLASS =
-  "w-full px-3 py-2 rounded-md border border-pc-border bg-pc-input text-sm text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40";
+  "w-full px-3 py-2 rounded-md border border-pc-border bg-pc-input text-sm text-pc-fg placeholder:text-pc-fg-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40";
 
 interface StagedProvider {
   provider_type: string;
@@ -504,8 +504,8 @@ function Stepper({ steps }: { steps: { label: string; done: boolean }[] }) {
         const state = step.done
           ? "bg-pc-accent/10 border-pc-accent/30 text-pc-accent"
           : active
-            ? "bg-pc-elevated border-pc-border-strong text-pc-text"
-            : "bg-pc-surface border-pc-border text-pc-text-muted";
+            ? "bg-pc-elevated border-pc-border-strong text-pc-fg"
+            : "bg-pc-surface border-pc-border text-pc-fg-muted";
         return (
           <li key={step.label} className="flex items-center gap-2 flex-1 min-w-0">
             <div
@@ -517,7 +517,7 @@ function Stepper({ steps }: { steps: { label: string; done: boolean }[] }) {
                     ? "bg-pc-accent/20 text-pc-accent"
                     : active
                       ? "bg-pc-accent text-[#0b1220]"
-                      : "bg-pc-elevated text-pc-text-muted"
+                      : "bg-pc-elevated text-pc-fg-muted"
                 }`}
               >
                 {step.done ? <Check className="size-3" /> : i + 1}
@@ -557,12 +557,12 @@ function Section({
           className={`flex h-7 w-7 items-center justify-center rounded-md ${
             done
               ? "bg-status-success/10 text-status-success"
-              : "bg-pc-elevated text-pc-text-muted"
+              : "bg-pc-elevated text-pc-fg-muted"
           }`}
         >
           {icon}
         </span>
-        <h2 className="font-semibold flex-1 flex items-center gap-2 text-pc-text">
+        <h2 className="font-semibold flex-1 flex items-center gap-2 text-pc-fg">
           {done && <Check className="size-4 text-status-success" />}
           {title}
         </h2>
@@ -612,8 +612,8 @@ function PresetSection({
                 onClick={() => onChange(r.value)}
                 className={`w-full flex items-center gap-3 px-4 py-3 text-left text-sm transition-colors ${
                   selected
-                    ? "bg-pc-accent/[0.08] text-pc-text"
-                    : "text-pc-text hover:bg-[var(--pc-hover)]"
+                    ? "bg-pc-accent/[0.08] text-pc-fg"
+                    : "text-pc-fg hover:bg-[var(--pc-hover)]"
                 }`}
               >
                 <div className="flex-1 min-w-0">
@@ -648,7 +648,7 @@ function StagedRow({
   return (
     <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-md bg-pc-elevated">
       <div className="min-w-0">
-        <div className="font-medium text-pc-text">{label}</div>
+        <div className="font-medium text-pc-fg">{label}</div>
         {sub && (
           <code className="block text-xs mt-0.5" style={FAINT}>
             {sub}
@@ -963,7 +963,7 @@ function ChannelsList({
               className="flex items-center justify-between gap-3 px-4 py-3 text-sm"
             >
               <div className="min-w-0">
-                <span className="font-medium text-pc-text">
+                <span className="font-medium text-pc-fg">
                   {c.channel_type}.{c.alias}
                 </span>
                 <span className="ml-2 text-xs" style={MUTED}>
@@ -1043,7 +1043,7 @@ function PeerGroupsList({
               className="flex items-center justify-between gap-3 px-4 py-3 text-sm"
             >
               <div className="min-w-0">
-                <div className="font-medium text-pc-text">{pg.name}</div>
+                <div className="font-medium text-pc-fg">{pg.name}</div>
                 <code className="block text-xs mt-0.5" style={FAINT}>
                   {t("quickstart.channel_prefix")}
                   {pg.channel}
@@ -1222,7 +1222,7 @@ function PersonalityFilesList({
             <div key={fn} className="px-4 py-3 text-sm space-y-2">
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
-                  <span className="font-medium text-pc-text">{fn}</span>
+                  <span className="font-medium text-pc-fg">{fn}</span>
                   {isStaged && (
                     <span className="ml-2 text-xs" style={MUTED}>
                       {t("quickstart.staged_badge")}

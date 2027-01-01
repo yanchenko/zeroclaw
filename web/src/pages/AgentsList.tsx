@@ -48,7 +48,7 @@ function AvailableAgentsList() {
       )}
 
       {loading ? (
-        <div className="rounded-lg border border-pc-border bg-pc-surface p-8 text-center text-sm text-pc-text-muted">
+        <div className="rounded-lg border border-pc-border bg-pc-surface p-8 text-center text-sm text-pc-fg-muted">
           {t('common.loading')}
         </div>
       ) : error !== null ? null : agents.length === 0 ? (
@@ -56,7 +56,7 @@ function AvailableAgentsList() {
           <div className="size-12 rounded-lg mx-auto mb-4 flex items-center justify-center bg-pc-accent/10">
             <Bot className="size-6 text-pc-accent" />
           </div>
-          <p className="text-sm text-pc-text-muted">{t('agents_list.available_empty')}</p>
+          <p className="text-sm text-pc-fg-muted">{t('agents_list.available_empty')}</p>
         </div>
       ) : (
         <div className="rounded-lg border border-pc-border bg-pc-surface overflow-hidden">
@@ -66,7 +66,7 @@ function AvailableAgentsList() {
                 <div className="size-8 rounded-md flex-shrink-0 flex items-center justify-center bg-pc-accent/10">
                   <Bot className="size-4 text-pc-accent" />
                 </div>
-                <span className="min-w-0 flex-1 text-sm font-semibold truncate text-pc-text">
+                <span className="min-w-0 flex-1 text-sm font-semibold truncate text-pc-fg">
                   {agent.alias}
                 </span>
                 <Badge tone={agent.enabled ? 'ok' : 'neutral'} className="flex-shrink-0">
@@ -205,7 +205,7 @@ function OperatorAgentsList() {
       )}
 
       {state.loading && state.agents.length === 0 ? (
-        <div className="rounded-lg border border-pc-border bg-pc-surface p-8 text-center text-sm text-pc-text-muted">
+        <div className="rounded-lg border border-pc-border bg-pc-surface p-8 text-center text-sm text-pc-fg-muted">
           {t('common.loading')}
         </div>
       ) : state.agents.length > 0 ? (
@@ -239,10 +239,10 @@ function EmptyState() {
       <div className="size-12 rounded-lg mx-auto mb-4 flex items-center justify-center bg-pc-accent/10">
         <Bot className="size-6 text-pc-accent" />
       </div>
-      <p className="text-base font-medium mb-1 text-pc-text">
+      <p className="text-base font-medium mb-1 text-pc-fg">
         {t('agents_list.empty_title')}
       </p>
-      <p className="text-sm mb-4 text-pc-text-muted">
+      <p className="text-sm mb-4 text-pc-fg-muted">
         {t('agents_list.empty_hint')}
       </p>
       <Link to="/quickstart" className="inline-block">

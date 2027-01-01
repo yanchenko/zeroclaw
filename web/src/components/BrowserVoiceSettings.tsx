@@ -107,8 +107,8 @@ function VoiceSettings({ oidc, admin, usable }: { oidc: boolean; admin: boolean;
     finally { setInstalling(false); }
   };
   return (
-    <div className="text-pc-text">
-      <p className="mt-3 max-w-2xl text-sm text-pc-text-muted">{t('voice.help_intro')}</p>
+    <div className="text-pc-fg">
+      <p className="mt-3 max-w-2xl text-sm text-pc-fg-muted">{t('voice.help_intro')}</p>
       <fieldset className="mt-5 min-w-0 max-w-2xl rounded-xl border border-pc-border px-4 pb-4 pt-3 text-sm sm:px-5 sm:pb-5" disabled={!usable || globalTimeout.seconds === null || globalSaving}>
         <legend className="px-2 font-medium">{t('voice.global_settings')}</legend>
         <div className="flex flex-col gap-4">
@@ -116,7 +116,7 @@ function VoiceSettings({ oidc, admin, usable }: { oidc: boolean; admin: boolean;
             <span>{t('voice.silence_seconds')}</span>
             <input aria-label={t('voice.silence_seconds')} className="w-full max-w-40 rounded-lg border border-pc-border bg-pc-base px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-pc-accent disabled:opacity-50" type="number" min="0" max="300" step="1" value={timeoutDraft} onChange={e => setTimeoutDraft(e.target.value)} />
           </label>
-          <p className="leading-relaxed text-pc-text-muted">{t('voice.silence_help')}</p>
+          <p className="leading-relaxed text-pc-fg-muted">{t('voice.silence_help')}</p>
           <div className="flex justify-start">
             <Button size="sm" onClick={() => void saveTimeout()}>{t('voice.save_global')}</Button>
           </div>
@@ -147,10 +147,10 @@ function VoiceSettings({ oidc, admin, usable }: { oidc: boolean; admin: boolean;
         </ol>
         <p className="mt-3">{t('voice.help_privacy')}</p>
         <p className="mt-3">{t('voice.help_limits')}</p>
-        <p className="mt-3 text-pc-text-muted">{t(accountLocal ? 'voice.oidc_note' : 'voice.help_identity')}</p>
+        <p className="mt-3 text-pc-fg-muted">{t(accountLocal ? 'voice.oidc_note' : 'voice.help_identity')}</p>
       </details>
       <fieldset disabled={!ready || saving || (!accountLocal && (inventoryLoading || !selectedDeviceId))} className="grid min-w-0 grid-cols-1 gap-3 max-w-2xl mt-3 text-sm">
-        {!accountLocal && <p className="text-pc-text-muted">{t('voice.device_note')}</p>}
+        {!accountLocal && <p className="text-pc-fg-muted">{t('voice.device_note')}</p>}
         <label><input type="checkbox" checked={prefs.dictation} onChange={e => update({ dictation: e.target.checked })} /> {t('voice.dictation')}</label>
         <div className="grid min-w-0 grid-cols-1 gap-1">
           <label htmlFor="browser-voice-language">{t('voice.language')}</label>
@@ -221,7 +221,7 @@ function VoiceSettings({ oidc, admin, usable }: { oidc: boolean; admin: boolean;
           if (playVoice(utterance)) sample.current = utterance;
         }}>{t('voice.sample')}</Button>}
         <label><input type="checkbox" checked={prefs.automatic} onChange={e => update({ automatic: e.target.checked })} /> {t('voice.automatic')}</label>
-        <p className="text-pc-text-muted">{t('voice.gesture')}</p>
+        <p className="text-pc-fg-muted">{t('voice.gesture')}</p>
         {error && <p role="alert" className="text-status-error">{error}</p>}
       </fieldset>
       {loadError && <p role="alert">{t(selectedDeviceId ? 'voice.device_load_error' : 'voice.pair_required')}</p>}

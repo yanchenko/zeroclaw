@@ -159,7 +159,7 @@ export function ChatTabBar({
                 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]',
                 active
                   ? 'bg-pc-accent/10 text-pc-accent border border-pc-accent/30'
-                  : 'border border-transparent text-pc-text-secondary hover:bg-[var(--pc-hover)] hover:text-pc-text',
+                  : 'border border-transparent text-pc-fg-secondary hover:bg-[var(--pc-hover)] hover:text-pc-fg',
               ].join(' ')}
             >
               <StatusDot streaming={ind?.streaming} unread={ind?.unread} active={active} />
@@ -177,7 +177,7 @@ export function ChatTabBar({
                 }}
                 className={[
                   'inline-flex items-center justify-center h-5 w-5 rounded-sm shrink-0',
-                  'text-pc-text-muted transition-colors',
+                  'text-pc-fg-muted transition-colors',
                   closableLast
                     ? 'opacity-30 cursor-not-allowed'
                     : 'hover:bg-status-error/15 hover:text-status-error cursor-pointer',
@@ -201,7 +201,7 @@ export function ChatTabBar({
             aria-expanded={pickerOpen}
             aria-label={t('workspace.open_chat')}
             title={t('workspace.open_chat')}
-            className="inline-flex items-center justify-center size-8 rounded-md text-pc-text-secondary border border-transparent transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+            className="inline-flex items-center justify-center size-8 rounded-md text-pc-fg-secondary border border-transparent transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
           >
             <Plus className="size-4" />
           </button>
@@ -213,7 +213,7 @@ export function ChatTabBar({
               className="absolute right-0 top-full mt-1.5 z-50 min-w-[200px] max-h-72 overflow-y-auto rounded-md border border-pc-border bg-pc-elevated py-1 shadow-[var(--pc-shadow-md)]"
             >
               {pickerLoading && (
-                <div className="flex items-center gap-2 px-3 py-2 text-xs text-pc-text-muted">
+                <div className="flex items-center gap-2 px-3 py-2 text-xs text-pc-fg-muted">
                   <Loader2 className="size-3.5 animate-spin" />
                   {t('common.loading')}
                 </div>
@@ -222,7 +222,7 @@ export function ChatTabBar({
                 <div className="px-3 py-2 text-xs text-status-error">{t('workspace.picker_error')}</div>
               )}
               {!pickerLoading && !pickerError && allAgents.length === 0 && (
-                <div className="px-3 py-2 text-xs text-pc-text-muted">{t('workspace.no_agents')}</div>
+                <div className="px-3 py-2 text-xs text-pc-fg-muted">{t('workspace.no_agents')}</div>
               )}
               {!pickerLoading && !pickerError && allAgents.map((alias) => {
                 const openCount = openCounts.get(alias) ?? 0;
@@ -232,14 +232,14 @@ export function ChatTabBar({
                     type="button"
                     role="menuitem"
                     onClick={() => { onOpen(alias); setPickerOpen(false); }}
-                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-pc-text transition-colors hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:bg-[var(--pc-hover)]"
+                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-pc-fg transition-colors hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:bg-[var(--pc-hover)]"
                   >
                     <AgentAvatar alias={alias} className="size-3.5 text-pc-accent shrink-0" imageClassName="h-5 w-5 shrink-0" />
                     <span className="truncate">{alias}</span>
                     {/* Say what picking this will do, so choosing an agent that
                         is already open does not look like a no-op. */}
                     {openCount > 0 && (
-                      <span className="ml-auto shrink-0 text-[11px] text-pc-text-muted">
+                      <span className="ml-auto shrink-0 text-[11px] text-pc-fg-muted">
                         {t('workspace.open_another')}
                       </span>
                     )}
@@ -289,7 +289,7 @@ function StatusDot({ streaming, unread, active }: { streaming?: boolean; unread?
   }
   return (
     <span
-      className={['inline-flex h-2 w-2 shrink-0 rounded-full', active ? 'bg-pc-accent/40' : 'bg-pc-text-faint/40'].join(' ')}
+      className={['inline-flex h-2 w-2 shrink-0 rounded-full', active ? 'bg-pc-accent/40' : 'bg-pc-fg-faint/40'].join(' ')}
       aria-hidden
     />
   );

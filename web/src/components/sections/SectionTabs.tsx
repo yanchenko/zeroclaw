@@ -70,8 +70,8 @@ export default function SectionTabs({ tabs, defaultKey }: SectionTabsProps) {
                 'focus-visible:outline-none focus-visible:ring-2',
                 'focus-visible:ring-[var(--pc-focus)] focus-visible:rounded-sm',
                 isActive
-                  ? 'border-pc-accent text-pc-text font-medium'
-                  : 'border-transparent text-pc-text-muted hover:text-pc-text-secondary',
+                  ? 'border-pc-accent text-pc-fg font-medium'
+                  : 'border-transparent text-pc-fg-muted hover:text-pc-fg-secondary',
               ].join(' ')}
             >
               {t.label}

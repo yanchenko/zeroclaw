@@ -910,11 +910,11 @@ export function AgentChatInner({
       <div className="@container/chat-header relative z-10 has-[[aria-expanded=true]]:z-20 flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2 border-b border-pc-border bg-pc-surface">
         <div className="flex items-center gap-2 min-w-0">
           <AvatarIcon src={avatar} className="size-4 shrink-0 text-pc-accent" imageClassName="h-6 w-6 shrink-0" />
-          <span className="text-sm font-medium text-pc-text truncate">{agentAlias}</span>
+          <span className="text-sm font-medium text-pc-fg truncate">{agentAlias}</span>
           {operator && (
             <Link
               to={`/agent/${encodeURIComponent(agentAlias)}/workspace`}
-              className="inline-flex items-center gap-1 px-2 h-6 rounded-md text-xs font-medium text-pc-text-secondary transition-colors hover:text-pc-text hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+              className="inline-flex items-center gap-1 px-2 h-6 rounded-md text-xs font-medium text-pc-fg-secondary transition-colors hover:text-pc-fg hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
               title={t('agentchat.open_workspace')}
             >
               <FolderOpen className="size-3.5" />
@@ -956,7 +956,7 @@ export function AgentChatInner({
                 aria-expanded={modelMenuOpen}
                 aria-controls={modelMenuOpen ? modelMenuId : undefined}
                 disabled={modelLoading || typing || (availableModels.length === 0 && currentModel === null)}
-                className="flex items-center gap-2 px-3 h-7 max-w-full rounded-md text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary transition-colors hover:text-pc-text hover:border-pc-border-strong disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+                className="flex items-center gap-2 px-3 h-7 max-w-full rounded-md text-xs font-medium border border-pc-border bg-pc-elevated text-pc-fg-secondary transition-colors hover:text-pc-fg hover:border-pc-border-strong disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
               >
                 <span className="max-w-[180px] truncate">
                   {modelLoading
@@ -978,7 +978,7 @@ export function AgentChatInner({
                         className={`w-full text-left px-3 py-2 text-xs transition-colors ${
                           isActive
                             ? 'text-pc-accent bg-pc-accent/10'
-                            : 'text-pc-text hover:bg-[var(--pc-hover)]'
+                            : 'text-pc-fg hover:bg-[var(--pc-hover)]'
                         }`}
                       >
                         {model}
@@ -992,7 +992,7 @@ export function AgentChatInner({
             // Read-only: switching rewrites the agent's config for everyone.
             <span
               data-model-readonly=""
-              className="flex items-center px-3 h-7 rounded-md text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary"
+              className="flex items-center px-3 h-7 rounded-md text-xs font-medium border border-pc-border bg-pc-elevated text-pc-fg-secondary"
             >
               <span className="max-w-[180px] truncate">{currentModel ?? t('agent.model_loading')}</span>
             </span>
@@ -1009,7 +1009,7 @@ export function AgentChatInner({
       {conversationLimited && (
         <div
           data-conversation-limit=""
-          className="px-4 py-2 border-b border-pc-border bg-pc-surface text-pc-text-secondary flex items-center gap-2 text-sm animate-fade-in"
+          className="px-4 py-2 border-b border-pc-border bg-pc-surface text-pc-fg-secondary flex items-center gap-2 text-sm animate-fade-in"
         >
           <AlertCircle className="size-4 shrink-0" />
           <span className="flex-1">{t('agent.conversation_limit')}</span>
@@ -1074,7 +1074,7 @@ export function AgentChatInner({
         className={`flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
       >
         {messages.length === 0 && (
-          <div className="flex flex-col items-center justify-center h-full text-center animate-fade-in text-pc-text-muted">
+          <div className="flex flex-col items-center justify-center h-full text-center animate-fade-in text-pc-fg-muted">
             <div className="size-14 rounded-lg flex items-center justify-center mb-4 bg-pc-accent/10">
               <AvatarIcon src={avatar} className="size-7 text-pc-accent" imageClassName="h-full w-full" />
             </div>
@@ -1084,16 +1084,16 @@ export function AgentChatInner({
                 history in it. */}
             {hydrated ? (
               <>
-                <p className="text-base font-semibold mb-1 text-pc-text">{t('agentchat.empty_title')}</p>
-                <p className="text-sm text-pc-text-muted">{t('agent.start_conversation')}</p>
+                <p className="text-base font-semibold mb-1 text-pc-fg">{t('agentchat.empty_title')}</p>
+                <p className="text-sm text-pc-fg-muted">{t('agent.start_conversation')}</p>
                 {conversationPerSocket && (
-                  <p data-conversation-scope-note="" className="text-xs mt-2 text-pc-text-faint">
+                  <p data-conversation-scope-note="" className="text-xs mt-2 text-pc-fg-faint">
                     {t('agent.conversation_ends_with_page')}
                   </p>
                 )}
               </>
             ) : (
-              <p className="text-sm text-pc-text-muted">{t('agent.session_loading')}</p>
+              <p className="text-sm text-pc-fg-muted">{t('agent.session_loading')}</p>
             )}
           </div>
         )}
@@ -1119,11 +1119,11 @@ export function AgentChatInner({
               <AvatarIcon src={avatar} className="size-4 text-pc-accent" imageClassName="h-full w-full" />
             </div>
             {liveContent || streamingThinking ? (
-              <div className="rounded-lg px-4 py-3 border border-pc-border bg-pc-elevated text-pc-text max-w-[75%]">
+              <div className="rounded-lg px-4 py-3 border border-pc-border bg-pc-elevated text-pc-fg max-w-[75%]">
                 {streamingThinking && (
                   <details className="mb-2" open={keepThinkingCollapsed ? undefined : !liveContent}>
-                    <summary className="text-xs cursor-pointer select-none text-pc-text-muted">{t('agentchat.thinking')}{!liveContent && '...'}</summary>
-                    <pre className="text-xs mt-1 whitespace-pre-wrap break-words leading-relaxed overflow-auto max-h-60 p-2 rounded-sm text-pc-text-muted bg-pc-code">{streamingThinking}</pre>
+                    <summary className="text-xs cursor-pointer select-none text-pc-fg-muted">{t('agentchat.thinking')}{!liveContent && '...'}</summary>
+                    <pre className="text-xs mt-1 whitespace-pre-wrap break-words leading-relaxed overflow-auto max-h-60 p-2 rounded-sm text-pc-fg-muted bg-pc-code">{streamingThinking}</pre>
                   </details>
                 )}
                 {liveContent && <p className="text-sm whitespace-pre-wrap break-words leading-relaxed">{liveContent}</p>}
@@ -1222,7 +1222,7 @@ export function AgentChatInner({
                   ? t('agent.running')
                   : t('agent.type_message')}
             disabled={composerDisabled}
-            className="flex-1 px-4 text-sm resize-none rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-muted transition-colors focus:outline-none focus:border-pc-accent focus:ring-2 focus:ring-pc-accent/30 disabled:opacity-40"
+            className="flex-1 px-4 text-sm resize-none rounded-md border border-pc-border bg-pc-input text-pc-fg placeholder:text-pc-fg-muted transition-colors focus:outline-none focus:border-pc-accent focus:ring-2 focus:ring-pc-accent/30 disabled:opacity-40"
             style={{ minHeight: '40px', maxHeight: '200px', paddingTop: '9px', paddingBottom: '9px' }}
           />
           {/* Stop and Send render as the same <button>; the refocus effect
@@ -1341,7 +1341,7 @@ const MessageItem = memo(function MessageItem({
       )}
       <div className="relative max-w-[75%]">
         <div
-          className={`${compact ? 'rounded-md px-3 py-1.5 border' : 'rounded-lg px-4 py-3 border'} text-pc-text ${
+          className={`${compact ? 'rounded-md px-3 py-1.5 border' : 'rounded-lg px-4 py-3 border'} text-pc-fg ${
             msg.notice
               ? 'bg-status-warning/5 border-status-warning/30'
               : msg.role === 'user'
@@ -1351,8 +1351,8 @@ const MessageItem = memo(function MessageItem({
         >
           {msg.thinking && (
             <details className="mb-2">
-              <summary className="text-xs cursor-pointer select-none text-pc-text-muted">{t('agentchat.thinking')}</summary>
-              <pre className="text-xs mt-1 whitespace-pre-wrap break-words leading-relaxed overflow-auto max-h-60 p-2 rounded-sm text-pc-text-muted bg-pc-code">{msg.thinking}</pre>
+              <summary className="text-xs cursor-pointer select-none text-pc-fg-muted">{t('agentchat.thinking')}</summary>
+              <pre className="text-xs mt-1 whitespace-pre-wrap break-words leading-relaxed overflow-auto max-h-60 p-2 rounded-sm text-pc-fg-muted bg-pc-code">{msg.thinking}</pre>
             </details>
           )}
           {msg.toolCall ? (
@@ -1363,7 +1363,7 @@ const MessageItem = memo(function MessageItem({
             <p className={`${compact ? 'text-xs' : 'text-sm'} whitespace-pre-wrap break-words leading-relaxed`}>{cleanContent}</p>
           )}
           {!compact && (
-            <p className="text-[10px] mt-1.5 text-pc-text-faint">
+            <p className="text-[10px] mt-1.5 text-pc-fg-faint">
               {msg.timestamp.toLocaleTimeString()}
             </p>
           )}
@@ -1372,7 +1372,7 @@ const MessageItem = memo(function MessageItem({
           <button
             onClick={() => onCopy(msg.id, cleanContent)}
             aria-label={t('agent.copy_message')}
-            className="p-1 rounded-sm text-pc-text-muted hover:text-pc-text transition-colors"
+            className="p-1 rounded-sm text-pc-fg-muted hover:text-pc-fg transition-colors"
           >
             {isCopied ? (
               <Check className="size-3.5 text-status-success" />
@@ -1383,7 +1383,7 @@ const MessageItem = memo(function MessageItem({
           <button
             onClick={() => onDelete(msg.id)}
             aria-label={t('agent.delete_message')}
-            className="p-1 rounded-sm text-pc-text-muted hover:text-status-error transition-colors"
+            className="p-1 rounded-sm text-pc-fg-muted hover:text-status-error transition-colors"
           >
             <X className="size-3.5" />
           </button>

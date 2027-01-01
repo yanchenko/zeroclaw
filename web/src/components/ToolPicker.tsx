@@ -238,7 +238,7 @@ export default function ToolPicker({
     <div className="space-y-2">
       <div className="flex flex-wrap gap-1.5" aria-label={t('tool_picker.selected_tools')}>
         {value.length === 0 ? (
-          <span className="text-xs text-pc-text-faint py-0.5">
+          <span className="text-xs text-pc-fg-faint py-0.5">
             {t('tool_picker.no_tools_selected')}
           </span>
         ) : (
@@ -277,7 +277,7 @@ export default function ToolPicker({
       </div>
 
       <div className="relative">
-        <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-pc-text-faint pointer-events-none" />
+        <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-pc-fg-faint pointer-events-none" />
         <input
           id={id}
           type="text"
@@ -289,7 +289,7 @@ export default function ToolPicker({
           onChange={(e) => setSearch(e.target.value)}
           disabled={disabled || loading || error !== null}
           placeholder={t('tool_picker.search_placeholder')}
-          className="w-full h-9 pl-9 pr-3 text-sm rounded-md border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 disabled:opacity-50 disabled:cursor-not-allowed"
+          className="w-full h-9 pl-9 pr-3 text-sm rounded-md border border-pc-border bg-pc-input text-pc-fg placeholder:text-pc-fg-faint transition-colors focus:outline-none focus:border-pc-border-strong focus:ring-2 focus:ring-[var(--pc-focus)]/30 disabled:opacity-50 disabled:cursor-not-allowed"
         />
       </div>
 
@@ -348,7 +348,7 @@ export default function ToolPicker({
       )}
 
       {loading ? (
-        <div className="flex items-center gap-2 px-3 py-4 text-xs text-pc-text-muted">
+        <div className="flex items-center gap-2 px-3 py-4 text-xs text-pc-fg-muted">
           <div
             className="size-4 loading-ring"
           />
@@ -411,7 +411,7 @@ export default function ToolPicker({
 
           {cliEntries.length > 0 && (
             <ToolGroup
-              icon={<Terminal className="size-3.5 text-pc-text-muted" />}
+              icon={<Terminal className="size-3.5 text-pc-fg-muted" />}
               label={t('tool_picker.group_cli')}
               count={cliEntries.length}
             >
@@ -431,7 +431,7 @@ export default function ToolPicker({
           {agentEntries.length === 0 &&
             cliEntries.length === 0 &&
             unknownSelected.length === 0 && (
-              <p className="px-3 py-4 text-xs text-center text-pc-text-muted">
+              <p className="px-3 py-4 text-xs text-center text-pc-fg-muted">
                 {search.trim()
                   ? `${t('tool_picker.no_match_prefix')}"${search.trim()}"${t('tool_picker.no_match_suffix')}`
                   : t('tool_picker.no_tools_available')}
@@ -458,10 +458,10 @@ function ToolGroup({
     <div>
       <div className="sticky top-0 z-10 flex items-center gap-1.5 px-3 py-1.5 bg-pc-elevated border-b border-pc-border/60">
         {icon}
-        <span className="text-[10px] font-semibold uppercase tracking-wider text-pc-text-faint">
+        <span className="text-[10px] font-semibold uppercase tracking-wider text-pc-fg-faint">
           {label}
         </span>
-        <span className="text-[10px] text-pc-text-faint">({count})</span>
+        <span className="text-[10px] text-pc-fg-faint">({count})</span>
       </div>
       <div className="divide-y divide-pc-border/40">{children}</div>
     </div>
@@ -520,7 +520,7 @@ function ToolRow({
           <span
             className={[
               'font-mono text-xs truncate',
-              selected ? 'text-pc-accent' : 'text-pc-text',
+              selected ? 'text-pc-accent' : 'text-pc-fg',
             ].join(' ')}
           >
             {name}
@@ -531,7 +531,7 @@ function ToolRow({
             </span>
           )}
         </div>
-        <p className="text-xs mt-0.5 text-pc-text-muted">
+        <p className="text-xs mt-0.5 text-pc-fg-muted">
           {truncate(description)}
         </p>
       </div>

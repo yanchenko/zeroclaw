@@ -123,7 +123,7 @@ export default function Integrations() {
                 'px-3 h-7 inline-flex items-center rounded-md text-[13px] font-medium transition-colors cursor-pointer border',
                 active
                   ? 'bg-pc-accent border-transparent text-[#0b1220]'
-                  : 'bg-transparent border-pc-border text-pc-text-secondary hover:bg-[var(--pc-hover)] hover:text-pc-text hover:border-pc-border-strong',
+                  : 'bg-transparent border-pc-border text-pc-fg-secondary hover:bg-[var(--pc-hover)] hover:text-pc-fg hover:border-pc-border-strong',
               ].join(' ')}
             >
               {labelFor(cat)}
@@ -134,13 +134,13 @@ export default function Integrations() {
 
       {Object.keys(grouped).length === 0 ? (
         <Card className="p-10 text-center">
-          <Puzzle className="size-10 mx-auto mb-3 text-pc-text-faint" />
-          <p className="text-sm text-pc-text-muted">{t('integrations.empty')}</p>
+          <Puzzle className="size-10 mx-auto mb-3 text-pc-fg-faint" />
+          <p className="text-sm text-pc-fg-muted">{t('integrations.empty')}</p>
         </Card>
       ) : (
         Object.entries(grouped).sort(([a], [b]) => a.localeCompare(b)).map(([category, items]) => (
           <div key={category}>
-            <h3 className="text-[11px] font-medium uppercase tracking-wider mb-3 text-pc-text-faint">
+            <h3 className="text-[11px] font-medium uppercase tracking-wider mb-3 text-pc-fg-faint">
               {labelFor(category)}
             </h3>
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
@@ -156,10 +156,10 @@ export default function Integrations() {
                   <>
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
-                        <h4 className="text-sm font-medium truncate text-pc-text">
+                        <h4 className="text-sm font-medium truncate text-pc-fg">
                           {integration.name}
                         </h4>
-                        <p className="text-sm mt-1 line-clamp-2 text-pc-text-muted">
+                        <p className="text-sm mt-1 line-clamp-2 text-pc-fg-muted">
                           {integration.description}
                         </p>
                       </div>
