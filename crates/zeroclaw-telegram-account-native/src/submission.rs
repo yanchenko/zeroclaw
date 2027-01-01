@@ -586,15 +586,16 @@ impl PreparedSend {
         self.outcome = Some(SubmissionOutcome::Rejected);
     }
 
-    /// Format only the one pending final text request. Document captions and
-    /// voice notes remain exactly as already authorized; no parser call.
+    /// Format only the one pending final text request. Protected SOP gate
+    /// notices, document captions and voice notes remain exactly as already
+    /// authorized; no parser call.
     pub(super) fn apply_telegram_formatting(
         &mut self,
         parse: impl FnOnce(String) -> Option<FormattedText>,
     ) {
         // Recap history must store exactly the delivered visible text. Use
         // the existing literal FormattedText request, not a parser rewrite.
-        if self.claim.is_auto_summary() || self.claim.is_control_prompt() {
+        if self.claim.is_auto_summary() || self.claim.is_control_prompt() || self.claim.is_protected_sop_gate_notice() {
             return;
         }
         let Some(InputMessageContent::InputMessageText { text, .. }) = self
@@ -1564,6 +1565,64 @@ mod tests {
             );
         });
         assert!(sent.is_err());
+        assert!(actor.outbound.try_recv().is_err());
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn protected_sop_gate_notice_preserves_literal_context_and_reply_reference() {
+        let mut actor = Actor::open().await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let ticket = channel.prepare_native_chat_consent().await.unwrap();
+        channel
+            .grant_native_chat_consent_with_proactive(ticket, true)
+            .await
+            .unwrap();
+        // A complete notice can include operator-authored Markdown-looking
+        // context. The protected route must never reinterpret it as formatting.
+        let body = "SOP approval needed: **release**\n\n[context](https://example.com)\nReply `approve run-123-0001` or `deny run-123-0001` here.";
+        let (sent, ()) = tokio::join!(
+            channel.send_protected_sop_gate_notice(
+                "agent",
+                "42",
+                body,
+                std::sync::Arc::new(|claim| claim()),
+            ),
+            async {
+                let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut submission =
+                    crate::native_owner::prepare_send(channel.clone(), ENROLLMENT, epoch, offer, 1)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                submission
+                    .apply_telegram_formatting(|_| panic!("protected gate must not call parser"));
+                let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+                assert_eq!(wire["chat_id"], 42);
+                assert_eq!(wire["input_message_content"]["text"]["text"], body);
+                assert_eq!(
+                    wire["input_message_content"]["text"]["entities"],
+                    serde_json::json!([])
+                );
+                assert_eq!(
+                    wire["input_message_content"]["link_preview_options"]["is_disabled"],
+                    true
+                );
+                assert!(wire["reply_to"].is_null());
+                submission.begin_native_handoff().unwrap();
+                submission.observe_terminal_meta(success(456));
+                submission.bind_local_meta(local(1)).unwrap();
+                assert_eq!(
+                    submission.complete_native(&channel, epoch).await.unwrap(),
+                    SubmissionOutcome::Delivered
+                );
+            }
+        );
+        sent.unwrap();
         assert!(actor.outbound.try_recv().is_err());
         channel.close().await.unwrap();
     }

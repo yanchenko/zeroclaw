@@ -32,6 +32,27 @@ pub enum ApprovalNoticeKind {
 }
 
 impl ApprovalNoticeKind {
+    /// The exact effective endpoint for this notice's originating policy.
+    pub fn configured_route<'a>(
+        self,
+        cfg: &'a SopApprovalConfig,
+        policy_name: &str,
+    ) -> Option<&'a str> {
+        let policy = cfg.policies.get(policy_name)?;
+        let request = policy
+            .request_route
+            .as_deref()
+            .filter(|route| !route.is_empty());
+        match self {
+            Self::Request => request,
+            Self::Escalation => policy
+                .escalation_route
+                .as_deref()
+                .filter(|route| !route.is_empty())
+                .or(request),
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Request => "request",
@@ -57,6 +78,7 @@ pub trait ApprovalRouteAdapter: Send + Sync {
 /// Everything a route adapter needs to render a MEANINGFUL gate notice — not
 /// just "run X waits at step N" but WHAT is being approved.
 pub struct GateNotice<'a> {
+    pub policy_name: &'a str,
     pub run_id: &'a str,
     pub sop_name: &'a str,
     pub step: u32,
@@ -258,10 +280,9 @@ impl ApprovalBroker {
     /// event from [`escalation_route`](Self::escalation_route) - the request fires on
     /// park, the escalation only if the gate later times out.
     pub fn request_route(&self, cfg: &SopApprovalConfig, policy_name: &str) -> Option<String> {
-        cfg.policies
-            .get(policy_name)
-            .and_then(|p| p.request_route.clone())
-            .filter(|r| !r.is_empty())
+        ApprovalNoticeKind::Request
+            .configured_route(cfg, policy_name)
+            .map(str::to_owned)
     }
 
     /// The route a timeout escalation actually delivers to: an explicit escalation
@@ -272,8 +293,9 @@ impl ApprovalBroker {
         cfg: &SopApprovalConfig,
         policy_name: &str,
     ) -> Option<String> {
-        self.escalation_route(cfg, policy_name)
-            .or_else(|| self.request_route(cfg, policy_name))
+        ApprovalNoticeKind::Escalation
+            .configured_route(cfg, policy_name)
+            .map(str::to_owned)
     }
 
     /// Every route that can receive approval reply instructions for a policy's

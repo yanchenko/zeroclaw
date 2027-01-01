@@ -11787,7 +11787,11 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     let mem: Arc<dyn zeroclaw_memory::Memory> = Arc::from(
                         zeroclaw_memory::create_memory_from_config(&current_config, None)?,
                     );
-                    let sop_adapters = build_sop_adapters(&current_config);
+                    let sop_adapters = build_sop_adapters(
+                        &current_config,
+                        authority.live_handle(),
+                        authority.agent_lifecycle(),
+                    );
                     let (engine, audit) = zeroclaw_runtime::sop::build_sop_engine_with_capability(
                         current_config.sop.clone(),
                         &current_config.decision_models,
@@ -13409,7 +13413,11 @@ Add pricing to the active provider profile or supply a catalog entry."
                 let (sop_engine, sop_audit) = if config.sop.runtime_enabled() {
                     let mem: Arc<dyn zeroclaw_memory::Memory> =
                         Arc::from(zeroclaw_memory::create_memory_from_config(&config, None)?);
-                    let sop_adapters = build_sop_adapters(&config);
+                    let sop_adapters = build_sop_adapters(
+                        &config,
+                        authority.live_handle(),
+                        authority.agent_lifecycle(),
+                    );
                     let (engine, audit) = zeroclaw_runtime::sop::build_sop_engine_with_capability(
                         config.sop.clone(),
                         &config.decision_models,
@@ -17428,7 +17436,11 @@ fn gate_security_posture(
 /// `Handle::current()` so the sync, under-the-engine-lock adapter calls can bridge
 /// to the async channel/provider calls.
 #[cfg(feature = "agent-runtime")]
-fn build_sop_adapters(config: &Config) -> zeroclaw_runtime::sop::SopEngineAdapters {
+fn build_sop_adapters(
+    config: &Config,
+    live: zeroclaw_config::live::LiveConfigHandle,
+    lifecycle: zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator,
+) -> zeroclaw_runtime::sop::SopEngineAdapters {
     // `llm.generate` runs on the DEFAULT agent's resolved model provider — the
     // daemon-level model of record. No resolvable provider = fail-closed.
     let llm: Option<std::sync::Arc<dyn zeroclaw_runtime::sop::capability::LlmGenerateAdapter>> =
@@ -17487,11 +17499,38 @@ fn build_sop_adapters(config: &Config) -> zeroclaw_runtime::sop::SopEngineAdapte
     // A route target must be a channel that can actually deliver OUTBOUND; an
     // inbound-only channel (e.g. AMQP, whose `send` is a no-op) in the map cannot send
     // an approval notice, so it is not a resolvable route target.
-    let deliverable_keys: std::collections::HashSet<String> = channels
+    let mut deliverable_keys: std::collections::HashSet<String> = channels
         .iter()
         .filter(|(_, ch)| ch.supports_outbound_send())
         .map(|(key, _)| key.clone())
         .collect();
+    // A configured protected candidate is not yet an active native route.
+    let mut protected_candidate = false;
+    for policy in config.sop.approval.policies.values() {
+        for route in [&policy.request_route, &policy.escalation_route]
+            .into_iter()
+            .flatten()
+        {
+            if let Some((key, target)) =
+                zeroclaw_runtime::sop::approval::channel_route::parse_approval_route(route)
+                && zeroclaw_config::cron_delivery::is_private_account_delivery_namespace(key)
+            {
+                if zeroclaw_channels::orchestrator::protected_sop_gate_owner(config, key, target)
+                    .is_ok()
+                {
+                    deliverable_keys.insert(key.to_string());
+                    protected_candidate = true;
+                } else {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                            .with_attrs(::serde_json::json!({"route": route})),
+                        "SOP protected approval route does not name the configured exact owner"
+                    );
+                }
+            }
+        }
+    }
     for issue in zeroclaw_runtime::sop::approval::unresolvable_approval_routes(
         &config.sop.approval,
         &deliverable_keys,
@@ -17537,7 +17576,7 @@ fn build_sop_adapters(config: &Config) -> zeroclaw_runtime::sop::SopEngineAdapte
             }
         }
     }
-    if channels.is_empty() {
+    if channels.is_empty() && !protected_candidate {
         return zeroclaw_runtime::sop::SopEngineAdapters {
             llm,
             ..Default::default()
@@ -17545,10 +17584,19 @@ fn build_sop_adapters(config: &Config) -> zeroclaw_runtime::sop::SopEngineAdapte
     }
     let handle = tokio::runtime::Handle::current();
     let route: std::sync::Arc<dyn zeroclaw_runtime::sop::approval::ApprovalRouteAdapter> =
-        std::sync::Arc::new(zeroclaw_runtime::sop::approval::ChannelRouteAdapter::new(
-            channels.clone(),
-            handle.clone(),
-        ));
+        std::sync::Arc::new(
+            zeroclaw_runtime::sop::approval::ChannelRouteAdapter::new(
+                channels.clone(),
+                handle.clone(),
+            )
+            .with_protected_gate_resolver(Arc::new(
+                move |policy, kind, key, recipient| {
+                    zeroclaw_channels::orchestrator::resolve_protected_sop_gate_channel(
+                        &live, &lifecycle, policy, kind, key, recipient,
+                    )
+                },
+            )),
+        );
     // Only offer the forge adapter when a git channel actually exists, so
     // `forge.comment` stays fail-closed on daemons without a forge.
     let has_git = channels.keys().any(|k| k == "git" || k.starts_with("git."));

@@ -14,7 +14,7 @@ use crate::telegram_owner_gate::{
     AdmittedText, Authority, CallLease, CallToken, Denied, Enrollment, MAX_EVENT_AGE_SECS,
     MAX_TEXT_BYTES, MessageMeta, OwnerGate, SqliteStore,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use portable_atomic::AtomicU64;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -32,7 +32,7 @@ use zeroclaw_api::{
     channel::{
         ApprovalSource, AskOutcome, AttributedApprovalResponse, Channel, ChannelApprovalRequest,
         ChannelApprovalResponse, ChannelConversationScope, ChannelMessage,
-        ConversationCapabilityReadiness, DeferredMediaStatus, FinalStickerPolicy, ProgressEvent, SendMessage, StickerSelection,
+        ConversationCapabilityReadiness, DeferredMediaStatus, FinalStickerPolicy, ProgressEvent, ProtectedSopGateHandoff, SendMessage, StickerSelection,
     },
     media::MediaAttachment,
 };
@@ -921,7 +921,7 @@ pub enum AccountDraftAction {
 }
 #[derive(Clone)]
 enum OutboundPurpose {
-    OwnerProactive(u64),
+    OwnerProactive(u64, Option<ProtectedSopGateHandoff>),
     AgentFinal(String),
     ControlPrompt {
         id: String,
@@ -1093,6 +1093,11 @@ impl ClaimedOutboundText {
     pub fn text(&self) -> &str {
         &self.text
     }
+    /// The protected SOP notice is already the final literal presentation.
+    /// Other owner notifications and model replies keep normal formatting.
+    pub fn is_protected_sop_gate_notice(&self) -> bool {
+        matches!(&self.purpose, OutboundPurpose::OwnerProactive(_, Some(_)))
+    }
     /// A fixed local outcome replies to its exact original native message;
     /// ordinary agent final replies retain their existing behavior.
     pub fn notice_reply_to(&self) -> Option<u64> {
@@ -1100,8 +1105,8 @@ impl ClaimedOutboundText {
             return Some(anchor.message_id);
         }
         match &self.purpose {
-            OutboundPurpose::OwnerProactive(_)
-            |OutboundPurpose::AgentFinal(_)
+            OutboundPurpose::OwnerProactive(..)
+            | OutboundPurpose::AgentFinal(_)
             | OutboundPurpose::AgentDraft { .. }
             | OutboundPurpose::ControlPrompt { .. } => None,
             #[cfg(feature = "channel-speech-to-speech")]
@@ -1211,17 +1216,27 @@ impl ClaimedOutboundText {
     }
 
     fn begin_native_handoff_with(&self, after_claim: impl FnOnce()) -> Result<()> {
-        ensure!(
-            !self.cancelled_or_expired(),
-            "account native handoff expired"
-        );
-        ensure!(self.handoff.claim(), "account native handoff denied");
-        after_claim();
-        if self.cancelled_or_expired() {
-            self.handoff.abort_before_ffi();
-            anyhow::bail!("account native handoff expired");
+        let mut after_claim = Some(after_claim);
+        let mut claim = || {
+            ensure!(
+                !self.cancelled_or_expired(),
+                "account native handoff expired"
+            );
+            ensure!(self.handoff.claim(), "account native handoff denied");
+            if let Some(after_claim) = after_claim.take() {
+                after_claim();
+            }
+            if self.cancelled_or_expired() {
+                self.handoff.abort_before_ffi();
+                anyhow::bail!("account native handoff expired");
+            }
+            Ok(())
+        };
+        if let OutboundPurpose::OwnerProactive(_, Some(authority)) = &self.purpose {
+            authority(&mut claim)
+        } else {
+            claim()
         }
-        Ok(())
     }
 }
 /// A fixed local input outcome, never an agent-authored or caller-supplied
@@ -1724,7 +1739,7 @@ struct State {
     voice_permission_stop: CancellationToken,
     // Wall time is an actor-owned fact of the exact consent revision.
     selective_grant: Option<SelectiveGrant>,
-    proactive_ready: Arc<AtomicBool>,
+    proactive_ready: tokio::sync::watch::Sender<bool>,
     selective_clock: Arc<SelectiveClock>,
     pending: HashMap<String, Pending>,
     active: HashMap<String, Active>,
@@ -1832,7 +1847,7 @@ impl State {
         let ready = self.selective_grant.as_ref().is_some_and(|grant| {
             self.proactive_current(grant.authority, self.native_consent_revision)
         });
-        self.proactive_ready.store(ready, Ordering::Release);
+        self.proactive_ready.send_replace(ready);
     }
 
     fn grant_identity(&self) -> Option<(Authority, u64)> {
@@ -2092,7 +2107,7 @@ impl State {
     }
 
     fn clear_captures(&mut self) {
-        self.proactive_ready.store(false, Ordering::Release);
+        self.proactive_ready.send_replace(false);
         self.pending_native_outgoing = None;
         if let Some(lease) = self.approved_native_outgoing.take() {
             self.gate.stop_call(lease.lease.token());
@@ -2210,7 +2225,7 @@ enum ActorTimeoutPolicy {
 /// All state/SQLite operations execute on one bounded dedicated worker; no DB
 /// operation runs on the async executor or holds a lock across await.
 struct Worker {
-    proactive_ready: Arc<AtomicBool>,
+    proactive_ready: tokio::sync::watch::Sender<bool>,
     tx: SyncSender<Work>,
     stop: CancellationToken,
     #[cfg(feature = "channel-speech-to-speech")]
@@ -2230,7 +2245,7 @@ impl Worker {
         let transcript = TranscriptSlot::new(stop.clone());
         #[cfg(feature = "channel-speech-to-speech")]
         let actor_transcript = transcript.clone();
-        let proactive_ready = Arc::new(AtomicBool::new(false));
+        let (proactive_ready, _) = tokio::sync::watch::channel(false);
         let actor_proactive_ready = proactive_ready.clone();
         let selective_clock = Arc::new(SelectiveClock::default());
         let actor_clock = selective_clock.clone();
@@ -2485,7 +2500,12 @@ pub struct TelegramAccountChannel {
     reaction_rx: Mutex<Option<async_mpsc::Receiver<NativeReactionOffer>>>,
 }
 impl TelegramAccountChannel {
-    async fn send_owner_text(&self, agent: Option<&str>, message: &SendMessage) -> Result<()> {
+    async fn send_owner_text(
+        &self,
+        agent: Option<&str>,
+        message: &SendMessage,
+        authority: Option<ProtectedSopGateHandoff>,
+    ) -> Result<()> {
         ensure!(
             message.recipient == self.owner_chat_id.to_string()
                 && message.subject.is_none()
@@ -2532,7 +2552,7 @@ impl TelegramAccountChannel {
                 outbound
                     .try_send(OutboundText {
                         handoff: offer_handoff,
-                        purpose: OutboundPurpose::OwnerProactive(revision),
+                        purpose: OutboundPurpose::OwnerProactive(revision, authority),
                         captured,
                         text,
                         media: None,
@@ -2555,6 +2575,25 @@ impl TelegramAccountChannel {
         self.wait_outbound(receipt, cancel, handoff, COMMAND_TIMEOUT)
             .await
     }
+    /// One generation-scoped readiness wait, no notice replay or polling.
+    pub(crate) async fn wait_protected_gate_ready(&self, cancel: &CancellationToken) -> bool {
+        let mut readiness = self.worker.proactive_ready.subscribe();
+        loop {
+            if cancel.is_cancelled() || self.worker.stop.is_cancelled() {
+                return false;
+            }
+            if *readiness.borrow_and_update() {
+                return true;
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return false,
+                () = self.worker.stop.cancelled() => return false,
+                result = readiness.changed() => if result.is_err() { return false; },
+            }
+        }
+    }
+
     pub async fn open(
         alias: String,
         enrollment: AccountEnrollment,
@@ -4862,7 +4901,7 @@ impl TelegramAccountChannel {
             .call_before_native_handoff(move |s| {
                 s.expire(Instant::now());
                 let purpose_allowed = match &offer.purpose {
-                    OutboundPurpose::OwnerProactive(revision) => {
+                    OutboundPurpose::OwnerProactive(revision, _) => {
                         s.proactive_current(offer.captured, *revision)
                     }
                     OutboundPurpose::AgentFinal(id) => s.active.get(id).is_some_and(|a| {
@@ -4946,7 +4985,7 @@ impl TelegramAccountChannel {
                     None => None,
                 };
                 let (deadline, chat_id, trusted_peer) = match &offer.purpose {
-                    OutboundPurpose::OwnerProactive(_) => (offer.deadline, ChatId::from_private(s.enrollment.owner_chat_id).ok_or_else(|| anyhow::Error::msg("invalid outbound owner chat ID"))?, None),
+                    OutboundPurpose::OwnerProactive(..) => (offer.deadline, ChatId::from_private(s.enrollment.owner_chat_id).ok_or_else(|| anyhow::Error::msg("invalid outbound owner chat ID"))?, None),
                     OutboundPurpose::AgentFinal(id) | OutboundPurpose::AgentDraft { id, .. } => {
                         let active = s
                             .active
@@ -5037,7 +5076,7 @@ impl TelegramAccountChannel {
                     "account native handoff authority denied"
                 );
                 match purpose {
-                    OutboundPurpose::OwnerProactive(revision) => {
+                    OutboundPurpose::OwnerProactive(revision, _) => {
                         ensure!(
                             s.proactive_current(captured, revision) && handoff.authorize(),
                             "account proactive handoff denied"
@@ -5178,7 +5217,7 @@ impl TelegramAccountChannel {
                     && s.gate.check_chat(claim.captured).is_ok()
                     && s.check_media_permission(claim.permission)
                     && match &claim.purpose {
-                        OutboundPurpose::OwnerProactive(revision) => {
+                        OutboundPurpose::OwnerProactive(revision, _) => {
                             s.proactive_current(claim.captured, *revision)
                         }
                         OutboundPurpose::AgentFinal(id) => s.active.get(id).is_some_and(|a| {
@@ -6408,6 +6447,61 @@ impl Channel for TelegramAccountChannel {
             })
             .await
     }
+    async fn resolve_protected_sop_gate(
+        &self,
+        msg: &ChannelMessage,
+        agent: &str,
+        effect: Box<dyn FnOnce() -> Result<()> + Send>,
+    ) -> Result<()> {
+        let mut words = msg.content.split_whitespace();
+        ensure!(
+            matches!((words.next(), words.next(), words.next()),
+                (Some(choice), Some(_), None)
+                    if zeroclaw_api::channel::GateChoiceKind::from_id(choice)
+                        .is_some_and(|kind| !kind.collects_text())
+            ),
+            "account SOP gate control text required"
+        );
+        let msg = msg.clone();
+        let agent = agent.to_owned();
+        self.worker
+            .call(move |s| {
+                s.expire(Instant::now());
+                let active = s
+                    .active
+                    .get(&msg.id)
+                    .context("account gate receipt absent")?;
+                ensure!(
+                    !active.bound
+                        && active.media.is_none()
+                        && !active.claimed
+                        && projection_matches(&active.original, &msg)
+                        && active.original.platform_sender_id == msg.platform_sender_id
+                        && s.route.as_ref().is_some_and(|(owner, _)| owner == &agent)
+                        && s.proactive_current(active.captured, s.native_consent_revision),
+                    "account gate authority denied"
+                );
+                let active = s
+                    .active
+                    .get_mut(&msg.id)
+                    .context("account gate receipt absent")?;
+                let admitted = active
+                    .admitted
+                    .take()
+                    .context("account gate already consumed")?;
+                active.claimed = true;
+                let text = s
+                    .gate
+                    .bind_text(admitted)
+                    .map_err(|_| anyhow::Error::msg("account gate authority stale"))?;
+                ensure!(text == msg.content, "account gate content changed");
+                // The actor serializes this synchronous effect against consent
+                // revocation and identity changes. No detached readiness verdict.
+                effect()
+            })
+            .await
+    }
+
     async fn inbound_authority_current(&self, msg: &ChannelMessage) -> Result<bool> {
         let msg = msg.clone();
         self.worker
@@ -6724,14 +6818,33 @@ impl Channel for TelegramAccountChannel {
     async fn stop_typing(&self, recipient: &str) -> Result<()> {
         self.queue_typing(recipient, false).await
     }
+    async fn send_protected_sop_gate_notice(
+        &self,
+        agent: &str,
+        recipient: &str,
+        notice: &str,
+        authority: ProtectedSopGateHandoff,
+    ) -> Result<()> {
+        ensure!(
+            notice.len() <= 4096 && notice.encode_utf16().count() <= 4096,
+            "account gate notice too long"
+        );
+        self.send_owner_text(
+            Some(agent),
+            &SendMessage::new(notice, recipient).suppress_voice(),
+            Some(authority),
+        )
+        .await
+    }
+
     async fn send(&self, message: &SendMessage) -> Result<()> {
-        self.send_owner_text(None, message).await
+        self.send_owner_text(None, message, None).await
     }
     async fn send_from_agent(&self, agent: &str, message: &SendMessage) -> Result<()> {
-        self.send_owner_text(Some(agent), message).await
+        self.send_owner_text(Some(agent), message, None).await
     }
     fn supports_outbound_send(&self) -> bool {
-        !self.worker.stop.is_cancelled() && self.worker.proactive_ready.load(Ordering::Acquire)
+        !self.worker.stop.is_cancelled() && *self.worker.proactive_ready.borrow()
     }
     fn supports_free_form_ask(&self) -> bool {
         false
