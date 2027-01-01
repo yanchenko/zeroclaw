@@ -19963,6 +19963,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn speech_provider_picker_and_create_follow_daemon_compiled_modes() {
+        const SECTION: &str = "providers.speech_to_speech";
+        const PATH: &str = "providers.speech_to_speech.gemini_live";
+        for modes in [&[][..], &["gemini_live"][..]] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = roster_config_in(&tmp, 4242);
+            config.providers.speech_to_speech.gemini_live.insert(
+                "stored".into(),
+                zeroclaw_config::providers::GeminiLiveSpeechProviderConfig {
+                    voice: Some("Kore".into()),
+                    ..Default::default()
+                },
+            );
+            config.save().await.unwrap();
+            let disk_before = std::fs::read(&config.config_path).unwrap();
+            let live_before = toml::Value::try_from(&config).unwrap();
+            let mut ctx = enforcement_ctx(config);
+            Arc::get_mut(&mut ctx).unwrap().compiled_speech_provider_modes = modes;
+            let revision_before = ctx.config.revision();
+            let (mut operator, mut rx) = local_operator(&ctx).await;
+
+            // ConfigManager's section and type lists are populated directly
+            // from these two RPC results.
+            let sections = rpc(&mut operator, &mut rx, 1, "config/sections", json!({})).await;
+            assert_eq!(
+                sections["result"]["sections"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s["key"] == SECTION),
+                !modes.is_empty()
+            );
+            let templates = rpc(&mut operator, &mut rx, 2, "config/templates", json!({})).await;
+            let templates = templates["result"]["templates"].as_array().unwrap();
+            let speech_paths: Vec<_> = templates
+                .iter()
+                .filter_map(|entry| entry["path"].as_str())
+                .filter_map(|path| path.strip_prefix("providers.speech_to_speech."))
+                .collect();
+            assert_eq!(speech_paths, modes);
+            assert!(templates.iter().any(|entry| entry["path"] == "agents"));
+
+            let created = rpc(
+                &mut operator,
+                &mut rx,
+                3,
+                "config/map-key-create",
+                json!({"path": PATH, "key": "selected"}),
+            )
+            .await;
+            if modes.is_empty() {
+                assert_eq!(created["error"]["code"], json!(INVALID_PARAMS), "{created}");
+                assert_eq!(ctx.config.revision(), revision_before);
+                assert_eq!(
+                    toml::Value::try_from(&*ctx.config.read()).unwrap(),
+                    live_before
+                );
+                assert_eq!(
+                    std::fs::read(&ctx.config.read().config_path).unwrap(),
+                    disk_before
+                );
+            } else {
+                assert_eq!(created["result"]["created"], true, "{created}");
+                assert_ne!(ctx.config.revision(), revision_before);
+                assert!(
+                    ctx.config.read().providers.speech_to_speech.gemini_live.contains_key("selected")
+                );
+                assert_ne!(
+                    std::fs::read(&ctx.config.read().config_path).unwrap(),
+                    disk_before
+                );
+            }
+
+            // Existing profiles remain accessible and removable regardless of
+            // build, including after downgrading to a binary with no voice mode.
+            let keys = rpc(
+                &mut operator,
+                &mut rx,
+                4,
+                "config/map-keys",
+                json!({"path": PATH}),
+            )
+            .await;
+            assert!(keys["result"]["keys"].as_array().unwrap().contains(&json!("stored")));
+            let stored = rpc(
+                &mut operator,
+                &mut rx,
+                5,
+                "config/get",
+                json!({"prop": format!("{PATH}.stored.voice")}),
+            )
+            .await;
+            assert_eq!(stored["result"]["value"], "Kore", "{stored}");
+            let deleted = rpc(
+                &mut operator,
+                &mut rx,
+                6,
+                "config/map-key-delete",
+                json!({"path": PATH, "key": "stored"}),
+            )
+            .await;
+            assert_eq!(deleted["result"]["deleted"], true, "{deleted}");
+            assert!(
+                !ctx.config.read().providers.speech_to_speech.gemini_live.contains_key("stored")
+            );
+            let on_disk = std::fs::read_to_string(&ctx.config.read().config_path).unwrap();
+            assert!(!on_disk.contains("[providers.speech_to_speech.gemini_live.stored]"));
+        }
+    }
+
+    #[tokio::test]
     async fn config_delete_of_a_uid_is_rejected_and_map_key_rename_republishes_the_roster() {
         // config/delete users.alice.uid would leave an entry that can never
         // authenticate: refused, alice keeps her binding.
