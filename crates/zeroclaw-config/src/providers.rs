@@ -1075,6 +1075,166 @@ pub struct GptLiveSpeechProviderConfig {
     pub api_key: Option<String>,
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub enum GrokLiveModel {
+    #[serde(rename = "grok-voice-latest")]
+    #[default]
+    Latest,
+    #[serde(rename = "grok-voice-3.0")]
+    Voice30,
+}
+
+impl GrokLiveModel {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Latest => "grok-voice-latest",
+            Self::Voice30 => "grok-voice-3.0",
+        }
+    }
+
+    pub fn supports(value: &str) -> bool {
+        serde_json::from_value::<Self>(serde_json::Value::String(value.into())).is_ok()
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub enum GrokLiveVoice {
+    #[serde(rename = "altair")]
+    Altair,
+    #[serde(rename = "ara")]
+    Ara,
+    #[serde(rename = "atlas")]
+    Atlas,
+    #[serde(rename = "aurora")]
+    Aurora,
+    #[serde(rename = "carina")]
+    Carina,
+    #[serde(rename = "castor")]
+    Castor,
+    #[serde(rename = "celeste")]
+    Celeste,
+    #[serde(rename = "cosmo")]
+    Cosmo,
+    #[serde(rename = "eve")]
+    #[default]
+    Eve,
+    #[serde(rename = "helix")]
+    Helix,
+    #[serde(rename = "helios")]
+    Helios,
+    #[serde(rename = "iris")]
+    Iris,
+    #[serde(rename = "kepler")]
+    Kepler,
+    #[serde(rename = "leo")]
+    Leo,
+    #[serde(rename = "liora")]
+    Liora,
+    #[serde(rename = "lumen")]
+    Lumen,
+    #[serde(rename = "luna")]
+    Luna,
+    #[serde(rename = "lux")]
+    Lux,
+    #[serde(rename = "naksh")]
+    Naksh,
+    #[serde(rename = "orion")]
+    Orion,
+    #[serde(rename = "perseus")]
+    Perseus,
+    #[serde(rename = "rex")]
+    Rex,
+    #[serde(rename = "rigel")]
+    Rigel,
+    #[serde(rename = "sal")]
+    Sal,
+    #[serde(rename = "sirius")]
+    Sirius,
+    #[serde(rename = "ursa")]
+    Ursa,
+    #[serde(rename = "zagan")]
+    Zagan,
+    #[serde(rename = "zenith")]
+    Zenith,
+}
+
+impl GrokLiveVoice {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Altair => "altair",
+            Self::Ara => "ara",
+            Self::Atlas => "atlas",
+            Self::Aurora => "aurora",
+            Self::Carina => "carina",
+            Self::Castor => "castor",
+            Self::Celeste => "celeste",
+            Self::Cosmo => "cosmo",
+            Self::Eve => "eve",
+            Self::Helix => "helix",
+            Self::Helios => "helios",
+            Self::Iris => "iris",
+            Self::Kepler => "kepler",
+            Self::Leo => "leo",
+            Self::Liora => "liora",
+            Self::Lumen => "lumen",
+            Self::Luna => "luna",
+            Self::Lux => "lux",
+            Self::Naksh => "naksh",
+            Self::Orion => "orion",
+            Self::Perseus => "perseus",
+            Self::Rex => "rex",
+            Self::Rigel => "rigel",
+            Self::Sal => "sal",
+            Self::Sirius => "sirius",
+            Self::Ursa => "ursa",
+            Self::Zagan => "zagan",
+            Self::Zenith => "zenith",
+        }
+    }
+
+    pub fn supports(value: &str) -> bool {
+        serde_json::from_value::<Self>(serde_json::Value::String(value.into())).is_ok()
+    }
+}
+
+/// A named official Grok Realtime API profile.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.speech_to_speech.grok_live"]
+pub struct GrokLiveSpeechProviderConfig {
+    /// Model identifier.
+    #[serde(default)]
+    pub model: GrokLiveModel,
+    /// Built-in voice identifier.
+    #[serde(default)]
+    pub voice: GrokLiveVoice,
+    /// API key for this usage-billed profile.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub api_key: Option<String>,
+}
+
+impl GrokLiveSpeechProviderConfig {
+    pub const DEFAULT_MODEL: &'static str = "grok-voice-latest";
+    pub const DEFAULT_VOICE: &'static str = "eve";
+
+    pub fn api_credentials(&self) -> Option<(&str, &str, &str)> {
+        let key = self.api_key.as_deref()?;
+        (!key.is_empty() && key.len() <= 4096 && key.bytes().all(|b| b.is_ascii_graphic()))
+            .then_some((key, self.model.as_str(), self.voice.as_str()))
+    }
+}
+
 /// Named provider profiles do not activate a channel or authorize a call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -1086,23 +1246,27 @@ pub struct SpeechToSpeechProviders {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub gpt_live: HashMap<String, GptLiveSpeechProviderConfig>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub grok_live: HashMap<String, GrokLiveSpeechProviderConfig>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum SpeechToSpeechProviderEntry<'a> {
     GeminiLive(&'a GeminiLiveSpeechProviderConfig),
     GptLive(&'a GptLiveSpeechProviderConfig),
+    GrokLive(&'a GrokLiveSpeechProviderConfig),
 }
 
 impl SpeechToSpeechProviders {
     #[must_use]
     pub fn slot_names() -> &'static [&'static str] {
-        &["gemini_live", "gpt_live"]
+        &["gemini_live", "gpt_live", "grok_live"]
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.gemini_live.is_empty() && self.gpt_live.is_empty()
+        self.gemini_live.is_empty() && self.gpt_live.is_empty() && self.grok_live.is_empty()
     }
 
     pub fn iter_aliases(&self) -> impl Iterator<Item = (&'static str, &str)> {
@@ -1113,6 +1277,11 @@ impl SpeechToSpeechProviders {
                 self.gpt_live
                     .keys()
                     .map(|alias| ("gpt_live", alias.as_str())),
+            )
+            .chain(
+                self.grok_live
+                    .keys()
+                    .map(|alias| ("grok_live", alias.as_str())),
             )
     }
 
@@ -1135,6 +1304,10 @@ impl SpeechToSpeechProviders {
                 .gpt_live
                 .get(alias)
                 .map(SpeechToSpeechProviderEntry::GptLive),
+            "grok_live" => self
+                .grok_live
+                .get(alias)
+                .map(SpeechToSpeechProviderEntry::GrokLive),
             _ => None,
         }
     }

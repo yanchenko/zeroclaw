@@ -22,6 +22,10 @@ pub enum OwnedVoiceEvent {
     Audio(Vec<i16>),
     Interrupted,
     TurnComplete,
+    /// One-use receipt from the exact host PCM consumption boundary.
+    TurnCompleteTracked {
+        consumed: tokio::sync::oneshot::Sender<()>,
+    },
     /// Provider requests normal end; its adapter may owe a terminal ACK.
     EndRequested,
     Closed,
@@ -132,7 +136,7 @@ pub enum OwnedVoiceTerminal {
 /// The connector uses the exact broker-supplied generation for the driver and
 /// this handle, never a replacement token. Producers seal it on overflow,
 /// failure or disconnection. TurnComplete is a provider event, not proof of
-/// playback consumption; providers requiring consumption fences are excluded.
+/// playback consumption; tracked providers must supply an exact one-use fence.
 pub struct OwnedVoiceSession {
     pub(super) events: mpsc::Receiver<OwnedVoiceEvent>,
     pub(super) control: Arc<dyn OwnedVoiceControl>,

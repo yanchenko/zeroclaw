@@ -196,3 +196,26 @@ fn gpt_live_profile_rejects_unknown_model_and_voice() {
         assert!(toml::from_str::<Config>(&raw).is_err());
     }
 }
+
+#[test]
+fn grok_named_api_requires_exact_supported_credentials() {
+    use zeroclaw_config::providers::GrokLiveSpeechProviderConfig;
+    let profile = GrokLiveSpeechProviderConfig {
+        api_key: Some("fixture-key".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        profile.api_credentials(),
+        Some(("fixture-key", "grok-voice-latest", "eve"))
+    );
+    for field in ["model", "voice"] {
+        let raw =
+            format!("[providers.speech_to_speech.grok_live.default]\n{field} = \"unsupported\"");
+        assert!(toml::from_str::<Config>(&raw).is_err());
+    }
+    let profile = GrokLiveSpeechProviderConfig {
+        api_key: Some(" ".into()),
+        ..Default::default()
+    };
+    assert!(profile.api_credentials().is_none());
+}
