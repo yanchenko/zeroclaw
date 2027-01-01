@@ -1881,25 +1881,24 @@ impl NativeOwner {
                     }
                     if let Some(read) = trusted_peer_read {
                         let user_id = read.ticket.user_id();
-                        let valid = match &read.request {
-                            TrustedPeerRequest::User(pending) if reply.matches(pending) => Some(
-                                read.ticket.current()
+                        match &read.request {
+                            TrustedPeerRequest::User(pending) if reply.matches(pending) => {
+                                let valid = read.ticket.current()
                                     && reply.kind() == "user"
                                     && reply
                                         .project::<_, UserMeta>(pending)
-                                        .is_ok_and(|meta| meta.check(user_id).is_ok()),
-                            ),
-                            TrustedPeerRequest::Chat(pending) if reply.matches(pending) => Some(
-                                read.ticket.current()
+                                        .is_ok_and(|meta| meta.check(user_id).is_ok());
+                                return Ok(Decision::TrustedPeerRead(valid));
+                            }
+                            TrustedPeerRequest::Chat(pending) if reply.matches(pending) => {
+                                let valid = read.ticket.current()
                                     && reply.kind() == "chat"
                                     && reply.project::<_, ChatMeta>(pending).is_ok_and(|meta| {
                                         meta.check_private(user_id, user_id).is_ok()
-                                    }),
-                            ),
-                            _ => None,
-                        };
-                        if let Some(valid) = valid {
-                            return Ok(Decision::TrustedPeerRead(valid));
+                                    });
+                                return Ok(Decision::TrustedPeerRead(valid));
+                            }
+                            _ => {}
                         }
                     }
                     if let Some(reaction) = reaction.as_mut().filter(|r| r.matches(&reply)) {
