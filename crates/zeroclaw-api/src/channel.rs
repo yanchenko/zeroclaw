@@ -21,22 +21,39 @@ pub enum ConversationCapabilityReadiness {
 }
 
 /// Adapter declaration, independent of conversation readiness and tool policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityImplementation {
     Implemented,
     Unsupported,
+    #[default]
     Unknown,
 }
 
 /// Capabilities explicitly declared by a migrated adapter. Unmigrated
 /// adapters return None; permissive legacy trait defaults are not evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct ChannelCapabilityDeclaration {
     pub native_poll: CapabilityImplementation,
+    /// Standalone text, distinct from completing a bound final reply.
     pub outbound_text: CapabilityImplementation,
     pub final_text_reply: CapabilityImplementation,
+    /// Generic question path, distinct from an ingress-bound question.
     pub free_form_ask: CapabilityImplementation,
+    pub draft_updates: CapabilityImplementation,
+    pub explicit_reaction_add: CapabilityImplementation,
+    /// Remove the requested reaction; clearing an automatic ACK slot is not this.
+    pub reaction_remove: CapabilityImplementation,
+    /// Typed attachments on standalone sends, not inline text markers.
+    pub outbound_attachments: CapabilityImplementation,
+    pub final_reply_attachment: CapabilityImplementation,
+    pub final_reply_sticker: CapabilityImplementation,
+    pub bound_text_question: CapabilityImplementation,
+    pub turn_approval: CapabilityImplementation,
+    pub sop_approval: CapabilityImplementation,
+    /// Runtime-managed indicators, not tools the agent can invoke.
+    pub typing_indicator: CapabilityImplementation,
+    pub automatic_ack: CapabilityImplementation,
 }
 
 /// A checked native poll was not offered to the platform. Only explicit
