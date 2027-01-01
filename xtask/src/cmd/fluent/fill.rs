@@ -1,4 +1,6 @@
-use crate::cmd::fluent::catalog::{encode_web_entries, web_entries};
+use crate::cmd::fluent::catalog::{
+    append_web_entries, encode_web_entries, parse_web_translation_response, web_entries,
+};
 use crate::util::*;
 use anyhow::Context as _;
 use std::path::{Path, PathBuf};
@@ -219,7 +221,8 @@ fn fill_web_ftl_file(
 ) -> anyhow::Result<()> {
     let en_entries = web_entries(&std::fs::read_to_string(en_path)?)?;
     // Only registered existing web locale files may be filled.
-    let mut target_entries = web_entries(&std::fs::read_to_string(target_path)?)?;
+    let mut target_source = std::fs::read_to_string(target_path)?;
+    let mut target_entries = web_entries(&target_source)?;
     let to_translate: Vec<_> = en_entries
         .into_iter()
         .filter(|(key, _)| force || !target_entries.iter().any(|(present, _)| present == key))
@@ -238,20 +241,32 @@ fn fill_web_ftl_file(
                 .ok_or_else(|| anyhow::anyhow!("unexpected web translation key {key}"))?;
             validate_web_translation(original, value)?;
         }
-        for (key, value) in translated {
-            if let Some(entry) = target_entries
-                .iter_mut()
-                .find(|(present, _)| present == &key)
-            {
-                entry.1 = value;
-            } else {
-                target_entries.push((key, value));
+        let encoded = if force {
+            for (key, value) in translated {
+                if let Some(entry) = target_entries
+                    .iter_mut()
+                    .find(|(present, _)| present == &key)
+                {
+                    entry.1 = value;
+                } else {
+                    target_entries.push((key, value));
+                }
             }
+            encode_web_entries(&target_entries)?
+        } else {
+            let encoded = append_web_entries(&target_source, &translated)?;
+            target_entries.extend(translated);
+            encoded
+        };
+        // Validate the entire batch before atomically replacing the locale.
+        let temporary = target_path.with_extension(format!("ftl.{}.tmp", std::process::id()));
+        let result = std::fs::write(&temporary, &encoded)
+            .and_then(|()| std::fs::rename(&temporary, target_path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
         }
-        // Retain all translated and locale-only entries, and validate the
-        // encoded result before replacing the file.
-        let encoded = encode_web_entries(&target_entries)?;
-        std::fs::write(target_path, encoded)?;
+        result?;
+        target_source = encoded;
         println!("    wrote {}", target_path.display());
     }
     Ok(())
@@ -365,6 +380,10 @@ fn call_api(
         .trim_start_matches('`')
         .trim_end_matches('`')
         .trim();
+
+    if web {
+        return parse_web_translation_response(json_str);
+    }
 
     let translations: serde_json::Value = serde_json::from_str(json_str).map_err(|e| {
         anyhow::Error::msg(format!("Failed to parse translation JSON: {e}\n{json_str}"))
@@ -521,6 +540,20 @@ fn locale_display_name(locale: &str) -> &str {
         "sv" | "sv-SE" => "Swedish",
         "tr" | "tr-TR" => "Turkish",
         "vi" | "vi-VN" => "Vietnamese",
+        "bn" => "Bengali",
+        "cs" => "Czech",
+        "da" => "Danish",
+        "el" => "Greek",
+        "fi" => "Finnish",
+        "he" => "Hebrew",
+        "hu" => "Hungarian",
+        "id" => "Indonesian",
+        "nb" => "Norwegian Bokmål",
+        "ro" => "Romanian",
+        "th" => "Thai",
+        "tl" => "Tagalog",
+        "uk" => "Ukrainian",
+        "ur" => "Urdu",
         other => other,
     }
 }

@@ -148,6 +148,49 @@ pub fn encode_web_entries(entries: &[(String, String)]) -> anyhow::Result<String
     Ok(result)
 }
 
+/// Parse a provider response without collapsing duplicate requested keys.
+pub fn parse_web_translation_response(json: &str) -> anyhow::Result<Vec<(String, String)>> {
+    use serde::de::{Deserializer as _, MapAccess, Visitor};
+    struct UniqueStrings;
+    impl<'de> Visitor<'de> for UniqueStrings {
+        type Value = Vec<(String, String)>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an object with unique translation keys and string values")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut seen = std::collections::HashSet::new();
+            let mut result = Vec::new();
+            while let Some((key, value)) = map.next_entry::<String, String>()? {
+                if !seen.insert(key.clone()) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate translation key {key}"
+                    )));
+                }
+                result.push((key, value));
+            }
+            Ok(result)
+        }
+    }
+    let mut decoder = serde_json::Deserializer::from_str(json);
+    let result = decoder.deserialize_map(UniqueStrings)?;
+    decoder.end()?;
+    Ok(result)
+}
+
+/// Append a delta without rewriting existing translator comments or values.
+pub fn append_web_entries(source: &str, added: &[(String, String)]) -> anyhow::Result<String> {
+    let mut result = source.to_owned();
+    if !result.ends_with('\n') {
+        result.push('\n');
+    }
+    result.push('\n');
+    result.push_str(&encode_web_entries(added)?);
+    web_entries(&result)?;
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,7 +283,10 @@ mod web_tests {
     fn web_translation_response_rejects_duplicate_and_nonstring_keys() {
         assert_eq!(
             parse_web_translation_response(r#"{ "web-a": "One", "web-b": "Two" }"#).unwrap(),
-            [("web-a".to_string(), "One".to_string()), ("web-b".to_string(), "Two".to_string())]
+            [
+                ("web-a".to_string(), "One".to_string()),
+                ("web-b".to_string(), "Two".to_string())
+            ]
         );
         for invalid in [
             r#"{ "web-a": "One", "web-a": "Two" }"#,
@@ -257,11 +303,16 @@ mod web_tests {
         let added = vec![("web-new".to_owned(), " New {name} ".to_owned())];
         let source = append_web_entries(original, &added).unwrap();
         assert!(source.starts_with(original));
-        assert_eq!(web_entries(&source).unwrap(), [
-            ("web-old".to_owned(), "Existing".to_owned()),
-            ("web-new".to_owned(), " New {name} ".to_owned())
-        ]);
-        assert!(append_web_entries(original, &[("web-old".to_owned(), "Duplicate".to_owned())]).is_err());
+        assert_eq!(
+            web_entries(&source).unwrap(),
+            [
+                ("web-old".to_owned(), "Existing".to_owned()),
+                ("web-new".to_owned(), " New {name} ".to_owned())
+            ]
+        );
+        assert!(
+            append_web_entries(original, &[("web-old".to_owned(), "Duplicate".to_owned())])
+                .is_err()
+        );
     }
-
 }
