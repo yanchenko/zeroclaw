@@ -124,6 +124,37 @@ impl NativeHostControl {
         channel.voice_transcript_status().await
     }
 
+    #[cfg(feature = "native-calls")]
+    pub async fn claim_voice_summary(
+        &self,
+        call_id: String,
+        provider_ref: String,
+        model: String,
+    ) -> Result<zeroclaw_channels::speech_to_speech::voice_transcript::VoiceSummaryClaim> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel
+            .claim_voice_summary(call_id, provider_ref, model)
+            .await
+    }
+
+    #[cfg(feature = "native-calls")]
+    pub async fn complete_voice_summary(
+        &self,
+        claim: zeroclaw_channels::speech_to_speech::voice_transcript::VoiceSummaryClaim,
+        text: String,
+    ) -> Result<zeroclaw_channels::speech_to_speech::voice_transcript::VoiceTranscriptStatus> {
+        let channel = self
+            .channel
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::msg("native host absent"))?;
+        ensure!(!self.cancel.is_cancelled(), "native host stopped");
+        channel.complete_voice_summary(claim, text).await
+    }
+
     pub async fn incoming_call(&self) -> Result<Option<NativeIncomingCallOffer>> {
         let channel = self
             .channel

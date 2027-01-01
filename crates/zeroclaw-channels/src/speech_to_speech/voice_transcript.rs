@@ -49,6 +49,15 @@ pub struct VoiceTranscriptSnapshot {
     pub missing_assistant: bool,
     /// Provider observations are not proof of a complete conversation.
     pub coverage_unknown: bool,
+    pub summary_attempt: Option<VoiceSummaryAttempt>,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct VoiceSummaryAttempt {
+    pub provider_ref: String,
+    pub model: String,
+    pub in_flight: bool,
+    pub result: Option<String>,
 }
 
 #[derive(Clone, Default, serde::Serialize)]
@@ -169,7 +178,53 @@ impl ActiveCapture {
             missing_caller,
             missing_assistant,
             coverage_unknown: true,
+            summary_attempt: None,
         }
+    }
+}
+
+struct SummaryState {
+    provider_ref: String,
+    model: String,
+    done: Arc<AtomicBool>,
+    result: Option<String>,
+}
+
+struct RetainedTranscript {
+    ended: Instant,
+    snapshot: VoiceTranscriptSnapshot,
+    cancel: CancellationToken,
+    summary: Option<SummaryState>,
+}
+
+impl Drop for RetainedTranscript {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// One exact attempt on one sealed snapshot, never a new chat turn.
+pub struct VoiceSummaryClaim {
+    snapshot: VoiceTranscriptSnapshot,
+    cancellation: CancellationToken,
+    deadline: Instant,
+    done: Arc<AtomicBool>,
+}
+
+impl VoiceSummaryClaim {
+    pub fn snapshot(&self) -> &VoiceTranscriptSnapshot {
+        &self.snapshot
+    }
+    pub fn cancellation(&self) -> CancellationToken {
+        self.cancellation.clone()
+    }
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+}
+impl Drop for VoiceSummaryClaim {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
     }
 }
 
@@ -177,7 +232,7 @@ impl ActiveCapture {
 struct SlotState {
     enabled: Option<Arc<CancellationToken>>,
     active: Option<ActiveCapture>,
-    last: Option<(Instant, VoiceTranscriptSnapshot)>,
+    last: Option<RetainedTranscript>,
 }
 
 /// The existing exact native actor owns this slot and all opt-in transitions.
@@ -228,7 +283,7 @@ impl TranscriptSlot {
             } else if state
                 .last
                 .as_ref()
-                .is_some_and(|(ended, _)| ended.elapsed() >= RETENTION)
+                .is_some_and(|last| last.ended.elapsed() >= RETENTION)
             {
                 state.last = None;
             }
@@ -276,15 +331,102 @@ impl TranscriptSlot {
                 .is_some_and(|key| !key.is_cancelled())
         {
             status.enabled = true;
-            if let Some((ended, snapshot)) = &state.last {
-                let remaining = RETENTION.saturating_sub(ended.elapsed()).as_secs();
+            if let Some(last) = &state.last {
+                let remaining = RETENTION.saturating_sub(last.ended.elapsed()).as_secs();
                 if remaining > 0 {
-                    status.last = Some(snapshot.clone());
+                    let mut snapshot = last.snapshot.clone();
+                    snapshot.summary_attempt =
+                        last.summary.as_ref().map(|attempt| VoiceSummaryAttempt {
+                            provider_ref: attempt.provider_ref.clone(),
+                            model: attempt.model.clone(),
+                            in_flight: !attempt.done.load(Ordering::Acquire),
+                            result: attempt.result.clone(),
+                        });
+                    status.last = Some(snapshot);
                     status.expires_in_secs = remaining;
                 }
             }
         }
         status
+    }
+
+    #[cfg(any(test, feature = "channel-telegram-account"))]
+    pub(crate) fn claim_summary(
+        &self,
+        call_id: &str,
+        provider_ref: String,
+        model: String,
+    ) -> Option<VoiceSummaryClaim> {
+        if provider_ref.trim().is_empty()
+            || provider_ref.len() > 256
+            || model.trim().is_empty()
+            || model.len() > 256
+        {
+            return None;
+        }
+        self.prune_expired();
+        let mut state = self.state.lock().ok()?;
+        if self.stop.is_cancelled()
+            || !state
+                .enabled
+                .as_ref()
+                .is_some_and(|key| !key.is_cancelled())
+        {
+            return None;
+        }
+        let last = state.last.as_mut()?;
+        if last.snapshot.call_id != call_id
+            || last.summary.is_some()
+            || last.cancel.is_cancelled()
+            || last.ended.elapsed() >= RETENTION
+            || last.snapshot.turns.is_empty()
+        {
+            return None;
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        last.summary = Some(SummaryState {
+            provider_ref,
+            model,
+            done: done.clone(),
+            result: None,
+        });
+        Some(VoiceSummaryClaim {
+            snapshot: last.snapshot.clone(),
+            cancellation: last.cancel.clone(),
+            deadline: last.ended + RETENTION,
+            done,
+        })
+    }
+
+    #[cfg(any(test, feature = "channel-telegram-account"))]
+    pub(crate) fn complete_summary(&self, claim: VoiceSummaryClaim, text: String) -> bool {
+        if text.is_empty() || text.len() > 8192 || claim.cancellation.is_cancelled() {
+            return false;
+        }
+        self.prune_expired();
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if self.stop.is_cancelled()
+            || !state
+                .enabled
+                .as_ref()
+                .is_some_and(|key| !key.is_cancelled())
+        {
+            return false;
+        }
+        if let Some(last) = state.last.as_mut()
+            && last.snapshot.call_id == claim.snapshot.call_id
+            && !claim.cancellation.is_cancelled()
+            && last.ended.elapsed() < RETENTION
+            && let Some(attempt) = last.summary.as_mut()
+            && Arc::ptr_eq(&attempt.done, &claim.done)
+            && attempt.result.is_none()
+        {
+            attempt.result = Some(text);
+            return true;
+        }
+        false
     }
 
     #[cfg(test)]
@@ -304,9 +446,9 @@ impl TranscriptSlot {
         {
             return VoiceTranscriptCaptureStatus {
                 enabled: true,
-                last_call_id: state.last.as_ref().and_then(|(ended, snapshot)| {
-                    (RETENTION.saturating_sub(ended.elapsed()).as_secs() > 0)
-                        .then(|| snapshot.call_id.clone())
+                last_call_id: state.last.as_ref().and_then(|last| {
+                    (RETENTION.saturating_sub(last.ended.elapsed()).as_secs() > 0)
+                        .then(|| last.snapshot.call_id.clone())
                 }),
             };
         }
@@ -332,8 +474,8 @@ impl TranscriptSlot {
                     .enabled
                     .as_ref()
                     .is_some_and(|key| !key.is_cancelled())
-                    && state.last.as_ref().is_some_and(|(ended, snapshot)| {
-                        ended.elapsed() < RETENTION && snapshot.call_id == call_id
+                    && state.last.as_ref().is_some_and(|last| {
+                        last.ended.elapsed() < RETENTION && last.snapshot.call_id == call_id
                     })
             })
     }
@@ -353,7 +495,7 @@ impl TranscriptPermit {
             if state
                 .last
                 .as_ref()
-                .is_some_and(|(ended, _)| ended.elapsed() >= RETENTION)
+                .is_some_and(|last| last.ended.elapsed() >= RETENTION)
             {
                 state.last = None;
             }
@@ -488,7 +630,12 @@ impl TranscriptPermit {
             && !self.slot.stop.is_cancelled()
             && !self.key.enabled.is_cancelled()
         {
-            state.last = Some((Instant::now(), active.finish()));
+            state.last = Some(RetainedTranscript {
+                ended: Instant::now(),
+                snapshot: active.finish(),
+                cancel: self.slot.stop.child_token(),
+                summary: None,
+            });
         }
     }
 }
@@ -496,6 +643,66 @@ impl TranscriptPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_attempt_is_once_per_retained_call_and_cancels_on_replacement() {
+        let slot = TranscriptSlot::new(CancellationToken::new());
+        slot.set_enabled(true);
+        let first = slot.permit(CancellationToken::new()).unwrap();
+        first.begin("first");
+        first.ready();
+        first.observe(
+            TranscriptRole::Caller,
+            "hello",
+            TranscriptUpdate::FinalSnapshot,
+        );
+        first.finish();
+        assert!(
+            slot.claim_summary("first", "x".repeat(257), "fixture".into())
+                .is_none()
+        );
+        assert!(
+            slot.claim_summary("first", "custom.summary".into(), String::new())
+                .is_none()
+        );
+        let claim = slot
+            .claim_summary("first", "custom.summary".into(), "fixture".into())
+            .unwrap();
+        assert!(
+            slot.claim_summary("first", "custom.summary".into(), "fixture".into())
+                .is_none()
+        );
+        assert!(slot.last().unwrap().summary_attempt.unwrap().in_flight);
+        let cancel = claim.cancellation();
+        assert!(slot.complete_summary(claim, "short summary".into()));
+        assert_eq!(
+            slot.last()
+                .unwrap()
+                .summary_attempt
+                .unwrap()
+                .result
+                .as_deref(),
+            Some("short summary")
+        );
+        let second = slot.permit(CancellationToken::new()).unwrap();
+        second.begin("second");
+        second.ready();
+        second.observe(
+            TranscriptRole::Caller,
+            "another call",
+            TranscriptUpdate::FinalSnapshot,
+        );
+        second.finish();
+        assert!(cancel.is_cancelled());
+        let claim = slot
+            .claim_summary("second", "custom.summary".into(), "fixture".into())
+            .unwrap();
+        let cancel = claim.cancellation();
+        slot.set_enabled(false);
+        assert!(cancel.is_cancelled());
+        assert!(!slot.complete_summary(claim, "stale".into()));
+        assert!(slot.last().is_none());
+    }
 
     #[test]
     fn one_current_call_retains_observed_roles_and_retires_stale_authority() {

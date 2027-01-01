@@ -65,6 +65,17 @@ interface TranscriptTurn {
   finalized: boolean;
   sequence: number;
 }
+interface SummaryModel {
+  provider_ref: string;
+  model: string;
+}
+interface SummaryRoute extends SummaryModel {
+  revision: string;
+}
+interface SummaryAttempt extends SummaryModel {
+  result: string | null;
+  in_flight: boolean;
+}
 interface TranscriptSnapshot {
   call_id: string;
   turns: TranscriptTurn[];
@@ -73,15 +84,19 @@ interface TranscriptSnapshot {
   missing_caller: boolean;
   missing_assistant: boolean;
   coverage_unknown: boolean;
+  summary_attempt: SummaryAttempt | null;
 }
 interface TranscriptStatus {
   enabled: boolean;
   last: TranscriptSnapshot | null;
   expires_in_secs: number;
+  summary_route: SummaryRoute | null;
 }
 interface TranscriptDisplay {
   scope: string;
   last: TranscriptSnapshot | null;
+  summaryRoute?: SummaryRoute | null;
+  expiresAt?: number;
 }
 function transcriptScope(status: Status | null): string | null {
   if (!status || !['connected', 'needs_consent'].includes(status.phase) ||
@@ -99,11 +114,19 @@ function transcriptScope(status: Status | null): string | null {
   return JSON.stringify([candidate.alias, candidate.agent, generation, candidate.self_id,
     candidate.owner_id, candidate.owner_chat_id, candidate.voice_provider, capture.enabled, capture.last_call_id]);
 }
+function validSummaryModel(value: unknown): value is SummaryModel {
+  if (!value || typeof value !== 'object') return false;
+  const model = value as SummaryModel;
+  return [model.provider_ref, model.model].every(field => typeof field === 'string' && field.length > 0 && new TextEncoder().encode(field).length <= 256);
+}
 function parseTranscript(value: unknown): TranscriptStatus {
   if (!value || typeof value !== 'object') throw new Error('invalid transcript');
   const result = value as TranscriptStatus;
   if (typeof result.enabled !== 'boolean' || !Number.isSafeInteger(result.expires_in_secs) ||
       result.expires_in_secs < 0 || result.expires_in_secs > 1800) throw new Error('invalid transcript');
+  const route = result.summary_route;
+  if (route !== null && (!validSummaryModel(route) || typeof route.revision !== 'string' ||
+      !route.revision || new TextEncoder().encode(route.revision).length > 128)) throw new Error('invalid summary route');
   if (result.last === null) {
     if (result.expires_in_secs !== 0) throw new Error('invalid transcript expiry');
     return result;
@@ -125,6 +148,10 @@ function parseTranscript(value: unknown): TranscriptStatus {
     bytes += encoder.encode(turn.text).length;
     if (bytes > 65536) throw new Error('invalid transcript size');
   }
+  const attempt = last.summary_attempt;
+  if (attempt !== null && (!validSummaryModel(attempt) || typeof attempt.in_flight !== 'boolean' ||
+      (attempt.result !== null && (attempt.in_flight || typeof attempt.result !== 'string' ||
+        encoder.encode(attempt.result).length > 8192)))) throw new Error('invalid summary attempt');
   return result;
 }
 
@@ -186,8 +213,8 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
     setBusy(false); setFresh(false); setStatus(null); setError(null);
     setAgents([]); setAgent(''); setAlias(channelAlias ?? 'personal'); clearInputs();
   }, [clearInputs, channelAlias]);
-  const refresh = useCallback(async () => {
-    if (busyRef.current || (statusRequest.current && !statusRequest.current.signal.aborted)) return;
+  const refresh = useCallback(async (replacePending = false) => {
+    if (busyRef.current || (!replacePending && statusRequest.current && !statusRequest.current.signal.aborted)) return;
     const sequence = ++refreshSequence.current;
     const generation = authorityGeneration.current;
     statusRequest.current?.abort();
@@ -345,14 +372,17 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
   const currentTranscriptScope = active ? transcriptScope(status) : null;
   const captureStatus = currentTranscriptScope ? status.transcript : null;
   const visibleTranscript = transcriptDisplay?.scope === currentTranscriptScope ? transcriptDisplay : null;
+  const localSummaryPending = transcriptRequest.current !== null && visibleTranscript?.last?.summary_attempt?.in_flight === true;
   const canUseTranscript = () => !!currentTranscriptScope && statusSnapshot.current === status && freshRef.current && !busyRef.current;
   const changeTranscriptConsent = (allow: boolean) => {
-    if (!canUseTranscript() || !captureStatus || captureStatus.enabled === allow) return;
+    if (!canUseTranscript() || !captureStatus || captureStatus.enabled === allow ||
+        (allow && transcriptRequest.current !== null)) return;
     clearTranscript();
     void action(() => post('/transcript-consent', {allow_transcript: allow}));
   };
   const readTranscript = () => {
-    if (!canUseTranscript() || !currentTranscriptScope || !captureStatus?.last_call_id) return;
+    if (!canUseTranscript() || !currentTranscriptScope || !captureStatus?.last_call_id ||
+        transcriptRequest.current !== null) return;
     const scope = currentTranscriptScope;
     clearTranscript();
     transcriptScopeRef.current = scope;
@@ -368,11 +398,58 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
           transcriptScopeRef.current !== scope || transcriptScope(statusSnapshot.current) !== scope) return;
       transcriptRequest.current = null;
       if (result.last?.call_id !== captureStatus.last_call_id) return;
-      const remaining = started + result.expires_in_secs * 1000 - performance.now();
+      const expiresAt = started + result.expires_in_secs * 1000;
+      const remaining = expiresAt - performance.now();
       const last = remaining > 0 ? result.last : null;
-      setTranscriptDisplay({scope, last});
+      setTranscriptDisplay({scope, last, expiresAt, summaryRoute: result.summary_route});
       if (last) transcriptTimer.current = window.setTimeout(clearTranscript, remaining);
     });
+  };
+  const summarizeTranscript = () => {
+    if (!canUseTranscript() || !currentTranscriptScope || transcriptScopeRef.current !== currentTranscriptScope ||
+        transcriptRequest.current !== null || !visibleTranscript?.last || !visibleTranscript.summaryRoute || visibleTranscript.last.summary_attempt !== null ||
+        visibleTranscript.expiresAt === undefined || visibleTranscript.expiresAt <= performance.now()) return;
+    const scope = currentTranscriptScope;
+    const {last, summaryRoute, expiresAt} = visibleTranscript;
+    const controller = new AbortController();
+    transcriptRequest.current = controller;
+    // The exact shown snapshot and route are the sole authorized attempt.
+    // On an uncertain failure, do not present an automatic or one-click retry.
+    const current = () => transcriptRequest.current === controller && !controller.signal.aborted &&
+      transcriptScopeRef.current === scope && transcriptScope(statusSnapshot.current) === scope &&
+      expiresAt > performance.now();
+    const attempt = {provider_ref: summaryRoute.provider_ref, model: summaryRoute.model, result: null, in_flight: true};
+    setTranscriptDisplay({...visibleTranscript, last: {...last, summary_attempt: attempt}});
+    const started = performance.now();
+    // Keep status polling and capture/Voice controls active while the summary request runs.
+    void (async () => {
+      try {
+        const result = parseTranscript(await apiFetch<unknown>(root + '/transcript-summary', {
+          method: 'POST', cache: 'no-store', signal: controller.signal,
+          body: JSON.stringify({call_id: last.call_id, ...summaryRoute}),
+        }));
+        if (!current()) return;
+        const returned = result.last?.summary_attempt;
+        if (result.last?.call_id !== last.call_id || !returned ||
+            returned.provider_ref !== attempt.provider_ref || returned.model !== attempt.model ||
+            returned.in_flight || returned.result === null) throw new Error('invalid summary response');
+        await refresh(true);
+        if (!current() || !freshRef.current || busyRef.current) return;
+        const nextExpiry = Math.min(expiresAt, started + result.expires_in_secs * 1000);
+        const remaining = nextExpiry - performance.now();
+        if (remaining <= 0) { clearTranscript(); return; }
+        if (transcriptTimer.current !== null) window.clearTimeout(transcriptTimer.current);
+        setTranscriptDisplay({scope, last: result.last, expiresAt: nextExpiry, summaryRoute: result.summary_route});
+        transcriptTimer.current = window.setTimeout(clearTranscript, remaining);
+      } catch (error) {
+        if (!current()) return;
+        if (forbidden(error)) { invalidate(); return; }
+        setTranscriptDisplay({...visibleTranscript, last: {...last, summary_attempt: {...attempt, in_flight: false}}});
+        await refresh(true);
+      } finally {
+        if (transcriptRequest.current === controller) transcriptRequest.current = null;
+      }
+    })();
   };
   return (
     <Card className="p-5 space-y-4 max-w-3xl">
@@ -512,7 +589,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
                   onClick={() => changeTranscriptConsent(!captureStatus.enabled)}>
                   {t(captureStatus.enabled ? 'entity_toggle.disable' : 'entity_toggle.enable')}
                 </Button>
-                {captureStatus.last_call_id && <Button variant="ghost" disabled={busy} onClick={readTranscript}>{t('telegram_account.transcript.view')}</Button>}
+                {captureStatus.last_call_id && <Button variant="ghost" disabled={busy || localSummaryPending} onClick={readTranscript}>{t('telegram_account.transcript.view')}</Button>}
               </div>
               {visibleTranscript?.last === null && <p>{t('telegram_account.transcript.none')}</p>}
               {visibleTranscript?.last && <div className="space-y-2">
@@ -527,6 +604,18 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
                     <p className="whitespace-pre-wrap break-words">{turn.text}</p>
                   </li>)}
                 </ol>
+                {visibleTranscript.last.summary_attempt ? <div className="space-y-2 border-t border-pc-border pt-2">
+                  <p className="font-medium">{t('telegram_account.transcript.summary.title')}</p>
+                  <p className="text-xs text-pc-text-muted">{visibleTranscript.last.summary_attempt.provider_ref} · {visibleTranscript.last.summary_attempt.model}</p>
+                  {visibleTranscript.last.summary_attempt.result !== null
+                    ? <p className="whitespace-pre-wrap break-words">{visibleTranscript.last.summary_attempt.result}</p>
+                    : <p aria-live="polite">{t(visibleTranscript.last.summary_attempt.in_flight
+                      ? 'telegram_account.transcript.summary.pending' : 'telegram_account.transcript.summary.attempted')}</p>}
+                </div> : visibleTranscript.summaryRoute && <div className="space-y-2 border-t border-pc-border pt-2">
+                  <p>{visibleTranscript.summaryRoute.provider_ref} · {visibleTranscript.summaryRoute.model}</p>
+                  <p className="text-xs text-pc-text-muted">{t('telegram_account.transcript.summary.help')}</p>
+                  <Button variant="ghost" disabled={busy} onClick={summarizeTranscript}>{t('telegram_account.transcript.summary.generate')}</Button>
+                </div>}
               </div>}
             </div>}
           </div> : <p className="text-xs text-pc-text-muted">{t('telegram_account.voice_later')}</p>}

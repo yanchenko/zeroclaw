@@ -35,8 +35,8 @@ pub use tgcalls_engine::tgcalls_voice_factory;
 pub use voice_call::{VoiceEngine, VoiceEngineFactory};
 #[cfg(feature = "web-onboarding")]
 pub use web_onboarding::{
-    BeginEnrollment, LoginMethod, ManagedAccount, MissingNativeLibrary, SetupPreview, SetupStatus,
-    WebAccountController,
+    BeginEnrollment, LoginMethod, ManagedAccount, MissingNativeLibrary, PreparedVoiceSummary,
+    SetupPreview, SetupStatus, WebAccountController,
 };
 #[cfg(feature = "web-onboarding")]
 pub use web_vault::EnrollmentScope;

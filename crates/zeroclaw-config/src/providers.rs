@@ -368,6 +368,34 @@ impl ModelProviders {
         for_each_model_provider_slot!(emit_get)
     }
 
+    /// Exact explicit model alias for an auxiliary call that must not reroute.
+    /// A custom Codex endpoint can switch from OAuth to a gateway API key;
+    /// such an alternate-credential route is not an exact auxiliary choice.
+    pub fn find_exact_auxiliary_model(&self, reference: &str) -> Option<&ModelProviderConfig> {
+        let (family, alias) = reference.split_once('.')?;
+        let entry = self.find(family, alias)?;
+        let model = entry.model.as_deref()?.trim();
+        let codex = entry.requires_openai_auth
+            || matches!(
+                entry.kind.as_deref().map(str::trim),
+                Some("openai-codex" | "openai_codex" | "codex")
+            );
+        if family.is_empty()
+            || alias.is_empty()
+            || reference.len() > 256
+            || model.is_empty()
+            || model.len() > 256
+            || (codex
+                && entry
+                    .uri
+                    .as_deref()
+                    .is_some_and(|uri| !uri.trim().is_empty()))
+        {
+            return None;
+        }
+        Some(entry)
+    }
+
     pub fn find_by_name(&self, name: &str) -> Option<(&'static str, String, &ModelProviderConfig)> {
         if let Some((kind, alias)) = name.split_once('.') {
             macro_rules! emit_dotted {

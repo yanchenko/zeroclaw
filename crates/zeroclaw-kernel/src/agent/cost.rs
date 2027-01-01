@@ -736,6 +736,72 @@ pub fn check_tool_loop_budget() -> Option<BudgetCheck> {
         })
 }
 
+/// One explicitly selected, model-only auxiliary request. Reuse the normal
+/// budget and physical-attempt settlement without creating an agent turn,
+/// history, context-window fill, tools, or a resilient fallback route.
+pub async fn accounted_auxiliary_chat(
+    config: &Config,
+    agent_alias: &str,
+    tracker: Option<Arc<CostTracker>>,
+    provider_ref: &str,
+    model: &str,
+    messages: &[zeroclaw_api::model_provider::ChatMessage],
+) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+    use zeroclaw_api::model_provider::{ChatRequest, GenerationAttemptBudget, ToolRoundPolicy};
+    use zeroclaw_providers::dispatch::{AccountedChatScope, with_exact_dispatch_route};
+    use zeroclaw_providers::{ProviderDispatch, create_model_provider_from_ref_with_model};
+
+    let entry = config
+        .providers
+        .models
+        .find_exact_auxiliary_model(provider_ref)
+        .ok_or_else(|| anyhow::Error::msg("auxiliary model unavailable"))?;
+    anyhow::ensure!(
+        !model.is_empty() && entry.model.as_deref().map(str::trim) == Some(model),
+        "auxiliary model changed"
+    );
+    anyhow::ensure!(
+        !config.cost.enabled || tracker.is_some(),
+        "auxiliary cost tracker unavailable"
+    );
+    let context = tracker
+        .map(|tracker| tool_loop_cost_tracking_context_from_tracker(config, agent_alias, tracker))
+        .unwrap_or_else(ToolLoopCostTrackingContext::usage_only);
+    TOOL_LOOP_TURN_USAGE
+        .scope(
+            None,
+            TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(context), async {
+                crate::agent::turn::provider_call::enforce_tool_loop_budget()?;
+                let selected = create_model_provider_from_ref_with_model(config, provider_ref)?;
+                anyhow::ensure!(
+                    selected.model.as_deref() == Some(model),
+                    "auxiliary model changed"
+                );
+                let dispatch = ProviderDispatch::from_ref(selected.provider.as_ref());
+                let scope = AccountedChatScope::new();
+                let mut unsettled = SettleIfDropped::new(&scope);
+                let budget = GenerationAttemptBudget::new(1);
+                let result = scope
+                    .scope(with_exact_dispatch_route(
+                        provider_ref.to_owned(),
+                        model.to_owned(),
+                        dispatch.chat_with_attempt_budget(
+                            ChatRequest::new(messages),
+                            model,
+                            entry.temperature,
+                            ToolRoundPolicy::Batch,
+                            &budget,
+                        ),
+                    ))
+                    .await;
+                unsettled.disarm();
+                settle_provider_attempts(scope.take().attempts(), None);
+                result
+            }),
+        )
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,6 +810,164 @@ mod tests {
     use zeroclaw_config::schema::{Config, DeepseekModelProviderConfig, ModelProviderConfig};
     use zeroclaw_providers::ProviderDispatch;
     use zeroclaw_providers::dispatch::{AccountedChatScope, with_exact_dispatch_route};
+
+    #[tokio::test]
+    async fn accounted_auxiliary_chat_uses_exact_named_provider_and_budget() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use zeroclaw_config::schema::{OpenAIModelProviderConfig, WireApi};
+        let server = MockServer::start().await;
+        let alternate = MockServer::start().await;
+        let workspace = tempfile::TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.cost.enabled = true;
+        config.cost.daily_limit_usd = 0.001;
+        config.cost.enforcement.mode = "block".into();
+        for (alias, uri) in [("summary", server.uri()), ("alternate", alternate.uri())] {
+            config.providers.models.openai.insert(
+                alias.into(),
+                OpenAIModelProviderConfig {
+                    base: ModelProviderConfig {
+                        model: Some("fixture-model".into()),
+                        uri: Some(uri),
+                        api_key: Some("fixture-key".into()),
+                        wire_api: Some(WireApi::ChatCompletions),
+                        pricing: HashMap::from([
+                            ("fixture-model.input".into(), 1000.0),
+                            ("fixture-model.output".into(), 1000.0),
+                        ]),
+                        ..Default::default()
+                    },
+                },
+            );
+        }
+        let entry = config.providers.models.openai.get_mut("summary").unwrap();
+        entry.base.fallback = vec!["openai.alternate".into()];
+        entry.base.fallback_models = vec!["alternate-model".into()];
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id":"fixture-completion","object":"chat.completion","created":0,"model":"fixture-model",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"summary"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+        }))).expect(1).mount(&server).await;
+        let tracker = Arc::new(CostTracker::new(config.cost.clone(), workspace.path()).unwrap());
+        let messages = [
+            ChatMessage::system("Summarize"),
+            ChatMessage::user("bounded fixture content"),
+        ];
+        config
+            .providers
+            .models
+            .openai
+            .get_mut("summary")
+            .unwrap()
+            .base
+            .requires_openai_auth = true;
+        assert!(
+            accounted_auxiliary_chat(
+                &config,
+                "owner",
+                Some(tracker.clone()),
+                "openai.summary",
+                "fixture-model",
+                &messages
+            )
+            .await
+            .is_err()
+        );
+        config
+            .providers
+            .models
+            .openai
+            .get_mut("summary")
+            .unwrap()
+            .base
+            .requires_openai_auth = false;
+
+        assert!(
+            accounted_auxiliary_chat(
+                &config,
+                "owner",
+                Some(tracker.clone()),
+                "openai.missing",
+                "fixture-model",
+                &messages
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            accounted_auxiliary_chat(
+                &config,
+                "owner",
+                Some(tracker.clone()),
+                "openai.summary",
+                "other-model",
+                &messages
+            )
+            .await
+            .is_err()
+        );
+        let answer = accounted_auxiliary_chat(
+            &config,
+            "owner",
+            Some(tracker.clone()),
+            "openai.summary",
+            "fixture-model",
+            &messages,
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.text.as_deref(), Some("summary"));
+        let totals = tracker.get_summary().unwrap();
+        assert_eq!(totals.request_count, 1);
+        assert_eq!(totals.total_tokens, 15);
+        assert!(totals.daily_cost_usd > config.cost.daily_limit_usd);
+        assert!(
+            accounted_auxiliary_chat(
+                &config,
+                "owner",
+                Some(tracker),
+                "openai.summary",
+                "fixture-model",
+                &messages
+            )
+            .await
+            .is_err()
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let request: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(request["model"], "fixture-model");
+        assert!(
+            request
+                .get("tools")
+                .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty))
+        );
+        assert!(alternate.received_requests().await.unwrap().is_empty());
+        // An actual provider failure must not retry or visit either configured fallback.
+        server.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let second_dir = tempfile::TempDir::new().unwrap();
+        config.cost.daily_limit_usd = 10.0;
+        let tracker = Arc::new(CostTracker::new(config.cost.clone(), second_dir.path()).unwrap());
+        assert!(
+            accounted_auxiliary_chat(
+                &config,
+                "owner",
+                Some(tracker),
+                "openai.summary",
+                "fixture-model",
+                &messages
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert!(alternate.received_requests().await.unwrap().is_empty());
+    }
 
     #[test]
     fn turn_usage_is_zero_skips_empty_usage() {
