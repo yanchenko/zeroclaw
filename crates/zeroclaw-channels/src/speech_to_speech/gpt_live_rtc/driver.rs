@@ -976,6 +976,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn official_api_escaped_dialogue_fits_prompt_and_keeps_latest_caller() {
+        let mut p = api_protocol();
+        p.data_event(&api_started("live_fixture")).unwrap();
+        // Spoken source/config content, including literal quotes, backslashes
+        // and Unicode, can occupy many more bytes once JSON escaped.
+        let line = r#" {"path":"C:\資料\report.json","title":"отчёт"}"#;
+        let count = MAX_TEXT / line.len() - 2;
+        for i in 0..count {
+            let start = i as u64 * 100 + 1;
+            assert!(matches!(
+                p.data_event(&api_input(&format!("code-{i}"), start, start + 99, line))
+                    .unwrap(),
+                Some(OwnedVoiceEvent::Activity)
+            ));
+        }
+        let end = count as u64 * 100 + 1;
+        let request = " Which path should I use?";
+        p.data_event(&api_input("request", end, end + 100, request))
+            .unwrap();
+        let Some(OwnedVoiceEvent::Consult { id, prompt }) =
+            p.data_event(&api_delegation("request-del", end + 100)).unwrap()
+        else {
+            panic!("consult not routed");
+        };
+        assert_eq!(id, "request-del");
+        assert!(prompt.len() <= MAX_TEXT);
+        assert!(prompt.contains("omitted or truncated"));
+        let (_, dialogue) = prompt.split_once(TRANSCRIPT_PREFIX).unwrap();
+        let dialogue: Value = serde_json::from_str(dialogue).unwrap();
+        let caller = dialogue.as_array().unwrap().last().unwrap();
+        assert_eq!(caller["speaker"], "caller");
+        let text = caller["text"].as_str().unwrap();
+        assert!(text.ends_with(request));
+        assert!(text.contains(line));
+    }
+
+    #[test]
+    fn official_api_raw_oversized_delta_still_rejected() {
+        let mut p = api_protocol();
+        p.data_event(&api_started("live_fixture")).unwrap();
+        assert!(p.data_event(&api_input("oversized", 1, 2, &"a".repeat(MAX_TEXT + 1))).is_err());
+    }
+
     #[tokio::test]
     async fn official_api_data_channel_uses_same_peer_and_closes_with_exact_terminal_receipt() {
         use super::super::{ApiSessionMetadata, GptLivePeer, answer_peer, local_settings};
@@ -1048,12 +1092,43 @@ mod tests {
                 .unwrap(),
             Some(OwnedVoiceEvent::Ready)
         ));
+        // A long non-delegating dialogue is normal. Drain each admitted
+        // activity before sending the next fragment so this exercises the
+        // transcript budget rather than bounded transport queue overflow.
+        let earlier = " Мы обсуждали погоду, прогулки, море и планы на завтра.";
+        let count = MAX_TEXT / earlier.len() + 2;
+        for i in 0..count {
+            let start = i as u64 * 1000 + 1;
+            let mut delta = api_input(&format!("dialogue-{i}"), start, start + 999, earlier);
+            if i % 2 == 1 {
+                delta["type"] = json!("session.output_transcript.delta");
+            }
+            channel.send_text(delta.to_string()).await.unwrap();
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(3), session.events.recv())
+                    .await.unwrap(),
+                Some(OwnedVoiceEvent::Activity)
+            ));
+        }
+        assert!(!owner.is_cancelled());
+        assert_eq!(
+            session.control.send_capture([100; 320], Instant::now() + Duration::from_secs(2))
+                .await.unwrap(),
+            CaptureWriteOutcome::Written
+        );
+        answer.send_audio().await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), session.events.recv())
+                .await.unwrap(),
+            Some(OwnedVoiceEvent::Audio(samples)) if !samples.is_empty()
+        ));
+        let offset = count as u64 * 1000;
         channel
-            .send_text(api_input("utterance", 1, 50, "what is the time").to_string())
+            .send_text(api_input("utterance", offset + 1, offset + 50, "what is the time").to_string())
             .await
             .unwrap();
         channel
-            .send_text(api_delegation("del1", 60).to_string())
+            .send_text(api_delegation("del1", offset + 60).to_string())
             .await
             .unwrap();
         assert!(matches!(
@@ -1063,7 +1138,7 @@ mod tests {
             Some(OwnedVoiceEvent::Activity)
         ));
         assert!(
-            matches!(tokio::time::timeout(Duration::from_secs(3),session.events.recv()).await.unwrap(),Some(OwnedVoiceEvent::Consult{id,prompt}) if id=="del1" && prompt.contains("what is the time"))
+            matches!(tokio::time::timeout(Duration::from_secs(3),session.events.recv()).await.unwrap(),Some(OwnedVoiceEvent::Consult{id,prompt}) if id=="del1" && prompt.contains("what is the time") && prompt.contains("omitted or truncated") && prompt.len() <= MAX_TEXT)
         );
         session
             .control
@@ -1083,11 +1158,11 @@ mod tests {
         assert_eq!(reply["delegation_id"], "del1");
         assert_eq!(reply["content"], "fixture answer");
         channel
-            .send_text(api_input("next", 81, 90, "next question").to_string())
+            .send_text(api_input("next", offset + 81, offset + 90, "next question").to_string())
             .await
             .unwrap();
         channel
-            .send_text(api_delegation("del2", 100).to_string())
+            .send_text(api_delegation("del2", offset + 100).to_string())
             .await
             .unwrap();
         assert!(matches!(
@@ -1097,7 +1172,7 @@ mod tests {
             Some(OwnedVoiceEvent::Activity)
         ));
         assert!(
-            matches!(tokio::time::timeout(Duration::from_secs(3), session.events.recv()).await.unwrap(), Some(OwnedVoiceEvent::Consult { id, .. }) if id == "del2")
+            matches!(tokio::time::timeout(Duration::from_secs(3), session.events.recv()).await.unwrap(), Some(OwnedVoiceEvent::Consult { id, prompt }) if id == "del2" && prompt.contains("next question") && !prompt.contains("omitted or truncated"))
         );
         let terminal = session.terminal_status();
         channel
