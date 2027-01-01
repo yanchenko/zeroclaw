@@ -1,14 +1,56 @@
 //! Read-only, origin-scoped channel feature discovery.
 
 use async_trait::async_trait;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use zeroclaw_api::channel::ConversationCapabilityReadiness;
+use zeroclaw_api::channel::{CapabilityImplementation, ConversationCapabilityReadiness};
 use zeroclaw_api::tool::{TelegramPollOrigin, Tool, ToolExecutionContext, ToolOutput, ToolResult};
 use zeroclaw_config::policy::{SecurityPolicy, ToolOperation};
 
 use crate::poll::ChannelMapHandle;
+
+/// The boundary of an operation, not evidence that its requirements are met.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CapabilityScope {
+    Conversation,
+    Standalone,
+    CurrentReply,
+    CurrentTurn,
+    Message,
+    SopRoute,
+    RuntimeManaged,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DiscoveryReadiness {
+    NotEvaluated,
+    Available,
+    Unsupported,
+    Blocked,
+    Unknown,
+    Legacy,
+}
+
+#[derive(Serialize)]
+struct CapabilityStatus {
+    implementation: CapabilityImplementation,
+    scope: CapabilityScope,
+    readiness: DiscoveryReadiness,
+}
+
+impl CapabilityStatus {
+    fn declared(implementation: CapabilityImplementation, scope: CapabilityScope) -> Self {
+        Self {
+            implementation,
+            scope,
+            readiness: DiscoveryReadiness::NotEvaluated,
+        }
+    }
+}
 
 pub struct ChannelCapabilitiesTool {
     security: Arc<SecurityPolicy>,
@@ -96,23 +138,37 @@ impl Tool for ChannelCapabilitiesTool {
                 result.unwrap_or(Some(ConversationCapabilityReadiness::Unknown)),
         };
         let readiness = match readiness {
-            Some(ConversationCapabilityReadiness::Available) => "available",
-            Some(ConversationCapabilityReadiness::Unsupported) => "unsupported",
-            Some(ConversationCapabilityReadiness::Blocked) => "blocked",
-            Some(ConversationCapabilityReadiness::Unknown) => "unknown",
-            None => "legacy",
+            Some(ConversationCapabilityReadiness::Available) => DiscoveryReadiness::Available,
+            Some(ConversationCapabilityReadiness::Unsupported) => DiscoveryReadiness::Unsupported,
+            Some(ConversationCapabilityReadiness::Blocked) => DiscoveryReadiness::Blocked,
+            Some(ConversationCapabilityReadiness::Unknown) => DiscoveryReadiness::Unknown,
+            None => DiscoveryReadiness::Legacy,
         };
+        use CapabilityScope::*;
+        let declared = CapabilityStatus::declared;
         Ok(ToolResult {
             success: true,
             output: ToolOutput::json(json!({
                 "channel": channel,
-                "native_poll": {
-                    "implementation": declaration.native_poll,
-                    "readiness": readiness,
+                "native_poll": CapabilityStatus {
+                    implementation: declaration.native_poll,
+                    scope: Conversation,
+                    readiness,
                 },
-                "outbound_text": {"implementation": declaration.outbound_text},
-                "final_text_reply": {"implementation": declaration.final_text_reply},
-                "free_form_ask": {"implementation": declaration.free_form_ask},
+                "outbound_text": declared(declaration.outbound_text, Standalone),
+                "final_text_reply": declared(declaration.final_text_reply, CurrentReply),
+                "free_form_ask": declared(declaration.free_form_ask, Conversation),
+                "draft_updates": declared(declaration.draft_updates, RuntimeManaged),
+                "explicit_reaction_add": declared(declaration.explicit_reaction_add, Message),
+                "reaction_remove": declared(declaration.reaction_remove, Message),
+                "outbound_attachments": declared(declaration.outbound_attachments, Standalone),
+                "final_reply_attachment": declared(declaration.final_reply_attachment, CurrentReply),
+                "final_reply_sticker": declared(declaration.final_reply_sticker, CurrentReply),
+                "bound_text_question": declared(declaration.bound_text_question, CurrentTurn),
+                "turn_approval": declared(declaration.turn_approval, CurrentTurn),
+                "sop_approval": declared(declaration.sop_approval, SopRoute),
+                "typing_indicator": declared(declaration.typing_indicator, RuntimeManaged),
+                "automatic_ack": declared(declaration.automatic_ack, RuntimeManaged),
             })),
             error: None,
         })
