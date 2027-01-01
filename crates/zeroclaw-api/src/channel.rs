@@ -88,6 +88,49 @@ pub fn is_bounded_sticker_emoji(emoji: &str) -> bool {
         })
 }
 
+/// Adapter declaration, independent of conversation readiness and tool policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityImplementation {
+    Implemented,
+    Unsupported,
+    Unknown,
+}
+
+/// Capabilities explicitly declared by a migrated adapter. Unmigrated
+/// adapters return None; permissive legacy trait defaults are not evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ChannelCapabilityDeclaration {
+    pub native_poll: CapabilityImplementation,
+    pub outbound_text: CapabilityImplementation,
+    pub final_text_reply: CapabilityImplementation,
+    pub free_form_ask: CapabilityImplementation,
+}
+
+/// A checked native poll was not offered to the platform. Only explicit
+/// Unsupported permits a text fallback; Blocked/Unknown and actual send
+/// failures are terminal, never evidence that a different send is safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NativePollNotSent {
+    #[error("channel does not support native polls for this recipient")]
+    Unsupported,
+    #[error("native poll permission denied")]
+    Blocked,
+    #[error("native poll readiness unavailable")]
+    Unknown,
+}
+
+impl NativePollNotSent {
+    pub fn from_readiness(readiness: ConversationCapabilityReadiness) -> Option<Self> {
+        match readiness {
+            ConversationCapabilityReadiness::Available => None,
+            ConversationCapabilityReadiness::Unsupported => Some(Self::Unsupported),
+            ConversationCapabilityReadiness::Blocked => Some(Self::Blocked),
+            ConversationCapabilityReadiness::Unknown => Some(Self::Unknown),
+        }
+    }
+}
+
 /// Reserved `ChannelMessage.subject` prefix the git/forge channel uses to
 /// label SOP-ingress events. Routing is NOT keyed on this (see
 /// `ChannelMessage::internal_sop_event`); it exists so channels that fill
@@ -1465,6 +1508,11 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         false
     }
 
+    /// Static declaration only; never substitutes for execution-time checks.
+    fn capability_declaration(&self) -> Option<ChannelCapabilityDeclaration> {
+        None
+    }
+
     /// Whether this channel can post a native poll through [`Channel::send_poll`].
     /// Callers check this before offering one, so a channel without native
     /// polls keeps whatever fallback the caller already had.
@@ -1935,6 +1983,40 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// Create a new platform room/conversation when the channel supports it.
     async fn create_room(&self, _options: &RoomCreationOptions) -> anyhow::Result<String> {
         anyhow::bail!("channel does not support room creation")
+    }
+
+    /// Evaluate and attempt one current native poll operation. Adapters
+    /// whose send_poll already evaluates exact recipient readiness should
+    /// override this to reuse that send-time check, rather than probe twice.
+    /// Cancellation may withdraw the read-only readiness phase before
+    /// offering the write, but must never cause an already offered write to
+    /// be retried or classified as definitely undelivered. Direct send_poll
+    /// callers retain the adapter's authorization checks.
+    async fn send_poll_checked(
+        &self,
+        poll: &PollRequest,
+        cancellation: &CancellationToken,
+    ) -> anyhow::Result<()> {
+        let readiness = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => anyhow::bail!("native poll cancelled before offer"),
+            readiness = self.native_poll_readiness(&poll.recipient) => readiness,
+        }
+        .unwrap_or_else(|| {
+            if self.supports_native_polls() {
+                ConversationCapabilityReadiness::Available
+            } else {
+                ConversationCapabilityReadiness::Unsupported
+            }
+        });
+        anyhow::ensure!(
+            !cancellation.is_cancelled(),
+            "native poll cancelled before offer"
+        );
+        if let Some(reason) = NativePollNotSent::from_readiness(readiness) {
+            return Err(reason.into());
+        }
+        self.send_poll(poll).await
     }
 
     /// Post a native poll when the channel supports it.

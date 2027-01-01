@@ -31,7 +31,10 @@ enum PacedOp {
     /// A completed assistant response. Dispatches to `inner.send_final`.
     SendFinal(SendMessage),
     SendSticker(SendMessage, StickerSelection, FinalStickerPolicy),
-    SendPoll(PollRequest),
+    SendPoll {
+        poll: PollRequest,
+        cancellation: Option<CancellationToken>,
+    },
     /// A terminal draft write. Dispatches to `inner.finalize_draft_with_modality` so the
     /// channel edits the existing draft rather than posting a new message.
     FinalizeDraft {
@@ -50,7 +53,7 @@ impl PacedOp {
             Self::Send(message) | Self::SendFinal(message) | Self::SendSticker(message, _, _) => {
                 &message.recipient
             }
-            Self::SendPoll(poll) => &poll.recipient,
+            Self::SendPoll { poll, .. } => &poll.recipient,
             Self::FinalizeDraft { recipient, .. } => recipient,
         }
     }
@@ -61,7 +64,7 @@ impl PacedOp {
             Self::Send(message) | Self::SendFinal(message) | Self::SendSticker(message, _, _) => {
                 message.content.chars().count()
             }
-            Self::SendPoll(poll) => {
+            Self::SendPoll { poll, .. } => {
                 poll.question.chars().count()
                     + poll
                         .options
@@ -74,7 +77,7 @@ impl PacedOp {
     }
 
     fn requires_confirmation(&self) -> bool {
-        matches!(self, Self::SendPoll(_) | Self::SendSticker(..))
+        matches!(self, Self::SendPoll { .. } | Self::SendSticker(..))
     }
 
     /// Dispatch to the correct inner-channel method for this op.
@@ -87,7 +90,14 @@ impl PacedOp {
                     .send_final_sticker(&message, selection, policy_current)
                     .await
             }
-            Self::SendPoll(poll) => inner.send_poll(&poll).await,
+            Self::SendPoll {
+                poll,
+                cancellation: Some(cancellation),
+            } => inner.send_poll_checked(&poll, &cancellation).await,
+            Self::SendPoll {
+                poll,
+                cancellation: None,
+            } => inner.send_poll(&poll).await,
             Self::FinalizeDraft {
                 recipient,
                 message_id,
@@ -301,7 +311,7 @@ impl PacedChannel {
                 // The poll tool treats Ok as confirmation that the poll was posted.
                 if op.requires_confirmation() {
                     match &op {
-                        PacedOp::SendPoll(_) => {
+                        PacedOp::SendPoll { .. } => {
                             anyhow::bail!("paced channel queue full: native poll was not sent")
                         }
                         _ => anyhow::bail!("paced channel queue full: native sticker was not sent"),
@@ -816,6 +826,16 @@ impl Channel for PacedChannel {
         self.inner.invite_user(room_id, user_id).await
     }
 
+    fn capability_declaration(
+        &self,
+    ) -> Option<zeroclaw_api::channel::ChannelCapabilityDeclaration> {
+        self.inner.capability_declaration()
+    }
+
+    fn supports_outbound_send(&self) -> bool {
+        self.inner.supports_outbound_send()
+    }
+
     fn supports_native_polls(&self) -> bool {
         self.inner.supports_native_polls()
     }
@@ -831,7 +851,31 @@ impl Channel for PacedChannel {
         if !self.inner.supports_native_polls() {
             return self.inner.send_poll(poll).await;
         }
-        self.paced_dispatch(PacedOp::SendPoll(poll.clone())).await
+        self.paced_dispatch(PacedOp::SendPoll {
+            poll: poll.clone(),
+            cancellation: None,
+        })
+        .await
+    }
+
+    async fn send_poll_checked(
+        &self,
+        poll: &PollRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        // The worker owns delivery after physical offer, but an abandoned
+        // caller may still withdraw the read-only readiness phase. A child
+        // token also observes cancellation from any enclosing wrapper.
+        let cancellation = cancellation.child_token();
+        let _caller = cancellation.clone().drop_guard();
+        if !self.inner.supports_native_polls() {
+            return self.inner.send_poll_checked(poll, &cancellation).await;
+        }
+        self.paced_dispatch(PacedOp::SendPoll {
+            poll: poll.clone(),
+            cancellation: Some(cancellation),
+        })
+        .await
     }
 
     /// Must be forwarded explicitly: the trait default returns `None`, so
