@@ -28,7 +28,10 @@ or CI check. No new build or CI run is needed merely to review the body.
    and remaining gaps, security/compatibility/rollback, and correct linking
    verbs. Remove repeated explanations, unnecessary command dumps, and internal
    workflow/checkout problems that do not explain a real remaining evidence
-   gap. Keep material failure, privacy and limitation disclosures. There is no
+   gap. Omit temporary test-environment setup and cleanup (for example, adding
+   or removing a test-only chat grant) unless it is essential to reproduce the
+   behavior, explain the tested scope, or disclose a material remaining risk.
+   Keep material failure, privacy and limitation disclosures. There is no
    fixed word limit. Confirm screenshots or final-interface evidence when the
    upstream contract requires them. This editorial/source review cannot be
    delegated to a mechanical parser.
