@@ -138,7 +138,7 @@ def needed(path):
 
 
 def standard(path):
-    return any(path.is_relative_to(root) for root in ("/usr/lib", "/lib", "/lib64"))
+    return any(path.is_relative_to(root) for root in ("/usr/lib", "/usr/lib64", "/lib", "/lib64"))
 
 
 def system_dependencies(artifact, executable, bundled):

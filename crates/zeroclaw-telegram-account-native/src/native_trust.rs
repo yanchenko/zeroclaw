@@ -77,7 +77,7 @@ mod linux {
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     }
     fn standard(path: &Path) -> bool {
-        ["/usr/lib", "/lib", "/lib64"]
+        ["/usr/lib", "/usr/lib64", "/lib", "/lib64"]
             .iter()
             .any(|root| path.starts_with(root))
     }
@@ -405,7 +405,7 @@ mod linux {
             Err(error) => Err(error.into()),
         }
     }
-    fn verify_default_loader_directories() -> Result<()> {
+    pub(super) fn verify_default_loader_directories() -> Result<()> {
         let architecture = match std::env::consts::ARCH {
             "x86_64" => "x86_64-linux-gnu",
             "aarch64" => "aarch64-linux-gnu",
@@ -653,6 +653,13 @@ mod tests {
                 protected_resolution(protected).unwrap(),
                 protected.canonicalize().unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn standard_linux_loader_directories_resolve_through_root_managed_aliases() {
+        if ["x86_64", "aarch64"].contains(&std::env::consts::ARCH) {
+            verify_default_loader_directories().unwrap();
         }
     }
 
