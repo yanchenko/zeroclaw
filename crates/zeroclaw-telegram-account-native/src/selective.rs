@@ -652,6 +652,12 @@ pub(super) fn capture_fixture(
     capture_actor_text(&source, channel, window, crate::test_support::now())
 }
 
+// Workspace-only test source, shared with the Bot API tests. The native
+// crate is unpublished; this adds no public test API or runtime dependency.
+#[cfg(all(test, unix))]
+#[path = "../../zeroclaw-channels/src/telegram_inbound_contract.rs"]
+mod inbound_contract;
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -665,21 +671,15 @@ mod tests {
         let channel = actor.channel.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let listener = ::zeroclaw_spawn::spawn!(async move { channel.listen(tx).await });
-        for (id, format, emoji, expected) in [
-            (
-                7,
-                "stickerFormatWebp",
-                "😀",
-                "[Static sticker; associated emoji: 😀]",
-            ),
-            (
-                8,
-                "stickerFormatTgs",
-                "❤️",
-                "[Animated sticker (TGS); associated emoji: ❤️]",
-            ),
-            (9, "stickerFormatWebm", "", "[Video sticker (WebM)]"),
-        ] {
+        use super::inbound_contract::{self, StickerFormat};
+        for (index, case) in inbound_contract::STICKER_CASES.into_iter().enumerate() {
+            let id = index + 7;
+            let format = match case.format {
+                StickerFormat::Static => "stickerFormatWebp",
+                StickerFormat::Animated => "stickerFormatTgs",
+                StickerFormat::Video => "stickerFormatWebm",
+            };
+            let emoji = case.emoji.unwrap_or("");
             let channel = actor.channel.clone();
             let epoch = actor.epoch;
             let (receipt, update) = std::thread::spawn(move || {
@@ -735,9 +735,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(message.content, expected);
-            assert_eq!(message.reply_target, "42");
-            assert!(message.attachments.is_empty());
+            inbound_contract::assert_inbound_message(case.name, &message, case.expected);
             assert!(actor.channel.admit_inbound(&message).await.unwrap());
         }
         actor.channel.close().await.unwrap();
@@ -755,14 +753,25 @@ mod tests {
         let epoch = actor.epoch;
         let (receipt, update) = std::thread::spawn(move || {
             let mut raw = raw_fixture(now());
+            use super::inbound_contract;
+            let tasks: Vec<_> = inbound_contract::CHECKLIST_TASKS.iter().map(|task| {
+                let completed_by = if task.done {
+                    serde_json::json!({"@type":"messageSenderUser","user_id":inbound_contract::CHECKLIST_COMPLETER_ID})
+                } else {
+                    serde_json::Value::Null
+                };
+                serde_json::json!({
+                    "@type": "checklistTask", "id": task.id,
+                    "text": {"@type": "formattedText", "text": task.text, "entities": []},
+                    "completed_by": completed_by,
+                    "completion_date": if task.done { 1730000001 } else { 0 }
+                })
+            }).collect();
             raw["message"]["content"] = serde_json::json!({
                 "@type":"messageChecklist",
                 "list":{"@type":"checklist",
-                    "title":{"@type":"formattedText","text":"Packing","entities":[]},
-                    "tasks":[
-                        {"@type":"checklistTask","id":1,"text":{"@type":"formattedText","text":"Passport","entities":[]},"completed_by":null,"completion_date":0},
-                        {"@type":"checklistTask","id":2,"text":{"@type":"formattedText","text":"Tickets","entities":[]},"completed_by":{"@type":"messageSenderUser","user_id":991},"completion_date":1730000001}
-                    ],
+                    "title":{"@type":"formattedText","text":inbound_contract::CHECKLIST_TITLE,"entities":[]},
+                    "tasks": tasks,
                     "others_can_add_tasks":false,"can_add_tasks":false,"others_can_mark_tasks_as_done":true,"can_mark_tasks_as_done":false
                 }
             });
@@ -796,12 +805,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            message.content,
-            r#"[Checklist] {"title":"Packing","tasks":[{"id":1,"text":"Passport","done":false},{"id":2,"text":"Tickets","done":true}]}"#
+        inbound_contract::assert_inbound_message(
+            inbound_contract::CHECKLIST_NAME,
+            &message,
+            inbound_contract::CHECKLIST_EXPECTED,
         );
-        assert_eq!(message.reply_target, "42");
-        assert!(message.attachments.is_empty());
         assert!(actor.channel.admit_inbound(&message).await.unwrap());
         actor.channel.close().await.unwrap();
         listener.abort();
