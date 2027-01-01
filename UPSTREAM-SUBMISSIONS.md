@@ -22,8 +22,10 @@ or CI check. No new build or CI run is needed merely to review the body.
    and repeat a mixed snapshot. Do not treat a pending/skipped/missing run as a
    pass. Prior evidence may remain explicit historical evidence when relevant;
    describe current gaps honestly. Never claim fork fast CI is upstream/full CI.
-2. Draft a concise English body against the current template. Independently
-   review it against the actual diff and evidence: explain **why**, meaningful
+2. Draft a concise English body against the current template for external
+   reviewers, not a report of agent activity or internal implementation work.
+   Include only information that helps assess the PR and its actual evidence.
+   Independently review it against the actual diff and evidence: explain **why**, meaningful
    scope and unchanged behavior, genuinely useful A/B instructions, coverage
    and remaining gaps, security/compatibility/rollback, and correct linking
    verbs. Remove repeated explanations, unnecessary command dumps, and internal
