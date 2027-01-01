@@ -2247,6 +2247,31 @@ fn warn_if_high_frequency_agent_job(job: &CronJob) {
     }
 }
 
+/// Validate protected account delivery using the persisted job's effective owner.
+/// The same owner identity is forwarded unchanged to the live transport.
+fn validated_delivery_owner<'a>(
+    config: &'a Config,
+    job: &CronJob,
+    channel: &str,
+    target: &str,
+) -> Result<Option<&'a str>> {
+    let owner = resolve_owning_agent(config, job);
+    if zeroclaw_config::cron_delivery::is_private_account_delivery_namespace(channel.trim()) {
+        let alias = zeroclaw_config::cron_delivery::telegram_account_delivery_alias(channel)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Telegram Account delivery requires an exact text route")
+            })?;
+        let owner = owner
+            .ok_or_else(|| anyhow::anyhow!("Telegram Account delivery requires a job owner"))?;
+        let profile = config.telegram_account_web_profile(alias, owner)?;
+        anyhow::ensure!(
+            target == profile.owner_chat_id.to_string() && job.delivery.thread_id.is_none(),
+            "Telegram Account delivery requires the enrolled owner chat without a thread"
+        );
+    }
+    Ok(owner)
+}
+
 async fn deliver_if_configured(
     config: &Config,
     job: &CronJob,
@@ -2289,13 +2314,17 @@ async fn deliver_if_configured(
         anyhow::Error::msg("delivery.to is required for announce mode")
     })?;
 
-    deliver_announcement(
+    let owner = validated_delivery_owner(config, job, channel, target)?;
+
+    crate::announcement::deliver_announcement_addressed_for_agent(
         config,
         channel,
         target,
         delivery.thread_id.as_deref(),
         delivery.unfurl(),
         output,
+        zeroclaw_api::channel::PeerAddressing::Direct,
+        owner,
     )
     .await
     .map(|()| DeliveryDisposition::Delivered)
@@ -6437,7 +6466,7 @@ mod tests {
         // handler honours the `fail-delivery` failure contract used by the
         // delivery-classification tests so it composes regardless of order.
         register_delivery_fn(Box::new(
-            |_config, channel, _target, _thread, unfurl, output, _addressing| {
+            |_config, channel, _target, _thread, unfurl, output, _addressing, _owner| {
                 Box::pin(async move {
                     if channel == UNFURL_CHANNEL {
                         UNFURL_SEEN
@@ -6549,6 +6578,70 @@ mod tests {
             unfurl_media: None,
         };
         job
+    }
+
+    #[tokio::test]
+    async fn persisted_account_delivery_requires_the_owning_agent() {
+        use zeroclaw_config::schema::{TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT, TelegramAccountConfig};
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        let foreign = config.agents.get(TEST_AGENT).unwrap().clone();
+        config.agents.insert("foreign".into(), foreign);
+        config.agents.get_mut(TEST_AGENT).unwrap().channels =
+            vec![zeroclaw_config::providers::ChannelRef::new(
+                "telegram_account.private",
+            )];
+        config.channels.telegram_account.insert(
+            "private".into(),
+            TelegramAccountConfig {
+                enabled: true,
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+                api_id: 1,
+                native_library: "/trusted/libtdjson.so".into(),
+                state_directory: "/private/account".into(),
+                web_vault: Some(TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT.into()),
+                ..Default::default()
+            },
+        );
+        let mut delivery = announce_job().delivery;
+        delivery.channel = Some("telegram_account.private".into());
+        delivery.to = Some("42".into());
+        let persist = |agent| {
+            cron::add_agent_job(
+                &config,
+                agent,
+                None,
+                crate::cron::Schedule::Cron {
+                    expr: "*/5 * * * *".into(),
+                    tz: None,
+                },
+                "check",
+                SessionTarget::Isolated,
+                None,
+                Some(delivery.clone()),
+                false,
+                None,
+                true,
+            )
+            .unwrap()
+        };
+        let foreign_job = cron::get_job(&config, &persist("foreign").id).unwrap();
+        let owner_job = cron::get_job(&config, &persist(TEST_AGENT).id).unwrap();
+
+        let validate = |job: &CronJob| {
+            validated_delivery_owner(
+                &config,
+                job,
+                job.delivery.channel.as_deref().unwrap(),
+                job.delivery.to.as_deref().unwrap(),
+            )
+        };
+        assert!(validate(&foreign_job).is_err());
+        assert_eq!(validate(&owner_job).unwrap(), Some(TEST_AGENT));
     }
 
     #[tokio::test]

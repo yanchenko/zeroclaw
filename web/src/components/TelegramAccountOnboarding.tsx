@@ -30,6 +30,7 @@ interface Status {
   qr_matrix: string[] | null;
   candidate: Candidate | null;
   chat_allowed: boolean;
+  proactive_text_allowed: boolean;
   verified_username: string | null;
 }
 const phases = new Set(['idle', 'needs_setup', 'connecting', 'login', 'qr', 'confirm_owner',
@@ -65,6 +66,7 @@ export function TelegramAccountOnboarding() {
   const [loginMethod, setLoginMethod] = useState<'qr' | 'phone'>('qr');
   const [promptValue, setPromptValue] = useState('');
   const [allowChat, setAllowChat] = useState(false);
+  const [allowProactive, setAllowProactive] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const [authVersion, setAuthVersion] = useState(0);
@@ -76,7 +78,7 @@ export function TelegramAccountOnboarding() {
 
   const clearInputs = useCallback(() => {
     setPreview(null); setApiId(''); setApiHash(''); setDbKey('');
-    setPromptValue(''); setTrust(false); setAllowChat(false); setUsername(''); setLoginMethod('qr');
+    setPromptValue(''); setTrust(false); setAllowChat(false); setAllowProactive(false); setUsername(''); setLoginMethod('qr');
   }, []);
   const invalidate = useCallback(() => {
     authorityGeneration.current++;
@@ -105,7 +107,7 @@ export function TelegramAccountOnboarding() {
       if (!next || !phases.has(next.phase)) throw new Error('invalid setup status');
       if (next.phase === 'unavailable') {
         clearInputs();
-        setStatus({phase:'unavailable',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,verified_username:null});
+        setStatus({phase:'unavailable',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,proactive_text_allowed:false,verified_username:null});
       } else {
         setStatus(next);
       }
@@ -122,7 +124,7 @@ export function TelegramAccountOnboarding() {
         setFresh(false);
         clearInputs();
         setStatus(currentStatus => currentStatus ? {
-          phase:'unavailable',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,verified_username:null,
+          phase:'unavailable',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,proactive_text_allowed:false,verified_username:null,
         } : null);
         setError(true);
       }
@@ -175,7 +177,7 @@ export function TelegramAccountOnboarding() {
     return () => { alive = false; };
   }, [available, authVersion]);
   useEffect(() => { setPromptValue(''); }, [status?.setup_id, status?.prompt_id]);
-  useEffect(() => { setAllowChat(false); }, [status?.setup_id, status?.candidate?.alias, status?.candidate?.agent,
+  useEffect(() => { setAllowChat(false); setAllowProactive(false); }, [status?.setup_id, status?.candidate?.alias, status?.candidate?.agent,
     status?.candidate?.self_id, status?.candidate?.owner_id, status?.candidate?.owner_chat_id]);
 
   const action = async <T,>(work: () => Promise<T>, applied?: (value: T) => void) => {
@@ -296,20 +298,22 @@ export function TelegramAccountOnboarding() {
             <p>{t('telegram_account.chat_id')}: {candidate.owner_chat_id}</p>
             <p>{t('telegram_account.agent')}: {candidate.agent}</p>
           </div>
-          <label className="flex gap-2 text-sm"><input type="checkbox" checked={allowChat} onChange={e => setAllowChat(e.target.checked)} />{t('telegram_account.remember_chat')}</label>
-          <Button disabled={busy} onClick={() => void action(() => post('/confirm', { setup_id: status.setup_id, allow_chat: allowChat }))}>{t('telegram_account.finish')}</Button>
+          <label className="flex gap-2 text-sm"><input type="checkbox" checked={allowChat} onChange={e => { setAllowChat(e.target.checked); if (!e.target.checked) setAllowProactive(false); }} />{t('telegram_account.remember_chat')}</label>
+          <label className="flex gap-2 text-sm"><input type="checkbox" checked={allowChat && allowProactive} disabled={!allowChat || busy} onChange={e => setAllowProactive(e.target.checked)} />{t('telegram_account.remember_proactive_text')}</label>
+          <Button disabled={busy} onClick={() => void action(() => post('/confirm', { setup_id: status.setup_id, allow_chat: allowChat, proactive_text_allowed: allowChat && allowProactive }))}>{t('telegram_account.finish')}</Button>
         </div>
       )}
       {fresh && status.setup_id && ['connecting', 'login', 'qr', 'confirm_owner'].includes(phase) && (
         <Button variant="ghost" disabled={busy} onClick={() => {
-          setPromptValue(''); setAllowChat(false);
+          setPromptValue(''); setAllowChat(false); setAllowProactive(false);
           void action(() => post('/cancel', { setup_id: status.setup_id }));
         }}>{t('telegram_account.cancel')}</Button>
       )}
       {active && candidate && (
         <div className="space-y-2">
           <p className="text-sm">{t('telegram_account.alias')}: {candidate.alias} · {t('telegram_account.owner_id')}: {candidate.owner_id} · {t('telegram_account.agent')}: {candidate.agent}</p>
-          <label className="flex gap-2 text-sm"><input type="checkbox" checked={status.chat_allowed} disabled={busy} onChange={e => { const value = e.target.checked; void action(() => post('/consent', { allow_chat: value })); }} />{t('telegram_account.remember_chat')}</label>
+          <label className="flex gap-2 text-sm"><input type="checkbox" checked={status.chat_allowed} disabled={busy} onChange={e => { const value = e.target.checked; void action(() => post('/consent', { allow_chat: value, proactive_text_allowed: false })); }} />{t('telegram_account.remember_chat')}</label>
+          <label className="flex gap-2 text-sm"><input type="checkbox" checked={status.chat_allowed && status.proactive_text_allowed === true} disabled={busy || !status.chat_allowed} onChange={e => { const value = e.target.checked; void action(() => post('/consent', { allow_chat: true, proactive_text_allowed: value })); }} />{t('telegram_account.remember_proactive_text')}</label>
           <p className="text-xs text-pc-text-muted">{t('telegram_account.voice_later')}</p>
         </div>
       )}

@@ -641,6 +641,7 @@ pub enum AccountDraftAction {
 }
 #[derive(Clone)]
 enum OutboundPurpose {
+    OwnerProactive(u64),
     AgentFinal(String),
     AgentDraft {
         id: String,
@@ -725,8 +726,9 @@ impl OutboundHandoff {
     }
 }
 
-/// A one-shot command produced only after an exact current receipt. The
-/// transport owns final correlation; consuming this object ends the command.
+/// A one-shot command produced only under an exact current receipt or
+/// explicitly consented owner notification authority. The transport owns final
+/// correlation; consuming this object ends the command.
 pub struct OutboundText {
     handoff: Arc<OutboundHandoff>,
     purpose: OutboundPurpose,
@@ -767,7 +769,9 @@ impl ClaimedOutboundText {
     /// ordinary agent final replies retain their existing behavior.
     pub fn notice_reply_to(&self) -> Option<u64> {
         match &self.purpose {
-            OutboundPurpose::AgentFinal(_) | OutboundPurpose::AgentDraft { .. } => None,
+            OutboundPurpose::OwnerProactive(_)
+            | OutboundPurpose::AgentFinal(_)
+            | OutboundPurpose::AgentDraft { .. } => None,
             #[cfg(feature = "channel-speech-to-speech")]
             OutboundPurpose::LiveNotice(message_id) => Some(*message_id),
         }
@@ -1056,6 +1060,7 @@ impl SelectiveClock {
 }
 
 struct SelectiveGrant {
+    proactive_text: bool,
     authority: Authority,
     grant_secs: u64,
     stop: CancellationToken,
@@ -1110,6 +1115,7 @@ struct State {
     voice_permission_stop: CancellationToken,
     // Wall time is an actor-owned fact of the exact consent revision.
     selective_grant: Option<SelectiveGrant>,
+    proactive_ready: Arc<AtomicBool>,
     selective_clock: Arc<SelectiveClock>,
     pending: HashMap<String, Pending>,
     active: HashMap<String, Active>,
@@ -1127,6 +1133,23 @@ struct State {
     seen_native_calls: HashSet<(i32, i64)>,
 }
 impl State {
+    fn proactive_current(&self, captured: Authority, revision: u64) -> bool {
+        self.native_registered
+            && self.route.is_some()
+            && self.native_consent_revision == revision
+            && self.gate.check_chat(captured).is_ok()
+            && self.selective_grant.as_ref().is_some_and(|grant| {
+                grant.proactive_text && grant.authority == captured && !grant.stop.is_cancelled()
+            })
+    }
+
+    fn publish_proactive_readiness(&self) {
+        let ready = self.selective_grant.as_ref().is_some_and(|grant| {
+            self.proactive_current(grant.authority, self.native_consent_revision)
+        });
+        self.proactive_ready.store(ready, Ordering::Release);
+    }
+
     fn grant_identity(&self) -> Option<(Authority, u64)> {
         self.selective_grant
             .as_ref()
@@ -1237,7 +1260,7 @@ impl State {
             .map_err(|_| anyhow::Error::msg("account selective metadata denied"))?;
         Ok(())
     }
-    fn apply_consent(&mut self, chat: bool, voice: bool) -> Result<()> {
+    fn apply_consent(&mut self, chat: bool, voice: bool, proactive_text: bool) -> Result<()> {
         self.clear_captures();
         let now = self.selective_now()?;
         self.gate
@@ -1253,6 +1276,7 @@ impl State {
                 .filter(|(previous, _)| *previous == authority)
                 .map_or(now, |(_, previous)| previous);
             self.selective_grant = Some(SelectiveGrant {
+                proactive_text,
                 authority,
                 grant_secs,
                 stop: CancellationToken::new(),
@@ -1260,6 +1284,7 @@ impl State {
         } else {
             self.selective_grant = None;
         }
+        self.publish_proactive_readiness();
         Ok(())
     }
     fn media_current(&self, key: &MediaKey, epoch: NativeIdentityEpoch, stage: MediaStage) -> bool {
@@ -1328,6 +1353,7 @@ impl State {
         self.active.retain(|_, a| now < a.deadline);
     }
     fn clear_captures(&mut self) {
+        self.proactive_ready.store(false, Ordering::Release);
         self.pending_native_outgoing = None;
         if let Some(lease) = self.approved_native_outgoing.take() {
             self.gate.stop_call(lease.lease.token());
@@ -1445,6 +1471,7 @@ enum ActorTimeoutPolicy {
 /// All state/SQLite operations execute on one bounded dedicated worker; no DB
 /// operation runs on the async executor or holds a lock across await.
 struct Worker {
+    proactive_ready: Arc<AtomicBool>,
     tx: SyncSender<Work>,
     stop: CancellationToken,
     #[cfg(feature = "channel-speech-to-speech")]
@@ -1458,6 +1485,8 @@ impl Worker {
         let (done_tx, done_rx) = oneshot::channel();
         let stop = CancellationToken::new();
         let worker_stop = stop.clone();
+        let proactive_ready = Arc::new(AtomicBool::new(false));
+        let actor_proactive_ready = proactive_ready.clone();
         let selective_clock = Arc::new(SelectiveClock::default());
         let actor_clock = selective_clock.clone();
         std::thread::Builder::new()
@@ -1484,6 +1513,7 @@ impl Worker {
                         voice_permission_revision: 0,
                         voice_permission_stop: CancellationToken::new(),
                         selective_grant: None,
+                        proactive_ready: actor_proactive_ready,
                         selective_clock: actor_clock,
                         pending: HashMap::new(),
                         active: HashMap::new(),
@@ -1523,6 +1553,7 @@ impl Worker {
                 let _ = done_tx.send(());
             })?;
         let worker = Self {
+            proactive_ready,
             tx,
             stop,
             #[cfg(feature = "channel-speech-to-speech")]
@@ -1690,6 +1721,76 @@ pub struct TelegramAccountChannel {
     reaction_rx: Mutex<Option<async_mpsc::Receiver<NativeReactionOffer>>>,
 }
 impl TelegramAccountChannel {
+    async fn send_owner_text(&self, agent: Option<&str>, message: &SendMessage) -> Result<()> {
+        ensure!(
+            message.recipient == self.owner_chat_id.to_string()
+                && message.subject.is_none()
+                && message.thread_ts.is_none()
+                && message.in_reply_to.is_none()
+                && message.merged_in_reply_to.is_empty()
+                && message.references.is_empty()
+                && message.routed_peer.is_none()
+                && message.attachments.is_empty()
+                && !message.force_voice
+                && !message.error_notice
+                && !message.content.trim().is_empty()
+                && message.content.len() <= MAX_ACCOUNT_TEXT_BYTES,
+            "account standalone text denied"
+        );
+        let agent = agent.map(str::to_owned);
+        let text = message.content.clone();
+        let cancel = message.cancellation_token.clone();
+        let (completion, receipt) = oneshot::channel();
+        let handoff = Arc::new(OutboundHandoff::default());
+        let offer_handoff = handoff.clone();
+        let offer_cancel = cancel.clone();
+        let outbound = self.outgoing_tx.clone();
+        let enqueued = self
+            .worker
+            .call_before_native_handoff(move |s| {
+                let captured = s
+                    .gate
+                    .capture()
+                    .map_err(|_| anyhow::Error::msg("account identity unverified"))?;
+                let revision = s.native_consent_revision;
+                ensure!(
+                    s.proactive_current(captured, revision)
+                        && agent.as_ref().is_none_or(|agent| s
+                            .route
+                            .as_ref()
+                            .is_some_and(|(owner, _)| owner == agent))
+                        && !offer_cancel
+                            .as_ref()
+                            .is_some_and(CancellationToken::is_cancelled)
+                        && !completion.is_closed(),
+                    "account proactive text authority denied"
+                );
+                outbound
+                    .try_send(OutboundText {
+                        handoff: offer_handoff,
+                        purpose: OutboundPurpose::OwnerProactive(revision),
+                        captured,
+                        text,
+                        media: None,
+                        permission: None,
+                        cancel: offer_cancel,
+                        deadline: Instant::now() + COMMAND_TIMEOUT,
+                        completion,
+                    })
+                    .map_err(|_| anyhow::Error::msg("account outbound queue unavailable"))?;
+                Ok(())
+            })
+            .await;
+        if let Err(error) = enqueued {
+            if !handoff.retire_unoffered(true) {
+                self.worker.stop.cancel();
+                anyhow::bail!("account send outcome unknown");
+            }
+            return Err(error);
+        }
+        self.wait_outbound(receipt, cancel, handoff, COMMAND_TIMEOUT)
+            .await
+    }
     pub async fn open(
         alias: String,
         enrollment: AccountEnrollment,
@@ -2165,6 +2266,7 @@ impl TelegramAccountChannel {
                 } else {
                     s.route = Some((agent, history));
                 }
+                s.publish_proactive_readiness();
                 Ok(())
             })
             .await
@@ -2674,12 +2776,26 @@ impl TelegramAccountChannel {
     /// authority-changing command must fail closed, a definite stale ticket
     /// must not revoke an unrelated current identity.
     pub async fn grant_native_chat_consent(&self, ticket: NativeConsentTicket) -> Result<()> {
-        self.grant_native_consent(ticket, false).await
+        self.grant_native_chat_consent_with_proactive(ticket, false)
+            .await
+    }
+    pub async fn grant_native_chat_consent_with_proactive(
+        &self,
+        ticket: NativeConsentTicket,
+        proactive_text: bool,
+    ) -> Result<()> {
+        self.grant_native_consent(ticket, false, proactive_text)
+            .await
     }
     pub async fn grant_native_voice_consent(&self, ticket: NativeConsentTicket) -> Result<()> {
-        self.grant_native_consent(ticket, true).await
+        self.grant_native_consent(ticket, true, false).await
     }
-    async fn grant_native_consent(&self, ticket: NativeConsentTicket, voice: bool) -> Result<()> {
+    async fn grant_native_consent(
+        &self,
+        ticket: NativeConsentTicket,
+        voice: bool,
+        proactive_text: bool,
+    ) -> Result<()> {
         let mut guard = StopOnDrop::new(self.worker.stop.clone());
         let result = self
             .worker
@@ -2705,9 +2821,13 @@ impl TelegramAccountChannel {
                 s.native_consent_revision = next;
                 let (chat, current_voice) = s.gate.consent_flags();
                 if voice {
-                    s.apply_consent(chat, true)
+                    let proactive = s
+                        .selective_grant
+                        .as_ref()
+                        .is_some_and(|grant| grant.proactive_text);
+                    s.apply_consent(chat, true, proactive)
                 } else {
-                    s.apply_consent(true, current_voice)
+                    s.apply_consent(true, current_voice, proactive_text)
                 }
             })
             .await;
@@ -2734,9 +2854,13 @@ impl TelegramAccountChannel {
                     })?;
                 let (chat, current_voice) = s.gate.consent_flags();
                 if voice {
-                    s.apply_consent(chat, false)
+                    let proactive = s
+                        .selective_grant
+                        .as_ref()
+                        .is_some_and(|grant| grant.proactive_text);
+                    s.apply_consent(chat, false, proactive)
                 } else {
-                    s.apply_consent(false, current_voice)
+                    s.apply_consent(false, current_voice, false)
                 }
             })
             .await;
@@ -3234,6 +3358,9 @@ impl TelegramAccountChannel {
             .call_before_native_handoff(move |s| {
                 s.expire(Instant::now());
                 let purpose_allowed = match &offer.purpose {
+                    OutboundPurpose::OwnerProactive(revision) => {
+                        s.proactive_current(offer.captured, *revision)
+                    }
                     OutboundPurpose::AgentFinal(id) => s.active.get(id).is_some_and(|a| {
                         a.bound && a.sent && !a.claimed && a.captured == offer.captured
                     }),
@@ -3284,6 +3411,7 @@ impl TelegramAccountChannel {
                     None => None,
                 };
                 let deadline = match &offer.purpose {
+                    OutboundPurpose::OwnerProactive(_) => offer.deadline,
                     OutboundPurpose::AgentFinal(id) | OutboundPurpose::AgentDraft { id, .. } => {
                         let active = s
                             .active
@@ -3343,6 +3471,12 @@ impl TelegramAccountChannel {
                     "account native handoff authority denied"
                 );
                 match purpose {
+                    OutboundPurpose::OwnerProactive(revision) => {
+                        ensure!(
+                            s.proactive_current(captured, revision) && handoff.authorize(),
+                            "account proactive handoff denied"
+                        );
+                    }
                     OutboundPurpose::AgentFinal(id) => {
                         let active = s
                             .active
@@ -3452,6 +3586,9 @@ impl TelegramAccountChannel {
                     && s.gate.check_chat(claim.captured).is_ok()
                     && s.check_media_permission(claim.permission)
                     && match &claim.purpose {
+                        OutboundPurpose::OwnerProactive(revision) => {
+                            s.proactive_current(claim.captured, *revision)
+                        }
                         OutboundPurpose::AgentFinal(id) => s.active.get(id).is_some_and(|a| {
                             a.captured == claim.captured
                                 && a.bound
@@ -4408,11 +4545,20 @@ impl Channel for TelegramAccountChannel {
     async fn stop_typing(&self, recipient: &str) -> Result<()> {
         self.queue_typing(recipient, false).await
     }
-    async fn send(&self, _: &SendMessage) -> Result<()> {
-        anyhow::bail!("account generic send unsupported")
+    async fn send(&self, message: &SendMessage) -> Result<()> {
+        self.send_owner_text(None, message).await
+    }
+    async fn send_from_agent(&self, agent: &str, message: &SendMessage) -> Result<()> {
+        self.send_owner_text(Some(agent), message).await
     }
     fn supports_outbound_send(&self) -> bool {
+        !self.worker.stop.is_cancelled() && self.worker.proactive_ready.load(Ordering::Acquire)
+    }
+    fn supports_free_form_ask(&self) -> bool {
         false
+    }
+    async fn request_choice(&self, _: &str, _: &[String], _: Duration) -> Result<Option<String>> {
+        anyhow::bail!("account native questions unsupported")
     }
     fn supports_draft_updates(&self) -> bool {
         // Document permission may be restored mid-turn; an enabled final

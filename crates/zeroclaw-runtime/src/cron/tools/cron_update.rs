@@ -213,7 +213,7 @@ impl Tool for CronUpdateTool {
                                 "channel": {
                                     "type": "string",
                                     "pattern": cron::cron_delivery_channel_pattern(),
-                                    "description": "Channel to deliver output to. Use '<type>.<alias>' (e.g. 'telegram.work'); a bare type resolves only while that type has one configured instance. Supported types: telegram, discord, slack, mattermost, matrix, xmpp, qq, whatsapp, webhook, lark, feishu, dingtalk, wechat, signal, email, nostr. Unlike cron_add, this patch is never filled in from the current conversation."
+                                    "description": "Channel to deliver output to. Use '<type>.<alias>' (e.g. 'telegram.work'); a bare type resolves only while that type has one configured instance. Supported types: telegram, discord, slack, mattermost, matrix, xmpp, qq, whatsapp, webhook, lark, feishu, dingtalk, wechat, signal, email, nostr. Telegram Account supports only an exact telegram_account.<alias> text route to the enrolled owner, with proactive delivery enabled on the live account. Unlike cron_add, this patch is never filled in from the current conversation."
                                 },
                                 "to": {
                                     "type": "string",

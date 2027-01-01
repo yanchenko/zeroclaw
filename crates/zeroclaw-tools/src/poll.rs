@@ -302,6 +302,26 @@ impl Tool for PollTool {
 
         let recipient_id = recipient.unwrap_or_default();
 
+        use ConversationCapabilityReadiness::{Available, Blocked, Unknown};
+        // A transport without native polls can still report an exact negative
+        // readiness. Honor that evidence before invoking a structured choice
+        // or interpreting an unsupported choice as a dismissal. Native poll
+        // transports keep their established interactive-first order.
+        if !channel.supports_native_polls()
+            && matches!(
+                channel.native_poll_readiness(&recipient_id).await,
+                Some(Blocked | Unknown)
+            )
+        {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_tool_string(
+                    "tool-poll-readiness-unavailable",
+                )),
+            });
+        }
+
         let interactive_timeout =
             std::time::Duration::from_secs(duration_minutes.saturating_mul(60));
 
@@ -371,7 +391,6 @@ impl Tool for PollTool {
             }
         }
 
-        use ConversationCapabilityReadiness::{Available, Blocked, Unknown};
         let readiness = channel.native_poll_readiness(&recipient_id).await;
         if matches!(readiness, Some(Blocked | Unknown)) {
             return Ok(ToolResult {

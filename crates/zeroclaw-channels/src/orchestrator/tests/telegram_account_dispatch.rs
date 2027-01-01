@@ -361,7 +361,7 @@ async fn telegram_account_explicit_reaction_tool_is_owner_and_ingress_scoped() {
         let ingress = channel_ingress_context(&msg);
         let tool_for = |agent: &str| {
             let map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
-            populate_reaction_tool_channels(
+            populate_owner_scoped_tool_channels(
                 &mut map.write(),
                 &ctx.channels_by_name,
                 Some(&f.registration),
@@ -697,6 +697,86 @@ async fn telegram_account_poll_tool_blocks_known_and_stale_recipient_without_fal
 }
 
 #[tokio::test]
+async fn telegram_account_send_via_delivers_only_explicitly_authorized_owner_text() {
+    use zeroclaw_api::tool::Tool;
+    use zeroclaw_config::multi_agent::{AgentAlias, OutputModality, PeerGroupConfig, PeerUsername};
+    use zeroclaw_tools::send_via::SendViaTool;
+
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
+    let key = f.registration.key();
+    let tool_for = |agent: &str, peer: &str| {
+        let mut map = HashMap::new();
+        populate_owner_scoped_tool_channels(
+            &mut map,
+            &ctx.channels_by_name,
+            Some(&f.registration),
+            agent,
+        );
+        let groups = HashMap::from([(
+            "owner".to_owned(),
+            PeerGroupConfig {
+                channel: key.clone().into(),
+                agents: vec![AgentAlias::new(agent)],
+                external_peers: vec![PeerUsername::new(peer)],
+                output_modality: OutputModality::Text,
+                ..Default::default()
+            },
+        )]);
+        SendViaTool::new(
+            Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+            Arc::new(parking_lot::RwLock::new(map)),
+            Arc::new(move || groups.clone()),
+        )
+    };
+    let args = serde_json::json!({"target":"owner","body":"literal [IMAGE:/private.png]"});
+    let tool = tool_for("test-agent", "42");
+    assert!(!tool.execute(args.clone()).await.unwrap().success);
+    let ticket = f.prepare_native_chat_consent().await.unwrap();
+    f.grant_native_chat_consent_with_proactive(ticket, true)
+        .await
+        .unwrap();
+    assert!(f.supports_outbound_send());
+    let mut config = Config::default();
+    config
+        .agents
+        .insert("test-agent".into(), Default::default());
+    assert!(channel_map_for_agent(&config, "test-agent", &ctx.channels_by_name).is_empty());
+    config
+        .agents
+        .get_mut("test-agent")
+        .unwrap()
+        .channels
+        .push(key.clone().into());
+    assert!(channel_map_for_agent(&config, "test-agent", &ctx.channels_by_name).is_empty());
+    assert!(
+        !tool_for("other-agent", "42")
+            .execute(args.clone())
+            .await
+            .unwrap()
+            .success
+    );
+    assert!(
+        !tool_for("test-agent", "43")
+            .execute(args.clone())
+            .await
+            .unwrap()
+            .success
+    );
+    assert!(tool.execute(args.clone()).await.unwrap().success);
+    assert_eq!(
+        f.sends.lock().unwrap().as_slice(),
+        ["literal [IMAGE:/private.png]"]
+    );
+    f.revoke().await;
+    assert!(!f.supports_outbound_send());
+    assert!(!tool.execute(args).await.unwrap().success);
+    assert_eq!(f.sent_count(), 1);
+    f.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn telegram_account_dispatch_refusal_has_no_generic_outbound_capability() {
     let dir = crate::telegram_account::private_test_dir();
     let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
@@ -730,6 +810,144 @@ async fn telegram_account_dispatch_refusal_has_no_generic_outbound_capability() 
         !channel.supports_outbound_send(),
         "the no-reply notice caller must not attempt an unsupported generic send"
     );
+    f.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn telegram_account_announcement_requires_exact_live_proactive_route() {
+    use zeroclaw_api::channel::{LinkUnfurl, PeerAddressing};
+
+    let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
+    let previous = CRON_CHANNEL_REGISTRY
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let _restore = CronChannelRegistryRestore(previous);
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let _ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
+    let route = format!("{KIND}.{ALIAS}");
+    let mut config = Config::default();
+    config.channels.telegram_account.insert(
+        ALIAS.into(),
+        zeroclaw_config::schema::TelegramAccountConfig {
+            enabled: true,
+            account_generation: 1,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+            api_id: 1,
+            native_library: "/trusted/libtdjson.so".into(),
+            state_directory: "/private/account".into(),
+            web_vault: Some("encrypted_file".into()),
+            ..Default::default()
+        },
+    );
+    config.agents.insert(
+        "test-agent".into(),
+        zeroclaw_config::schema::AliasedAgentConfig {
+            channels: vec![route.clone().into()],
+            ..Default::default()
+        },
+    );
+    config
+        .agents
+        .insert("other-agent".into(), Default::default());
+    let deliver = |channel, target| {
+        deliver_announcement_addressed_for_agent(
+            &config,
+            channel,
+            target,
+            None,
+            LinkUnfurl::default(),
+            "scheduled reminder",
+            PeerAddressing::Direct,
+            Some("test-agent"),
+        )
+    };
+    let (_published, lease) = publish_cron_channel_registry(&[ConfiguredChannel {
+        display_name: "Telegram Account",
+        alias: Some(ALIAS.into()),
+        channel: f.channel.clone(),
+    }]);
+    let err = deliver(&route, "42").await.unwrap_err();
+    assert!(err.to_string().contains("not ready"));
+    assert_eq!(f.sent_count(), 0);
+
+    f.revoke().await;
+    let ticket = f.prepare_native_chat_consent().await.unwrap();
+    f.grant_native_chat_consent_with_proactive(ticket, true)
+        .await
+        .unwrap();
+    for invalid in [
+        KIND,
+        "telegram_account.wrong",
+        "telegram_account.PRIVATE",
+        "telegram_account_voice.private",
+    ] {
+        assert!(deliver(invalid, "42").await.is_err(), "{invalid}");
+    }
+    assert!(deliver(&route, "43").await.is_err());
+    for agent in [None, Some("other-agent")] {
+        assert!(
+            deliver_announcement_addressed_for_agent(
+                &config,
+                &route,
+                "42",
+                None,
+                LinkUnfurl::default(),
+                "unauthorized",
+                PeerAddressing::Direct,
+                agent,
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    // Even a fresh declaration claiming a different owning agent must not
+    // authorize an actor still bound to the original verified owner route.
+    let mut reassigned = config.clone();
+    reassigned
+        .agents
+        .get_mut("test-agent")
+        .unwrap()
+        .channels
+        .clear();
+    reassigned
+        .agents
+        .get_mut("other-agent")
+        .unwrap()
+        .channels
+        .push(route.clone().into());
+    assert!(
+        reassigned
+            .telegram_account_web_profile(ALIAS, "other-agent")
+            .is_ok()
+    );
+    assert!(
+        deliver_announcement_addressed_for_agent(
+            &reassigned,
+            &route,
+            "42",
+            None,
+            LinkUnfurl::default(),
+            "stale actor",
+            PeerAddressing::Direct,
+            Some("other-agent"),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(f.sent_count(), 0);
+
+    deliver(&route, "42").await.unwrap();
+    assert_eq!(f.sends.lock().unwrap().as_slice(), ["scheduled reminder"]);
+
+    drop(lease);
+    let err = deliver(&route, "42").await.unwrap_err();
+    assert!(err.to_string().contains("live registered account"));
+    assert_eq!(f.sent_count(), 1);
     f.close().await.unwrap();
 }
 
