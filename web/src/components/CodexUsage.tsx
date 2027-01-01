@@ -1,11 +1,23 @@
 import { useId } from 'react';
 import {
   type CodexUsageState,
+  type CodexUsageProblem,
   formatPercent,
   type CodexUsageOk,
   type CodexUsageWindow,
 } from '@/lib/codexUsage.logic';
-import { t } from '@/lib/i18n';
+import { t, type TranslationKey } from '@/lib/i18n';
+
+const PROBLEM_LABELS: Record<CodexUsageProblem, TranslationKey> = {
+  switching: 'agent.codex_usage_p_switching',
+  route_unavailable: 'agent.codex_usage_p_route_unavailable',
+  unsupported_route: 'agent.codex_usage_p_unsupported_route',
+  not_signed_in: 'agent.codex_usage_p_not_signed_in',
+  token_expired: 'agent.codex_usage_p_token_expired',
+  unavailable: 'agent.codex_usage_p_unavailable',
+  not_permitted: 'agent.codex_usage_p_not_permitted',
+  request_failed: 'agent.codex_usage_p_request_failed',
+};
 
 function localTime(iso: string): string {
   const date = new Date(iso);
@@ -70,7 +82,7 @@ export default function CodexUsage({ state, busy }: {
         {loading && <p className="text-pc-text-secondary">{t('agent.codex_usage_checking')}</p>}
         {busy && <p className="text-pc-text-secondary">{t('agent.codex_usage_busy')}</p>}
         {state.kind === 'problem' && (
-          <p className="text-status-error">{t(`agent.codex_usage_p_${state.problem}`)}</p>
+          <p className="text-status-error">{t(PROBLEM_LABELS[state.problem])}</p>
         )}
         {usage && <Windows usage={usage} />}
       </div>
