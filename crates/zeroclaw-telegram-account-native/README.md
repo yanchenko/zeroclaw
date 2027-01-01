@@ -89,8 +89,10 @@ the TDLib version/commit pinned by the deployed wrapper:
 The installer stops that explicitly named service and leaves it stopped. It installs
 the binary under /usr/local/lib/zeroclaw/tdlib/libtdjson.so and trusted pin
 under /etc/zeroclaw/tdlib-native-trust.json; the service user cannot modify
-or replace their path ancestors. Configure the account's local native library
-path to that exact installed artifact before restarting. Existing protected
+or replace their path ancestors. On Linux a blank account native library
+setting resolves directly to this managed path; no per-account override is
+required. An explicit administrator override must match a protected trusted
+pin before native load. Existing protected
 enrollments and pending login scopes must not silently move to another library
 or digest: if an existing exact scope does not match, use an explicit repair
 or enrollment procedure instead. Experimental pending records from older
