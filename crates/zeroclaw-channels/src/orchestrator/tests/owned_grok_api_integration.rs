@@ -133,7 +133,10 @@ async fn owned_grok_remote_close_before_end_drain_is_failure() {
 async fn owned_grok_end_session_case(graceful: bool) {
     use crate::speech_to_speech::{
         grok_live_ws::registered_grok_loopback,
-        media::{admitted_tracked_call_media, pcm48k::{CaptureDisposition, Pcm48kBridge}},
+        media::{
+            admitted_tracked_call_media,
+            pcm48k::{CaptureDisposition, Pcm48kBridge},
+        },
     };
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use futures_util::{SinkExt, StreamExt};

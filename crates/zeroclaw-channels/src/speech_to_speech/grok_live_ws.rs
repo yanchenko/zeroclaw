@@ -404,7 +404,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
                     // Decide whether the protocol admits this 20ms PCM frame
                     // before claiming it for the writer. A pending consultation
                     // refuses capture; no bytes have been offered to the socket.
-                    let pcm: Vec<_> = packet.frame.into_iter().flat_map(i16::to_le_bytes).collect();
+                    let pcm: Vec<_> = packet
+                        .frame
+                        .into_iter()
+                        .flat_map(i16::to_le_bytes)
+                        .collect();
                     let event = self.protocol.microphone(&pcm);
                     if Instant::now() >= deadline
                         || packet.admission.is_expired()

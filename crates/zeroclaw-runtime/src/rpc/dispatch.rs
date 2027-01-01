@@ -19996,7 +19996,9 @@ mod tests {
             let disk_before = std::fs::read(&config.config_path).unwrap();
             let live_before = toml::Value::try_from(&config).unwrap();
             let mut ctx = enforcement_ctx(config);
-            Arc::get_mut(&mut ctx).unwrap().compiled_speech_provider_modes = modes;
+            Arc::get_mut(&mut ctx)
+                .unwrap()
+                .compiled_speech_provider_modes = modes;
             let revision_before = ctx.config.revision();
             let (mut operator, mut rx) = local_operator(&ctx).await;
 
@@ -20044,7 +20046,13 @@ mod tests {
                 assert_eq!(created["result"]["created"], true, "{created}");
                 assert_ne!(ctx.config.revision(), revision_before);
                 let config = ctx.config.read();
-                assert!(config.providers.speech_to_speech.gemini_live.contains_key("selected"));
+                assert!(
+                    config
+                        .providers
+                        .speech_to_speech
+                        .gemini_live
+                        .contains_key("selected")
+                );
                 assert_ne!(std::fs::read(&config.config_path).unwrap(), disk_before);
             }
 
@@ -20079,7 +20087,13 @@ mod tests {
             .await;
             assert_eq!(deleted["result"]["deleted"], true, "{deleted}");
             let config = ctx.config.read();
-            assert!(!config.providers.speech_to_speech.gemini_live.contains_key("stored"));
+            assert!(
+                !config
+                    .providers
+                    .speech_to_speech
+                    .gemini_live
+                    .contains_key("stored")
+            );
             let on_disk = std::fs::read_to_string(&config.config_path).unwrap();
             assert!(!on_disk.contains("[providers.speech_to_speech.gemini_live.stored]"));
         }
