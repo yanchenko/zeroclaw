@@ -8,7 +8,7 @@ use std::sync::{
 use tokio_util::sync::CancellationToken;
 
 const MAX_BYTES: usize = 64 * 1024;
-const MAX_ROWS: usize = 256;
+pub(super) const MAX_ROWS: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TranscriptRole {
@@ -19,6 +19,8 @@ pub enum TranscriptRole {
 #[derive(Clone, Copy)]
 pub enum TranscriptUpdate {
     Fragment,
+    /// Standalone validated fragment with no proven turn correlation.
+    PartialFragment,
     FinalFragment,
     FinalSnapshot,
 }
@@ -85,12 +87,10 @@ impl Collector {
             pending.text.push_str(text);
         }
         self.bytes = self.bytes - old_bytes + text.len();
-        if matches!(
-            update,
-            TranscriptUpdate::FinalFragment | TranscriptUpdate::FinalSnapshot
-        ) && let Some(mut completed) = self.pending[index].take()
+        if !matches!(update, TranscriptUpdate::Fragment)
+            && let Some(mut completed) = self.pending[index].take()
         {
-            completed.finalized = true;
+            completed.finalized = !matches!(update, TranscriptUpdate::PartialFragment);
             self.turns.push(completed);
         }
         true

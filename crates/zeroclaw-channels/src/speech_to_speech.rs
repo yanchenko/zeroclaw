@@ -40,6 +40,7 @@ use gemini_owned::GeminiOwnedSession;
 use owned_provider::{
     CaptureWriteOutcome, OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession, OwnedVoiceTerminal,
 };
+use voice_transcript::TranscriptObserver;
 
 #[cfg(feature = "gemini-live-api")]
 const GEMINI_PROXY_SERVICE: &str = "model_provider.gemini";
@@ -1326,10 +1327,10 @@ impl SpeechToSpeechChannel {
         C: FnOnce() -> F,
         F: Future<Output = Result<Session, SessionError>>,
     {
-        self.run_owned_media(media, move |generation| async move {
+        self.run_owned_media(media, move |generation, observer| async move {
             let session = connect().await?;
             Ok(OwnedProvider::Gemini(GeminiOwnedSession::new(
-                session, generation,
+                session, generation, observer,
             )?))
         })
         .await
@@ -1403,8 +1404,26 @@ impl SpeechToSpeechChannel {
         C: FnOnce(CancellationToken) -> F,
         F: Future<Output = Result<OwnedVoiceSession>>,
     {
-        self.run_owned_media(media, move |generation| async move {
-            connect(generation).await.map(OwnedProvider::External)
+        self.run_registered_observed_provider(media, move |generation, _| connect(generation))
+            .await
+    }
+
+    /// The optional observer belongs to this exact admitted generation.
+    /// A trusted connector enables it only after validated provider readiness
+    /// and sends normalized observations outside the control/PCM event queue.
+    pub(crate) async fn run_registered_observed_provider<C, F>(
+        &self,
+        media: media::AdmittedCallMedia,
+        connect: C,
+    ) -> Result<()>
+    where
+        C: FnOnce(CancellationToken, Option<TranscriptObserver>) -> F,
+        F: Future<Output = Result<OwnedVoiceSession>>,
+    {
+        self.run_owned_media(media, move |generation, observer| async move {
+            connect(generation, observer)
+                .await
+                .map(OwnedProvider::External)
         })
         .await
     }
@@ -1415,17 +1434,18 @@ impl SpeechToSpeechChannel {
         connect: C,
     ) -> Result<()>
     where
-        C: FnOnce(CancellationToken) -> F,
+        C: FnOnce(CancellationToken, Option<TranscriptObserver>) -> F,
         F: Future<Output = Result<OwnedProvider>>,
     {
         let (tx, attachment) = self.reserve_owned_media(&media)?;
         let stop = media.stop.clone();
+        let observer = media.transcript_observer();
         let mut provider = tokio::select! {
             biased;
             _ = attachment.stop.notified() => return Ok(()),
             _ = stop.cancelled() => return Ok(()),
             _ = tx.closed() => anyhow::bail!("owned dispatcher closed"),
-            result = tokio::time::timeout(MEDIA_CONNECT_TIMEOUT, async { connect(stop.clone()).await }) => {
+            result = tokio::time::timeout(MEDIA_CONNECT_TIMEOUT, async { connect(stop.clone(), observer).await }) => {
                 result.map_err(|_| anyhow::Error::msg("media provider connection timed out"))?
                     .map_err(|_| anyhow::Error::msg("media provider connection failed"))?
             }
@@ -1470,10 +1490,7 @@ impl SpeechToSpeechChannel {
                         };
                         match event {
                             Some(OwnedVoiceEvent::Activity) => {},
-                            Some(OwnedVoiceEvent::Ready) if !ready => {
-                                ready = true;
-                                media.transcript_ready();
-                            },
+                            Some(OwnedVoiceEvent::Ready) if !ready => ready = true,
                             Some(OwnedVoiceEvent::Consult { id, prompt }) if ready => {
                                 anyhow::ensure!(!id.is_empty() && id.len() <= 512, "invalid media delegation ID");
                                 anyhow::ensure!(seen.len() < MAX_DELEGATIONS && seen.insert(id.clone()),

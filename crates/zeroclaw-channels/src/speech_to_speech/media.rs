@@ -326,10 +326,8 @@ impl AdmittedCallMedia {
         Ok(observation)
     }
 
-    pub(super) fn transcript_ready(&self) {
-        if let Some(observer) = &self.transcript {
-            observer.ready();
-        }
+    pub(super) fn transcript_observer(&self) -> Option<TranscriptObserver> {
+        self.transcript.clone()
     }
 
     pub(super) fn is_tracked(&self) -> bool {
@@ -450,7 +448,7 @@ mod transcript_tests {
             "before ready",
             TranscriptUpdate::FinalFragment,
         );
-        first.transcript_ready();
+        stale.ready();
         stale.observe(
             TranscriptRole::Caller,
             "first call",
@@ -468,8 +466,8 @@ mod transcript_tests {
         let (_replacement_endpoint, mut second) = admitted_call_media("desk", &owner).unwrap();
         assert!(second.transcript.is_none());
         let mut second_observation = second.observe_transcript().unwrap();
-        second.transcript_ready();
         let observer = second.transcript.as_ref().unwrap();
+        observer.ready();
         observer.observe(
             TranscriptRole::Assistant,
             "replacement",

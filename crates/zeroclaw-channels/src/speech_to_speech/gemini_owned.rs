@@ -3,6 +3,7 @@
 use super::{
     CONTROL_ACK_TIMEOUT, OwnedProviderEvent, SpeechToSpeechChannel, oldest_ack,
     owned_provider::{CaptureWriteOutcome, OwnedVoiceEvent},
+    voice_transcript::{TranscriptObserver, TranscriptRole, TranscriptUpdate},
 };
 use anyhow::{Result, ensure};
 use std::time::Instant;
@@ -11,17 +12,24 @@ use zeroclaw_gemini_live::session::{
     ClientTextSender, ControlOutcome, ControlReceipt, Event, Expiry, Session,
 };
 
+use zeroclaw_gemini_live::types::Role;
+
 const MAX_PENDING_ACKS: usize = 64;
 
 pub(super) struct GeminiOwnedSession {
     session: Session,
     generation: CancellationToken,
+    observer: Option<TranscriptObserver>,
     acks: Vec<(String, ControlReceipt)>,
     terminal: Option<String>,
 }
 
 impl GeminiOwnedSession {
-    pub(super) fn new(session: Session, generation: CancellationToken) -> Result<Self> {
+    pub(super) fn new(
+        session: Session,
+        generation: CancellationToken,
+        observer: Option<TranscriptObserver>,
+    ) -> Result<Self> {
         ensure!(
             session.is_single_connection(),
             "media requires a single provider connection"
@@ -29,6 +37,7 @@ impl GeminiOwnedSession {
         Ok(Self {
             session,
             generation,
+            observer,
             acks: Vec::new(),
             terminal: None,
         })
@@ -57,6 +66,9 @@ impl GeminiOwnedSession {
         Ok(match event {
             Some(Event::SessionOpened { is_reconnect, .. }) => {
                 ensure!(!is_reconnect, "media provider reopened");
+                if let Some(observer) = &self.observer {
+                    observer.ready();
+                }
                 Some(OwnedVoiceEvent::Ready)
             }
             Some(Event::ToolCall { name, id, args }) if name == "consult_agent" => {
@@ -80,8 +92,35 @@ impl GeminiOwnedSession {
                 return Ok(Some(OwnedProviderEvent::Acknowledge(id)));
             }
             Some(Event::OutputAudio(samples)) => Some(OwnedVoiceEvent::Audio(samples)),
-            Some(Event::Interrupted) => Some(OwnedVoiceEvent::Interrupted),
-            Some(Event::TurnComplete) => Some(OwnedVoiceEvent::TurnComplete),
+            Some(Event::Transcript { role, text, final_ }) => {
+                if let Some(observer) = &self.observer {
+                    observer.observe(
+                        match role {
+                            Role::User => TranscriptRole::Caller,
+                            Role::Model => TranscriptRole::Assistant,
+                        },
+                        &text,
+                        if final_ {
+                            TranscriptUpdate::FinalFragment
+                        } else {
+                            TranscriptUpdate::Fragment
+                        },
+                    );
+                }
+                Some(OwnedVoiceEvent::Activity)
+            }
+            Some(Event::Interrupted) => {
+                if let Some(observer) = &self.observer {
+                    observer.interrupted();
+                }
+                Some(OwnedVoiceEvent::Interrupted)
+            }
+            Some(Event::TurnComplete) => {
+                if let Some(observer) = &self.observer {
+                    observer.turn_complete();
+                }
+                Some(OwnedVoiceEvent::TurnComplete)
+            }
             Some(Event::SessionClosed { .. }) => Some(OwnedVoiceEvent::Closed),
             Some(_) => Some(OwnedVoiceEvent::Activity),
             None => None,

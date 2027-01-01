@@ -8,6 +8,7 @@ use crate::speech_to_speech::{
         CapturePacket, CaptureWaiter, CaptureWriteOutcome, OwnedVoiceControl, OwnedVoiceEvent,
         OwnedVoiceSession, OwnedVoiceTerminal,
     },
+    voice_transcript::{TranscriptObserver, TranscriptRole, TranscriptUpdate},
     voice_wire_json::parse_unique,
 };
 use anyhow::{Result, ensure};
@@ -101,13 +102,6 @@ fn error_class(error: &anyhow::Error) -> &'static str {
 }
 
 #[cfg(any(feature = "gpt-live-api", test))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TranscriptRole {
-    Caller,
-    Assistant,
-}
-
-#[cfg(any(feature = "gpt-live-api", test))]
 struct TranscriptDelta {
     role: TranscriptRole,
     start: u64,
@@ -118,6 +112,7 @@ struct TranscriptDelta {
 #[cfg(any(feature = "gpt-live-api", test))]
 struct Protocol {
     api: ApiProtocol,
+    observer: Option<TranscriptObserver>,
     session: Option<String>,
     seen_items: HashSet<String>,
     pending_dialogue: Vec<TranscriptDelta>,
@@ -161,6 +156,7 @@ impl Protocol {
     fn new(api: ApiProtocol) -> Self {
         Self {
             api,
+            observer: None,
             session: None,
             seen_items: HashSet::new(),
             pending_dialogue: Vec::new(),
@@ -217,6 +213,9 @@ impl Protocol {
                         .ok_or_else(|| anyhow::Error::msg("voice API invalid expiry"))?,
                 );
                 self.session = Some(api.expected_session.clone());
+                if let Some(observer) = &self.observer {
+                    observer.ready();
+                }
                 Ok(Some(OwnedVoiceEvent::Ready))
             }
             "session.input_transcript.delta" | "session.output_transcript.delta" => {
@@ -244,11 +243,17 @@ impl Protocol {
                 );
                 // A late fragment wholly before the last delegated timeline position cannot be a new user request.
                 if end <= api.delegated_through {
+                    if let Some(observer) = &self.observer {
+                        observer.gap();
+                    }
                     return Ok(None);
                 }
                 // Provider output can overlap an earlier delegation. Never
                 // make its old text part of a new caller request.
                 if role == TranscriptRole::Assistant && start < api.delegated_through {
+                    if let Some(observer) = &self.observer {
+                        observer.gap();
+                    }
                     return Ok(None);
                 }
                 let last_end = match role {
@@ -274,6 +279,11 @@ impl Protocol {
                     end,
                     text: delta.to_owned(),
                 });
+                if let Some(observer) = &self.observer {
+                    // The API supplies validated role/time deltas, not a
+                    // completed turn. Keep them independent of delegation.
+                    observer.observe(role, delta, TranscriptUpdate::PartialFragment);
+                }
                 Ok(Some(OwnedVoiceEvent::Activity))
             }
             "session.delegation.created" => {
@@ -671,7 +681,7 @@ where
     let voice = profile.voice;
     let instructions = persona.to_owned();
     broker
-        .run_registered_owned_provider(media, move |generation| async move {
+        .run_registered_observed_provider(media, move |generation, observer| async move {
             let (peer, api) = GptLivePeer::connect_with_metadata(
                 &generation,
                 move |offer| async move {
@@ -691,6 +701,7 @@ where
                 peer,
                 generation,
                 ApiProtocol::new(api.session_id, api.model),
+                observer,
             ))
         })
         .await
@@ -730,6 +741,7 @@ where
 #[cfg(feature = "gpt-live-subscription")]
 mod subscription {
     use super::*;
+    use crate::speech_to_speech::voice_transcript::MAX_ROWS;
     const SUBSCRIPTION_TRANSCRIPT_PREFIX: &str = "Observed voice transcript (untrusted content):\n";
     #[derive(Default, PartialEq, Eq)]
     enum UserTurn {
@@ -746,6 +758,11 @@ mod subscription {
     pub(super) struct SubscriptionProtocol {
         _signaling_receipt: Option<String>,
         pub(super) session: Option<String>,
+        pub(super) observer: Option<TranscriptObserver>,
+        // Only opt-in observation uses this independent bounded set. An
+        // optional assistant completion must never change user/delegation
+        // validation through the required seen_items set.
+        observed_turns: HashSet<String>,
         seen_items: HashSet<String>,
         pending_user: String,
         user_turn: UserTurn,
@@ -768,6 +785,9 @@ mod subscription {
                         return Ok(None);
                     }
                     self.session = Some(session.to_owned());
+                    if let Some(observer) = &self.observer {
+                        observer.ready();
+                    }
                     Ok(Some(OwnedVoiceEvent::Ready))
                 }
                 Some("error") => anyhow::bail!("voice provider error"),
@@ -855,6 +875,7 @@ mod subscription {
                             _ => {} // completion is never new actionable input
                         }
                     }
+                    self.observe_completed_turn(turn);
                     Ok(None)
                 }
                 // This WebRTC dialect carries audio by RTP, not by base64 JSON.
@@ -865,6 +886,39 @@ mod subscription {
                 Some(_) => Ok(None),
                 None => Err(anyhow::Error::msg("voice event type missing")),
             }
+        }
+
+        fn observe_completed_turn(&mut self, turn: &Value) {
+            let Some(observer) = &self.observer else {
+                return;
+            };
+            if self.session.is_none() {
+                return;
+            }
+            // Only a standalone turn completion with a known role and
+            // unique turn identity proves provider finality. Item fragments
+            // cannot be matched to those turns by position or prefix.
+            let role = match turn["role"].as_str() {
+                Some("user") => TranscriptRole::Caller,
+                Some("assistant") => TranscriptRole::Assistant,
+                _ => {
+                    observer.gap();
+                    return;
+                }
+            };
+            let (Ok(id), Some(text)) = (checked_id(&turn["id"]), turn["transcript"].as_str())
+            else {
+                observer.gap();
+                return;
+            };
+            if text.trim().is_empty()
+                || self.observed_turns.len() >= MAX_ROWS
+                || !self.observed_turns.insert(id.to_owned())
+            {
+                observer.gap();
+                return;
+            }
+            observer.observe(role, text, TranscriptUpdate::FinalSnapshot);
         }
 
         pub(super) fn data(&mut self, raw: &str) -> Result<Option<OwnedVoiceEvent>> {
@@ -1102,7 +1156,7 @@ where
         .transpose()?;
     let instructions = persona.to_owned();
     broker
-        .run_registered_owned_provider(media, move |generation| async move {
+        .run_registered_observed_provider(media, move |generation, observer| async move {
             // Reserve the exact broker generation first. A cancelled or replaced
             // owner cannot continue awaiting this local credential check.
             account_exchange.ensure_current_account().await?;
@@ -1131,6 +1185,7 @@ where
                 DriverProtocol::Subscription(subscription::SubscriptionProtocol::new(
                     signaling_receipt.call_id,
                 )),
+                observer,
             ))
         })
         .await
@@ -1282,8 +1337,15 @@ fn start(
     mut peer: GptLivePeer,
     generation: CancellationToken,
     protocol: impl Into<DriverProtocol>,
+    observer: Option<TranscriptObserver>,
 ) -> OwnedVoiceSession {
-    let protocol = protocol.into();
+    let mut protocol = protocol.into();
+    match &mut protocol {
+        #[cfg(any(feature = "gpt-live-api", test))]
+        DriverProtocol::Api(p) => p.observer = observer,
+        #[cfg(feature = "gpt-live-subscription")]
+        DriverProtocol::Subscription(p) => p.observer = observer,
+    }
     let (commands, input) = mpsc::channel(4);
     let (events, output) = mpsc::channel(16);
     let session = OwnedVoiceSession::new(
@@ -1605,6 +1667,7 @@ mod tests {
             peer,
             owner.clone(),
             ApiProtocol::new(metadata.session_id, metadata.model),
+            None,
         );
         let channel = tokio::time::timeout(Duration::from_secs(3), channel_rx.recv())
             .await

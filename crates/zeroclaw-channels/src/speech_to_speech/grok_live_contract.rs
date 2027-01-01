@@ -35,6 +35,8 @@ type Result<T> = std::result::Result<T, Fault>;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Event {
     Ignored,
+    /// A wire event is accepted, but its transcript coverage is not established.
+    ObservationGap,
     Ready,
     Consult {
         response_id: String,
@@ -342,7 +344,11 @@ impl GrokContract {
                     return Err(Fault::Invalid);
                 }
                 r.completed = true;
-                Ok(Event::Ignored)
+                Ok(if r.audio_bytes > 0 && !r.transcript {
+                    Event::ObservationGap
+                } else {
+                    Event::Ignored
+                })
             }
             // Documented intermediate notifications do not grant authority,
             // create actions, or release the continuation gate.
@@ -358,8 +364,10 @@ impl GrokContract {
             }
             "conversation.item.added"
             | "input_audio_buffer.speech_stopped"
-            | "input_audio_buffer.committed"
-            | "conversation.item.input_audio_transcription.completed" => Ok(Event::Ignored),
+            | "input_audio_buffer.committed" => Ok(Event::Ignored),
+            // No admitted input-item correlation exists in this contract.
+            // Do not treat the provider's caller text as an observed turn.
+            "conversation.item.input_audio_transcription.completed" => Ok(Event::ObservationGap),
             // Barge-in needs the exact played duration of an interrupted output
             // item for conversation.item.truncate; a completed-turn receipt is
             // not such evidence. Close rather than fake a playback position.
