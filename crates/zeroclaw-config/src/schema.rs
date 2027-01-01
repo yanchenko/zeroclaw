@@ -20398,7 +20398,7 @@ pub fn trusted_dm_user_id(entry: &str) -> Option<i64> {
 fn exact_account_dm_user_id(entry: &str) -> Option<u64> {
     trusted_dm_user_id(entry)
         .and_then(|id| u64::try_from(id).ok())
-        .filter(|id| *id <= (1u64 << 53) - 1 && id.to_string() == entry)
+        .filter(|id| *id < (1u64 << 53) && id.to_string() == entry)
 }
 
 /// The only supported local ordinary-account onboarding vault backend.
