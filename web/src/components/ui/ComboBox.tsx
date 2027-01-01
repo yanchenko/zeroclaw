@@ -179,6 +179,7 @@ export function ComboBox({
           id={listboxId}
           role="listbox"
           tabIndex={-1}
+          onMouseDown={(e) => e.preventDefault()}
           className="absolute z-30 mt-1 max-h-60 w-full overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-surface p-1 shadow-[var(--pc-shadow-md)]"
         >
           {filtered.length === 0 ? (
@@ -194,7 +195,6 @@ export function ComboBox({
                     role="option"
                     id={`${listboxId}-option-${i}`}
                     tabIndex={-1}
-                    onMouseDown={(e) => e.preventDefault()}
                     aria-selected={sel}
                     data-cb-index={i}
                     onMouseMove={() => setActive(i)}

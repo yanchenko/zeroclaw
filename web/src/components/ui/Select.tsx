@@ -143,6 +143,7 @@ export function Select({
           id={listboxId}
           role="listbox"
           tabIndex={-1}
+          onMouseDown={(e) => e.preventDefault()}
           className="absolute z-30 mt-1 max-h-60 w-full overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-surface p-1 shadow-[var(--pc-shadow-md)]"
         >
           {options.map((o, i) => {
@@ -155,7 +156,6 @@ export function Select({
                   role="option"
                   id={`${listboxId}-option-${i}`}
                   tabIndex={-1}
-                  onMouseDown={(e) => e.preventDefault()}
                   aria-selected={sel}
                   data-idx={i}
                   onMouseMove={() => setActive(i)}
