@@ -2919,6 +2919,21 @@ mod scheduling_tests {
     }
 
     #[test]
+    fn startup_rehydrates_the_verified_existing_private_chat() {
+        let enrolled = AccountEnrollment {
+            account_generation: 1,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+        };
+        let request = serde_json::to_value(verification_chat_request(enrolled).unwrap()).unwrap();
+        assert_eq!(
+            request,
+            serde_json::json!({"@type":"createPrivateChat","user_id":42,"force":false})
+        );
+    }
+
+    #[test]
     fn queued_unrelated_event_then_revocation_precedes_any_outbound_handoff() {
         // Exercise the actual receive-to-handoff dispatcher with a fake
         // ordered receive stream, without constructing native ClientId or

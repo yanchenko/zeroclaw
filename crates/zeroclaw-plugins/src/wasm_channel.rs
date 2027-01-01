@@ -29,8 +29,8 @@ use wasmtime::component::Component;
 use wasmtime::component::Linker;
 use zeroclaw_api::attribution::{Attributable, ChannelKind, Role};
 use zeroclaw_api::channel::{
-    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, ListenerHealth,
-    SendMessage,
+    CapabilityImplementation, Channel, ChannelApprovalRequest, ChannelApprovalResponse,
+    ChannelCapabilityDeclaration, ChannelMessage, ListenerHealth, SendMessage,
 };
 use zeroclaw_api::media::MediaAttachment;
 use zeroclaw_api::webhook::{
@@ -1075,6 +1075,54 @@ fn from_wit_approval_response(r: WitApprovalResponse) -> ChannelApprovalResponse
 impl Channel for WasmChannel {
     fn name(&self) -> &str {
         self.endpoint.channel_type()
+    }
+
+    fn capability_declaration(&self) -> Option<ChannelCapabilityDeclaration> {
+        use CapabilityImplementation::{Implemented, Unknown, Unsupported};
+        use ChannelCapabilities as Caps;
+
+        // These flags are captured at admission. Discovery must not call the
+        // guest, and partially advertised operation groups are not implementations.
+        let group = |flags: &[ChannelCapabilities]| {
+            if flags.iter().all(|flag| self.capabilities.contains(*flag)) {
+                Implemented
+            } else if flags.iter().any(|flag| self.capabilities.contains(*flag)) {
+                Unknown
+            } else {
+                Unsupported
+            }
+        };
+        // Some exports do not establish the stronger typed host contract.
+        let advertised_only = |flag| {
+            if self.capabilities.contains(flag) {
+                Unknown
+            } else {
+                Unsupported
+            }
+        };
+        Some(ChannelCapabilityDeclaration {
+            native_poll: Unsupported,
+            outbound_text: Unknown,
+            final_text_reply: Unknown,
+            free_form_ask: advertised_only(Caps::SUPPORTS_FREE_FORM_ASK),
+            draft_updates: group(&[
+                Caps::SUPPORTS_DRAFT_UPDATES,
+                Caps::SEND_DRAFT,
+                Caps::UPDATE_DRAFT,
+                Caps::FINALIZE_DRAFT,
+                Caps::CANCEL_DRAFT,
+            ]),
+            explicit_reaction_add: group(&[Caps::ADD_REACTION]),
+            reaction_remove: group(&[Caps::REMOVE_REACTION]),
+            outbound_attachments: Unsupported,
+            final_reply_attachment: Unknown,
+            final_reply_sticker: Unsupported,
+            bound_text_question: Unsupported,
+            turn_approval: advertised_only(Caps::REQUEST_APPROVAL),
+            sop_approval: Unsupported,
+            typing_indicator: group(&[Caps::START_TYPING, Caps::STOP_TYPING]),
+            automatic_ack: Unsupported,
+        })
     }
 
     async fn send(&self, message: &SendMessage) -> Result<()> {
