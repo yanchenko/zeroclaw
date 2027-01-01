@@ -270,7 +270,7 @@ jobs:
               # The durable run's real daemon fixture also owns scoped trace capture.
               if {'crates/zeroclaw-sop/src/sop/trace_archive.rs', 'src/main.rs'} <= set(files):
                   profiles.add('sop-trace-archive')
-              if voice_profile(('speech-to-speech', 'speech_to_speech', 'owned_gemini', 'owned_gpt', 'owned_grok', 'gpt-subscription', 'gpt_subscription', 'grok_subscription', 'voice', 'speech-session')): profiles.add('voice')
+              if voice_profile(('speech-to-speech', 'speech_to_speech', 'owned_gemini', 'owned_gpt', 'owned_grok', 'gpt-subscription', 'gpt_subscription', 'gpt-live-rtc', 'gpt_live_rtc', 'grok_subscription', 'voice', 'speech-session')): profiles.add('voice')
               if profile(('telegram-account', 'telegram_account', 'telegram_owner_gate')): profiles.add('account')
               if profile(('typing',)): profiles.add('typing')
               if 'typing' in profiles:
@@ -742,7 +742,7 @@ jobs:
               if grep -qE "^$1[[:space:]]*=" "$manifest"; then enabled+=("$1"); fi
             }
             if [[ "$pkg" == zeroclaw-channels ]]; then
-              if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
+              if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-live-rtc; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
               if has_profile account || has_profile final-sticker; then add_feature channel-telegram-account; fi
               if has_profile telegram-bot || has_profile final-sticker || { has_profile telegram-text && ! has_profile account; }; then enabled+=(channel-telegram); fi
               if has_profile account-voice-note; then enabled+=(channel-matrix); fi
@@ -766,7 +766,7 @@ jobs:
             elif [[ "$pkg" == zeroclaw ]]; then
               if has_profile account; then add_feature channel-telegram-account; add_feature channel-telegram-account-native; fi
               if has_profile account-web; then enabled+=(channel-telegram-account-web); fi
-              if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
+              if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-live-rtc; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
               if has_profile account-web-voice; then
                 # Use dependency-qualified features in the actual root binary,
                 # not just separate native-package checks. The pinned fixture
@@ -865,7 +865,7 @@ jobs:
               fi
               if has_profile voice; then
                 fast_test zeroclaw-channels --lib speech_to_speech::
-                for t in owned_gemini_integration owned_gpt_integration owned_grok_integration; do
+                for t in owned_gemini_integration owned_gpt_api_integration owned_gpt_integration owned_grok_integration; do
                   if [[ -f "crates/zeroclaw-channels/src/orchestrator/tests/$t.rs" ]]; then fast_test zeroclaw-channels --lib "$t::"; fi
                 done
               fi
