@@ -24,7 +24,7 @@ class FakeWebSocket {
   send(): void {}
 
   close(): void {
-    this.serverClose(1000);
+    if (this.readyState < 2) this.readyState = 2;
   }
 
   open(): void {
@@ -67,7 +67,9 @@ const auth = await import("../lib/auth.ts");
 const { default: Canvas } = await import("./Canvas.tsx");
 
 // Canvas reconnects after 1 s; wait past that to prove a retry, or its absence.
-const pastRetry = () => new Promise<void>((resolve) => setTimeout(resolve, 1300));
+const pastRetry = () => act(async () => {
+  await new Promise<void>((resolve) => setTimeout(resolve, 1300));
+});
 const sockets = () => FakeWebSocket.instances.length;
 const last = () => {
   const socket = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
@@ -104,6 +106,13 @@ async function resume(): Promise<void> {
   await act(async () => {
     fakeWindow.dispatchEvent(new Event(auth.AUTH_EVENTS.resumed));
   });
+}
+
+function connectionBadge(): string {
+  assert.ok(renderer);
+  return String(renderer.root.findAllByType("span").find((node) =>
+    node.children.includes("Connected") || node.children.includes("Disconnected")
+  )?.children[0]);
 }
 
 function canvasInput(): ReactTestInstance {
@@ -205,7 +214,9 @@ test("a socket that never opened (a refused upgrade) is retried once", async () 
 test("an open socket that drops is left for the Reconnect button, as before", async () => {
   await mountCanvas();
   await openLast();
+  assert.equal(connectionBadge(), "Connected");
   await act(async () => last().serverClose(1006));
+  assert.equal(connectionBadge(), "Disconnected");
   await pastRetry();
   assert.equal(sockets(), 1);
 });
@@ -225,18 +236,32 @@ test("switching canvas replaces the socket, and the old one's close does nothing
   await switchCanvas("other");
   assert.equal(sockets(), 2);
   assert.match(last().url, /\/ws\/canvas\/other$/);
-  assert.equal(first.readyState, 3);
-  // A late close of the replaced socket starts nothing and tells nobody.
-  first.readyState = 1;
+  assert.equal(first.readyState, 2);
+  await openLast();
+  assert.equal(connectionBadge(), "Connected");
+
+  // The closing handshake can finish after the replacement has opened.
   await act(async () => first.serverClose(4401));
-  await act(async () => {
-    first.readyState = 1;
-    first.serverClose(1001);
-  });
+  assert.equal(last().readyState, FakeWebSocket.OPEN);
+  assert.equal(connectionBadge(), "Connected");
   await pastRetry();
   assert.equal(sockets(), 2);
   assert.equal(events.sessionEnded, 0);
   events.stop();
+});
+
+test("reconnecting shows disconnected until the new socket opens", async () => {
+  await mountCanvas();
+  await openLast();
+  assert.equal(connectionBadge(), "Connected");
+
+  assert.ok(renderer);
+  const reconnect = renderer.root.find((node) => node.type === "button" && node.props.title === "Reconnect");
+  await act(async () => reconnect.props.onClick());
+  assert.equal(sockets(), 2);
+  assert.equal(connectionBadge(), "Disconnected");
+  await openLast();
+  assert.equal(connectionBadge(), "Connected");
 });
 
 test("unmount closes the socket and cancels a pending reconnect", async () => {
@@ -259,7 +284,8 @@ test("unmount closes the socket and cancels a pending reconnect", async () => {
     renderer?.unmount();
   });
   renderer = null;
-  assert.equal(open.readyState, 3);
+  assert.equal(open.readyState, 2);
+  await act(async () => open.serverClose(1000));
   await resume();
   await pastRetry();
   assert.equal(sockets(), 1);
