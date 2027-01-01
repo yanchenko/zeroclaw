@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch, UnauthorizedError, OperatorRequiredError, HttpError, ApiError } from '@/lib/api';
 import { AUTH_EVENTS } from '@/lib/auth';
 import { Button, Card } from '@/components/ui';
-import { t } from '@/lib/i18n';
+import { t, type TranslationKey } from '@/lib/i18n';
 
 const root = '/api/telegram-account/onboarding';
 interface Preview {
@@ -25,7 +25,7 @@ interface Candidate {
   voice_provider?: string | null;
 }
 interface Status {
-  phase: string;
+  phase: keyof typeof PHASE_KEYS;
   alias: string | null;
   setup_id: string | null;
   prompt: 'phone' | 'code' | 'password' | null;
@@ -44,8 +44,37 @@ interface Status {
   verified_identity: string | null;
   proactive_text_allowed: boolean;
 }
-const phases = new Set(['idle', 'needs_setup', 'connecting', 'login', 'qr', 'confirm_owner',
-  'starting', 'verifying', 'connected', 'needs_consent', 'needs_reverification', 'restart_required', 'peer_unavailable', 'unavailable']);
+const PHASE_KEYS = {
+  idle: 'telegram_account.phase.idle',
+  needs_setup: 'telegram_account.phase.needs_setup',
+  connecting: 'telegram_account.phase.connecting',
+  login: 'telegram_account.phase.login',
+  qr: 'telegram_account.phase.qr',
+  confirm_owner: 'telegram_account.phase.confirm_owner',
+  starting: 'telegram_account.phase.starting',
+  verifying: 'telegram_account.phase.verifying',
+  connected: 'telegram_account.phase.connected',
+  needs_consent: 'telegram_account.phase.needs_consent',
+  needs_reverification: 'telegram_account.phase.needs_reverification',
+  restart_required: 'telegram_account.phase.restart_required',
+  peer_unavailable: 'telegram_account.phase.peer_unavailable',
+  unavailable: 'telegram_account.phase.unavailable',
+} as const satisfies Record<string, TranslationKey>;
+const ERROR_KEYS = {
+  failed: 'telegram_account.failed',
+  native_library_missing: 'telegram_account.native_library_missing',
+  owner_required: 'telegram_account.owner_required',
+} as const satisfies Record<string, TranslationKey>;
+const PROMPT_KEYS = {
+  phone: 'telegram_account.prompt.phone',
+  code: 'telegram_account.prompt.code',
+  password: 'telegram_account.prompt.password',
+} as const satisfies Record<string, TranslationKey>;
+const phases = new Set(Object.keys(PHASE_KEYS));
+function promptLabel(prompt: NonNullable<Status['prompt']>): string {
+  const key = PROMPT_KEYS[prompt];
+  return typeof key === 'string' ? t(key) : `telegram_account.prompt.${prompt}`;
+}
 const inputClass = 'w-full rounded-[var(--radius-md)] border border-pc-border bg-pc-base px-3 py-2 text-sm text-pc-fg';
 function post<T = unknown>(path: string, data: unknown): Promise<T> {
   return apiFetch<T>(root + path, { method: 'POST', body: JSON.stringify(data), cache: 'no-store' });
@@ -176,7 +205,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
   const [allowChat, setAllowChat] = useState(false);
   const [allowProactive, setAllowProactive] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<'failed' | 'native_library_missing' | 'owner_required' | null>(null);
+  const [error, setError] = useState<keyof typeof ERROR_KEYS | null>(null);
   const refreshSequence = useRef(0);
   const authorityGeneration = useRef(0);
   const statusRequest = useRef<AbortController | null>(null);
@@ -463,8 +492,8 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
         <h2 className="text-base font-semibold">{t('telegram_account.title')}</h2>
         {!active && <p className="text-sm text-pc-fg-muted">{t('telegram_account.description')}</p>}
       </div>
-      <p className={phase === 'confirm_owner' ? 'sr-only' : 'text-sm font-medium'} aria-live="polite">{t('telegram_account.phase.' + phase)}</p>
-      {error && <p role="alert" className="text-sm text-status-error">{t('telegram_account.' + error)}</p>}
+      <p className={phase === 'confirm_owner' ? 'sr-only' : 'text-sm font-medium'} aria-live="polite">{t(PHASE_KEYS[phase])}</p>
+      {error && <p role="alert" className="text-sm text-status-error">{t(ERROR_KEYS[error])}</p>}
       {canStart && !preview && (
         <form className="space-y-3" onSubmit={e => {
           e.preventDefault();
@@ -531,7 +560,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
           setPromptValue('');
           void action(() => post('/answer', { setup_id: status.setup_id, prompt_id: status.prompt_id, value }));
         }}>
-          <label className="block text-sm">{t('telegram_account.prompt.' + status.prompt)}<input className={inputClass} type="password" autoComplete="off" value={promptValue} onChange={e => setPromptValue(e.target.value)} required maxLength={256} /></label>
+          <label className="block text-sm">{promptLabel(status.prompt)}<input className={inputClass} type="password" autoComplete="off" value={promptValue} onChange={e => setPromptValue(e.target.value)} required maxLength={256} /></label>
           <Button type="submit" disabled={busy || !promptValue}>{t('telegram_account.continue')}</Button>
         </form>
       )}
@@ -578,7 +607,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAl
               disabled={busy}
               onClick={() => void action(() => post('/consent', { allow_chat: !status.chat_allowed, proactive_text_allowed: false }))}
             >{t(status.chat_allowed ? 'entity_toggle.disable' : 'entity_toggle.enable')}</Button>
-            <label className="flex gap-2 text-sm"><input aria-label="Allow proactive text" type="checkbox" checked={status.chat_allowed && status.proactive_text_allowed === true} disabled={busy || !status.chat_allowed} onChange={e => { const value = e.target.checked; void action(() => post('/consent', { allow_chat: true, proactive_text_allowed: value })); }} />{t('telegram_account.remember_proactive_text')}</label>
+            <label className="flex gap-2 text-sm"><input aria-label={t('telegram_account.proactive_text_aria')} type="checkbox" checked={status.chat_allowed && status.proactive_text_allowed === true} disabled={busy || !status.chat_allowed} onChange={e => { const value = e.target.checked; void action(() => post('/consent', { allow_chat: true, proactive_text_allowed: value })); }} />{t('telegram_account.remember_proactive_text')}</label>
           </div>
           {voiceStatusKnown ? <div className="space-y-2 border-t border-pc-border pt-3 text-sm">
             <p className="font-medium">{t('telegram_account.voice.title')}</p>

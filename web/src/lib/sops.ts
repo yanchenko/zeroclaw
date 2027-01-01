@@ -84,6 +84,7 @@ const RUN_STATE_KEYS: Record<NodeRunState, TranslationKey> = {
   skipped: 'sops.run_state.skipped',
 };
 const RUN_STATUS_KEYS: Record<SopRunStatus, TranslationKey> = {
+  queued: 'sops.run_status.queued',
   pending: 'sops.run_status.pending',
   running: 'sops.run_status.running',
   cancel_requested: 'sops.run_status.cancel_requested',
