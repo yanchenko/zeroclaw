@@ -26,6 +26,8 @@ jobs:
     permissions:
       pull-requests: read
       contents: read
+      statuses: read
+      actions: read
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
       base: ${{ steps.resolve.outputs.base }}
@@ -36,6 +38,8 @@ jobs:
       plan: ${{ steps.resolve.outputs.plan }}
       lanes: ${{ steps.resolve.outputs.lanes }}
       coverage: ${{ steps.resolve.outputs.coverage }}
+      receipt: ${{ steps.resolve.outputs.receipt }}
+      reuse: ${{ steps.resolve.outputs.reuse }}
     steps:
       - id: resolve
         env:
@@ -44,8 +48,8 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import json, os, re, subprocess, time
-          from urllib.parse import urlencode
+          import hashlib, json, os, re, subprocess, time
+          from urllib.parse import quote, urlencode
           repo = os.environ['REPO']
           event = json.load(open(os.environ['GITHUB_EVENT_PATH']))
           def api(path):
@@ -174,7 +178,11 @@ jobs:
                   pkgs.add(pkg)
                   module = re.match(r'^src/([a-zA-Z_][a-zA-Z0-9_]*)(?:/|\.rs$)', m[2])
                   if module and module[1] not in ('lib', 'main'):
-                      tests.add((pkg, 'lib', module[1] + '::'))
+                      # The native formatter has no test module; its actual
+                      # caller's typed submission tests own this contract.
+                      name = ('submission' if pkg == 'zeroclaw-telegram-account-native'
+                              and module[1] == 'telegram_formatting' else module[1])
+                      tests.add((pkg, 'lib', name + '::'))
                   test = re.match(r'^tests/([a-zA-Z_][a-zA-Z0-9_]*)\.rs$', m[2])
                   if test:
                       tests.add((pkg, 'crate-test', test[1]))
@@ -225,24 +233,179 @@ jobs:
           def voice_profile(aliases):
               return (any(a in f for a in aliases for f in voice_file_hints)
                       or (bool(voice_paths) and any(a in ref for a in aliases)))
+          # A web enrollment change needs the explicit opt-in full registration
+          # path (root -> gateway -> controller), not merely native-projection.
+          web_modules = {
+              'enrollment.rs', 'web_onboarding.rs', 'web_vault.rs',
+          }
+          native_src = 'crates/zeroclaw-telegram-account-native/src/'
+          web_files = [
+              f for f in files if
+              (f.startswith(native_src) and f[len(native_src):] in web_modules)
+              or f == 'crates/zeroclaw-gateway/src/api_telegram_onboarding.rs'
+              or (f.startswith('web/src/') and re.search(r'telegram.?account|telegram.?onboard', f.lower()))
+          ]
+          web_ref = any(a in ref for a in ('telegram-web', 'telegram-account-web', 'telegram-onboarding', 'web-activation'))
+          web_integration_paths = {
+              'Cargo.toml', 'Cargo.lock', 'src/main.rs',
+              'crates/zeroclaw-gateway/Cargo.toml',
+              'crates/zeroclaw-gateway/src/lib.rs',
+              'crates/zeroclaw-config/src/schema.rs',
+              'crates/zeroclaw-runtime/src/daemon/mod.rs',
+              'crates/zeroclaw-runtime/src/daemon/registry.rs',
+              native_src + 'native_host.rs', native_src + 'lib.rs',
+              native_src + 'authenticated_bootstrap.rs',
+              'crates/zeroclaw-telegram-account-native/Cargo.toml',
+          }
+          web_activation = bool(web_files) or (web_ref and any(f in web_integration_paths for f in files))
           if pkgs:
+              if web_activation:
+                  profiles.add('account-web')
+                  profiles.add('account')
+              if any(f in ('web/src/components/TelegramAccountOnboarding.tsx',
+                           'web/src/components/TelegramAccountOnboarding.test.ts') for f in files):
+                  profiles.add('telegram-account-onboarding-ui')
               if profile(('sop', 'SOP')): profiles.add('sop')
               if profile(('sop-durable-queue',)): profiles.add('sop-durable-queue')
+              # The durable run's real daemon fixture also owns scoped trace capture.
+              if {'crates/zeroclaw-sop/src/sop/trace_archive.rs', 'src/main.rs'} <= set(files):
+                  profiles.add('sop-trace-archive')
               if voice_profile(('speech-to-speech', 'speech_to_speech', 'owned_gemini', 'owned_gpt', 'owned_grok', 'gpt-subscription', 'gpt_subscription', 'grok_subscription', 'voice', 'speech-session')): profiles.add('voice')
               if profile(('telegram-account', 'telegram_account', 'telegram_owner_gate')): profiles.add('account')
               if profile(('typing',)): profiles.add('typing')
+              if 'typing' in profiles:
+                  # Default channels omit both of these transports. Enable
+                  # only changed feature-gated typing implementations.
+                  for channel in ('wechat', 'mattermost'):
+                      if f'crates/zeroclaw-channels/src/{channel}.rs' in files:
+                          profiles.add(f'typing-{channel}')
+              # The Ogg parser is shared by the account voice-note adapter and
+              # Matrix. Account-only module filtering would omit both the
+              # moved parser suite and the existing Matrix upload fixture.
+              if 'account' in profiles and {
+                  'crates/zeroclaw-channels/src/ogg_opus.rs',
+                  'crates/zeroclaw-channels/src/matrix.rs',
+              }.issubset(files):
+                  profiles.add('account-voice-note')
+              # This branch owns the generic receipt-bound dispatcher test;
+              # account-only module filters otherwise omit it. Require a
+              # relevant source change, not just the branch's document name.
+              if ref.startswith('upstream-prep/telegram-native-final-document') and any(f in {
+                  'crates/zeroclaw-api/src/channel.rs',
+                  'crates/zeroclaw-channels/src/orchestrator/mod.rs',
+                  'crates/zeroclaw-channels/src/telegram_account.rs',
+                  'crates/zeroclaw-tools/src/send_via.rs',
+                  native_src + 'identity.rs',
+                  native_src + 'native_owner.rs',
+                  native_src + 'submission.rs',
+              } for f in files):
+                  profiles.add('final-document')
+              if any(f in ('crates/zeroclaw-channels/src/telegram.rs', 'crates/zeroclaw-channels/src/telegram_sticker.rs') for f in files):
+                  profiles.add('telegram-bot')
+              if 'telegram-bot' in profiles and ('crates/zeroclaw-channels/src/telegram_sticker.rs' in files or 'telegram-sticker' in ref):
+                  profiles.add('telegram-stickers')
+              if 'telegram-bot' in profiles and 'crates/zeroclaw-channels/src/telegram_checklist.rs' in files:
+                  profiles.add('telegram-checklist')
+              if 'crates/zeroclaw-channels/src/telegram_text.rs' in files:
+                  profiles.add('telegram-text')
               if profile(('postgres',)): profiles.add('postgres')
+              # The native WA poll owner is opt-in, unlike default channels.
+              if (ref.startswith('upstream-prep/whatsapp-native-poll-readiness')
+                      and 'crates/zeroclaw-channels/src/whatsapp_web.rs' in files):
+                  profiles.add('whatsapp-poll')
+          # The actual union branch has distinct generic orchestrator tests.
+          # Keep the ordinary focused account filter, but select these two
+          # receipt contracts only when their owning integration paths changed.
+          if ref.startswith('upstream-prep/telegram-native-web-live-') and {'account-web', 'account'} <= profiles:
+              orchestrator_delta = 'crates/zeroclaw-channels/src/orchestrator/mod.rs' in files
+              account_delta = 'crates/zeroclaw-channels/src/telegram_account.rs' in files
+              if orchestrator_delta and 'crates/zeroclaw-tools/src/send_via.rs' in files:
+                  profiles.add('final-document')
+              if orchestrator_delta and account_delta and native_src + 'native_owner.rs' in files:
+                  profiles.add('account-reaction-dispatch')
+              if 'crates/zeroclaw-tools/src/poll.rs' in files and 'crates/zeroclaw-channels/src/telegram.rs' in files:
+                  profiles.add('telegram-poll')
+          native_call_delta = any(
+              f.startswith(native_src) and f[len(native_src):] in {
+                  'call_wire.rs', 'voice_call.rs', 'tgcalls_engine.rs',
+              } for f in files
+          )
+          # The actual composed daemon must compile web enrollment and native
+          # voice providers together. Its base may already contain voice_call
+          # and tgcalls_engine; do not infer this from a config/UI change alone.
+          web_voice_integration = {'account-web', 'voice'} <= profiles and (
+              native_call_delta
+              or (native_src + 'native_host.rs' in files and 'src/main.rs' in files)
+              # Scoped transcript retention is exercised by the native-calls
+              # controller fixture even when the media engine itself is unchanged.
+              or ('crates/zeroclaw-channels/src/speech_to_speech/voice_transcript.rs' in files
+                  and native_src + 'web_onboarding.rs' in files)
+              or ref.startswith('upstream-prep/telegram-web-integrated-')
+          )
+          if web_voice_integration:
+              profiles.update(('account-web-voice', 'native-calls'))
+          # Preserve native-calls checks for existing native PRs. A web-only
+          # PR may carry the same manifest but does not require the ABI shim.
+          elif 'zeroclaw-telegram-account-native' in pkgs and (
+              'account-web' not in profiles or native_call_delta
+          ):
+              profiles.add('native-calls')
           special = set()
+          if 'account-web' in profiles:
+              pkgs.update(('zeroclaw', 'zeroclaw-config', 'zeroclaw-gateway',
+                           'zeroclaw-runtime', 'zeroclaw-telegram-account-native'))
+              # Avoid broad daemon/schema module suites for an otherwise
+              # focused web change; execute their actual enrollment tests.
+              if not profiles & {'voice', 'sop', 'typing', 'postgres'}:
+                  tests.discard(('zeroclaw-runtime', 'lib', 'daemon::'))
+                  tests.discard(('zeroclaw-config', 'lib', 'schema::'))
           if 'sop' in profiles:
               pkgs.update(('zeroclaw-config', 'zeroclaw-gateway'))
               special.update(('zeroclaw-config', 'zeroclaw-gateway', 'zeroclaw-runtime', 'zeroclaw-sop'))
-          if profiles & {'voice', 'account', 'typing'}:
+          if profiles & {'voice', 'account', 'typing', 'telegram-bot', 'telegram-text', 'final-document', 'whatsapp-poll'}:
               pkgs.add('zeroclaw-channels')
               special.add('zeroclaw-channels')
           if 'postgres' in profiles:
               pkgs.add('zeroclaw-memory')
               special.add('zeroclaw-memory')
           tests = {t for t in tests if t[0] not in special or t[1] != 'lib'}
+          if 'account-web' in profiles:
+              tests.update({
+                  ('zeroclaw-config', 'lib', 'ordinary_telegram_web_enrollment_is_typed_default_off_and_private'),
+                  ('zeroclaw-runtime', 'lib', 'verified_managed_channel_candidate_runs_native_only_generation'),
+                  ('zeroclaw-gateway', 'lib', 'api_telegram_onboarding::'),
+                  *[('zeroclaw-telegram-account-native', 'lib', t + '::') for t in
+                    ('authenticated_bootstrap', 'enrollment', 'web_vault', 'web_onboarding', 'native_host')],
+              })
+          if 'account-web-voice' in profiles:
+              # The normal direct accepted-lease test must execute; the
+              # separately ignored provider refusal is run with the ABI fixture.
+              tests.add(('zeroclaw-telegram-account-native', 'lib', 'voice_call::'))
+          if 'final-document' in profiles:
+              tests.add(('zeroclaw-channels', 'lib', 'actual_dispatcher_consumes_staged_attachment_only_in_exact_final_reply'))
+          if 'account-reaction-dispatch' in profiles:
+              tests.add(('zeroclaw-channels', 'lib', 'account_explicit_reaction_route_does_not_enable_automatic_ack'))
+          if ('telegram-stickers' in profiles and ('telegram-text' in profiles or 'telegram-poll' in profiles)
+                  and ref.startswith('upstream-prep/telegram-native-web-live-')):
+              tests.update({
+                  ('zeroclaw-channels', 'lib', 'telegram::tests::every_bot_api_request_is_sent_without_its_url'),
+                  ('zeroclaw-channels', 'lib', 'telegram::tests::every_bot_api_response_body_is_read_without_the_token'),
+              })
+          if 'telegram-poll' in profiles:
+              # Sticker/checklist special selection otherwise omits the Bot poll protocol.
+              if 'telegram-stickers' in profiles:
+                  tests.add(('zeroclaw-channels', 'lib', 'telegram::tests::telegram_native_poll_'))
+              if 'crates/zeroclaw-channels/src/paced_channel.rs' in files:
+                  tests.add(('zeroclaw-channels', 'lib', 'paced_channel::tests::native_poll'))
+          if 'telegram-text' in profiles:
+              tests.add(('zeroclaw-channels', 'lib', 'telegram_text::tests::'))
+          if 'whatsapp-poll' in profiles:
+              tests.add(('zeroclaw-channels', 'lib', 'whatsapp_web::tests::native_poll_'))
+          if 'account-voice-note' in profiles:
+              tests.update({
+                  ('zeroclaw-channels', 'lib', 'ogg_opus::tests::'),
+                  ('zeroclaw-channels', 'lib', 'matrix::tests::outbound_voice_duration'),
+              })
           covered = {t[0] for t in tests}
           for pkg in pkgs - covered - special:
               if pkg == 'zeroclaw' and profiles:
@@ -250,17 +413,115 @@ jobs:
               tests.add((pkg, 'package', ''))
           plan = {'packages': sorted(pkgs), 'tests': sorted(tests), 'profiles': sorted(profiles)}
           lanes = ['format'] + (['fast'] if tier == 'fast' and (pkgs or profiles) else [])
+          if tier == 'fast' and 'telegram-account-onboarding-ui' in profiles:
+              lanes.append('web')
           coverage = 'checks + targeted tests' if len(lanes) > 1 else 'format only'
           if tier == 'full':
               coverage = 'full required checks'
+          # The policy commit binds both trusted workflow files and the runner recipe.
+          # The digest is proof only after the exact trusted jobs complete successfully.
+          policy = os.environ.get('GITHUB_WORKFLOW_SHA', '')
+          repo_id = os.environ.get('GITHUB_REPOSITORY_ID', '')
+          workflow_path = '.github/workflows/fork-rust-ci.yml'
+          base_ref, head_ref = p['base']['ref'], p['head']['ref']
+          receipt = ''
+          if (tier == 'fast' and hexsha(policy) and re.fullmatch('[1-9][0-9]*', repo_id)
+                  and os.environ.get('GITHUB_WORKFLOW_REF') == f'{repo}/{workflow_path}@refs/heads/master'
+                  and p['base']['repo'].get('id') == p['head']['repo'].get('id') == int(repo_id)):
+              identity = {'domain':'zeroclaw-fork-fast-receipt-v1', 'repo':repo, 'repo_id':repo_id,
+                          'pr':pr, 'head':sha, 'base':base, 'head_ref':head_ref, 'base_ref':base_ref,
+                          'draft':draft, 'tier':tier, 'policy':policy, 'workflow':workflow_path,
+                          'plan':plan, 'lanes':lanes, 'coverage':coverage}
+              receipt = hashlib.sha256(json.dumps(identity,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+              print(f'FORK_VALIDATION_RECEIPT_V1 {receipt}')
+
+          def receipt_api(path):
+              return json.loads(subprocess.check_output(['gh','api',path],timeout=12,stderr=subprocess.DEVNULL))
+
+          def can_reuse():
+              if (tier != 'fast' or draft is not True or not receipt or event_name != 'workflow_run'
+                  or event['workflow_run'].get('conclusion') != 'success'):
+                  return False
+              # Original PR activity subtype is not available in workflow_run.
+              # Reuse only a terminal success for the exact currently validated input.
+              def current_scope():
+                  q = receipt_api(f'repos/{repo}/pulls/{pr}')
+                  if not (own(q) and q['number'] == pr and q['head']['sha'] == sha and q['base']['sha'] == base
+                          and q['head']['ref'] == head_ref and q['base']['ref'] == base_ref and q['draft'] == draft
+                          and q['head']['repo']['id'] == q['base']['repo']['id'] == int(repo_id)):
+                      return False
+                  for ref, commit in ((head_ref, sha), (base_ref, base)):
+                      row = receipt_api(f'repos/{repo}/git/ref/heads/{quote(ref,safe="")}')
+                      if not (row.get('ref') == f'refs/heads/{ref}' and row['object']['type'] == 'commit' and row['object']['sha'] == commit):
+                          return False
+                  return True
+              def latest_fast():
+                  rows = receipt_api(f'repos/{repo}/commits/{sha}/status?per_page=100')['statuses']
+                  matches = [s for s in rows if s['context'] == 'fork/rust-ci-fast']
+                  return matches[0] if len(matches) == 1 else {}
+              try:
+                  if not current_scope():
+                      return False
+                  status = latest_fast()
+                  description = f'fast success ({base[:8]}): {coverage}; receipt-v1:{receipt}'
+                  if (status.get('state') != 'success' or status.get('description') != description
+                          or type(status.get('id')) is not int or status['id'] <= 0
+                          or (status.get('creator') or {}).get('login') != 'github-actions[bot]'):
+                      return False
+                  target = re.fullmatch(r'https://github\.com/' + re.escape(repo) + r'/actions/runs/([1-9][0-9]{0,19})', status.get('target_url') or '')
+                  if not target:
+                      return False
+                  prior = int(target[1])
+                  workflow = receipt_api(f'repos/{repo}/actions/workflows/{workflow_path.rsplit("/",1)[-1]}')
+                  run = receipt_api(f'repos/{repo}/actions/runs/{prior}')
+                  attempt = run.get('run_attempt')
+                  if not (run['id'] == prior and run['workflow_id'] == workflow['id']
+                          and run['path'] == workflow_path == workflow['path'] and run['head_branch'] == 'master'
+                          and run['head_sha'] == policy and run['event'] in ('workflow_run','workflow_dispatch')
+                          and run['repository']['id'] == run['head_repository']['id'] == int(repo_id)
+                          and run['repository']['full_name'] == run['head_repository']['full_name'] == repo
+                          and run['status'] == 'completed' and run['conclusion'] == 'success'
+                          and type(attempt) is int and attempt > 0):
+                      return False
+                  jobs = receipt_api(f'repos/{repo}/actions/runs/{prior}/attempts/{attempt}/jobs?per_page=100')
+                  if jobs['total_count'] != len(jobs['jobs']):
+                      return False
+                  expected = {'resolve','mark-pending','status', *(f'test ({lane})' for lane in lanes)}
+                  verified = {}
+                  for job in jobs['jobs']:
+                      if job['name'] not in expected:
+                          continue
+                      if not (job['name'] not in verified and job['run_id'] == prior and job['run_attempt'] == attempt
+                              and job['head_sha'] == policy and job['status'] == 'completed' and job['conclusion'] == 'success'):
+                          return False
+                      verified[job['name']] = job['id']
+                  if set(verified) != expected or type(verified['resolve']) is not int or verified['resolve'] <= 0:
+                      return False
+                  # A status alone is spoofable by another workflow. Bind the digest to
+                  # the trusted resolver job, which does not check out branch code.
+                  raw = subprocess.check_output(['gh','api',f'repos/{repo}/actions/jobs/{verified["resolve"]}/logs'],timeout=12,stderr=subprocess.DEVNULL)
+                  if len(raw) > 2097152:
+                      return False
+                  markers = re.findall(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z FORK_VALIDATION_RECEIPT_V1 ([0-9a-f]{64})\r?$',raw.decode('utf-8-sig'),re.MULTILINE)
+                  if markers != [receipt]:
+                      return False
+                  # A later pending/failure or changed PR/ref must still execute.
+                  return receipt_api(f'repos/{repo}/actions/runs/{prior}') == run and latest_fast() == status and current_scope()
+              except Exception as error:
+                  print(f'Validation receipt unavailable ({type(error).__name__}); running normal checks.')
+                  return False
+          reuse = can_reuse()
+          if reuse:
+              print('Reusing exact completed fast validation; existing status unchanged.')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-              for k, v in [('sha',sha), ('base',base), ('merge',merge), ('pr',pr), ('draft',str(draft).lower()), ('tier',tier), ('plan',json.dumps(plan,separators=(',',':'))), ('lanes',json.dumps(lanes,separators=(',',':'))), ('coverage',coverage)]:
+              for k, v in [('sha',sha), ('base',base), ('merge',merge), ('pr',pr), ('draft',str(draft).lower()), ('tier',tier), ('plan',json.dumps(plan,separators=(',',':'))), ('lanes',json.dumps(lanes,separators=(',',':'))), ('coverage',coverage), ('receipt',receipt), ('reuse',str(reuse).lower())]:
                   print(f'{k}={v}', file=out)
           print(f'PR #{pr}: {tier} at head {sha}, base {base}, merge {merge or "not applicable"}; {coverage}')
           print(json.dumps(plan, indent=2))
           PY
   mark-pending:
     needs: resolve
+    if: needs.resolve.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -287,7 +548,7 @@ jobs:
           gh api --method POST "repos/$REPO/statuses/$SHA" -f state=pending -f context="fork/rust-ci-$TIER" -f description="$TIER queued (${BASE:0:8}): $COVERAGE" -f target_url="$RUN_URL"
   test:
     needs: [resolve, mark-pending]
-    if: needs.resolve.outputs.tier == 'fast'
+    if: needs.resolve.outputs.tier == 'fast' && needs.resolve.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -311,7 +572,26 @@ jobs:
           persist-credentials: false
           submodules: false
           fetch-depth: 1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: matrix.lane == 'web'
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Validate exact Draft web fixture
+        if: matrix.lane == 'web'
+        working-directory: web
+        env:
+          EXPECTED: ${{ needs.resolve.outputs.sha }}
+          JITI_JSX: '1'
+          JITI_TSCONFIG_PATHS: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C .. rev-parse HEAD)" = "$EXPECTED"
+          npm ci --ignore-scripts
+          ./node_modules/.bin/jiti src/components/TelegramAccountOnboarding.test.ts
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        if: matrix.lane != 'web'
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
@@ -331,9 +611,9 @@ jobs:
           fi
           # The opt-in native-calls crate links a deterministic ABI test fixture,
           # not a Telegram implementation or a deployable native library.
-          if jq -e '.packages | index("zeroclaw-telegram-account-native") != null' <<<"$PLAN" >/dev/null; then
+          if jq -e '.profiles | index("native-calls") != null' <<<"$PLAN" >/dev/null; then
             native_manifest=crates/zeroclaw-telegram-account-native/Cargo.toml
-            native_calls=$(python3 - "$native_manifest" <<'PY'
+            native_rev=$(python3 - "$native_manifest" <<'PY'
           import sys, tomllib
           with open(sys.argv[1], "rb") as f:
               manifest = tomllib.load(f)
@@ -342,15 +622,23 @@ jobs:
               print("no")
           else:
               dep = manifest.get("dependencies", {}).get("tgcalls-native", {})
-              assert isinstance(calls, list) and {"dep:tgcalls-native", "tgcalls-native/native"}.issubset(calls), "native-calls must link the native shim"
-              assert isinstance(dep, dict) and dep.get("git") == "https://github.com/yanchenko/tgcalls-native" and dep.get("rev") == "7df0e81382fb9939fb37fe28537a6bd4ce0e03d2", "unapproved tgcalls-native dependency pin"
-              print("yes")
+              if not isinstance(calls, list) or not {"dep:tgcalls-native", "tgcalls-native/native"}.issubset(calls):
+                  raise SystemExit("native-calls must link the native shim")
+              approved_revisions = {
+                  "7df0e81382fb9939fb37fe28537a6bd4ce0e03d2",  # ABI 3
+                  "5dc8b6b76a9653e6dc5893428469ed8831e34b85",  # ABI 4
+              }
+              rev = dep.get("rev") if isinstance(dep, dict) else None
+              if not isinstance(rev, str) or rev not in approved_revisions or dep.get("git") != "https://github.com/yanchenko/tgcalls-native":
+                  raise SystemExit("unapproved tgcalls-native dependency pin")
+              print(rev)
           PY
             )
-            if [[ "$native_calls" == yes ]]; then
+            if [[ "$native_rev" != no ]]; then
+              [[ "$native_rev" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid native feature probe result' >&2; exit 1; }
               src="$RUNNER_TEMP/tgcalls-fixture-source"
               shim="$RUNNER_TEMP/tgcalls-fixture-shim"
-              rev=7df0e81382fb9939fb37fe28537a6bd4ce0e03d2
+              rev="$native_rev"
               git init -q "$src"
               git -C "$src" -c credential.helper= fetch --no-tags --depth 1 https://github.com/yanchenko/tgcalls-native "$rev"
               git -C "$src" checkout --detach FETCH_HEAD
@@ -360,13 +648,12 @@ jobs:
               test -s "$shim/libtgcalls_native_shim.so"
               printf 'TGCALLS_NATIVE_LIB_DIR=%s\nLD_LIBRARY_PATH=%s%s\n' "$shim" "$shim" "${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
               echo "Native calls: linked deterministic ABI fixture at pinned $rev; not real peer media."
-            elif [[ "$native_calls" != no ]]; then
-              echo 'Invalid native feature probe result' >&2; exit 1
             fi
           fi
           df -h .
           mkdir -p web/dist && touch web/dist/.gitkeep
       - name: Validate exact Draft PR head
+        if: matrix.lane != 'web'
         env:
           LANE: ${{ matrix.lane }}
           EXPECTED: ${{ needs.resolve.outputs.sha }}
@@ -410,21 +697,47 @@ jobs:
             if [[ "$pkg" == zeroclaw-channels ]]; then
               if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
               if has_profile account; then add_feature channel-telegram-account; fi
+              if has_profile telegram-bot || { has_profile telegram-text && ! has_profile account; }; then enabled+=(channel-telegram); fi
+              if has_profile account-voice-note; then enabled+=(channel-matrix); fi
+              if has_profile typing-wechat; then add_feature channel-wechat; fi
+              if has_profile typing-mattermost; then add_feature channel-mattermost; fi
+              if has_profile whatsapp-poll; then add_feature whatsapp-web; fi
             elif [[ "$pkg" == zeroclaw-memory ]] && has_profile postgres; then add_feature memory-postgres
             elif [[ "$pkg" == zeroclaw-telegram-account-native ]]; then
               add_feature native-projection
+              if has_profile account-web; then enabled+=(web-onboarding); fi
               if [[ -n "${TGCALLS_NATIVE_LIB_DIR:-}" ]]; then
                 [[ -s "$TGCALLS_NATIVE_LIB_DIR/libtgcalls_native_shim.so" ]] || { echo 'Verified ABI fixture missing' >&2; return 1; }
                 add_feature native-calls
+                # Compile every declared native provider against the same verified ABI fixture.
+                add_feature grok-subscription-ws
+                add_feature gpt-subscription-rtc
                 [[ " ${enabled[*]} " == *" native-calls "* ]] || { echo 'Verified manifest feature not recognized by Cargo selector' >&2; return 1; }
-              elif grep -qE '^native-calls[[:space:]]*=' "$manifest"; then
+              elif has_profile native-calls && grep -qE '^native-calls[[:space:]]*=' "$manifest"; then
                 echo 'Native-calls declared but verified ABI fixture missing' >&2; return 1
               fi
             elif [[ "$pkg" == zeroclaw ]]; then
               if has_profile account; then add_feature channel-telegram-account; add_feature channel-telegram-account-native; fi
+              if has_profile account-web; then enabled+=(channel-telegram-account-web); fi
               if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-subscription-rtc; add_feature grok-subscription-ws; fi
+              if has_profile account-web-voice; then
+                # Use dependency-qualified features in the actual root binary,
+                # not just separate native-package checks. The pinned fixture
+                # is prepared by the existing native-calls profile.
+                [[ -n "${TGCALLS_NATIVE_LIB_DIR:-}" && -s "$TGCALLS_NATIVE_LIB_DIR/libtgcalls_native_shim.so" ]] || { echo 'Verified ABI fixture missing for integrated daemon' >&2; return 1; }
+                local native_manifest="crates/zeroclaw-telegram-account-native/Cargo.toml"
+                local native_feature
+                for native_feature in native-calls grok-subscription-ws gpt-subscription-rtc; do
+                  if grep -qE "^$native_feature[[:space:]]*=" "$native_manifest"; then
+                    enabled+=("zeroclaw-telegram-account-native/$native_feature")
+                  fi
+                done
+                [[ " ${enabled[*]} " == *" zeroclaw-telegram-account-native/native-calls "* ]] || { echo 'Integrated native-calls feature absent' >&2; return 1; }
+              fi
               if has_profile postgres; then add_feature memory-postgres; fi
-            elif [[ "$pkg" == zeroclaw-gateway ]] && has_profile sop; then F+=(--no-default-features)
+            elif [[ "$pkg" == zeroclaw-gateway ]]; then
+              if has_profile account-web; then enabled+=(channel-telegram-account-web); fi
+              if has_profile sop; then F+=(--no-default-features); fi
             fi
             if ((${#enabled[@]})); then local IFS=,; F+=(--features "${enabled[*]}"); fi
           }
@@ -440,9 +753,20 @@ jobs:
               # This RED regression must execute before unrelated broader checks.
               if has_profile sop-durable-queue; then
                 fast_test zeroclaw-gateway --lib tests::sop_webhook_durably_accepts_at_capacity_and_replays_receipt -- --exact
-                if grep -Fq 'async fn sop_maintenance_tick_drives_durable_webhook_and_audits_terminal_run(' src/main.rs; then
-                  fast_test zeroclaw --bin zeroclaw tests::sop_maintenance_tick_drives_durable_webhook_and_audits_terminal_run -- --exact
-                fi
+              fi
+              if has_profile sop-trace-archive; then
+                fast_test zeroclaw --bin zeroclaw tests::sop_maintenance_tick_drives_durable_webhook_and_audits_terminal_run -- --exact
+              elif has_profile sop-durable-queue &&
+                   grep -Fq 'async fn sop_maintenance_tick_drives_durable_webhook_and_audits_terminal_run(' src/main.rs; then
+                fast_test zeroclaw --bin zeroclaw tests::sop_maintenance_tick_drives_durable_webhook_and_audits_terminal_run -- --exact
+              fi
+              # Move the selected native web suite ahead of unrelated cold
+              # check/Clippy work. Run it once with the same plan/ABI flags.
+              priority_native_web=false
+              if has_profile account-web &&
+                 jq -e 'any(.tests[]; . == ["zeroclaw-telegram-account-native","lib","web_onboarding::"])' <<<"$PLAN" >/dev/null; then
+                fast_test zeroclaw-telegram-account-native --lib web_onboarding::
+                priority_native_web=true
               fi
               mapfile -t pkgs < <(printf '%s\n' "${pkgs[@]}" | sort -u)
               for pkg in "${pkgs[@]}"; do
@@ -453,6 +777,10 @@ jobs:
               done
               while IFS=$'\t' read -r pkg mode target; do
                 [[ -n "$pkg" ]] || continue
+                if [[ "$priority_native_web" == true && "$pkg" == zeroclaw-telegram-account-native &&
+                      "$mode" == lib && "$target" == web_onboarding:: ]]; then
+                  continue
+                fi
                 case "$mode" in
                   lib) fast_test "$pkg" --lib "$target";;
                   package) fast_test "$pkg" --lib --bins;;
@@ -464,7 +792,26 @@ jobs:
               if [[ -n "${TGCALLS_NATIVE_LIB_DIR:-}" ]] && ! jq -e 'any(.tests[]; .[0] == "zeroclaw-telegram-account-native" and (.[1] == "package" or (.[1] == "lib" and (.[2] == "tgcalls_engine::" or .[2] == "tgcalls_engine::tests" or .[2] == "tgcalls_engine::tests::"))))' <<<"$PLAN" >/dev/null; then
                 fast_test zeroclaw-telegram-account-native --lib tgcalls_engine::tests
               fi
+              # The ordinary lib/package selection never executes ignored tests.
+              # Run this exact named-provider fixture only with both typed providers
+              # and the verified native shim, and require a nonzero passing result.
+              if [[ -n "${TGCALLS_NATIVE_LIB_DIR:-}" ]]; then
+                set_flags zeroclaw-telegram-account-native
+                if [[ " ${enabled[*]} " == *" grok-subscription-ws "* && " ${enabled[*]} " == *" gpt-subscription-rtc "* ]] &&
+                   grep -Eq '^[[:space:]]*async fn native_gpt_factory_refusal_closes_the_exact_owned_call\(' crates/zeroclaw-telegram-account-native/src/voice_call.rs; then
+                  fast_test zeroclaw-telegram-account-native --lib voice_call::named_factory_tests::native_gpt_factory_refusal_closes_the_exact_owned_call -- --ignored --exact
+                fi
+              fi
               if has_profile typing; then fast_test zeroclaw-channels --lib typing; fi
+              if has_profile telegram-stickers; then
+                fast_test zeroclaw-channels --lib telegram::tests::inbound_stickers_dispatch_metadata_without_file_download
+                fast_test zeroclaw-channels --lib telegram::tests::listen_notifies_only_unauthorized_update_with_processable_content
+                if has_profile telegram-checklist; then
+                  fast_test zeroclaw-channels --lib telegram::tests::inbound_checklist_snapshot_dispatches_owned_plain_text_without_completer_or_download
+                fi
+              elif has_profile telegram-bot; then
+                fast_test zeroclaw-channels --lib telegram::tests::
+              fi
               if has_profile account; then
                 fast_test zeroclaw-channels --lib telegram_owner_gate::
                 if [[ -f crates/zeroclaw-channels/src/telegram_account.rs ]]; then fast_test zeroclaw-channels --lib telegram_account; fi
@@ -496,7 +843,7 @@ jobs:
       merge_sha: ${{ needs.resolve.outputs.merge }}
   status:
     needs: [resolve, mark-pending, test, full]
-    if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.sha != ''
+    if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.sha != '' && needs.resolve.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -513,6 +860,7 @@ jobs:
           DRAFT: ${{ needs.resolve.outputs.draft }}
           TIER: ${{ needs.resolve.outputs.tier }}
           COVERAGE: ${{ needs.resolve.outputs.coverage }}
+          RECEIPT: ${{ needs.resolve.outputs.receipt }}
           FAST_RESULT: ${{ needs.test.result }}
           FULL_RESULT: ${{ needs.full.result }}
           PENDING_RESULT: ${{ needs.mark-pending.result }}
@@ -538,6 +886,10 @@ jobs:
           case "$result" in
             success) state=success;; failure) state=failure;; *) state=error;;
           esac
+          description="$TIER $result (${BASE:0:8}): $COVERAGE"
+          if [[ "$TIER" == fast && "$state" == success && "$RECEIPT" =~ ^[0-9a-f]{64}$ ]]; then
+            description+="; receipt-v1:$RECEIPT"
+          fi
           gh api --method POST "repos/$REPO/statuses/$SHA" \
             -f state="$state" -f context="fork/rust-ci-$TIER" \
-            -f description="$TIER $result (${BASE:0:8}): $COVERAGE" -f target_url="$RUN_URL"
+            -f description="$description" -f target_url="$RUN_URL"

@@ -11723,6 +11723,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     zeroclaw_channels::listing::is_channel_type_compiled,
                 );
                 #[cfg(feature = "agent-runtime")]
+                registry.register_compiled_speech_provider_modes(
+                    zeroclaw_channels::listing::compiled_speech_provider_modes(),
+                );
+                #[cfg(feature = "agent-runtime")]
                 registry.register_channel_registry_clearer(std::sync::Arc::new(|| {
                     zeroclaw_channels::orchestrator::prepare_live_channel_registry(true);
                 }));

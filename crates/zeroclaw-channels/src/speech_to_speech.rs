@@ -16,45 +16,56 @@ use async_trait::async_trait;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-#[cfg(all(
-    target_pointer_width = "64",
-    any(test, feature = "grok-subscription-ws")
-))]
+#[cfg(feature = "gemini-live-api")]
+mod gemini_owned;
+#[cfg(any(feature = "gpt-live-api", feature = "gpt-live-subscription"))]
+pub mod gpt_live_rtc;
+#[cfg(feature = "grok-live-transport")]
 mod grok_live_contract;
-#[cfg(all(
-    target_pointer_width = "64",
-    any(test, feature = "grok-subscription-ws")
-))]
-pub mod grok_subscription_ws;
+#[cfg(feature = "grok-live-transport")]
+pub(crate) mod grok_live_ws;
 pub mod media;
 #[cfg(any(test, feature = "channel-telegram-account"))]
 pub mod native_account_route;
 pub mod owned_provider;
 pub mod voice_transcript;
 #[cfg(any(
-    feature = "gpt-subscription-rtc",
-    all(
-        target_pointer_width = "64",
-        any(test, feature = "grok-subscription-ws")
-    )
+    feature = "gpt-live-api",
+    feature = "gpt-live-subscription",
+    feature = "grok-live-transport"
 ))]
 mod voice_wire_json;
-#[cfg(all(
-    target_pointer_width = "64",
-    any(test, feature = "grok-subscription-ws")
-))]
+#[cfg(feature = "grok-live-transport")]
 mod websocket_upgrade_guard;
-use owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession};
+#[cfg(feature = "gemini-live-api")]
+use gemini_owned::GeminiOwnedSession;
+use owned_provider::{
+    CaptureWriteOutcome, OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession, OwnedVoiceTerminal,
+};
+use voice_transcript::TranscriptObserver;
 
-#[cfg(feature = "gpt-subscription-rtc")]
-pub mod gpt_subscription_rtc;
+#[cfg(feature = "gemini-live-api")]
+const GEMINI_PROXY_SERVICE: &str = "model_provider.gemini";
+#[cfg(feature = "gemini-live-api")]
+const GEMINI_ENDPOINT: &str = "wss://generativelanguage.googleapis.com/";
 
 use zeroclaw_api::channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage};
 use zeroclaw_config::paths::{normalize_lexical, resolve_under};
-use zeroclaw_config::schema::{ModelKind, SpeechToSpeechConfig};
+#[cfg(feature = "gemini-live-api")]
+use zeroclaw_config::providers::SpeechToSpeechProviderEntry;
+#[cfg(any(feature = "gemini-live-api", feature = "grok-live-transport"))]
+use zeroclaw_config::providers::SpeechToSpeechProviderRef;
+#[cfg(any(feature = "gemini-live-api", feature = "grok-live-transport"))]
+use zeroclaw_config::schema::Config;
+#[cfg(feature = "gemini-live-api")]
+use zeroclaw_config::schema::ModelKind;
+use zeroclaw_config::schema::SpeechToSpeechConfig;
+#[cfg(feature = "gemini-live-api")]
 use zeroclaw_gemini_live::session::{
-    ClientTextSender, ControlOutcome, ControlReceipt, Event, Expiry, Session, SessionError,
+    ClientConfig, ClientTextSender, ControlOutcome, ControlReceipt, Event, Expiry, Session,
+    SessionError,
 };
+#[cfg(feature = "gemini-live-api")]
 use zeroclaw_gemini_live::types::{FunctionDecl, Model, SetupConfig};
 
 /// Build the Gemini Live `SetupConfig` for a broker session.
@@ -69,6 +80,7 @@ use zeroclaw_gemini_live::types::{FunctionDecl, Model, SetupConfig};
 /// agent-side tool directly. `persona` is the fully-assembled broker system
 /// prompt (scenario/persona text is the caller's responsibility, mirroring
 /// `SetupConfig::system_instruction`'s contract).
+#[cfg(feature = "gemini-live-api")]
 pub fn build_broker_setup(cfg: &SpeechToSpeechConfig, persona: &str) -> SetupConfig {
     let model = match cfg.model_kind {
         ModelKind::NativeAudio => Model::NativeAudio,
@@ -100,7 +112,14 @@ pub fn build_broker_setup(cfg: &SpeechToSpeechConfig, persona: &str) -> SetupCon
         language,
         system_instruction: persona.to_string(),
         temperature: cfg.temperature.unwrap_or(0.8),
-        functions: broker_functions(),
+        functions: broker_tools()
+            .into_iter()
+            .map(|tool| FunctionDecl {
+                name: tool.name.into(),
+                description: tool.description.into(),
+                parameters: tool.parameters,
+            })
+            .collect(),
         // Warm resumption is a later task's concern (the session driver
         // owns the handle across reconnects); a fresh broker setup always
         // starts unresumed.
@@ -108,15 +127,22 @@ pub fn build_broker_setup(cfg: &SpeechToSpeechConfig, persona: &str) -> SetupCon
     }
 }
 
-fn broker_functions() -> Vec<FunctionDecl> {
+#[cfg(any(feature = "gemini-live-api", feature = "grok-live-transport"))]
+struct BrokerTool {
+    name: &'static str,
+    description: &'static str,
+    parameters: serde_json::Value,
+}
+
+#[cfg(any(feature = "gemini-live-api", feature = "grok-live-transport"))]
+fn broker_tools() -> Vec<BrokerTool> {
     vec![
-        FunctionDecl {
-            name: "consult_agent".into(),
+        BrokerTool {
+            name: "consult_agent",
             description: "Relay the caller's request to the real agent and speak back \
                           its reply. Call this whenever the caller asks for something \
                           that requires the agent's knowledge or actions; you cannot \
-                          satisfy it yourself."
-                .into(),
+                          satisfy it yourself.",
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -128,11 +154,10 @@ fn broker_functions() -> Vec<FunctionDecl> {
                 "required": ["prompt"]
             }),
         },
-        FunctionDecl {
-            name: "end_session".into(),
+        BrokerTool {
+            name: "end_session",
             description: "Call this exactly once, when the call is over and it is time \
-                          to hang up."
-                .into(),
+                          to hang up.",
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
         },
     ]
@@ -141,6 +166,7 @@ fn broker_functions() -> Vec<FunctionDecl> {
 /// The per-`model_kind` default voice used when `cfg.voice` is unset —
 /// spec §3: `Autonoe` for native-audio, a Kore-class voice for
 /// half-cascade.
+#[cfg(feature = "gemini-live-api")]
 fn default_voice(model_kind: ModelKind) -> &'static str {
     match model_kind {
         ModelKind::NativeAudio => "Autonoe",
@@ -153,6 +179,7 @@ fn default_voice(model_kind: ModelKind) -> &'static str {
 /// around `zeroclaw_gemini_live::wire::build_setup` — see
 /// `setup_exposes_only_consult_and_end_session` for the invariant this
 /// exists to prove.
+#[cfg(feature = "gemini-live-api")]
 pub fn broker_tool_names(setup: &SetupConfig) -> Vec<String> {
     let v = zeroclaw_gemini_live::wire::build_setup(setup);
     v["setup"]["tools"]
@@ -179,7 +206,7 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// generic and standalone: this is the voice-facing broker's persona, not
 /// the agent's own instructions, so it must never fall back to (or even
 /// mention) `AGENTS.md`.
-pub const DEFAULT_BROKER_PERSONA: &str = "You are a helpful voice call broker. Speak naturally \
+const DEFAULT_BROKER_PERSONA: &str = "You are a helpful voice call broker. Speak naturally \
     and concisely, as if on a phone call. When the caller asks for something you cannot \
     answer yourself, relay it to the agent via consult_agent and relay its reply back in \
     your own words. When the call is over, end it with end_session.";
@@ -278,7 +305,7 @@ pub fn resolve_persona(cfg: &SpeechToSpeechConfig, workspace_dir: &Path) -> Resu
 /// Delivery of non-audio controls is settled per control, not guessed from a
 /// backlog: every `ClientText` and `ToolResponse` carries a receipt the
 /// transport driver resolves to written, discarded, or failed (see
-/// [`zeroclaw_gemini_live::ControlOutcome`]). `send()` reports that verdict to its
+/// `zeroclaw_gemini_live::ControlOutcome`). `send()` reports that verdict to its
 /// caller, so a reply the connection swallowed is a visible delivery failure
 /// rather than a success the agent never learns to doubt. Nothing is replayed
 /// blindly: exactly-once across a broken connection is not on offer, and an
@@ -299,25 +326,156 @@ struct MediaReceipt {
     message: ChannelMessage,
     stage: MediaReceiptStage,
     // Provider-local delegation identity, never an agent-controlled route.
-    provider_delegation: Option<String>,
-}
-
-impl MediaReceipt {
-    fn matches(&self, message: &ChannelMessage) -> bool {
-        let original = &self.message;
-        original.id == message.id
-            && original.sender == message.sender
-            && original.channel == message.channel
-            && original.channel_alias == message.channel_alias
-            && original.reply_target == message.reply_target
-            && original.timestamp == message.timestamp
-    }
+    provider_delegation: String,
+    stop: CancellationToken,
 }
 
 #[derive(Clone)]
 enum ReplySender {
+    #[cfg(feature = "gemini-live-api")]
+    LegacyGemini(ClientTextSender),
+    Owned(OwnedReplySender),
+}
+
+#[derive(Clone)]
+enum OwnedReplySender {
+    #[cfg(feature = "gemini-live-api")]
     Gemini(ClientTextSender),
-    Native(Arc<dyn OwnedVoiceControl>),
+    External(Arc<dyn OwnedVoiceControl>),
+}
+
+impl OwnedReplySender {
+    async fn send_reply(
+        &self,
+        delegation: &str,
+        reply: &str,
+        deadline: std::time::Instant,
+        generation: CancellationToken,
+        receipt_stop: CancellationToken,
+        turn: Option<CancellationToken>,
+    ) -> Result<()> {
+        match self {
+            #[cfg(feature = "gemini-live-api")]
+            Self::Gemini(sender) => {
+                gemini_owned::send_reply(sender, reply, deadline, receipt_stop, turn).await
+            }
+            Self::External(sender) => {
+                tokio::select! {
+                    biased;
+                    _ = generation.cancelled() => anyhow::bail!("media call revoked; reply unconfirmed"),
+                    _ = receipt_stop.cancelled() => anyhow::bail!("media delegation revoked; reply unconfirmed"),
+                    _ = media_cancelled(turn.as_ref()) =>
+                        anyhow::bail!("media reply cancelled; delivery unconfirmed"),
+                    result = tokio::time::timeout_at(deadline.into(), sender.send_reply(
+                        delegation, reply, deadline, turn.clone(),
+                    )) => result
+                        .map_err(|_| anyhow::Error::msg("media reply write unconfirmed"))?
+                        .map_err(|_| anyhow::Error::msg("media provider reply write failed")),
+                }
+            }
+        }
+    }
+}
+
+/// An owned Gemini session needs no extra pump or command queue. Other
+/// providers supply their existing normalized event/control handles.
+enum OwnedProvider {
+    #[cfg(feature = "gemini-live-api")]
+    Gemini(GeminiOwnedSession),
+    External(OwnedVoiceSession),
+}
+
+/// A wire-only ACK must be handled after the provider event has won the
+/// supervisor's select. Its queue admission can await under backpressure.
+enum OwnedProviderEvent {
+    Voice(OwnedVoiceEvent),
+    #[cfg(feature = "gemini-live-api")]
+    Acknowledge(String),
+}
+
+impl OwnedProvider {
+    /// The provider seals its generation before returning; the broker's
+    /// biased stop branch must not hide a recorded terminal cause.
+    fn cancelled_result(&self) -> Result<()> {
+        match self {
+            Self::External(session) => match session.terminal.get() {
+                Some(OwnedVoiceTerminal::Closed) => anyhow::bail!("media provider closed"),
+                Some(OwnedVoiceTerminal::Failed(reason)) => {
+                    anyhow::bail!("media provider failed: {reason}")
+                }
+                Some(OwnedVoiceTerminal::Completed) | None => Ok(()),
+            },
+            #[cfg(feature = "gemini-live-api")]
+            Self::Gemini(_) => Ok(()),
+        }
+    }
+
+    fn reply_sender(&self) -> OwnedReplySender {
+        match self {
+            #[cfg(feature = "gemini-live-api")]
+            Self::Gemini(session) => OwnedReplySender::Gemini(session.reply_sender()),
+            Self::External(session) => OwnedReplySender::External(session.control.clone()),
+        }
+    }
+
+    async fn next_event(
+        &mut self,
+        broker: &SpeechToSpeechChannel,
+    ) -> Result<Option<OwnedProviderEvent>> {
+        let _ = broker;
+        match self {
+            #[cfg(feature = "gemini-live-api")]
+            Self::Gemini(session) => session.next_event(broker).await,
+            Self::External(session) => {
+                Ok(session.events.recv().await.map(OwnedProviderEvent::Voice))
+            }
+        }
+    }
+
+    async fn send_capture(
+        &self,
+        samples: [i16; 320],
+        deadline: std::time::Instant,
+    ) -> Result<CaptureWriteOutcome> {
+        match self {
+            #[cfg(feature = "gemini-live-api")]
+            Self::Gemini(session) => session.send_capture(samples, deadline).await,
+            Self::External(session) => session.control.send_capture(samples, deadline).await,
+        }
+    }
+
+    async fn acknowledge_tool(
+        &mut self,
+        broker: &SpeechToSpeechChannel,
+        id: &str,
+        receipt_stop: Option<&CancellationToken>,
+    ) -> Result<()> {
+        let _ = (broker, id, receipt_stop);
+        match self {
+            #[cfg(feature = "gemini-live-api")]
+            Self::Gemini(session) => session.acknowledge(broker, id, receipt_stop).await,
+            Self::External(_) => Ok(()),
+        }
+    }
+
+    async fn acknowledge_end(&mut self, broker: &SpeechToSpeechChannel) -> Result<()> {
+        let _ = broker;
+        match self {
+            #[cfg(feature = "gemini-live-api")]
+            Self::Gemini(session) => session.acknowledge_end(broker).await,
+            Self::External(_) => Ok(()),
+        }
+    }
+
+    async fn finish(self, broker: &SpeechToSpeechChannel) {
+        match self {
+            #[cfg(feature = "gemini-live-api")]
+            Self::Gemini(session) => session.finish(broker).await,
+            Self::External(_) => {
+                let _ = broker;
+            }
+        }
+    }
 }
 
 struct ActiveSession {
@@ -332,6 +490,7 @@ struct ActiveSession {
     /// replayed — the call they answer belonged to the dead connection — but
     /// reported with the id so an operator can correlate a model turn that
     /// never got its answer.
+    #[cfg(feature = "gemini-live-api")]
     lost_tool_acks: Vec<String>,
 }
 
@@ -341,19 +500,22 @@ struct SessionAttachment<'a> {
     channel: &'a SpeechToSpeechChannel,
     id: String,
     stop: Arc<Notify>,
-    transcript: Option<voice_transcript::TranscriptPermit>,
+    #[cfg(any(test, feature = "channel-telegram-account"))]
+    native_transcript: Option<voice_transcript::TranscriptPermit>,
 }
 impl SessionAttachment<'_> {
     fn detach(&self) -> Option<ActiveSession> {
+        #[cfg(any(test, feature = "channel-telegram-account"))]
+        if let Some(permit) = &self.native_transcript {
+            // Finalization is exact and idempotent, including an aborted driver.
+            permit.finish();
+        }
         let mut active = self.channel.session();
         if active.as_ref().is_some_and(|entry| entry.id == self.id) {
             // Revocation precedes release: an aborted driving future cannot
             // leave queued media/control eligible during replacement.
             if let Some(stop) = active.as_ref().and_then(|entry| entry.media_stop.as_ref()) {
                 stop.cancel();
-            }
-            if let Some(transcript) = &self.transcript {
-                transcript.finish();
             }
             active.take()
         } else {
@@ -364,6 +526,30 @@ impl SessionAttachment<'_> {
 impl Drop for SessionAttachment<'_> {
     fn drop(&mut self) {
         drop(self.detach());
+    }
+}
+
+/// A failed or abandoned relay revokes its call only while its exact
+/// delegation is still current. Provider cancellation may already have
+/// withdrawn it and admitted another one on the same connection.
+struct MediaRelayGuard<'a> {
+    channel: &'a SpeechToSpeechChannel,
+    session_id: &'a str,
+    message_id: &'a str,
+}
+
+impl Drop for MediaRelayGuard<'_> {
+    fn drop(&mut self) {
+        let active = self.channel.session();
+        if let Some(current) = active.as_ref().filter(|a| a.id == self.session_id)
+            && current
+                .media_receipt
+                .as_ref()
+                .is_some_and(|r| r.message.id == self.message_id)
+            && let Some(stop) = &current.media_stop
+        {
+            stop.cancel();
+        }
     }
 }
 
@@ -413,6 +599,7 @@ const MEDIA_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The driver's verdict on the oldest acknowledgement in flight. Pends forever
 /// when nothing is in flight, so it never wins a `select!` by default.
+#[cfg(feature = "gemini-live-api")]
 async fn oldest_ack(
     acks: &mut [(String, ControlReceipt)],
 ) -> std::result::Result<ControlOutcome, SessionError> {
@@ -422,9 +609,8 @@ async fn oldest_ack(
     }
 }
 
-/// Speech-to-speech broker channel — bridges a hosted bidirectional voice
-/// model into ZeroClaw. `send`/`listen` are minimal stubs for now; broker
-/// session logic is filled in by a later task.
+/// Speech-to-speech broker channel. A configured legacy Gemini client or an
+/// admitted media host delegates through the existing ZeroClaw dispatcher.
 pub struct SpeechToSpeechChannel {
     /// The alias key under `[channels.speech_to_speech.<alias>]` this
     /// handle is bound to. Used for attribution, history scoping, and by
@@ -437,8 +623,8 @@ pub struct SpeechToSpeechChannel {
     native_route: Option<Arc<()>>,
     owned_listener: Mutex<Option<OwnedListener>>,
     /// The text-send handle for whichever session is currently live on this
-    /// alias, if any. Populated by [`Self::attach_session`] (called by
-    /// [`Self::run_session`] for the session it drives), consumed by
+    /// alias, if any. Populated by `Self::attach_session` (called by
+    /// `Self::run_session` for the session it drives), consumed by
     /// [`Channel::send`] to relay the agent's settled reply back in as a
     /// paraphrase turn.
     ///
@@ -454,7 +640,7 @@ pub struct SpeechToSpeechChannel {
     /// How long `run_session` waits for a new session event before treating
     /// the call as abandoned and closing it as an idle-timeout backstop.
     /// Defaults to [`DEFAULT_IDLE_TIMEOUT`]; overridden only by tests via
-    /// [`Self::with_idle_timeout`] so they can force the branch quickly.
+    /// `Self::with_idle_timeout` so they can force the branch quickly.
     idle_timeout: Duration,
 }
 
@@ -496,7 +682,7 @@ impl SpeechToSpeechChannel {
     /// idle-timeout close path quickly instead of waiting out the real
     /// [`DEFAULT_IDLE_TIMEOUT`]. Production always uses the default set in
     /// [`Self::new`].
-    #[cfg(test)]
+    #[cfg(all(test, feature = "gemini-live-api"))]
     fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
         self.idle_timeout = idle_timeout;
         self
@@ -519,8 +705,14 @@ impl SpeechToSpeechChannel {
 
     /// Reserve the alias for this exact call. The returned attachment owns
     /// its immutable identity and stop signal, including on task cancellation.
+    #[cfg(feature = "gemini-live-api")]
     fn attach_session(&self, session: &Session) -> Result<SessionAttachment<'_>> {
-        self.reserve_session(Some(ReplySender::Gemini(session.text_sender())), None, None)
+        self.reserve_session(
+            #[cfg(feature = "gemini-live-api")]
+            Some(ReplySender::LegacyGemini(session.text_sender())),
+            None,
+            None,
+        )
     }
 
     fn reserve_session(
@@ -546,13 +738,15 @@ impl SpeechToSpeechChannel {
             media_stop,
             listener_generation,
             media_receipt: None,
+            #[cfg(feature = "gemini-live-api")]
             lost_tool_acks: Vec::new(),
         });
         Ok(SessionAttachment {
             channel: self,
             id,
             stop,
-            transcript: None,
+            #[cfg(any(test, feature = "channel-telegram-account"))]
+            native_transcript: None,
         })
     }
 
@@ -605,7 +799,7 @@ impl SpeechToSpeechChannel {
     /// The identity of the call currently attached to this alias, if any.
     /// Messages carry it so history and reply routing follow the call rather
     /// than the alias.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "gemini-live-api"))]
     fn session_id(&self) -> Option<String> {
         self.session().as_ref().map(|s| s.id.clone())
     }
@@ -619,6 +813,7 @@ impl SpeechToSpeechChannel {
 
     /// Record a tool acknowledgement the driver never wrote, with the reason,
     /// so the loss is correlated to the model turn still waiting for it.
+    #[cfg(feature = "gemini-live-api")]
     fn note_lost_ack(&self, id: &str, reason: &str) {
         let session_id = {
             let mut guard = self.session();
@@ -648,6 +843,7 @@ impl SpeechToSpeechChannel {
     /// Not a loss: the frame may have reached the model, so it does not join
     /// `lost_tool_acks` and the call is not reported as leaving that turn
     /// unanswered — but it is not a delivery to assume either.
+    #[cfg(feature = "gemini-live-api")]
     fn note_unknown_ack(&self, id: &str) {
         ::zeroclaw_log::record!(
             WARN,
@@ -658,12 +854,13 @@ impl SpeechToSpeechChannel {
                 })
             ),
             "speech_to_speech: an acknowledgement write was still in progress when the \
-             provider connection ended; its outcome is unknown"
+             broker stopped waiting; its outcome is unknown"
         );
     }
 
     /// Record the driver's verdict on one acknowledgement: a written one needs
     /// nothing more, anything else is a model turn left waiting.
+    #[cfg(feature = "gemini-live-api")]
     fn settle_ack(&self, id: &str, outcome: Result<ControlOutcome, SessionError>) {
         match outcome {
             Ok(ControlOutcome::Written) => {}
@@ -681,8 +878,23 @@ impl SpeechToSpeechChannel {
         }
     }
 
+    /// Expire pending Gemini ACKs by wire ID, even if the consult receipt
+    /// already settled. A started write cannot be withdrawn.
+    #[cfg(feature = "gemini-live-api")]
+    fn expire_cancelled_acks(&self, ids: &[String], acks: &mut Vec<(String, ControlReceipt)>) {
+        for (id, receipt) in acks.extract_if(.., |(id, _)| ids.contains(id)) {
+            if matches!(
+                receipt.expire(),
+                Expiry::InFlight | Expiry::Decided(ControlOutcome::Unknown)
+            ) {
+                self.note_unknown_ack(&id);
+            }
+        }
+    }
+
     /// Turn the driver's verdict on one reply into what [`Channel::send`]
     /// tells its caller.
+    #[cfg(feature = "gemini-live-api")]
     fn reply_verdict(&self, outcome: Result<ControlOutcome, SessionError>) -> Result<()> {
         match outcome {
             Ok(ControlOutcome::Written) => Ok(()),
@@ -726,6 +938,7 @@ impl SpeechToSpeechChannel {
     /// keep the rest for the next pass. Polling rather than awaiting is the
     /// point: the event loop must keep draining events even while the driver
     /// is reconnecting, or the two deadlock waiting on each other.
+    #[cfg(feature = "gemini-live-api")]
     fn settle_acks(&self, acks: &mut Vec<(String, ControlReceipt)>) {
         acks.retain_mut(|(id, receipt)| match receipt.try_outcome() {
             None => true,
@@ -736,11 +949,52 @@ impl SpeechToSpeechChannel {
         });
     }
 
+    #[cfg(feature = "gemini-live-api")]
+    async fn drain_acks(&self, mut acks: Vec<(String, ControlReceipt)>) {
+        let deadline = tokio::time::Instant::now() + CONTROL_ACK_TIMEOUT;
+        while !acks.is_empty() {
+            match tokio::time::timeout_at(deadline, oldest_ack(&mut acks)).await {
+                Ok(outcome) => {
+                    let (id, _) = acks.remove(0);
+                    self.settle_ack(&id, outcome);
+                }
+                Err(_) => break,
+            }
+        }
+        for (id, receipt) in acks {
+            match receipt.expire() {
+                Expiry::Decided(outcome) => self.settle_ack(&id, Ok(outcome)),
+                Expiry::Unwritten => self.note_lost_ack(&id, "call ended before the write started"),
+                Expiry::InFlight => self.note_unknown_ack(&id),
+            }
+        }
+    }
+
+    fn report_ended(&self, ended: Option<ActiveSession>) {
+        #[cfg(not(feature = "gemini-live-api"))]
+        let _ = ended;
+        #[cfg(feature = "gemini-live-api")]
+        if let Some(active) = ended
+            && !active.lost_tool_acks.is_empty()
+        {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "alias": self.alias,
+                        "session": active.id,
+                        "unanswered_tool_calls": active.lost_tool_acks,
+                    })),
+                "speech_to_speech: call ended with tool calls left unanswered"
+            );
+        }
+    }
+
     /// Tool-call ids this call failed to acknowledge. The acknowledgement path
     /// has no caller to return an error to, so production reports the losses
     /// in the teardown record (which reads the field directly) and tests
     /// assert on them through this accessor.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "gemini-live-api"))]
     fn lost_tool_acks(&self) -> Vec<String> {
         self.session()
             .as_ref()
@@ -762,10 +1016,10 @@ impl SpeechToSpeechChannel {
     /// reject a reply addressed to a call that has already ended: the
     /// orchestrator echoes `reply_target` back as `SendMessage::recipient`.
     /// This is the single source of truth for that identity:
-    /// [`Self::consult_message`] and [`Self::history_key_for_transcript`]
+    /// [`Self::consult_message`] and `Self::history_key_for_transcript`
     /// both build through it, which is what guarantees a future transcript
     /// handler and the consult turn of the same call land in the same
-    /// conversation history (see [`Self::history_key_for_sender`]).
+    /// conversation history (see `Self::history_key_for_sender`).
     fn scoped_message(
         &self,
         session: Option<&str>,
@@ -817,10 +1071,10 @@ impl SpeechToSpeechChannel {
     /// the shared-key contract PR1 establishes: whatever routes a message
     /// through `scoped_message` for this alias — the consult turn today, a
     /// transcript handler in a later PR — lands in this same history
-    /// bucket. See [`Self::history_key_for_transcript`] for the transcript
+    /// bucket. See `Self::history_key_for_transcript` for the transcript
     /// side of that guarantee, proven equal in
     /// `transcript_binds_to_consult_history_key`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "gemini-live-api"))]
     fn history_key_for_sender(&self) -> String {
         crate::orchestrator::conversation_history_key(&self.scoped_message(
             self.session_id().as_deref(),
@@ -831,14 +1085,14 @@ impl SpeechToSpeechChannel {
 
     /// The conversation-history key a broker transcript for this alias
     /// would resolve to, computed the same way
-    /// [`Self::history_key_for_sender`] is: through
+    /// `Self::history_key_for_sender` is: through
     /// [`Self::scoped_message`]'s shared identity fields. PR1 scope: no
     /// transcript is actually routed into any history store yet (`Event::
     /// Transcript` handling and the store itself land with the audio-WS
     /// PR) — this exists only to prove the derived key is identical to the
     /// consult turn's, so that later wiring is pure plumbing, not a scoping
     /// decision.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "gemini-live-api"))]
     fn history_key_for_transcript(&self) -> String {
         crate::orchestrator::conversation_history_key(&self.scoped_message(
             self.session_id().as_deref(),
@@ -852,9 +1106,9 @@ impl SpeechToSpeechChannel {
     /// `tx` as an ordinary inbound `ChannelMessage` and immediately acks the
     /// call back to the model (fire-and-forget — the model just needs to
     /// know the relay was accepted so it can keep the caller company while
-    /// the agent works; the actual reply comes back later via `send()`,
-    /// wired up in a later task). Other events (transcript, audio, etc.) are
-    /// otherwise ignored — they only serve to reset the idle timer below.
+    /// the agent works; the actual reply comes back later via `send()`).
+    /// In this legacy driver other events (transcript, audio, etc.) only
+    /// reset the idle timer; owned media uses `run_registered_media_session`.
     ///
     /// Three paths close the session, raced via `select!`:
     ///   1. **Model-initiated:** `Event::ToolCall{name:"end_session"}` — ack
@@ -870,9 +1124,10 @@ impl SpeechToSpeechChannel {
     /// `recv_event` returning `None` once reconnects are exhausted) also
     /// ends the loop gracefully. On any break, the active-session handle is
     /// cleared so a stale `send()` cannot relay into a dead session.
+    #[cfg(feature = "gemini-live-api")]
     pub async fn run_session(
         &self,
-        session: Session,
+        mut session: Session,
         tx: mpsc::Sender<ChannelMessage>,
     ) -> Result<()> {
         anyhow::ensure!(
@@ -880,14 +1135,264 @@ impl SpeechToSpeechChannel {
             "owned route requires admitted media"
         );
         let attachment = self.attach_session(&session)?;
-        self.drive_session(session, tx, None, attachment, None)
+        // Acknowledgements enqueued but not yet decided by the driver, with
+        // the tool call each answers.
+        let mut acks: Vec<(String, ControlReceipt)> = Vec::new();
+        loop {
+            let idle = tokio::time::sleep(self.idle_timeout);
+            tokio::select! {
+                biased;
+
+                // Manual stop is authoritative: check it first so a
+                // simultaneously-ready event never gets processed ahead of
+                // it.
+                _ = attachment.stop.notified() => {
+                    break;
+                }
+
+                // The driver decides a refused or discarded acknowledgement
+                // while it is reconnecting, when no event follows to wake this
+                // loop; wake on the oldest verdict so the loss is reported
+                // then, not at the idle timeout.
+                outcome = oldest_ack(&mut acks) => {
+                    let (id, _) = acks.remove(0);
+                    self.settle_ack(&id, outcome);
+                }
+
+                event = session.recv_event() => {
+                    match event {
+                        Some(Event::ToolCall { name, id, args }) => {
+                            if name == "consult_agent" {
+                                let prompt = args
+                                    .get("prompt")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default();
+                                let msg = self.consult_message(&attachment.id, prompt);
+                                let dispatched = tokio::select! {
+                                    biased;
+                                    _ = attachment.stop.notified() => {
+                                        self.note_lost_ack(&id, "call stopped before consult admission");
+                                        break;
+                                    }
+                                    result = tx.send(msg) => result,
+                                };
+                                if dispatched.is_err() {
+                                    // Orchestrator gone; nothing left to relay into.
+                                    break;
+                                }
+                            }
+                            // Ack unconditionally (including unknown tool
+                            // names) so the model's turn is never left
+                            // hanging; the crate does not special-case tool
+                            // names either (mirrors `ToolCall`'s own
+                            // contract: "the caller decides its semantics").
+                            // The write itself is not awaited here: the driver
+                            // may be reconnecting, and blocking this loop on it
+                            // would stop draining events — the driver would
+                            // then block sending them, and the two would wait
+                            // on each other. Keep the receipt instead and
+                            // settle it below, which is also what turns a
+                            // discarded or refused acknowledgement into a
+                            // report naming the call left waiting.
+                            let queued = tokio::select! {
+                                biased;
+                                _ = attachment.stop.notified() => {
+                                    self.note_lost_ack(&id, "call stopped before acknowledgement admission");
+                                    break;
+                                }
+                                result = session.send_tool_response(&id) => result,
+                            };
+                            match queued {
+                                Ok(receipt) => acks.push((id.clone(), receipt)),
+                                Err(e) => self.note_lost_ack(&id, &e.to_string()),
+                            }
+                            if name == "end_session" {
+                                break;
+                            }
+                        }
+                        Some(Event::SessionClosed { .. }) | None => {
+                            // Provider-initiated close (terminal, or
+                            // reconnects exhausted): nothing left to drive.
+                            break;
+                        }
+                        Some(_other) => {
+                            // Transcript/audio/affect/etc: no action here;
+                            // looping restarts the idle timer above.
+                        }
+                    }
+                }
+
+                _ = idle => {
+                    // No session activity within idle_timeout; treat the
+                    // call as abandoned.
+                    break;
+                }
+            }
+            // One non-blocking pass over the acknowledgements in flight: the
+            // driver decides them on its own schedule, and this loop is the
+            // only thing that must not wait for it.
+            self.settle_acks(&mut acks);
+        }
+        // Acknowledgements still undecided when the call ends are not lost
+        // yet: the driver keeps draining its queue after the session handle
+        // goes, and the model's last turn (the `end_session` acknowledgement)
+        // is normally written right here. Release the session so the driver
+        // can finish, wait for the verdicts within the same budget a reply
+        // gets, and only then withdraw what the driver never started. A write
+        // already in progress is of unknown outcome, not a confirmed loss.
+        drop(session);
+        self.drain_acks(acks).await;
+        self.report_ended(attachment.detach());
+        Ok(())
+    }
+
+    /// Start one exact named Gemini Live profile on an already admitted
+    /// host-owned media pair. The host supplies the resolved broker persona
+    /// and must authorize the current profile and media owner; the profile
+    /// alone is not activation or permission. Standalone channel configuration
+    /// remains separate. This connector does not support an applicable proxy.
+    #[cfg(feature = "gemini-live-api")]
+    pub async fn run_registered_named_gemini(
+        &self,
+        media: media::AdmittedCallMedia,
+        config: &Config,
+        selected: &SpeechToSpeechProviderRef,
+        persona: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !zeroclaw_config::schema::websocket_requires_proxy(
+                GEMINI_PROXY_SERVICE,
+                GEMINI_ENDPOINT
+            ),
+            "named Gemini Live does not support the required proxy"
+        );
+        self.run_registered_named_gemini_with_connector(
+            media,
+            config,
+            selected,
+            persona,
+            |client| async move {
+                // Recheck the runtime/environment policy at the actual
+                // connection boundary, without passing a credential-bearing URL.
+                if zeroclaw_config::schema::websocket_requires_proxy(
+                    GEMINI_PROXY_SERVICE,
+                    GEMINI_ENDPOINT,
+                ) {
+                    return Err(SessionError::Closed);
+                }
+                Session::connect_once(client).await
+            },
+        )
+        .await
+    }
+
+    /// The named selection uses the same exact media reservation and session
+    /// driver as the real direct connector; the transport is injectable for
+    /// the registered-dispatcher integration test.
+    #[cfg(feature = "gemini-live-api")]
+    pub(crate) async fn run_registered_named_gemini_with_connector<C, F>(
+        &self,
+        media: media::AdmittedCallMedia,
+        config: &Config,
+        selected: &SpeechToSpeechProviderRef,
+        persona: &str,
+        connect: C,
+    ) -> Result<()>
+    where
+        C: FnOnce(ClientConfig) -> F,
+        F: Future<Output = Result<Session, SessionError>>,
+    {
+        anyhow::ensure!(
+            !(config.proxy.enabled
+                && config.proxy.has_any_proxy_url()
+                && (config.proxy.scope == zeroclaw_config::schema::ProxyScope::Environment
+                    || config.proxy.should_apply_to_service(GEMINI_PROXY_SERVICE))),
+            "named Gemini Live does not support the required proxy"
+        );
+        let Some(SpeechToSpeechProviderEntry::GeminiLive(profile)) =
+            config.providers.speech_to_speech.find(selected)
+        else {
+            anyhow::bail!("exact Gemini Live profile required");
+        };
+        let key = profile
+            .api_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+            .ok_or_else(|| anyhow::Error::msg("named Gemini Live API key required"))?;
+        anyhow::ensure!(
+            profile
+                .model
+                .as_deref()
+                .is_none_or(|model| !model.trim().is_empty())
+                && profile
+                    .voice
+                    .as_deref()
+                    .is_none_or(|voice| !voice.trim().is_empty())
+                && profile.temperature.is_none_or(f32::is_finite),
+            "invalid named Gemini Live model or voice setting"
+        );
+        let setup = build_broker_setup(
+            &SpeechToSpeechConfig {
+                model_kind: profile.model_kind,
+                model: profile.model.clone().unwrap_or_default(),
+                voice: profile.voice.clone(),
+                language: profile.language.clone(),
+                temperature: profile.temperature,
+                ..Default::default()
+            },
+            persona,
+        );
+        let client = ClientConfig {
+            model: setup.model,
+            api_key: key.to_owned(),
+            proxy: None,
+            setup,
+            max_reconnect_attempts: Some(0),
+        };
+        // The external call may only begin after the registered-media
+        // reserve checks owner/generation, with no other route or provider.
+        self.run_registered_media_session(media, move || connect(client))
             .await
+    }
+
+    /// Connect an explicit Grok API profile to the registered media owner.
+    /// The host is responsible for current admission and authorization.
+    #[cfg(feature = "grok-live-api")]
+    pub async fn run_registered_named_grok(
+        &self,
+        media: media::AdmittedCallMedia,
+        config: &Config,
+        selected: &SpeechToSpeechProviderRef,
+        persona: &str,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        grok_live_ws::run_named_api(self, media, config, selected, persona, deadline).await
+    }
+
+    /// Start the exact Grok subscription sign-in selected by the trusted host.
+    /// The binding is captured at consent; credential rotation requires reacceptance.
+    #[cfg(feature = "grok-live-subscription")]
+    pub async fn run_registered_named_grok_subscription(
+        &self,
+        media: media::AdmittedCallMedia,
+        config: &Config,
+        selected: &SpeechToSpeechProviderRef,
+        auth: &zeroclaw_providers::auth::AuthService,
+        binding: &zeroclaw_providers::auth::grok_voice_subscription::GrokVoiceConsentBinding,
+        persona: &str,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        grok_live_ws::subscription::run_named_subscription(
+            self, media, config, selected, auth, binding, persona, deadline,
+        )
+        .await
     }
 
     /// Drive one already admitted call through the exact supervised broker
     /// listener. The connector is invoked only after the listener and call
     /// generation are reserved, and must return a single-connection Session.
     /// Provider selection and authorization belong to the trusted transport.
+    #[cfg(feature = "gemini-live-api")]
     pub async fn run_registered_media_session<C, F>(
         &self,
         media: media::AdmittedCallMedia,
@@ -897,62 +1402,18 @@ impl SpeechToSpeechChannel {
         C: FnOnce() -> F,
         F: Future<Output = Result<Session, SessionError>>,
     {
-        let (tx, attachment) = self.reserve_owned_media(&media)?;
-        // Do not invoke even the connector closure if revocation already won.
-        // A connection attempt already offered to the network cannot be recalled.
-        let session = tokio::select! {
-            biased;
-            _ = attachment.stop.notified() => return Ok(()),
-            _ = media.stop.cancelled() => return Ok(()),
-            _ = tx.closed() => return Err(anyhow::Error::msg("owned dispatcher closed")),
-            result = tokio::time::timeout(MEDIA_CONNECT_TIMEOUT, async { connect().await }) => {
-                result.map_err(|_| anyhow::Error::msg("media provider connection timed out"))?
-                    .map_err(|_| anyhow::Error::msg("media provider connection failed"))?
-            }
-        };
-        anyhow::ensure!(
-            session.is_single_connection(),
-            "media requires a single provider connection"
-        );
-        {
-            let mut active = self.session();
-            let current = active
-                .as_mut()
-                .filter(|entry| entry.id == attachment.id && !media.stop.is_cancelled())
-                .ok_or_else(|| anyhow::Error::msg("media admission closed"))?;
-            anyhow::ensure!(!tx.is_closed(), "owned dispatcher closed");
-            current.sender = Some(ReplySender::Gemini(session.text_sender()));
-        }
-        #[cfg(any(test, feature = "channel-telegram-account"))]
-        let mut media = media;
-        #[cfg(any(test, feature = "channel-telegram-account"))]
-        if let Some(inbox) = media.live_text.take() {
-            let (ready, opened) = tokio::sync::oneshot::channel();
-            let stop = media.stop.clone();
-            let sender = session.text_sender();
-            let input = async move {
-                // The same driver must first observe the provider's setup
-                // acknowledgement, not just successful WebSocket creation.
-                tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => return,
-                    result = opened => if result.is_err() { return; },
-                }
-                inbox.drive(sender, stop).await;
-            };
-            let (result, ()) = tokio::join!(
-                self.drive_session(session, tx, Some(media), attachment, Some(ready)),
-                input,
-            );
-            return result;
-        }
-        self.drive_session(session, tx, Some(media), attachment, None)
-            .await
+        self.run_owned_media(media, move |generation, observer| async move {
+            let session = connect().await?;
+            Ok(OwnedProvider::Gemini(GeminiOwnedSession::new(
+                session, generation, observer,
+            )?))
+        })
+        .await
     }
 
     fn reserve_owned_media(
         &self,
-        media: &media::AdmittedCallMedia,
+        media: &mut media::AdmittedCallMedia,
     ) -> Result<(mpsc::Sender<ChannelMessage>, SessionAttachment<'_>)> {
         anyhow::ensure!(
             self.owned_agent.is_some() && media.alias == self.alias && !media.stop.is_cancelled(),
@@ -972,16 +1433,22 @@ impl SpeechToSpeechChannel {
                 .as_ref()
                 .filter(|entry| !entry.tx.is_closed())
                 .ok_or_else(|| anyhow::Error::msg("owned listener unavailable"))?;
-            let mut attachment = self.reserve_session(
+            let attachment = self.reserve_session(
                 None,
                 Some(media.stop.clone()),
                 Some(entry.generation.clone()),
             )?;
-            if let Some(transcript) = &media.transcript {
-                transcript.begin(&attachment.id);
-                attachment.transcript = Some(transcript.clone());
-            }
             (entry.tx.clone(), attachment)
+        };
+        #[cfg(any(test, feature = "channel-telegram-account"))]
+        let attachment = {
+            let mut attachment = attachment;
+            if let Some(permit) = media.native_transcript.take() {
+                let observation = media.observe_transcript()?;
+                permit.begin_observation(&attachment.id, observation);
+                attachment.native_transcript = Some(permit);
+            }
+            attachment
         };
         Ok((tx, attachment))
     }
@@ -992,8 +1459,8 @@ impl SpeechToSpeechChannel {
         &self,
         session_id: &str,
         prompt: &str,
-        provider_delegation: Option<String>,
-    ) -> Result<Option<ChannelMessage>> {
+        provider_delegation: String,
+    ) -> Result<Option<(ChannelMessage, CancellationToken)>> {
         let mut active = self.session();
         let Some(current) = active.as_mut().filter(|a| {
             a.id == session_id
@@ -1007,13 +1474,17 @@ impl SpeechToSpeechChannel {
             current.media_receipt.is_none() && !prompt.trim().is_empty() && prompt.len() <= 16_384,
             "invalid or overlapping media delegation"
         );
+        let Some(stop) = current.media_stop.as_ref().map(CancellationToken::child_token) else {
+            return Ok(None);
+        };
         let msg = self.consult_message(session_id, prompt);
         current.media_receipt = Some(MediaReceipt {
             message: msg.clone(),
             stage: MediaReceiptStage::Offered,
             provider_delegation,
+            stop: stop.clone(),
         });
-        Ok(Some(msg))
+        Ok(Some((msg, stop)))
     }
 
     /// Trusted, already-admitted single-connection provider through the same
@@ -1023,26 +1494,55 @@ impl SpeechToSpeechChannel {
     /// all provider control and event production.
     pub async fn run_registered_owned_provider<C, F>(
         &self,
-        mut media: media::AdmittedCallMedia,
+        media: media::AdmittedCallMedia,
         connect: C,
     ) -> Result<()>
     where
         C: FnOnce(CancellationToken) -> F,
         F: Future<Output = Result<OwnedVoiceSession>>,
     {
-        #[cfg(any(test, feature = "channel-telegram-account"))]
-        anyhow::ensure!(
-            media.live_text.is_none(),
-            "provider user text capability unavailable"
-        );
-        let (tx, attachment) = self.reserve_owned_media(&media)?;
+        self.run_registered_observed_provider(media, move |generation, _| connect(generation))
+            .await
+    }
+
+    /// The optional observer belongs to this exact admitted generation.
+    /// A trusted connector enables it only after validated provider readiness
+    /// and sends normalized observations outside the control/PCM event queue.
+    pub(crate) async fn run_registered_observed_provider<C, F>(
+        &self,
+        media: media::AdmittedCallMedia,
+        connect: C,
+    ) -> Result<()>
+    where
+        C: FnOnce(CancellationToken, Option<TranscriptObserver>) -> F,
+        F: Future<Output = Result<OwnedVoiceSession>>,
+    {
+        self.run_owned_media(media, move |generation, observer| async move {
+            connect(generation, observer)
+                .await
+                .map(OwnedProvider::External)
+        })
+        .await
+    }
+
+    async fn run_owned_media<C, F>(
+        &self,
+        mut media: media::AdmittedCallMedia,
+        connect: C,
+    ) -> Result<()>
+    where
+        C: FnOnce(CancellationToken, Option<TranscriptObserver>) -> F,
+        F: Future<Output = Result<OwnedProvider>>,
+    {
+        let (tx, attachment) = self.reserve_owned_media(&mut media)?;
         let stop = media.stop.clone();
+        let observer = media.transcript_observer();
         let mut provider = tokio::select! {
             biased;
             _ = attachment.stop.notified() => return Ok(()),
             _ = stop.cancelled() => return Ok(()),
             _ = tx.closed() => anyhow::bail!("owned dispatcher closed"),
-            result = tokio::time::timeout(MEDIA_CONNECT_TIMEOUT, async { connect(stop.clone()).await }) => {
+            result = tokio::time::timeout(MEDIA_CONNECT_TIMEOUT, async { connect(stop.clone(), observer).await }) => {
                 result.map_err(|_| anyhow::Error::msg("media provider connection timed out"))?
                     .map_err(|_| anyhow::Error::msg("media provider connection failed"))?
             }
@@ -1053,390 +1553,176 @@ impl SpeechToSpeechChannel {
                 .as_mut()
                 .filter(|a| a.id == attachment.id && !stop.is_cancelled() && !tx.is_closed())
                 .ok_or_else(|| anyhow::Error::msg("media admission closed"))?;
-            current.sender = Some(ReplySender::Native(provider.control.clone()));
+            current.sender = Some(ReplySender::Owned(provider.reply_sender()));
         }
+        #[cfg(all(feature = "gemini-live-api", any(test, feature = "channel-telegram-account")))]
+        let (mut ingress_ready, ingress) = if let Some(inbox) = media.live_text.take() {
+            let OwnedProvider::Gemini(session) = &provider else {
+                anyhow::bail!("provider user text capability unavailable");
+            };
+            let (ready, opened) = tokio::sync::oneshot::channel();
+            let stop = stop.clone();
+            let sender = session.reply_sender();
+            (Some(ready), Some(async move {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return,
+                    result = opened => if result.is_err() { return; },
+                }
+                inbox.drive(sender, stop).await;
+            }))
+        } else {
+            (None, None)
+        };
         let mut ready = false;
         let mut interrupted = false;
-        // Replay of an already settled provider ID cannot create a new turn.
-        // Bound storage for the generation, never reused by another call.
+        // Bound replay storage to this generation.
         const MAX_DELEGATIONS: usize = 4096;
         let mut seen = std::collections::HashSet::new();
         let mut idle = tokio::time::Instant::now() + self.idle_timeout;
-        loop {
-            tokio::select! {
-                biased;
-                _ = attachment.stop.notified() => return Ok(()),
-                _ = stop.cancelled() => return Ok(()),
-                _ = tx.closed() => anyhow::bail!("owned dispatcher closed"),
-                event = provider.events.recv() => {
-                    idle = tokio::time::Instant::now() + self.idle_timeout;
-                    match event {
-                        Some(OwnedVoiceEvent::Ready) if !ready => {
-                            ready = true;
-                            if let Some(transcript) = &attachment.transcript {
-                                transcript.ready();
-                            }
-                        },
-                        Some(OwnedVoiceEvent::Consult { id, prompt }) if ready => {
-                            anyhow::ensure!(!id.is_empty() && id.len() <= 512, "invalid media delegation ID");
-                            anyhow::ensure!(seen.len() < MAX_DELEGATIONS && seen.insert(id.clone()),
-                                "duplicate or excessive media delegation");
-                            let Some(msg) = self.offer_media_delegation(&attachment.id, &prompt, Some(id))? else {
-                                return Ok(());
-                            };
-                            tokio::select! {
-                                biased;
-                                _ = stop.cancelled() => return Ok(()),
-                                _ = attachment.stop.notified() => return Ok(()),
-                                sent = tx.send(msg) => sent.map_err(|_| anyhow::Error::msg("owned dispatcher closed"))?,
-                            }
-                        }
-                        Some(OwnedVoiceEvent::Audio(samples)) if ready => {
-                            if !interrupted {media.output(&samples)?;}
-                        }
-                        Some(OwnedVoiceEvent::Interrupted) if ready => {
-                            if let Some(transcript) = &attachment.transcript {
-                                transcript.interrupted();
-                            }
-                            media.interrupt();
-                            interrupted = true;
-                        }
-                        Some(OwnedVoiceEvent::TurnComplete) if ready => {
-                            media.finish_turn()?;
-                            interrupted = false;
-                        }
-                        Some(OwnedVoiceEvent::TurnCompleteTracked { consumed }) if ready && !interrupted => {
-                            media.finish_turn_tracked(consumed)?;
-                        }
-                        Some(OwnedVoiceEvent::Closed) | None => anyhow::bail!("media provider closed"),
-                        _ => anyhow::bail!("invalid media provider event"),
-                    }
-                }
-                _ = tokio::time::sleep_until(idle) => anyhow::bail!("media provider idle timeout"),
-                frame = media.capture.recv(), if ready => {
-                    let Some((expires, samples)) = frame else {return Ok(());};
-                    if std::time::Instant::now() >= expires {continue;}
-                    tokio::select! {
-                        biased;
-                        _ = stop.cancelled() => return Ok(()),
-                        _ = attachment.stop.notified() => return Ok(()),
-                        // The control contract owns the exact write deadline;
-                        // a proved unoffered frame is not a failed transport.
-                        result = provider.control.send_capture(samples, expires) => {
-                            result.map_err(|_| anyhow::Error::msg("media provider capture write unconfirmed"))?;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    async fn drive_session(
-        &self,
-        mut session: Session,
-        tx: mpsc::Sender<ChannelMessage>,
-        mut media: Option<media::AdmittedCallMedia>,
-        attachment: SessionAttachment<'_>,
-        mut user_text_ready: Option<tokio::sync::oneshot::Sender<()>>,
-    ) -> Result<()> {
-        let media_stop = media.as_ref().map(|m| m.stop.clone());
-        let mut media_ready = false;
-        let mut interrupted = false;
-        // Acknowledgements enqueued but not yet decided by the driver, with
-        // the tool call each answers.
-        let mut acks: Vec<(String, ControlReceipt)> = Vec::new();
-        let mut idle_until = tokio::time::Instant::now() + self.idle_timeout;
-        let result = loop {
-            let idle = tokio::time::sleep_until(idle_until);
-            tokio::select! {
-                biased;
-
-                // Manual stop is authoritative: check it first so a
-                // simultaneously-ready event never gets processed ahead of
-                // it.
-                _ = attachment.stop.notified() => {
-                    break Ok(());
-                }
-                _ = media_cancelled(media_stop.as_ref()) => {
-                    break Ok(());
-                }
-                _ = tx.closed(), if media.is_some() => {
-                    break Err(anyhow::Error::msg("owned dispatcher closed"));
-                }
-
-                // The driver decides a refused or discarded acknowledgement
-                // while it is reconnecting, when no event follows to wake this
-                // loop; wake on the oldest verdict so the loss is reported
-                // then, not at the idle timeout.
-                outcome = oldest_ack(&mut acks) => {
-                    let (id, _) = acks.remove(0);
-                    self.settle_ack(&id, outcome);
-                    idle_until = tokio::time::Instant::now() + self.idle_timeout;
-                }
-
-                event = session.recv_event() => {
-                    idle_until = tokio::time::Instant::now() + self.idle_timeout;
-                    match event {
-                        Some(Event::ToolCall { name, id, args }) => {
-                            if name == "consult_agent" {
-                                let prompt = args
-                                    .get("prompt")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default();
-                                let msg = if media.is_some() {
-                                    match self.offer_media_delegation(&attachment.id, prompt, None) {
-                                        Ok(Some(msg)) => msg,
-                                        Ok(None) => break Ok(()),
-                                        Err(error) => break Err(error),
-                                    }
-                                } else {
-                                    self.consult_message(&attachment.id, prompt)
-                                };
-                                let dispatched = tokio::select! {
+        let driver = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = attachment.stop.notified() => return Ok(()),
+                    _ = stop.cancelled() => return provider.cancelled_result(),
+                    _ = tx.closed() => anyhow::bail!("owned dispatcher closed"),
+                    event = provider.next_event(self) => {
+                        idle = tokio::time::Instant::now() + self.idle_timeout;
+                        let event = match event? {
+                            #[cfg(feature = "gemini-live-api")]
+                            Some(OwnedProviderEvent::Acknowledge(id)) => {
+                                tokio::select! {
                                     biased;
-                                    _ = media_cancelled(media_stop.as_ref()) => {
-                                        self.note_lost_ack(&id, "call revoked before consult admission");
-                                        break Ok(());
-                                    }
-                                    _ = attachment.stop.notified() => {
-                                        self.note_lost_ack(&id, "call stopped before consult admission");
-                                        break Ok(());
-                                    }
-                                    result = tx.send(msg) => result,
-                                };
-                                if dispatched.is_err() {
-                                    // Orchestrator gone; nothing left to relay into.
-                                    break Ok(());
+                                    _ = stop.cancelled() => return provider.cancelled_result(),
+                                    _ = attachment.stop.notified() => return Ok(()),
+                                    _ = tx.closed() => anyhow::bail!("owned dispatcher closed"),
+                                    ack = provider.acknowledge_tool(self, &id, None) => ack?,
                                 }
+                                continue;
                             }
-                            // Ack unconditionally (including unknown tool
-                            // names) so the model's turn is never left
-                            // hanging; the crate does not special-case tool
-                            // names either (mirrors `ToolCall`'s own
-                            // contract: "the caller decides its semantics").
-                            // The write itself is not awaited here: the driver
-                            // may be reconnecting, and blocking this loop on it
-                            // would stop draining events — the driver would
-                            // then block sending them, and the two would wait
-                            // on each other. Keep the receipt instead and
-                            // settle it below, which is also what turns a
-                            // discarded or refused acknowledgement into a
-                            // report naming the call left waiting.
-                            // Queue admission can itself wait under backpressure.
-                            // Cancellation of the mpsc send before admission leaves
-                            // no command to write; report that ACK as unwritten.
-                            let queued = tokio::select! {
-                                biased;
-                                _ = media_cancelled(media_stop.as_ref()) => {
-                                    self.note_lost_ack(&id, "call revoked before acknowledgement admission");
-                                    break Ok(());
-                                }
-                                _ = attachment.stop.notified() => {
-                                    self.note_lost_ack(&id, "call stopped before acknowledgement admission");
-                                    break Ok(());
-                                }
-                                result = async {
-                                    if let Some(stop) = &media_stop {
-                                        let expires = std::time::Instant::now() + CONTROL_ACK_TIMEOUT;
-                                        session.send_tool_response_guarded(&id, expires, stop.clone()).await
-                                    } else {
-                                        session.send_tool_response(&id).await
-                                    }
-                                } => result,
-                            };
-                            match queued {
-                                Ok(mut receipt) if name == "end_session" && media.is_some() => {
-                                    // Explicit normal provider hangup: stop admitting new
-                                    // capture/output while waiting for the bounded terminal ACK.
-                                    // Already queued playout may finish; an interrupt epoch
-                                    // would terminate native transport before normal completion.
-                                    // Remote stop/revocation still wins.
-                                    {
-                                        let active = self.session();
-                                        if let Some(current) = active.as_ref().filter(|a| a.id == attachment.id)
-                                            && current.media_receipt.is_some()
-                                        {
-                                            break Err(anyhow::Error::msg("provider ended during media delegation"));
-                                        }
-                                    }
-                                    let settled = tokio::select! {
-                                        biased;
-                                        _ = media_cancelled(media_stop.as_ref()) => break Ok(()),
-                                        _ = attachment.stop.notified() => break Ok(()),
-                                        result = tokio::time::timeout(CONTROL_ACK_TIMEOUT, receipt.wait()) => result,
-                                    };
-                                    match settled {
-                                        Ok(Ok(ControlOutcome::Written)) => {
-                                            if let Some(transcript) = &attachment.transcript {
-                                                transcript.mark_graceful_end();
-                                            }
-                                        },
-                                        Ok(outcome) => self.settle_ack(&id, outcome),
-                                        Err(_) => match receipt.expire() {
-                                            Expiry::Decided(outcome) => self.settle_ack(&id, Ok(outcome)),
-                                            Expiry::Unwritten => self.note_lost_ack(&id, "terminal ACK expired"),
-                                            Expiry::InFlight => self.note_unknown_ack(&id),
-                                        },
-                                    }
-                                }
-                                Ok(receipt) => acks.push((id.clone(), receipt)),
-                                Err(e) => self.note_lost_ack(&id, &e.to_string()),
-                            }
-                            if name == "end_session" {
-                                break Ok(());
-                            }
-                        }
-                        Some(Event::SessionOpened { is_reconnect, .. }) if media.is_some() => {
-                            if is_reconnect {
-                                break Err(anyhow::Error::msg("media provider reopened"));
-                            }
-                            media_ready = true;
-                            if let Some(transcript) = &attachment.transcript {
-                                transcript.ready();
-                            }
-                            if let Some(ready) = user_text_ready.take() {
-                                let _ = ready.send(());
-                            }
-                        }
-                        Some(Event::Transcript { role, text, final_ }) if media_ready => {
-                            if let Some(transcript) = &attachment.transcript {
-                                let role = match role {
-                                    zeroclaw_gemini_live::types::Role::User => voice_transcript::TranscriptRole::Caller,
-                                    zeroclaw_gemini_live::types::Role::Model => voice_transcript::TranscriptRole::Assistant,
-                                };
-                                if interrupted && role == voice_transcript::TranscriptRole::Assistant {
-                                    transcript.mark_gap();
-                                } else {
-                                    let update = if final_ {
-                                        voice_transcript::TranscriptUpdate::FinalFragment
-                                    } else {
-                                        voice_transcript::TranscriptUpdate::Fragment
-                                    };
-                                    transcript.observe(role, &text, update);
-                                }
-                            }
-                        }
-                        Some(Event::OutputAudio(samples)) if media_ready && !interrupted => {
-                            if let Some(media) = &media
-                                && let Err(err) = media.output(&samples) {
-                                break Err(err);
-                            }
-                        }
-                        Some(Event::Interrupted) if media_ready => {
-                            if let Some(transcript) = &attachment.transcript {
-                                transcript.interrupted();
-                            }
-                            if let Some(media) = &media {
-                                media.interrupt();
-                            }
-                            interrupted = true;
-                        }
-                        Some(Event::TurnComplete) if media_ready => {
-                            if let Some(transcript) = &attachment.transcript {
-                                transcript.end_assistant();
-                            }
-                            if let Some(media) = &media
-                                && let Err(err) = media.finish_turn() {
-                                break Err(err);
-                            }
-                            interrupted = false;
-                        }
-                        Some(Event::SessionClosed { .. }) | None => {
-                            if media.is_some() {
-                                break Err(anyhow::Error::msg("media provider closed"));
-                            }
-                            // Provider-initiated close (terminal, or
-                            // reconnects exhausted): nothing left to drive.
-                            break Ok(());
-                        }
-                        Some(_other) => {
-                            // Unused provider events: no action here;
-                            // looping restarts the idle timer above.
-                        }
-                    }
-                }
-
-                _ = idle => {
-                    // Capture alone cannot keep a dead provider alive.
-                    if media.is_some() {
-                        break Err(anyhow::Error::msg("media provider idle timeout"));
-                    }
-                    break Ok(());
-                }
-                frame = capture_frame(media.as_mut()), if media_ready => {
-                    let Some((expires, samples)) = frame else {
-                        break Ok(());
-                    };
-                    if std::time::Instant::now() >= expires {
-                        continue;
-                    }
-                    if let Some(stop) = &media_stop {
-                        let sent = tokio::select! {
-                            biased;
-                            _ = attachment.stop.notified() => break Ok(()),
-                            _ = stop.cancelled() => break Ok(()),
-                            result = tokio::time::timeout_at(expires.into(),
-                                session.send_audio_fresh(&samples, expires, stop.clone())) => result,
+                            Some(OwnedProviderEvent::Voice(event)) => Some(event),
+                            None => None,
                         };
-                        match sent {
-                            Ok(Ok(())) => {}
-                            Ok(Err(err)) => break Err(err.into()),
-                            Err(_) => {} // expired before admission; never replay
+                        match event {
+                            Some(OwnedVoiceEvent::Activity) => {},
+                            Some(OwnedVoiceEvent::Ready) if !ready => {
+                                ready = true;
+                                #[cfg(all(feature = "gemini-live-api", any(test, feature = "channel-telegram-account")))]
+                                if let Some(ready) = ingress_ready.take() {
+                                    let _ = ready.send(());
+                                }
+                            },
+                            Some(OwnedVoiceEvent::Consult { id, prompt }) if ready => {
+                                anyhow::ensure!(!id.is_empty() && id.len() <= 512 && !id.contains('\0'), "invalid media delegation ID");
+                                anyhow::ensure!(seen.len() < MAX_DELEGATIONS && seen.insert(id.clone()),
+                                    "duplicate or excessive media delegation");
+                                let Some((msg, receipt_stop)) = self.offer_media_delegation(&attachment.id, &prompt, id.clone())? else {
+                                    return provider.cancelled_result();
+                                };
+                                // A Gemini ACK acknowledges admission of this exact
+                                // consult to the dispatcher, not execution or delivery.
+                                tokio::select! {
+                                    biased;
+                                    _ = stop.cancelled() => return provider.cancelled_result(),
+                                    _ = attachment.stop.notified() => return Ok(()),
+                                    sent = tx.send(msg) => sent.map_err(|_| anyhow::Error::msg("owned dispatcher closed"))?,
+                                }
+                                tokio::select! {
+                                    biased;
+                                    _ = stop.cancelled() => return provider.cancelled_result(),
+                                    _ = attachment.stop.notified() => return Ok(()),
+                                    _ = tx.closed() => anyhow::bail!("owned dispatcher closed"),
+                                    ack = provider.acknowledge_tool(self, &id, Some(&receipt_stop)) => ack?,
+                                }
+                            }
+                            Some(OwnedVoiceEvent::ConsultCancelled { ids }) if ready => {
+                                let mut active = self.session();
+                                let Some(current) = active.as_mut().filter(|a| a.id == attachment.id) else {
+                                    return Ok(());
+                                };
+                                if current.media_receipt.as_ref().is_some_and(|r| ids.contains(&r.provider_delegation))
+                                    && let Some(receipt) = current.media_receipt.take()
+                                {
+                                    receipt.stop.cancel();
+                                }
+                            }
+                            Some(OwnedVoiceEvent::Audio(samples)) if ready => {
+                                if !interrupted { media.output(&samples)?; }
+                            }
+                            Some(OwnedVoiceEvent::Interrupted) if ready => {
+                                media.interrupt();
+                                interrupted = true;
+                            }
+                            Some(OwnedVoiceEvent::TurnComplete) if ready => {
+                                media.finish_turn()?;
+                                interrupted = false;
+                            }
+                            Some(OwnedVoiceEvent::TurnCompleteTracked { consumed }) if ready && !interrupted => {
+                                media.finish_turn_tracked(consumed)?;
+                            }
+                            Some(OwnedVoiceEvent::EndRequested) if ready => {
+                                {
+                                    let active = self.session();
+                                    if active.as_ref().is_some_and(|a|
+                                        a.id == attachment.id && a.media_receipt.is_some()
+                                    ) {
+                                        anyhow::bail!("provider ended during media delegation");
+                                    }
+                                }
+                                // Only the existing provider's terminal ACK;
+                                // no more capture, agent work or playback input.
+                                tokio::select! {
+                                    biased;
+                                    _ = stop.cancelled() => return provider.cancelled_result(),
+                                    _ = attachment.stop.notified() => return Ok(()),
+                                    _ = tx.closed() => anyhow::bail!("owned dispatcher closed"),
+                                    terminal = provider.acknowledge_end(self) => terminal?,
+                                }
+                                return Ok(());
+                            }
+                            Some(OwnedVoiceEvent::Closed) | None => anyhow::bail!("media provider closed"),
+                            _ => anyhow::bail!("invalid media provider event"),
+                        }
+                    }
+                    _ = tokio::time::sleep_until(idle) => anyhow::bail!("media provider idle timeout"),
+                    frame = media.capture.recv(), if ready => {
+                        let Some((expires, samples)) = frame else { return provider.cancelled_result(); };
+                        if std::time::Instant::now() >= expires { continue; }
+                        tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return provider.cancelled_result(),
+                            _ = attachment.stop.notified() => return Ok(()),
+                            // Guarded queue admission, physical write, and proved
+                            // unoffered expiry are distinct provider outcomes; no
+                            // result implies remote hearing or triggers a retry.
+                            result = provider.send_capture(samples, expires) => {
+                                result.map_err(|_| anyhow::Error::msg("media provider capture write unconfirmed"))?;
+                            }
                         }
                     }
                 }
             }
-            // One non-blocking pass over the acknowledgements in flight: the
-            // driver decides them on its own schedule, and this loop is the
-            // only thing that must not wait for it.
-            self.settle_acks(&mut acks);
         };
-        // Stop playout/capture immediately; final provider control receipts
-        // may still need their bounded teardown budget.
+        #[cfg(all(feature = "gemini-live-api", any(test, feature = "channel-telegram-account")))]
+        let result: Result<()> = if let Some(ingress) = ingress {
+            let (result, ()) = tokio::join!(async {
+                let result = driver.await;
+                stop.cancel();
+                result
+            }, ingress);
+            result
+        } else {
+            driver.await
+        };
+        #[cfg(not(all(feature = "gemini-live-api", any(test, feature = "channel-telegram-account"))))]
+        let result: Result<()> = driver.await;
+        // Stop media and cancel the owned agent turn before draining the
+        // original provider's bounded teardown. Keep the exact attachment
+        // until its teardown bookkeeping is complete.
         drop(media);
-        // Acknowledgements still undecided when the call ends are not lost
-        // yet: the driver keeps draining its queue after the session handle
-        // goes, and the model's last turn (the `end_session` acknowledgement)
-        // is normally written right here. Release the session so the driver
-        // can finish, wait for the verdicts within the same budget a reply
-        // gets, and only then withdraw what the driver never started. A write
-        // already in progress is of unknown outcome, not a confirmed loss.
-        drop(session);
-        let deadline = tokio::time::Instant::now() + CONTROL_ACK_TIMEOUT;
-        while !acks.is_empty() {
-            match tokio::time::timeout_at(deadline, oldest_ack(&mut acks)).await {
-                Ok(outcome) => {
-                    let (id, _) = acks.remove(0);
-                    self.settle_ack(&id, outcome);
-                }
-                Err(_) => break,
-            }
-        }
-        for (id, receipt) in acks {
-            match receipt.expire() {
-                Expiry::Decided(outcome) => self.settle_ack(&id, Ok(outcome)),
-                Expiry::Unwritten => {
-                    self.note_lost_ack(&id, "call ended before the write started");
-                }
-                Expiry::InFlight => self.note_unknown_ack(&id),
-            }
-        }
-        // The exact generation owns teardown; Drop also covers cancellation.
-        let ended = attachment.detach();
-        if let Some(active) = ended
-            && !active.lost_tool_acks.is_empty()
-        {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_attrs(::serde_json::json!({
-                        "alias": self.alias,
-                        "session": active.id,
-                        "unanswered_tool_calls": active.lost_tool_acks,
-                    })),
-                "speech_to_speech: call ended with tool calls left unanswered"
-            );
-        }
+        provider.finish(self).await;
+        self.report_ended(attachment.detach());
         result
     }
 }
@@ -1505,7 +1791,10 @@ impl SpeechToSpeechChannel {
                             "wrong or stale media delegation"
                         );
                         receipt.stage = MediaReceiptStage::Relaying;
-                        provider_delegation = receipt.provider_delegation.clone();
+                        provider_delegation = Some((
+                            receipt.provider_delegation.clone(),
+                            receipt.stop.clone(),
+                        ));
                     }
                     // An empty recipient means the caller did not route by
                     // reply target at all (internal notices); those still go
@@ -1540,22 +1829,30 @@ impl SpeechToSpeechChannel {
             }
         };
         match sender {
-            Some((ReplySender::Native(sender), session_id, Some(stop), Some(delegation))) => {
-                // Finite local reply write budget; cancellation or ambiguity
-                // seals this exact generation, never retries the delegation.
-                let release = stop.clone().drop_guard();
+            Some((
+                ReplySender::Owned(sender),
+                session_id,
+                Some(stop),
+                Some((delegation, receipt_stop)),
+            )) => {
+                // Cancellation/ambiguity seals this exact generation only if
+                // the failed relay still owns its delegation receipt.
+                let _release = MediaRelayGuard {
+                    channel: self,
+                    session_id: &session_id,
+                    message_id: message.in_reply_to.as_deref().unwrap_or_default(),
+                };
                 let deadline = std::time::Instant::now() + CONTROL_ACK_TIMEOUT;
-                tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => anyhow::bail!("media call revoked; reply unconfirmed"),
-                    _ = media_cancelled(message.cancellation_token.as_ref()) =>
-                        anyhow::bail!("media reply cancelled; delivery unconfirmed"),
-                    result = tokio::time::timeout_at(deadline.into(), sender.send_reply(
-                        &delegation, &message.content, deadline, message.cancellation_token.clone(),
-                    )) => result
-                        .map_err(|_| anyhow::Error::msg("media reply write unconfirmed"))?
-                        .map_err(|_| anyhow::Error::msg("media provider reply write failed"))?,
-                }
+                sender
+                    .send_reply(
+                        &delegation,
+                        &message.content,
+                        deadline,
+                        stop.clone(),
+                        receipt_stop,
+                        message.cancellation_token.clone(),
+                    )
+                    .await?;
                 let mut active = self.session();
                 let current = active
                     .as_mut()
@@ -1568,50 +1865,29 @@ impl SpeechToSpeechChannel {
                                 .is_some_and(CancellationToken::is_cancelled)
                             && a.media_receipt.as_ref().is_some_and(|r| {
                                 r.stage == MediaReceiptStage::Relaying
-                                    && r.provider_delegation.as_deref() == Some(delegation.as_str())
+                                    && r.provider_delegation == delegation
                                     && message.in_reply_to.as_deref() == Some(r.message.id.as_str())
                             })
                     })
                     .ok_or_else(|| anyhow::Error::msg("media call revoked; reply unconfirmed"))?;
                 current.media_receipt = None;
-                release.disarm();
                 Ok(())
             }
-            Some((ReplySender::Native(_), _, stop, _)) => {
+            Some((ReplySender::Owned(_), _, stop, _)) => {
                 if let Some(stop) = stop {
                     stop.cancel();
                 }
                 anyhow::bail!("invalid media delegation state")
             }
-            Some((ReplySender::Gemini(sender), session_id, media_stop, _)) => {
-                // A cancelled relay must not leave a claimed receipt usable.
-                let release = media_stop.clone().map(CancellationToken::drop_guard);
-                // One budget for the whole relay, not just for the write.
-                // Getting into the driver's bounded command queue is itself a
-                // wait, and it happens before any receipt exists to time out:
-                // while the driver is parked inside a reconnect it drains
-                // nothing, so a queue that filled up holds this call for as
-                // long as that reconnect lasts.
+            #[cfg(feature = "gemini-live-api")]
+            Some((ReplySender::LegacyGemini(sender), _, None, _)) => {
+                // Keep one budget for queue admission and the connection
+                // driver's verdict, including while it reconnects.
                 let deadline = tokio::time::Instant::now() + CONTROL_ACK_TIMEOUT;
-                let queued = tokio::select! {
-                    biased;
-                    _ = media_cancelled(media_stop.as_ref()) => anyhow::bail!("media call revoked"),
-                    _ = media_cancelled(message.cancellation_token.as_ref().filter(|_| media_stop.is_some())) => {
-                        if let Some(stop) = &media_stop { stop.cancel(); }
-                        anyhow::bail!("media reply cancelled");
-                    }
-                    result = tokio::time::timeout_at(deadline, async {
-                        if let Some(stop) = &media_stop {
-                            sender.send_client_text_guarded(&message.content, deadline.into_std(), stop.clone(),
-                                message.cancellation_token.clone()).await
-                        } else {
-                            sender.send_client_text(&message.content).await
-                        }
-                    }) => result,
-                };
+                let queued =
+                    tokio::time::timeout_at(deadline, sender.send_client_text(&message.content))
+                        .await;
                 let mut receipt = match queued {
-                    // Never reached the queue, so there is nothing the driver
-                    // could write later: a definite non-delivery.
                     Err(_) => {
                         return Err(anyhow::Error::msg(format!(
                             "speech_to_speech.{}: the reply waited {}s for room in the \
@@ -1621,10 +1897,7 @@ impl SpeechToSpeechChannel {
                         )));
                     }
                     Ok(Ok(receipt)) => receipt,
-                    // The driver ended between attach and this call: a reply
-                    // arriving after hangup is a race, not a failure.
                     Ok(Err(SessionError::Closed)) => {
-                        anyhow::ensure!(media_stop.is_none(), "media provider closed");
                         ::zeroclaw_log::record!(
                             DEBUG,
                             ::zeroclaw_log::Event::new(
@@ -1643,22 +1916,8 @@ impl SpeechToSpeechChannel {
                         )));
                     }
                 };
-                let settled = tokio::select! {
-                    biased;
-                    _ = media_cancelled(media_stop.as_ref()) => anyhow::bail!("media call revoked; reply unconfirmed"),
-                    _ = media_cancelled(message.cancellation_token.as_ref().filter(|_| media_stop.is_some())) => {
-                        if let Some(stop) = &media_stop { stop.cancel(); }
-                        anyhow::bail!("media reply cancelled; delivery unconfirmed");
-                    }
-                    result = tokio::time::timeout_at(deadline, receipt.wait()) => result,
-                };
-                let result = match settled {
+                match tokio::time::timeout_at(deadline, receipt.wait()).await {
                     Ok(outcome) => self.reply_verdict(outcome),
-                    // Out of time. A reply the driver has not started writing
-                    // is withdrawn, so it cannot be spoken later once the
-                    // caller has been told it failed and answered again. A
-                    // write already in progress cannot be withdrawn; its
-                    // outcome is unknown, which is not the same as lost.
                     Err(_) => match receipt.expire() {
                         Expiry::Decided(outcome) => self.reply_verdict(Ok(outcome)),
                         Expiry::Unwritten => Err(anyhow::Error::msg(format!(
@@ -1674,23 +1933,12 @@ impl SpeechToSpeechChannel {
                             CONTROL_ACK_TIMEOUT.as_secs()
                         ))),
                     },
-                };
-                if let Some(stop) = &media_stop {
-                    if result.is_err() {
-                        stop.cancel();
-                    } else {
-                        let mut active = self.session();
-                        if let Some(current) = active.as_mut().filter(|a| a.id == session_id) {
-                            current.media_receipt = None;
-                        }
-                    }
                 }
-                if result.is_ok()
-                    && let Some(release) = release
-                {
-                    release.disarm();
-                }
-                result
+            }
+            #[cfg(feature = "gemini-live-api")]
+            Some((ReplySender::LegacyGemini(_), _, Some(stop), _)) => {
+                stop.cancel();
+                anyhow::bail!("invalid media delegation state")
             }
             None => {
                 anyhow::ensure!(self.owned_agent.is_none(), "media call ended");
@@ -1714,21 +1962,15 @@ fn current_media_receipt<'a>(
     if active.media_stop.as_ref()?.is_cancelled() {
         return None;
     }
-    active.media_receipt.as_mut().filter(|r| r.matches(message))
+    active
+        .media_receipt
+        .as_mut()
+        .filter(|r| crate::speech_ingress::same_receipt_identity(&r.message, message))
 }
 
 async fn media_cancelled(stop: Option<&CancellationToken>) {
     match stop {
         Some(stop) => stop.cancelled().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn capture_frame(
-    media: Option<&mut media::AdmittedCallMedia>,
-) -> Option<(std::time::Instant, [i16; 320])> {
-    match media {
-        Some(media) => media.capture.recv().await,
         None => std::future::pending().await,
     }
 }
@@ -1776,18 +2018,7 @@ impl Channel for SpeechToSpeechChannel {
         };
         if receipt.stage != MediaReceiptStage::Offered
             || receipt.message.content != message.content
-            || !message.explicitly_addressed
-            || message.passive_context
-            || message.conversation_scope != ChannelConversationScope::Sender
-            || message.platform_sender_id.is_some()
-            || message.thread_ts.is_some()
-            || message.interruption_scope_id.is_some()
-            || !message.attachments.is_empty()
-            || message.subject.is_some()
-            || message.internal_sop_event.is_some()
-            || !message.references.is_empty()
-            || !message.merged_message_ids.is_empty()
-            || message.voice_origin
+            || !crate::speech_ingress::is_plain_sender_scoped(message)
         {
             return Ok(false);
         }
@@ -1798,6 +2029,35 @@ impl Channel for SpeechToSpeechChannel {
     async fn inbound_authority_current(&self, message: &ChannelMessage) -> Result<bool> {
         Ok(current_media_receipt(&mut self.session(), message)
             .is_some_and(|r| r.stage == MediaReceiptStage::Admitted))
+    }
+
+    fn inbound_authority_cancellation(
+        &self,
+        message: &ChannelMessage,
+    ) -> Option<CancellationToken> {
+        let mut active = self.session();
+        let receipt = current_media_receipt(&mut active, message)?;
+        if receipt.stage != MediaReceiptStage::Admitted {
+            return None;
+        }
+        // This receipt and stop token belong to the same locked generation.
+        // A child preserves the direction of cancellation: /stop must not
+        // cancel another media owner by cancelling its agent turn token.
+        Some(receipt.stop.child_token())
+    }
+
+    fn inbound_effect_guard<'a>(
+        &'a self,
+        message: &ChannelMessage,
+    ) -> Option<Box<dyn zeroclaw_api::channel::InboundEffectGuard + 'a>> {
+        let mut active = self.session();
+        let receipt = current_media_receipt(&mut active, message)?;
+        if receipt.stage != MediaReceiptStage::Bound || receipt.stop.is_cancelled() {
+            return None;
+        }
+        // Hold the exact generation through synchronous effect admission.
+        // Session teardown and provider cancellation take this same lock.
+        Some(Box::new(active))
     }
 
     async fn inbound_runtime_bound(
@@ -1871,7 +2131,7 @@ impl Channel for SpeechToSpeechChannel {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gemini-live-api"))]
 mod tests {
     // Tests spawn detached driver tasks directly and do not need the
     // attribution-span propagation `zeroclaw_spawn::spawn!` provides in
@@ -1893,8 +2153,8 @@ mod tests {
 
     /// Map a `SpeechToSpeechConfig` onto the `zeroclaw-gemini-live` `ClientConfig`
     /// this test drives `Session::connect_with_transport` with. Production
-    /// wiring (real `api_key`/`proxy`, reconnect budget) lands with the
-    /// `listen()` integration in a later task; this is test-only plumbing.
+    /// media hosts supply their admitted connector; this fixture only maps
+    /// the legacy test configuration.
     fn client_config(cfg: &SpeechToSpeechConfig) -> ClientConfig {
         let model = match cfg.model_kind {
             ModelKind::NativeAudio => Model::NativeAudio,
@@ -1948,6 +2208,53 @@ mod tests {
             }))
             .unwrap(),
         );
+    }
+
+    #[tokio::test]
+    async fn owned_media_tool_cancellation_withdraws_unwritten_ack_after_consult_receipt_ends() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let ch = SpeechToSpeechChannel::new_owned("desk", "owner").unwrap();
+            let mut fake = FakeTransport::stalling_writes_after(1, true);
+            fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+            fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"old-call","args":{"prompt":"previous request"}}]}}"#.to_vec());
+            fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"unrelated_tool","id":"other-call","args":{}}]}}"#.to_vec());
+            fake.push_data(br#"{"toolCallCancellation":{"ids":["old-call","unknown-call"]}}"#.to_vec());
+            fake.push_data(br#"{"serverContent":{"turnComplete":true}}"#.to_vec());
+            let sent = fake.sent.clone();
+            let taken = fake.taken.clone();
+            let stall = fake.stall.clone();
+            let session = Session::connect_once_with_transport(client_config(&cfg()), fake)
+                .await
+                .unwrap();
+            let mut adapter = GeminiOwnedSession::new(session, CancellationToken::new(), None).unwrap();
+            assert!(matches!(adapter.next_event(&ch).await.unwrap(), Some(OwnedProviderEvent::Voice(OwnedVoiceEvent::Ready))));
+            assert!(matches!(adapter.next_event(&ch).await.unwrap(), Some(OwnedProviderEvent::Voice(OwnedVoiceEvent::Consult { id, .. })) if id == "old-call"));
+            assert!(matches!(adapter.next_event(&ch).await.unwrap(), Some(OwnedProviderEvent::Acknowledge(id)) if id == "other-call"));
+            // Reading the following frame proves cancellation has been queued
+            // for the adapter before the physical writer becomes blocked.
+            while taken.load(std::sync::atomic::Ordering::Relaxed) < 5 {
+                tokio::task::yield_now().await;
+            }
+            let sender = adapter.reply_sender();
+            let blocker = sender.send_client_text("earlier control write").await.unwrap();
+            assert!(wait_for_sent(&sent, "earlier control write").await);
+            // Both controls are admitted to the real driver's queue. Neither
+            // physical write has started, and the consult receipt no longer
+            // exists. Consume the cancellation through the actual adapter.
+            assert!(ch.session().is_none());
+            adapter.acknowledge(&ch, "old-call", None).await.unwrap();
+            adapter.acknowledge(&ch, "other-call", None).await.unwrap();
+            assert!(adapter.next_event(&ch).await.unwrap().is_some());
+            let barrier = sender.send_client_text("later control write").await.unwrap();
+            stall.add_permits(4);
+            assert_eq!(blocker.outcome().await.unwrap(), ControlOutcome::Written);
+            assert_eq!(barrier.outcome().await.unwrap(), ControlOutcome::Written);
+            let writes = sent.lock().unwrap();
+            assert!(!writes.iter().any(|frame| frame.contains("old-call")));
+            assert!(writes.iter().any(|frame| frame.contains("other-call")));
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -2057,21 +2364,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owned_media_uses_actual_session_for_capture_playback_and_exact_reply() {
+    async fn owned_media_observes_gemini_transcript_without_affecting_control_or_pcm() {
         let mut fake = FakeTransport::new(true);
         fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        fake.push_data(br#"{"serverContent":{"inputTranscription":{"text":"ordinary question","finished":true}}}"#.to_vec());
+        fake.push_data(br#"{"serverContent":{"outputTranscription":{"text":"interrupted text","finished":false}}}"#.to_vec());
         // Interrupted samples must not reach the transport. Ordered next-turn
         // chunks form one exact frame, not a padded frame per provider chunk.
         scripted_audio(&mut fake, &[1; 480]);
         fake.push_data(br#"{"serverContent":{"interrupted":true}}"#.to_vec());
         scripted_audio(&mut fake, &[2; 480]);
         fake.push_data(br#"{"serverContent":{"turnComplete":true}}"#.to_vec());
+        fake.push_data(
+            br#"{"serverContent":{"outputTranscription":{"text":"next ","finished":false}}}"#
+                .to_vec(),
+        );
+        fake.push_data(
+            br#"{"serverContent":{"outputTranscription":{"text":"answer","finished":true}}}"#
+                .to_vec(),
+        );
+        // A long sequence of valid final provider observations runs past
+        // the collector's row limit, before real PCM and delegation.
+        for _ in 0..254 {
+            fake.push_data(
+                br#"{"serverContent":{"inputTranscription":{"text":"more caller speech","finished":true}}}"#.to_vec()
+            );
+        }
         scripted_audio(&mut fake, &[3; 240]);
         scripted_audio(&mut fake, &[4; 240]);
         fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"voice1","args":{"prompt":"ordinary question"}}]}}"#.to_vec());
         let sent = fake.sent.clone();
         let owner = CancellationToken::new();
-        let (endpoint, media) = media::admitted_call_media("desk", &owner).unwrap();
+        let (endpoint, mut media) = media::admitted_call_media("desk", &owner).unwrap();
+        let mut observation = media.observe_transcript().unwrap();
         let ch = Arc::new(SpeechToSpeechChannel::new_owned("desk", "owner").unwrap());
         let (tx, mut rx) = mpsc::channel(1);
         let listener = {
@@ -2129,6 +2454,7 @@ mod tests {
         ch.send_final(&reply).await.unwrap();
         assert!(wait_for_sent(&sent, "settled answer").await);
         assert!(ch.send_final(&reply).await.is_err());
+        assert!(observation.take_snapshot().is_none());
         owner.cancel();
         assert!(endpoint.is_closed());
         assert!(!endpoint.capture([8; 320]));
@@ -2138,51 +2464,181 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+        let snapshot = observation.take_snapshot().expect("sealed observation");
+        use voice_transcript::TranscriptRole;
+        assert_eq!(snapshot.turns.len(), 256);
+        assert!(snapshot.gap);
+        let turns = snapshot
+            .turns
+            .iter()
+            .take(3)
+            .map(|row| (row.role, row.text.as_str(), row.finalized))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            turns,
+            [
+                (TranscriptRole::Caller, "ordinary question", true),
+                (TranscriptRole::Assistant, "interrupted text", false),
+                (TranscriptRole::Assistant, "next answer", true),
+            ]
+        );
+        assert!(snapshot.interrupted);
+        assert!(snapshot.coverage_unknown);
+        assert!(observation.take_snapshot().is_none());
+        assert!(!snapshot.missing_caller);
+        assert!(!snapshot.missing_assistant);
         assert!(!ch.inbound_authority_current(&message).await.unwrap());
         listener.abort();
         assert!(listener.await.unwrap_err().is_cancelled());
     }
 
-    #[tokio::test]
-    async fn owned_gemini_intentional_end_marks_only_acknowledged_provider_close() {
-        let mut fake = FakeTransport::new(true);
-        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
-        fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"end_session","id":"end-recap","args":{}}]}}"#.to_vec());
-        let sent = fake.sent.clone();
+    #[tokio::test(start_paused = true)]
+    async fn owned_gemini_ack_survives_capture_ready_under_wire_backpressure() {
         let owner = CancellationToken::new();
-        let slot = voice_transcript::TranscriptSlot::new(owner.clone());
-        slot.set_enabled(true);
-        let capture = slot.permit(owner.clone()).unwrap();
-        let (_endpoint, mut media) = media::admitted_call_media("desk", &owner).unwrap();
-        media.transcript = Some(capture.clone());
-        let channel = Arc::new(SpeechToSpeechChannel::new_owned("desk", "owner").unwrap());
-        let (tx, _rx) = mpsc::channel(1);
+        let (endpoint, media) = media::admitted_call_media("desk", &owner).unwrap();
+        let ch = Arc::new(SpeechToSpeechChannel::new_owned("desk", "owner").unwrap());
+        let (tx, mut rx) = mpsc::channel(1);
         let listener = {
-            let channel = channel.clone();
-            tokio::spawn(async move { channel.listen(tx).await })
+            let ch = ch.clone();
+            tokio::spawn(async move { ch.listen(tx).await })
         };
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !channel.registered_media_ready() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !ch.registered_media_ready() {
                 tokio::task::yield_now().await;
             }
-            channel
-                .run_registered_media_session(media, || {
-                    Session::connect_once_with_transport(client_config(&cfg()), fake)
-                })
-                .await
-                .unwrap();
         })
         .await
         .unwrap();
-        assert!(
-            sent.lock()
-                .unwrap()
-                .iter()
-                .any(|wire| wire.contains("end-recap"))
+
+        let mut fake = FakeTransport::stalling_writes_after(1, true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        fake.push_data(
+            br#"{"toolCall":{"functionCalls":[{"name":"unknown","id":"blocked-ack","args":{}}]}}"#
+                .to_vec(),
         );
-        assert!(capture.graceful_end_observed());
+        fake.push_data(
+            br#"{"toolCall":{"functionCalls":[{"name":"end_session","id":"terminal-ack","args":{}}]}}"#
+                .to_vec(),
+        );
+        let taken = fake.taken.clone();
+        let sent = fake.sent.clone();
+        let release = fake.stall.clone();
+        let session = Session::connect_once_with_transport(client_config(&cfg()), fake)
+            .await
+            .unwrap();
+
+        // Setup and both ToolCalls are buffered before a blocked physical write
+        // stops the actual Gemini driver's command drain.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while taken.load(std::sync::atomic::Ordering::Relaxed) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let held = fill_provider_queue(&session.text_sender()).await;
+        assert!(endpoint.capture([7; 320]));
+        let mut driver = Box::pin(ch.run_registered_media_session(media, || async { Ok(session) }));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(driver.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        // With capture ready and ACK admission pending, the old select
+        // consumed the ToolCall then abandoned its ACK. Free the wire and
+        // require its ACK before the terminal ACK finishes the call.
+        release.add_permits(held.len() + 3);
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let writes = sent.lock().unwrap();
+            let unknown = writes.iter().position(|text| text.contains("blocked-ack"));
+            let terminal = writes.iter().position(|text| text.contains("terminal-ack"));
+            assert!(matches!((unknown, terminal), (Some(a), Some(b)) if a < b));
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "unknown function dispatched to agent"
+        );
+        assert!(endpoint.is_closed());
+        drop(held);
         listener.abort();
         assert!(listener.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn owned_gemini_end_requires_no_pending_consult() {
+        for pending in [false, true] {
+            let owner = CancellationToken::new();
+            let (endpoint, media) = media::admitted_call_media("desk", &owner).unwrap();
+            let ch = Arc::new(SpeechToSpeechChannel::new_owned("desk", "owner").unwrap());
+            let (tx, mut rx) = mpsc::channel(1);
+            let listener = {
+                let ch = ch.clone();
+                tokio::spawn(async move { ch.listen(tx).await })
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !ch.registered_media_ready() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            let mut fake = FakeTransport::new(true);
+            fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+            if pending {
+                fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"consult","args":{"prompt":"check my calendar"}}]}}"#.to_vec());
+            } else {
+                fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"unknown","id":"unknown","args":{}}]}}"#.to_vec());
+            }
+            fake.push_data(
+                br#"{"toolCall":{"functionCalls":[{"name":"end_session","id":"end","args":{}}]}}"#
+                    .to_vec(),
+            );
+            let sent = fake.sent.clone();
+
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                ch.run_registered_media_session(media, || {
+                    Session::connect_once_with_transport(client_config(&cfg()), fake)
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(endpoint.is_closed());
+            assert!(ch.session().is_none());
+            let acknowledged = |id: &str| {
+                let writes = sent.lock().unwrap();
+                writes.iter().any(|text| {
+                    serde_json::from_str::<serde_json::Value>(text)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .pointer("/tool_response/functionResponses/0/id")
+                                .and_then(serde_json::Value::as_str)
+                                .map(|value| value == id)
+                        })
+                        .unwrap_or(false)
+                })
+            };
+            if pending {
+                assert!(result.is_err());
+                assert!(!acknowledged("end"));
+                let consult = rx.try_recv().unwrap();
+                assert!(!ch.inbound_authority_current(&consult).await.unwrap());
+            } else {
+                assert!(result.is_ok());
+                assert!(acknowledged("unknown"));
+                assert!(acknowledged("end"));
+                assert!(rx.try_recv().is_err());
+            }
+            listener.abort();
+            assert!(listener.await.unwrap_err().is_cancelled());
+        }
     }
 
     #[tokio::test]

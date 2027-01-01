@@ -22,6 +22,7 @@ pub(crate) mod model_picker_delivery;
 pub(crate) mod ogg_opus;
 pub mod orchestrator;
 pub mod paced_channel;
+mod speech_ingress;
 /// Sentence and paragraph boundaries for streaming voice replies.
 #[cfg(feature = "channel-telegram")]
 pub(crate) mod speech_segment;
@@ -90,7 +91,7 @@ pub mod sendblue;
 pub mod signal;
 #[cfg(feature = "channel-slack")]
 pub mod slack;
-#[cfg(feature = "channel-speech-to-speech")]
+#[cfg(feature = "speech-to-speech-core")]
 pub mod speech_to_speech;
 #[cfg(feature = "channel-telegram")]
 pub mod telegram;

@@ -1,10 +1,12 @@
-//! Bounded Grok Voice protocol, independent of subscription transport.
+//! Bounded Grok Voice protocol, for the official API WebSocket.
 //! Public contract:
 //! https://docs.grok.com/developers/model-capabilities/audio/speech-to-speech
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+#[cfg(test)]
 use zeroclaw_config::providers::GrokLiveSpeechProviderConfig;
+use zeroclaw_config::providers::GrokLiveVoice;
 
 const MIC_BYTES: usize = 640; // 20 ms, 16 kHz, signed PCM16 mono.
 const MAX_AUDIO_BYTES: usize = 96_000;
@@ -12,9 +14,13 @@ const MAX_WIRE: usize = 256 * 1024;
 const MAX_ARGS: usize = 4096;
 const MAX_RESULT: usize = 16 * 1024;
 const MAX_ID: usize = 512;
-const MAX_EVENTS: usize = 2048;
-const MAX_RESPONSES: usize = 64;
-const MAX_AUDIO_TOTAL: usize = 2 * 1024 * 1024;
+// Session duration is independently bounded to 15 minutes. Budget ample
+// events for continuous 20 ms audio, plus control and transcript events.
+const MAX_EVENTS: usize = 131_072;
+const MAX_RESPONSES: usize = 4096;
+const MAX_CALLER_ITEMS: usize = 4096;
+// Per response, not the call: two minutes of 24 kHz PCM16.
+const MAX_AUDIO_TOTAL: usize = 24_000 * 2 * 120;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Fault {
@@ -30,6 +36,8 @@ type Result<T> = std::result::Result<T, Fault>;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Event {
     Ignored,
+    /// A wire event is accepted, but its transcript coverage is not established.
+    ObservationGap,
     Ready,
     Consult {
         response_id: String,
@@ -38,6 +46,8 @@ pub(super) enum Event {
     },
     Audio(Vec<u8>),
     Transcript(String),
+    CallerCommitted,
+    CallerTranscript(String),
     EndSession {
         call_id: String,
     },
@@ -64,6 +74,7 @@ struct Call {
 }
 pub(super) struct GrokContract {
     generation: u64,
+    model: String,
     phase: Phase,
     session_id: Option<String>,
     conversation_id: Option<String>,
@@ -71,9 +82,11 @@ pub(super) struct GrokContract {
     response: Option<Response>,
     call: Option<Call>,
     events: HashSet<String>,
+    received_events: usize,
+    pending_caller: HashSet<String>,
+    retired_caller: HashSet<String>,
     responses: HashSet<String>,
     calls: HashSet<String>,
-    transcript: Option<super::voice_transcript::TranscriptPermit>,
 }
 fn bounded_string<'a>(value: &'a Value, key: &str, limit: usize) -> Result<&'a str> {
     value
@@ -89,9 +102,15 @@ fn parse(raw: &[u8], limit: usize) -> Result<Value> {
     super::voice_wire_json::parse_unique(raw).map_err(|_| Fault::Invalid)
 }
 impl GrokContract {
+    #[cfg(test)]
     pub(super) fn new(generation: u64) -> Self {
+        Self::with_model(generation, GrokLiveSpeechProviderConfig::DEFAULT_MODEL)
+    }
+
+    pub(super) fn with_model(generation: u64, model: &str) -> Self {
         Self {
             generation,
+            model: model.to_owned(),
             phase: Phase::New,
             session_id: None,
             conversation_id: None,
@@ -99,23 +118,13 @@ impl GrokContract {
             response: None,
             call: None,
             events: HashSet::new(),
+            received_events: 0,
+            pending_caller: HashSet::new(),
+            retired_caller: HashSet::new(),
             responses: HashSet::new(),
             calls: HashSet::new(),
-            transcript: None,
         }
     }
-    pub(super) fn attach_transcript(
-        &mut self,
-        transcript: Option<super::voice_transcript::TranscriptPermit>,
-    ) {
-        if self.ready().is_ok()
-            && let Some(transcript) = &transcript
-        {
-            transcript.ready();
-        }
-        self.transcript = transcript;
-    }
-
     pub(super) fn can_setup(&self) -> bool {
         self.phase == Phase::New && self.session_id.is_some() && self.conversation_id.is_some()
     }
@@ -135,7 +144,7 @@ impl GrokContract {
             _ => Err(Fault::NotReady),
         }
     }
-    pub(super) fn setup(&mut self, instructions: &str) -> Result<Value> {
+    pub(super) fn setup(&mut self, instructions: &str, voice: &str) -> Result<Value> {
         if self.phase != Phase::New
             || self.session_id.is_none()
             || self.conversation_id.is_none()
@@ -146,13 +155,14 @@ impl GrokContract {
         if instructions.trim().is_empty()
             || instructions.len() > MAX_ARGS
             || instructions.contains('\0')
+            || !GrokLiveVoice::supports(voice)
         {
             return Err(Fault::Invalid);
         }
-        let tools=super::broker_functions().into_iter().map(|decl|json!({
+        let tools=super::broker_tools().into_iter().map(|decl|json!({
             "type":"function","name":decl.name,"description":decl.description,"parameters":decl.parameters
         })).collect::<Vec<_>>();
-        let session = json!({"instructions":instructions,"voice":GrokLiveSpeechProviderConfig::SUBSCRIPTION_VOICE,"turn_detection":{"type":"server_vad"},
+        let session = json!({"instructions":instructions,"voice":voice,"turn_detection":{"type":"server_vad"},
             "resumption":{"enabled":false},"audio":{"input":{"format":{"type":"audio/pcm","rate":16000},"transport":"json"},
             "output":{"format":{"type":"audio/pcm","rate":24000},"transport":"json"}},"tools":tools});
         self.requested = Some(session.clone());
@@ -172,11 +182,26 @@ impl GrokContract {
     fn receive_inner(&mut self, raw: &[u8]) -> Result<Event> {
         let v = parse(raw, MAX_WIRE)?;
         let kind = bounded_string(&v, "type", MAX_ID)?;
-        let event = bounded_string(&v, "event_id", MAX_ID)?;
-        if self.events.len() >= MAX_EVENTS {
+        if self.received_events >= MAX_EVENTS {
             return Err(Fault::Limit);
         }
+        self.received_events += 1;
+        let caller_observation = matches!(
+            kind,
+            "input_audio_buffer.committed" | "conversation.item.input_audio_transcription.completed"
+        );
+        if caller_observation {
+            self.ready()?;
+        }
+        let event = match bounded_string(&v, "event_id", MAX_ID) {
+            Ok(event) => event,
+            Err(_) if caller_observation => return Ok(self.caller_gap(&v)),
+            Err(fault) => return Err(fault),
+        };
         if !self.events.insert(event.to_owned()) {
+            if caller_observation {
+                return Ok(self.caller_gap(&v));
+            }
             return Err(Fault::Duplicate);
         }
         match kind {
@@ -199,17 +224,54 @@ impl GrokContract {
                     return Err(Fault::Stale);
                 }
                 let expected = self.requested.as_ref().ok_or(Fault::NotReady)?;
-                for field in [
-                    "instructions",
-                    "voice",
-                    "turn_detection",
-                    "resumption",
-                    "audio",
-                    "tools",
-                ] {
-                    if session.get(field) != expected.get(field) {
-                        return Err(Fault::Invalid);
-                    }
+                // The provider can include unrelated defaults in its response.
+                // Compare effective settings, not a byte-for-byte setup echo.
+                let model_matches = session.get("model").is_none_or(|value| {
+                    value.as_str().is_some_and(|actual| {
+                        actual == self.model
+                            || (self.model == "grok-voice-latest" && actual == "grok-voice-3.0")
+                    })
+                });
+                let audio_matches =
+                    [("input", 16000), ("output", 24000)]
+                        .into_iter()
+                        .all(|(direction, rate)| {
+                            let audio = &session["audio"][direction];
+                            audio["format"]["type"] == "audio/pcm"
+                                && audio["format"]["rate"] == rate
+                                && audio.get("transport").is_none_or(|value| value == "json")
+                        });
+                let tools_match = session["tools"]
+                    .as_array()
+                    .zip(expected["tools"].as_array())
+                    .is_some_and(|(actual, expected)| {
+                        actual.len() == expected.len()
+                            && expected.iter().all(|tool| {
+                                actual.iter().any(|item| {
+                                    item["type"] == "function"
+                                        && item["name"] == tool["name"]
+                                        && item["parameters"] == tool["parameters"]
+                                })
+                            })
+                    });
+                // Resumption defaults to disabled. An explicit malformed or
+                // enabled setting is not equivalent to the documented default.
+                let resumption_disabled = session.get("resumption").is_none_or(|value| {
+                    value.as_object().is_some_and(|settings| {
+                        settings
+                            .get("enabled")
+                            .is_none_or(|enabled| enabled.as_bool() == Some(false))
+                    })
+                });
+                if !model_matches
+                    || !audio_matches
+                    || !tools_match
+                    || session["voice"] != expected["voice"]
+                    || session["instructions"] != expected["instructions"]
+                    || session["turn_detection"]["type"] != "server_vad"
+                    || !resumption_disabled
+                {
+                    return Err(Fault::Invalid);
                 }
                 self.requested = None;
                 self.phase = Phase::Ready;
@@ -260,15 +322,6 @@ impl GrokContract {
                 }
                 let transcript = bounded_string(&v, "transcript", MAX_RESULT)?.to_owned();
                 r.transcript = true;
-                if let Some(capture) = &self.transcript
-                    && let Ok(id) = bounded_string(&v, "response_id", MAX_ID)
-                {
-                    capture.observe_final(
-                        super::voice_transcript::TranscriptRole::Assistant,
-                        id,
-                        &transcript,
-                    );
-                }
                 Ok(Event::Transcript(transcript))
             }
             "response.function_call_arguments.done" => {
@@ -315,7 +368,11 @@ impl GrokContract {
                     return Err(Fault::Invalid);
                 }
                 r.completed = true;
-                Ok(Event::Ignored)
+                Ok(if r.audio_bytes > 0 && !r.transcript {
+                    Event::ObservationGap
+                } else {
+                    Event::Ignored
+                })
             }
             // Documented intermediate notifications do not grant authority,
             // create actions, or release the continuation gate.
@@ -324,50 +381,71 @@ impl GrokContract {
             | "response.content_part.added"
             | "response.content_part.done"
             | "response.output_audio.done"
+            | "response.output_audio_transcript.delta"
             | "response.function_call_arguments.delta" => {
                 self.active(bounded_string(&v, "response_id", MAX_ID)?)?;
                 Ok(Event::Ignored)
             }
-            "response.output_audio_transcript.delta" => {
-                self.active(bounded_string(&v, "response_id", MAX_ID)?)?;
-                if let Some(capture) = &self.transcript {
-                    if let Ok(delta) = bounded_string(&v, "delta", MAX_RESULT) {
-                        capture.observe(
-                            super::voice_transcript::TranscriptRole::Assistant,
-                            delta,
-                            super::voice_transcript::TranscriptUpdate::Fragment,
-                        );
-                    } else {
-                        capture.mark_gap();
-                    }
+            "conversation.item.added" | "input_audio_buffer.speech_stopped" => Ok(Event::Ignored),
+            "input_audio_buffer.committed" => {
+                let Ok(id) = bounded_string(&v, "item_id", MAX_ID) else {
+                    return Ok(Event::ObservationGap);
+                };
+                if self.pending_caller.contains(id)
+                    || self.retired_caller.contains(id)
+                    || self.caller_items_full()
+                {
+                    return Ok(self.caller_gap(&v));
                 }
-                Ok(Event::Ignored)
+                self.pending_caller.insert(id.to_owned());
+                Ok(Event::CallerCommitted)
             }
             "conversation.item.input_audio_transcription.completed" => {
-                // Retention is observational. An absent or malformed optional
-                // transcription must not fail an otherwise valid voice call.
-                if let Some(capture) = &self.transcript {
-                    match (
-                        bounded_string(&v, "item_id", MAX_ID),
-                        bounded_string(&v, "transcript", MAX_RESULT),
-                    ) {
-                        (Ok(id), Ok(text)) => capture.observe_final(
-                            super::voice_transcript::TranscriptRole::Caller,
-                            id,
-                            text,
-                        ),
-                        _ => capture.mark_gap(),
-                    }
+                let Ok(id) = bounded_string(&v, "item_id", MAX_ID) else {
+                    return Ok(Event::ObservationGap);
+                };
+                if !self.pending_caller.remove(id) {
+                    return Ok(self.caller_gap(&v));
                 }
-                Ok(Event::Ignored)
+                // Retire first, even for a malformed final. Only a previously
+                // committed, exact input item can establish caller provenance.
+                self.retired_caller.insert(id.to_owned());
+                if v.get("content_index")
+                    .is_some_and(|index| index.as_u64() != Some(0))
+                {
+                    return Ok(Event::ObservationGap);
+                }
+                Ok(match bounded_string(&v, "transcript", MAX_RESULT) {
+                    Ok(text) => Event::CallerTranscript(text.to_owned()),
+                    Err(_) => Event::ObservationGap,
+                })
             }
-            "conversation.item.added"
-            | "input_audio_buffer.speech_stopped"
-            | "input_audio_buffer.committed" => Ok(Event::Ignored),
+            // Barge-in needs the exact played duration of an interrupted output
+            // item for conversation.item.truncate; a completed-turn receipt is
+            // not such evidence. Close rather than fake a playback position.
             "input_audio_buffer.speech_started" if self.response.is_none() => Ok(Event::Ignored),
             _ => Err(Fault::Invalid),
         }
     }
+    pub(super) fn has_pending_caller(&self) -> bool {
+        !self.pending_caller.is_empty()
+    }
+
+    fn caller_items_full(&self) -> bool {
+        self.pending_caller.len() + self.retired_caller.len() >= MAX_CALLER_ITEMS
+    }
+
+    fn caller_gap(&mut self, value: &Value) -> Event {
+        if let Ok(id) = bounded_string(value, "item_id", MAX_ID) {
+            // Retire any known item or remember an unbound completion. Never
+            // evict or reopen an ID, including after the bounded budget fills.
+            if self.pending_caller.remove(id) || !self.caller_items_full() {
+                self.retired_caller.insert(id.to_owned());
+            }
+        }
+        Event::ObservationGap
+    }
+
     fn active(&mut self, id: &str) -> Result<&mut Response> {
         self.response
             .as_mut()
@@ -447,11 +525,6 @@ impl GrokContract {
         let call = self.call.take()?;
         self.response = None;
         if call.end {
-            // output_sent, completed and physical playback drain were all
-            // checked above for the exact typed end_session.
-            if let Some(transcript) = &self.transcript {
-                transcript.mark_graceful_end();
-            }
             self.close();
             return None;
         }
@@ -467,44 +540,6 @@ impl GrokContract {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn grok_optional_transcript_keeps_actual_roles_and_does_not_grant_actions() {
-        use crate::speech_to_speech::voice_transcript::{TranscriptRole, TranscriptSlot};
-        use tokio_util::sync::CancellationToken;
-        for finalized in [false, true] {
-            let slot = TranscriptSlot::new(CancellationToken::new());
-            slot.set_enabled(true);
-            let capture = slot.permit(CancellationToken::new()).unwrap();
-            capture.begin("grok-fixture");
-            let mut s = GrokContract::new(1);
-            ready(&mut s);
-            s.attach_transcript(Some(capture.clone()));
-            assert_eq!(receive(&mut s,json!({"type":"conversation.item.input_audio_transcription.completed","event_id":"u","item_id":"spoken-user","transcript":"observed caller"})).unwrap(), Event::Ignored);
-            response(&mut s, "r", "start");
-            assert_eq!(receive(&mut s,json!({"type":"response.output_audio_transcript.delta","event_id":"delta","response_id":"r","delta":"observed "})).unwrap(), Event::Ignored);
-            if finalized {
-                assert_eq!(receive(&mut s,json!({"type":"response.output_audio_transcript.done","event_id":"a","response_id":"r","transcript":"observed assistant"})).unwrap(),Event::Transcript("observed assistant".into()));
-            }
-            assert_eq!(receive(&mut s,json!({"type":"conversation.item.input_audio_transcription.completed","event_id":"bad","item_id":"invalid"})).unwrap(),Event::Ignored);
-            assert!(!s.is_closed());
-            capture.finish();
-            let snapshot = slot.last().unwrap();
-            assert_eq!(snapshot.turns.len(), 2);
-            assert_eq!(snapshot.turns[0].role, TranscriptRole::Caller);
-            assert_eq!(snapshot.turns[1].role, TranscriptRole::Assistant);
-            assert!(snapshot.gap);
-            assert_eq!(snapshot.turns[1].finalized, finalized);
-            assert_eq!(
-                snapshot.turns[1].text,
-                if finalized {
-                    "observed assistant"
-                } else {
-                    "observed "
-                }
-            );
-        }
-    }
 
     fn receive(s: &mut GrokContract, value: Value) -> Result<Event> {
         s.receive(&serde_json::to_vec(&value).unwrap())
@@ -523,12 +558,22 @@ mod tests {
     }
     fn configure(s: &mut GrokContract) -> Value {
         created(s);
-        s.setup("Delegate to the existing agent").unwrap()
+        s.setup(
+            "Delegate to the existing agent",
+            GrokLiveSpeechProviderConfig::DEFAULT_VOICE,
+        )
+        .unwrap()
     }
     fn ready(s: &mut GrokContract) -> Value {
         let setup = configure(s);
         let mut session = setup["session"].clone();
         session["id"] = json!("session-fixture");
+        session["model"] = json!("grok-voice-3.0");
+        session["turn_detection"]["threshold"] = json!(0.5);
+        session["audio"]["input"]
+            .as_object_mut()
+            .unwrap()
+            .remove("transport");
         assert_eq!(
             receive(
                 s,
@@ -583,7 +628,7 @@ mod tests {
             tools[1]["parameters"],
             json!({"type":"object","properties":{}})
         );
-        let declarations = super::super::broker_functions();
+        let declarations = super::super::broker_tools();
         assert_eq!(tools[0]["description"], declarations[0].description);
         assert_eq!(tools[0]["parameters"], declarations[0].parameters);
         assert_eq!(tools[1]["description"], declarations[1].description);
@@ -774,6 +819,41 @@ mod tests {
     }
 
     #[test]
+    fn grok_session_ack_uses_disabled_resumption_default_without_accepting_invalid_values() {
+        for (resumption, accepted) in [
+            (None, true),
+            (Some(json!({})), true),
+            (Some(json!({"enabled":false})), true),
+            (Some(json!({"enabled":true})), false),
+            (Some(json!({"enabled":"false"})), false),
+            (Some(json!({"enabled":null})), false),
+            (Some(json!(false)), false),
+            (Some(json!(null)), false),
+        ] {
+            let mut contract = GrokContract::new(1);
+            let setup = configure(&mut contract);
+            let mut session = setup["session"].clone();
+            session["id"] = json!("session-fixture");
+            if let Some(value) = resumption {
+                session["resumption"] = value;
+            } else {
+                session.as_object_mut().unwrap().remove("resumption");
+            }
+            assert_eq!(
+                receive(
+                    &mut contract,
+                    json!({"type":"session.updated","event_id":"ready","session":session})
+                ),
+                if accepted {
+                    Ok(Event::Ready)
+                } else {
+                    Err(Fault::Invalid)
+                }
+            );
+        }
+    }
+
+    #[test]
     fn grok_bad_setup_ack_and_end_session_cannot_continue() {
         let mut s = GrokContract::new(1);
         let setup = configure(&mut s);
@@ -789,15 +869,6 @@ mod tests {
         assert!(s.microphone(&vec![0; MIC_BYTES]).is_err());
         let mut s = GrokContract::new(1);
         ready(&mut s);
-        let slot = super::super::voice_transcript::TranscriptSlot::new(
-            tokio_util::sync::CancellationToken::new(),
-        );
-        slot.set_enabled(true);
-        let capture = slot
-            .permit(tokio_util::sync::CancellationToken::new())
-            .unwrap();
-        capture.begin("fixture-end");
-        s.attach_transcript(Some(capture.clone()));
         response(&mut s, "r", "start");
         assert_eq!(
             receive(&mut s, tool("r", "end", "f", "end_session", "{}")).unwrap(),
@@ -809,10 +880,8 @@ mod tests {
         assert_eq!(output["item"]["call_id"], "end");
         s.output_sent(1, "end").unwrap();
         done(&mut s, "r");
-        assert!(!capture.graceful_end_observed());
         s.playback_drained(1, "r").unwrap();
         assert!(s.continuation().is_none());
-        assert!(capture.graceful_end_observed());
         assert!(s.microphone(&vec![0; MIC_BYTES]).is_err());
     }
 

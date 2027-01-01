@@ -119,7 +119,7 @@ impl NativeVoiceRoute {
             lease.generation(),
         )?;
         ensure!(!endpoint.is_closed(), "native voice media revoked");
-        media.transcript = transcript;
+        media.native_transcript = transcript;
         Ok((endpoint, media))
     }
     /// Keep original final actor validation after native engine construction

@@ -1686,10 +1686,26 @@ async fn route_inbound_slot(
             receipt.control_returned("authority_revoked").await;
             return;
         }
-        // A native transport can be revoked while a modifying hook is
-        // already awaiting work. Do not let that private hook outlive its
-        // receipt authority; ordinary hooks retain their existing lifecycle.
-        if let Some(cancel) = scoped_native_cancel.as_ref() {
+        // Strict owned media authority is linked to the dispatcher and, for
+        // native calls, the native generation. Ordinary private hooks retain
+        // their pre-existing native-generation cancellation.
+        if let Some(registration) = &turn.registration
+            && turn
+                .ingress_receipt
+                .as_ref()
+                .is_some_and(IngressReceipt::strict_speech)
+        {
+            tokio::select! {
+                biased;
+                _ = registration.cancellation.cancelled() => {
+                    if let Some(receipt) = &turn.ingress_receipt {
+                        receipt.control_returned("authority_revoked").await;
+                    }
+                    return;
+                }
+                hooked = run_inbound_message_hook(&ctx, turn.msg) => hooked,
+            }
+        } else if let Some(cancel) = scoped_native_cancel.as_ref() {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => None,
@@ -9986,8 +10002,22 @@ struct IngressReceipt {
 }
 impl IngressReceipt {
     fn strict_speech(&self) -> bool {
-        is_speech_broker_channel(&self.message.channel)
+        matches!(self.channel.name(), "speech_to_speech" | TELEGRAM_ACCOUNT_VOICE_KIND)
+            && self.message.channel == self.channel.name()
             && self.channel.requires_individual_ingress()
+    }
+    fn sop_effect_guard<'a>(
+        &'a self,
+        cancellation: &CancellationToken,
+    ) -> Result<Box<dyn zeroclaw_runtime::sop::dispatch::SopEffectGuard + 'a>, String> {
+        let guard = self
+            .channel
+            .inbound_effect_guard(&self.message)
+            .ok_or_else(|| "speech ingress authority expired".to_string())?;
+        if cancellation.is_cancelled() {
+            return Err("speech ingress authority expired".into());
+        }
+        Ok(Box::new(guard))
     }
     async fn control_returned(&self, control: &str) {
         if let Err(error) = self
@@ -10031,16 +10061,14 @@ fn speech_ingress_matches(
     receipt: Option<&IngressReceipt>,
 ) -> bool {
     let source_strict = receipt.is_some_and(IngressReceipt::strict_speech);
-    let voice_target = is_speech_broker_channel(&message.channel);
-    let target = voice_target
-        .then(|| find_channel_for_message(&ctx.channels_by_name, message))
-        .flatten();
+    let target = match lookup_channel_for_message(&ctx.channels_by_name, message) {
+        ChannelLookup::Speech(Some(target)) => Some(target),
+        // An ordinary modifying hook cannot invent an invalid speech route,
+        // including a composite registry key used as an inbound name.
+        ChannelLookup::Speech(None) => return false,
+        ChannelLookup::Ordinary(_) => None,
+    };
     let target_strict = target.is_some_and(|channel| channel.requires_individual_ingress());
-    // Hooks run after initial dispatch routing. They cannot invent a bare,
-    // malformed or unregistered speech envelope even from legacy channels.
-    if voice_target && target.is_none() {
-        return false;
-    }
     if !source_strict && !target_strict {
         return true;
     }
@@ -10050,12 +10078,7 @@ fn speech_ingress_matches(
     let original = &receipt.message;
     if !source_strict
         || !target_strict
-        || original.id != message.id
-        || original.sender != message.sender
-        || original.channel != message.channel
-        || original.channel_alias != message.channel_alias
-        || original.reply_target != message.reply_target
-        || original.timestamp != message.timestamp
+        || !crate::speech_ingress::same_receipt_identity(original, message)
         || !target.is_some_and(|channel| Arc::ptr_eq(channel, &receipt.channel))
     {
         return false;
@@ -10063,22 +10086,10 @@ fn speech_ingress_matches(
     strict_speech_message_shape(message)
 }
 
-/// Both owned broker variants share the same narrow derived-message shape.
 fn strict_speech_message_shape(message: &ChannelMessage) -> bool {
     // Per-delegation adapters authorize a plain, sender-scoped broker task,
     // not an early dispatcher control or a hook-manufactured platform event.
-    message.explicitly_addressed
-        && !message.passive_context
-        && message.conversation_scope == zeroclaw_api::channel::ChannelConversationScope::Sender
-        && message.platform_sender_id.is_none()
-        && message.thread_ts.is_none()
-        && message.interruption_scope_id.is_none()
-        && message.attachments.is_empty()
-        && message.subject.is_none()
-        && message.internal_sop_event.is_none()
-        && message.references.is_empty()
-        && message.merged_message_ids.is_empty()
-        && !message.voice_origin
+    crate::speech_ingress::is_plain_sender_scoped(message)
         && !message.content.trim().is_empty()
         && !is_stop_command(&message.content)
         && parse_runtime_command(&message.channel, &message.content).is_none()
@@ -10245,6 +10256,7 @@ async fn process_channel_message_with_ingress(
                 deferred_media.is_none() && is_telegram_account_namespace(&receipt.message.channel)
             })
             .cloned(),
+        receipt.as_ref().filter(|receipt| receipt.strict_speech()).cloned(),
         deferred_media.map(|(receipt, status)| (receipt, status, lifetime_tx)),
     );
     tokio::pin!(inner);
@@ -10502,6 +10514,7 @@ async fn process_channel_message_with_delivery_id_inner(
     inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
     approval_receipt: Option<IngressReceipt>,
+    strict_receipt: Option<IngressReceipt>,
     deferred_media: Option<(
         IngressReceipt,
         zeroclaw_api::channel::DeferredMediaStatus,
@@ -10536,6 +10549,7 @@ async fn process_channel_message_with_delivery_id_inner(
                 inbound_content,
                 turn_lease,
                 approval_receipt,
+                strict_receipt,
                 deferred_media,
             )
             .await;
@@ -11740,6 +11754,7 @@ async fn process_channel_message_body(
     inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
     approval_receipt: Option<IngressReceipt>,
+    strict_receipt: Option<IngressReceipt>,
     deferred_media: Option<(
         IngressReceipt,
         zeroclaw_api::channel::DeferredMediaStatus,
@@ -11847,24 +11862,34 @@ async fn process_channel_message_body(
             Some(alias) if !alias.is_empty() => format!("{}/{}", msg.channel, alias),
             _ => msg.channel.clone(),
         };
-        {
-            let mut ingress = zeroclaw_runtime::sop::dispatch::SopIngress::new(
-                ctx.sop_engine.as_ref(),
-                ctx.sop_audit.as_deref(),
-            );
-            if let Some(sink) = ctx.sop_driver_sink.as_ref() {
-                ingress = ingress.with_driver_sink(sink);
-            }
-            ingress
+        let mut ingress = zeroclaw_runtime::sop::dispatch::SopIngress::new(
+            ctx.sop_engine.as_ref(),
+            ctx.sop_audit.as_deref(),
+        );
+        if let Some(sink) = ctx.sop_driver_sink.as_ref() {
+            ingress = ingress.with_driver_sink(sink);
         }
-        .dispatch(
-            zeroclaw_runtime::sop::types::SopTriggerSource::Channel,
-            Some(&topic),
-            Some(&msg.content),
-            None,
-            None,
-        )
-        .await;
+        if let Some(receipt) = strict_receipt.as_ref() {
+            let authorize = |_: &zeroclaw_runtime::sop::Sop| {
+                receipt.sop_effect_guard(&cancellation_token)
+            };
+            ingress
+                .dispatch_channel_authorized(&topic, &msg.content, &cancellation_token, &authorize)
+                .await;
+            if cancellation_token.is_cancelled() {
+                return;
+            }
+        } else {
+            ingress
+                .dispatch(
+                    zeroclaw_runtime::sop::types::SopTriggerSource::Channel,
+                    Some(&topic),
+                    Some(&msg.content),
+                    None,
+                    None,
+                )
+                .await;
+        }
     }
 
     let history_key = runtime_conversation_history_key(ctx.as_ref(), &msg);
@@ -15000,8 +15025,13 @@ async fn register_inbound_turn(
     in_flight: &Arc<Mutex<HashMap<String, Vec<InFlightSenderTaskState>>>>,
     task_sequence: &Arc<AtomicU64>,
     generation_cancel: &CancellationToken,
+    authority_cancellation: Option<CancellationToken>,
+    native_generation_cancel: Option<&CancellationToken>,
 ) -> Option<TurnRegistration> {
-    if msg.channel == "cli" || msg.passive_context || is_private_account_namespace(&msg.channel) {
+    if msg.channel == "cli"
+        || msg.passive_context
+        || (is_private_account_namespace(&msg.channel) && authority_cancellation.is_none())
+    {
         return None;
     }
 
@@ -15013,7 +15043,39 @@ async fn register_inbound_turn(
     // keys a different history.
     let debounce_key =
         message_debounce_key(runtime_conversation_history_key(ctx.as_ref(), msg), msg);
-    let cancellation = generation_cancel.child_token();
+    // Owned calls use a child of the exact media authority, so hangup
+    // synchronously cancels the same token the normal agent loop observes.
+    // Preserve dispatcher shutdown as a second cancellation source. The
+    // one bounded relay belongs to this registration and is aborted on drop.
+    let (cancellation, generation_bridge) = match authority_cancellation {
+        Some(cancellation) => {
+            if generation_cancel.is_cancelled()
+                || native_generation_cancel.is_some_and(CancellationToken::is_cancelled)
+            {
+                cancellation.cancel();
+            }
+            let bridge = {
+                let generation = generation_cancel.clone();
+                let native_generation = native_generation_cancel.cloned();
+                let cancellation = cancellation.clone();
+                ::zeroclaw_spawn::spawn!(async move {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => {}
+                        _ = generation.cancelled() => cancellation.cancel(),
+                        _ = async {
+                            match native_generation {
+                                Some(token) => token.cancelled().await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => cancellation.cancel(),
+                    }
+                })
+            };
+            (cancellation, Some(bridge))
+        }
+        None => (generation_cancel.child_token(), None),
+    };
     let completion = Arc::new(InFlightTaskCompletion::new());
     let task_id = task_sequence.fetch_add(1, Ordering::Relaxed);
 
@@ -15075,6 +15137,7 @@ async fn register_inbound_turn(
         scope_key,
         task_id,
         cancellation,
+        generation_bridge,
         completion,
         superseded: previous,
         in_flight: Arc::clone(in_flight),
@@ -15087,6 +15150,7 @@ struct TurnRegistration {
     scope_key: String,
     task_id: u64,
     cancellation: CancellationToken,
+    generation_bridge: Option<tokio::task::JoinHandle<()>>,
     completion: Arc<InFlightTaskCompletion>,
     /// The in-flight turn this one interrupted, if `interrupt_on_new_message`
     /// is enabled for the channel. Awaited before this turn starts, together
@@ -15099,6 +15163,9 @@ struct TurnRegistration {
 
 impl Drop for TurnRegistration {
     fn drop(&mut self) {
+        if let Some(bridge) = self.generation_bridge.take() {
+            bridge.abort();
+        }
         {
             let mut active = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(states) = active.get_mut(&self.scope_key) {
@@ -16076,11 +16143,15 @@ async fn run_message_dispatch_loop_until_cancelled(
         let private = is_private_account_namespace(&msg.channel);
         let mut ingress_receipt = None;
         let resolved_owner = router.resolve(&msg);
-        if private || is_speech_broker_channel(&msg.channel) {
+        let lookup = resolved_owner
+            .as_ref()
+            .or(gate_ctx.as_ref())
+            .map(|ctx| lookup_channel_for_message(&ctx.channels_by_name, &msg));
+        if private || matches!(lookup, Some(ChannelLookup::Speech(_))) {
             let Some(ctx) = resolved_owner.as_ref() else {
                 continue;
             };
-            let Some(channel) = find_channel_for_message(&ctx.channels_by_name, &msg) else {
+            let Some(channel) = lookup.and_then(ChannelLookup::channel) else {
                 continue;
             };
             if (private && !private_account_message(&msg) && !telegram_account_gate_text(&msg))
@@ -16098,10 +16169,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                 continue;
             }
         }
-        let ingress_ctx = resolved_owner.or_else(|| gate_ctx.clone());
-        if let Some(ctx) = ingress_ctx
-            && let Some(channel) = find_channel_for_message(&ctx.channels_by_name, &msg).cloned()
-        {
+        if let Some(channel) = lookup.and_then(ChannelLookup::channel).cloned() {
             match channel.admit_inbound(&msg).await {
                 Ok(true) => {
                     ingress_receipt = Some(IngressReceipt::new(channel.clone(), &msg));
@@ -16123,6 +16191,20 @@ async fn run_message_dispatch_loop_until_cancelled(
         let strict_voice = ingress_receipt
             .as_ref()
             .is_some_and(IngressReceipt::strict_speech);
+        let authority_cancellation = if let Some(receipt) = &ingress_receipt
+            && strict_voice
+        {
+            let Some(token) = receipt
+                .channel
+                .inbound_authority_cancellation(&receipt.message)
+            else {
+                receipt.control_returned("authority_revoked").await;
+                continue;
+            };
+            Some(token)
+        } else {
+            None
+        };
         // Gate answers (button-click markers / `approve <ref>` text replies)
         // resolve a PARKED run and must never start one, so they are consumed
         // BEFORE agent ownership lookup. A configured approval route may be
@@ -16460,6 +16542,8 @@ async fn run_message_dispatch_loop_until_cancelled(
                         &in_flight_by_sender,
                         &task_sequence,
                         &cancel,
+                        authority_cancellation,
+                        lanes.native_cancel.as_ref().filter(|_| is_native_account_voice_namespace(&msg.channel)),
                     )
                     .await;
                     // This turn owns the bucket it just opened: the reserved
@@ -16531,8 +16615,16 @@ async fn run_message_dispatch_loop_until_cancelled(
 
         // Hook execution and final routing are detached and globally bounded,
         // so the loop remains free to receive `/stop` and interruptions.
-        let registration =
-            register_inbound_turn(&ctx, &msg, &in_flight_by_sender, &task_sequence, &cancel).await;
+        let registration = register_inbound_turn(
+            &ctx,
+            &msg,
+            &in_flight_by_sender,
+            &task_sequence,
+            &cancel,
+            authority_cancellation,
+            lanes.native_cancel.as_ref().filter(|_| is_native_account_voice_namespace(&msg.channel)),
+        )
+        .await;
         // Registering with interruption enabled cancels the turn this one
         // supersedes. A message that bypasses debounce (a runtime command such
         // as `/new`, or a channel with no window) can supersede a turn that is
@@ -18641,67 +18733,74 @@ fn is_speech_broker_channel(channel: &str) -> bool {
         || is_native_account_voice_namespace(channel)
 }
 
+/// Resolution distinguishes an invalid broker envelope from an unresolved
+/// ordinary route. They cannot have the same outcome after a modifying hook.
+#[derive(Clone, Copy)]
+enum ChannelLookup<'a> {
+    Ordinary(Option<&'a Arc<dyn Channel>>),
+    Speech(Option<&'a Arc<dyn Channel>>),
+}
+
+impl<'a> ChannelLookup<'a> {
+    fn channel(self) -> Option<&'a Arc<dyn Channel>> {
+        match self {
+            Self::Ordinary(channel) | Self::Speech(channel) => channel,
+        }
+    }
+}
+
+fn lookup_channel_for_message<'a>(
+    channels: &'a HashMap<String, Arc<dyn Channel>>,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+) -> ChannelLookup<'a> {
+    let alias = msg
+        .channel_alias
+        .as_deref()
+        .filter(|alias| !alias.is_empty());
+    let exact = alias.and_then(|alias| channels.get(&format!("{}.{alias}", msg.channel)));
+    let candidate = exact.or_else(|| channels.get(&msg.channel)).or_else(|| {
+        msg.channel
+            .split_once(':')
+            .and_then(|(base, _)| channels.get(base))
+    });
+    let is_exact_private = |channel: &&Arc<dyn Channel>| {
+        msg.channel == channel.name()
+            && alias == Some(channel.alias())
+            && channel.requires_individual_ingress()
+            && channel.role() == zeroclaw_api::attribution::Role::Channel(
+                zeroclaw_api::attribution::ChannelKind::TelegramAccount,
+            )
+    };
+
+    // Exact private text route, with no fallback to a bare or other adapter.
+    if is_telegram_account_namespace(&msg.channel) {
+        return ChannelLookup::Ordinary(exact.filter(|channel| {
+            msg.channel == TELEGRAM_ACCOUNT_KIND && is_exact_private(channel)
+        }));
+    }
+    // Recognize an actual broker even if generic routing resolves a composite
+    // key or accidental alias, and reserve both canonical broker namespaces.
+    if candidate.is_some_and(|channel| is_speech_broker_channel(channel.name()))
+        || is_speech_broker_channel(&msg.channel)
+    {
+        return ChannelLookup::Speech(exact.filter(|channel| {
+            if msg.channel == TELEGRAM_ACCOUNT_VOICE_KIND {
+                is_exact_private(channel)
+            } else {
+                msg.channel == "speech_to_speech"
+                    && channel.name() == "speech_to_speech"
+                    && alias == Some(channel.alias())
+            }
+        }));
+    }
+    ChannelLookup::Ordinary(candidate.filter(|channel| !is_private_account_namespace(channel.name())))
+}
+
 fn find_channel_for_message<'a>(
     channels: &'a HashMap<String, Arc<dyn Channel>>,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> Option<&'a Arc<dyn Channel>> {
-    if is_telegram_account_namespace(&msg.channel) {
-        let alias = msg.channel_alias.as_deref().filter(|a| !a.is_empty())?;
-        if msg.channel != TELEGRAM_ACCOUNT_KIND {
-            return None;
-        }
-        let key = format!("{TELEGRAM_ACCOUNT_KIND}.{alias}");
-        return channels.get(&key).filter(|channel| {
-            channel.name() == TELEGRAM_ACCOUNT_KIND
-                && channel.alias() == alias
-                && channel.requires_individual_ingress()
-                && channel.role()
-                    == zeroclaw_api::attribution::Role::Channel(
-                        zeroclaw_api::attribution::ChannelKind::TelegramAccount,
-                    )
-        });
-    }
-    if is_native_account_voice_namespace(&msg.channel) {
-        if msg.channel != TELEGRAM_ACCOUNT_VOICE_KIND {
-            return None;
-        }
-        let alias = msg
-            .channel_alias
-            .as_deref()
-            .filter(|alias| !alias.is_empty())?;
-        let key = format!("{TELEGRAM_ACCOUNT_VOICE_KIND}.{alias}");
-        return channels.get(&key).filter(|channel| {
-            channel.name() == TELEGRAM_ACCOUNT_VOICE_KIND
-                && channel.alias() == alias
-                && channel.requires_individual_ingress()
-                && channel.role()
-                    == zeroclaw_api::attribution::Role::Channel(
-                        zeroclaw_api::attribution::ChannelKind::TelegramAccount,
-                    )
-        });
-    }
-    if is_speech_broker_channel(&msg.channel) {
-        if msg.channel != "speech_to_speech" {
-            return None;
-        }
-        let alias = msg.channel_alias.as_deref().filter(|s| !s.is_empty())?;
-        let key = format!("speech_to_speech.{alias}");
-        return channels
-            .get(&key)
-            .filter(|ch| ch.name() == "speech_to_speech" && ch.alias() == alias);
-    }
-    if let Some(alias) = msg.channel_alias.as_deref().filter(|s| !s.is_empty()) {
-        let composite = format!("{}.{alias}", msg.channel);
-        if let Some(ch) = channels.get(&composite) {
-            return Some(ch);
-        }
-    }
-    if let Some(ch) = channels.get(&msg.channel) {
-        return Some(ch);
-    }
-    msg.channel
-        .split_once(':')
-        .and_then(|(base, _)| channels.get(base))
+    lookup_channel_for_message(channels, msg).channel()
 }
 
 /// Like [`find_channel_for_message`], but also returns the registry key the
@@ -18711,18 +18810,20 @@ fn find_channel_entry_for_message(
     channels: &HashMap<String, Arc<dyn Channel>>,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> Option<(String, Arc<dyn Channel>)> {
+    let verified = lookup_channel_for_message(channels, msg).channel()?;
     if let Some(alias) = msg.channel_alias.as_deref().filter(|s| !s.is_empty()) {
         let composite = format!("{}.{alias}", msg.channel);
-        if let Some(ch) = channels.get(&composite) {
+        if let Some(ch) = channels.get(&composite).filter(|ch| Arc::ptr_eq(ch, verified)) {
             return Some((composite, Arc::clone(ch)));
         }
     }
-    if let Some(ch) = channels.get(&msg.channel) {
+    if let Some(ch) = channels.get(&msg.channel).filter(|ch| Arc::ptr_eq(ch, verified)) {
         return Some((msg.channel.clone(), Arc::clone(ch)));
     }
     msg.channel.split_once(':').and_then(|(base, _)| {
         channels
             .get(base)
+            .filter(|ch| Arc::ptr_eq(ch, verified))
             .map(|ch| (base.to_string(), Arc::clone(ch)))
     })
 }
@@ -19500,7 +19601,7 @@ fn collect_configured_channels_with_authority(
             feature = "channel-sendblue",
             feature = "channel-signal",
             feature = "channel-slack",
-            feature = "channel-speech-to-speech",
+            feature = "gemini-live-api",
             feature = "channel-telegram",
             feature = "channel-twitter",
             feature = "channel-voice-call",
@@ -21242,7 +21343,7 @@ fn collect_configured_channels_with_authority(
         );
     }
 
-    #[cfg(feature = "channel-speech-to-speech")]
+    #[cfg(feature = "gemini-live-api")]
     for (alias, s2s) in &config.channels.speech_to_speech {
         if !active_channel_aliases.contains(&format!("speech_to_speech.{alias}")) {
             continue;
@@ -21259,7 +21360,7 @@ fn collect_configured_channels_with_authority(
         });
     }
 
-    #[cfg(not(feature = "channel-speech-to-speech"))]
+    #[cfg(not(feature = "gemini-live-api"))]
     if !config.channels.speech_to_speech.is_empty() {
         ::zeroclaw_log::record!(
             WARN,
@@ -26726,10 +26827,16 @@ fixture output",
     mod debounce_batches;
     mod history_breadcrumb;
     mod max_iteration_history;
-    #[cfg(feature = "channel-speech-to-speech")]
+    #[cfg(feature = "gemini-live-api")]
     mod owned_gemini_integration;
-    #[cfg(feature = "gpt-subscription-rtc")]
-    mod owned_gpt_integration;
+    #[cfg(feature = "gpt-live-api")]
+    mod owned_gpt_api_integration;
+    #[cfg(feature = "gpt-live-subscription")]
+    mod owned_gpt_subscription_integration;
+    #[cfg(feature = "grok-live-transport")]
+    mod owned_grok_transport_integration;
+    #[cfg(feature = "speech-to-speech-core")]
+    mod owned_voice_integration;
     mod turn_delegate_cancellation;
 
     #[test]
@@ -30023,7 +30130,7 @@ temperature = 0.3
         assert!(!prompt.contains("addressable handle on this channel"));
     }
 
-    #[cfg(feature = "channel-speech-to-speech")]
+    #[cfg(feature = "gemini-live-api")]
     #[test]
     fn speech_route_requires_exact_registered_speech_alias() {
         let gemini: Arc<dyn Channel> = Arc::new(
@@ -30054,7 +30161,61 @@ temperature = 0.3
         }
     }
 
-    #[cfg(feature = "channel-speech-to-speech")]
+    #[cfg(feature = "gemini-live-api")]
+    #[tokio::test]
+    async fn speech_route_unknown_alias_does_not_dispatch_to_configured_owner() {
+        let gemini: Arc<dyn Channel> = Arc::new(
+            crate::speech_to_speech::SpeechToSpeechChannel::new("gemini"),
+        );
+        let provider = Arc::new(ContentRecordingProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            gemini.clone(),
+            provider.clone(),
+            Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        let inner = Arc::get_mut(&mut ctx).unwrap();
+        inner.agent_alias = Arc::new("voice-owner".into());
+        inner.channels_by_name = Arc::new(HashMap::from([
+            ("speech_to_speech".into(), gemini.clone()),
+            ("speech_to_speech.gemini".into(), gemini),
+        ]));
+        let router = AgentRouter::multi(
+            HashMap::from([("voice-owner".into(), ctx)]),
+            HashMap::from([("speech_to_speech.gemini".into(), "voice-owner".into())]),
+            None,
+            None,
+            None,
+        );
+        // A configured owner and a valid exact alias remain usable while an
+        // unknown alias is refused by the production multi-router.
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        for (channel, alias, content) in [
+            (
+                "speech_to_speech",
+                Some("gpt-disabled"),
+                "malformed-missing",
+            ),
+            ("speech_to_speech", Some("gemini"), "valid-voice-consult"),
+        ] {
+            let mut message = channel_message(channel, alias);
+            message.id = content.into();
+            message.explicitly_addressed = true;
+            message.content = content.into();
+            tx.send(message).await.unwrap();
+        }
+        drop(tx);
+        run_message_dispatch_loop(rx, router, 1).await;
+        let seen = provider.seen.lock().unwrap();
+        assert!(seen.iter().any(|text| text.contains("valid-voice-consult")));
+        assert!(!seen.iter().any(|text| text.contains("malformed-")));
+    }
+
+    #[cfg(feature = "gemini-live-api")]
     #[tokio::test]
     async fn speech_route_missing_speech_alias_never_reaches_legacy_single_agent() {
         let gemini: Arc<dyn Channel> = Arc::new(
@@ -30088,7 +30249,7 @@ temperature = 0.3
         );
     }
 
-    #[cfg(feature = "channel-speech-to-speech")]
+    #[cfg(feature = "gemini-live-api")]
     #[test]
     fn speech_route_dot_qualified_channel_is_not_an_envelope() {
         let gemini: Arc<dyn Channel> = Arc::new(
@@ -30107,7 +30268,7 @@ temperature = 0.3
         }
     }
 
-    #[cfg(feature = "channel-speech-to-speech")]
+    #[cfg(feature = "gemini-live-api")]
     #[tokio::test]
     async fn speech_route_dot_qualified_channel_never_reaches_legacy_single_agent() {
         let gemini: Arc<dyn Channel> = Arc::new(
@@ -35710,6 +35871,7 @@ api_key = "anthropic-key"
                 scope_key: "fixture".into(),
                 task_id: 1,
                 cancellation,
+                generation_bridge: None,
                 completion: completion.clone(),
                 superseded: None,
                 in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -55589,6 +55751,7 @@ api_key = "other-key"
             scope_key: "scope".into(),
             task_id: 1,
             cancellation,
+            generation_bridge: None,
             completion: Arc::clone(&completion),
             superseded: None,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -60913,6 +61076,7 @@ api_key = "other-key"
             scope_key,
             task_id: 1,
             cancellation: worker_token.clone(),
+            generation_bridge: None,
             completion: Arc::new(InFlightTaskCompletion::new()),
             superseded: Some(InFlightSenderTaskState {
                 task_id: 0,
@@ -66638,7 +66802,7 @@ This is an example JSON object for profile settings."#;
         );
     }
 
-    #[cfg(feature = "channel-speech-to-speech")]
+    #[cfg(feature = "gemini-live-api")]
     #[test]
     fn build_channel_map_includes_enabled_speech_to_speech() {
         let mut config = Config::default();

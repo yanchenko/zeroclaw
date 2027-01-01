@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use tokio_util::sync::CancellationToken;
+
 use super::audit::SopAuditLogger;
 use super::engine::{SopEngine, now_iso8601};
 use super::external_content::{ScreenVerdict, SopContentSafetyExt};
@@ -131,8 +133,32 @@ impl<'a> SopIngress<'a> {
         target_sop: Option<&str>,
         dedup: Option<(String, bool)>,
     ) -> SopIngressOutcome {
-        self.dispatch_with_keys(source, topic, payload, target_sop, dedup, None)
+        self.dispatch_with_keys(source, topic, payload, target_sop, dedup, None, None)
             .await
+    }
+
+    /// A channel whose admitted receipt can expire while its trigger decision
+    /// is pending must reauthorize before starting any durable SOP run.
+    pub async fn dispatch_channel_authorized(
+        &self,
+        topic: &str,
+        payload: &str,
+        cancellation: &CancellationToken,
+        authorize: &SopAdmissionCheck<'_>,
+    ) -> SopIngressOutcome {
+        self.dispatch_with_keys(
+            SopTriggerSource::Channel,
+            Some(topic),
+            Some(payload),
+            None,
+            None,
+            None,
+            Some(SopDispatchAuthority {
+                authorize,
+                cancellation: Some(cancellation),
+            }),
+        )
+        .await
     }
 
     /// Lift a fresh delivery with a semantic key shared across independent
@@ -148,8 +174,16 @@ impl<'a> SopIngress<'a> {
         target_sop: Option<&str>,
         dedup_key: String,
     ) -> SopIngressOutcome {
-        self.dispatch_with_keys(source, topic, payload, target_sop, None, Some(dedup_key))
-            .await
+        self.dispatch_with_keys(
+            source,
+            topic,
+            payload,
+            target_sop,
+            None,
+            Some(dedup_key),
+            None,
+        )
+        .await
     }
 
     async fn dispatch_with_keys(
@@ -160,6 +194,7 @@ impl<'a> SopIngress<'a> {
         target_sop: Option<&str>,
         delivery_dedup: Option<(String, bool)>,
         active_dedup: Option<String>,
+        authority: Option<SopDispatchAuthority<'_, '_>>,
     ) -> SopIngressOutcome {
         let Some(engine) = self.engine else {
             let reason = if self.audit.is_some() {
@@ -206,6 +241,7 @@ impl<'a> SopIngress<'a> {
                 delivery_dedup,
                 active_dedup,
                 max_bytes,
+                authority,
             },
         )
         .await;
@@ -656,11 +692,17 @@ pub async fn dispatch_sop_event_to_deduplicated(
 
 /// Keeps a caller's authority valid until a synchronous SOP effect finishes.
 /// Callbacks must return this guard rather than just checking and releasing it.
-pub(crate) trait SopEffectGuard {}
+pub trait SopEffectGuard {}
 impl<T> SopEffectGuard for T {}
 
-type SopAdmissionCheck<'a> =
+pub type SopAdmissionCheck<'a> =
     dyn Fn(&super::Sop) -> Result<Box<dyn SopEffectGuard + 'a>, String> + Sync + 'a;
+
+#[derive(Clone, Copy)]
+struct SopDispatchAuthority<'a, 'guard> {
+    authorize: &'a SopAdmissionCheck<'guard>,
+    cancellation: Option<&'a CancellationToken>,
+}
 
 /// RPC admission hook, borrowed only for this dispatch. It runs under the engine
 /// lock after decision-model waits, against the procedure that will actually
@@ -681,7 +723,10 @@ pub(crate) async fn dispatch_sop_event_to_authorized(
         Some(target_sop),
         None,
         dedup_key,
-        Some(authorize),
+        Some(SopDispatchAuthority {
+            authorize,
+            cancellation: None,
+        }),
     )
     .await
 }
@@ -702,8 +747,9 @@ async fn dispatch_sop_event_filtered(
     // Semantic key shared by fresh producers. Coalesces only while its run is
     // active; terminal retries remain possible.
     active_dedup: Option<&str>,
-    authorize: Option<&SopAdmissionCheck<'_>>,
+    authority: Option<SopDispatchAuthority<'_, '_>>,
 ) -> Vec<DispatchResult> {
+    let authorize = authority.map(|authority| authority.authorize);
     let safety = match engine.lock() {
         Ok(eng) => ContentSafety::from_sop_config(eng.config()),
         Err(e) => {
@@ -806,8 +852,21 @@ async fn dispatch_sop_event_filtered(
     // lock held; a declined SOP is reported as Skipped and never reserves a slot.
     let mut results = Vec::new();
     let mut decided: HashMap<String, RunDecision> = HashMap::new();
-    let matched_names =
-        apply_decisions(engine, &event, matched_names, &mut decided, &mut results).await;
+    let decisions = apply_decisions(engine, &event, matched_names, &mut decided, &mut results);
+    let matched_names = if let Some(cancellation) = authority.and_then(|a| a.cancellation) {
+        // No run has started yet. Cancel only this pending decision, not the
+        // dispatch future that must hand off any already committed run.
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => None,
+            matched = decisions => Some(matched),
+        }
+    } else {
+        Some(decisions.await)
+    };
+    let Some(matched_names) = matched_names else {
+        return results;
+    };
     if matched_names.is_empty() {
         return results;
     }
@@ -1567,7 +1626,7 @@ pub async fn dispatch_untrusted_fan_in(
     }
 }
 
-struct PreparedSopIngress<'a> {
+struct PreparedSopIngress<'a, 'guard> {
     source: SopTriggerSource,
     topic: Option<&'a str>,
     payload: Option<&'a str>,
@@ -1575,12 +1634,13 @@ struct PreparedSopIngress<'a> {
     delivery_dedup: Option<(String, bool)>,
     active_dedup: Option<String>,
     max_bytes: usize,
+    authority: Option<SopDispatchAuthority<'a, 'guard>>,
 }
 
 async fn dispatch_untrusted_fan_in_inner(
     engine: &Arc<Mutex<SopEngine>>,
     audit: &SopAuditLogger,
-    ingress: PreparedSopIngress<'_>,
+    ingress: PreparedSopIngress<'_, '_>,
 ) -> Vec<DispatchResult> {
     let PreparedSopIngress {
         source,
@@ -1590,6 +1650,7 @@ async fn dispatch_untrusted_fan_in_inner(
         delivery_dedup,
         active_dedup,
         max_bytes,
+        authority,
     } = ingress;
     let (topic, topic_truncated) = match topic {
         Some(t) => {
@@ -1634,7 +1695,7 @@ async fn dispatch_untrusted_fan_in_inner(
             .as_ref()
             .map(|(key, redelivered)| (key.as_str(), *redelivered)),
         active_dedup.as_deref(),
-        None,
+        authority,
     )
     .await;
     process_headless_results(&results);

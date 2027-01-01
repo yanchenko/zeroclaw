@@ -2,16 +2,108 @@
 
 Every model provider lives at `[providers.models.<type>.<alias>]`. `<type>` is a canonical family slot (see the [Catalog](./catalog.md#all-slots) for every slot with its endpoint). `<alias>` is your operator-assigned instance name, pick any descriptive name (`home`, `work`, `cn`, `gpt5`, ...).
 
-## Named speech-to-speech profiles
+## Named speech-to-speech providers
 
-The typed namespace `providers.speech_to_speech.<family>.<alias>` reserves
-named model, voice and credential profiles for bidirectional voice models. A
-profile does not enable a channel, establish a call or enable a provider
-implementation. The existing standalone `channels.speech_to_speech`
-configuration remains unchanged. The named families are
-`gemini_live` (API key) and `gpt_live` / `grok_live` (explicit native
-authentication profile identifier). These configuration entries do not imply
-that the latter two runtime integrations are available.
+Build with the optional `gemini-live-api` feature (the existing `channel-speech-to-speech` flag remains an alias). Configure Gemini Live under `providers.speech_to_speech.gemini_live.<alias>`:
+
+```toml
+[providers.speech_to_speech.gemini_live.default]
+api_key = "YOUR_GEMINI_KEY"
+model_kind = "native_audio"
+```
+
+`model`, `voice`, and `temperature` are optional. Set `model_kind = "half_cascade"`
+for half-cascade models; `language` accepts a BCP-47 locale for this mode only.
+Defaults match the standalone Gemini broker. The API key uses the existing
+config secret store.
+
+An admitted media host supplies PCM audio and the broker persona, and selects
+a profile such as `gemini_live.default` through
+`SpeechToSpeechChannel::run_registered_named_gemini`. Unknown profiles and
+missing or blank keys fail before connecting, without fallback. The direct
+owned connector rejects an applicable configured or environment proxy.
+
+Existing `channels.speech_to_speech` configuration remains supported. Gemini
+Live receives caller audio, transcripts and prompts; provider retention and
+[usage charges](../channels/voice.md#speech-to-speech-broker-gemini-live) apply.
+
+### GPT Live (OpenAI API)
+
+Build with the optional `gpt-live-api` feature (`gpt-live-rtc` remains an alias), then configure:
+
+```toml
+[providers.speech_to_speech.gpt_live.default]
+model = "gpt-live-1.2"
+voice = "marin"
+api_key = "YOUR_OPENAI_API_KEY"
+```
+
+The trusted host selects `gpt_live.default` when admitting a call. The provider
+uses the [OpenAI Live API](https://developers.openai.com/api/docs/guides/live-conversations)
+with client delegation and `store = false`. A project API key is required;
+OpenAI usage charges apply. The WebRTC transport requires direct connectivity.
+
+### GPT Live (experimental subscription)
+
+Build with the optional `gpt-live-subscription` feature, independently of
+the OpenAI API mode. Configure an already authorized local OAuth account:
+
+```toml
+[providers.speech_to_speech.gpt_live_subscription.office]
+auth_profile = "openai-codex:office"
+model = "gpt-live-1.1-codex"
+voice = "sol"
+```
+
+The model defaults to `gpt-live-1.1-codex`; `voice` is optional and accepts
+`sol`, `arbor`, `breeze`, `cove`, `ember`, `juniper`, `maple`, `spruce`
+or `vale`. The fully qualified `auth_profile` must identify the exact local
+account whose access credential is current. Do not put a token or API key
+in this profile.
+
+A trusted media host selects `gpt_live_subscription.office` with an accepted
+account binding through `run_registered_named_gpt_subscription`. Configuration
+alone does not authorize a call or establish entitlement. The WebRTC transport
+requires direct connectivity; missing or changed account access, expired
+credentials and provider refusal end the attempt without refresh, retry,
+another account or API-key fallback.
+
+### Grok Live (official API)
+
+Configure the usage-billed Grok Realtime API (`--features grok-live-api`; `grok-live-ws` remains an alias):
+
+```toml
+[providers.speech_to_speech.grok_live.default]
+api_key = "YOUR_GROK_KEY"
+model = "grok-voice-latest"
+voice = "eve"
+```
+
+The API accepts `grok-voice-latest` or `grok-voice-3.0` and built-in
+[voice IDs](https://docs.grok.com/developers/model-capabilities/audio/text-to-speech#voices).
+An admitted host with ordered PCM consumption receipts uses
+`SpeechToSpeechChannel::run_registered_named_grok`. This connector requires
+a direct connection, supports calls up to 15 minutes and never switches
+credential modes. During the initial integration, overlapping responses
+or interrupted provider turns terminate the session; interruption without
+ending the call remains an acceptance gap.
+
+### Grok Voice (subscription sign-in)
+
+Build with `grok-live-subscription` and select an existing xAI OAuth profile:
+
+```toml
+[providers.speech_to_speech.grok_live_subscription.default]
+auth_profile = "xai:default"
+```
+
+The trusted call host captures consent for the exact selected access token.
+Rotation or replacement requires new consent. The host selects a direct
+connection; this mode uses the existing xAI sign-in to request an ephemeral
+realtime grant, never an API key. Availability and usage terms depend on xAI's
+account eligibility; mint refusal stops the call without retry or fallback.
+The initial connector uses Grok Voice 3.0 and Eve, with the same interruption
+and tracked-consumption limits as the official API mode.
 
 ## Minimal working example
 

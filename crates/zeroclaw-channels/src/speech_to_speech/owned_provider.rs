@@ -4,44 +4,58 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use std::{sync::Arc, time::Instant};
-use tokio::sync::{mpsc, oneshot};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub enum OwnedVoiceEvent {
     Ready,
+    /// Provider activity without actionable input (e.g. Gemini transcript/ACK).
+    Activity,
     Consult {
         id: String,
         prompt: String,
     },
+    /// Exact previously issued provider delegation IDs withdrawn by the model.
+    ConsultCancelled {
+        ids: Vec<String>,
+    },
     Audio(Vec<i16>),
     Interrupted,
     TurnComplete,
-    /// Exact tracked transport consumption; never provider completion alone.
+    /// One-use receipt from the exact host PCM consumption boundary.
     TurnCompleteTracked {
-        consumed: oneshot::Sender<()>,
+        consumed: tokio::sync::oneshot::Sender<()>,
     },
+    /// Provider requests normal end; its adapter may owe a terminal ACK.
+    EndRequested,
     Closed,
 }
 
-/// Distinguish a completed local write from a frame proved unoffered.
+/// Distinguish a physical write, a guarded queue admission, and a proved drop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureWriteOutcome {
     Written,
+    /// Enqueued into a deadline/owner-guarded lossy audio transport.
+    /// This is not a physical write receipt.
+    QueuedGuarded,
     DroppedBeforeWrite,
 }
 
 /// Share one allocation between the command and its waiting caller.
 pub struct CapturePacket {
     pub frame: [i16; 320],
-    pub admission: zeroclaw_gemini_live::session::WriteAdmission,
+    pub admission: zeroclaw_api::write_admission::WriteAdmission,
 }
 
 impl CapturePacket {
     pub fn new(frame: [i16; 320]) -> Self {
         Self {
             frame,
-            admission: zeroclaw_gemini_live::session::WriteAdmission::default(),
+            admission: zeroclaw_api::write_admission::WriteAdmission::default(),
         }
     }
 }
@@ -113,6 +127,17 @@ pub trait OwnedVoiceControl: Send + Sync {
     ) -> Result<()>;
 }
 
+/// A provider termination, published before sealing the exact
+/// generation. Ordinary caller revocation leaves this status unset.
+/// Failure categories are static and contain no provider payload or secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnedVoiceTerminal {
+    /// The exact provider-directed end transition completed locally.
+    Completed,
+    Closed,
+    Failed(&'static str),
+}
+
 /// The sole bounded event consumer returned by a trusted provider connector.
 /// The connector uses the exact broker-supplied generation for the driver and
 /// this handle, never a replacement token. Producers seal it on overflow,
@@ -121,6 +146,7 @@ pub trait OwnedVoiceControl: Send + Sync {
 pub struct OwnedVoiceSession {
     pub(super) events: mpsc::Receiver<OwnedVoiceEvent>,
     pub(super) control: Arc<dyn OwnedVoiceControl>,
+    pub(super) terminal: Arc<OnceLock<OwnedVoiceTerminal>>,
     stop: CancellationToken,
 }
 
@@ -133,8 +159,16 @@ impl OwnedVoiceSession {
         Self {
             events,
             control,
+            terminal: Arc::new(OnceLock::new()),
             stop: generation,
         }
+    }
+
+    /// The producer records a terminal cause before cancelling
+    /// its still-live generation. A caller stop must not be rewritten as a
+    /// provider failure during teardown.
+    pub fn terminal_status(&self) -> Arc<OnceLock<OwnedVoiceTerminal>> {
+        self.terminal.clone()
     }
 }
 
@@ -158,9 +192,6 @@ mod tests {
         drop(waiter);
         assert!(!stop.is_cancelled());
         assert!(packet.admission.is_expired());
-        assert!(!packet.admission.expire());
-        assert!(!packet.admission.claim());
-        assert!(packet.admission.expire_unwritten());
 
         let stop = CancellationToken::new();
         let packet = Arc::new(CapturePacket::new([1; 320]));

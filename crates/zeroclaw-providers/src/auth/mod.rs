@@ -2,7 +2,12 @@ pub mod anthropic_token;
 pub mod dpop;
 pub mod email_oauth2;
 pub mod gemini_oauth;
+#[cfg(feature = "gpt-live-api")]
+pub mod gpt_api_voice;
+#[cfg(feature = "gpt-live-subscription")]
 pub mod gpt_subscription_voice;
+#[cfg(feature = "grok-live-subscription")]
+pub mod grok_voice_subscription;
 pub mod oauth_common;
 pub mod openai_oauth;
 pub mod profiles;
@@ -85,13 +90,13 @@ pub async fn exact_auxiliary_account(
             "Exact Codex summary requires the official endpoint and headers"
         );
         let (profile_id, account, tokens) =
-            gpt_subscription_voice::verified_access(&AuthService::from_config(config), None, false)
+            verified_codex_voice_access(&AuthService::from_config(config), None, false)
                 .await?;
-        let ready = gpt_subscription_voice::access_fresh(&tokens);
+        let ready = codex_voice_access_fresh(&tokens);
         return Ok((
             Some(ExactCodexAccount {
                 profile_id,
-                account_digest: gpt_subscription_voice::account_digest(&account),
+                account_digest: codex_voice_account_digest(&account),
             }),
             ready,
         ));
@@ -114,6 +119,84 @@ pub async fn exact_auxiliary_account(
         "Summary Provider has no exact protected credential route"
     );
     Ok((None, true))
+}
+
+fn valid_codex_voice_profile_name(profile: &str) -> bool {
+    let config = zeroclaw_config::providers::GptLiveSubscriptionSpeechProviderConfig {
+        auth_profile: Some(profile.into()),
+        ..Default::default()
+    };
+    config.subscription_profile() == Some(profile)
+}
+
+pub(crate) async fn verified_codex_voice_access(
+    auth: &AuthService,
+    profile: Option<&str>,
+    require_fresh: bool,
+) -> Result<(String, String, Box<TokenSet>)> {
+    anyhow::ensure!(
+        profile.is_none_or(valid_codex_voice_profile_name),
+        "Exact managed Codex profile required"
+    );
+    // Select and decode one local access credential from one snapshot. An
+    // explicit profile never falls back; no secret command or imported file.
+    let Some(OAuthAccessSnapshot::Access {
+        profile_id,
+        account_id: Some(account),
+        tokens,
+    }) = auth
+        .get_oauth_profile_access_only(
+            OPENAI_CODEX_PROVIDER,
+            profile,
+            AccessSecretPolicy::LocalOnly,
+        )
+        .await
+        .map_err(|_| anyhow::Error::msg("GPT subscription profile unavailable"))?
+    else {
+        anyhow::bail!("GPT subscription profile unavailable");
+    };
+    anyhow::ensure!(
+        valid_codex_voice_profile_name(&profile_id),
+        "Exact managed Codex profile required"
+    );
+    let identity_matches =
+        openai_oauth::extract_chatgpt_account_id_from_jwt(&tokens.access_token).as_deref()
+            == Some(account.as_str());
+    anyhow::ensure!(
+        identity_matches && (!require_fresh || codex_voice_access_fresh(&tokens)),
+        "GPT subscription account identity or expiry unverified"
+    );
+    let bearer_type = tokens
+        .token_type
+        .as_deref()
+        .is_none_or(|v| v.eq_ignore_ascii_case("bearer"));
+    // These incompatible grant scopes do not establish this Codex call
+    // capability. Never reissue or alter the selected OAuth grant.
+    let incompatible_scope = tokens.scope.as_deref().is_some_and(|s| {
+        s.split_ascii_whitespace()
+            .any(|scope| scope == "chatgpt.tokens.use.direct" || scope == "resource.invoke")
+    });
+    anyhow::ensure!(
+        bearer_type && !incompatible_scope,
+        "Selected profile has an incompatible authorization grant"
+    );
+    Ok((profile_id, account, tokens))
+}
+
+pub(crate) fn codex_voice_access_fresh(tokens: &TokenSet) -> bool {
+    let fresh_after = chrono::Utc::now() + chrono::Duration::seconds(30);
+    tokens.expires_at.is_some_and(|expiry| expiry > fresh_after)
+        && openai_oauth::extract_expiry_from_jwt(&tokens.access_token)
+            .is_some_and(|expiry| expiry > fresh_after)
+}
+
+pub(crate) fn codex_voice_account_digest(account: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    // Preserve the existing protected enrollment binding format.
+    digest.update(b"zeroclaw:gpt-voice-account/v1\0");
+    digest.update(account.as_bytes());
+    digest.finalize().into()
 }
 
 const OPENAI_REFRESH_SKEW_SECS: u64 = 90;

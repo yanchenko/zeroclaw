@@ -380,6 +380,9 @@ pub async fn handle_sections(State(state): State<AppState>) -> Response {
     roots.retain(|k| k.contains('.') || !prefixes_with_children.contains(k));
 
     roots.retain(|k| !k.starts_with("cost.rates"));
+    if zeroclaw_channels::listing::compiled_speech_provider_modes().is_empty() {
+        roots.remove("providers.speech_to_speech");
+    }
 
     let mut ordered: Vec<String> = roots.into_iter().collect();
     ordered.sort_by(|a, b| {
@@ -531,6 +534,15 @@ fn picker_items_for(
         | Section::TranscriptionProviders
         | Section::SpeechToSpeechProviders => {
             PickerDispatch::Items(schema_walk_picker(cfg, section.as_str()))
+        }
+        Section::SpeechToSpeechProviders => {
+            let modes = zeroclaw_channels::listing::compiled_speech_provider_modes();
+            PickerDispatch::Items(
+                schema_walk_picker(cfg, section.as_str())
+                    .into_iter()
+                    .filter(|item| modes.contains(&item.key.as_str()))
+                    .collect(),
+            )
         }
         Section::Memory => PickerDispatch::Items(memory_picker(cfg)),
         Section::Channels => PickerDispatch::Items(schema_walk_picker(cfg, "channels")),
@@ -973,6 +985,18 @@ async fn select_section(
             .with_path(section.as_str()),
         );
     };
+
+    if section_enum == Section::SpeechToSpeechProviders
+        && !zeroclaw_channels::listing::compiled_speech_provider_modes().contains(&key.as_str())
+    {
+        return error_response(
+            ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                "speech-to-speech provider mode is not compiled into this binary",
+            )
+            .with_path(format!("{section}.{key}")),
+        );
+    }
 
     let (fields_prefix, created) = match section_enum {
         Section::ModelProviders
@@ -1749,6 +1773,179 @@ mod tests {
             assert!(
                 !roots.contains(hidden),
                 "onboarding bookkeeping root `{hidden}` must not appear",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn speech_provider_menu_and_mutations_match_compiled_modes() {
+        use crate::principal_gate::{ConfigRouteAuth, GatewayInboundAuth};
+        use axum::{
+            body::Body,
+            http::{Method, Request, StatusCode},
+        };
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let mut cfg = zeroclaw_config::schema::Config {
+            config_path: config_path.clone(),
+            data_dir: tmp.path().join("data"),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let slots = zeroclaw_config::providers::SpeechToSpeechProviders::slot_names();
+        for mode in slots {
+            let path = format!("providers.speech_to_speech.{mode}");
+            cfg.create_map_key(&path, "stored").unwrap();
+            let key = format!("{path}.stored.api_key");
+            if Config::prop_is_secret(&key) {
+                cfg.set_prop(&key, &format!("fixture-stored-{mode}-key"))
+                    .unwrap();
+            }
+        }
+        cfg.save().await.unwrap();
+        let state = section_test_state(cfg);
+        let auth = Arc::new(
+            GatewayInboundAuth::from_config(&state.config.read(), state.pairing.clone()).unwrap(),
+        );
+        let app = crate::config_admin_router(ConfigRouteAuth::new(&auth, &state.config))
+            .with_state(state.clone());
+        let request = async |method: Method, path: &str, body: Option<&str>| {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.unwrap_or("").to_owned()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            )
+        };
+        let compiled = zeroclaw_channels::listing::compiled_speech_provider_modes();
+        assert!(!cfg!(feature = "gemini-live-api") || compiled.contains(&"gemini_live"));
+        assert!(!cfg!(feature = "gpt-live-api") || compiled.contains(&"gpt_live"));
+        assert!(!cfg!(feature = "grok-live-api") || compiled.contains(&"grok_live"));
+        assert!(
+            !cfg!(feature = "gpt-live-subscription") || compiled.contains(&"gpt_live_subscription")
+        );
+        assert!(
+            !cfg!(feature = "grok-live-subscription")
+                || compiled.contains(&"grok_live_subscription")
+        );
+        let (status, sections) = request(Method::GET, "/api/config/sections", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let sections: ConfigSectionsResult = serde_json::from_value(sections).unwrap();
+        assert_eq!(
+            sections
+                .sections
+                .iter()
+                .any(|entry| entry.key == "providers.speech_to_speech"),
+            !compiled.is_empty()
+        );
+        let (status, picker) = request(
+            Method::GET,
+            "/api/config/sections/providers.speech_to_speech",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let mut actual = picker["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["key"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        actual.sort_unstable();
+        let mut expected = compiled.to_vec();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+
+        for &mode in slots {
+            let available = compiled.contains(&mode);
+            let path = format!("providers.speech_to_speech.{mode}");
+            let disk_before = std::fs::read(&config_path).unwrap();
+            let live_before = toml::Value::try_from(&*state.config.read()).unwrap();
+            let expected_status = if available {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            let (selected, _) = request(
+                Method::POST,
+                &format!("/api/config/sections/providers.speech_to_speech/items/{mode}"),
+                Some(r#"{"alias":"selected"}"#),
+            )
+            .await;
+            assert_eq!(selected, expected_status, "{mode} select");
+            let (created, _) = request(
+                Method::POST,
+                &format!("/api/config/map-key?path={path}&key=created"),
+                None,
+            )
+            .await;
+            assert_eq!(created, expected_status, "{mode} create");
+            if !available {
+                assert_eq!(std::fs::read(&config_path).unwrap(), disk_before, "{mode}");
+                assert_eq!(
+                    toml::Value::try_from(&*state.config.read()).unwrap(),
+                    live_before,
+                    "{mode}"
+                );
+            } else {
+                let cfg = state.config.read();
+                let keys = cfg.get_map_keys(&path).unwrap();
+                assert!(keys.iter().any(|key| key == "selected"));
+                assert!(keys.iter().any(|key| key == "created"));
+                assert_ne!(std::fs::read(&config_path).unwrap(), disk_before);
+            }
+            let (status, keys) = request(
+                Method::GET,
+                &format!("/api/config/map-keys?path={path}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                keys["keys"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|key| key == "stored")
+            );
+            let persisted = toml::Value::try_from(&*state.config.read()).unwrap();
+            if Config::prop_is_secret(&format!("{path}.stored.api_key")) {
+                assert_eq!(
+                    persisted["providers"]["speech_to_speech"][mode]["stored"]["api_key"].as_str(),
+                    Some(format!("fixture-stored-{mode}-key").as_str()),
+                );
+            }
+            let (status, _) = request(
+                Method::DELETE,
+                &format!("/api/config/map-key?path={path}&key=stored"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{mode} delete");
+            assert!(
+                !state
+                    .config
+                    .read()
+                    .get_map_keys(&path)
+                    .unwrap()
+                    .iter()
+                    .any(|key| key == "stored")
             );
         }
     }

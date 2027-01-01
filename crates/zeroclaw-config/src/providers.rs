@@ -937,133 +937,524 @@ mod tests {
     }
 }
 
-/// Named provider profiles are deliberately separate from the existing standalone
-/// channel configuration. These definitions do not activate a transport.
-macro_rules! define_speech_to_speech_providers {
-    ($(($family:ident, $variant:ident, $config:ident, $prefix:literal, {
-        $($credential:tt)*
-    })),+ $(,)?) => {
-        $(
-            #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
-            #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-            #[prefix = $prefix]
-            pub struct $config {
-                /// Model identifier for this provider profile.
-                #[serde(default)]
-                pub model: Option<String>,
-                /// Preferred provider voice.
-                #[serde(default)]
-                pub voice: Option<String>,
-                $($credential)*
-            }
-        )+
-
-        /// Typed speech-to-speech profile maps; no runtime session is implied.
-        #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
-        #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-        #[prefix = "providers.speech_to_speech"]
-        pub struct SpeechToSpeechProviders {
-            $(
-                #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-                #[nested]
-                pub $family: HashMap<String, $config>,
-            )+
-        }
-
-        /// Borrow the exact selected family profile, without substituting
-        /// credentials or selecting a different family when an alias is missing.
-        #[derive(Debug, Clone, Copy)]
-        pub enum SpeechToSpeechProviderEntry<'a> {
-            $($variant(&'a $config),)+
-        }
-
-        impl SpeechToSpeechProviders {
-            #[must_use]
-            pub fn slot_names() -> &'static [&'static str] {
-                &[$(stringify!($family)),+]
-            }
-
-            #[must_use]
-            pub fn is_empty(&self) -> bool {
-                $(self.$family.is_empty())&&+
-            }
-
-            pub fn iter_aliases(&self) -> impl Iterator<Item = (&'static str, &str)> {
-                std::iter::empty()$(.chain(self.$family.keys().map(|alias| {
-                    (stringify!($family), alias.as_str())
-                })))+
-            }
-
-            /// Resolve an exact dotted reference to a named profile.
-            #[must_use]
-            pub fn find(
-                &self,
-                reference: &SpeechToSpeechProviderRef,
-            ) -> Option<SpeechToSpeechProviderEntry<'_>> {
-                let (family, alias) = reference.as_str().split_once('.')?;
-                match family {
-                    $(stringify!($family) => self.$family.get(alias)
-                        .map(SpeechToSpeechProviderEntry::$variant),)+
-                    _ => None,
-                }
-            }
-        }
-    };
+/// A reusable named Gemini Live profile. Defaults and model-kind semantics
+/// match the existing standalone speech broker.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.speech_to_speech.gemini_live"]
+pub struct GeminiLiveSpeechProviderConfig {
+    /// Explicit model identifier; omitted uses the selected model kind's default.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Native-audio or half-cascade, with its corresponding API dialect.
+    #[serde(default)]
+    pub model_kind: super::schema::ModelKind,
+    /// Preferred voice; omitted uses the model kind's default.
+    #[serde(default)]
+    pub voice: Option<String>,
+    /// BCP-47 language hint used only for half-cascade.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Sampling temperature override; omitted uses the broker default.
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    /// API key for this exact profile.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub api_key: Option<String>,
 }
 
-define_speech_to_speech_providers! {
-    (gemini_live, GeminiLive, GeminiLiveSpeechProviderConfig,
-        "providers.speech_to_speech.gemini_live", {
-            /// API key for the selected Gemini Live profile.
-            #[serde(default)]
-            #[secret]
-            #[credential_class = "encrypted_secret"]
-            #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
-            pub api_key: Option<String>,
-    }),
-    (gpt_live, GptLive, GptLiveSpeechProviderConfig,
-        "providers.speech_to_speech.gpt_live", {
-            /// Account used for voice calls.
-            #[serde(default)]
-            #[credential_class = "external_auth_store"]
-            pub auth_profile: Option<String>,
-    }),
-    (grok_live, GrokLive, GrokLiveSpeechProviderConfig,
-        "providers.speech_to_speech.grok_live", {
-            /// Account used for voice calls.
-            #[serde(default)]
-            #[credential_class = "external_auth_store"]
-            pub auth_profile: Option<String>,
-    }),
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub enum GptLiveModel {
+    #[serde(rename = "gpt-live-1.2")]
+    #[default]
+    GptLive12,
+    #[serde(rename = "gpt-live-1.1")]
+    GptLive11,
 }
-
-impl GptLiveSpeechProviderConfig {
-    /// Known subscription session shape for an explicitly authorized exchange.
-    /// Configuration shape and a named profile do not establish entitlement.
-    pub const SUBSCRIPTION_MODEL: &'static str = "gpt-live-1.1-codex";
-    pub const SUBSCRIPTION_VOICES: &'static [&'static str] = &[
-        "sol", "arbor", "breeze", "cove", "ember", "juniper", "maple", "spruce", "vale",
-    ];
-
-    pub fn subscription_profile(&self) -> Option<&str> {
-        let id = self.auth_profile.as_deref()?;
-        let name = id.strip_prefix("openai-codex:")?;
-        (self.model.as_deref() == Some(Self::SUBSCRIPTION_MODEL)
-            && self
-                .voice
-                .as_deref()
-                .is_none_or(|voice| Self::SUBSCRIPTION_VOICES.contains(&voice))
-            && !name.is_empty()
-            && name.len() <= 128
-            && !name.contains(':')
-            && !name.chars().any(|c| c.is_whitespace() || c.is_control()))
-        .then_some(id)
+impl GptLiveModel {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GptLive12 => "gpt-live-1.2",
+            Self::GptLive11 => "gpt-live-1.1",
+        }
     }
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub enum GptLiveVoice {
+    #[serde(rename = "aabha")]
+    Aabha,
+    #[serde(rename = "alloy")]
+    Alloy,
+    #[serde(rename = "ash")]
+    Ash,
+    #[serde(rename = "bailin")]
+    Bailin,
+    #[serde(rename = "ballad")]
+    Ballad,
+    #[serde(rename = "beacon")]
+    Beacon,
+    #[serde(rename = "bossa")]
+    Bossa,
+    #[serde(rename = "brise")]
+    Brise,
+    #[serde(rename = "calandria")]
+    Calandria,
+    #[serde(rename = "cedar")]
+    Cedar,
+    #[serde(rename = "cinder")]
+    Cinder,
+    #[serde(rename = "compas")]
+    Compas,
+    #[serde(rename = "coral")]
+    Coral,
+    #[serde(rename = "delta")]
+    Delta,
+    #[serde(rename = "destello")]
+    Destello,
+    #[serde(rename = "echo")]
+    Echo,
+    #[serde(rename = "flitz")]
+    Flitz,
+    #[serde(rename = "gleam")]
+    Gleam,
+    #[serde(rename = "halo")]
+    Halo,
+    #[serde(rename = "harema")]
+    Harema,
+    #[serde(rename = "hornero")]
+    Hornero,
+    #[serde(rename = "juni")]
+    Juni,
+    #[serde(rename = "lino")]
+    Lino,
+    #[serde(rename = "luciernaga")]
+    Luciernaga,
+    #[serde(rename = "marin")]
+    #[default]
+    Marin,
+    #[serde(rename = "meridian")]
+    Meridian,
+    #[serde(rename = "nader")]
+    Nader,
+    #[serde(rename = "nira")]
+    Nira,
+    #[serde(rename = "noeul")]
+    Noeul,
+    #[serde(rename = "nuri")]
+    Nuri,
+    #[serde(rename = "orkun")]
+    Orkun,
+    #[serde(rename = "pearl")]
+    Pearl,
+    #[serde(rename = "quartz")]
+    Quartz,
+    #[serde(rename = "ripple")]
+    Ripple,
+    #[serde(rename = "sage")]
+    Sage,
+    #[serde(rename = "sandeul")]
+    Sandeul,
+    #[serde(rename = "senda")]
+    Senda,
+    #[serde(rename = "shida")]
+    Shida,
+    #[serde(rename = "shimmer")]
+    Shimmer,
+    #[serde(rename = "sillage")]
+    Sillage,
+    #[serde(rename = "stone")]
+    Stone,
+    #[serde(rename = "tanyang")]
+    Tanyang,
+    #[serde(rename = "tempo")]
+    Tempo,
+    #[serde(rename = "verse")]
+    Verse,
+    #[serde(rename = "vesper")]
+    Vesper,
+    #[serde(rename = "willow")]
+    Willow,
+    #[serde(rename = "yaz")]
+    Yaz,
+    #[serde(rename = "yomna")]
+    Yomna,
+}
+/// Named GPT Live profile for the official OpenAI API.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.speech_to_speech.gpt_live"]
+pub struct GptLiveSpeechProviderConfig {
+    /// Live model.
+    #[serde(default)]
+    pub model: GptLiveModel,
+    /// Built-in Live voice.
+    #[serde(default)]
+    pub voice: GptLiveVoice,
+    /// OpenAI API key for this exact profile.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub api_key: Option<String>,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub enum GrokLiveModel {
+    #[serde(rename = "grok-voice-latest")]
+    #[default]
+    Latest,
+    #[serde(rename = "grok-voice-3.0")]
+    Voice30,
+}
+
+impl GrokLiveModel {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Latest => "grok-voice-latest",
+            Self::Voice30 => "grok-voice-3.0",
+        }
+    }
+
+    pub fn supports(value: &str) -> bool {
+        serde_json::from_value::<Self>(serde_json::Value::String(value.into())).is_ok()
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub enum GrokLiveVoice {
+    #[serde(rename = "altair")]
+    Altair,
+    #[serde(rename = "ara")]
+    Ara,
+    #[serde(rename = "atlas")]
+    Atlas,
+    #[serde(rename = "aurora")]
+    Aurora,
+    #[serde(rename = "carina")]
+    Carina,
+    #[serde(rename = "castor")]
+    Castor,
+    #[serde(rename = "celeste")]
+    Celeste,
+    #[serde(rename = "cosmo")]
+    Cosmo,
+    #[serde(rename = "eve")]
+    #[default]
+    Eve,
+    #[serde(rename = "helix")]
+    Helix,
+    #[serde(rename = "helios")]
+    Helios,
+    #[serde(rename = "iris")]
+    Iris,
+    #[serde(rename = "kepler")]
+    Kepler,
+    #[serde(rename = "leo")]
+    Leo,
+    #[serde(rename = "liora")]
+    Liora,
+    #[serde(rename = "lumen")]
+    Lumen,
+    #[serde(rename = "luna")]
+    Luna,
+    #[serde(rename = "lux")]
+    Lux,
+    #[serde(rename = "naksh")]
+    Naksh,
+    #[serde(rename = "orion")]
+    Orion,
+    #[serde(rename = "perseus")]
+    Perseus,
+    #[serde(rename = "rex")]
+    Rex,
+    #[serde(rename = "rigel")]
+    Rigel,
+    #[serde(rename = "sal")]
+    Sal,
+    #[serde(rename = "sirius")]
+    Sirius,
+    #[serde(rename = "ursa")]
+    Ursa,
+    #[serde(rename = "zagan")]
+    Zagan,
+    #[serde(rename = "zenith")]
+    Zenith,
+}
+
+impl GrokLiveVoice {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Altair => "altair",
+            Self::Ara => "ara",
+            Self::Atlas => "atlas",
+            Self::Aurora => "aurora",
+            Self::Carina => "carina",
+            Self::Castor => "castor",
+            Self::Celeste => "celeste",
+            Self::Cosmo => "cosmo",
+            Self::Eve => "eve",
+            Self::Helix => "helix",
+            Self::Helios => "helios",
+            Self::Iris => "iris",
+            Self::Kepler => "kepler",
+            Self::Leo => "leo",
+            Self::Liora => "liora",
+            Self::Lumen => "lumen",
+            Self::Luna => "luna",
+            Self::Lux => "lux",
+            Self::Naksh => "naksh",
+            Self::Orion => "orion",
+            Self::Perseus => "perseus",
+            Self::Rex => "rex",
+            Self::Rigel => "rigel",
+            Self::Sal => "sal",
+            Self::Sirius => "sirius",
+            Self::Ursa => "ursa",
+            Self::Zagan => "zagan",
+            Self::Zenith => "zenith",
+        }
+    }
+
+    pub fn supports(value: &str) -> bool {
+        serde_json::from_value::<Self>(serde_json::Value::String(value.into())).is_ok()
+    }
+}
+
+/// A named official Grok Realtime API profile.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.speech_to_speech.grok_live"]
+pub struct GrokLiveSpeechProviderConfig {
+    /// Model identifier.
+    #[serde(default)]
+    pub model: GrokLiveModel,
+    /// Built-in voice identifier.
+    #[serde(default)]
+    pub voice: GrokLiveVoice,
+    /// API key for this usage-billed profile.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub api_key: Option<String>,
+}
+
 impl GrokLiveSpeechProviderConfig {
-    pub const SUBSCRIPTION_MODEL: &'static str = "grok-voice-3.0";
-    pub const SUBSCRIPTION_VOICE: &'static str = "eve";
+    pub const DEFAULT_MODEL: &'static str = "grok-voice-latest";
+    pub const DEFAULT_VOICE: &'static str = "eve";
+
+    pub fn api_credentials(&self) -> Option<(&str, &str, &str)> {
+        let key = self.api_key.as_deref()?;
+        (!key.is_empty() && key.len() <= 4096 && key.bytes().all(|b| b.is_ascii_graphic()))
+            .then_some((key, self.model.as_str(), self.voice.as_str()))
+    }
+}
+
+/// Experimental GPT subscription profile, never a project API key.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub enum GptLiveSubscriptionModel {
+    #[default]
+    #[serde(rename = "gpt-live-1.1-codex")]
+    Codex,
+}
+impl GptLiveSubscriptionModel {
+    pub const fn as_str(self) -> &'static str {
+        "gpt-live-1.1-codex"
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, zeroclaw_macros::ConfigEnum,
+)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub enum GptLiveSubscriptionVoice {
+    Sol,
+    Arbor,
+    Breeze,
+    Cove,
+    Ember,
+    Juniper,
+    Maple,
+    Spruce,
+    Vale,
+}
+
+/// Explicit locally authorized existing account; configuration alone does not authorize voice.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.speech_to_speech.gpt_live_subscription"]
+pub struct GptLiveSubscriptionSpeechProviderConfig {
+    /// Historical subscription voice model.
+    #[serde(default)]
+    pub model: GptLiveSubscriptionModel,
+    /// Optional subscription voice.
+    #[serde(default)]
+    pub voice: Option<GptLiveSubscriptionVoice>,
+    /// Explicit full name of an existing local OAuth account.
+    #[serde(default)]
+    #[credential_class = "external_auth_store"]
+    pub auth_profile: Option<String>,
+}
+impl GptLiveSubscriptionSpeechProviderConfig {
+    pub fn subscription_profile(&self) -> Option<&str> {
+        let profile = self.auth_profile.as_deref()?;
+        let name = profile.strip_prefix("openai-codex:")?;
+        (!name.is_empty()
+            && name.len() <= 128
+            && !name.contains(':')
+            && !name.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .then_some(profile)
+    }
+}
+
+/// Named Grok Voice subscription sign-in. Eligibility is decided by xAI.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.speech_to_speech.grok_live_subscription"]
+pub struct GrokLiveSubscriptionProviderConfig {
+    /// Exact provider-qualified xAI OAuth profile, such as xai:default.
+    #[serde(default)]
+    #[credential_class = "external_auth_store"]
+    pub auth_profile: Option<String>,
+}
+
+/// Named provider profiles do not activate a channel or authorize a call.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.speech_to_speech"]
+pub struct SpeechToSpeechProviders {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub gemini_live: HashMap<String, GeminiLiveSpeechProviderConfig>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub gpt_live: HashMap<String, GptLiveSpeechProviderConfig>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub grok_live: HashMap<String, GrokLiveSpeechProviderConfig>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub gpt_live_subscription: HashMap<String, GptLiveSubscriptionSpeechProviderConfig>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub grok_live_subscription: HashMap<String, GrokLiveSubscriptionProviderConfig>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum SpeechToSpeechProviderEntry<'a> {
+    GeminiLive(&'a GeminiLiveSpeechProviderConfig),
+    GptLive(&'a GptLiveSpeechProviderConfig),
+    GrokLive(&'a GrokLiveSpeechProviderConfig),
+    GptLiveSubscription(&'a GptLiveSubscriptionSpeechProviderConfig),
+    GrokLiveSubscription(&'a GrokLiveSubscriptionProviderConfig),
+}
+
+impl SpeechToSpeechProviders {
+    #[must_use]
+    pub fn slot_names() -> &'static [&'static str] {
+        &[
+            "gemini_live",
+            "gpt_live",
+            "grok_live",
+            "gpt_live_subscription",
+            "grok_live_subscription",
+        ]
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.gemini_live.is_empty()
+            && self.gpt_live.is_empty()
+            && self.grok_live.is_empty()
+            && self.gpt_live_subscription.is_empty()
+            && self.grok_live_subscription.is_empty()
+    }
+
+    pub fn iter_aliases(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        self.gemini_live
+            .keys()
+            .map(|alias| ("gemini_live", alias.as_str()))
+            .chain(
+                self.gpt_live
+                    .keys()
+                    .map(|alias| ("gpt_live", alias.as_str())),
+            )
+            .chain(
+                self.grok_live
+                    .keys()
+                    .map(|alias| ("grok_live", alias.as_str())),
+            )
+            .chain(
+                self.gpt_live_subscription
+                    .keys()
+                    .map(|alias| ("gpt_live_subscription", alias.as_str())),
+            )
+            .chain(
+                self.grok_live_subscription
+                    .keys()
+                    .map(|alias| ("grok_live_subscription", alias.as_str())),
+            )
+    }
+
+    /// Resolve only an exact family.alias reference, without a default fallback.
+    #[must_use]
+    pub fn find(
+        &self,
+        reference: &SpeechToSpeechProviderRef,
+    ) -> Option<SpeechToSpeechProviderEntry<'_>> {
+        let (family, alias) = reference.as_str().split_once('.')?;
+        if crate::helpers::validate_alias_key(alias).is_err() {
+            return None;
+        }
+        match family {
+            "gemini_live" => self
+                .gemini_live
+                .get(alias)
+                .map(SpeechToSpeechProviderEntry::GeminiLive),
+            "gpt_live" => self
+                .gpt_live
+                .get(alias)
+                .map(SpeechToSpeechProviderEntry::GptLive),
+            "grok_live" => self
+                .grok_live
+                .get(alias)
+                .map(SpeechToSpeechProviderEntry::GrokLive),
+            "gpt_live_subscription" => self
+                .gpt_live_subscription
+                .get(alias)
+                .map(SpeechToSpeechProviderEntry::GptLiveSubscription),
+            "grok_live_subscription" => self
+                .grok_live_subscription
+                .get(alias)
+                .map(SpeechToSpeechProviderEntry::GrokLiveSubscription),
+            _ => None,
+        }
+    }
 }
 
 /// Top-level wrapper for every configured provider category.
@@ -1086,7 +1477,7 @@ pub struct Providers {
     #[nested]
     pub transcription: TranscriptionProviders,
 
-    /// Named speech-to-speech profiles. Runtime selection is a separate concern.
+    /// Named speech-to-speech profiles selected by a trusted call host.
     #[serde(default, skip_serializing_if = "SpeechToSpeechProviders::is_empty")]
     #[nested]
     pub speech_to_speech: SpeechToSpeechProviders,

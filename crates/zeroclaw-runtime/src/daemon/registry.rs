@@ -137,6 +137,7 @@ pub type MqttStarter = Box<dyn Fn(MqttConfig) -> StarterFuture + Send + Sync>;
 #[derive(Default)]
 pub struct DaemonRegistry {
     pub(super) channel_available: Option<crate::quickstart::ChannelAvailable>,
+    pub(super) compiled_speech_provider_modes: &'static [&'static str],
     gateway_start: Option<GatewayStarter>,
     channels_start: Option<ChannelsStarter>,
     // True only when the trusted root composition verified an externally
@@ -178,6 +179,15 @@ impl DaemonRegistry {
         available: crate::quickstart::ChannelAvailable,
     ) -> &mut Self {
         self.channel_available = Some(available);
+        self
+    }
+
+    /// The operator's speech-to-speech profile picker needs the host's build inventory.
+    pub fn register_compiled_speech_provider_modes(
+        &mut self,
+        modes: &'static [&'static str],
+    ) -> &mut Self {
+        self.compiled_speech_provider_modes = modes;
         self
     }
 

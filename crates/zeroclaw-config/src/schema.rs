@@ -73,6 +73,7 @@ const SUPPORTED_PROXY_SERVICE_KEYS: &[&str] = &[
     "model_provider.compatible",
     "model_provider.copilot",
     "model_provider.gemini",
+    "model_provider.grok",
     "model_provider.glm",
     "model_provider.hailo_ollama",
     "model_provider.ollama",

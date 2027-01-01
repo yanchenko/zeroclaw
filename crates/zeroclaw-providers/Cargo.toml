@@ -65,6 +65,9 @@ process-wrap = { version = "=9.0.0", default-features = false, features = ["job-
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [features]
+grok-live-subscription = []
+gpt-live-api = []
+gpt-live-subscription = []
 default = []
 test-helpers = []
 

@@ -35,7 +35,6 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -155,6 +154,10 @@ pub enum Event {
         id: String,
         args: serde_json::Value,
     },
+    /// The server cancelled the identified previously issued tool calls.
+    ToolCallCancelled {
+        ids: Vec<String>,
+    },
 }
 
 /// An error from establishing or driving a [`Session`].
@@ -225,61 +228,9 @@ pub enum Expiry {
     Decided(ControlOutcome),
 }
 
-/// Who reached an enqueued write first: the driver (it started the write)
-/// or the caller (it stopped waiting). Shared by the queued command and
-/// its receipt. An expired command can never be claimed afterwards, and
-/// a claimed write can never be reported as definitely unoffered.
-#[derive(Default)]
-pub struct WriteAdmission(AtomicU8);
-
-impl WriteAdmission {
-    const PENDING: u8 = 0;
-    const WRITING: u8 = 1;
-    const EXPIRED: u8 = 2;
-
-    /// First physical writer wins the claim.
-    #[must_use]
-    pub fn claim(&self) -> bool {
-        self.0
-            .compare_exchange(
-                Self::PENDING,
-                Self::WRITING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    /// First expiry withdraws the unclaimed command. The caller that
-    /// already expired it may use `is_expired` to observe that proof.
-    #[must_use]
-    pub fn expire(&self) -> bool {
-        self.0
-            .compare_exchange(
-                Self::PENDING,
-                Self::EXPIRED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    /// Idempotent proof that a timed-out frame was never claimed.
-    #[must_use]
-    pub fn expire_unwritten(&self) -> bool {
-        self.expire() || self.is_expired()
-    }
-
-    #[must_use]
-    pub fn is_claimed(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::WRITING
-    }
-
-    #[must_use]
-    pub fn is_expired(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::EXPIRED
-    }
-}
+// Retain the vendor-facing path while sharing the same state machine
+// with the other owned voice transports.
+pub use zeroclaw_api::write_admission::WriteAdmission;
 
 /// The driver's half of one control's receipt: where the verdict goes, and
 /// the claim it must win before writing.
@@ -960,6 +911,7 @@ fn absorb(se: ServerEvent, handle: &mut Option<String>, opening: &mut Option<Eve
         ServerEvent::ToolCall { name, id, args } => {
             Absorbed::Emit(Event::ToolCall { name, id, args })
         }
+        ServerEvent::ToolCallCancelled { ids } => Absorbed::Emit(Event::ToolCallCancelled { ids }),
         ServerEvent::ResumptionUpdate {
             new_handle,
             resumable,
