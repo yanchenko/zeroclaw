@@ -886,13 +886,41 @@ pub(crate) fn build_yesno_approval_prompt_with_policy(
     position: Option<(u32, u32)>,
     strict_session_prompt_approval: bool,
 ) -> String {
+    build_yesno_approval_prompt_with_actions(
+        token,
+        tool_name,
+        arguments_summary,
+        position,
+        !strict_session_prompt_approval,
+    )
+}
+
+/// The adapter may offer once-only choices even for ordinary tool approval.
+#[cfg(any(
+    feature = "channel-discord",
+    feature = "channel-mattermost",
+    feature = "channel-zulip",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
+    feature = "channel-telegram-account",
+    test
+))]
+pub(crate) fn build_yesno_approval_prompt_with_actions(
+    token: &str,
+    tool_name: &str,
+    arguments_summary: &str,
+    position: Option<(u32, u32)>,
+    offer_always: bool,
+) -> String {
     let position_line = approval_position_line(position);
     let heading = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-heading-shout");
     let tool_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-tool-label");
     let args_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-args-label");
     let yes_command = format!("{token} {APPROVAL_REPLY_YES}");
     let no_command = format!("{token} {APPROVAL_REPLY_NO}");
-    let reply = if strict_session_prompt_approval {
+    let reply = if !offer_always {
         zeroclaw_runtime::i18n::get_required_cli_string_with_args(
             "channel-approval-reply-instruction-yesno-once",
             &[
@@ -951,6 +979,7 @@ pub(crate) fn approval_prompt_message(
     feature = "channel-matrix",
     feature = "channel-telegram",
     feature = "channel-lark",
+    feature = "channel-telegram-account",
     test
 ))]
 pub(crate) fn approval_position_line(position: Option<(u32, u32)>) -> String {
@@ -1054,6 +1083,7 @@ pub(crate) fn build_approval_prompt_header(
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram",
+    feature = "channel-telegram-account",
     test
 ))]
 pub(crate) struct PendingApproval {
@@ -1065,6 +1095,35 @@ pub(crate) struct PendingApproval {
     /// is absent from the list is rejected as though it was never offered.
     pub(crate) offered_actions: Option<Vec<zeroclaw_api::channel::ChannelApprovalResponse>>,
     pub(crate) strict_session_prompt_approval: bool,
+}
+
+#[cfg(any(
+    feature = "channel-discord",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-telegram",
+    feature = "channel-telegram-account",
+    test
+))]
+impl PendingApproval {
+    pub(crate) fn accepts(
+        &self,
+        destination: &str,
+        response: &zeroclaw_api::channel::ChannelApprovalResponse,
+    ) -> bool {
+        !destination.is_empty()
+            && self.destination == destination
+            && self.offered_actions.as_ref().is_none_or(|actions| actions.contains(response))
+            && !(self.strict_session_prompt_approval
+                && matches!(response, zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove))
+    }
+
+    pub(crate) fn resolve(
+        self,
+        response: zeroclaw_api::channel::ChannelApprovalResponse,
+    ) -> Option<String> {
+        self.sender.send(response).ok().map(|()| self.tool_name)
+    }
 }
 
 #[cfg(any(
@@ -1140,24 +1199,7 @@ pub(crate) async fn resolve_pending_approval_with_tool(
     let Some(pending) = pending_approvals.get(token) else {
         return (PendingApprovalResolution::NotFound, None);
     };
-    if !responder_allowed || destination.is_empty() || pending.destination != destination {
-        return (PendingApprovalResolution::Rejected, None);
-    }
-
-    if let Some(offered) = &pending.offered_actions
-        && !offered.contains(&response)
-    {
-        return (PendingApprovalResolution::Rejected, None);
-    }
-
-    // Required session-prompt approval is single-use. Keep the request parked
-    // when an old client or stale button submits `always`; consuming it here
-    // would prevent the operator from answering with the valid one-time action.
-    if matches!(
-        response,
-        zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove
-    ) && pending.strict_session_prompt_approval
-    {
+    if !responder_allowed || !pending.accepts(destination, &response) {
         return (PendingApprovalResolution::Rejected, None);
     }
 
@@ -1165,8 +1207,8 @@ pub(crate) async fn resolve_pending_approval_with_tool(
         return (PendingApprovalResolution::NotFound, None);
     };
     drop(pending_approvals);
-    if pending.sender.send(response).is_ok() {
-        (PendingApprovalResolution::Resolved, Some(pending.tool_name))
+    if let Some(tool_name) = pending.resolve(response) {
+        (PendingApprovalResolution::Resolved, Some(tool_name))
     } else {
         (PendingApprovalResolution::ReceiverClosed, None)
     }

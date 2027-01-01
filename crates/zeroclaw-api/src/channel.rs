@@ -1908,6 +1908,22 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
             .map(AttributedApprovalResponse::operator))
     }
 
+    /// Approval tied to an already admitted, runtime-bound text ingress.
+    /// The adapter must verify the receipt and exact current route; recipient
+    /// alone is never authority. Unbound/backchannel approval is separate.
+    #[doc(hidden)]
+    async fn request_bound_text_approval(
+        &self,
+        _receipt: &ChannelMessage,
+        _recipient: &str,
+        _agent: &str,
+        _history: &str,
+        _request: &ChannelApprovalRequest,
+        _cancel: CancellationToken,
+    ) -> anyhow::Result<Option<AttributedApprovalResponse>> {
+        Ok(None)
+    }
+
     /// Request an attributed approval using a caller-owned response budget.
     ///
     /// The default keeps the existing caller-side timeout semantics. Channels
