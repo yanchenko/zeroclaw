@@ -1999,6 +1999,36 @@ impl WebAccountController {
         live: LiveConfigHandle,
         generation: CancellationToken,
     ) -> Result<Option<ManagedAccount>> {
+        self.claim_with_native_verifier(
+            config,
+            live,
+            generation,
+            super::native_trust::verify_installed_trust,
+        )
+        .await
+    }
+
+    // The synthetic transport tests exercise the same state transitions after
+    // the installed-artifact verification boundary. Their fake fixture never
+    // loads TDLib; keep the actual loader parameters protected even there.
+    #[cfg(test)]
+    async fn claim_synthetic_native(
+        &self,
+        config: &Config,
+        live: LiveConfigHandle,
+        generation: CancellationToken,
+    ) -> Result<Option<ManagedAccount>> {
+        self.claim_with_native_verifier(config, live, generation, digest_library)
+            .await
+    }
+
+    async fn claim_with_native_verifier(
+        &self,
+        config: &Config,
+        live: LiveConfigHandle,
+        generation: CancellationToken,
+        verify_native: fn(&Path) -> Result<[u8; 32]>,
+    ) -> Result<Option<ManagedAccount>> {
         let mut state = self.0.lock().await;
         if state.active.is_some() {
             return Ok(None);
@@ -2031,8 +2061,7 @@ impl WebAccountController {
         }
         let (parameters, qr) = if candidate.is_none() {
             ensure!(
-                super::native_trust::verify_installed_trust(&record.scope.native_library)?
-                    == record.scope.native_digest,
+                verify_native(&record.scope.native_library)? == record.scope.native_digest,
                 "Telegram saved native installation changed"
             );
             let (display, reader) = QrDisplay::subscription();
