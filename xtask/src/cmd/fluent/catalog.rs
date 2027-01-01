@@ -236,4 +236,32 @@ mod web_tests {
         }
     }
 
+    #[test]
+    fn web_translation_response_rejects_duplicate_and_nonstring_keys() {
+        assert_eq!(
+            parse_web_translation_response(r#"{ "web-a": "One", "web-b": "Two" }"#).unwrap(),
+            [("web-a".to_string(), "One".to_string()), ("web-b".to_string(), "Two".to_string())]
+        );
+        for invalid in [
+            r#"{ "web-a": "One", "web-a": "Two" }"#,
+            r#"{ "web-a": null }"#,
+            r#"{ "web-a": "One" } trailing"#,
+        ] {
+            assert!(parse_web_translation_response(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn web_delta_append_preserves_existing_catalog_source() {
+        let original = "# Keep translator context.\nweb-old = Existing\n";
+        let added = vec![("web-new".to_owned(), " New {name} ".to_owned())];
+        let source = append_web_entries(original, &added).unwrap();
+        assert!(source.starts_with(original));
+        assert_eq!(web_entries(&source).unwrap(), [
+            ("web-old".to_owned(), "Existing".to_owned()),
+            ("web-new".to_owned(), " New {name} ".to_owned())
+        ]);
+        assert!(append_web_entries(original, &[("web-old".to_owned(), "Duplicate".to_owned())]).is_err());
+    }
+
 }
