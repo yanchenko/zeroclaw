@@ -1366,7 +1366,31 @@ impl SpeechToSpeechChannel {
         persona: &str,
         deadline: std::time::Instant,
     ) -> Result<()> {
-        grok_live_ws::run_named_api(self, media, config, selected, persona, deadline).await
+        self.run_registered_named_grok_authorized(media, config, selected, persona, 1, deadline, || async { Ok(()) }).await
+    }
+
+    /// Recheck a trusted host's current grant immediately before the API upgrade.
+    #[cfg(feature = "grok-live-api")]
+    pub async fn run_registered_named_grok_authorized<F, Fut>(
+        &self,
+        media: media::AdmittedCallMedia,
+        config: &Config,
+        selected: &SpeechToSpeechProviderRef,
+        persona: &str,
+        generation: u64,
+        deadline: std::time::Instant,
+        authorize: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: std::future::Future<Output = Result<()>> + Send,
+    {
+        grok_live_ws::run_named_api(self, media, config, selected, persona, generation, deadline, authorize).await
+    }
+
+    #[cfg(feature = "grok-live-api")]
+    pub fn named_grok_api_direct_available(model: zeroclaw_config::providers::GrokLiveModel) -> bool {
+        grok_live_ws::direct_voice_available(model.as_str())
     }
 
     /// Start the exact Grok subscription sign-in selected by the trusted host.
@@ -1382,10 +1406,37 @@ impl SpeechToSpeechChannel {
         persona: &str,
         deadline: std::time::Instant,
     ) -> Result<()> {
+        self.run_registered_named_grok_subscription_authorized(
+            media, config, selected, auth, binding, persona, 1, deadline, || async { Ok(()) },
+        ).await
+    }
+
+    /// Recheck durable trusted host consent before mint, dial and upgrade.
+    #[cfg(feature = "grok-live-subscription")]
+    pub async fn run_registered_named_grok_subscription_authorized<A, AF>(
+        &self,
+        media: media::AdmittedCallMedia,
+        config: &Config,
+        selected: &SpeechToSpeechProviderRef,
+        auth: &zeroclaw_providers::auth::AuthService,
+        binding: &zeroclaw_providers::auth::grok_voice_subscription::GrokVoiceConsentBinding,
+        persona: &str,
+        generation: u64,
+        deadline: std::time::Instant,
+        authorize: A,
+    ) -> Result<()>
+    where
+        A: Fn() -> AF,
+        AF: std::future::Future<Output = Result<()>>,
+    {
         grok_live_ws::subscription::run_named_subscription(
-            self, media, config, selected, auth, binding, persona, deadline,
-        )
-        .await
+            self, media, config, selected, auth, binding, persona, generation, deadline, authorize,
+        ).await
+    }
+
+    #[cfg(feature = "grok-live-subscription")]
+    pub fn named_grok_subscription_direct_available() -> bool {
+        grok_live_ws::subscription::direct_subscription_available(zeroclaw_config::providers::GrokLiveModel::Voice30.as_str())
     }
 
     /// Drive one already admitted call through the exact supervised broker

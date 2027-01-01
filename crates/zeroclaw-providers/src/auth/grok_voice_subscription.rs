@@ -13,6 +13,13 @@ use std::time::Duration;
 #[derive(Clone, PartialEq, Eq)]
 pub struct GrokVoiceConsentBinding([u8; 32]);
 
+impl GrokVoiceConsentBinding {
+    /// Opaque, nonsecret fingerprint for a protected host consent record.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.0
+    }
+}
+
 pub fn qualified_xai_profile(profile: &str) -> bool {
     profile.strip_prefix("xai:").is_some_and(|name| {
         !name.is_empty()

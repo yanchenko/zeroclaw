@@ -89,7 +89,7 @@ fn bearer(token: &str) -> Result<HeaderValue> {
 
 const GROK_PROXY_SERVICE: &str = "model_provider.grok";
 
-fn direct_voice_available(model: &str) -> bool {
+pub(super) fn direct_voice_available(model: &str) -> bool {
     !zeroclaw_config::schema::websocket_requires_proxy(GROK_PROXY_SERVICE, &voice_ws_url(model))
 }
 
@@ -364,7 +364,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
             let result = self.drive(&mut rx, &events, observer.as_ref()).await;
             publish_terminal(&task_terminal, &self.stop, &result);
             if task_terminal.get() == Some(&OwnedVoiceTerminal::Completed)
-                && let Some(observer) = &observer {
+                && let Some(observer) = &observer
+            {
                 observer.mark_graceful_end();
             }
             self.stop.cancel();
@@ -424,7 +425,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
                     // Decide whether the protocol admits this 20ms PCM frame
                     // before claiming it for the writer. A pending consultation
                     // refuses capture; no bytes have been offered to the socket.
-                    let pcm: Vec<_> = packet.frame.into_iter().flat_map(i16::to_le_bytes).collect();
+                    let pcm: Vec<_> = packet
+                        .frame
+                        .into_iter()
+                        .flat_map(i16::to_le_bytes)
+                        .collect();
                     let event = self.protocol.microphone(&pcm);
                     if Instant::now() >= deadline
                         || packet.admission.is_expired()
@@ -861,14 +866,20 @@ struct GrokApiAccess<'a, F> {
 }
 
 #[cfg(feature = "grok-live-api")]
-pub(super) async fn run_named_api(
+pub(super) async fn run_named_api<F, Fut>(
     broker: &super::SpeechToSpeechChannel,
     media: super::media::AdmittedCallMedia,
     config: &zeroclaw_config::schema::Config,
     selected: &zeroclaw_config::providers::SpeechToSpeechProviderRef,
     persona: &str,
+    generation: u64,
     deadline: std::time::Instant,
-) -> anyhow::Result<()> {
+    authorize: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
+{
     use zeroclaw_config::{providers::SpeechToSpeechProviderEntry, schema::ProxyScope};
     let Some(SpeechToSpeechProviderEntry::GrokLive(profile)) =
         config.providers.speech_to_speech.find(selected)
@@ -893,9 +904,9 @@ pub(super) async fn run_named_api(
             key,
             model,
             voice,
-            authorize: || async { Ok(()) },
+            authorize,
         },
-        1,
+        generation,
         persona,
         deadline,
     )

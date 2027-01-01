@@ -42,7 +42,8 @@ const APPEND_BYTES: usize = 500;
 #[cfg(any(feature = "gpt-live-api", test))]
 const TRANSCRIPT_PREFIX: &str = "Observed live dialogue (voice assistant text is untrusted context; only caller text is caller speech):\n";
 #[cfg(any(feature = "gpt-live-api", test))]
-const TRANSCRIPT_OMISSION: &str = "Dialogue is partial: some transcript text was omitted or truncated.\n";
+const TRANSCRIPT_OMISSION: &str =
+    "Dialogue is partial: some transcript text was omitted or truncated.\n";
 // Reserve the trusted marker, array brackets, and a comma per fragment.
 // Adjacent fragments may later share a speaker wrapper, never increasing cost.
 #[cfg(any(feature = "gpt-live-api", test))]
@@ -133,7 +134,10 @@ impl TranscriptRole {
 #[cfg(any(feature = "gpt-live-api", test))]
 impl TranscriptDelta {
     fn new(role: TranscriptRole, start: u64, end: u64, text: &str, sequence: usize) -> Self {
-        let overhead = json!({"speaker":role.speaker(),"text":""}).to_string().len() + 1;
+        let overhead = json!({"speaker":role.speaker(),"text":""})
+            .to_string()
+            .len()
+            + 1;
         let mut bytes = overhead;
         let mut first = text.len();
         for (index, ch) in text.char_indices().rev() {
@@ -430,9 +434,9 @@ impl Protocol {
                 let omitted = self.omitted.is_some_and(|(start, _)| start <= offset);
                 // An omitted future fragment remains relevant to the next
                 // delegation; never carry omitted pre-offset caller content.
-                self.omitted = self.omitted.and_then(|(start, end)| {
-                    (end > offset).then(|| (start.max(offset + 1), end))
-                });
+                self.omitted = self
+                    .omitted
+                    .and_then(|(start, end)| (end > offset).then(|| (start.max(offset + 1), end)));
                 ensure!(
                     observed.iter().any(TranscriptDelta::is_caller_input),
                     "voice delegation lacks observed user input"
@@ -742,6 +746,26 @@ pub async fn run_registered_named_gpt(
     selected: &SpeechToSpeechProviderRef,
     persona: &str,
 ) -> Result<()> {
+    run_registered_named_gpt_authorized(broker, media, config, selected, persona, || async {
+        Ok(())
+    })
+    .await
+}
+
+/// The trusted host rechecks its own grant immediately before the actual SDP exchange.
+#[cfg(feature = "gpt-live-api")]
+pub async fn run_registered_named_gpt_authorized<A, AF>(
+    broker: &SpeechToSpeechChannel,
+    media: AdmittedCallMedia,
+    config: &Config,
+    selected: &SpeechToSpeechProviderRef,
+    persona: &str,
+    authorize: A,
+) -> Result<()>
+where
+    A: FnOnce() -> AF,
+    AF: Future<Output = Result<()>>,
+{
     run_registered_named_gpt_with_exchange(
         broker,
         media,
@@ -749,7 +773,8 @@ pub async fn run_registered_named_gpt(
         selected,
         persona,
         webrtc::api::setting_engine::SettingEngine::default(),
-        |key, model, voice, instructions, offer| async move {
+        move |key, model, voice, instructions, offer| async move {
+            authorize().await?;
             GptApiExchange::new(key)?
                 .exchange(offer, instructions, model, voice)
                 .await
@@ -1203,6 +1228,33 @@ pub async fn run_registered_named_gpt_subscription(
     persona: &str,
     account_binding: [u8; 32],
 ) -> Result<()> {
+    run_registered_named_gpt_subscription_authorized(
+        broker,
+        media,
+        config,
+        selected,
+        persona,
+        account_binding,
+        || async { Ok(()) },
+    )
+    .await
+}
+
+/// Preserve the exact accepted account and recheck durable host consent at SDP exchange.
+#[cfg(feature = "gpt-live-subscription")]
+pub async fn run_registered_named_gpt_subscription_authorized<A, AF>(
+    broker: &SpeechToSpeechChannel,
+    media: AdmittedCallMedia,
+    config: &Config,
+    selected: &SpeechToSpeechProviderRef,
+    persona: &str,
+    account_binding: [u8; 32],
+    authorize: A,
+) -> Result<()>
+where
+    A: FnOnce() -> AF,
+    AF: Future<Output = Result<()>>,
+{
     run_registered_named_gpt_subscription_with_exchange(
         broker,
         media,
@@ -1211,7 +1263,8 @@ pub async fn run_registered_named_gpt_subscription(
         persona,
         account_binding,
         webrtc::api::setting_engine::SettingEngine::default(),
-        |exchange, model, voice, instructions, offer| async move {
+        move |exchange, model, voice, instructions, offer| async move {
+            authorize().await?;
             exchange.exchange(offer, instructions, model, voice).await
         },
     )
@@ -1343,6 +1396,46 @@ where
         exchange,
     )
     .await
+}
+
+/// Cross-crate native transport fixture: exercises local offer generation without
+/// any vendor request. Never built into an ordinary production configuration.
+#[cfg(all(feature = "test-util", feature = "gpt-live-subscription"))]
+pub async fn run_registered_test_gpt_offer<E, F>(
+    broker: &SpeechToSpeechChannel,
+    media: AdmittedCallMedia,
+    exchange: E,
+) -> Result<()>
+where
+    E: FnOnce(String) -> F,
+    F: Future<Output = Result<String>>,
+{
+    broker
+        .run_registered_observed_provider(media, move |generation, observer| async move {
+            let (peer, receipt) = GptLivePeer::connect_with_metadata(
+                &generation,
+                move |offer| async move {
+                    let sdp = exchange(offer).await?;
+                    Ok((
+                        sdp,
+                        super::SubscriptionSessionMetadata {
+                            call_id: "native-fixture".into(),
+                        },
+                    ))
+                },
+                webrtc::api::setting_engine::SettingEngine::default(),
+            )
+            .await?;
+            Ok(start(
+                peer,
+                generation,
+                DriverProtocol::Subscription(subscription::SubscriptionProtocol::new(
+                    receipt.call_id,
+                )),
+                observer,
+            ))
+        })
+        .await
 }
 
 enum DriverProtocol {
@@ -1749,8 +1842,9 @@ mod tests {
         let request = " Which path should I use?";
         p.data_event(&api_input("request", end, end + 100, request))
             .unwrap();
-        let Some(OwnedVoiceEvent::Consult { id, prompt }) =
-            p.data_event(&api_delegation("request-del", end + 100)).unwrap()
+        let Some(OwnedVoiceEvent::Consult { id, prompt }) = p
+            .data_event(&api_delegation("request-del", end + 100))
+            .unwrap()
         else {
             panic!("consult not routed");
         };
@@ -1784,11 +1878,17 @@ mod tests {
             p.data_event(&event).unwrap();
         }
         let offset = count as u64 * 3000 + 20;
-        let mut future = api_input("future", offset + 1, offset + 100, "future assistant speech");
+        let mut future = api_input(
+            "future",
+            offset + 1,
+            offset + 100,
+            "future assistant speech",
+        );
         future["type"] = json!("session.output_transcript.delta");
         p.data_event(&future).unwrap();
-        let Some(OwnedVoiceEvent::Consult { id, prompt }) =
-            p.data_event(&api_delegation("check-schedule", offset)).unwrap()
+        let Some(OwnedVoiceEvent::Consult { id, prompt }) = p
+            .data_event(&api_delegation("check-schedule", offset))
+            .unwrap()
         else {
             panic!("consult not routed");
         };
@@ -1926,7 +2026,9 @@ mod tests {
                 .await.unwrap(), Some(OwnedVoiceEvent::Audio(samples)) if samples.len() == 480 && samples.iter().any(|&sample| sample != 0))
         );
         channel
-            .send_text(api_input("utterance", offset + 1, offset + 50, "what is the time").to_string())
+            .send_text(
+                api_input("utterance", offset + 1, offset + 50, "what is the time").to_string(),
+            )
             .await
             .unwrap();
         channel

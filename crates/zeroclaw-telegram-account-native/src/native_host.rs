@@ -348,10 +348,10 @@ impl NativeAccountHost {
         allow_provider: bool,
         confirm_grok_subscription_entitlement: bool,
         authorize: super::tgcalls_engine::ProviderAuthorization,
-        expected_grok_binding: Option<[u8; 32]>,
+        expected_account_binding: Option<[u8; 32]>,
     ) -> Result<VoiceEngineFactory> {
-        #[cfg(not(feature = "grok-subscription-ws"))]
-        let _ = expected_grok_binding;
+        #[cfg(not(any(feature = "gpt-subscription-rtc", feature = "grok-subscription-ws")))]
+        let _ = expected_account_binding;
         use zeroclaw_channels::speech_to_speech::{DEFAULT_BROKER_PERSONA, media::PlaybackMode};
         use zeroclaw_config::providers::SpeechToSpeechProviderEntry;
         use zeroclaw_config::schema::{ModelKind, SpeechToSpeechConfig};
@@ -370,6 +370,7 @@ impl NativeAccountHost {
             Some(SpeechToSpeechProviderEntry::GeminiLive(profile)) => {
                 ensure!(
                     !confirm_grok_subscription_entitlement
+                        && profile.model_kind == ModelKind::NativeAudio
                         && profile
                             .api_key
                             .as_deref()
@@ -382,6 +383,7 @@ impl NativeAccountHost {
                             .voice
                             .as_deref()
                             .is_none_or(|v| !v.trim().is_empty())
+                        && profile.temperature.is_none_or(f32::is_finite)
                         && !zeroclaw_config::schema::websocket_requires_proxy(
                             "channel.speech_to_speech",
                             "wss://generativelanguage.googleapis.com/",
@@ -389,10 +391,12 @@ impl NativeAccountHost {
                     "explicit Gemini native audio profile required"
                 );
                 let profile = SpeechToSpeechConfig {
-                    model_kind: ModelKind::NativeAudio,
+                    model_kind: profile.model_kind,
                     model: profile.model.clone().unwrap_or_default(),
                     voice: profile.voice.clone(),
                     api_key: profile.api_key.clone(),
+                    language: profile.language.clone(),
+                    temperature: profile.temperature,
                     ..Default::default()
                 };
                 let route = self.register_voice_route(PlaybackMode::Legacy)?;
@@ -418,108 +422,184 @@ impl NativeAccountHost {
                     authorize,
                 ))
             }
-            #[cfg(feature = "grok-subscription-ws")]
-            Some(SpeechToSpeechProviderEntry::GrokLive(profile)) => {
-                use zeroclaw_channels::speech_to_speech::grok_subscription_ws::{
-                    direct_subscription_available, supports_subscription_profile,
+            #[cfg(feature = "gpt-live-api")]
+            Some(SpeechToSpeechProviderEntry::GptLive(profile)) => {
+                use zeroclaw_channels::speech_to_speech::gpt_live_rtc::driver::run_registered_named_gpt_authorized;
+                use zeroclaw_providers::auth::gpt_api_voice::{
+                    direct_api_available, validate_api_key,
                 };
-                use zeroclaw_providers::auth::AuthService;
                 ensure!(
-                    confirm_grok_subscription_entitlement && direct_subscription_available(),
-                    "Grok subscription entitlement or direct transport unavailable"
+                    !confirm_grok_subscription_entitlement && direct_api_available(),
+                    "GPT API transport unavailable"
+                );
+                validate_api_key(
+                    profile
+                        .api_key
+                        .as_deref()
+                        .ok_or_else(|| anyhow::Error::msg("named GPT API key absent"))?,
+                )?;
+                let route = self.register_voice_route(PlaybackMode::Legacy)?;
+                let (config, selected) = (config.clone(), selected.clone());
+                Ok(super::tgcalls_engine::registered_other_voice(
+                    route,
+                    Handle::current(),
+                    direct_api_available,
+                    move |broker, media, _, _| {
+                        let (config, selected, authorize) =
+                            (config.clone(), selected.clone(), authorize.clone());
+                        Ok(async move {
+                            run_registered_named_gpt_authorized(
+                                &broker,
+                                media,
+                                &config,
+                                &selected,
+                                DEFAULT_BROKER_PERSONA,
+                                move || authorize(),
+                            )
+                            .await
+                        })
+                    },
+                ))
+            }
+            #[cfg(feature = "gpt-subscription-rtc")]
+            Some(SpeechToSpeechProviderEntry::GptLiveSubscription(profile)) => {
+                use zeroclaw_channels::speech_to_speech::gpt_live_rtc::driver::run_registered_named_gpt_subscription_authorized;
+                use zeroclaw_providers::auth::{
+                    AuthService,
+                    gpt_subscription_voice::{
+                        GptSubscriptionExchange, direct_subscription_available,
+                    },
+                };
+                ensure!(
+                    !confirm_grok_subscription_entitlement && direct_subscription_available(),
+                    "GPT subscription transport unavailable"
+                );
+                let name = profile.subscription_profile().ok_or_else(|| {
+                    anyhow::Error::msg("eligible named GPT subscription profile required")
+                })?;
+                let auth = AuthService::from_config(config);
+                let binding = GptSubscriptionExchange::account_binding(&auth, name).await?;
+                ensure!(
+                    expected_account_binding.is_none_or(|expected| expected == binding),
+                    "selected GPT subscription account changed"
+                );
+                let route = self.register_voice_route(PlaybackMode::Legacy)?;
+                let (config, selected) = (config.clone(), selected.clone());
+                Ok(super::tgcalls_engine::registered_other_voice(
+                    route,
+                    Handle::current(),
+                    direct_subscription_available,
+                    move |broker, media, _, _| {
+                        let (config, selected, authorize) =
+                            (config.clone(), selected.clone(), authorize.clone());
+                        Ok(async move {
+                            run_registered_named_gpt_subscription_authorized(
+                                &broker,
+                                media,
+                                &config,
+                                &selected,
+                                DEFAULT_BROKER_PERSONA,
+                                binding,
+                                move || authorize(),
+                            )
+                            .await
+                        })
+                    },
+                ))
+            }
+            #[cfg(feature = "grok-live-api")]
+            Some(SpeechToSpeechProviderEntry::GrokLive(profile)) => {
+                use zeroclaw_channels::speech_to_speech::SpeechToSpeechChannel;
+                ensure!(
+                    !confirm_grok_subscription_entitlement
+                        && profile.api_credentials().is_some()
+                        && SpeechToSpeechChannel::named_grok_api_direct_available(profile.model),
+                    "named Grok API profile unavailable"
+                );
+                let model = profile.model;
+                let route = self.register_voice_route(PlaybackMode::Tracked)?;
+                let (config, selected) = (config.clone(), selected.clone());
+                Ok(super::tgcalls_engine::registered_other_voice(
+                    route,
+                    Handle::current(),
+                    move || SpeechToSpeechChannel::named_grok_api_direct_available(model),
+                    move |broker, media, generation, deadline| {
+                        let (config, selected, authorize) =
+                            (config.clone(), selected.clone(), authorize.clone());
+                        Ok(async move {
+                            broker
+                                .run_registered_named_grok_authorized(
+                                    media,
+                                    &config,
+                                    &selected,
+                                    DEFAULT_BROKER_PERSONA,
+                                    generation,
+                                    deadline,
+                                    move || authorize(),
+                                )
+                                .await
+                        })
+                    },
+                ))
+            }
+            #[cfg(feature = "grok-subscription-ws")]
+            Some(SpeechToSpeechProviderEntry::GrokLiveSubscription(profile)) => {
+                use zeroclaw_channels::speech_to_speech::SpeechToSpeechChannel;
+                use zeroclaw_providers::auth::{
+                    AuthService, grok_voice_subscription::capture_consent_binding,
+                };
+                ensure!(
+                    confirm_grok_subscription_entitlement
+                        && SpeechToSpeechChannel::named_grok_subscription_direct_available(),
+                    "explicit Grok subscription selection or direct transport unavailable"
                 );
                 let name = profile
                     .auth_profile
                     .as_deref()
-                    .filter(|name| {
-                        supports_subscription_profile(
-                            profile.model.as_deref(),
-                            profile.voice.as_deref(),
-                            name,
-                        )
-                    })
-                    .ok_or_else(|| {
-                        anyhow::Error::msg("eligible named Grok subscription profile required")
-                    })?
-                    .to_owned();
+                    .ok_or_else(|| anyhow::Error::msg("exact xAI profile required"))?;
                 let auth = AuthService::from_config(config);
+                let binding = capture_consent_binding(&auth, name).await?.ok_or_else(|| {
+                    anyhow::Error::msg("eligible local xAI OAuth credential required")
+                })?;
                 ensure!(
-                    auth.list_profile_ids().await?.iter().any(|id| id == &name),
-                    "named Grok authentication profile unavailable"
+                    expected_account_binding
+                        .is_none_or(|expected| expected == binding.fingerprint()),
+                    "selected Grok consent credential changed"
                 );
                 let route = self.register_voice_route(PlaybackMode::Tracked)?;
-                Ok(super::tgcalls_engine::registered_grok_voice(
+                let (config, selected) = (config.clone(), selected.clone());
+                Ok(super::tgcalls_engine::registered_other_voice(
                     route,
                     Handle::current(),
-                    auth,
-                    name,
-                    DEFAULT_BROKER_PERSONA.into(),
-                    authorize,
-                    expected_grok_binding,
+                    SpeechToSpeechChannel::named_grok_subscription_direct_available,
+                    move |broker, media, generation, deadline| {
+                        let (config, selected, auth, binding, authorize) = (
+                            config.clone(),
+                            selected.clone(),
+                            auth.clone(),
+                            binding.clone(),
+                            authorize.clone(),
+                        );
+                        Ok(async move {
+                            broker
+                                .run_registered_named_grok_subscription_authorized(
+                                    media,
+                                    &config,
+                                    &selected,
+                                    &auth,
+                                    &binding,
+                                    DEFAULT_BROKER_PERSONA,
+                                    generation,
+                                    deadline,
+                                    move || authorize(),
+                                )
+                                .await
+                        })
+                    },
                 ))
             }
             _ => anyhow::bail!("named provider unsupported by this native host"),
         }
-    }
-
-    /// The trusted local caller provides a fresh authorized SDP exchange
-    /// maker, bound to the exact resolved named subscription profile. No
-    /// configuration alone can grant GPT voice access or use project billing.
-    /// The maker performs no I/O; each fresh callback must enforce the
-    /// actual authorized endpoint, current applicable environment/transport
-    /// proxy policy and subscription-only entitlement, with no paid fallback.
-    /// The host rejects any enabled configured proxy at the local media
-    /// boundary, including after local offer negotiation.
-    #[cfg(feature = "gpt-subscription-rtc")]
-    pub async fn register_named_gpt_subscription<M, E, F>(
-        &mut self,
-        config: &Config,
-        selected: &zeroclaw_config::providers::SpeechToSpeechProviderRef,
-        allow_provider: bool,
-        mut make_exchange: M,
-    ) -> Result<VoiceEngineFactory>
-    where
-        M: FnMut(&str, &str, Option<&str>, &str) -> Result<E> + Send + 'static,
-        E: FnOnce(String) -> F + Send + 'static,
-        F: std::future::Future<Output = Result<String>> + Send + 'static,
-    {
-        use zeroclaw_channels::speech_to_speech::{DEFAULT_BROKER_PERSONA, media::PlaybackMode};
-        use zeroclaw_config::providers::SpeechToSpeechProviderEntry;
-        use zeroclaw_providers::auth::AuthService;
-        ensure!(
-            allow_provider && !self.cancel.is_cancelled(),
-            "explicit GPT subscription voice authorization required"
-        );
-        ensure!(
-            !(config.proxy.enabled && config.proxy.has_any_proxy_url()),
-            "native voice does not support configured proxy"
-        );
-        self.registration.validate_config(config)?;
-        let Some(SpeechToSpeechProviderEntry::GptLive(profile)) =
-            config.providers.speech_to_speech.find(selected)
-        else {
-            anyhow::bail!("explicit GPT subscription profile required");
-        };
-        let name = profile
-            .subscription_profile()
-            .ok_or_else(|| anyhow::Error::msg("eligible named GPT subscription profile required"))?
-            .to_owned();
-        let model = profile
-            .model
-            .clone()
-            .ok_or_else(|| anyhow::Error::msg("GPT subscription model absent"))?;
-        let voice = profile.voice.clone();
-        let auth = AuthService::from_config(config);
-        ensure!(
-            auth.list_profile_ids().await?.iter().any(|id| id == &name),
-            "named GPT authentication profile unavailable"
-        );
-        let route = self.register_voice_route(PlaybackMode::Legacy)?;
-        Ok(super::tgcalls_engine::registered_gpt_voice(
-            route,
-            Handle::current(),
-            move || make_exchange(&name, &model, voice.as_deref(), DEFAULT_BROKER_PERSONA),
-        ))
     }
 
     #[cfg(all(test, feature = "web-onboarding"))]
@@ -1002,49 +1082,59 @@ mod tests {
     #[cfg(feature = "gpt-subscription-rtc")]
     #[tokio::test]
     async fn named_gpt_profile_rejects_missing_or_wrong_profile_and_does_not_open_before_call() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use zeroclaw_config::providers::{GptLiveSpeechProviderConfig, SpeechToSpeechProviderRef};
+        use zeroclaw_config::providers::{
+            GptLiveSubscriptionSpeechProviderConfig, GptLiveSubscriptionVoice,
+            SpeechToSpeechProviderRef,
+        };
         use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut host = open_named_provider_host(dir.path()).await;
         let mut config = named_provider_config(dir.path());
-        let reference = SpeechToSpeechProviderRef::new("gpt_live.personal");
-        config.providers.speech_to_speech.gpt_live.insert(
-            "personal".into(),
-            GptLiveSpeechProviderConfig {
-                auth_profile: Some("openai-codex:fixture".into()),
-                model: Some(GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()),
-                voice: Some("sol".into()),
-            },
+        let reference = SpeechToSpeechProviderRef::new("gpt_live_subscription.personal");
+        config
+            .providers
+            .speech_to_speech
+            .gpt_live_subscription
+            .insert(
+                "personal".into(),
+                GptLiveSubscriptionSpeechProviderConfig {
+                    auth_profile: Some("openai-codex:fixture".into()),
+                    voice: Some(GptLiveSubscriptionVoice::Sol),
+                    ..Default::default()
+                },
+            );
+        assert!(
+            host.register_named_voice_provider(
+                &config,
+                &SpeechToSpeechProviderRef::new("gpt_live.personal"),
+                true,
+                false
+            )
+            .await
+            .is_err()
         );
-        let makers = Arc::new(AtomicUsize::new(0));
-        let make = || {
-            let makers = makers.clone();
-            move |_: &str, _: &str, _: Option<&str>, _: &str| {
-                makers.fetch_add(1, Ordering::SeqCst);
-                Ok(|_: String| async { anyhow::bail!("synthetic exchange refused") })
-            }
-        };
+        assert!(
+            host.register_named_voice_provider(&config, &reference, false, false)
+                .await
+                .is_err()
+        );
         assert!(
             host.register_named_voice_provider(&config, &reference, true, false)
                 .await
                 .is_err()
         );
-        assert!(
-            host.register_named_gpt_subscription(&config, &reference, false, make())
-                .await
-                .is_err()
-        );
-        assert!(
-            host.register_named_gpt_subscription(&config, &reference, true, make())
-                .await
-                .is_err()
-        );
         assert!(!host.registration.has_voice_route());
         let auth = AuthService::from_config(&config);
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let claim = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(
+                &serde_json::json!({"chatgpt_account_id":"synthetic-account","exp":4070908800_u64}),
+            )
+            .unwrap(),
+        );
         let tokens: TokenSet = serde_json::from_value(serde_json::json!({
-            "access_token":"synthetic-fixture", "expires_at":"2099-01-01T00:00:00Z",
+            "access_token":format!("fixture.{claim}.fixture"), "expires_at":"2099-01-01T00:00:00Z",
             "token_type":"Bearer"
         }))
         .unwrap();
@@ -1052,11 +1142,10 @@ mod tests {
             .await
             .unwrap();
         let _factory = host
-            .register_named_gpt_subscription(&config, &reference, true, make())
+            .register_named_voice_provider(&config, &reference, true, false)
             .await
             .unwrap();
         assert!(host.registration.has_voice_route());
-        assert_eq!(makers.load(Ordering::SeqCst), 0);
         assert!(!host.control().identity_available().await);
         let channel = host.channel.clone();
         drop(host);
@@ -1066,21 +1155,25 @@ mod tests {
     #[cfg(feature = "grok-subscription-ws")]
     #[tokio::test]
     async fn named_grok_profile_requires_attested_supported_subscription() {
-        use zeroclaw_config::providers::{GrokLiveSpeechProviderConfig, SpeechToSpeechProviderRef};
+        use zeroclaw_config::providers::{
+            GrokLiveSubscriptionProviderConfig, SpeechToSpeechProviderRef,
+        };
         use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut host = open_named_provider_host(dir.path()).await;
         let mut config = named_provider_config(dir.path());
-        let reference = SpeechToSpeechProviderRef::new("grok_live.personal");
-        config.providers.speech_to_speech.grok_live.insert(
-            "personal".into(),
-            GrokLiveSpeechProviderConfig {
-                auth_profile: Some("xai:fixture".into()),
-                model: Some("grok-voice-3.0".into()),
-                voice: Some("eve".into()),
-            },
-        );
+        let reference = SpeechToSpeechProviderRef::new("grok_live_subscription.personal");
+        config
+            .providers
+            .speech_to_speech
+            .grok_live_subscription
+            .insert(
+                "personal".into(),
+                GrokLiveSubscriptionProviderConfig {
+                    auth_profile: Some("xai:fixture".into()),
+                },
+            );
         assert!(
             host.register_named_voice_provider(&config, &reference, true, false)
                 .await
@@ -1104,10 +1197,10 @@ mod tests {
         config
             .providers
             .speech_to_speech
-            .grok_live
+            .grok_live_subscription
             .get_mut("personal")
             .unwrap()
-            .voice = Some("unsupported".into());
+            .auth_profile = Some("wrong:fixture".into());
         assert!(
             host.register_named_voice_provider(&config, &reference, true, true)
                 .await
@@ -1117,10 +1210,10 @@ mod tests {
         config
             .providers
             .speech_to_speech
-            .grok_live
+            .grok_live_subscription
             .get_mut("personal")
             .unwrap()
-            .voice = Some("eve".into());
+            .auth_profile = Some("xai:fixture".into());
         let _factory = host
             .register_named_voice_provider(&config, &reference, true, true)
             .await

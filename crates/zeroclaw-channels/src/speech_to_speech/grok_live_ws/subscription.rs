@@ -57,7 +57,7 @@ fn grant_payload(bytes: &[u8], now: u64) -> Result<EphemeralGrant> {
     })
 }
 
-fn direct_subscription_available(model: &str) -> bool {
+pub(in crate::speech_to_speech) fn direct_subscription_available(model: &str) -> bool {
     direct_voice_available(model)
         && zeroclaw_config::schema::environment_proxy_for_url(MINT).is_none()
 }
@@ -111,13 +111,15 @@ async fn mint_at(url: &str, credential: HeaderValue, deadline: Instant) -> Resul
     grant_payload(&body, unix_now()?)
 }
 
-async fn connect_subscription_with<S, M, MF, D>(
+async fn connect_subscription_with<S, M, MF, D, A, AF>(
     auth: &AuthService,
     profile: &str,
     consent: &GrokVoiceConsentBinding,
     instructions: &str,
+    generation: u64,
     stop: CancellationToken,
     deadline: Instant,
+    authorize: A,
     mint: M,
     dial: D,
 ) -> Result<GrokSession<S>>
@@ -126,11 +128,13 @@ where
     M: FnOnce(HeaderValue) -> MF,
     MF: std::future::Future<Output = Result<EphemeralGrant>>,
     D: std::future::Future<Output = Result<S>>,
+    A: Fn() -> AF,
+    AF: std::future::Future<Output = anyhow::Result<()>>,
 {
     // Keep exactly the historical subscription transport's model and voice.
     let model = GrokLiveModel::Voice30.as_str();
     let voice = GrokLiveVoice::Eve.as_str();
-    if stop.is_cancelled() || Instant::now() >= deadline {
+    if generation == 0 || stop.is_cancelled() || Instant::now() >= deadline {
         return Err(GrokFault::Closed);
     }
     if !direct_subscription_available(model) {
@@ -141,6 +145,7 @@ where
         biased;
         _ = stop.cancelled() => Err(GrokFault::Closed),
         completed = timeout_at(deadline, async {
+            authorize().await.map_err(|_| GrokFault::Closed)?;
             let credential = bound_bearer(auth, profile, consent).await
                 .map_err(|_| GrokFault::SubscriptionRefused)?
                 .ok_or(GrokFault::SubscriptionRefused)?;
@@ -159,6 +164,7 @@ where
             }
             // Minting may outlive consent, policy or the selected credential.
             // Revalidate before opening a direct connection.
+            authorize().await.map_err(|_| GrokFault::Closed)?;
             if bound_bearer(auth, profile, consent).await
                 .map_err(|_| GrokFault::SubscriptionRefused)?.is_none()
             {
@@ -176,6 +182,7 @@ where
             let io = dial.await?;
             // Dial can also outlive consent or credential rotation.
             // Never remint or upgrade with the invalidated secret.
+            authorize().await.map_err(|_| GrokFault::Closed)?;
             if bound_bearer(auth, profile, consent).await
                 .map_err(|_| GrokFault::SubscriptionRefused)?.is_none()
             {
@@ -184,21 +191,20 @@ where
             if !direct_subscription_available(model) {
                 return Err(GrokFault::ProxyRequired);
             }
-            let remaining = grant.expires_at.checked_sub(unix_now()?)
-                .filter(|seconds| *seconds > 0).ok_or(GrokFault::GrantRejected)?;
             if stop.is_cancelled() || Instant::now() >= deadline {
                 return Err(GrokFault::Closed);
             }
             // Never offer an expired ephemeral secret to the WS upgrade.
+            let remaining = grant.expires_at.checked_sub(unix_now()?).filter(|seconds| *seconds > 0).ok_or(GrokFault::GrantRejected)?;
             let upgrade_deadline = deadline.min(Instant::now() + Duration::from_secs(remaining));
             GrokSession::handshake(
-                io, grant.credential, model, voice, 1, instructions, stop.clone(), upgrade_deadline,
+                io, grant.credential, model, voice, generation, instructions, stop.clone(), upgrade_deadline,
             ).await
         }) => completed.map_err(|_| GrokFault::Timeout)?,
     }
 }
 
-pub(in crate::speech_to_speech) async fn run_named_subscription(
+pub(in crate::speech_to_speech) async fn run_named_subscription<A, AF>(
     broker: &super::super::SpeechToSpeechChannel,
     media: super::super::media::AdmittedCallMedia,
     config: &Config,
@@ -206,8 +212,14 @@ pub(in crate::speech_to_speech) async fn run_named_subscription(
     auth: &AuthService,
     consent: &GrokVoiceConsentBinding,
     persona: &str,
+    generation: u64,
     deadline: std::time::Instant,
-) -> anyhow::Result<()> {
+    authorize: A,
+) -> anyhow::Result<()>
+where
+    A: Fn() -> AF,
+    AF: std::future::Future<Output = anyhow::Result<()>>,
+{
     let Some(SpeechToSpeechProviderEntry::GrokLiveSubscription(profile)) =
         config.providers.speech_to_speech.find(selected)
     else {
@@ -228,7 +240,7 @@ pub(in crate::speech_to_speech) async fn run_named_subscription(
             && direct_subscription_available(GrokLiveModel::Voice30.as_str()),
         "Grok subscription does not support the required proxy"
     );
-    validate_admitted_media(&media, 1, deadline)?;
+    validate_admitted_media(&media, generation, deadline)?;
     broker
         .run_registered_observed_provider(media, move |stop, observer| async move {
             let session = connect_subscription_with(
@@ -236,8 +248,10 @@ pub(in crate::speech_to_speech) async fn run_named_subscription(
                 auth_profile,
                 consent,
                 persona,
+                generation,
                 stop,
                 deadline.into(),
+                authorize,
                 |credential| mint_at(MINT, credential, deadline.into()),
                 dial_tls(),
             )
@@ -392,8 +406,10 @@ mod tests {
             "xai:voice",
             &binding,
             "fixture",
+            1,
             stop.clone(),
             deadline,
+            || async { Ok(()) },
             |credential| async move {
                 assert_eq!(credential, "Bearer fixture-first");
                 grant_payload(
@@ -430,8 +446,10 @@ mod tests {
             "xai:missing",
             &binding,
             "fixture",
+            1,
             CancellationToken::new(),
             Instant::now() + Duration::from_secs(3),
+            || async { Ok(()) },
             |_| async { panic!("unbound profile reached mint") },
             async { panic!("unbound profile reached dial") },
         )
@@ -455,8 +473,10 @@ mod tests {
             "xai:voice",
             &binding,
             "fixture",
+            1,
             CancellationToken::new(),
             Instant::now() + Duration::from_secs(3),
+            || async { Ok(()) },
             |credential| {
                 let auth = &auth;
                 async move {
@@ -502,8 +522,10 @@ mod tests {
             "xai:voice",
             &binding,
             "fixture",
+            1,
             CancellationToken::new(),
             Instant::now() + Duration::from_secs(3),
+            || async { Ok(()) },
             |credential| async move {
                 assert_eq!(credential, "Bearer fixture-first");
                 Ok(EphemeralGrant {

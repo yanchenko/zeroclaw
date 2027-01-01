@@ -98,6 +98,8 @@ impl EnrollmentScope {
 #[serde(rename_all = "snake_case")]
 pub(super) enum VoiceCredentialKind {
     GeminiApiKey,
+    GptApiKey,
+    GrokApiKey,
     GrokOAuth,
 }
 
@@ -107,7 +109,7 @@ pub(super) struct VoiceGrant {
     #[serde(default)]
     pub provider: Option<SpeechToSpeechProviderRef>,
     pub profile: String,
-    /// Absent only for the existing typed GPT marker, preserving its bytes.
+    /// Absent only for an explicit typed GPT subscription grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_kind: Option<VoiceCredentialKind>,
     pub config_digest: [u8; 32],
@@ -559,11 +561,15 @@ impl Vault {
             })
         };
         match (family, grant.credential_kind) {
-            ("gpt_live", None) => qualified("openai-codex:"),
+            ("gpt_live_subscription", None) => qualified("openai-codex:"),
             ("gemini_live", Some(VoiceCredentialKind::GeminiApiKey)) => {
                 grant.profile == provider.as_str()
             }
-            ("grok_live", Some(VoiceCredentialKind::GrokOAuth)) => qualified("xai:"),
+            ("gpt_live", Some(VoiceCredentialKind::GptApiKey))
+            | ("grok_live", Some(VoiceCredentialKind::GrokApiKey)) => {
+                grant.profile == provider.as_str()
+            }
+            ("grok_live_subscription", Some(VoiceCredentialKind::GrokOAuth)) => qualified("xai:"),
             _ => false,
         }
     }
@@ -764,7 +770,7 @@ mod tests {
         let root = temp.path().canonicalize().unwrap();
         let library = root.join("not-loaded-native-fixture");
         fs::write(&library, b"fixture v1").unwrap();
-        let provider = SpeechToSpeechProviderRef::new("gpt_live.personal");
+        let provider = SpeechToSpeechProviderRef::new("gpt_live_subscription.personal");
         let scope = EnrollmentScope {
             alias: "private".into(),
             agent: "owner".into(),
@@ -789,11 +795,11 @@ mod tests {
         );
         cfg.providers
             .speech_to_speech
-            .gpt_live
+            .gpt_live_subscription
             .insert("personal".into(), Default::default());
         cfg.providers
             .speech_to_speech
-            .gpt_live
+            .gpt_live_subscription
             .insert("other".into(), Default::default());
         cfg.channels.telegram_account.insert(
             "private".into(),
@@ -862,7 +868,9 @@ mod tests {
             .telegram_account
             .get_mut("private")
             .unwrap()
-            .voice_provider = Some(SpeechToSpeechProviderRef::new("gpt_live.other"));
+            .voice_provider = Some(SpeechToSpeechProviderRef::new(
+            "gpt_live_subscription.other",
+        ));
         assert!(scope.validate_config(&cfg).is_err());
         cfg.channels
             .telegram_account
@@ -898,7 +906,9 @@ mod tests {
                 native_library: root.join("unloaded-library"),
                 native_digest: [0; 32],
                 state_directory: root.clone(),
-                voice_provider: Some(SpeechToSpeechProviderRef::new("gpt_live.personal")),
+                voice_provider: Some(SpeechToSpeechProviderRef::new(
+                    "gpt_live_subscription.personal",
+                )),
             },
             backend: VAULT_FORMAT.into(),
             api_hash: "fixture-secret".into(),
@@ -1006,7 +1016,9 @@ mod tests {
         };
         assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
         let mut wrong_grant = grant();
-        wrong_grant.provider = Some(SpeechToSpeechProviderRef::new("gpt_live.other"));
+        wrong_grant.provider = Some(SpeechToSpeechProviderRef::new(
+            "gpt_live_subscription.other",
+        ));
         assert!(vault.remember_voice(&mut record, wrong_grant).is_err());
         assert!(vault.remembered(&vault.read().unwrap()));
         vault.remember_voice(&mut record, grant()).unwrap();
@@ -1082,7 +1094,9 @@ mod tests {
             [7; 32],
             [9; 32]
         ));
-        let wrong = zeroclaw_config::providers::SpeechToSpeechProviderRef::new("gpt_live.other");
+        let wrong = zeroclaw_config::providers::SpeechToSpeechProviderRef::new(
+            "gpt_live_subscription.other",
+        );
         assert!(!vault.remembered_voice_matching(
             &read,
             &wrong,
