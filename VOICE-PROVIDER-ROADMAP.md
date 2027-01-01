@@ -2,6 +2,23 @@
 
 **Snapshot: 2027-01-01 UTC.** [Fork](https://github.com/yanchenko/zeroclaw) · [Telegram feature parity](./TELEGRAM-FEATURE-PARITY.md). This is a living contribution map, not a release announcement or authorization to merge. The table records source and the exact-head combined status observed during review; a green fork Fast run is scoped, not Full, and neither is live validation.
 
+## Agreed consolidation and submission order (2027-01-01)
+
+Provider-first restructuring is approved for the fork; upstream submission is not yet authorized. Existing PRs and branches are retained until their reviewed replacements and all dependent changes are verified. The goal is about eight independent provider PRs (nine if the shared broker warrants its own review), not to submit the current mixed fork stack unchanged.
+
+| Order | Replacement scope | Existing source slices | Status |
+|---|---|---|---|
+| 1 | Gemini attachment/lifecycle fix | #23 | Existing independent PR; retain |
+| 2 | Exact session routing fix | #26 | Existing independent PR; retain |
+| 3 | Owned Gemini connection + host PCM media | #22 + #27, after #23/#26 source | In progress; exact current fork base checked, independent precode review passed |
+| 4 | Named Gemini in **Speech-to-Speech Providers**, wired to an actual host PCM consumer | #41 + genuinely shared provider config/factory pieces | Planned; no inert config-only choices or claimed standalone microphone delivery |
+| 5 | GPT Live official API-key backend and first real consumer of the shared broker | #36–#38 + provider-only part of #88 | Planned; common wire/media helpers once |
+| 6 | Grok official API-key backend | #40, shared transport pieces of #42, provider-only part of #87 | Planned; reuse broker, explicit official credentials |
+| 7 | GPT Live subscription auth/connection | Subscription-specific parts of #38/#70/#78 | Planned; separate from billed API mode |
+| 8 | Grok subscription auth/connection | Subscription-specific parts of #42/#78 | Planned; separate from billed API mode |
+
+Telegram Account follows the independent provider stack, not vice versa. Keep one named provider selector in Telegram, with its existing channel-specific call permission and runtime binding; standalone text does not require voice activation. #87/#88 currently mix provider and Telegram work, so extract reviewed source rather than merely retargeting them. Retire superseded PRs only when their complete source intent, original evidence links, and active dependencies are preserved. Keep API-key and subscription paths distinct; never silently fall back to billed credentials.
+
 ## Decision: upstream the provider work first; Telegram Account is a separate feature
 
 The existing upstream Gemini Live broker is the contract to extend: [accepted RFC #8780](https://github.com/zeroclaw-labs/zeroclaw/issues/8780) and its [implementation tracker #10406](https://github.com/zeroclaw-labs/zeroclaw/issues/10406). It intentionally gives the realtime model only `consult_agent` and `end_session`; the normal agent owns tools, approvals, identity, history and routing. The accepted RFC is **Gemini-specific**. Generic multibackend abstraction and OpenAI Realtime were explicitly deferred, not already approved. A real second backend justifies a follow-up proposal, not an assumption of maintainer acceptance. Do not conflate this with host-owned [VoiceHost #7943](https://github.com/zeroclaw-labs/zeroclaw/issues/7943), browser/satellite [#7944](https://github.com/zeroclaw-labs/zeroclaw/issues/7944), or Telegram Bot voice notes. A search for matching upstream GPT Live/Grok Voice/Realtime issues did not establish another accepted implementation decision.
