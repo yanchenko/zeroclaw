@@ -1,7 +1,8 @@
 //! Shared dispatcher tests with real listener, SQLite and epoch-bound synthetic native transport.
 use super::*;
 use crate::telegram_account::{
-    AccountDraftAction, AccountEnrollment, DeferredMediaDescriptor, NativeIdentityEpoch,
+    AccountDraftAction, AccountEnrollment, AccountGroupAnchor, AccountGroupKind,
+    AccountGroupTarget, AccountGroupTopic, ChatId, DeferredMediaDescriptor, NativeIdentityEpoch,
     OutboundMedia, SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 use std::sync::Mutex as StdMutex;
@@ -114,8 +115,10 @@ impl AccountFixture {
                 };
                 if let Ok(mut command) = channel.claim_outbound_for(epoch, offer).await {
                     assert!(
-                        command.chat_id() == 42
-                            || (configured_trusted_users && command.is_trusted_private_text())
+                        command.chat_id().get() == 42
+                            || (configured_trusted_users
+                                && (command.is_trusted_private_text()
+                                    || command.is_trusted_group_text()))
                     );
                     if command.draft_action() == Some(AccountDraftAction::Create)
                         && reject_create.swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -130,7 +133,14 @@ impl AccountFixture {
                         continue;
                     }
                     if channel.validate_native_claim(epoch, &command).await.is_ok() {
-                        command.begin_native_handoff().unwrap();
+                        if let Some(anchor) = command.group_anchor() {
+                            assert!(command.begin_native_handoff().is_err());
+                            command
+                                .begin_native_group_handoff(anchor, Instant::now())
+                                .unwrap();
+                        } else {
+                            command.begin_native_handoff().unwrap();
+                        }
                         assert!(
                             channel
                                 .validate_native_claim(epoch, &command)
@@ -218,7 +228,7 @@ impl AccountFixture {
             .submit_selective_text(
                 receipt,
                 TextUpdate {
-                    chat_id: peer,
+                    chat_id: ChatId::from_private(peer).unwrap(),
                     sender_id: peer,
                     message_id: key,
                     sent_at_secs: now,
@@ -235,6 +245,60 @@ impl AccountFixture {
         .await?
         .unwrap())
     }
+    async fn group_candidate(
+        &self,
+        chat: i64,
+        topic: i32,
+        sender: u64,
+        message_id: u64,
+        body: &str,
+    ) -> anyhow::Result<ChannelMessage> {
+        // Real receipt actor and configuration; native membership evidence
+        // is supplied by this transport fixture, not claimed as a live probe.
+        let anchor = AccountGroupAnchor {
+            target: AccountGroupTarget::new(
+                ChatId::new(chat).unwrap(),
+                Some(AccountGroupTopic::Forum(topic)),
+            )
+            .unwrap(),
+            sender_id: sender,
+            message_id,
+            sent_at_secs: wall(),
+        };
+        let channel = self.channel.clone();
+        let epoch = self.epoch;
+        let receipt = std::thread::spawn(move || {
+            let window = channel.begin_selective_receive_for(epoch)?;
+            let ticket = channel.begin_native_group_verification(window, anchor)?;
+            channel.finish_native_group_verification(
+                ticket,
+                AccountGroupKind::Super(123),
+                Instant::now(),
+            )
+        })
+        .join()
+        .unwrap()?;
+        self.channel
+            .submit_selective_text(
+                receipt,
+                TextUpdate {
+                    chat_id: anchor.target.chat_id(),
+                    sender_id: sender,
+                    message_id,
+                    sent_at_secs: anchor.sent_at_secs,
+                    ordinary_private_human: false,
+                    safe_unforwarded_non_ephemeral: true,
+                    body: body.into(),
+                },
+            )
+            .await?;
+        Ok(
+            tokio::time::timeout(Duration::from_secs(2), self.incoming.lock().await.recv())
+                .await?
+                .unwrap(),
+        )
+    }
+
     async fn photo_candidate(
         &self,
         key: u64,
@@ -1626,7 +1690,7 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
                     .capture_selective_receive(window, key, date)
                     .unwrap();
                 let update = TextUpdate {
-                    chat_id: 42,
+                    chat_id: ChatId::new(42).unwrap(),
                     sender_id: 42,
                     message_id: key,
                     sent_at_secs: date,
@@ -1649,7 +1713,7 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
         );
 
         let (receipt, update) = capture(8, "typed clarification");
-        let mut result = ingress.offer(receipt, update).unwrap();
+        let mut result = ingress.offer(Box::new(receipt), update).unwrap();
         assert!(matches!(
             result.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
@@ -1680,10 +1744,14 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
         // These queued attempts are abandoned before the provider opens.
         for id in 20..27 {
             let (receipt, update) = capture(id, "abandoned before opening");
-            drop(ingress.offer(receipt, update).unwrap());
+            drop(ingress.offer(Box::new(receipt), update).unwrap());
         }
         let (receipt, update) = capture(27, "full inbox");
-        let full = ingress.offer(receipt, update).unwrap().await.unwrap();
+        let full = ingress
+            .offer(Box::new(receipt), update)
+            .unwrap()
+            .await
+            .unwrap();
         assert_eq!(full.outcome(), LiveTextOutcome::Rejected);
         let full_notice = full.into_notice().unwrap();
         // The queued text is not a provider write; only the same registered
@@ -1758,7 +1826,7 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
 
         // The same TDLib message ID cannot be claimed again or sent via ordinary chat.
         let (receipt, update) = capture(8, "duplicate");
-        let result = ingress.offer(receipt, update).unwrap();
+        let result = ingress.offer(Box::new(receipt), update).unwrap();
         let duplicate = tokio::time::timeout(std::time::Duration::from_secs(2), result)
             .await
             .unwrap()
@@ -1774,7 +1842,11 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
 
         let (receipt, update) = capture(9, "revoked before use");
         f.channel.revoke_native_voice_consent().await.unwrap();
-        let revoked = ingress.offer(receipt, update).unwrap().await.unwrap();
+        let revoked = ingress
+            .offer(Box::new(receipt), update)
+            .unwrap()
+            .await
+            .unwrap();
         assert_eq!(revoked.outcome(), LiveTextOutcome::Rejected);
         assert!(
             f.channel
@@ -3561,4 +3633,145 @@ fn private_photo_trim_redaction_does_not_depend_on_exact_composed_suffix() {
             .iter()
             .all(|row| !row.content.contains("privatebytes"))
     );
+}
+
+#[test]
+fn telegram_account_group_envelope_requires_address_and_exact_topic_history() {
+    use zeroclaw_api::channel::ChannelConversationScope;
+    let mut message =
+        ChannelMessage::new("receipt", "43", "-100123:42", "please answer", KIND, 100);
+    message.channel_alias = Some(ALIAS.into());
+    message.platform_sender_id = Some("43".into());
+    message.conversation_scope = ChannelConversationScope::ReplyTarget;
+    message.thread_ts = Some("42".into());
+    message.explicitly_addressed = true;
+    assert!(telegram_account_plain_message(&message));
+    let original = TelegramAccountEnvelope::capture(&message);
+    let history = conversation_history_key(&message);
+
+    let mut other_sender = message.clone();
+    other_sender.sender = "44".into();
+    other_sender.platform_sender_id = Some("44".into());
+    assert!(telegram_account_plain_message(&other_sender));
+    assert_eq!(conversation_history_key(&other_sender), history);
+    assert!(TelegramAccountEnvelope::capture(&other_sender) != original);
+
+    let mut other_topic = message.clone();
+    other_topic.reply_target = "-100123:43".into();
+    other_topic.thread_ts = Some("43".into());
+    assert!(telegram_account_plain_message(&other_topic));
+    assert_ne!(conversation_history_key(&other_topic), history);
+    assert!(TelegramAccountEnvelope::capture(&other_topic) != original);
+
+    let mut mutated = message.clone();
+    mutated.thread_ts = Some("43".into());
+    assert!(!telegram_account_plain_message(&mutated));
+    assert!(TelegramAccountEnvelope::capture(&mutated) != original);
+    mutated = message.clone();
+    mutated.explicitly_addressed = false;
+    assert!(!telegram_account_plain_message(&mutated));
+    assert!(TelegramAccountEnvelope::capture(&mutated) != original);
+
+    let mut owner = message;
+    owner.sender = "42".into();
+    owner.platform_sender_id = Some("42".into());
+    owner.reply_target = "42".into();
+    owner.thread_ts = None;
+    owner.conversation_scope = ChannelConversationScope::Sender;
+    owner.explicitly_addressed = false;
+    assert!(telegram_account_plain_message(&owner));
+    assert_ne!(conversation_history_key(&owner), history);
+}
+
+#[tokio::test]
+async fn telegram_account_group_dispatch_uses_exact_scope_and_one_final_reply() {
+    use zeroclaw_config::schema::{AliasedAgentConfig, Config, StreamMode, TelegramAccountConfig};
+    let dir = crate::telegram_account::private_test_dir();
+    let mut config = Config::default();
+    config.agents.insert(
+        "test-agent".into(),
+        AliasedAgentConfig {
+            channels: vec!["telegram_account.private".into()],
+            ..Default::default()
+        },
+    );
+    config.channels.telegram_account.insert(
+        ALIAS.into(),
+        TelegramAccountConfig {
+            enabled: true,
+            account_generation: 1,
+            self_id: 11,
+            api_id: 1,
+            native_library: dir.path().join("native-fixture").display().to_string(),
+            state_directory: dir.path().display().to_string(),
+            web_vault: Some(zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT.into()),
+            trusted_groups: vec!["-100123:42".into(), "-100456:42".into()],
+            ..Default::default()
+        },
+    );
+    bind_verified_telegram_account_peer(&mut config, ALIAS, 42).unwrap();
+    let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+    let f = Arc::new(
+        AccountFixture::open_with_live_config(
+            &dir.path().join("receipts.sqlite"),
+            StreamMode::Off,
+            Some(live.handle()),
+        )
+        .await,
+    );
+    let mut ctx = test_runtime_ctx_with_observer(
+        f.channel.clone(),
+        Arc::new(DummyModelProvider),
+        config.clone(),
+        config.agents["test-agent"].clone(),
+        "test-provider",
+        None,
+        Arc::new(RecordingObserver::default()),
+    );
+    Arc::get_mut(&mut ctx).unwrap().live_config = live.handle();
+    let ctx = bind_context(&f, ctx).await;
+
+    assert!(
+        f.group_candidate(-100123, 43, 43, 7, "wrong topic")
+            .await
+            .is_err()
+    );
+    assert!(
+        f.group_candidate(-100999, 42, 43, 7, "wrong group")
+            .await
+            .is_err()
+    );
+    let first = f
+        .group_candidate(-100123, 42, 43, 7, "first")
+        .await
+        .unwrap();
+    assert_eq!(first.reply_target, "-100123:42");
+    let history = conversation_history_key(&first);
+    dispatch(ctx.clone(), vec![first.clone()]).await;
+    assert_eq!(f.sent_count(), 1);
+    let duplicate = f
+        .group_candidate(-100123, 42, 44, 7, "duplicate")
+        .await
+        .unwrap();
+    dispatch(ctx.clone(), vec![duplicate]).await;
+    assert_eq!(f.sent_count(), 1);
+    let different_sender = f
+        .group_candidate(-100123, 42, 44, 8, "next sender")
+        .await
+        .unwrap();
+    assert_eq!(conversation_history_key(&different_sender), history);
+    dispatch(ctx.clone(), vec![different_sender]).await;
+    assert_eq!(f.sent_count(), 2);
+    let different_group = f
+        .group_candidate(-100456, 42, 43, 7, "same ID other group")
+        .await
+        .unwrap();
+    assert_ne!(conversation_history_key(&different_group), history);
+    dispatch(ctx.clone(), vec![different_group]).await;
+    assert_eq!(f.sent_count(), 3);
+    let owner = f.candidate(7, "owner same ID").await.unwrap();
+    assert_ne!(conversation_history_key(&owner), history);
+    dispatch(ctx, vec![owner]).await;
+    assert_eq!(f.sent_count(), 4);
+    f.close().await.unwrap();
 }

@@ -7,6 +7,7 @@ use crate::speech_to_speech::voice_transcript::{
     AutoSummaryClaim, AutoSummaryGrant, AutoSummaryRoute, TranscriptPermit, TranscriptSlot,
     VoiceSummaryClaim, VoiceTranscriptCaptureStatus, VoiceTranscriptStatus,
 };
+pub use crate::telegram_owner_gate::ChatId;
 #[cfg(feature = "channel-speech-to-speech")]
 use crate::telegram_owner_gate::valid_id;
 use crate::telegram_owner_gate::{
@@ -395,6 +396,92 @@ pub struct IdentityTicket(u128);
 /// Opaque exact verified account identity epoch, independent of local consent revisions.
 #[derive(Clone, Copy)]
 pub struct NativeIdentityEpoch(Authority);
+/// Exact native group object identity, learned from GetChat, never computed
+/// from a signed chat ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccountGroupKind {
+    Basic(u64),
+    Super(u64),
+}
+
+/// Exact native topic kind (a forum ID is not a non-forum thread ID).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccountGroupTopic {
+    Forum(i32),
+    Thread(i64),
+}
+impl AccountGroupTopic {
+    pub fn id(self) -> i64 {
+        match self {
+            Self::Forum(id) => i64::from(id),
+            Self::Thread(id) => id,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AccountGroupTarget {
+    chat_id: ChatId,
+    topic: Option<AccountGroupTopic>,
+}
+impl AccountGroupTarget {
+    pub fn new(chat_id: ChatId, topic: Option<AccountGroupTopic>) -> Option<Self> {
+        (chat_id.get() < 0
+            && topic.is_none_or(|topic| topic.id() > 0 && ChatId::new(topic.id()).is_some()))
+        .then_some(Self { chat_id, topic })
+    }
+    pub fn chat_id(self) -> ChatId {
+        self.chat_id
+    }
+    pub fn topic(self) -> Option<AccountGroupTopic> {
+        self.topic
+    }
+    fn reply_target(self) -> String {
+        self.topic.map_or_else(
+            || self.chat_id.get().to_string(),
+            |topic| format!("{}:{}", self.chat_id.get(), topic.id()),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AccountGroupAnchor {
+    pub target: AccountGroupTarget,
+    pub sender_id: u64,
+    pub message_id: u64,
+    pub sent_at_secs: u64,
+}
+
+/// A single candidate from a pre-poll window. The native owner must obtain
+/// correlated group, member, sender and address evidence before consuming it.
+pub struct NativeTrustedGroupTicket {
+    window: SelectiveReceiveWindow,
+    anchor: AccountGroupAnchor,
+    live: zeroclaw_config::live::LiveConfigHandle,
+    revision: zeroclaw_config::live::ConfigRevision,
+}
+impl NativeTrustedGroupTicket {
+    pub fn anchor(&self) -> AccountGroupAnchor {
+        self.anchor
+    }
+    pub fn current(&self) -> bool {
+        self.live.revision() == self.revision
+            && Instant::now() < self.window.deadline
+            && self
+                .window
+                .grant_stop
+                .as_ref()
+                .is_some_and(|stop| !stop.is_cancelled())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VerifiedGroupText {
+    anchor: AccountGroupAnchor,
+    kind: AccountGroupKind,
+    verified_at: Instant,
+}
+
 /// One configured private user, bound to this native identity and live revision.
 /// The native receive owner must consume correlated GetUser/CreatePrivateChat
 /// responses before returning this one-use verification ticket.
@@ -423,6 +510,7 @@ pub(crate) struct TrustedPeerProof {
     live: zeroclaw_config::live::LiveConfigHandle,
     revision: zeroclaw_config::live::ConfigRevision,
     verified_secs: u64,
+    group: Option<VerifiedGroupText>,
     stop: CancellationToken,
 }
 
@@ -435,12 +523,29 @@ impl TrustedPeerProof {
         self.user_id
     }
 
+    pub(crate) fn group_anchor(&self) -> Option<AccountGroupAnchor> {
+        self.group.map(|group| group.anchor)
+    }
+
     pub(crate) fn permits(&self, captured: Authority, meta: &MessageMeta) -> bool {
         self.current()
             && self.identity.0.same_identity_epoch(captured)
-            && meta.chat_id == self.user_id
             && meta.sender_id == self.user_id
-            && meta.sent_at_secs > self.verified_secs
+            && match self.group {
+                Some(group) => {
+                    let anchor = group.anchor;
+                    !meta.ordinary_private_human
+                        && anchor.target.chat_id() == meta.chat_id
+                        && anchor.message_id == meta.message_id
+                        && anchor.sent_at_secs == meta.sent_at_secs
+                        && group.verified_at.elapsed() < COMMAND_TIMEOUT
+                }
+                None => {
+                    meta.ordinary_private_human
+                        && Some(meta.chat_id) == ChatId::from_private(self.user_id)
+                        && meta.sent_at_secs > self.verified_secs
+                }
+            }
     }
 }
 
@@ -555,6 +660,7 @@ pub struct SelectiveReceiveWindow {
     authority: Authority,
     trusted_peers: Option<Arc<HashMap<u64, TrustedPeerProof>>>,
     trusted_peer: Option<TrustedPeerProof>,
+    group_scope_revision: Option<zeroclaw_config::live::ConfigRevision>,
     grant_stop: Option<CancellationToken>,
     enrollment: AccountEnrollment,
     grant_secs: u64,
@@ -588,6 +694,24 @@ impl SelectiveReceiveWindow {
             .cloned();
         ensure!(self.trusted_peer.is_some(), "account private peer denied");
         Ok(self)
+    }
+
+    fn selected_group(&self) -> Option<AccountGroupAnchor> {
+        self.trusted_peer
+            .as_ref()
+            .and_then(TrustedPeerProof::group_anchor)
+    }
+
+    fn selected_peer(&self) -> Result<(ChatId, u64)> {
+        if let Some(group) = self.selected_group() {
+            return Ok((group.target.chat_id(), group.sender_id));
+        }
+        let (chat_id, sender_id) = self.private_peer();
+        Ok((
+            ChatId::from_private(chat_id)
+                .ok_or_else(|| anyhow::Error::msg("invalid private chat ID"))?,
+            sender_id,
+        ))
     }
 
     pub fn private_peer(&self) -> (u64, u64) {
@@ -645,6 +769,7 @@ impl NativeLiveReceivePermit {
             authority: self.authority,
             trusted_peers: None,
             trusted_peer: None,
+            group_scope_revision: None,
             grant_stop: None,
             enrollment: self.enrollment,
             grant_secs: self.grant_secs,
@@ -704,7 +829,7 @@ impl SelectiveTextReceipt {
     pub(crate) fn matches_update(&self, update: &TextUpdate) -> bool {
         update.message_id == self.message_id
             && update.sent_at_secs == self.sent_at_secs
-            && update.chat_id == self.window.enrollment.owner_chat_id
+            && Some(update.chat_id) == ChatId::from_private(self.window.enrollment.owner_chat_id)
             && update.sender_id == self.window.enrollment.owner_id
             && update.ordinary_private_human
             && update.safe_unforwarded_non_ephemeral
@@ -740,7 +865,7 @@ impl SelectiveTextReceipt {
 /// Trusted transport metadata projection, not an arbitrary JSON/RPC surface.
 /// Native code must reject unsupported raw forms before constructing this.
 pub struct TextUpdate {
-    pub chat_id: u64,
+    pub chat_id: ChatId,
     pub sender_id: u64,
     pub message_id: u64,
     pub sent_at_secs: u64,
@@ -882,7 +1007,7 @@ pub struct OutboundText {
 /// Native transport may access payload only after exact actor claim; previous
 /// claimed I/O may race revocation and is not retractable.
 pub struct ClaimedOutboundText {
-    chat_id: u64,
+    chat_id: ChatId,
     trusted_peer: Option<TrustedPeerProof>,
     text: String,
     purpose: OutboundPurpose,
@@ -900,13 +1025,42 @@ pub struct ClaimedOutboundText {
     completion: oneshot::Sender<SubmissionOutcome>,
 }
 impl ClaimedOutboundText {
-    pub fn chat_id(&self) -> u64 {
+    pub fn chat_id(&self) -> ChatId {
         self.chat_id
+    }
+
+    pub fn group_anchor(&self) -> Option<AccountGroupAnchor> {
+        self.trusted_peer
+            .as_ref()
+            .and_then(TrustedPeerProof::group_anchor)
+    }
+    pub fn group_kind(&self) -> Option<AccountGroupKind> {
+        self.trusted_peer
+            .as_ref()
+            .and_then(|peer| peer.group.map(|group| group.kind))
+    }
+
+    fn reply_target(&self) -> String {
+        self.group_anchor().map_or_else(
+            || self.chat_id.get().to_string(),
+            |anchor| anchor.target.reply_target(),
+        )
+    }
+
+    pub fn is_trusted_group_text(&self) -> bool {
+        self.group_anchor().is_some()
+            && self
+                .trusted_peer
+                .as_ref()
+                .is_some_and(TrustedPeerProof::current)
+            && matches!(&self.purpose, OutboundPurpose::AgentFinal(_))
+            && self.media_kind.is_none()
     }
 
     pub fn is_trusted_private_text(&self) -> bool {
         self.trusted_peer.as_ref().is_some_and(|peer| {
-            peer.user_id() == self.chat_id
+            peer.group_anchor().is_none()
+                && Some(self.chat_id) == ChatId::from_private(peer.user_id())
                 && peer.current()
                 && matches!(&self.purpose, OutboundPurpose::AgentFinal(_))
                 && self.media_kind.is_none()
@@ -918,6 +1072,9 @@ impl ClaimedOutboundText {
     /// A fixed local outcome replies to its exact original native message;
     /// ordinary agent final replies retain their existing behavior.
     pub fn notice_reply_to(&self) -> Option<u64> {
+        if let Some(anchor) = self.group_anchor() {
+            return Some(anchor.message_id);
+        }
         match &self.purpose {
             OutboundPurpose::AgentFinal(_) | OutboundPurpose::AgentDraft { .. } => None,
             #[cfg(feature = "channel-speech-to-speech")]
@@ -991,6 +1148,29 @@ impl ClaimedOutboundText {
     /// Sole native owner calls this immediately before submitting the already
     /// authorized request. This is not a claim of remote delivery.
     pub fn begin_native_handoff(&self) -> Result<()> {
+        ensure!(
+            self.group_anchor().is_none(),
+            "group membership proof required"
+        );
+        self.begin_native_handoff_with(|| {})
+    }
+
+    /// Called only after the native owner has correlated fresh membership
+    /// replies for the exact original anchor. TDLib does not provide an
+    /// atomic membership-conditioned SendMessage.
+    pub fn begin_native_group_handoff(
+        &self,
+        anchor: AccountGroupAnchor,
+        membership_verified_at: Instant,
+    ) -> Result<()> {
+        ensure!(
+            self.group_anchor() == Some(anchor)
+                && self.is_trusted_group_text()
+                && Instant::now()
+                    .checked_duration_since(membership_verified_at)
+                    .is_some_and(|age| age < COMMAND_TIMEOUT),
+            "group send membership proof denied"
+        );
         self.begin_native_handoff_with(|| {})
     }
 
@@ -1019,7 +1199,7 @@ pub struct LiveInputNotice {
 
 #[cfg(feature = "channel-speech-to-speech")]
 pub(crate) enum LiveNoticeSource {
-    Unclaimed(SelectiveTextReceipt),
+    Unclaimed(Box<SelectiveTextReceipt>),
     Claimed(LiveNoticeTicket),
 }
 
@@ -1055,7 +1235,7 @@ impl LiveInputNotice {
     /// genuine current-at-capture live receipt, never arbitrary text.
     pub fn unsupported(receipt: SelectiveTextReceipt) -> Self {
         Self {
-            source: LiveNoticeSource::Unclaimed(receipt),
+            source: LiveNoticeSource::Unclaimed(Box::new(receipt)),
             kind: LiveNoticeKind::Unsupported,
         }
     }
@@ -1064,13 +1244,13 @@ impl LiveInputNotice {
     /// projected, and no ordinary-agent fallback is authorized.
     pub fn unsupported_media(receipt: SelectiveTextReceipt) -> Self {
         Self {
-            source: LiveNoticeSource::Unclaimed(receipt),
+            source: LiveNoticeSource::Unclaimed(Box::new(receipt)),
             kind: LiveNoticeKind::UnsupportedMedia,
         }
     }
 
     /// Exact captured input that could not be offered to its original call.
-    pub fn not_offered(receipt: SelectiveTextReceipt) -> Self {
+    pub fn not_offered(receipt: Box<SelectiveTextReceipt>) -> Self {
         Self {
             source: LiveNoticeSource::Unclaimed(receipt),
             kind: LiveNoticeKind::NotOffered,
@@ -1099,7 +1279,7 @@ pub(crate) struct ClaimedLiveUserText {
 #[cfg(feature = "channel-speech-to-speech")]
 pub(crate) enum LiveUserTextClaim {
     Claimed(ClaimedLiveUserText),
-    Unoffered(SelectiveTextReceipt),
+    Unoffered(Box<SelectiveTextReceipt>),
     Denied,
 }
 
@@ -1502,13 +1682,13 @@ impl State {
             sent_at_secs > window.grant_secs,
             "account pregrant message denied"
         );
-        let (chat_id, sender_id) = window.private_peer();
+        let (chat_id, sender_id) = window.selected_peer()?;
         let meta = MessageMeta {
             chat_id,
             sender_id,
             message_id,
             sent_at_secs,
-            ordinary_private_human: true,
+            ordinary_private_human: window.selected_group().is_none(),
             safe_unforwarded_non_ephemeral: true,
         };
         match &window.trusted_peer {
@@ -2702,12 +2882,197 @@ impl TelegramAccountChannel {
                         live: ticket.live,
                         revision: ticket.revision,
                         verified_secs,
+                        group: None,
                         stop: CancellationToken::new(),
                     },
                 );
                 Ok(())
             })
             .await
+    }
+
+    /// Snapshot the exact addressed group candidate before native metadata
+    /// reads. Extend its deadline only from the original receive timestamp.
+    pub fn begin_native_group_verification(
+        &self,
+        mut window: SelectiveReceiveWindow,
+        anchor: AccountGroupAnchor,
+    ) -> Result<NativeTrustedGroupTicket> {
+        ensure!(
+            window.live_call.is_none() && window.trusted_peer.is_none(),
+            "group window denied"
+        );
+        let source = self
+            .voice_tts
+            .as_ref()
+            .ok_or_else(|| anyhow::Error::msg("group configuration absent"))?;
+        let live = source.live.clone();
+        let revision = {
+            let config = live.read();
+            let profile = config.telegram_account_web_profile(&self.alias, &source.owner)?;
+            ensure!(
+                profile.enabled
+                    && profile.account_generation == source.enrollment.account_generation
+                    && profile.self_id == source.enrollment.self_id
+                    && config.telegram_account_bound_peer(&self.alias)?
+                        == Some(source.enrollment.owner_id)
+                    && config.telegram_account_trusted_group_allows(
+                        &self.alias,
+                        anchor.target.chat_id().get(),
+                        anchor.target.topic().map(AccountGroupTopic::id),
+                        anchor.sender_id,
+                    )?,
+                "group scope denied"
+            );
+            config.revision()
+        };
+        ensure!(
+            window.group_scope_revision == Some(revision),
+            "group policy changed during receive"
+        );
+        let initial_deadline = window.deadline;
+        self.worker.call_native(initial_deadline, move |s| {
+            let now = s.check_selective_window(&window)?;
+            ensure!(
+                live.revision() == revision
+                    && s.route.is_some()
+                    && anchor.sent_at_secs > window.grant_secs
+                    && anchor.sent_at_secs <= now
+                    && now - anchor.sent_at_secs <= MAX_EVENT_AGE_SECS
+                    && (1..=(1u64 << 53) - 1).contains(&anchor.message_id),
+                "group candidate denied"
+            );
+            window.deadline = window
+                .received
+                .checked_add(TTL)
+                .ok_or_else(|| anyhow::Error::msg("group candidate deadline overflow"))?;
+            Ok(NativeTrustedGroupTicket {
+                window,
+                anchor,
+                live,
+                revision,
+            })
+        })
+    }
+
+    /// Native transport has consumed correlated verification replies and
+    /// checked the exact reread header. No body is admitted by this operation.
+    pub fn finish_native_group_verification(
+        &self,
+        ticket: NativeTrustedGroupTicket,
+        kind: AccountGroupKind,
+        membership_verified_at: Instant,
+    ) -> Result<SelectiveTextReceipt> {
+        let mut window = ticket.window;
+        let anchor = ticket.anchor;
+        self.worker.call_native(window.deadline, move |s| {
+            let verified_secs = s.check_selective_window(&window)?;
+            ensure!(
+                ticket.live.revision() == ticket.revision
+                    && (match kind {
+                        AccountGroupKind::Basic(id) =>
+                            ChatId::from_private(id).is_some() && anchor.target.topic().is_none(),
+                        AccountGroupKind::Super(id) => ChatId::from_private(id).is_some(),
+                    })
+                    && Instant::now()
+                        .checked_duration_since(membership_verified_at)
+                        .is_some_and(|age| age < COMMAND_TIMEOUT),
+                "group scope or membership proof stale"
+            );
+            window.trusted_peer = Some(TrustedPeerProof {
+                user_id: anchor.sender_id,
+                identity: NativeIdentityEpoch(window.authority),
+                live: ticket.live,
+                revision: ticket.revision,
+                verified_secs,
+                group: Some(VerifiedGroupText {
+                    anchor,
+                    kind,
+                    verified_at: membership_verified_at,
+                }),
+                stop: CancellationToken::new(),
+            });
+            s.check_selective_meta(&window, anchor.message_id, anchor.sent_at_secs)?;
+            Ok(SelectiveTextReceipt {
+                window,
+                message_id: anchor.message_id,
+                sent_at_secs: anchor.sent_at_secs,
+            })
+        })
+    }
+
+    /// Retire only captured/admitted turns whose native group identity
+    /// was restricted, or whose original message was permanently deleted.
+    pub fn retire_native_trusted_group(
+        &self,
+        identity: NativeIdentityEpoch,
+        chat_id: ChatId,
+    ) -> Result<()> {
+        self.retire_group_turns(identity, move |group| {
+            group.anchor.target.chat_id() == chat_id
+        })
+    }
+
+    pub fn retire_native_group_kind(
+        &self,
+        identity: NativeIdentityEpoch,
+        kind: AccountGroupKind,
+        forum: Option<bool>,
+        denied: bool,
+    ) -> Result<()> {
+        self.retire_group_turns(identity, move |group| {
+            group.kind == kind
+                && (denied
+                    || forum.is_some_and(|forum| {
+                        matches!(
+                            group.anchor.target.topic(),
+                            Some(AccountGroupTopic::Forum(_))
+                        ) != forum
+                    }))
+        })
+    }
+
+    pub fn retire_deleted_group_messages(
+        &self,
+        identity: NativeIdentityEpoch,
+        chat_id: ChatId,
+        message_ids: Vec<u64>,
+    ) -> Result<()> {
+        self.retire_group_turns(identity, move |group| {
+            group.anchor.target.chat_id() == chat_id
+                && message_ids.contains(&group.anchor.message_id)
+        })
+    }
+
+    fn retire_group_turns(
+        &self,
+        identity: NativeIdentityEpoch,
+        matches_group: impl Fn(VerifiedGroupText) -> bool + Send + 'static,
+    ) -> Result<()> {
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        self.worker.call_native(deadline, move |s| {
+            ensure!(
+                s.gate.same_identity_epoch(identity.0),
+                "group retirement stale"
+            );
+            let matches = |peer: &TrustedPeerProof| peer.group.is_some_and(&matches_group);
+            s.pending.retain(|_, pending| {
+                let denied = pending.trusted_peer.as_ref().is_some_and(&matches);
+                if denied && let Some(peer) = &pending.trusted_peer {
+                    peer.stop.cancel();
+                }
+                !denied
+            });
+            for active in s.active.values() {
+                if let Some(peer) = active.trusted_peer.as_ref().filter(|peer| matches(peer)) {
+                    peer.stop.cancel();
+                    if let Some(lifetime) = &active.trusted_lifetime {
+                        lifetime.cancel();
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Restrictive evidence retires the candidate and any issued proof; the
@@ -2728,11 +3093,9 @@ impl TelegramAccountChannel {
                     proof.stop.cancel();
                 }
                 for active in s.active.values() {
-                    if active
-                        .trusted_peer
-                        .as_ref()
-                        .is_some_and(|peer| peer.user_id() == user_id)
-                        && let Some(lifetime) = &active.trusted_lifetime
+                    if active.trusted_peer.as_ref().is_some_and(|peer| {
+                        peer.group_anchor().is_none() && peer.user_id() == user_id
+                    }) && let Some(lifetime) = &active.trusted_lifetime
                     {
                         lifetime.cancel();
                     }
@@ -3565,6 +3928,7 @@ impl TelegramAccountChannel {
         let deadline = received
             .checked_add(COMMAND_TIMEOUT)
             .ok_or_else(|| anyhow::Error::msg("account receive deadline overflow"))?;
+        let group_scope_revision = self.voice_tts.as_ref().map(|source| source.live.revision());
         self.worker.call_native(deadline, move |s| {
             s.selective_now()?;
             ensure!(
@@ -3581,6 +3945,7 @@ impl TelegramAccountChannel {
                 authority,
                 trusted_peers: Some(s.trusted_peers.clone()),
                 trusted_peer: None,
+                group_scope_revision,
                 grant_stop: s.selective_grant.as_ref().map(|grant| grant.stop.clone()),
                 enrollment: s.enrollment,
                 grant_secs,
@@ -3661,7 +4026,8 @@ impl TelegramAccountChannel {
         );
         let receipt = receipt.0;
         let update = TextUpdate {
-            chat_id: receipt.window.enrollment.owner_chat_id,
+            chat_id: ChatId::from_private(receipt.window.enrollment.owner_chat_id)
+                .ok_or_else(|| anyhow::Error::msg("invalid account owner chat ID"))?,
             sender_id: receipt.window.enrollment.owner_id,
             message_id: receipt.message_id,
             sent_at_secs: receipt.sent_at_secs,
@@ -3699,7 +4065,8 @@ impl TelegramAccountChannel {
             receipt.window.live_call.is_none()
                 && update.message_id == receipt.message_id
                 && update.sent_at_secs == receipt.sent_at_secs
-                && (update.chat_id, update.sender_id) == receipt.window.private_peer()
+                && (update.chat_id, update.sender_id) == receipt.window.selected_peer()?
+                && update.ordinary_private_human == receipt.window.selected_group().is_none()
                 && (media.is_none() || receipt.window.trusted_peer.is_none()),
             "account selective receipt mismatch"
         );
@@ -3747,13 +4114,19 @@ impl TelegramAccountChannel {
                 let mut msg = ChannelMessage::new(
                     id.clone(),
                     meta.sender_id.to_string(),
-                    meta.chat_id.to_string(),
+                    meta.chat_id.get().to_string(),
                     update.body,
                     KIND,
                     meta.sent_at_secs,
                 );
                 msg.channel_alias = Some(s.alias.clone());
                 msg.platform_sender_id = Some(meta.sender_id.to_string());
+                if let Some(group) = receipt.window.selected_group() {
+                    msg.reply_target = group.target.reply_target();
+                    msg.thread_ts = group.target.topic().map(|topic| topic.id().to_string());
+                    msg.conversation_scope = ChannelConversationScope::ReplyTarget;
+                    msg.explicitly_addressed = true;
+                }
                 s.pending.insert(
                     id,
                     Pending {
@@ -3777,7 +4150,7 @@ impl TelegramAccountChannel {
     pub(crate) async fn claim_live_user_text(
         &self,
         authority: NativeCallAuthority,
-        receipt: SelectiveTextReceipt,
+        receipt: Box<SelectiveTextReceipt>,
         update: TextUpdate,
     ) -> Result<LiveUserTextClaim> {
         ensure!(
@@ -3942,7 +4315,9 @@ impl TelegramAccountChannel {
                             "account live notice metadata denied"
                         );
                         let meta = MessageMeta {
-                            chat_id: s.enrollment.owner_chat_id,
+                            chat_id: ChatId::from_private(s.enrollment.owner_chat_id).ok_or_else(
+                                || anyhow::Error::msg("invalid account owner chat ID"),
+                            )?,
                             sender_id: s.enrollment.owner_id,
                             message_id: capture.message_id,
                             sent_at_secs: capture.sent_at_secs,
@@ -4085,15 +4460,25 @@ impl TelegramAccountChannel {
                             .ok_or_else(|| anyhow::Error::msg("account receipt absent"))?;
                         active.claimed = true;
                         let peer = active.trusted_peer.clone();
-                        let chat_id = peer
-                            .as_ref()
-                            .map_or(s.enrollment.owner_chat_id, TrustedPeerProof::user_id);
+                        let chat_id = match peer.as_ref().and_then(TrustedPeerProof::group_anchor) {
+                            Some(anchor) => anchor.target.chat_id(),
+                            None => ChatId::from_private(
+                                peer.as_ref()
+                                    .map_or(s.enrollment.owner_chat_id, TrustedPeerProof::user_id),
+                            )
+                            .ok_or_else(|| {
+                                anyhow::Error::msg("invalid outbound private chat ID")
+                            })?,
+                        };
                         (offer.deadline.min(active.deadline), chat_id, peer)
                     }
                     #[cfg(feature = "channel-speech-to-speech")]
-                    OutboundPurpose::LiveNotice(_) | OutboundPurpose::AutoSummary(_) => {
-                        (offer.deadline, s.enrollment.owner_chat_id, None)
-                    }
+                    OutboundPurpose::LiveNotice(_) | OutboundPurpose::AutoSummary(_) => (
+                        offer.deadline,
+                        ChatId::from_private(s.enrollment.owner_chat_id)
+                            .ok_or_else(|| anyhow::Error::msg("invalid outbound owner chat ID"))?,
+                        None,
+                    ),
                 };
                 Ok(ClaimedOutboundText {
                     chat_id,
@@ -4133,7 +4518,7 @@ impl TelegramAccountChannel {
         let grant_stop = claim.grant_stop.clone();
         let permission = claim.permission;
         let voice_config = claim.voice_config.clone();
-        let chat_id = claim.chat_id;
+        let reply_target = claim.reply_target();
         let trusted_peer = claim.trusted_peer.clone();
         self.worker
             .call_before_native_handoff(move |s| {
@@ -4161,7 +4546,7 @@ impl TelegramAccountChannel {
                                 && active.sent
                                 && active.claimed
                                 && !active.handed_off
-                                && active.original.reply_target == chat_id.to_string()
+                                && active.original.reply_target == reply_target
                                 && active
                                     .trusted_peer
                                     .as_ref()
@@ -4277,7 +4662,7 @@ impl TelegramAccountChannel {
                                 && a.sent
                                 && a.claimed
                                 && a.handed_off
-                                && a.original.reply_target == claim.chat_id.to_string()
+                                && a.original.reply_target == claim.reply_target()
                                 && a.trusted_peer
                                     .as_ref()
                                     .is_none_or(TrustedPeerProof::current)
@@ -4569,7 +4954,12 @@ impl TelegramAccountChannel {
             (message.recipient == self.owner_chat_id.to_string()
                 || (allow_trusted_text && !message.force_voice && message.attachments.is_empty()))
                 && document_allowed
-                && message.thread_ts.is_none()
+                && (message.thread_ts.is_none()
+                    || (allow_trusted_text
+                        && zeroclaw_config::schema::TrustedGroupScope::parse_account(
+                            &message.recipient
+                        )
+                        .is_some()))
                 && message.subject.is_none()
                 && message.routed_peer.is_none()
                 && message.merged_in_reply_to.is_empty()
@@ -4686,6 +5076,7 @@ impl TelegramAccountChannel {
     ) -> Result<()> {
         let id = self.outbound_receipt(message, true)?;
         let recipient = message.recipient.clone();
+        let thread_ts = message.thread_ts.clone();
         let text = message.content.clone();
         let (reservation, media, voice_config) = if let Some((manager, fence)) = voice {
             let (captured, revision, lifetime, media) = self
@@ -4709,6 +5100,8 @@ impl TelegramAccountChannel {
         };
         let timeout = if media.is_some() {
             MEDIA_SEND_TIMEOUT
+        } else if zeroclaw_config::schema::TrustedGroupScope::parse_account(&recipient).is_some() {
+            Duration::from_secs(10)
         } else {
             COMMAND_TIMEOUT
         };
@@ -4731,6 +5124,7 @@ impl TelegramAccountChannel {
                 let allowed = s.active.get(&id).is_some_and(|a| {
                     a.bound
                         && a.original.reply_target == recipient
+                        && a.original.thread_ts == thread_ts
                         && a.trusted_peer.as_ref().is_none_or(|peer| {
                             peer.current() && media.is_none() && voice_config.is_none()
                         })
@@ -4927,6 +5321,11 @@ fn projection_matches(a: &ChannelMessage, b: &ChannelMessage) -> bool {
     a.id == b.id
         && a.sender == b.sender
         && a.reply_target == b.reply_target
+        && a.thread_ts == b.thread_ts
+        && a.explicitly_addressed == b.explicitly_addressed
+        && a.conversation_scope == b.conversation_scope
+        && (a.conversation_scope != ChannelConversationScope::ReplyTarget
+            || a.platform_sender_id == b.platform_sender_id)
         && a.channel == b.channel
         && a.timestamp == b.timestamp
         && a.channel_alias == b.channel_alias
@@ -4935,14 +5334,11 @@ fn original_matches(a: &ChannelMessage, b: &ChannelMessage) -> bool {
     projection_matches(a, b)
         && a.platform_sender_id == b.platform_sender_id
         && a.content == b.content
-        && b.thread_ts.is_none()
         && b.interruption_scope_id.is_none()
         && b.attachments.is_empty()
         && b.subject.is_none()
         && b.internal_sop_event.is_none()
         && !b.passive_context
-        && !b.explicitly_addressed
-        && b.conversation_scope == ChannelConversationScope::Sender
         && b.references.is_empty()
         && b.merged_message_ids.is_empty()
         && !b.voice_origin
@@ -5862,7 +6258,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let update = TextUpdate {
-            chat_id: 42,
+            chat_id: ChatId::new(42).unwrap(),
             sender_id: 42,
             message_id: 7,
             sent_at_secs: now,
@@ -7344,7 +7740,7 @@ mod tests {
         .join()
         .unwrap();
         let update = TextUpdate {
-            chat_id: 42,
+            chat_id: ChatId::new(42).unwrap(),
             sender_id: 42,
             message_id: 19,
             sent_at_secs: date,
@@ -7354,7 +7750,7 @@ mod tests {
         };
         assert!(matches!(
             channel
-                .claim_live_user_text(lease.authority(), receipt, update)
+                .claim_live_user_text(lease.authority(), Box::new(receipt), update)
                 .await
                 .unwrap(),
             LiveUserTextClaim::Claimed(_)
@@ -7743,7 +8139,7 @@ mod tests {
             .unwrap();
         let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
         assert!(claim.is_auto_summary());
-        assert_eq!(claim.chat_id(), 42);
+        assert_eq!(claim.chat_id().get(), 42);
         assert_eq!(claim.notice_reply_to(), None);
         assert_eq!(claim.text(), "literal recap **text**");
         channel.validate_native_claim(epoch, &claim).await.unwrap();
@@ -7867,7 +8263,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
-            assert_eq!(claim.chat_id(), 42);
+            assert_eq!(claim.chat_id().get(), 42);
             assert_eq!(claim.text(), "Delivered call recap");
             channel.validate_native_claim(epoch, &claim).await.unwrap();
             claim.begin_native_handoff().unwrap();
@@ -8231,7 +8627,7 @@ mod tests {
                 let duplicate = capture(19);
                 let claimed = capture(20);
                 let update = TextUpdate {
-                    chat_id: 42,
+                    chat_id: ChatId::new(42).unwrap(),
                     sender_id: 42,
                     message_id: 20,
                     sent_at_secs: date,
@@ -8244,7 +8640,7 @@ mod tests {
             .join()
             .unwrap();
         let LiveUserTextClaim::Claimed(claimed) = channel
-            .claim_live_user_text(lease.authority(), claimed_receipt, claimed_update)
+            .claim_live_user_text(lease.authority(), Box::new(claimed_receipt), claimed_update)
             .await
             .unwrap()
         else {
@@ -8281,7 +8677,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
-            assert_eq!(claim.chat_id(), 42);
+            assert_eq!(claim.chat_id().get(), 42);
             assert_eq!(claim.notice_reply_to(), Some(original_id));
             assert_eq!(
                 claim.text(),

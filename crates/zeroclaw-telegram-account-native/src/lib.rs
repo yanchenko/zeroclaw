@@ -7,6 +7,7 @@ mod authenticated_bootstrap;
 mod call_wire;
 #[cfg(feature = "web-onboarding")]
 mod enrollment;
+mod group_read;
 mod identity;
 mod native_host;
 mod native_owner;
@@ -126,10 +127,16 @@ mod test_support {
                     .telegram_account
                     .get("private")
                     .map_or_else(Vec::new, |profile| profile.trusted_dm_users.clone());
+                let trusted_groups = config
+                    .channels
+                    .telegram_account
+                    .get("private")
+                    .map_or_else(Vec::new, |profile| profile.trusted_groups.clone());
                 config.channels.telegram_account.insert(
                     "private".into(),
                     zeroclaw_config::schema::TelegramAccountConfig {
                         trusted_dm_users,
+                        trusted_groups,
                         enabled: true,
                         account_generation: ENROLLMENT.account_generation,
                         self_id: ENROLLMENT.self_id,

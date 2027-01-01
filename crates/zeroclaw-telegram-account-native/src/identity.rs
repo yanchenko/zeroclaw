@@ -16,10 +16,8 @@ pub(super) struct UserMeta {
     is_support: bool,
     restriction_info: Option<IgnoredAny>,
     paid_message_star_count: Int53,
-    #[cfg(feature = "web-onboarding")]
     usernames: Option<ActiveUsernames>,
 }
-#[cfg(feature = "web-onboarding")]
 #[derive(Deserialize)]
 struct ActiveUsernames {
     active_usernames: Vec<String>,
@@ -70,6 +68,22 @@ impl VoicePrivacyMeta {
     }
 }
 impl UserMeta {
+    pub(super) fn active_names(&self) -> Vec<String> {
+        self.usernames.as_ref().map_or_else(Vec::new, |names| {
+            names
+                .active_usernames
+                .iter()
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.len() <= 32
+                        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+                .take(16)
+                .cloned()
+                .collect()
+        })
+    }
+
     #[cfg(feature = "web-onboarding")]
     pub(super) fn regular_id(&self) -> Result<u64> {
         let id = u64::try_from(self.id.get())?;

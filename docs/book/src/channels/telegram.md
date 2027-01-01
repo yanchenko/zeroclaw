@@ -590,3 +590,41 @@ The full Telegram field list is generated from the live configuration schema:
 - [Channel runtime lifecycle](../architecture/channel-runtime-lifecycle.md)
 - [Service management](../setup/service.md)
 - [Observability](../ops/observability.md)
+
+### Ordinary Telegram Account: explicitly trusted group text
+
+This is distinct from Bot API `channels.telegram.<alias>` and from the
+ordinary account's protected private owner binding. In an already enrolled
+and authorized Telegram Account profile, an operator may explicitly list
+negative native chat IDs, or exact chat:topic IDs:
+
+```toml
+[channels.telegram_account.private]
+trusted_groups = ["-1001234567890", "-1009876543210:42"]
+```
+
+The array defaults to empty. Wildcards, username scopes, noncanonical IDs,
+and automatic group joining are not supported. The ordinary account must
+already be a member with ordinary text permissions. It only handles text
+that directly mentions its authenticated identity or replies to its own
+message within the same trusted chat/topic. No passive conversation capture,
+group media downloads, group reactions, typing, drafts, voice, group
+administration, approvals, SOP controls, or arbitrary proactive sends are
+granted. The configured agent's ordinary allowed tools and channel tool
+exclusions still apply. Group/topic history is separate from protected
+private-owner history.
+
+The native receive owner verifies exact group type, self and sender
+membership, ordinary sender identity, and actual address metadata before
+extracting bounded text. When verification is busy, up to eight addressed
+candidates can wait in an original-deadline, metadata-only FIFO; expired,
+revoked, or overflow candidates fail closed with a diagnostic. A final reply
+rechecks membership and sends exactly one response in the original topic to
+the original message. Telegram
+ordinary accounts do not receive bot-only `updateChatMember` events: observed
+group restrictions and configuration changes revoke outstanding turns, and
+fresh correlated reads at ingress and before final handoff fail closed on
+missing or stale evidence. TDLib has no atomic membership-conditioned write,
+so membership can still change after the final verified snapshot and before
+Telegram processes the send; this is not an instantaneous revocation
+guarantee. Ambiguous writes are not retried.

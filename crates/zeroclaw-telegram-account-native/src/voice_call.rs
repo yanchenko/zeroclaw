@@ -1798,7 +1798,7 @@ mod prepared_live_input_tests {
     use crate::test_support::{Actor, now};
     use zeroclaw_channels::{
         speech_to_speech::{media::PlaybackMode, native_account_route::LiveTextOutcome},
-        telegram_account::TextUpdate,
+        telegram_account::{ChatId, TextUpdate},
     };
 
     #[tokio::test]
@@ -1900,9 +1900,9 @@ mod prepared_live_input_tests {
             let receipt = channel.capture_selective_receive(window, 19, date).unwrap();
             let delivery = ingress
                 .offer(
-                    receipt,
+                    Box::new(receipt),
                     TextUpdate {
-                        chat_id: 42,
+                        chat_id: ChatId::new(42).unwrap(),
                         sender_id: 42,
                         message_id: 19,
                         sent_at_secs: date,

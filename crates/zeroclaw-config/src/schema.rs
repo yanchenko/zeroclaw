@@ -20306,6 +20306,25 @@ impl TrustedGroupScope {
         parse_trusted_group_scope(entry).ok()
     }
 
+    /// Ordinary account scopes are exact, bounded native IDs. Unlike Bot
+    /// API scopes, they cannot grant access to every group.
+    pub fn parse_account(entry: &str) -> Option<Self> {
+        const MAX_INT53: i64 = (1i64 << 53) - 1;
+        let scope = Self::parse(entry)?;
+        let valid = match scope {
+            Self::Wildcard => false,
+            Self::Group { chat_id } => {
+                (-MAX_INT53..0).contains(&chat_id) && chat_id.to_string() == entry
+            }
+            Self::Topic { chat_id, thread_id } => {
+                (-MAX_INT53..0).contains(&chat_id)
+                    && (1..=MAX_INT53).contains(&thread_id)
+                    && format!("{chat_id}:{thread_id}") == entry
+            }
+        };
+        valid.then_some(scope)
+    }
+
     /// Whether this scope covers `chat_id` and, for a topic scope, the exact
     /// `thread_id`. Group and wildcard scopes ignore `thread_id`.
     pub fn matches(self, chat_id: i64, thread_id: Option<i64>) -> bool {
@@ -20430,6 +20449,11 @@ pub struct TelegramAccountConfig {
     #[serde(default)]
     #[tab(Behavior)]
     pub trusted_dm_users: Vec<String>,
+    /// Explicit Telegram group IDs or group:topic scopes for addressed text only.
+    /// No wildcard, implicit joining, passive context or owner privileges.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub trusted_groups: Vec<String>,
     /// Stable enrollment namespace for durable receipts.
     #[serde(default)]
     #[tab(Connection)]
@@ -20486,6 +20510,25 @@ fn telegram_account_stream_mode_schema(_: &mut schemars::SchemaGenerator) -> sch
 }
 
 impl TelegramAccountConfig {
+    fn trusted_group_scopes(&self) -> Result<Vec<TrustedGroupScope>> {
+        anyhow::ensure!(
+            self.trusted_groups.len() <= 64,
+            "Telegram Account trusted groups exceed 64 entries"
+        );
+        let mut scopes = Vec::new();
+        for entry in &self.trusted_groups {
+            let scope = TrustedGroupScope::parse_account(entry).ok_or_else(|| {
+                anyhow::Error::msg(
+                    "Telegram Account groups require exact numeric chat or topic IDs",
+                )
+            })?;
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+        Ok(scopes)
+    }
+
     fn trusted_dm_ids(&self) -> Result<Vec<u64>> {
         anyhow::ensure!(
             self.trusted_dm_users.len() <= 64,
@@ -20523,6 +20566,7 @@ impl TelegramAccountConfig {
         );
         self.trusted_dm_ids()?;
         config.telegram_account_trusted_dm_ids(alias)?;
+        config.telegram_account_trusted_group_scopes(alias)?;
         if !self.enabled {
             return Ok(());
         }
@@ -20635,6 +20679,55 @@ impl Config {
             })
         });
         Ok(ids)
+    }
+
+    /// Resolve explicitly granted group/topic scopes; unsupported sender
+    /// deny identities fail closed, as for trusted ordinary private users.
+    pub fn telegram_account_trusted_group_scopes(
+        &self,
+        alias: &str,
+    ) -> Result<Vec<TrustedGroupScope>> {
+        let Some(profile) = self.channels.telegram_account.get(alias) else {
+            return Ok(Vec::new());
+        };
+        let scopes = profile.trusted_group_scopes()?;
+        if !scopes.is_empty() {
+            anyhow::ensure!(
+                self.channel_external_peers("telegram_account", alias)
+                    .iter()
+                    .filter_map(|entry| peer_deny_identity(entry))
+                    .all(|entry| peer_is_wildcard(entry)
+                        || exact_account_dm_user_id(entry.trim().trim_start_matches('@'))
+                            .is_some()),
+                "Telegram Account trusted group denies require numeric user IDs or wildcard"
+            );
+        }
+        Ok(scopes)
+    }
+
+    /// Apply sender denies independently of group admission. A group grant
+    /// never admits an unknown sender or overrides an explicit deny.
+    pub fn telegram_account_trusted_group_allows(
+        &self,
+        alias: &str,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        sender_id: u64,
+    ) -> Result<bool> {
+        let Some(profile) = self.channels.telegram_account.get(alias) else {
+            return Ok(false);
+        };
+        Ok(sender_id != profile.self_id
+            && exact_account_dm_user_id(&sender_id.to_string()).is_some()
+            && self
+                .telegram_account_trusted_group_scopes(alias)?
+                .iter()
+                .any(|scope| scope.matches(chat_id, thread_id))
+            && !peer_policy_denies(
+                &self.channel_external_peers("telegram_account", alias),
+                &[&sender_id.to_string()],
+                |entry, identity| entry == identity,
+            ))
     }
 
     fn telegram_account_owner(&self, alias: &str) -> Result<&str> {
@@ -47328,6 +47421,7 @@ access_token = "tok"
                 )),
                 stream_mode: StreamMode::Off,
                 trusted_dm_users: Vec::new(),
+                trusted_groups: Vec::new(),
                 excluded_tools: Vec::new(),
                 web_vault: Some("encrypted_file".into()),
             },

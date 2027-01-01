@@ -196,7 +196,7 @@ impl NativeLiveTextIngress {
     /// Never wait for the provider or actor on the native media owner.
     pub fn offer(
         &self,
-        receipt: SelectiveTextReceipt,
+        receipt: Box<SelectiveTextReceipt>,
         update: TextUpdate,
     ) -> Result<oneshot::Receiver<LiveTextDelivery>> {
         ensure!(

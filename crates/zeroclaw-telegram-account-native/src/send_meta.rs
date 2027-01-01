@@ -1,9 +1,11 @@
 //! Selective outbound receipt metadata; never deserialize message contents.
+use super::selective::{GroupReplyMeta, GroupTopicMeta};
 use serde::{
     Deserialize,
     de::{self, IgnoredAny, SeqAccess, Visitor},
 };
 use tdlib_native::Int53;
+use zeroclaw_channels::telegram_account::AccountGroupAnchor;
 
 #[derive(Deserialize)]
 pub(super) struct MessageMeta {
@@ -16,6 +18,8 @@ pub(super) struct MessageMeta {
     scheduling_state: Option<IgnoredAny>,
     sending_state: Option<Sending>,
     paid_message_star_count: Int53,
+    topic_id: Option<GroupTopicMeta>,
+    reply_to: Option<GroupReplyMeta>,
 }
 #[derive(Deserialize)]
 struct Sender {
@@ -40,6 +44,19 @@ impl MessageMeta {
             && self.is_outgoing
             && self.scheduling_state.is_none()
             && self.paid_message_star_count.get() == 0
+    }
+    pub(super) fn matches_group_reply(&self, anchor: AccountGroupAnchor) -> bool {
+        self.topic_id
+            .as_ref()
+            .map(GroupTopicMeta::topic)
+            .transpose()
+            .ok()
+            == Some(anchor.target.topic())
+            && self
+                .reply_to
+                .as_ref()
+                .and_then(|reply| reply.same_chat_reply(anchor.target.chat_id()).ok())
+                == Some(anchor.message_id)
     }
     pub(super) fn pending(&self, sending_id: i32) -> bool {
         self.sending_state.as_ref().is_some_and(|state| {

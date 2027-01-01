@@ -1,12 +1,13 @@
 //! Sole native receive owner. No full update decoding or arbitrary RPC.
 use super::{
     authenticated_bootstrap::AuthenticatedNative,
+    group_read::{GroupQueue, GroupRead, GroupReply, group_kind_update},
     id,
     identity::{
         ChatMeta, UserMeta, VoicePrivacyMeta,
         updates::{IdentityEvent, authorization_kind, classify, trusted_peer_restriction},
     },
-    selective::{ProjectedInbound, capture_projected_message},
+    selective::{GroupHeader, ProjectedInbound, capture_projected_message},
     send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
     submission::PreparedSend,
     voice_call::{CallEvent, VoiceEngineFactory, VoiceTransport},
@@ -39,10 +40,11 @@ use tokio::{
     task::JoinHandle,
 };
 use zeroclaw_channels::telegram_account::{
-    AccountDraftAction, AccountEnrollment, ClaimedDeferredMedia, DeferredMediaDescriptor,
-    DeferredMediaOffer, IdentityTicket, NativeIdentityEpoch, NativeReactionOffer,
-    NativeTrustedPeerTicket, OutboundMediaKind, OutboundText, SelectiveMediaReceipt,
-    SelectiveTextReceipt, SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
+    AccountDraftAction, AccountEnrollment, AccountGroupKind, ChatId, ClaimedDeferredMedia,
+    DeferredMediaDescriptor, DeferredMediaOffer, IdentityTicket, NativeIdentityEpoch,
+    NativeReactionOffer, NativeTrustedGroupTicket, NativeTrustedPeerTicket, OutboundMediaKind,
+    OutboundText, SelectiveMediaReceipt, SelectiveTextReceipt, SubmissionOutcome,
+    TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 
 #[cfg(feature = "native-calls")]
@@ -479,7 +481,7 @@ pub(super) async fn prepare_send(
         submission.reject_before_handoff(&channel, epoch).await?;
         return Ok(None);
     }
-    if submission.draft_target().is_some() {
+    if submission.draft_target().is_some() || submission.group_anchor().is_some() {
         // Properties are read first. The exact current actor authorization
         // must happen after the correlated response, not before it.
         return Ok(Some(submission));
@@ -670,6 +672,13 @@ impl TrustedPeerRead {
 }
 
 enum Decision {
+    GroupCandidate(NativeTrustedGroupTicket, GroupHeader),
+    GroupProgress,
+    GroupDenied,
+    GroupText(SelectiveTextReceipt, TextUpdate),
+    GroupRetired(ChatId),
+    GroupDeleted(ChatId, Vec<u64>),
+    GroupKindChanged(AccountGroupKind, Option<bool>, bool),
     TrustedPeerRead(bool),
     TrustedPeerRetired(u64),
     Noop,
@@ -682,7 +691,7 @@ enum Decision {
     #[cfg(feature = "native-calls")]
     LiveText(
         mpsc::OwnedPermit<LiveOutcome>,
-        SelectiveTextReceipt,
+        Box<SelectiveTextReceipt>,
         TextUpdate,
     ),
     #[cfg(feature = "native-calls")]
@@ -712,6 +721,87 @@ fn after_receive<T>(
     }
 }
 
+fn group_restrictive_chat(update: &ProjectedUpdate<'_>, self_id: u64) -> Result<Option<ChatId>> {
+    #[derive(serde::Deserialize)]
+    struct Scope {
+        chat_id: Int53,
+    }
+    #[derive(serde::Deserialize)]
+    struct Permissions {
+        can_send_basic_messages: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct PermissionUpdate {
+        permissions: Permissions,
+    }
+    #[derive(serde::Deserialize)]
+    struct Protected {
+        has_protected_content: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct AutoDelete {
+        message_auto_delete_time: i32,
+    }
+    #[derive(serde::Deserialize)]
+    struct Spam {
+        is_marked_as_spam: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Block {
+        block_list: Option<serde::de::IgnoredAny>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Sender {
+        #[serde(rename = "@type")]
+        kind: String,
+        user_id: Option<Int53>,
+    }
+    #[derive(serde::Deserialize)]
+    struct SenderUpdate {
+        message_sender_id: Option<Sender>,
+    }
+
+    if !matches!(
+        update.kind(),
+        "updateChatPermissions"
+            | "updateChatHasProtectedContent"
+            | "updateChatMessageAutoDeleteTime"
+            | "updateChatBlockList"
+            | "updateChatIsMarkedAsSpam"
+            | "updateChatMessageSender"
+    ) {
+        return Ok(None);
+    }
+    let scope: Scope = update.project()?;
+    let Some(chat_id) = ChatId::new(scope.chat_id.get()).filter(|id| id.get() < 0) else {
+        return Ok(None);
+    };
+    let restricted = match update.kind() {
+        "updateChatPermissions" => update
+            .project::<PermissionUpdate>()
+            .map_or(true, |event| !event.permissions.can_send_basic_messages),
+        "updateChatHasProtectedContent" => update
+            .project::<Protected>()
+            .map_or(true, |event| event.has_protected_content),
+        "updateChatMessageAutoDeleteTime" => update
+            .project::<AutoDelete>()
+            .map_or(true, |event| event.message_auto_delete_time != 0),
+        "updateChatBlockList" => update
+            .project::<Block>()
+            .map_or(true, |event| event.block_list.is_some()),
+        "updateChatIsMarkedAsSpam" => update
+            .project::<Spam>()
+            .map_or(true, |event| event.is_marked_as_spam),
+        "updateChatMessageSender" => update.project::<SenderUpdate>().map_or(true, |event| {
+            event.message_sender_id.is_some_and(|sender| {
+                sender.kind != "messageSenderUser" || sender.user_id != id(self_id).ok()
+            })
+        }),
+        _ => false,
+    };
+    Ok(restricted.then_some(chat_id))
+}
+
 fn typing_request(enrollment: AccountEnrollment, typing: bool) -> Result<SendChatAction> {
     Ok(SendChatAction {
         chat_id: id(enrollment.owner_chat_id)?,
@@ -731,6 +821,8 @@ pub(super) struct NativeOwner {
     verified: Option<NativeIdentityEpoch>,
     trusted_peer_queue: VecDeque<NativeTrustedPeerTicket>,
     trusted_peer_read: Option<TrustedPeerRead>,
+    group_read: Option<GroupRead>,
+    group_queue: GroupQueue,
     known_trusted_peers: BTreeSet<u64>,
     voice_permission: Option<bool>,
     voice_restriction: Option<bool>,
@@ -804,6 +896,8 @@ impl NativeOwner {
             verified: None,
             trusted_peer_queue: VecDeque::new(),
             trusted_peer_read: None,
+            group_read: None,
+            group_queue: GroupQueue::default(),
             known_trusted_peers: BTreeSet::new(),
             voice_permission: None,
             voice_restriction: None,
@@ -1154,6 +1248,8 @@ impl NativeOwner {
         if let Some(read) = self.trusted_peer_read.take() {
             read.retire(&mut self.native);
         }
+        self.group_queue.clear();
+        self.retire_group_read();
         self.retire_send_on_shutdown();
         self.finish_reaction(false);
         self.media_completion = None;
@@ -1273,6 +1369,127 @@ impl NativeOwner {
         }
         Ok(None)
     }
+    fn retire_group_read(&mut self) {
+        let Some(read) = self.group_read.take() else {
+            return;
+        };
+        if let Some((submission, epoch)) = read.retire(&mut self.native) {
+            self.begin_completion(
+                NativeSend {
+                    pending: None,
+                    mutation: None,
+                    submission,
+                    epoch,
+                },
+                true,
+            );
+        }
+    }
+
+    fn progress_group_reads(&mut self) {
+        if self.voice.as_ref().is_some_and(VoiceTransport::occupied) {
+            self.group_queue.clear();
+            self.retire_group_read();
+            return;
+        }
+        self.group_queue.prune();
+        let deny = self.group_read.as_mut().is_some_and(|read| {
+            !read.current()
+                || read
+                    .progress(&mut self.native, self.client, self.enrolled.self_id)
+                    .is_err()
+        });
+        if deny {
+            self.retire_group_read();
+        }
+    }
+
+    fn start_queued_group_on_idle(&mut self, preferred: bool) -> bool {
+        if self.group_read.is_some()
+            || self.send.is_some()
+            || self.closed
+            || self.voice.as_ref().is_some_and(VoiceTransport::occupied)
+        {
+            return false;
+        }
+        let candidate = if preferred {
+            self.group_queue.pop_preferred()
+        } else {
+            self.group_queue.pop_current()
+        };
+        let Some(candidate) = candidate else {
+            return false;
+        };
+        self.group_read = Some(candidate);
+        self.progress_group_reads();
+        true
+    }
+
+    fn progress_group_send_on_idle(&mut self) -> Result<Option<PollOutcome>> {
+        if !self.group_read.as_ref().is_some_and(GroupRead::ready) {
+            return Ok(None);
+        }
+        if !self.group_read.as_ref().is_some_and(GroupRead::current) {
+            self.retire_group_read();
+            return Ok(Some(PollOutcome::Progress));
+        }
+        let read = self
+            .group_read
+            .take()
+            .ok_or_else(|| anyhow::Error::msg("group send absent"))?;
+        let (mut submission, epoch, anchor, membership_verified_at) = read.into_ready()?;
+        if self
+            .runtime
+            .block_on(submission.authorize_handoff(&self.channel, epoch))
+            .is_err()
+        {
+            self.begin_completion(
+                NativeSend {
+                    pending: None,
+                    mutation: None,
+                    submission,
+                    epoch,
+                },
+                true,
+            );
+            return Ok(Some(PollOutcome::Progress));
+        }
+        submission.apply_telegram_formatting(|html| self.native.parse_telegram_html(html).ok());
+        let request = submission
+            .take_request()
+            .ok_or_else(|| anyhow::Error::msg("group request absent"))?;
+        let send = NativeSend {
+            pending: None,
+            mutation: None,
+            submission,
+            epoch,
+        };
+        if send
+            .submission
+            .begin_native_group_handoff(anchor, membership_verified_at)
+            .is_err()
+        {
+            self.begin_completion(send, true);
+            return Ok(Some(PollOutcome::Progress));
+        }
+        self.send = Some(SendPhase::Native(Box::new(send)));
+        match self.native.send(self.client, &request) {
+            Ok(pending) => {
+                let Some(SendPhase::Native(send)) = self.send.as_mut() else {
+                    anyhow::bail!("group send absent");
+                };
+                send.pending = Some(pending);
+            }
+            Err(_) => {
+                let Some(SendPhase::Native(send)) = self.send.take() else {
+                    anyhow::bail!("group send absent");
+                };
+                self.begin_completion(*send, true);
+            }
+        }
+        Ok(Some(PollOutcome::Progress))
+    }
+
     fn progress_send_on_idle(&mut self) -> Result<Option<PollOutcome>> {
         if self.closed {
             return Ok(None);
@@ -1289,6 +1506,15 @@ impl NativeOwner {
                 let Some(mut submission) = prepared? else {
                     return Ok(Some(PollOutcome::Progress));
                 };
+                if submission.group_anchor().is_some() {
+                    ensure!(
+                        self.group_read.is_none(),
+                        "group read already owns send lane"
+                    );
+                    self.group_read = Some(GroupRead::outgoing(submission, epoch)?);
+                    self.progress_group_reads();
+                    return Ok(Some(PollOutcome::Progress));
+                }
                 if submission.draft_target().is_some() {
                     let mut send = NativeSend {
                         pending: None,
@@ -1471,7 +1697,23 @@ impl NativeOwner {
                 true,
             )?;
         }
+        if let Some(outcome) = self.progress_group_send_on_idle()? {
+            return Ok(Some(outcome));
+        }
+        if self.group_read.is_some()
+            && matches!(&self.send, None | Some(SendPhase::Preparing { .. }))
+        {
+            return Ok(Some(PollOutcome::Progress));
+        }
+        // Every completed group read releases the lane to the existing
+        // ordinary idle work before another queued read starts. Conversely,
+        // any progressed ordinary turn earns the next group slot when the
+        // send lane becomes free.
+        if self.start_queued_group_on_idle(true) {
+            return Ok(Some(PollOutcome::Progress));
+        }
         if let Some(outcome) = self.progress_send_on_idle()? {
+            self.group_queue.note_ordinary_progress();
             return Ok(Some(outcome));
         }
         // Only live notices use the shared asynchronous send path during
@@ -1482,12 +1724,21 @@ impl NativeOwner {
             return Ok(Some(PollOutcome::Progress));
         }
         if self.progress_reaction()? {
+            self.group_queue.note_ordinary_progress();
             return Ok(Some(PollOutcome::Progress));
         }
         if let Some(outcome) = self.progress_media()? {
+            self.group_queue.note_ordinary_progress();
             return Ok(Some(outcome));
         }
-        self.send_pending_typing()
+        if let Some(outcome) = self.send_pending_typing()? {
+            self.group_queue.note_ordinary_progress();
+            return Ok(Some(outcome));
+        }
+        if self.start_queued_group_on_idle(false) {
+            return Ok(Some(PollOutcome::Progress));
+        }
+        Ok(None)
     }
     fn progress_active_voice(&mut self) -> Result<()> {
         if let Some(voice) = self.voice.as_mut()
@@ -1641,6 +1892,7 @@ impl NativeOwner {
             self.native.retire(pending);
         }
         self.progress_trusted_peer_reads()?;
+        self.progress_group_reads();
         // Capture before every native poll, never after seeing a buffered text.
         // Even with no grant, keep receiving identity/authorization metadata.
         // Select the interlocutor, not the message format. Once the exact
@@ -1690,6 +1942,7 @@ impl NativeOwner {
         let voice = &mut self.voice;
         let verification = &mut self.verification;
         let trusted_peer_read = &self.trusted_peer_read;
+        let group_read = &mut self.group_read;
         let known_trusted_peers = &self.known_trusted_peers;
         let active_send = &mut self.send;
         let reaction = &mut self.reaction;
@@ -1729,6 +1982,34 @@ impl NativeOwner {
                             trusted_peer_restriction(&update, known_trusted_peers)?
                     {
                         return Ok(Decision::TrustedPeerRetired(user_id));
+                    }
+                    if update.kind() == "updateDeleteMessages" {
+                        let meta = update.project::<DeleteMeta>()?;
+                        if meta.is_permanent
+                            && !meta.from_cache
+                            && let Some(chat_id) =
+                                ChatId::new(meta.chat_id.get()).filter(|id| id.get() < 0)
+                        {
+                            if let Some(SendPhase::Native(send)) = active_send.as_mut() {
+                                send.update(&update, retired)?;
+                            }
+                            let ids = meta
+                                .message_ids
+                                .into_iter()
+                                .filter_map(|id| u64::try_from(id.get()).ok())
+                                .collect();
+                            return Ok(Decision::GroupDeleted(chat_id, ids));
+                        }
+                    }
+                    if let Some((kind, forum, denied)) =
+                        group_kind_update(&update).map_err(|_| Error::InvalidResponse)?
+                    {
+                        return Ok(Decision::GroupKindChanged(kind, forum, denied));
+                    }
+                    if let Some(chat_id) = group_restrictive_chat(&update, enrolled.self_id)
+                        .map_err(|_| Error::InvalidResponse)?
+                    {
+                        return Ok(Decision::GroupRetired(chat_id));
                     }
                     match classify(&update, enrolled)? {
                         // AuthenticatedNative already consumed exact Ready. A
@@ -1775,6 +2056,24 @@ impl NativeOwner {
                                     },
                                 );
                             }
+                            if !voice_active {
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_err(|_| Error::InvalidResponse)?
+                                    .as_secs();
+                                if let Ok(header) =
+                                    GroupHeader::candidate(&update, enrolled.self_id, now)
+                                {
+                                    return Ok(
+                                        match channel
+                                            .begin_native_group_verification(window, header.anchor)
+                                        {
+                                            Ok(ticket) => Decision::GroupCandidate(ticket, header),
+                                            Err(_) => Decision::TextDenied,
+                                        },
+                                    );
+                                }
+                            }
                             Ok(
                                 match capture_projected_message(
                                     channel, window, client, actual, &update,
@@ -1815,6 +2114,15 @@ impl NativeOwner {
                     }
                 }
                 ProjectedEvent::Reply(reply) => {
+                    if let Some(read) = group_read.as_mut().filter(|read| read.matches(&reply)) {
+                        return Ok(match read.reply(reply, channel, enrolled.self_id) {
+                            Ok(GroupReply::Progress) => Decision::GroupProgress,
+                            Ok(GroupReply::Text(receipt, text)) => {
+                                Decision::GroupText(*receipt, text)
+                            }
+                            Err(_) => Decision::GroupDenied,
+                        });
+                    }
                     if let Some(voice) = voice.as_mut()
                         && voice.matches_reply(&reply)
                     {
@@ -1920,6 +2228,61 @@ impl NativeOwner {
             AfterReceive::Event(decision) => decision,
         };
         match decision {
+            Decision::GroupCandidate(ticket, header) => {
+                self.group_queue.push(GroupRead::incoming(ticket, header));
+                self.progress_group_reads();
+            }
+            Decision::GroupProgress => self.progress_group_reads(),
+            Decision::GroupDenied => self.retire_group_read(),
+            Decision::GroupText(receipt, text) => {
+                self.group_read.take();
+                let _ = self
+                    .runtime
+                    .block_on(self.channel.submit_selective_text(receipt, text));
+            }
+            Decision::GroupRetired(chat_id) => {
+                self.group_queue
+                    .retire_where(|read| read.chat_id() == chat_id);
+                if self
+                    .group_read
+                    .as_ref()
+                    .is_some_and(|read| read.chat_id() == chat_id)
+                {
+                    self.retire_group_read();
+                }
+                if let Some(epoch) = self.verified {
+                    self.channel.retire_native_trusted_group(epoch, chat_id)?;
+                }
+            }
+            Decision::GroupDeleted(chat_id, ids) => {
+                self.group_queue.retire_where(|read| {
+                    read.chat_id() == chat_id && ids.contains(&read.message_id())
+                });
+                if self.group_read.as_ref().is_some_and(|read| {
+                    read.chat_id() == chat_id && ids.contains(&read.message_id())
+                }) {
+                    self.retire_group_read();
+                }
+                if let Some(epoch) = self.verified {
+                    self.channel
+                        .retire_deleted_group_messages(epoch, chat_id, ids)?;
+                }
+            }
+            Decision::GroupKindChanged(kind, forum, denied) => {
+                self.group_queue
+                    .retire_where(|read| read.affected_by_group_update(kind, forum, denied));
+                if self
+                    .group_read
+                    .as_mut()
+                    .is_some_and(|read| read.affected_by_group_update(kind, forum, denied))
+                {
+                    self.retire_group_read();
+                }
+                if let Some(epoch) = self.verified {
+                    self.channel
+                        .retire_native_group_kind(epoch, kind, forum, denied)?;
+                }
+            }
             Decision::TrustedPeerRead(valid) => self.finish_trusted_peer_read(valid)?,
             Decision::TrustedPeerRetired(user_id) => self.retire_trusted_peer(user_id),
             Decision::Closed => {
@@ -2352,6 +2715,106 @@ mod scheduling_tests {
         assert!(waiter.await.is_err());
         assert!(!actor.channel.native_transport_is_sealed());
         actor.channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn queued_addressed_groups_yield_to_actual_owner_final_before_next_read() {
+        use crate::{selective::raw_fixture, test_support::now};
+        use zeroclaw_config::schema::{Config, TelegramAccountConfig};
+        let mut config = Config::default();
+        config.agents.insert("agent".into(), Default::default());
+        config.channels.telegram_account.insert(
+            "private".into(),
+            TelegramAccountConfig {
+                trusted_groups: vec!["-100123:42".into()],
+                ..Default::default()
+            },
+        );
+        let mut actor = Actor::open_with_voice_config(&config).await;
+        let (owner, listener) = actor.bound_text().await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let mut queue = std::thread::spawn({
+            let channel = channel.clone();
+            move || {
+                let mut queue = GroupQueue::default();
+                for message_id in [7, 8] {
+                    let mut raw = raw_fixture(now());
+                    raw["message"]["chat_id"] = (-100123i64).into();
+                    raw["message"]["id"] = message_id.into();
+                    raw["message"]["sender_id"]["user_id"] = 43.into();
+                    raw["message"]["contains_unread_mention"] = true.into();
+                    raw["message"]["topic_id"] = serde_json::json!({"@type":"messageTopicForum","forum_topic_id":42});
+                    raw["message"]["content"]["text"] = serde_json::json!({
+                        "@type":"formattedText","text":"@self hello",
+                        "entities":[{"@type":"textEntity","offset":0,"length":5,"type":{"@type":"textEntityTypeMention"}}]
+                    });
+                    let header = GroupHeader::from_message(
+                        serde_json::from_value(raw["message"].clone()).unwrap(), 11, now()
+                    ).unwrap();
+                    let window = channel.begin_selective_receive_for(epoch).unwrap();
+                    let ticket = channel.begin_native_group_verification(window, header.anchor).unwrap();
+                    queue.push(GroupRead::incoming(ticket, header));
+                }
+                queue
+            }
+        }).join().unwrap();
+
+        // On the genuine idle boundary after a group read, queued groups
+        // have no preference yet. The existing owner offer gets its turn.
+        assert!(queue.pop_preferred().is_none());
+        let response = ChannelSend::reply_to(&owner, "private final");
+        let mut waiter = Box::pin(channel.send_final(&response));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut submission = prepare_send(channel.clone(), ENROLLMENT, epoch, offer, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        queue.note_ordinary_progress();
+        assert!(submission.group_anchor().is_none());
+        let request = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+        assert_eq!(request["chat_id"], 42);
+        submission.begin_native_handoff().unwrap();
+        let mut native = serde_json::json!({
+            "@type":"message","id":123,"chat_id":42,
+            "sender_id":{"@type":"messageSenderUser","user_id":11},
+            "is_outgoing":true,"paid_message_star_count":0,
+            "sending_state":{"@type":"messageSendingStatePending","sending_id":1}
+        });
+        submission
+            .bind_local_meta(serde_json::from_value(native.clone()).unwrap())
+            .unwrap();
+        native["id"] = 124.into();
+        native["sending_state"] = serde_json::Value::Null;
+        submission.observe_terminal_meta(
+            serde_json::from_value(serde_json::json!({
+                "@type":"updateMessageSendSucceeded","old_message_id":123,"message":native
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            submission.complete_native(&channel, epoch).await.unwrap(),
+            SubmissionOutcome::Delivered
+        );
+        waiter.await.unwrap();
+
+        // Once that normal outbound turn has progressed and completed, one
+        // queued candidate gets preference. The next boundary yields again.
+        assert_eq!(queue.pop_preferred().unwrap().message_id(), 7);
+        assert!(queue.pop_preferred().is_none());
+        // There is no second outbound offer at this idle boundary.
+        assert!(actor.outbound.try_recv().is_err());
+        assert_eq!(queue.pop_current().unwrap().message_id(), 8);
+        channel.close().await.unwrap();
         listener.await.unwrap().unwrap();
     }
 

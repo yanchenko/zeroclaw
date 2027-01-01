@@ -161,7 +161,10 @@ impl PreparedSend {
         sending_id: i32,
     ) -> Result<Self> {
         ensure!(
-            (claim.chat_id() == owner.owner_chat_id || claim.is_trusted_private_text())
+            (Some(claim.chat_id())
+                == zeroclaw_channels::telegram_account::ChatId::from_private(owner.owner_chat_id)
+                || claim.is_trusted_private_text()
+                || claim.is_trusted_group_text())
                 && sending_id > 0
                 && claim.text().len() <= MAX_ACCOUNT_TEXT_BYTES
                 && (!claim.text().trim().is_empty()
@@ -171,7 +174,8 @@ impl PreparedSend {
                     )),
             "account claimed send denied"
         );
-        let chat_id = id(claim.chat_id())?;
+        let chat_id = Int53::new(claim.chat_id().get())
+            .ok_or_else(|| anyhow::Error::msg("invalid claimed chat ID"))?;
         let self_id = id(owner.self_id)?;
         if let Some(
             AccountDraftAction::Edit { message_id, .. } | AccountDraftAction::Delete { message_id },
@@ -235,9 +239,28 @@ impl PreparedSend {
                 None,
             )
         };
+        let topic_id = claim
+            .group_anchor()
+            .and_then(|anchor| anchor.target.topic())
+            .map(|topic| -> Result<_> {
+                use tdlib_native::api::types::MessageTopic;
+                use zeroclaw_channels::telegram_account::AccountGroupTopic;
+                match topic {
+                    AccountGroupTopic::Forum(forum_topic_id) => {
+                        Ok(Box::new(MessageTopic::MessageTopicForum { forum_topic_id }))
+                    }
+                    AccountGroupTopic::Thread(message_thread_id) => {
+                        Ok(Box::new(MessageTopic::MessageTopicThread {
+                            message_thread_id: Int53::new(message_thread_id)
+                                .ok_or_else(|| anyhow::Error::msg("invalid group thread ID"))?,
+                        }))
+                    }
+                }
+            })
+            .transpose()?;
         let request = SendMessage {
             chat_id,
-            topic_id: None,
+            topic_id,
             reply_to,
             options: Some(Box::new(MessageSendOptions::MessageSendOptions {
                 suggested_post_info: None,
@@ -460,12 +483,20 @@ impl PreparedSend {
         self.outcome
     }
 
+    fn matches_outgoing(&self, message: &MessageMeta) -> bool {
+        message.outgoing(self.chat_id, self.self_id)
+            && self
+                .claim
+                .group_anchor()
+                .is_none_or(|anchor| message.matches_group_reply(anchor))
+    }
+
     pub(super) fn bind_local_meta(&mut self, message: MessageMeta) -> Result<()> {
         ensure!(
             self.request.is_none() && self.temp_id.is_none() && self.outcome.is_none(),
             "account local response state denied"
         );
-        if !message.outgoing(self.chat_id, self.self_id) || !message.pending(self.sending_id) {
+        if !self.matches_outgoing(&message) || !message.pending(self.sending_id) {
             self.unknown();
             anyhow::bail!("account local pending response denied");
         }
@@ -530,7 +561,7 @@ impl PreparedSend {
         {
             return;
         }
-        let terminal = if meta.message.outgoing(self.chat_id, self.self_id) {
+        let terminal = if self.matches_outgoing(&meta.message) {
             match meta.kind.as_str() {
                 "updateMessageSendSucceeded"
                     if meta.message.succeeded()
@@ -574,6 +605,23 @@ impl PreparedSend {
             "account draft properties unverified"
         );
         channel.validate_native_claim(epoch, &self.claim).await
+    }
+    pub(super) fn group_anchor(
+        &self,
+    ) -> Option<zeroclaw_channels::telegram_account::AccountGroupAnchor> {
+        self.claim.group_anchor()
+    }
+    pub(super) fn group_kind(
+        &self,
+    ) -> Option<zeroclaw_channels::telegram_account::AccountGroupKind> {
+        self.claim.group_kind()
+    }
+    pub(super) fn begin_native_group_handoff(
+        &self,
+        anchor: zeroclaw_channels::telegram_account::AccountGroupAnchor,
+        verified_at: std::time::Instant,
+    ) -> Result<()> {
+        self.claim.begin_native_group_handoff(anchor, verified_at)
     }
     pub(super) fn begin_native_handoff(&self) -> Result<()> {
         ensure!(
@@ -1204,11 +1252,25 @@ mod tests {
             Case::LocalFirst => {
                 submission.bind_local_meta(local(1)).unwrap();
                 assert_eq!(submission.outcome(), None);
-                // Another private chat may have the same local message ID.
-                let mut unrelated = success(789);
-                unrelated.message.chat_id = Int53::new(43).unwrap();
-                submission.observe_terminal_meta(unrelated);
-                assert_eq!(submission.outcome(), None);
+                // Unrelated real TDLib story-reply sends lack the message
+                // reply anchor fields. Decode the exact TerminalMeta used
+                // by NativeSend::update while this receipt is in flight.
+                // Another chat may have the same local ID; the same chat
+                // may have a separate manually sent story reply.
+                for (chat_id, old_message_id) in [(43, 123), (42, 999)] {
+                    let mut unrelated = message(789, serde_json::Value::Null);
+                    unrelated["chat_id"] = chat_id.into();
+                    unrelated["reply_to"] = serde_json::json!({
+                        "@type":"messageReplyToStory","story_poster_chat_id":43,"story_id":7
+                    });
+                    let terminal: TerminalMeta = serde_json::from_value(serde_json::json!({
+                        "@type":"updateMessageSendSucceeded","old_message_id":old_message_id,
+                        "message":unrelated
+                    }))
+                    .unwrap();
+                    submission.observe_terminal_meta(terminal);
+                    assert_eq!(submission.outcome(), None);
+                }
                 submission.observe_terminal_meta(success(456));
                 SubmissionOutcome::Delivered
             }
@@ -2048,5 +2110,149 @@ mod tests {
         for case in [Case::Conflict, Case::CachedDelete, Case::WrongSendingId] {
             actual_flow(case).await;
         }
+    }
+
+    #[tokio::test]
+    async fn group_final_native_request_has_exact_topic_reply_and_fresh_one_use_handoff() {
+        use crate::test_support::now;
+        use zeroclaw_channels::telegram_account::{
+            AccountGroupAnchor, AccountGroupKind, AccountGroupTarget, AccountGroupTopic, ChatId,
+            TextUpdate,
+        };
+        use zeroclaw_config::schema::{Config, TelegramAccountConfig};
+        let mut config = Config::default();
+        config.agents.insert("agent".into(), Default::default());
+        config.channels.telegram_account.insert(
+            "private".into(),
+            TelegramAccountConfig {
+                trusted_groups: vec!["-100123:42".into()],
+                ..Default::default()
+            },
+        );
+        let mut actor = Actor::open_with_voice_config(&config).await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let anchor = AccountGroupAnchor {
+            target: AccountGroupTarget::new(
+                ChatId::new(-100123).unwrap(),
+                Some(AccountGroupTopic::Forum(42)),
+            )
+            .unwrap(),
+            sender_id: 43,
+            message_id: 7,
+            sent_at_secs: now(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listener_channel = channel.clone();
+        let listener = ::zeroclaw_spawn::spawn!(async move { listener_channel.listen(tx).await });
+        let receipt = std::thread::spawn({
+            let channel = channel.clone();
+            move || {
+                let window = channel.begin_selective_receive_for(epoch).unwrap();
+                let ticket = channel
+                    .begin_native_group_verification(window, anchor)
+                    .unwrap();
+                channel
+                    .finish_native_group_verification(
+                        ticket,
+                        AccountGroupKind::Super(123),
+                        std::time::Instant::now(),
+                    )
+                    .unwrap()
+            }
+        })
+        .join()
+        .unwrap();
+        channel
+            .submit_selective_text(
+                receipt,
+                TextUpdate {
+                    chat_id: anchor.target.chat_id(),
+                    sender_id: anchor.sender_id,
+                    message_id: anchor.message_id,
+                    sent_at_secs: anchor.sent_at_secs,
+                    ordinary_private_human: false,
+                    safe_unforwarded_non_ephemeral: true,
+                    body: "group request".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let inbound = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(channel.admit_inbound(&inbound).await.unwrap());
+        let history = zeroclaw_channels::orchestrator::conversation_history_key(&inbound);
+        channel
+            .inbound_runtime_bound(&inbound, "agent", &history)
+            .await
+            .unwrap();
+        let response = ChannelSend::reply_to(&inbound, "group reply");
+        let (result, ()) =
+            tokio::join!(channel.send_final(&response), async {
+                let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut submission =
+                    crate::native_owner::prepare_send(channel.clone(), ENROLLMENT, epoch, offer, 1)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let request = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+                assert_eq!(request["chat_id"], -100123);
+                assert_eq!(request["topic_id"]["@type"], "messageTopicForum");
+                assert_eq!(request["topic_id"]["forum_topic_id"], 42);
+                assert_eq!(request["reply_to"]["message_id"], 7);
+                assert!(submission.take_request().is_none());
+                assert!(submission.begin_native_handoff().is_err());
+                assert!(
+                    submission
+                        .begin_native_group_handoff(anchor, std::time::Instant::now())
+                        .is_err()
+                );
+                submission.authorize_handoff(&channel, epoch).await.unwrap();
+                let stale = std::time::Instant::now() - Duration::from_secs(3);
+                assert!(
+                    submission
+                        .begin_native_group_handoff(anchor, stale)
+                        .is_err()
+                );
+                submission
+                    .begin_native_group_handoff(anchor, std::time::Instant::now())
+                    .unwrap();
+                assert!(
+                    submission
+                        .begin_native_group_handoff(anchor, std::time::Instant::now())
+                        .is_err()
+                );
+                let mut local_wire = message(
+                    123,
+                    serde_json::json!({"@type":"messageSendingStatePending","sending_id":1}),
+                );
+                local_wire["chat_id"] = (-100123i64).into();
+                local_wire["topic_id"] =
+                    serde_json::json!({"@type":"messageTopicForum","forum_topic_id":42});
+                local_wire["reply_to"] = serde_json::json!({
+                    "@type":"messageReplyToMessage","chat_id":-100123,"message_id":7,
+                    "origin_send_date":0,"checklist_task_id":0,"poll_option_id":""
+                });
+                submission
+                    .bind_local_meta(serde_json::from_value(local_wire.clone()).unwrap())
+                    .unwrap();
+                local_wire["id"] = 124.into();
+                local_wire["sending_state"] = serde_json::Value::Null;
+                submission.observe_terminal_meta(serde_json::from_value(serde_json::json!({
+                "@type":"updateMessageSendSucceeded","old_message_id":123,"message":local_wire
+            })).unwrap());
+                assert_eq!(
+                    submission.complete_native(&channel, epoch).await.unwrap(),
+                    SubmissionOutcome::Delivered
+                );
+            });
+        result.unwrap();
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
     }
 }
