@@ -592,7 +592,7 @@ mod tests {
     use super::*;
     use crate::test_support::{Actor, ENROLLMENT};
     use std::{future::Future, task::Poll, time::Duration};
-    use zeroclaw_api::channel::{Channel, SendMessage as ChannelSend};
+    use zeroclaw_api::channel::{Channel, ProgressEvent, SendMessage as ChannelSend};
 
     fn message(id: i64, sending: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
@@ -656,6 +656,7 @@ mod tests {
                     .unwrap();
             let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
             assert_eq!(wire["chat_id"], 42);
+            assert_ne!(wire["input_message_content"]["text"]["text"], "...");
             submission.begin_native_handoff().unwrap();
             // Terminal success arriving before the local temporary receipt is
             // still correlated; actor must retain 456, never temporary 123.
@@ -667,20 +668,81 @@ mod tests {
             );
         });
         let draft = draft.unwrap().unwrap();
-        actor
-            .channel
+        channel
+            .update_draft_lifecycle("42", &draft, ProgressEvent::Received)
+            .await
+            .unwrap();
+        channel
+            .update_draft_lifecycle("42", &draft, ProgressEvent::Planning)
+            .await
+            .unwrap();
+        assert!(actor.outbound.try_recv().is_err());
+
+        // Only typed, localized chrome may be shown before an answer.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        channel
+            .update_draft_progress("42", &draft, "raw tool status: private-path")
+            .await
+            .unwrap();
+        assert!(actor.outbound.try_recv().is_err());
+        let (progressed, ()) = tokio::join!(
+            channel.update_draft_lifecycle("42", &draft, ProgressEvent::RunningTool),
+            async {
+                let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut submission =
+                    crate::native_owner::prepare_send(channel.clone(), ENROLLMENT, epoch, offer, 2)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert!(submission.accept_draft_properties(true, false));
+                let wire = serde_json::to_value(submission.draft_edit_request(|_| None).unwrap())
+                    .unwrap();
+                assert_eq!(wire["chat_id"], 42);
+                assert_eq!(wire["message_id"], 456);
+                let text = wire["input_message_content"]["text"]["text"]
+                    .as_str()
+                    .unwrap();
+                assert!(!text.is_empty());
+                assert!(!text.contains("private-path"));
+                assert_eq!(text, submission.claim.text());
+                submission.authorize_handoff(&channel, epoch).await.unwrap();
+                submission.begin_native_handoff().unwrap();
+                submission.draft_edit_result(Ok(serde_json::from_value(message(
+                    456,
+                    serde_json::Value::Null,
+                ))
+                .unwrap()));
+                assert_eq!(
+                    submission.complete_native(&channel, epoch).await.unwrap(),
+                    SubmissionOutcome::Delivered
+                );
+            }
+        );
+        progressed.unwrap();
+
+        // An answer attempt within the interval is coalesced, not replaced
+        // by a later lifecycle event once that interval has elapsed.
+        channel
             .update_draft("42", &draft, "too soon")
             .await
             .unwrap();
         assert!(actor.outbound.try_recv().is_err());
         tokio::time::sleep(Duration::from_millis(1100)).await;
+        channel
+            .update_draft_lifecycle("42", &draft, ProgressEvent::WaitingOnModel)
+            .await
+            .unwrap();
+        assert!(actor.outbound.try_recv().is_err());
         let (edited, ()) = tokio::join!(channel.update_draft("42", &draft, "**preview**"), async {
             let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
                 .await
                 .unwrap()
                 .unwrap();
             let mut submission =
-                crate::native_owner::prepare_send(channel.clone(), ENROLLMENT, epoch, offer, 2)
+                crate::native_owner::prepare_send(channel.clone(), ENROLLMENT, epoch, offer, 3)
                     .await
                     .unwrap()
                     .unwrap();
@@ -725,7 +787,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let mut submission =
-                crate::native_owner::prepare_send(channel.clone(), ENROLLMENT, epoch, offer, 3)
+                crate::native_owner::prepare_send(channel.clone(), ENROLLMENT, epoch, offer, 4)
                     .await
                     .unwrap()
                     .unwrap();
