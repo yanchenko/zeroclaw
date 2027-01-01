@@ -1,21 +1,20 @@
 # Speech-to-speech providers — upstream contribution roadmap
 
-**Snapshot: 2027-01-01 UTC.** [Fork](https://github.com/yanchenko/zeroclaw) · [Telegram feature parity](./TELEGRAM-FEATURE-PARITY.md). This is a living contribution map, not a release announcement or authorization to merge. The table records source and the exact-head combined status observed during review; a green fork Fast run is scoped, not Full, and neither is live validation.
+**Snapshot: 2027-01-01 06:53 UTC.** [Fork](https://github.com/yanchenko/zeroclaw) · [Telegram feature parity](./TELEGRAM-FEATURE-PARITY.md). This is a living contribution map, not a release announcement or authorization to merge. The table records source and the exact-head combined status observed during review; a green fork Fast run is scoped, not Full, and neither is live validation.
 
 ## Agreed consolidation and submission order (2027-01-01)
 
-Provider-first restructuring is approved for the fork; upstream submission is not yet authorized. Existing PRs and branches are retained until their reviewed replacements and all dependent changes are verified. The goal is about eight independent provider PRs (nine if the shared broker warrants its own review), not to submit the current mixed fork stack unchanged.
+Provider-first restructuring is approved for the fork; upstream submission is not yet authorized. Existing PRs and branches are retained until their reviewed replacements and all dependent changes are verified. The latest review folds #26 into the owned audio foundation. The goal is roughly seven provider PRs (eight if the shared broker warrants its own review), not to submit the current mixed fork stack unchanged.
 
 | Order | Replacement scope | Existing source slices | Status |
 |---|---|---|---|
-| 1 | Gemini attachment/lifecycle fix | #23 | Existing independent PR; retain |
-| 2 | Exact session routing fix | #26 | Existing independent PR; retain |
-| 3 | Owned Gemini connection + host PCM media | #22 + #27, after #23/#26 source | In progress; exact current fork base checked, independent precode review passed |
-| 4 | Named Gemini in **Speech-to-Speech Providers**, wired to an actual host PCM consumer | #41 + genuinely shared provider config/factory pieces | Planned; no inert config-only choices or claimed standalone microphone delivery |
-| 5 | GPT Live official API-key backend and first real consumer of the shared broker | #36–#38 + provider-only part of #88 | Planned; common wire/media helpers once |
-| 6 | Grok official API-key backend | #40, shared transport pieces of #42, provider-only part of #87 | Planned; reuse broker, explicit official credentials |
-| 7 | GPT Live subscription auth/connection | Subscription-specific parts of #38/#70/#78 | Planned; separate from billed API mode |
-| 8 | Grok subscription auth/connection | Subscription-specific parts of #42/#78 | Planned; separate from billed API mode |
+| 1 | Gemini attachment/lifecycle hardening | [#23](https://github.com/yanchenko/zeroclaw/pull/23) | Independent source GO; current upstream transport inert, actual Telegram lease/async cleanup overlap reachable. [33 scoped tests green](https://github.com/yanchenko/zeroclaw/actions/runs/53067950749); test-only [RED #109](https://github.com/yanchenko/zeroclaw/pull/109) pending, no merge. Verify actual RED and rebase product patch to current upstream before submission. |
+| 2 | Owned Gemini connection + host PCM media + exact routing | #22 + #27 + #26 on #23 | Published [Draft #110](https://github.com/yanchenko/zeroclaw/pull/110), exact [79933f08](https://github.com/yanchenko/zeroclaw/commit/79933f08dc0ebddbafbd60c6dea34de4f0fb99a2), independent source GO, current CI pending. Adds real owned-session cancellation into the admitted agent turn and production multi-router tests. #26 not an independently proven live misroute; preserve useful admission contract, centralize actual hook route validation. |
+| 3 | Named Gemini in **Speech-to-Speech Providers**, wired to an actual host PCM consumer | #41 + genuinely shared provider config/factory pieces | Source implementation under review; explicit configured proxy Environment snapshot corrected, exact combined CI and publication pending. No inert config-only choices or claimed standalone microphone delivery. |
+| 4 | GPT Live official API-key backend and first real consumer of the shared broker | #36–#38 + provider-only part of #88 | Planned; common wire/media helpers once |
+| 5 | Grok official API-key backend | #40, shared transport pieces of #42, provider-only part of #87 | Planned; reuse broker, explicit official credentials |
+| 6 | GPT Live subscription auth/connection | Subscription-specific parts of #38/#70/#78 | Planned; separate from billed API mode |
+| 7 | Grok subscription auth/connection | Subscription-specific parts of #42/#78 | Planned; separate from billed API mode |
 
 Telegram Account follows the independent provider stack, not vice versa. Keep one named provider selector in Telegram, with its existing channel-specific call permission and runtime binding; standalone text does not require voice activation. #87/#88 currently mix provider and Telegram work, so extract reviewed source rather than merely retargeting them. Retire superseded PRs only when their complete source intent, original evidence links, and active dependencies are preserved. Keep API-key and subscription paths distinct; never silently fall back to billed credentials.
 
@@ -25,7 +24,7 @@ The existing upstream Gemini Live broker is the contract to extend: [accepted RF
 
 **Recommended review order:** Gemini correctness and owned media first; then demonstrate a second real backend using the existing broker, and add typed configuration plus independent auth/provider session factories. The explicit official API-key path is a distinct review from subscription access. Subscription protocol/entitlement, availability, billing and maintenance need their own review; neither transport nor a successful past call guarantees supported subscription use. A provider-only submission must not import TDLib/tgcalls, Telegram account configuration or a native owner/consent lease. A provider factory still needs an authorization/ownership input and bounded endpoint; the Telegram-specific implementation of that input belongs in the later integration.
 
-## Provider-first contribution batches (proposed ordering, not current Git ancestry)
+## Original source-slice inventory (historical analysis; new order above supersedes these batches)
 
 | Batch | Existing fork work | Capability after the batch | Review focus / remaining work |
 |---|---|---|---|
@@ -135,6 +134,12 @@ Each row records the PR's actual configured base branch and head branch, not the
 | [#16](https://github.com/yanchenko/zeroclaw/pull/16) feat(voice): prototype GPT Live and Grok voice providers | `master` → `feat/gpt-live` | [`0b9407a6`](https://github.com/yanchenko/zeroclaw/commit/0b9407a68bf769f8a58216bea1c8fd69b52017bb) | Closed/unmerged | [failure](https://github.com/yanchenko/zeroclaw/actions/runs/52978581811) | — |
 | [#24](https://github.com/yanchenko/zeroclaw/pull/24) fix(telegram): scope typing refresh to each chat | `ci/base` → `upstream-prep/telegram-bot-scoped-typing` | [`71934366`](https://github.com/yanchenko/zeroclaw/commit/71934366a886b48c629bf380dc3fc0e9ed9abdfc) | Open/Ready | [pending](https://github.com/yanchenko/zeroclaw/actions/runs/53072973708) | [success](https://github.com/yanchenko/zeroclaw/actions/runs/53073275920) |
 | [#28](https://github.com/yanchenko/zeroclaw/pull/28) fix(provider): account for OpenRouter reported spend | `ci/base` → `fix/openrouter-reported-cost` | [`aa13f59e`](https://github.com/yanchenko/zeroclaw/commit/aa13f59e29db9c2cb762fb7ab350108f7dd83a10) | Open/Ready | [pending](https://github.com/yanchenko/zeroclaw/actions/runs/53072998845) | [error](https://github.com/yanchenko/zeroclaw/actions/runs/53073207000) |
+
+## Latest review and publication checkpoints
+
+- #23: actual Telegram call path uses registered Gemini owned media; a quickly repeated call may overlap old provider cleanup. This is preparatory hardening, not a reported live upstream incident. [#109](https://github.com/yanchenko/zeroclaw/pull/109) is a test-only fork checkpoint for five exact regressions; expected failures require actual CI proof.
+- #110: [current combined Draft](https://github.com/yanchenko/zeroclaw/pull/110) direct base #23. Source review confirmed the strict media receipt's child cancellation reaches the parked agent future and subsequent tool loop; replacement call test uses actual multi-router with fake transport. Old #27 CI is historical, not proof of the new commit. #26's previous full CI excluded opt-in voice tests; prior single-router negative fixture was test-only. Registered route alteration through a supported inbound hook is a real boundary; do not describe unsupported qualified spellings as normal provider inputs.
+- Keep old #22/#26/#27 open and their refs intact until replacement source, applicable exact CI, and every active dependent base are verified. Transfer relevant original evidence and review context before closing. No merge or upstream submission yet.
 
 ## Maintaining this wiki
 
