@@ -3963,6 +3963,71 @@ mod tests {
     use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
 
     #[tokio::test]
+    async fn close_with_yields_while_draining_buffered_peer_frames() {
+        use std::cell::Cell;
+        use tokio_tungstenite::{
+            WebSocketStream,
+            tungstenite::{
+                Message as WireMessage,
+                protocol::{CloseFrame, Role, frame::coding::CloseCode},
+            },
+        };
+
+        const BURST: usize = 1024;
+        // Empty masked Pong frames followed by an empty masked Close frame.
+        // They fit into one WebSocket read buffer and are already received
+        // before the server initiates its closing handshake.
+        let mut frames = [0x8a, 0x80, 0, 0, 0, 0].repeat(BURST);
+        frames.extend_from_slice(&[0x88, 0x80, 0, 0, 0, 0]);
+        let (transport, _peer) = tokio::io::duplex(64);
+        let socket =
+            WebSocketStream::from_partially_read(transport, frames, Role::Server, None).await;
+        let (sender, receiver) = socket.split();
+
+        let mut sender = sender.with(|frame: Message| {
+            futures_util::future::ready(Ok::<_, tokio_tungstenite::tungstenite::Error>(
+                match frame {
+                    Message::Close(Some(close)) => WireMessage::Close(Some(CloseFrame {
+                        code: CloseCode::from(close.code),
+                        reason: close.reason.as_str().to_owned().into(),
+                    })),
+                    other => panic!("unexpected outgoing frame: {other:?}"),
+                },
+            ))
+        });
+        let ignored = Cell::new(0);
+        let acknowledged = Cell::new(false);
+        let mut receiver = receiver.map(|frame| match frame.map_err(axum::Error::new)? {
+            WireMessage::Pong(payload) => {
+                ignored.set(ignored.get() + 1);
+                Ok(Message::Pong(payload))
+            }
+            WireMessage::Close(None) => {
+                acknowledged.set(true);
+                Ok(Message::Close(None))
+            }
+            other => panic!("unexpected incoming frame: {other:?}"),
+        });
+
+        // The observer is polled only after the first close_with poll returns.
+        // A yield before any Pong is not evidence that draining cooperates.
+        let (_, observed) = tokio::join!(
+            biased;
+            close_with(&mut sender, &mut receiver, 1001, "restart"),
+            async { ignored.get() },
+        );
+        assert_eq!(ignored.get(), BURST);
+        assert!(
+            acknowledged.get(),
+            "peer close acknowledgement was not consumed"
+        );
+        assert!(
+            observed > 0 && observed < BURST,
+            "draining monopolized a poll or never began: {observed}/{BURST}",
+        );
+    }
+
+    #[tokio::test]
     async fn websocket_session_prompt_context_rejects_an_over_budget_write() {
         use serde_json::json;
         use zeroclaw_api::tool::Tool;
