@@ -1029,9 +1029,7 @@ impl WebAccountController {
         // Scope checks do not mutate the vault; perform them before the
         // expensive native verification, and never write a new pending scope
         // or acquire native ownership unless the installation is trusted.
-        if let Some(existing) = plan.existing {
-            saved_repair_record(&plan, &form, existing)?;
-        } else if plan.state.exists() {
+        if plan.existing.is_none() && plan.state.exists() {
             read_pending_scope(&plan, &form.operator, Some(form.api_id), &form.api_hash)?;
         }
         ensure!(
