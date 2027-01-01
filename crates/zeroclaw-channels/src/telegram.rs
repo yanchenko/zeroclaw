@@ -11736,6 +11736,17 @@ impl Channel for TelegramChannel {
             outbound_text: Implemented,
             final_text_reply: Implemented,
             free_form_ask: Unknown,
+            draft_updates: Implemented,
+            explicit_reaction_add: Unsupported,
+            reaction_remove: Unsupported,
+            outbound_attachments: Unsupported,
+            final_reply_attachment: Unsupported,
+            final_reply_sticker: Implemented,
+            bound_text_question: Unsupported,
+            turn_approval: Implemented,
+            sop_approval: Implemented,
+            typing_indicator: Implemented,
+            automatic_ack: Implemented,
         })
     }
 
@@ -13669,9 +13680,10 @@ mod tests {
             .unwrap();
         assert!(report.success);
         assert_eq!(report.output.data().unwrap()["channel"], "telegram.fixture");
-        assert_eq!(
-            report.output.data().unwrap()["native_poll"]["readiness"],
-            "available"
+        crate::channel_capability_contract::assert_discovery_report(
+            report.output.data().unwrap(),
+            false,
+            "available",
         );
         assert_eq!(reads.load(Ordering::SeqCst), 1, "one peer policy per probe");
         let poll = PollTool::new(security, channels);

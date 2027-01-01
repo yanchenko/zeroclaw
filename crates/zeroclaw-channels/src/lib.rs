@@ -6,6 +6,8 @@
 #![cfg_attr(not(test), deny(clippy::string_slice))]
 
 pub mod allowlist;
+#[cfg(test)]
+mod channel_capability_contract;
 // Ungated: the reader-aligned paired-identity writer is now shared by every
 // writer of an `external_peers` grant, including the CLI/API bind core and the
 // Telegram and LINE pairing paths, none of which are wechat/whatsapp-web.
