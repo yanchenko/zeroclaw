@@ -1738,7 +1738,7 @@ mod tests {
         let listener = ::zeroclaw_spawn::spawn!(async move { channel.listen(tx).await });
         use super::inbound_contract::{self, StickerFormat};
         for (index, case) in inbound_contract::STICKER_CASES.into_iter().enumerate() {
-            let id = index + 7;
+            let id = u64::try_from(index).unwrap() + 7;
             let format = match case.format {
                 StickerFormat::Static => "stickerFormatWebp",
                 StickerFormat::Animated => "stickerFormatTgs",
