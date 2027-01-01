@@ -822,7 +822,7 @@ impl WebAccountController {
         );
         let requested = config.telegram_account_native_library_path(alias);
         let library = requested.canonicalize().unwrap_or(requested);
-        let digest = digest_library(&library).ok();
+        let digest = super::native_trust::installed_diagnostic_digest(&library);
         let trusted = super::native_trust::verify_installed_trust(&library)
             .ok()
             .is_some_and(|verified| digest == Some(verified));
@@ -2256,7 +2256,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn untrusted_native_artifact_reports_hash_but_cannot_claim_native_lease() {
+    async fn untrusted_native_artifact_reports_path_but_cannot_claim_native_lease() {
         let (_dir, cfg) = fixture();
         let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
         let controller = WebAccountController::default();
@@ -2264,9 +2264,13 @@ mod tests {
         let diagnostic = controller
             .native_library_status(&cfg, "private", "shared-operator")
             .unwrap();
+        assert_eq!(diagnostic.sha256, None);
         assert_eq!(
-            diagnostic.sha256.as_deref(),
-            Some(preview.native_digest.as_str())
+            diagnostic.path,
+            plan(&cfg, "private", "agent")
+                .unwrap()
+                .library
+                .to_string_lossy()
         );
         assert!(!diagnostic.trusted);
         assert!(

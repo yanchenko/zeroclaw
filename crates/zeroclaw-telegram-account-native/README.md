@@ -91,7 +91,11 @@ or digest: if an existing exact scope does not match, use an explicit repair
 or enrollment procedure instead.
 
 The runtime refuses automatic trust before native load on unsupported platforms,
-missing/changed pins, writable paths, dependency or loader cache changes, or
-unsafe process/loader context. After system-library updates the administrator
-must explicitly revalidate/reinstall the trusted pin. An unsigned adjacent
+missing/changed pins, writable paths, unprotected dependencies, or unsafe
+process/loader context. Standard root-protected system libraries are trusted
+as part of the OS administrator boundary; OS upgrades may require a daemon
+restart but not new enrollment consent. Independently verified nonstandard
+bundled dependencies require explicit --bundled-library PATH=SHA256 pins.
+This is not protection against a malicious OS administrator or a process
+already executing arbitrary code as the service user. An unsigned adjacent
 manifest or a binary's post-load reported version is not a trust anchor.

@@ -1,6 +1,7 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """Root-admin installation of an independently verified Linux TDLib artifact."""
 import argparse
+from collections import deque
 import hashlib
 import json
 import os
@@ -52,10 +53,57 @@ def protected_directory(path):
     protected(path, directory=True)
 
 
+def protected_resolution(raw):
+    require(raw.is_absolute(), f"Relative loader path: {raw}")
+    queue = deque(raw.parts)
+    path = Path("/")
+    links = 0
+    while queue:
+        part = queue.popleft()
+        if part == "/":
+            path = Path("/")
+            continue
+        if part == "..":
+            path = path.parent
+            continue
+        entry = path / part
+        info = entry.lstat()
+        require(info.st_uid == 0 and (stat.S_ISLNK(info.st_mode) or not info.st_mode & 0o022),
+                f"Unprotected raw loader path: {entry}")
+        if stat.S_ISLNK(info.st_mode):
+            links += 1
+            require(links <= 40, "Loader symlink loop")
+            queue.extendleft(reversed(Path(os.readlink(entry)).parts))
+        else:
+            require(not queue or stat.S_ISDIR(info.st_mode), f"Invalid loader ancestor: {entry}")
+            path = entry
+    protected(path)
+    require(raw.resolve(strict=True) == path, "Loader resolution changed")
+    return path
+
+
 def tool(path, *args):
-    executable = Path(path).resolve(strict=True)
-    protected(executable)
-    return subprocess.check_output([str(executable), *args], env=ENV, text=True)
+    executable = protected_resolution(Path(path))
+    timeout = protected_resolution(Path("/usr/bin/timeout"))
+    with subprocess.Popen([str(timeout), "--kill-after=1s", "5s", str(executable), *args],
+                          env=ENV, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        output = process.stdout.read(2 * 1024 * 1024 + 1)
+        if len(output) > 2 * 1024 * 1024:
+            process.kill()
+            require(False, "Static inspection output exceeds bound")
+        require(process.wait() == 0, f"Inspection failed: {path}")
+    return output.decode()
+
+
+def read_regular(path, maximum):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_size <= maximum,
+                f"Not a bounded regular artifact: {path}")
+        data = source.read(maximum + 1)
+        require(len(data) <= maximum, f"Artifact exceeds bound: {path}")
+        return data
 
 
 def elf_identity(path):
@@ -74,7 +122,11 @@ def needed(path):
     return names
 
 
-def system_dependencies(artifact):
+def standard(path):
+    return any(path.is_relative_to(root) for root in ("/usr/lib", "/lib", "/lib64"))
+
+
+def system_dependencies(artifact, executable, bundled):
     identity = elf_identity(artifact)
     cache = tool("/sbin/ldconfig", "-p")
     paths = {}
@@ -82,31 +134,28 @@ def system_dependencies(artifact):
         match = re.fullmatch(r"\s*(\S+)\s+\([^)]*\)\s+=>\s+(\S+)", line)
         if match:
             paths.setdefault(match.group(1), []).append(Path(match.group(2)))
-    resolved = {}
-    queue = needed(artifact)
-    require(queue, "TDLib artifact has no dynamic dependencies")
+    seen = set()
+    queue = [artifact, executable, *bundled]
     while queue:
-        name = queue.pop()
-        if name in resolved:
+        path = queue.pop()
+        if path in seen:
             continue
-        matches = set()
-        for raw in paths.get(name, []):
-            path = raw.resolve(strict=True)
-            require(any(path.is_relative_to(root) for root in ("/usr/lib", "/lib", "/lib64")),
-                    f"Dependency is outside system library directories: {path}")
-            protected(path)
-            if elf_identity(path) == identity:
-                matches.add(path)
-        require(len(matches) == 1, f"Cannot uniquely resolve system dependency {name}")
-        path = matches.pop()
-        require(any(path.is_relative_to(root) for root in ("/usr/lib", "/lib", "/lib64")),
-                f"Dependency is outside the system library directories: {path}")
-        protected(path)
-        resolved[name] = path
-        queue.extend(needed(path))
-        require(len(resolved) <= 128, "Dependency closure exceeds supported bound")
-    return [{"path": str(path), "sha256": file_sha(path)}
-            for path in sorted(set(resolved.values()))]
+        seen.add(path)
+        require(len(seen) <= 128 and elf_identity(path) == identity,
+                f"Dependency architecture or bound mismatch: {path}")
+        for name in needed(path):
+            matches = set()
+            for raw in paths.get(name, []):
+                require(standard(raw) or raw.is_relative_to("/usr/local/lib/zeroclaw"),
+                        f"Untrusted raw cache path: {raw}")
+                candidate = protected_resolution(raw)
+                require(standard(candidate) or candidate in bundled,
+                        f"Unpinned bundled dependency: {candidate}")
+                if elf_identity(candidate) == identity:
+                    matches.add(candidate)
+            require(matches, f"No protected compatible dependency: {name}")
+            queue.extend(matches)
+    return seen
 
 
 def service_property(unit, property_name):
@@ -123,7 +172,12 @@ def verify_service(unit, executable):
     require(OVERRIDES <= set(shlex.split(service_property(unit, "UnsetEnvironment"))),
             "Service must unset all native loader overrides before process launch")
     protected(executable)
-    needed(executable)
+    fragment = Path(service_property(unit, "FragmentPath"))
+    protected_resolution(fragment)
+    for dropin in shlex.split(service_property(unit, "DropInPaths")):
+        protected_resolution(Path(dropin))
+    require(service_property(unit, "KillMode") in ("control-group", "mixed"),
+            "Service must stop its entire process group")
     start_path = re.search(r"\bpath=([^ ;]+)", service_property(unit, "ExecStart"))
     require(start_path and Path(start_path.group(1)) == executable,
             "Service ExecStart does not match the reviewed root-protected executable")
@@ -160,6 +214,8 @@ def main():
                         help="TDLib commit pinned by the deployed Rust wrapper")
     parser.add_argument("--service-unit", required=True)
     parser.add_argument("--service-executable", type=Path, required=True)
+    parser.add_argument("--bundled-library", action="append", default=[],
+                        help="Independently verified existing protected nonstandard DSO PATH=SHA256")
     args = parser.parse_args()
     require(os.geteuid() == 0, "Run as the local OS administrator")
     require(not any(os.environ.get(key) for key in OVERRIDES), "Run with a clean loader environment")
@@ -168,10 +224,8 @@ def main():
 
     manifest_path = args.artifact_dir / "manifest.json"
     binary_path = args.artifact_dir / "libtdjson.so"
-    require(manifest_path.stat().st_size <= 65536 and binary_path.stat().st_size <= 512 * 1024 * 1024,
-            "Artifact exceeds supported size")
-    manifest_bytes = manifest_path.read_bytes()
-    binary_bytes = binary_path.read_bytes()
+    manifest_bytes = read_regular(manifest_path, 65536)
+    binary_bytes = read_regular(binary_path, 512 * 1024 * 1024)
     require(sha(manifest_bytes) == args.expected_manifest_sha256
             and sha(binary_bytes) == args.expected_binary_sha256, "Independent artifact digest mismatch")
     manifest = json.loads(manifest_bytes)
@@ -187,7 +241,15 @@ def main():
         protected(preload)
         require(not preload.read_text().strip(), "System-wide native preloads are unsupported")
     protected(CACHE)
-    cache_hash = file_sha(CACHE)
+    bundled = {}
+    for entry in args.bundled_library:
+        path_text, digest = entry.rsplit("=", 1)
+        path = Path(path_text)
+        require(path.is_relative_to("/usr/local/lib/zeroclaw") and path not in bundled
+                and re.fullmatch(r"[0-9a-f]{64}", digest), "Invalid bundled pin")
+        protected(path)
+        require(sha(read_regular(path, 512 * 1024 * 1024)) == digest, "Bundled digest mismatch")
+        bundled[path] = digest
     protected_directory(LIBRARY.parent)
     protected_directory(PIN.parent)
     # Readelf examines the exact independently verified staged bytes and never
@@ -195,8 +257,7 @@ def main():
     with tempfile.NamedTemporaryFile(dir=LIBRARY.parent) as staged:
         staged.write(binary_bytes)
         staged.flush()
-        dependencies = system_dependencies(Path(staged.name))
-    require(file_sha(CACHE) == cache_hash, "System loader cache changed during verification")
+        system_dependencies(Path(staged.name), args.service_executable, bundled)
 
     pin = {
         "schema_version": 1,
@@ -204,14 +265,18 @@ def main():
         "sha256": args.expected_binary_sha256,
         "tdlib_version": manifest["tdlib_pin"]["version"],
         "tdlib_commit": manifest["tdlib_pin"]["commit"],
-        "dependency_policy": "linux-root-protected-system-no-rpath-v1",
-        "loader_cache_sha256": cache_hash,
-        "dependencies": dependencies,
+        "service_executable": str(args.service_executable),
+        "dependency_policy": "linux-root-protected-system-v1",
+        "bundled_dependencies": [{"path": str(path), "sha256": digest}
+                                 for path, digest in sorted(bundled.items())],
     }
     # Do not overwrite a library while a service may execute it. Leave the
     # service stopped for explicit account path configuration and restart.
     tool("/usr/bin/systemctl", "stop", "--", args.service_unit)
-    require(service_property(args.service_unit, "ActiveState") != "active", "Service has not stopped")
+    require(service_property(args.service_unit, "ActiveState") == "inactive"
+            and service_property(args.service_unit, "MainPID") == "0"
+            and service_property(args.service_unit, "ControlPID") == "0",
+            "Service has not fully stopped")
     write_atomic(LIBRARY, binary_bytes, 0o644)
     write_atomic(PIN, (json.dumps(pin, indent=2) + "\n").encode(), 0o644)
     protected(LIBRARY)

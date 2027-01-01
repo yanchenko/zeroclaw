@@ -28,184 +28,490 @@ pub(super) fn verify_installed_trust(library: &Path) -> Result<[u8; 32]> {
 }
 
 #[cfg(target_os = "linux")]
-const TRUST_MANIFEST: &str = "/etc/zeroclaw/tdlib-native-trust.json";
+use linux::*;
 
 #[cfg(target_os = "linux")]
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NativeTrustPin {
-    schema_version: u32,
-    library: std::path::PathBuf,
-    sha256: String,
-    tdlib_version: String,
-    tdlib_commit: String,
-    dependency_policy: String,
-    loader_cache_sha256: String,
-    dependencies: Vec<DependencyPin>,
-}
+mod linux {
+    use super::super::authenticated_bootstrap::digest_library;
+    use super::*;
+    use std::{
+        collections::{HashMap, HashSet, VecDeque},
+        ffi::{OsStr, OsString},
+        io::Read,
+        os::unix::fs::MetadataExt,
+        path::{Component, PathBuf},
+        process::{Command, Stdio},
+    };
 
-#[cfg(target_os = "linux")]
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DependencyPin {
-    path: std::path::PathBuf,
-    sha256: String,
-}
+    const TRUST_MANIFEST: &str = "/etc/zeroclaw/tdlib-native-trust.json";
+    const MAX_ARTIFACT: u64 = 512 * 1024 * 1024;
+    const MAX_FILES: usize = 128;
+    const MAX_OUTPUT: u64 = 2 * 1024 * 1024;
 
-#[cfg(target_os = "linux")]
-fn hex(digest: &[u8; 32]) -> String {
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct NativeTrustPin {
+        schema_version: u32,
+        library: PathBuf,
+        sha256: String,
+        tdlib_version: String,
+        tdlib_commit: String,
+        service_executable: PathBuf,
+        dependency_policy: String,
+        bundled_dependencies: Vec<DependencyPin>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DependencyPin {
+        path: PathBuf,
+        sha256: String,
+    }
 
-#[cfg(target_os = "linux")]
-fn valid_digest(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-#[cfg(target_os = "linux")]
-impl NativeTrustPin {
-    fn validate(&self, actual_path: &Path, actual_hash: &[u8; 32]) -> Result<()> {
-        ensure!(
-            self.schema_version == 1
-                && self.library == actual_path
-                && self.sha256 == hex(actual_hash)
-                && self.tdlib_version == tdlib_native::TD_VERSION
-                && self.tdlib_commit == tdlib_native::TD_COMMIT
-                && self.dependency_policy == "linux-root-protected-system-no-rpath-v1"
-                && valid_digest(&self.loader_cache_sha256),
-            "TDLib installed pin mismatch"
-        );
-        ensure!(
-            !self.dependencies.is_empty() && self.dependencies.len() <= 128,
-            "TDLib dependency pin missing"
-        );
-        let mut paths = std::collections::HashSet::new();
-        for dep in &self.dependencies {
+    fn hex(digest: &[u8; 32]) -> String {
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+    fn valid_digest(digest: &str) -> bool {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }
+    fn standard(path: &Path) -> bool {
+        ["/usr/lib", "/lib", "/lib64"]
+            .iter()
+            .any(|root| path.starts_with(root))
+    }
+    fn allowed_raw(path: &Path) -> bool {
+        standard(path) || path.starts_with("/usr/local/lib/zeroclaw")
+    }
+    impl NativeTrustPin {
+        pub(super) fn validate(&self, actual_path: &Path, actual_hash: &[u8; 32]) -> Result<()> {
             ensure!(
-                ["/usr/lib", "/lib", "/lib64"]
-                    .iter()
-                    .any(|root| dep.path.starts_with(root))
-                    && valid_digest(&dep.sha256)
-                    && paths.insert(&dep.path),
-                "TDLib dependency pin invalid"
+                self.schema_version == 1
+                    && self.library == actual_path
+                    && self.sha256 == hex(actual_hash)
+                    && self.tdlib_version == tdlib_native::TD_VERSION
+                    && self.tdlib_commit == tdlib_native::TD_COMMIT
+                    && self.service_executable.is_absolute()
+                    && self.dependency_policy == "linux-root-protected-system-v1",
+                "TDLib installed pin mismatch"
+            );
+            ensure!(
+                self.bundled_dependencies.len() <= MAX_FILES,
+                "TDLib dependency pin exceeds bound"
+            );
+            let mut paths = HashSet::new();
+            for dep in &self.bundled_dependencies {
+                ensure!(
+                    dep.path.starts_with("/usr/local/lib/zeroclaw")
+                        && valid_digest(&dep.sha256)
+                        && paths.insert(&dep.path),
+                    "TDLib bundled dependency pin invalid"
+                );
+            }
+            Ok(())
+        }
+        fn allow_dependency(&self, path: &Path) -> Result<()> {
+            if standard(path) {
+                return Ok(());
+            }
+            let pin = self
+                .bundled_dependencies
+                .iter()
+                .find(|entry| entry.path == path)
+                .ok_or_else(|| {
+                    anyhow::Error::msg("Native bundled dependency is not independently pinned")
+                })?;
+            ensure!(
+                pin.sha256 == hex(&bounded_digest(path)?),
+                "Native bundled dependency changed"
+            );
+            Ok(())
+        }
+        fn service_executable(&self) -> Result<PathBuf> {
+            let actual = std::env::current_exe()?;
+            ensure!(
+                actual == self.service_executable,
+                "Native service executable path changed"
+            );
+            protected_file(&actual)?;
+            Ok(actual)
+        }
+    }
+
+    fn protected_metadata(path: &Path, meta: &std::fs::Metadata) -> Result<()> {
+        // POSIX ACL effective write access is covered by the group mode mask.
+        // Root-owned symlinks are safe only when every traversed parent and
+        // target is independently protected.
+        ensure!(
+            meta.uid() == 0 && (meta.file_type().is_symlink() || meta.mode() & 0o022 == 0),
+            "Native loader path is not administrator protected: {}",
+            path.display()
+        );
+        Ok(())
+    }
+    pub(super) fn protected_file(path: &Path) -> Result<()> {
+        ensure!(
+            path.is_absolute() && path.canonicalize()? == path,
+            "Native trust path is not canonical"
+        );
+        for (index, ancestor) in path.ancestors().enumerate() {
+            let meta = std::fs::symlink_metadata(ancestor)?;
+            protected_metadata(ancestor, &meta)?;
+            ensure!(
+                !meta.file_type().is_symlink()
+                    && if index == 0 {
+                        meta.is_file()
+                    } else {
+                        meta.is_dir()
+                    },
+                "Native trust path shape invalid"
             );
         }
         Ok(())
     }
-}
-
-#[cfg(target_os = "linux")]
-fn protected_file(path: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    ensure!(
-        path.is_absolute() && path.canonicalize()? == path,
-        "TDLib trust path is not canonical"
-    );
-    for (index, ancestor) in path.ancestors().enumerate() {
-        let meta = std::fs::symlink_metadata(ancestor)?;
-        // Root-owned files and directories only. Group mode bits also express
-        // the POSIX ACL mask: no effective write access outside the owner.
-        ensure!(
-            meta.uid() == 0 && meta.mode() & 0o022 == 0 && !meta.file_type().is_symlink(),
-            "TDLib trust path not administrator protected"
-        );
-        ensure!(
-            if index == 0 {
-                meta.is_file()
+    fn parts(path: &Path) -> Result<VecDeque<OsString>> {
+        path.components()
+            .map(|part| match part {
+                Component::RootDir => Ok(OsString::from("/")),
+                Component::ParentDir => Ok(OsString::from("..")),
+                Component::CurDir => Ok(OsString::from(".")),
+                Component::Normal(value) => Ok(value.to_os_string()),
+                _ => anyhow::bail!("Unsupported native loader path"),
+            })
+            .collect()
+    }
+    /// Do not canonicalize and then forget the loader-visible path. Walk the
+    /// raw path and each symlink target under the same root protection checks.
+    pub(super) fn protected_resolution(raw: &Path) -> Result<PathBuf> {
+        ensure!(raw.is_absolute(), "Native loader path is relative");
+        let mut queue = parts(raw)?;
+        let mut path = PathBuf::from("/");
+        let mut links = 0;
+        protected_metadata(&path, &std::fs::symlink_metadata(&path)?)?;
+        while let Some(part) = queue.pop_front() {
+            if part == "/" {
+                path = PathBuf::from("/");
+                continue;
+            }
+            if part == "." {
+                continue;
+            }
+            if part == ".." {
+                path.pop();
+                continue;
+            }
+            ensure!(
+                !path.as_os_str().is_empty(),
+                "Native loader path escapes root"
+            );
+            let entry = path.join(part);
+            let meta = std::fs::symlink_metadata(&entry)?;
+            protected_metadata(&entry, &meta)?;
+            if meta.file_type().is_symlink() {
+                links += 1;
+                ensure!(links <= 40, "Native loader symlink loop");
+                let mut target = parts(&std::fs::read_link(&entry)?)?;
+                target.append(&mut queue);
+                queue = target;
             } else {
-                meta.is_dir()
-            },
-            "TDLib trust file path invalid"
+                ensure!(
+                    queue.is_empty() || meta.is_dir(),
+                    "Native loader ancestor is not a directory"
+                );
+                path = entry;
+            }
+        }
+        protected_file(&path)?;
+        ensure!(
+            raw.canonicalize()? == path,
+            "Native loader resolution changed"
         );
+        Ok(path)
     }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn validate_process_status(status: &str) -> Result<()> {
-    let field = |name: &str| -> Result<&str> {
-        status
+    fn bounded_digest(path: &Path) -> Result<[u8; 32]> {
+        protected_file(path)?;
+        ensure!(
+            std::fs::metadata(path)?.len() <= MAX_ARTIFACT,
+            "Native artifact exceeds size bound"
+        );
+        digest_library(path)
+    }
+    pub(super) fn validate_process_status(status: &str) -> Result<()> {
+        let field = |name: &str| -> Result<&str> {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(str::trim)
+                .ok_or_else(|| anyhow::Error::msg("Native process protection status absent"))
+        };
+        let uids: Vec<u32> = field("Uid:")?
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<std::result::Result<_, _>>()?;
+        ensure!(
+            uids.len() == 4 && uids[0] != 0 && uids.iter().all(|uid| *uid == uids[0]),
+            "Native automatic trust requires an unprivileged service identity"
+        );
+        for cap in ["CapInh:", "CapPrm:", "CapEff:", "CapAmb:"] {
+            ensure!(
+                u64::from_str_radix(field(cap)?, 16)? == 0,
+                "Native service capabilities are not empty"
+            );
+        }
+        ensure!(
+            field("NoNewPrivs:")? == "1",
+            "Native service requires NoNewPrivileges"
+        );
+        Ok(())
+    }
+    pub(super) fn loader_overrides_present<K: AsRef<OsStr>, V: AsRef<OsStr>>(
+        vars: impl IntoIterator<Item = (K, V)>,
+    ) -> bool {
+        vars.into_iter().any(|(name, value)| {
+            [
+                "LD_LIBRARY_PATH",
+                "LD_PRELOAD",
+                "LD_AUDIT",
+                "LD_ORIGIN_PATH",
+            ]
+            .iter()
+            .any(|key| name.as_ref() == OsStr::new(key))
+                && !value.as_ref().is_empty()
+        })
+    }
+    fn static_tool(tool: &str, arguments: &[&OsStr]) -> Result<String> {
+        let executable = protected_resolution(Path::new(tool))?;
+        let timeout = protected_resolution(Path::new("/usr/bin/timeout"))?;
+        let mut child = Command::new(timeout)
+            .arg("--kill-after=1s")
+            .arg("5s")
+            .arg(executable)
+            .args(arguments)
+            .env_clear()
+            .env("LC_ALL", "C")
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut bytes = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::Error::msg("Native inspection pipe unavailable"))?
+            .take(MAX_OUTPUT + 1)
+            .read_to_end(&mut bytes);
+        if read.is_err() || bytes.len() as u64 > MAX_OUTPUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("Native inspection output unavailable or exceeds bound");
+        }
+        ensure!(child.wait()?.success(), "Native static inspection failed");
+        Ok(String::from_utf8(bytes)?)
+    }
+    fn elf_identity(path: &Path) -> Result<Vec<String>> {
+        let header = static_tool("/usr/bin/readelf", &[OsStr::new("-h"), path.as_os_str()])?;
+        ["Class", "Data", "Machine"]
+            .iter()
+            .map(|name| {
+                header
+                    .lines()
+                    .filter_map(|line| line.trim().split_once(':'))
+                    .find(|(field, _)| *field == *name)
+                    .map(|(_, value)| value.trim().to_owned())
+                    .ok_or_else(|| anyhow::Error::msg("Native ELF header invalid"))
+            })
+            .collect()
+    }
+    fn needed(path: &Path) -> Result<Vec<String>> {
+        let dynamic = static_tool("/usr/bin/readelf", &[OsStr::new("-dW"), path.as_os_str()])?;
+        ensure!(
+            ![
+                "(RPATH)",
+                "(RUNPATH)",
+                "(AUDIT)",
+                "(DEPAUDIT)",
+                "(FILTER)",
+                "(AUXILIARY)"
+            ]
+            .iter()
+            .any(|tag| dynamic.contains(tag)),
+            "Native object has unsupported loader directives"
+        );
+        dynamic
             .lines()
-            .find_map(|line| line.strip_prefix(name))
-            .map(str::trim)
-            .ok_or_else(|| anyhow::Error::msg("TDLib process protection status absent"))
-    };
-    let uid: u32 = field("Uid:")?
-        .split_whitespace()
-        .nth(1)
-        .ok_or_else(|| anyhow::Error::msg("TDLib effective UID absent"))?
-        .parse()?;
-    ensure!(
-        uid != 0
-            && u64::from_str_radix(field("CapPrm:")?, 16)? == 0
-            && u64::from_str_radix(field("CapEff:")?, 16)? == 0
-            && field("NoNewPrivs:")? == "1",
-        "TDLib automatic trust needs an unprivileged protected service"
-    );
-    Ok(())
+            .filter(|line| line.contains("(NEEDED)"))
+            .map(|line| {
+                let name = line
+                    .split_once("Shared library: [")
+                    .and_then(|(_, tail)| tail.trim().strip_suffix(']'))
+                    .ok_or_else(|| anyhow::Error::msg("Native dependency name invalid"))?;
+                ensure!(
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b)),
+                    "Native dependency name invalid"
+                );
+                Ok(name.into())
+            })
+            .collect()
+    }
+    fn loader_cache() -> Result<HashMap<String, Vec<PathBuf>>> {
+        protected_file(Path::new("/etc/ld.so.cache"))?;
+        let output = static_tool("/sbin/ldconfig", &[OsStr::new("-p")])?;
+        let mut cache: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for line in output.lines() {
+            if let Some((left, right)) = line.split_once(" => ") {
+                let name = left
+                    .split_whitespace()
+                    .next()
+                    .ok_or_else(|| anyhow::Error::msg("Native loader cache invalid"))?;
+                cache
+                    .entry(name.into())
+                    .or_default()
+                    .push(PathBuf::from(right.trim()));
+            }
+        }
+        Ok(cache)
+    }
+    fn mapped_objects(pin: &NativeTrustPin, executable: &Path) -> Result<Vec<PathBuf>> {
+        let mut maps = String::new();
+        std::fs::File::open("/proc/self/maps")?
+            .take(MAX_OUTPUT + 1)
+            .read_to_string(&mut maps)?;
+        ensure!(
+            maps.len() <= MAX_OUTPUT as usize,
+            "Native mapped objects exceed bound"
+        );
+        let mut objects = HashSet::new();
+        for line in maps.lines() {
+            let mut fields = line.split_whitespace();
+            let _address = fields.next();
+            let perms = fields.next().unwrap_or("");
+            if !perms.contains('x') {
+                continue;
+            }
+            let _ = fields.nth(2);
+            let mapped = fields.collect::<Vec<_>>().join(" ");
+            if mapped.is_empty() || mapped.starts_with('[') {
+                continue;
+            }
+            let raw = Path::new(&mapped);
+            ensure!(
+                !mapped.ends_with(" (deleted)"),
+                "Native mapped object changed; restart service"
+            );
+            if raw == executable {
+                continue;
+            }
+            ensure!(
+                allowed_raw(raw),
+                "Native mapped object is outside trusted system/install directories"
+            );
+            let path = protected_resolution(raw)?;
+            pin.allow_dependency(&path)?;
+            objects.insert(path);
+            ensure!(
+                objects.len() <= MAX_FILES,
+                "Native mapped objects exceed bound"
+            );
+        }
+        Ok(objects.into_iter().collect())
+    }
+    fn verify_dependency_closure(pin: &NativeTrustPin, mut queue: Vec<PathBuf>) -> Result<()> {
+        let expected = elf_identity(&pin.library)?;
+        let cache = loader_cache()?;
+        let mut seen = HashSet::new();
+        while let Some(path) = queue.pop() {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            ensure!(
+                seen.len() <= MAX_FILES && elf_identity(&path)? == expected,
+                "Native dependency architecture or bound mismatch"
+            );
+            for name in needed(&path)? {
+                let candidates = cache
+                    .get(&name)
+                    .ok_or_else(|| anyhow::Error::msg("Native system dependency unavailable"))?;
+                let mut eligible = false;
+                for raw in candidates {
+                    ensure!(
+                        allowed_raw(raw),
+                        "Native cache path outside trusted system/install directories"
+                    );
+                    let candidate = protected_resolution(raw)?;
+                    pin.allow_dependency(&candidate)?;
+                    if elf_identity(&candidate)? == expected {
+                        eligible = true;
+                        queue.push(candidate);
+                    }
+                }
+                ensure!(
+                    eligible,
+                    "Native dependency has no protected compatible implementation"
+                );
+            }
+        }
+        Ok(())
+    }
+    fn read_pin() -> Result<NativeTrustPin> {
+        let manifest = Path::new(TRUST_MANIFEST);
+        protected_file(manifest)?;
+        ensure!(
+            std::fs::metadata(manifest)?.len() <= 65536,
+            "Native trust manifest exceeds bound"
+        );
+        Ok(serde_json::from_slice(&std::fs::read(manifest)?)?)
+    }
+    pub(super) fn diagnostic_digest(library: &Path) -> Result<[u8; 32]> {
+        let pin = read_pin()?;
+        ensure!(
+            pin.library == library,
+            "Native diagnostic path is not administrator declared"
+        );
+        bounded_digest(library)
+    }
+    pub(super) fn verify_linux_installation(library: &Path) -> Result<[u8; 32]> {
+        validate_process_status(&std::fs::read_to_string("/proc/self/status")?)?;
+        ensure!(
+            !loader_overrides_present(std::env::vars_os()),
+            "Native loader overrides configured"
+        );
+        let preload = Path::new("/etc/ld.so.preload");
+        if preload.exists() {
+            protected_file(preload)?;
+            ensure!(
+                std::fs::read_to_string(preload)?.trim().is_empty(),
+                "Native system preload configured"
+            );
+        }
+        let pin = read_pin()?;
+        ensure!(
+            pin.library == library,
+            "Native configured library differs from installation pin"
+        );
+        let digest = bounded_digest(library)?;
+        pin.validate(library, &digest)?;
+        let executable = pin.service_executable()?;
+        let mut objects = mapped_objects(&pin, &executable)?;
+        objects.extend([library.to_owned(), executable]);
+        verify_dependency_closure(&pin, objects)?;
+        Ok(digest)
+    }
 }
 
-#[cfg(target_os = "linux")]
-fn loader_overrides_present<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
-    vars: impl IntoIterator<Item = (K, V)>,
-) -> bool {
-    vars.into_iter().any(|(name, value)| {
-        [
-            "LD_LIBRARY_PATH",
-            "LD_PRELOAD",
-            "LD_AUDIT",
-            "LD_ORIGIN_PATH",
-        ]
-        .iter()
-        .any(|key| name.as_ref() == std::ffi::OsStr::new(key))
-            && !value.as_ref().is_empty()
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn verify_linux_installation(library: &Path) -> Result<[u8; 32]> {
-    use super::authenticated_bootstrap::digest_library;
-    validate_process_status(&std::fs::read_to_string("/proc/self/status")?)?;
-    ensure!(
-        !loader_overrides_present(std::env::vars_os()),
-        "TDLib loader overrides configured"
-    );
-    let preload = Path::new("/etc/ld.so.preload");
-    if preload.exists() {
-        protected_file(preload)?;
-        ensure!(
-            std::fs::read_to_string(preload)?.trim().is_empty(),
-            "TDLib system preload configured"
-        );
+pub(super) fn installed_diagnostic_digest(library: &Path) -> Option<[u8; 32]> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::diagnostic_digest(library).ok()
     }
-    protected_file(&std::env::current_exe()?)?;
-    let loader_cache = Path::new("/etc/ld.so.cache");
-    protected_file(loader_cache)?;
-    let manifest = Path::new(TRUST_MANIFEST);
-    protected_file(manifest)?;
-    ensure!(
-        std::fs::metadata(manifest)?.len() <= 65536,
-        "TDLib trust manifest too large"
-    );
-    let pin: NativeTrustPin = serde_json::from_slice(&std::fs::read(manifest)?)?;
-    protected_file(library)?;
-    let digest = digest_library(library)?;
-    pin.validate(library, &digest)?;
-    ensure!(
-        pin.loader_cache_sha256 == hex(&digest_library(loader_cache)?),
-        "TDLib system loader cache changed"
-    );
-    for dependency in pin.dependencies {
-        protected_file(&dependency.path)?;
-        ensure!(
-            dependency.sha256 == hex(&digest_library(&dependency.path)?),
-            "TDLib dependency changed"
-        );
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = library;
+        None
     }
-    Ok(digest)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -220,9 +526,9 @@ mod tests {
             "sha256":"a".repeat(64),
             "tdlib_version":tdlib_native::TD_VERSION,
             "tdlib_commit":tdlib_native::TD_COMMIT,
-            "dependency_policy":"linux-root-protected-system-no-rpath-v1",
-            "loader_cache_sha256":"c".repeat(64),
-            "dependencies":[{"path":"/usr/lib/x86_64-linux-gnu/libc.so.6","sha256":"b".repeat(64)}]
+            "service_executable":"/usr/local/bin/zeroclaw",
+            "dependency_policy":"linux-root-protected-system-v1",
+            "bundled_dependencies":[{"path":"/usr/local/lib/zeroclaw/tgcalls/libtgcalls_native_shim.so","sha256":"b".repeat(64)}]
         })
     }
 
@@ -239,9 +545,8 @@ mod tests {
         for (field, value) in [
             ("tdlib_commit", serde_json::json!("wrong")),
             ("dependency_policy", serde_json::json!("untrusted")),
-            ("dependencies", serde_json::json!([])),
             (
-                "dependencies",
+                "bundled_dependencies",
                 serde_json::json!([{"path":"/tmp/evil.so", "sha256":"b".repeat(64)}]),
             ),
         ] {
@@ -263,6 +568,14 @@ mod tests {
         let link = dir.path().join("linked");
         symlink(&binary, &link).unwrap();
         assert!(protected_file(&link).is_err());
+        assert!(protected_resolution(&link).is_err());
+        let protected = Path::new("/lib/x86_64-linux-gnu/libc.so.6");
+        if protected.exists() {
+            assert_eq!(
+                protected_resolution(protected).unwrap(),
+                protected.canonicalize().unwrap()
+            );
+        }
     }
 
     #[test]
@@ -274,6 +587,14 @@ NoNewPrivs:	1
 ";
         validate_process_status(safe).unwrap();
         assert!(validate_process_status(&safe.replace("1001", "0")).is_err());
+        assert!(
+            validate_process_status(&safe.replace("1001\t1001\t1001\t1001", "1001\t1001\t0\t1001"))
+                .is_err()
+        );
+        assert!(
+            validate_process_status(&safe.replace("1001\t1001\t1001\t1001", "1001\t1001\t1001\t0"))
+                .is_err()
+        );
         assert!(
             validate_process_status(&safe.replace("0000000000000000", "0000000000000001")).is_err()
         );
