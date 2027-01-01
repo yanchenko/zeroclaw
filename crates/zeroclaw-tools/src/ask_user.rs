@@ -232,9 +232,17 @@ impl Tool for AskUserTool {
                         )
                         .await
                 }
-                _ => Err(anyhow::anyhow!(
-                    "Current Telegram Account question route unavailable or conflicting"
-                )),
+                _ => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                        "ask_user: current Telegram Account question route unavailable or conflicting"
+                    );
+                    Err(anyhow::Error::msg(
+                        "Current Telegram Account question route unavailable or conflicting",
+                    ))
+                }
             };
             return Ok(report_answer(
                 result,
