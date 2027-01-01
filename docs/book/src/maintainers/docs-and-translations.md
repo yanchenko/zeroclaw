@@ -162,6 +162,14 @@ runtime value; optional backend labels use their explicit fallback.
   computed UI labels, not broad dynamic namespaces. Missing translated entries
   are valid and fall back to English. Empty defined entries and unused messages
   in any locale fail validation.
+- New direct React JSX presentation strings must use a catalog lookup. The
+  TypeScript AST gate checks JSX text, direct string expressions (including
+  conditional branches) and user-facing props such as title, label, placeholder
+  and aria-label. It does not infer arbitrary data flow or translate backend
+  metadata (tracked separately). Existing untranslated literals are recorded
+  with exact file, kind, text and occurrence count; when removing them, reduce
+  their recorded count. Technical literals require a narrowly documented reason
+  in the baseline. Do not regenerate the baseline to accept new prose.
 
 ```sh
 cargo fluent stats --catalog web
