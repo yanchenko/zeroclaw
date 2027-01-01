@@ -98,6 +98,28 @@ independence of a review by itself, or prevent deliberate local forgery or
 a direct GitHub write outside the workflow. Authentication comes from the
 actual task-message provenance checked by the coordinator.
 
+## Shared asynchronous channel and WASM review
+
+When a change alters a shared channel method, refresh loop, cancellation or
+timeout, check all actual implementations, including opt-in WebAssembly
+adapters. A future can own a guest store or an in-flight external operation;
+dropping it is not necessarily equivalent to cancelling a native HTTP request.
+
+- Check cancellation before admission, while holding the warm store, and while
+  a guest export is pending. Verify instance restoration or the existing
+  bounded timeout/trap recovery, no unintended reconfiguration, no stale
+  work after stop, and no duplicate side effects. Preserve normal cancellation
+  and per-recipient isolation for other adapters.
+- Exercise the actual admitted guest call and the public lifecycle boundary
+  where practical, including completed and interrupted calls. Assert observable
+  state (configuration count, call ordering, and stop), not merely that a mock
+  future was dropped. Keep the existing timeout and rebuild budget.
+- Scope these checks to changes which can affect this boundary; don't require
+  unrelated WASM tests for every PR. If a real opt-in capability cannot be
+  exercised, record the coverage gap rather than assume no consumer exists.
+
+Reference: [interrupted plugin typing follow-up from upstream #13922](https://github.com/zeroclaw-labs/zeroclaw/pull/13922#discussion_r5116321515).
+
 ## CI-first Rust validation on the Dot cloud computer
 
 For ZeroClaw work on the Dot's cloud computer, **do not run local Rust
