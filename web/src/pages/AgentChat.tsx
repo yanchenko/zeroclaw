@@ -1,6 +1,6 @@
 import { displayMessageText } from '@/lib/chatMessageText';
 import BrowserVoiceControls from '@/components/BrowserVoiceControls';
-import { memo, useState, useEffect, useRef, useCallback, useMemo, useId } from 'react';
+import { memo, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useId } from 'react';
 import { Link, Navigate, useParams } from 'react-router-dom';
 import { Send, Square, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
@@ -289,15 +289,10 @@ export function AgentChatInner({
     setInput(value);
   }, []);
 
-  // `saveDraft` is bound to the conversation on screen when it was created.
-  // A deferred writer (an upload that lands after the operator switched
-  // conversations) reads the current text from `inputValueRef`, so it must
-  // also write under the current key; using the key it captured would park
-  // the text in the old conversation while showing it in the new one.
-  // Resolve both at invocation time. Whether a deferred writer should instead
-  // be dropped after a switch is the caller's decision.
+  // Keep the composer writer bound to the committed conversation, not a
+  // render that React may abandon while an asynchronous writer settles.
   const saveDraftRef = useRef(saveDraft);
-  saveDraftRef.current = saveDraft;
+  useLayoutEffect(() => { saveDraftRef.current = saveDraft; }, [saveDraft]);
 
   /**
    * Single writer for the live composer text. Every change to what the
@@ -685,6 +680,19 @@ export function AgentChatInner({
   // trip. Failures surface as chat-local messages (same channel as unknown
   // slash commands), never as sent messages.
   const [uploading, setUploading] = useState(false);
+  const [uploadInterrupted, setUploadInterrupted] = useState(false);
+  // An upload belongs to the mounted conversation that started it, not to
+  // whichever composer is current when the gateway answers. Invalidate the
+  // scope at commit (including unmount and A -> B -> A).
+  const uploadScopeRef = useRef<{ active: boolean; pending: number } | null>(null);
+  useLayoutEffect(() => {
+    const interrupted = (uploadScopeRef.current?.pending ?? 0) > 0;
+    const scope = { active: true, pending: 0 };
+    uploadScopeRef.current = scope;
+    if (interrupted) setUploading(false);
+    setUploadInterrupted(interrupted);
+    return () => { scope.active = false; };
+  }, [draftKey]);
   const [dragActive, setDragActive] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // dragenter/dragleave fire per child element; a depth counter keeps the
@@ -693,18 +701,24 @@ export function AgentChatInner({
 
   const uploadImages = useCallback(async (files: Iterable<File>) => {
     const list = Array.from(files);
-    if (list.length === 0) return;
+    const scope = uploadScopeRef.current;
+    if (list.length === 0 || !scope?.active) return;
+    scope.pending++;
     setUploading(true);
+    setUploadInterrupted(false);
     try {
       for (const file of list) {
+        if (!scope.active) return;
         if (file.type && !file.type.startsWith('image/')) {
           addLocalMessage(t('agent.upload_not_image').replace('{name}', file.name));
           continue;
         }
         try {
           const res = await uploadChatImage(agentAlias, file);
+          if (!scope.active) return;
           applyInput((prev) => `${prev && !prev.endsWith(' ') ? `${prev} ` : prev}${res.marker} `);
         } catch (err) {
+          if (!scope.active) return;
           const message = err instanceof ApiError
             ? err.envelope.message
             : err instanceof Error ? err.message : String(err);
@@ -712,8 +726,12 @@ export function AgentChatInner({
         }
       }
     } finally {
-      setUploading(false);
-      inputRef.current?.focus();
+      scope.pending--;
+      if (scope.active) {
+        setUploading(scope.pending > 0);
+        const field = inputRef.current;
+        if (scope.pending === 0 && field?.getClientRects().length) field.focus();
+      }
     }
   }, [agentAlias, addLocalMessage, applyInput]);
 
@@ -1177,6 +1195,11 @@ export function AgentChatInner({
               ))}
             </div>
           </div>
+        )}
+        {uploadInterrupted && (
+          <p role="status" className="text-xs text-pc-text-muted max-w-4xl mx-auto mb-2">
+            {t('agent.upload_interrupted')}
+          </p>
         )}
         <div className="flex items-end gap-3 max-w-4xl mx-auto">
           <BrowserVoiceControls key={draftKey} captureRef={cancelVoiceCapture} autoSendCancelRef={cancelVoiceAutoSend} onSilence={() => setVoiceSubmitRequested(draftKey)} messages={messages} hydrated={hydrated} typing={typing} onTranscript={text => applyInput(prev => `${prev}${prev && !/\s$/.test(prev) ? ' ' : ''}${text}`)} />
