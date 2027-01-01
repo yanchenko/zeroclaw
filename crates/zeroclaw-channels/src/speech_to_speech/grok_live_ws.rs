@@ -299,14 +299,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
         Ok(event)
     }
 
-    /// Signed 16 kHz mono PCM for one 20ms capture frame. The caller supplies
-    /// its original deadline; stale or cancelled frames are never retried.
-    async fn capture(&mut self, samples: [i16; 320], deadline: Instant) -> Result<()> {
-        let pcm: Vec<_> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
-        let event = self.protocol.microphone(&pcm).map_err(protocol_fault)?;
-        self.send_wire(event, deadline).await
-    }
-
     fn event(&mut self, event: Event) -> Result<Option<GrokEvent>> {
         Ok(match event {
             Event::Ignored => self
@@ -412,14 +404,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
             match work {
                 Work::Command(None) => return Ok(()),
                 Work::Command(Some(Command::Capture(packet, deadline, mut reply))) => {
-                    // Only a frame that has never been claimed by the actual
-                    // writer can expire without revoking the generation.
-                    if Instant::now() >= deadline || packet.admission.is_expired() {
+                    // Decide whether the protocol admits this 20ms PCM frame
+                    // before claiming it for the writer. A pending consultation
+                    // refuses capture; no bytes have been offered to the socket.
+                    let pcm: Vec<_> = packet.frame.into_iter().flat_map(i16::to_le_bytes).collect();
+                    let event = self.protocol.microphone(&pcm);
+                    if Instant::now() >= deadline
+                        || packet.admission.is_expired()
+                        || matches!(&event, Err(Fault::Busy))
+                    {
                         if !packet.admission.expire_unwritten() {
                             return Err(GrokFault::Closed);
                         }
                         let _ = reply.send(Ok(CaptureWriteOutcome::DroppedBeforeWrite));
                         continue;
+                    }
+                    let event = event.map_err(protocol_fault)?;
+                    if self.stop.is_cancelled()
+                        || reply.is_closed()
+                        || self
+                            .pending_turn
+                            .as_ref()
+                            .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err(GrokFault::Closed);
                     }
                     if !packet.admission.claim() {
                         if !packet.admission.is_expired() {
@@ -431,13 +439,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> GrokSession<S> {
                     let verdict = tokio::select! {
                         biased;
                         _ = reply.closed() => return Err(GrokFault::Closed),
-                        r = self.capture(packet.frame, deadline) => r,
+                        r = self.send_wire(event, deadline) => r,
                     };
                     let _ = reply.send(verdict.map(|()| CaptureWriteOutcome::Written));
-                    match verdict {
-                        Ok(()) | Err(GrokFault::Busy) => {}
-                        Err(error) => return Err(error),
-                    }
+                    verdict?;
                 }
                 Work::Command(Some(Command::Complete(
                     call,
@@ -1218,6 +1223,102 @@ mod tests {
         assert!(!handle.control.stop.is_cancelled());
         handle.close();
         let _ = timeout_at(deadline, task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn grok_capture_during_consult_is_dropped_without_sealing_socket() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let (client, mut server) = ready_pair(8192).await;
+        let (mut handle, task) = client.start();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for event in [
+            json!({"type":"response.created","event_id":"r","response":{"id":"r"}}),
+            json!({"type":"response.function_call_arguments.done","event_id":"f","response_id":"r","call_id":"call","name":"consult_agent","arguments":"{\"prompt\":\"hello\"}"}),
+            json!({"type":"response.done","event_id":"d","response":{"id":"r","status":"completed"}}),
+        ] {
+            server.send(Message::text(event.to_string())).await.unwrap();
+        }
+        assert!(matches!(
+            timeout_at(deadline, handle.event()).await.unwrap(),
+            Some(GrokEvent::Consult { call_id, .. }) if call_id == "call"
+        ));
+        assert!(matches!(
+            timeout_at(deadline, handle.event()).await.unwrap(),
+            Some(GrokEvent::ResponseDone(id)) if id == "r"
+        ));
+
+        for samples in [[0; 320], [8; 320]] {
+            assert_eq!(
+                handle
+                    .control
+                    .send_capture(samples, deadline)
+                    .await
+                    .unwrap(),
+                CaptureWriteOutcome::DroppedBeforeWrite
+            );
+            assert!(!handle.control.stop.is_cancelled());
+        }
+        handle
+            .complete("call".into(), "exact reply".into(), deadline, None)
+            .await
+            .unwrap();
+        let reply = timeout_at(deadline, server.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(reply.as_text().unwrap()).unwrap();
+        assert_eq!(reply["type"], "conversation.item.create");
+        assert_eq!(reply["item"]["call_id"], "call");
+        assert_eq!(reply["item"]["output"], r#"{"result":"exact reply"}"#);
+
+        // Even after output is written, the exact turn is still pending
+        // until the host confirms its drain. No capture may sneak onto wire.
+        assert_eq!(
+            handle
+                .control
+                .send_capture([10; 320], deadline)
+                .await
+                .unwrap(),
+            CaptureWriteOutcome::DroppedBeforeWrite
+        );
+        handle.playback_drained("r".into(), deadline).await.unwrap();
+        let continuation = timeout_at(deadline, server.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let continuation: Value = serde_json::from_str(continuation.as_text().unwrap()).unwrap();
+        assert_eq!(continuation["type"], "response.create");
+
+        assert_eq!(
+            handle
+                .control
+                .send_capture([9; 320], deadline)
+                .await
+                .unwrap(),
+            CaptureWriteOutcome::Written
+        );
+        let input = timeout_at(deadline, server.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let input: Value = serde_json::from_str(input.as_text().unwrap()).unwrap();
+        assert_eq!(input["type"], "input_audio_buffer.append");
+        assert_eq!(
+            STANDARD.decode(input["audio"].as_str().unwrap()).unwrap(),
+            [9, 0].repeat(320)
+        );
+        assert!(!handle.control.stop.is_cancelled());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), server.next())
+                .await
+                .is_err()
+        );
+        handle.close();
+        assert!(timeout_at(deadline, task).await.unwrap().unwrap().is_ok());
     }
 
     #[tokio::test]
