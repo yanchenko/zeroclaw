@@ -438,6 +438,22 @@ jobs:
                   ('zeroclaw-channels', 'lib', 'matrix::tests::outbound_voice_duration'),
               })
           covered = {t[0] for t in tests}
+          # These leaf helpers have no unit tests; their real consumer contracts
+          # live in runtime. Retain the producer checks and select the owner
+          # target even when a profile has replaced ordinary module tests.
+          for path, producer, target in (
+              ('crates/zeroclaw-config/src/cron_delivery.rs',
+               ('zeroclaw-config', 'lib', 'cron_delivery::'),
+               ('zeroclaw-runtime', 'lib', 'cron::')),
+              ('crates/zeroclaw-kernel/src/announcement.rs',
+               ('zeroclaw-kernel', 'lib', 'announcement::'),
+               ('zeroclaw-runtime', 'crate-test', 'announcement_delivery')),
+          ):
+              if path in files:
+                  tests.discard(producer)
+                  tests.add(target)
+                  pkgs.add(target[0])
+                  covered.update((producer[0], target[0]))
           for pkg in pkgs - covered - special:
               if pkg == 'zeroclaw' and profiles:
                   continue  # root wiring check; special tests cover changed owning package
