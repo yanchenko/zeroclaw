@@ -10,6 +10,9 @@ use zeroclaw_channels::telegram_account::{
     AccountEnrollment, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES, SelectiveReceiveWindow,
     SelectiveTextReceipt, TelegramAccountChannel, TextUpdate,
 };
+use zeroclaw_channels::telegram_checklist::{
+    ChecklistTask, bounded_task_count, describe as describe_checklist,
+};
 use zeroclaw_channels::telegram_sticker::{StickerFormat, is_bounded_emoji};
 /// Required scalar facts have no serde defaults. Unknown/forbidden object
 /// fields are skipped instead of materialized. Do not use internally tagged
@@ -80,6 +83,7 @@ struct ContentMeta {
     audio: Option<IgnoredAny>,
     photo: Option<IgnoredAny>,
     sticker: Option<StickerMeta>,
+    list: Option<IgnoredAny>,
     is_premium: Option<bool>,
     link_preview: Option<IgnoredAny>,
     link_preview_options: Option<IgnoredAny>,
@@ -141,6 +145,7 @@ enum TextKind {
     Plain,
     RegularEmoji,
     Sticker(StickerFormat),
+    Checklist,
 }
 #[derive(Clone, Copy)]
 struct MessageHeader {
@@ -276,6 +281,7 @@ impl Envelope {
                             && m.content.photo.is_none()
                             && m.content.audio.is_none()
                             && m.content.sticker.is_none()
+                            && m.content.list.is_none()
                             && m.content.is_premium.is_none(),
                         "account message predicate content_kind"
                     );
@@ -295,6 +301,7 @@ impl Envelope {
                             && m.content.photo.is_none()
                             && m.content.audio.is_none()
                             && m.content.sticker.is_none()
+                            && m.content.list.is_none()
                             && m.content.is_premium.is_none(),
                         "account message predicate regular_emoji"
                     );
@@ -309,7 +316,8 @@ impl Envelope {
                             && m.content.caption.is_none()
                             && m.content.voice_note.is_none()
                             && m.content.photo.is_none()
-                            && m.content.audio.is_none(),
+                            && m.content.audio.is_none()
+                            && m.content.list.is_none(),
                         "account message predicate content_kind"
                     );
                     let sticker =
@@ -317,6 +325,24 @@ impl Envelope {
                             anyhow::Error::msg("account sticker metadata missing")
                         })?;
                     TextKind::Sticker(sticker.format()?)
+                }
+                "messageChecklist" => {
+                    // Presence only: the native body and task text must wait
+                    // until the exact owner/Chat receipt has been captured.
+                    ensure!(
+                        m.content.list.is_some()
+                            && m.content.text.is_none()
+                            && m.content.animated_emoji.is_none()
+                            && m.content.emoji.is_none()
+                            && m.content.caption.is_none()
+                            && m.content.voice_note.is_none()
+                            && m.content.photo.is_none()
+                            && m.content.audio.is_none()
+                            && m.content.sticker.is_none()
+                            && m.content.is_premium.is_none(),
+                        "account checklist metadata denied"
+                    );
+                    TextKind::Checklist
                 }
                 _ => return Err(anyhow::Error::msg("account message predicate content_kind")),
             };
@@ -424,6 +450,73 @@ struct StickerBody {
     emoji: String,
 }
 
+#[derive(Deserialize)]
+struct ChecklistEnvelope {
+    message: ChecklistMessage,
+}
+#[derive(Deserialize)]
+struct ChecklistMessage {
+    content: ChecklistContent,
+}
+#[derive(Deserialize)]
+struct ChecklistContent {
+    #[serde(rename = "@type")]
+    kind: String,
+    list: ChecklistBody,
+}
+#[derive(Deserialize)]
+struct ChecklistBody {
+    #[serde(rename = "@type")]
+    kind: String,
+    title: ChecklistText,
+    tasks: Vec<ChecklistBodyTask>,
+}
+#[derive(Deserialize)]
+struct ChecklistText {
+    #[serde(rename = "@type")]
+    kind: String,
+    text: String,
+    entities: Vec<IgnoredAny>,
+}
+#[derive(Deserialize)]
+struct ChecklistBodyTask {
+    #[serde(rename = "@type")]
+    kind: String,
+    id: i32,
+    text: ChecklistText,
+    completion_date: i32,
+}
+impl ChecklistContent {
+    fn describe(self) -> Result<String> {
+        ensure!(
+            self.kind == "messageChecklist"
+                && self.list.kind == "checklist"
+                && self.list.title.kind == "formattedText"
+                && self.list.title.entities.is_empty()
+                && bounded_task_count(self.list.tasks.len()),
+            "account checklist title denied"
+        );
+        let tasks = self
+            .list
+            .tasks
+            .into_iter()
+            .map(|task| {
+                ensure!(
+                    task.kind == "checklistTask"
+                        && task.text.kind == "formattedText"
+                        && task.text.entities.is_empty()
+                        && task.completion_date >= 0,
+                    "account checklist task denied"
+                );
+                ChecklistTask::new(task.id, &task.text.text, task.completion_date != 0)
+                    .ok_or_else(|| anyhow::Error::msg("account checklist task denied"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        describe_checklist(&self.list.title.text, &tasks)
+            .ok_or_else(|| anyhow::Error::msg("account checklist snapshot denied"))
+    }
+}
+
 trait ProjectionSource {
     fn header(&self, enrolled: AccountEnrollment, now_secs: u64) -> Result<MessageHeader>;
     fn body(&self, kind: TextKind) -> Result<String>;
@@ -462,6 +555,14 @@ impl ProjectionSource for ProjectedUpdate<'_> {
             TextKind::Sticker(_) => self
                 .project::<StickerEnvelope>()
                 .map(|body| body.message.content.sticker.emoji),
+            TextKind::Checklist => {
+                return self
+                    .project::<ChecklistEnvelope>()
+                    .map_err(|_| anyhow::Error::msg("account checklist body malformed"))?
+                    .message
+                    .content
+                    .describe();
+            }
         }
         .map_err(|_| anyhow::Error::msg("account native body malformed"))
     }
@@ -525,6 +626,13 @@ impl ProjectionSource for RawFixture<'_> {
                 .map(|body| body.message.content.emoji),
             TextKind::Sticker(_) => serde_json::from_str::<StickerEnvelope>(self.wire)
                 .map(|body| body.message.content.sticker.emoji),
+            TextKind::Checklist => {
+                return serde_json::from_str::<ChecklistEnvelope>(self.wire)
+                    .map_err(|_| anyhow::Error::msg("fixture checklist body malformed"))?
+                    .message
+                    .content
+                    .describe();
+            }
         }
         .map_err(|_| anyhow::Error::msg("fixture body malformed"))
     }
@@ -544,6 +652,12 @@ pub(super) fn capture_fixture(
     capture_actor_text(&source, channel, window, crate::test_support::now())
 }
 
+// Workspace-only test source, shared with the Bot API tests. The native
+// crate is unpublished; this adds no public test API or runtime dependency.
+#[cfg(all(test, unix))]
+#[path = "../../zeroclaw-channels/src/telegram_inbound_contract.rs"]
+mod inbound_contract;
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -557,21 +671,15 @@ mod tests {
         let channel = actor.channel.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let listener = ::zeroclaw_spawn::spawn!(async move { channel.listen(tx).await });
-        for (id, format, emoji, expected) in [
-            (
-                7,
-                "stickerFormatWebp",
-                "😀",
-                "[Static sticker; associated emoji: 😀]",
-            ),
-            (
-                8,
-                "stickerFormatTgs",
-                "❤️",
-                "[Animated sticker (TGS); associated emoji: ❤️]",
-            ),
-            (9, "stickerFormatWebm", "", "[Video sticker (WebM)]"),
-        ] {
+        use super::inbound_contract::{self, StickerFormat};
+        for (index, case) in inbound_contract::STICKER_CASES.into_iter().enumerate() {
+            let id = index + 7;
+            let format = match case.format {
+                StickerFormat::Static => "stickerFormatWebp",
+                StickerFormat::Animated => "stickerFormatTgs",
+                StickerFormat::Video => "stickerFormatWebm",
+            };
+            let emoji = case.emoji.unwrap_or("");
             let channel = actor.channel.clone();
             let epoch = actor.epoch;
             let (receipt, update) = std::thread::spawn(move || {
@@ -627,11 +735,82 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(message.content, expected);
-            assert_eq!(message.reply_target, "42");
-            assert!(message.attachments.is_empty());
+            inbound_contract::assert_inbound_message(case.name, &message, case.expected);
             assert!(actor.channel.admit_inbound(&message).await.unwrap());
         }
+        actor.channel.close().await.unwrap();
+        listener.abort();
+    }
+
+    #[tokio::test]
+    async fn owner_checklist_snapshot_uses_exact_receipt_and_discards_completion_identity() {
+        use zeroclaw_api::channel::Channel;
+        let actor = Actor::open().await;
+        let channel = actor.channel.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listener_channel = channel.clone();
+        let listener = ::zeroclaw_spawn::spawn!(async move { listener_channel.listen(tx).await });
+        let epoch = actor.epoch;
+        let (receipt, update) = std::thread::spawn(move || {
+            let mut raw = raw_fixture(now());
+            use super::inbound_contract;
+            let tasks: Vec<_> = inbound_contract::CHECKLIST_TASKS.iter().map(|task| {
+                let completed_by = if task.done {
+                    serde_json::json!({"@type":"messageSenderUser","user_id":inbound_contract::CHECKLIST_COMPLETER_ID})
+                } else {
+                    serde_json::Value::Null
+                };
+                serde_json::json!({
+                    "@type": "checklistTask", "id": task.id,
+                    "text": {"@type": "formattedText", "text": task.text, "entities": []},
+                    "completed_by": completed_by,
+                    "completion_date": if task.done { 1730000001 } else { 0 }
+                })
+            }).collect();
+            raw["message"]["content"] = serde_json::json!({
+                "@type":"messageChecklist",
+                "list":{"@type":"checklist",
+                    "title":{"@type":"formattedText","text":inbound_contract::CHECKLIST_TITLE,"entities":[]},
+                    "tasks": tasks,
+                    "others_can_add_tasks":false,"can_add_tasks":false,"others_can_mark_tasks_as_done":true,"can_mark_tasks_as_done":false
+                }
+            });
+            let mut wrong = raw.clone();
+            wrong["message"]["chat_id"] = 43.into();
+            let wire = wrong.to_string();
+            let source = RawFixture { wire:&wire, body_calls:Cell::new(0) };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            assert!(capture_actor_text(&source, &channel, window, now()).is_err());
+            assert_eq!(source.body_calls.get(),0);
+            let mut malformed = raw.clone();
+            malformed["message"]["content"]["list"]["tasks"][1]["id"] = 1.into();
+            let wire = malformed.to_string();
+            let source = RawFixture { wire:&wire, body_calls:Cell::new(0) };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            assert!(capture_actor_text(&source, &channel, window, now()).is_err());
+            assert_eq!(source.body_calls.get(),1);
+            let wire = raw.to_string();
+            let source = RawFixture { wire:&wire, body_calls:Cell::new(0) };
+            let window = channel.begin_selective_receive_for(epoch).unwrap();
+            let captured = capture_actor_text(&source, &channel, window, now()).unwrap();
+            assert_eq!(source.body_calls.get(),1);
+            captured
+        }).join().unwrap();
+        actor
+            .channel
+            .submit_selective_text(receipt, update)
+            .await
+            .unwrap();
+        let message = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        inbound_contract::assert_inbound_message(
+            inbound_contract::CHECKLIST_NAME,
+            &message,
+            inbound_contract::CHECKLIST_EXPECTED,
+        );
+        assert!(actor.channel.admit_inbound(&message).await.unwrap());
         actor.channel.close().await.unwrap();
         listener.abort();
     }
