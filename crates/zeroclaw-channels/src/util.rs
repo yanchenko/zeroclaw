@@ -206,10 +206,20 @@ impl<V: Send + 'static> Drop for PendingApprovalGuard<V> {
     }
 }
 
-#[cfg(any(feature = "channel-slack", feature = "channel-telegram"))]
+#[cfg(any(
+    test,
+    feature = "channel-slack",
+    feature = "channel-telegram",
+    feature = "channel-telegram-account"
+))]
 use zeroclaw_api::channel::ProgressEvent;
 
-#[cfg(any(feature = "channel-slack", feature = "channel-telegram"))]
+#[cfg(any(
+    test,
+    feature = "channel-slack",
+    feature = "channel-telegram",
+    feature = "channel-telegram-account"
+))]
 pub(crate) fn lifecycle_progress_fluent_key(event: ProgressEvent) -> &'static str {
     match event {
         ProgressEvent::Received => "channel-runtime-progress-received",
@@ -221,7 +231,12 @@ pub(crate) fn lifecycle_progress_fluent_key(event: ProgressEvent) -> &'static st
     }
 }
 
-#[cfg(any(feature = "channel-slack", feature = "channel-telegram"))]
+#[cfg(any(
+    test,
+    feature = "channel-slack",
+    feature = "channel-telegram",
+    feature = "channel-telegram-account"
+))]
 pub(crate) fn localized_lifecycle_progress(event: ProgressEvent) -> String {
     zeroclaw_runtime::i18n::get_required_cli_string(lifecycle_progress_fluent_key(event))
 }
@@ -1372,7 +1387,6 @@ mod tests {
         assert_eq!(budget, 0, "a second file cannot reuse the streamed bytes");
     }
 
-    #[cfg(any(feature = "channel-slack", feature = "channel-telegram"))]
     #[test]
     fn lifecycle_progress_maps_typed_events_to_fluent_keys() {
         assert_eq!(
