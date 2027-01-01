@@ -41,6 +41,7 @@ pub mod tool_carrier;
 pub mod tts;
 pub mod turn_stop;
 pub mod webhook;
+pub mod write_admission;
 
 /// Reserved names for tools that manage durable session-prompt attachments.
 /// Every policy and presentation boundary must use this single vocabulary.

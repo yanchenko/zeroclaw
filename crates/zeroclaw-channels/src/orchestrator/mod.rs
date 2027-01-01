@@ -17572,6 +17572,7 @@ fn collect_configured_channels_with_authority(
             feature = "channel-sendblue",
             feature = "channel-signal",
             feature = "channel-slack",
+            feature = "channel-speech-to-speech",
             feature = "channel-telegram",
             feature = "channel-twitter",
             feature = "channel-voice-call",
@@ -24506,6 +24507,8 @@ fixture output",
     mod max_iteration_history;
     #[cfg(feature = "channel-speech-to-speech")]
     mod owned_gemini_integration;
+    #[cfg(feature = "gpt-live-rtc")]
+    mod owned_gpt_api_integration;
     mod turn_delegate_cancellation;
 
     #[test]
