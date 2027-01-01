@@ -174,3 +174,147 @@ impl Tool for ChannelCapabilitiesTool {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::RwLock;
+    use std::collections::HashMap;
+    use zeroclaw_api::attribution::{Attributable, ChannelKind, Role};
+    use zeroclaw_api::channel::{Channel, ChannelCapabilityDeclaration, ChannelMessage, SendMessage};
+    use zeroclaw_api::ingress::{IngressContext, SourceClass, Transport, TrustClass};
+
+    /// The tool registry boundary, independently of component ABI loading
+    /// (covered by the plugin-host channel fixture).
+    struct DeclaredAdapter {
+        alias: &'static str,
+        reaction_add: CapabilityImplementation,
+    }
+
+    impl Attributable for DeclaredAdapter {
+        fn role(&self) -> Role {
+            Role::Channel(ChannelKind::Plugin)
+        }
+        fn alias(&self) -> &str {
+            self.alias
+        }
+    }
+
+    #[async_trait]
+    impl Channel for DeclaredAdapter {
+        fn name(&self) -> &str {
+            "plugin"
+        }
+        async fn send(&self, _: &SendMessage) -> anyhow::Result<()> {
+            panic!("discovery must not send")
+        }
+        async fn listen(&self, _: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
+            panic!("discovery must not start a listener")
+        }
+        fn capability_declaration(&self) -> Option<ChannelCapabilityDeclaration> {
+            Some(ChannelCapabilityDeclaration {
+                native_poll: CapabilityImplementation::Unsupported,
+                explicit_reaction_add: self.reaction_add,
+                ..ChannelCapabilityDeclaration::default()
+            })
+        }
+        async fn native_poll_readiness(&self, _: &str) -> Option<ConversationCapabilityReadiness> {
+            panic!("plugin discovery must not probe the recipient")
+        }
+    }
+
+    fn plugin(alias: &'static str, reaction_add: CapabilityImplementation) -> Arc<dyn Channel> {
+        Arc::new(DeclaredAdapter {
+            alias,
+            reaction_add,
+        })
+    }
+
+    fn ingress(alias: &str) -> IngressContext {
+        let mut ingress = IngressContext::channel();
+        ingress.source_class = SourceClass::External;
+        ingress.trust = TrustClass::Untrusted;
+        ingress.transport = Transport::Channel {
+            kind: "plugin".to_owned(),
+            alias: alias.to_owned(),
+        };
+        ingress
+    }
+
+    async fn discover(
+        tool: &ChannelCapabilitiesTool,
+        ingress: Option<IngressContext>,
+        context: &ToolExecutionContext,
+        args: Value,
+    ) -> ToolResult {
+        zeroclaw_api::TOOL_LOOP_INGRESS
+            .scope(ingress, tool.execute_with_context(args, context))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn plugin_discovery_reports_only_current_exact_instance_without_poll_probe() {
+        use CapabilityImplementation::{Implemented, Unsupported};
+
+        let channels: ChannelMapHandle = Arc::new(RwLock::new(HashMap::from([
+            ("plugin.first".to_owned(), plugin("first", Implemented)),
+            ("plugin.second".to_owned(), plugin("second", Unsupported)),
+        ])));
+        let tool = ChannelCapabilitiesTool::new(Arc::new(SecurityPolicy::default()), channels);
+        let context = ToolExecutionContext::default();
+        for (alias, reaction_add) in [("first", "implemented"), ("second", "unsupported")] {
+            let origin = ingress(alias);
+            for envelope in [origin.clone(), IngressContext::derived_from(&origin)] {
+                let report = discover(&tool, Some(envelope), &context, json!({})).await;
+                assert!(report.success, "plugin.{alias}: {:?}", report.error);
+                let data = report.output.data().unwrap();
+                assert_eq!(data["channel"], format!("plugin.{alias}"));
+                assert_eq!(data["point_in_time"], true);
+                assert_eq!(data["grants_access"], false);
+                assert_eq!(data["native_poll"]["implementation"], "unsupported");
+                assert_eq!(data["native_poll"]["readiness"], "not_evaluated");
+                assert_eq!(
+                    data["explicit_reaction_add"]["implementation"],
+                    reaction_add
+                );
+                assert_eq!(data["explicit_reaction_add"]["readiness"], "not_evaluated");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_discovery_refuses_unbound_or_retired_routes() {
+        // A singleton's registry also contains a bare kind fallback.
+        // After a reload the former alias must not resolve to this instance.
+        let current = plugin("second", CapabilityImplementation::Unsupported);
+        let channels: ChannelMapHandle = Arc::new(RwLock::new(HashMap::from([
+            ("plugin.second".to_owned(), current.clone()),
+            ("plugin".to_owned(), current),
+        ])));
+        let tool = ChannelCapabilitiesTool::new(Arc::new(SecurityPolicy::default()), channels);
+        let context = ToolExecutionContext::default();
+        let mut internal = ingress("second");
+        internal.source_class = SourceClass::Internal;
+        for envelope in [
+            None,
+            Some(IngressContext::sub_turn()),
+            Some(internal),
+            Some(ingress("")),
+            Some(ingress("missing")),
+            Some(ingress("first")),
+        ] {
+            assert!(!discover(&tool, envelope, &context, json!({})).await.success);
+        }
+        assert!(
+            !discover(
+                &tool,
+                Some(ingress("second")),
+                &context,
+                json!({"channel":"plugin.first","recipient":"other"}),
+            )
+            .await
+            .success
+        );
+    }
+}

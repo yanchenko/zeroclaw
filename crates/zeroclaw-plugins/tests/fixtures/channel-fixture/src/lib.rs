@@ -34,6 +34,8 @@ mod component {
     /// host-enqueued `health:count` message so host tests can bound how often
     /// the host asks.
     static HEALTH_CHECKS: AtomicU32 = AtomicU32::new(0);
+    static CAPABILITY_READS: AtomicU32 = AtomicU32::new(0);
+    static DELIVERY_CALLS: AtomicU32 = AtomicU32::new(0);
     /// Set by a host-enqueued `health:trap` message: the next `health-check`
     /// traps, as a buggy plugin's would.
     static TRAP_HEALTH_CHECK: AtomicBool = AtomicBool::new(false);
@@ -139,6 +141,7 @@ mod component {
         }
 
         fn send(message: SendMessage) -> Result<(), String> {
+            DELIVERY_CALLS.fetch_add(1, Ordering::SeqCst);
             // Deadline/interruption path: a `spin` message drives an unbounded
             // guest loop whose duration the host wall-clock deadline bounds.
             // Channels have no outbound-HTTP surface (the host's
@@ -226,6 +229,11 @@ mod component {
                 // consumes it, as an interrupted poll does.
                 "poll:trap" => panic!("fixture poll-message traps on request"),
                 "configure:count" => format!("configures:{}", configure_count()),
+                "capability:count" => format!(
+                    "capabilities:{};delivery:{}",
+                    CAPABILITY_READS.load(Ordering::SeqCst),
+                    DELIVERY_CALLS.load(Ordering::SeqCst),
+                ),
                 _ => message.content,
             };
             Some(InboundMessage {
@@ -246,14 +254,38 @@ mod component {
         }
 
         fn get_channel_capabilities() -> ChannelCapabilities {
+            CAPABILITY_READS.fetch_add(1, Ordering::SeqCst);
             if matches!(config_get(), Err(ConfigError::Unavailable))
                 && matches!(secret_get("api_token"), Err(SecretError::Unavailable))
                 && matches!(state_get("channel-session"), Err(StateError::Unavailable))
             {
-                ChannelCapabilities::HEALTH_CHECK
+                let base = ChannelCapabilities::HEALTH_CHECK
                     | ChannelCapabilities::SELF_HANDLE
                     | ChannelCapabilities::WEBHOOK_INGRESS
-                    | ChannelCapabilities::REQUEST_CHOICE
+                    | ChannelCapabilities::REQUEST_CHOICE;
+                // Configure captures the constructor's public handle before
+                // this metadata export runs with no config service frame.
+                match CONFIGURED_HANDLE.lock().unwrap().as_deref() {
+                    Some("capabilities-full") => {
+                        base | ChannelCapabilities::START_TYPING
+                            | ChannelCapabilities::STOP_TYPING
+                            | ChannelCapabilities::SUPPORTS_DRAFT_UPDATES
+                            | ChannelCapabilities::SEND_DRAFT
+                            | ChannelCapabilities::UPDATE_DRAFT
+                            | ChannelCapabilities::FINALIZE_DRAFT
+                            | ChannelCapabilities::CANCEL_DRAFT
+                            | ChannelCapabilities::ADD_REACTION
+                            | ChannelCapabilities::SUPPORTS_FREE_FORM_ASK
+                            | ChannelCapabilities::REQUEST_APPROVAL
+                    }
+                    Some("capabilities-partial") => {
+                        base | ChannelCapabilities::STOP_TYPING
+                            | ChannelCapabilities::SUPPORTS_DRAFT_UPDATES
+                            | ChannelCapabilities::SEND_DRAFT
+                            | ChannelCapabilities::REMOVE_REACTION
+                    }
+                    _ => base,
+                }
             } else {
                 ChannelCapabilities::empty()
             }
@@ -298,10 +330,12 @@ mod component {
         }
 
         fn start_typing(_recipient: String) -> Result<(), String> {
+            DELIVERY_CALLS.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
         fn stop_typing(_recipient: String) -> Result<(), String> {
+            DELIVERY_CALLS.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -310,6 +344,7 @@ mod component {
         }
 
         fn send_draft(_message: SendMessage) -> Result<Option<String>, String> {
+            DELIVERY_CALLS.fetch_add(1, Ordering::SeqCst);
             Ok(None)
         }
 
@@ -318,6 +353,7 @@ mod component {
             _message_id: String,
             _text: String,
         ) -> Result<(), String> {
+            DELIVERY_CALLS.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -326,6 +362,7 @@ mod component {
             _message_id: String,
             _text: String,
         ) -> Result<(), String> {
+            DELIVERY_CALLS.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -334,10 +371,12 @@ mod component {
             _message_id: String,
             _final_text: String,
         ) -> Result<(), String> {
+            DELIVERY_CALLS.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
         fn cancel_draft(_recipient: String, _message_id: String) -> Result<(), String> {
+            DELIVERY_CALLS.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -354,6 +393,7 @@ mod component {
             _message_id: String,
             _emoji: String,
         ) -> Result<(), String> {
+            DELIVERY_CALLS.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -362,6 +402,7 @@ mod component {
             _message_id: String,
             _emoji: String,
         ) -> Result<(), String> {
+            DELIVERY_CALLS.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -385,6 +426,7 @@ mod component {
             _recipient: String,
             _request: ApprovalRequest,
         ) -> Result<Option<ApprovalResponse>, String> {
+            DELIVERY_CALLS.fetch_add(1, Ordering::SeqCst);
             Ok(None)
         }
 
@@ -393,6 +435,7 @@ mod component {
             _choices: Vec<String>,
             _timeout_secs: u64,
         ) -> Result<Option<String>, String> {
+            DELIVERY_CALLS.fetch_add(1, Ordering::SeqCst);
             // Stands in for a person who takes longer to answer than the
             // host deadline allows.
             if question.starts_with("spin") {

@@ -16,7 +16,9 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use zeroclaw_api::attribution::Attributable;
-use zeroclaw_api::channel::{Channel, ListenerHealth, SendMessage};
+use zeroclaw_api::channel::{
+    CapabilityImplementation, Channel, ChannelCapabilityDeclaration, ListenerHealth, SendMessage,
+};
 use zeroclaw_api::webhook::{
     MAX_WEBHOOK_RESPONSE_BODY_BYTES, RawWebhook, WebhookIdempotency, WebhookOutcome, WebhookReject,
 };
@@ -297,6 +299,82 @@ fn fixture_webhook(
         },
         outcome,
     )
+}
+
+#[tokio::test]
+async fn channel_component_discovery_projects_only_declared_semantics_without_guest_calls() {
+    use CapabilityImplementation::{Implemented, Unknown, Unsupported};
+
+    for (profile, reaction_add, reaction_remove, typing, draft, ask, approval) in [
+        (
+            "capabilities-absent",
+            Unsupported,
+            Unsupported,
+            Unsupported,
+            Unsupported,
+            Unsupported,
+            Unsupported,
+        ),
+        (
+            "capabilities-full",
+            Implemented,
+            Unsupported,
+            Implemented,
+            Implemented,
+            Unknown,
+            Unknown,
+        ),
+        (
+            "capabilities-partial",
+            Unsupported,
+            Implemented,
+            Unknown,
+            Unknown,
+            Unsupported,
+            Unsupported,
+        ),
+    ] {
+        let channel = channel_with(
+            &profile.replace('-', "_"),
+            Vec::new(),
+            &HashMap::from([("handle".into(), profile.into())]),
+            limits(),
+        )
+        .await
+        .with_sender_authorizer(Arc::new(|_| true));
+
+        let expected = ChannelCapabilityDeclaration {
+            native_poll: Unsupported,
+            outbound_text: Unknown,
+            final_text_reply: Unknown,
+            free_form_ask: ask,
+            draft_updates: draft,
+            explicit_reaction_add: reaction_add,
+            reaction_remove,
+            outbound_attachments: Unsupported,
+            final_reply_attachment: Unknown,
+            final_reply_sticker: Unsupported,
+            bound_text_question: Unsupported,
+            turn_approval: approval,
+            sop_approval: Unsupported,
+            typing_indicator: typing,
+            automatic_ack: Unsupported,
+        };
+        for _ in 0..2 {
+            assert_eq!(channel.capability_declaration(), Some(expected), "{profile}");
+        }
+
+        let inbound = channel.inbound();
+        inbound.enqueue(queued("count", "capability:count"));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listener = zeroclaw_spawn::spawn!(async move { channel.listen(tx).await });
+        let report = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("guest counter arrives")
+            .expect("listener remains connected");
+        assert_eq!(report.content, "capabilities:1;delivery:0", "{profile}");
+        listener.abort();
+    }
 }
 
 #[tokio::test]
