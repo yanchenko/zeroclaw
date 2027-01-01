@@ -1946,8 +1946,6 @@ async fn telegram_account_sop_gate_delivers_and_resolves_durable_owner_vote() {
             enabled: true,
             account_generation: 1,
             self_id: 11,
-            owner_id: 42,
-            owner_chat_id: 42,
             api_id: 1,
             native_library: "/trusted/libtdjson.so".into(),
             state_directory: "/private/account".into(),
@@ -1962,6 +1960,7 @@ async fn telegram_account_sop_gate_delivers_and_resolves_durable_owner_vote() {
             ..Default::default()
         },
     );
+    bind_verified_telegram_account_peer(&mut config, ALIAS, 42).unwrap();
     config.sop = channel_gate_config_with_routes(Some(&route), None);
     let policy = config.sop.approval.policies.get_mut("prod").unwrap();
     policy.quorum = 2;
@@ -2200,8 +2199,6 @@ async fn telegram_account_sop_gate_removed_policy_cannot_handoff_when_another_po
             enabled: true,
             account_generation: 1,
             self_id: 11,
-            owner_id: 42,
-            owner_chat_id: 42,
             api_id: 1,
             native_library: "/trusted/libtdjson.so".into(),
             state_directory: "/private/account".into(),
@@ -2216,6 +2213,7 @@ async fn telegram_account_sop_gate_removed_policy_cannot_handoff_when_another_po
             ..Default::default()
         },
     );
+    bind_verified_telegram_account_peer(&mut config, ALIAS, 42).unwrap();
     config.sop = channel_gate_config_with_routes(Some(&route), None);
     let matching = config.sop.approval.policies["prod"].clone();
     config
@@ -2328,8 +2326,6 @@ async fn telegram_account_announcement_requires_exact_live_proactive_route() {
             enabled: true,
             account_generation: 1,
             self_id: 11,
-            owner_id: 42,
-            owner_chat_id: 42,
             api_id: 1,
             native_library: "/trusted/libtdjson.so".into(),
             state_directory: "/private/account".into(),
@@ -2344,6 +2340,7 @@ async fn telegram_account_announcement_requires_exact_live_proactive_route() {
             ..Default::default()
         },
     );
+    bind_verified_telegram_account_peer(&mut config, ALIAS, 42).unwrap();
     config
         .agents
         .insert("other-agent".into(), Default::default());
