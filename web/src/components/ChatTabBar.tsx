@@ -111,7 +111,9 @@ export function ChatTabBar({
     tabRefs.current[tab.key]?.focus();
   }
 
-  function handleTabKeyDown(e: React.KeyboardEvent, idx: number) {
+  const canClose = tabs.length > 1;
+
+  function handleTabKeyDown(e: React.KeyboardEvent, tab: ChatTabView, idx: number) {
     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
       e.preventDefault();
       const dir = e.key === 'ArrowRight' ? 1 : -1;
@@ -122,10 +124,17 @@ export function ChatTabBar({
     } else if (e.key === 'End') {
       e.preventDefault();
       focusTab(tabs[tabs.length - 1]);
+    } else if (e.key === 'Delete' && canClose) {
+      e.preventDefault();
+      // Move focus before the focused tab unmounts. ChatWorkspace owns
+      // selection and activates the same neighbour when closing an active tab.
+      const next = tab.key === activeKey
+        ? (tabs[idx + 1] ?? tabs[idx - 1])?.key
+        : activeKey;
+      if (next !== undefined) tabRefs.current[next]?.focus();
+      onClose(tab.key);
     }
   }
-
-  const closableLast = tabs.length <= 1;
   // Every configured agent is offered: choosing one already open adds a second
   // pane for it rather than being unavailable.
   const openCounts = new Map<string, number>();
@@ -149,10 +158,11 @@ export function ChatTabBar({
               role="tab"
               id={`chat-tab-${tab.key}`}
               aria-selected={active}
+              aria-keyshortcuts={canClose ? 'Delete' : undefined}
               aria-controls={`chat-panel-${tab.key}`}
               tabIndex={active ? 0 : -1}
               onClick={() => onSelect(tab.key)}
-              onKeyDown={(e) => handleTabKeyDown(e, idx)}
+              onKeyDown={(e) => handleTabKeyDown(e, tab, idx)}
               className={[
                 'group flex items-center gap-2 h-8 pl-2.5 pr-1.5 rounded-[var(--radius-md)]',
                 'text-xs font-medium whitespace-nowrap transition-colors',
@@ -166,21 +176,18 @@ export function ChatTabBar({
               <AgentAvatar alias={tab.alias} className="h-3.5 w-3.5 shrink-0" imageClassName="h-5 w-5 shrink-0" />
               <span className="max-w-[160px] truncate">{tab.label}</span>
               <span
-                role="button"
-                tabIndex={-1}
-                aria-label={t('workspace.close_chat')}
+                aria-hidden="true"
                 title={t('workspace.close_chat')}
-                aria-disabled={closableLast}
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (!closableLast) onClose(tab.key);
+                  if (canClose) onClose(tab.key);
                 }}
                 className={[
                   'inline-flex items-center justify-center h-5 w-5 rounded-[var(--radius-sm)] shrink-0',
                   'text-pc-text-muted transition-colors',
-                  closableLast
-                    ? 'opacity-30 cursor-not-allowed'
-                    : 'hover:bg-status-error/15 hover:text-status-error cursor-pointer',
+                  canClose
+                    ? 'hover:bg-status-error/15 hover:text-status-error cursor-pointer'
+                    : 'opacity-30 cursor-not-allowed',
                 ].join(' ')}
               >
                 <X className="h-3 w-3" />

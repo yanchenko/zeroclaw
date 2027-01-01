@@ -662,6 +662,67 @@ test('an in-app fresh link to another alias opens its pane and keeps the previou
   } finally { await chat.unmount(); }
 });
 
+test('Delete closes the focused chat tab and follows the workspace selection', async () => {
+  const chat = await mountChatRoute('/agent/ops');
+  try {
+    const ops = chat.socket();
+    await chat.go('/agent/triage');
+    const triage = chat.socket('triage');
+    await chat.go('/agent/coder');
+    const coder = chat.socket('coder');
+    const [opsTab, triageTab, coderTab] = chat.tabs();
+    assert.ok(opsTab && triageTab && coderTab);
+
+    async function press(tab: HTMLButtonElement, key: string) {
+      assert.equal(document.activeElement?.id, tab.id);
+      await act(async () => {
+        tab.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      });
+      await settle();
+    }
+
+    coderTab.focus();
+    await press(coderTab, 'ArrowLeft');
+    assert.equal(document.activeElement?.id, triageTab.id);
+    assert.equal(triageTab.getAttribute('aria-selected'), 'true');
+    await press(triageTab, 'Delete');
+    assert.deepEqual(chat.tabs().map((tab) => tab.id), [opsTab.id, coderTab.id]);
+    assert.equal(triage.readyState, 3, 'closing the tab disconnects its pane');
+    assert.equal(chat.socket('coder'), coder, 'the neighbouring chat stays connected');
+    assert.equal(document.activeElement?.id, coderTab.id);
+    assert.equal(coderTab.getAttribute('aria-selected'), 'true');
+    assert.equal(coderTab.getAttribute('aria-keyshortcuts'), 'Delete');
+    chat.assertAddress('/agent/coder');
+
+    await press(coderTab, 'Delete');
+    assert.deepEqual(chat.tabs().map((tab) => tab.id), [opsTab.id]);
+    assert.equal(coder.readyState, 3);
+    assert.equal(chat.socket(), ops);
+    assert.equal(document.activeElement?.id, opsTab.id);
+    assert.equal(opsTab.getAttribute('aria-selected'), 'true');
+    assert.equal(opsTab.hasAttribute('aria-keyshortcuts'), false);
+    chat.assertAddress('/agent/ops');
+
+    await press(opsTab, 'Delete');
+    assert.deepEqual(chat.tabs().map((tab) => tab.id), [opsTab.id], 'the last chat cannot be closed');
+    assert.equal(document.activeElement?.id, opsTab.id);
+    assert.equal(chat.socket(), ops);
+    assert.deepEqual(chat.writes, [], 'closing a pane does not delete its conversation');
+
+    await chat.go('/agent/triage');
+    const [background, selected] = chat.tabs();
+    assert.ok(background && selected);
+    const close = background.querySelector<HTMLElement>(`[title="${t('workspace.close_chat')}"]`);
+    assert.ok(close, 'the pointer close affordance still exists');
+    await act(async () => { close.click(); });
+    await settle();
+    assert.deepEqual(chat.tabs().map((tab) => tab.id), [selected.id]);
+    assert.equal(selected.getAttribute('aria-selected'), 'true');
+    chat.assertAddress('/agent/triage');
+    assert.deepEqual(chat.writes, [], 'pointer closing also preserves the conversation');
+  } finally { await chat.unmount(); }
+});
+
 test('a gateway without stored conversations keeps the socket and prepends q to the current draft', async () => {
   const chat = await mountChatRoute('/agent/ops', { stored: false });
   try {
