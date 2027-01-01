@@ -23,7 +23,7 @@ interface Candidate {
   owner_chat_id: number;
 }
 interface Status {
-  phase: string;
+  phase: keyof typeof phaseKeys;
   alias: string | null;
   setup_id: string | null;
   prompt: 'phone' | 'code' | 'password' | null;
@@ -35,8 +35,36 @@ interface Status {
   verified_identity: string | null;
   authenticated_self_id?: number | null;
 }
-const phases = new Set(['idle', 'needs_setup', 'connecting', 'login', 'qr', 'confirm_owner',
-  'authenticated_unbound', 'discovering_owner', 'starting', 'verifying', 'connected', 'needs_consent', 'needs_reverification', 'restart_required', 'peer_unavailable', 'unavailable']);
+const phaseKeys = {
+  idle: 'telegram_account.phase.idle',
+  needs_setup: 'telegram_account.phase.needs_setup',
+  connecting: 'telegram_account.phase.connecting',
+  login: 'telegram_account.phase.login',
+  qr: 'telegram_account.phase.qr',
+  confirm_owner: 'telegram_account.phase.confirm_owner',
+  authenticated_unbound: 'telegram_account.phase.authenticated_unbound',
+  discovering_owner: 'telegram_account.phase.discovering_owner',
+  starting: 'telegram_account.phase.starting',
+  verifying: 'telegram_account.phase.verifying',
+  connected: 'telegram_account.phase.connected',
+  needs_consent: 'telegram_account.phase.needs_consent',
+  needs_reverification: 'telegram_account.phase.needs_reverification',
+  restart_required: 'telegram_account.phase.restart_required',
+  peer_unavailable: 'telegram_account.phase.peer_unavailable',
+  unavailable: 'telegram_account.phase.unavailable',
+} as const;
+const promptKeys = {
+  phone: 'telegram_account.prompt.phone',
+  code: 'telegram_account.prompt.code',
+  password: 'telegram_account.prompt.password',
+} as const;
+const errorKeys = {
+  failed: 'telegram_account.failed',
+  native_library_missing: 'telegram_account.native_library_missing',
+  owner_required: 'telegram_account.owner_required',
+  native_trust_required: 'telegram_account.native_trust_required',
+  pending_incompatible: 'telegram_account.pending_incompatible',
+} as const;
 const inputClass = 'w-full rounded-[var(--radius-md)] border border-pc-border bg-pc-base px-3 py-2 text-sm text-pc-text';
 function post<T = unknown>(path: string, data: unknown): Promise<T> {
   return apiFetch<T>(root + path, { method: 'POST', body: JSON.stringify(data), cache: 'no-store' });
@@ -70,7 +98,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
   const [promptValue, setPromptValue] = useState('');
   const [allowChat, setAllowChat] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<'failed' | 'native_library_missing' | 'owner_required' | 'native_trust_required' | 'pending_incompatible' | null>(null);
+  const [error, setError] = useState<keyof typeof errorKeys | null>(null);
   const refreshSequence = useRef(0);
   const authorityGeneration = useRef(0);
   const statusRequest = useRef<AbortController | null>(null);
@@ -104,7 +132,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
       // pre-mutation or pre-authorization response.
       const next = await apiFetch<Status>(root + '/status', { cache: 'no-store', signal: controller.signal });
       if (!current()) return;
-      if (!next || !phases.has(next.phase)) throw new Error('invalid setup status');
+      if (!next || !Object.hasOwn(phaseKeys, next.phase)) throw new Error('invalid setup status');
       const otherAlias = channelAlias && (next.alias !== null || next.setup_id || next.candidate) && next.alias !== channelAlias;
       if (next.phase === 'unavailable' || otherAlias) {
         clearInputs();
@@ -231,8 +259,8 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
         <h2 className="text-base font-semibold">{view === 'native' ? t('telegram_account.tab.native') : view === 'credentials' ? t('telegram_account.credentials.title') : view === 'access' ? t('telegram_account.access.title') : t('telegram_account.title')}</h2>
         {!active && (view === 'bind') && <p className="text-sm text-pc-text-muted">{t('telegram_account.description')}</p>}
       </div>
-      <p className={phase === 'confirm_owner' ? 'sr-only' : 'text-sm font-medium'} aria-live="polite">{t('telegram_account.phase.' + phase)}</p>
-      {error && <p role="alert" className="text-sm text-status-error">{t('telegram_account.' + error)}</p>}
+      <p className={phase === 'confirm_owner' ? 'sr-only' : 'text-sm font-medium'} aria-live="polite">{t(phaseKeys[phase])}</p>
+      {error && <p role="alert" className="text-sm text-status-error">{t(errorKeys[error])}</p>}
       {view === 'native' && nativeStatus && <dl className="text-sm break-all">
         <dt>{t('telegram_account.native.path')}</dt><dd>{nativeStatus.path}</dd>
         <dt>{t('telegram_account.native.sha')}</dt><dd className="font-mono">{nativeStatus.sha256 ?? t('telegram_account.native.unavailable')}</dd>
@@ -299,7 +327,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
           setPromptValue('');
           void action(() => post('/answer', { setup_id: status.setup_id, prompt_id: status.prompt_id, value }));
         }}>
-          <label className="block text-sm">{t('telegram_account.prompt.' + status.prompt)}<input className={inputClass} type="password" autoComplete="off" value={promptValue} onChange={e => setPromptValue(e.target.value)} required maxLength={256} /></label>
+          <label className="block text-sm">{t(promptKeys[status.prompt])}<input className={inputClass} type="password" autoComplete="off" value={promptValue} onChange={e => setPromptValue(e.target.value)} required maxLength={256} /></label>
           <Button type="submit" disabled={busy || !promptValue}>{t('telegram_account.continue')}</Button>
         </form>
       )}
