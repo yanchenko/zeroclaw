@@ -1713,7 +1713,7 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
         );
 
         let (receipt, update) = capture(8, "typed clarification");
-        let mut result = ingress.offer(receipt, update).unwrap();
+        let mut result = ingress.offer(Box::new(receipt), update).unwrap();
         assert!(matches!(
             result.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
@@ -1744,10 +1744,14 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
         // These queued attempts are abandoned before the provider opens.
         for id in 20..27 {
             let (receipt, update) = capture(id, "abandoned before opening");
-            drop(ingress.offer(receipt, update).unwrap());
+            drop(ingress.offer(Box::new(receipt), update).unwrap());
         }
         let (receipt, update) = capture(27, "full inbox");
-        let full = ingress.offer(receipt, update).unwrap().await.unwrap();
+        let full = ingress
+            .offer(Box::new(receipt), update)
+            .unwrap()
+            .await
+            .unwrap();
         assert_eq!(full.outcome(), LiveTextOutcome::Rejected);
         let full_notice = full.into_notice().unwrap();
         // The queued text is not a provider write; only the same registered
@@ -1822,7 +1826,7 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
 
         // The same TDLib message ID cannot be claimed again or sent via ordinary chat.
         let (receipt, update) = capture(8, "duplicate");
-        let result = ingress.offer(receipt, update).unwrap();
+        let result = ingress.offer(Box::new(receipt), update).unwrap();
         let duplicate = tokio::time::timeout(std::time::Duration::from_secs(2), result)
             .await
             .unwrap()
@@ -1838,7 +1842,11 @@ async fn native_gemini_live_user_text_reaches_only_the_admitted_provider_session
 
         let (receipt, update) = capture(9, "revoked before use");
         f.channel.revoke_native_voice_consent().await.unwrap();
-        let revoked = ingress.offer(receipt, update).unwrap().await.unwrap();
+        let revoked = ingress
+            .offer(Box::new(receipt), update)
+            .unwrap()
+            .await
+            .unwrap();
         assert_eq!(revoked.outcome(), LiveTextOutcome::Rejected);
         assert!(
             f.channel

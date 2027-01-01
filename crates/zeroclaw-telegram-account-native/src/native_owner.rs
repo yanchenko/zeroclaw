@@ -691,7 +691,7 @@ enum Decision {
     #[cfg(feature = "native-calls")]
     LiveText(
         mpsc::OwnedPermit<LiveOutcome>,
-        SelectiveTextReceipt,
+        Box<SelectiveTextReceipt>,
         TextUpdate,
     ),
     #[cfg(feature = "native-calls")]
@@ -2118,7 +2118,7 @@ impl NativeOwner {
                         return Ok(match read.reply(reply, channel, enrolled.self_id) {
                             Ok(GroupReply::Progress) => Decision::GroupProgress,
                             Ok(GroupReply::Text(receipt, text)) => {
-                                Decision::GroupText(receipt, text)
+                                Decision::GroupText(*receipt, text)
                             }
                             Err(_) => Decision::GroupDenied,
                         });

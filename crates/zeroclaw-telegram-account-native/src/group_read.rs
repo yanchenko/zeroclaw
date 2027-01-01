@@ -284,7 +284,7 @@ impl Request {
 
 pub(super) enum GroupReply {
     Progress,
-    Text(SelectiveTextReceipt, TextUpdate),
+    Text(Box<SelectiveTextReceipt>, TextUpdate),
 }
 
 pub(super) struct GroupRead {
@@ -612,7 +612,7 @@ impl GroupRead {
                     &self.self_names,
                     self.reply_verified,
                 )?;
-                return Ok(GroupReply::Text(receipt, text));
+                return Ok(GroupReply::Text(Box::new(receipt), text));
             }
         };
         Ok(GroupReply::Progress)
@@ -988,7 +988,7 @@ const char *td_receive(double timeout) {
         let listener_channel = channel.clone();
         let listener = ::zeroclaw_spawn::spawn!(async move { listener_channel.listen(tx).await });
         channel
-            .submit_selective_text(result.0, result.1)
+            .submit_selective_text(*result.0, result.1)
             .await
             .unwrap();
         let message = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())

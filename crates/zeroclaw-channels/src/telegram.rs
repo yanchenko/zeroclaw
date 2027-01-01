@@ -6366,15 +6366,6 @@ impl TelegramChannel {
             // Positive private IDs may require a username lookup.
             return Blocked;
         }
-        let Some(bot) = self.poll_probe("getMe", serde_json::json!({})).await else {
-            return Unknown;
-        };
-        if bot.get("is_bot").and_then(|v| v.as_bool()) != Some(true) {
-            return Unknown;
-        }
-        let Some(bot_id) = bot.get("id").and_then(|v| v.as_i64()).filter(|id| *id > 0) else {
-            return Unknown;
-        };
         let Some(chat) = self
             .poll_probe("getChat", serde_json::json!({"chat_id":chat_id}))
             .await
@@ -6424,6 +6415,26 @@ impl TelegramChannel {
         if !self.is_trusted_group_scope(chat_id, thread_id) {
             return Blocked;
         }
+        // Bot identity belongs to this token-bound channel instance. Private
+        // sends do not need it; group membership does, but it does not change
+        // between requests. Reuse the same verified cache as mention handling.
+        let cached_bot_id = *self.bot_id.lock();
+        let bot_id = if let Some(id) = cached_bot_id {
+            id
+        } else {
+            let Ok(Ok(_)) =
+                tokio::time::timeout(Duration::from_secs(2), self.fetch_bot_username()).await
+            else {
+                return Unknown;
+            };
+            let Some(id) = *self.bot_id.lock() else {
+                return Unknown;
+            };
+            if !self.is_trusted_group_scope(chat_id, thread_id) {
+                return Blocked;
+            }
+            id
+        };
         let Some(member) = self
             .poll_probe(
                 "getChatMember",
@@ -6476,19 +6487,31 @@ impl TelegramChannel {
         }
 
         let data: serde_json::Value = resp.json_without_token(&self.bot_token).await?;
+        anyhow::ensure!(
+            data.get("ok").and_then(|value| value.as_bool()) == Some(true),
+            "getMe request rejected"
+        );
         let result = data
             .get("result")
             .context("missing result in getMe response")?;
+        anyhow::ensure!(
+            result.get("is_bot").and_then(|value| value.as_bool()) == Some(true),
+            "getMe did not identify a bot"
+        );
+        let id = result
+            .get("id")
+            .and_then(|value| value.as_i64())
+            .filter(|id| *id > 0)
+            .context("invalid bot ID in getMe response")?;
         let username = result
             .get("username")
             .and_then(|u| u.as_str())
             .context("Bot username not found in response")?;
 
-        // Cache the bot's user ID for reply-to-self detection
-        if let Some(id) = result.get("id").and_then(|i| i.as_i64()) {
-            let mut cache = self.bot_id.lock();
-            *cache = Some(id);
-        }
+        // Both mention handling and native poll admission share this
+        // verified identity, never an unverified or mutable token lookup.
+        *self.bot_id.lock() = Some(id);
+        *self.bot_username.lock() = Some(username.to_string());
 
         Ok(username.to_string())
     }
@@ -6502,11 +6525,7 @@ impl TelegramChannel {
         }
 
         match self.fetch_bot_username().await {
-            Ok(username) => {
-                let mut cache = self.bot_username.lock();
-                *cache = Some(username.clone());
-                Some(username)
-            }
+            Ok(username) => Some(username),
             Err(e) => {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -11614,6 +11633,18 @@ impl Channel for TelegramChannel {
         true
     }
 
+    fn capability_declaration(
+        &self,
+    ) -> Option<zeroclaw_api::channel::ChannelCapabilityDeclaration> {
+        use zeroclaw_api::channel::{CapabilityImplementation::*, ChannelCapabilityDeclaration};
+        Some(ChannelCapabilityDeclaration {
+            native_poll: Implemented,
+            outbound_text: Implemented,
+            final_text_reply: Implemented,
+            free_form_ask: Unknown,
+        })
+    }
+
     async fn native_poll_readiness(
         &self,
         recipient: &str,
@@ -12898,14 +12929,14 @@ mod tests {
             (123, false, true, true, true),
         ] {
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
+            Mock::given(method("GET"))
                 .and(path_regex(r"/bot[^/]+/getMe$"))
                 .respond_with(
                     ResponseTemplate::new(200).set_body_json(
-                        serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}}),
+                        serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true,"username":"fixturebot"}}),
                     ),
                 )
-                .expect(1)
+                .expect(if group { 1 } else { 0 })
                 .mount(&server)
                 .await;
             let chat = if group {
@@ -12997,9 +13028,9 @@ mod tests {
                 .iter()
                 .map(|request| request.url.path().rsplit('/').next().unwrap())
                 .collect::<Vec<_>>();
-            let mut expected = vec!["getMe", "getChat"];
+            let mut expected = vec!["getChat"];
             if group {
-                expected.push("getChatMember");
+                expected.extend(["getMe", "getChatMember"]);
             }
             if should_send {
                 expected.push("sendPoll");
@@ -13021,14 +13052,13 @@ mod tests {
 
         for offered in [false, true] {
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path_regex(r"/bot[^/]+/getMe$"))
+            Mock::given(path_regex(r"/bot[^/]+/getMe$"))
                 .respond_with(
                     ResponseTemplate::new(200).set_body_json(
                         serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}}),
                     ),
                 )
-                .expect(2)
+                .expect(0)
                 .mount(&server)
                 .await;
             let chat = || {
@@ -13180,13 +13210,12 @@ mod tests {
         use wiremock::matchers::{body_json, method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/bot[^/]+/getMe$"))
+        Mock::given(path_regex(r"/bot[^/]+/getMe$"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}})),
             )
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
         Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/getChat$"))
@@ -13206,7 +13235,7 @@ mod tests {
             channel.native_poll_readiness("123").await,
             Some(ConversationCapabilityReadiness::Available)
         );
-        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -13214,13 +13243,16 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use wiremock::matchers::{body_json, method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_api::tool::{TelegramPollOrigin, Tool, ToolExecutionContext};
+        use zeroclaw_config::policy::{AutonomyLevel, SecurityPolicy};
+        use zeroclaw_tools::{channel_capabilities::ChannelCapabilitiesTool, poll::PollTool};
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/bot[^/]+/getMe$"))
+        Mock::given(path_regex(r"/bot[^/]+/getMe$"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}})),
             )
+            .expect(0)
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -13255,13 +13287,83 @@ mod tests {
         .with_trusted_dm_user_resolver(Arc::new(|| vec!["123".into()]));
         // Construction consults peers to decide whether pairing is needed.
         reads.store(0, Ordering::SeqCst);
+        let inner: Arc<dyn Channel> = Arc::new(channel);
+        let paced = crate::paced_channel::PacedChannel::wrap(
+            inner,
+            &TelegramConfig {
+                reply_min_interval_secs: 1,
+                reply_queue_depth_max: 4,
+                ..TelegramConfig::default()
+            },
+        );
+        let other: Arc<dyn Channel> = Arc::new(
+            TelegramChannel::new("unused-token".into(), "other", Arc::new(Vec::new), false)
+                .with_api_base(server.uri()),
+        );
+        let channels = Arc::new(parking_lot::RwLock::new(HashMap::from([
+            ("telegram.fixture".to_owned(), paced),
+            ("telegram.other".to_owned(), other),
+        ])));
+        let security = Arc::new(SecurityPolicy::default());
+        let readonly = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::ReadOnly,
+            ..SecurityPolicy::default()
+        });
+        let discovery = ChannelCapabilitiesTool::new(readonly.clone(), channels.clone());
+        let context = ToolExecutionContext::default().with_telegram_poll_origin(Some(
+            TelegramPollOrigin::exact("telegram", "fixture", "123"),
+        ));
+        let empty = serde_json::json!({});
+        assert!(!discovery.execute(empty.clone()).await.unwrap().success);
+        assert!(
+            !discovery
+                .execute_with_context(serde_json::json!({"channel":"telegram.other"}), &context,)
+                .await
+                .unwrap()
+                .success
+        );
+        let unavailable = ToolExecutionContext::default().with_telegram_poll_origin(Some(
+            TelegramPollOrigin::Unavailable("turn-poll-route-unavailable"),
+        ));
+        assert!(
+            !discovery
+                .execute_with_context(empty.clone(), &unavailable)
+                .await
+                .unwrap()
+                .success
+        );
+        let refused_poll = PollTool::new(readonly, channels.clone());
+        assert!(
+            !refused_poll
+                .execute_with_context(
+                    serde_json::json!({"question":"Choose","options":["A","B"]}),
+                    &context,
+                )
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let report = discovery
+            .execute_with_context(empty, &context)
+            .await
+            .unwrap();
+        assert!(report.success);
+        assert_eq!(report.output.data().unwrap()["channel"], "telegram.fixture");
         assert_eq!(
-            channel.native_poll_readiness("123").await,
-            Some(ConversationCapabilityReadiness::Available)
+            report.output.data().unwrap()["native_poll"]["readiness"],
+            "available"
         );
         assert_eq!(reads.load(Ordering::SeqCst), 1, "one peer policy per probe");
-        let poll = PollRequest::new("123", "Choose", vec!["A".into(), "B".into()]);
-        assert!(channel.send_poll(&poll).await.is_err());
+        let poll = PollTool::new(security, channels);
+        let result = poll
+            .execute_with_context(
+                serde_json::json!({"question":"Choose","options":["A","B"]}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(!result.success);
         assert_eq!(
             reads.load(Ordering::SeqCst),
             2,
@@ -13277,12 +13379,13 @@ mod tests {
         let server = MockServer::start().await;
         let allowed = Arc::new(AtomicBool::new(true));
         let permission = allowed.clone();
-        Mock::given(method("POST"))
+        Mock::given(method("GET"))
             .and(path_regex(r"/bot[^/]+/getMe$"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}})),
+                    .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true,"username":"fixturebot"}})),
             )
+            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/getChat$"))
@@ -13405,13 +13508,12 @@ mod tests {
         use wiremock::matchers::{body_json, method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/bot[^/]+/getMe$"))
+        Mock::given(path_regex(r"/bot[^/]+/getMe$"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}})),
             )
-            .expect(2)
+            .expect(0)
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -13459,11 +13561,11 @@ mod tests {
         let server = MockServer::start().await;
         let trusted = Arc::new(AtomicBool::new(true));
         let revoked = trusted.clone();
-        Mock::given(method("POST"))
+        Mock::given(method("GET"))
             .and(path_regex(r"/bot[^/]+/getMe$"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true}})),
+                    .set_body_json(serde_json::json!({"ok":true,"result":{"id":99,"is_bot":true,"username":"fixturebot"}})),
             )
             .expect(1)
             .mount(&server)
@@ -25082,7 +25184,7 @@ mod tests {
             .and(path_regex(r"/bot[^/]+/getMe$"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "ok": true,
-                "result": { "id": 4242, "username": "testbot" }
+                "result": { "id": 4242, "is_bot": true, "username": "testbot" }
             })))
             .mount(&mock_server)
             .await;
@@ -29446,7 +29548,7 @@ mod tests {
                 }
                 return RawTelegramReply::Json(serde_json::json!({
                     "ok": true,
-                    "result": {"id": 12345, "username": "testbot"}
+                    "result": {"id": 12345, "is_bot": true, "username": "testbot"}
                 }));
             }
             if request.path.ends_with("/getUpdates") {
@@ -36547,7 +36649,7 @@ mod tests {
             .and(path_regex(r"/bot[^/]+/getMe$"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "ok": true,
-                "result": { "id": 4242, "username": "testbot" }
+                "result": { "id": 4242, "is_bot": true, "username": "testbot" }
             })))
             .mount(&mock_server)
             .await;

@@ -1330,7 +1330,7 @@ fn capture_actor_header<S: ProjectionSource>(
 
 #[cfg(feature = "native-calls")]
 pub(super) enum LiveProjectedInput {
-    Text(SelectiveTextReceipt, TextUpdate),
+    Text(Box<SelectiveTextReceipt>, TextUpdate),
     Notice(zeroclaw_channels::telegram_account::LiveInputNotice),
 }
 
@@ -1347,7 +1347,7 @@ fn capture_actor_live_input<S: ProjectionSource>(
     if matches!(header.kind, TextKind::LiveAttachment(_)) {
         return if supports_text {
             Ok(LiveProjectedInput::Text(
-                receipt,
+                Box::new(receipt),
                 header.into_attachment_metadata()?,
             ))
         } else {
@@ -1362,7 +1362,7 @@ fn capture_actor_live_input<S: ProjectionSource>(
         )));
     }
     let text = header.into_text(source.body(header.kind)?)?;
-    Ok(LiveProjectedInput::Text(receipt, text))
+    Ok(LiveProjectedInput::Text(Box::new(receipt), text))
 }
 
 #[cfg(all(test, unix))]
@@ -2210,7 +2210,7 @@ async fn active_native_sticker_and_checklist_reach_one_registered_gemini_session
     assert!(
         actor
             .channel
-            .submit_selective_text(forbidden_ordinary.0, forbidden_ordinary.1)
+            .submit_selective_text(*forbidden_ordinary.0, forbidden_ordinary.1)
             .await
             .is_err()
     );
