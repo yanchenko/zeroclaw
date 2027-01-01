@@ -18,6 +18,7 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
   let allowed = false;
   let libraryInstalled = false;
   let proactive = false;
+  let bound = false;
   const bodies: Array<{path:string; body:Record<string,unknown>}> = [];
   const json = (value: unknown) => new Response(JSON.stringify(value), {headers:{'Content-Type':'application/json'}});
   globalThis.fetch = async (input,init) => {
@@ -36,6 +37,8 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
       bodies.push({path,body});
       switch(path) {
         case root + '/preview':
+          assert.deepEqual(body, {alias:'personal'});
+          if (!bound) return Response.json({code:'telegram_account_owner_required', message:'Telegram account agent binding required'}, {status:409});
           if (!libraryInstalled) return Response.json({code:'telegram_native_library_missing', message:'TDLib library missing'}, {status:409});
           return json({alias:'personal',agent:'agent',native_library:'/trusted/libtdjson.dylib',native_digest:'a'.repeat(64),
             existing:false,resumable:false,saved_credentials:false,existing_api_id:null});
@@ -59,6 +62,10 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
     form.props.onSubmit({preventDefault() {}});
     await flush();
   });
+  assert.equal(tree.root.findAllByType('select').length, 0);
+  await submit();
+  assert.match(String(tree.root.findByProps({role:'alert'}).children[0]), /Agents.*Channels/);
+  bound = true;
   await submit();
   assert.equal(tree.root.findByProps({role:'alert'}).children[0], 'Install or restore the configured TDLib library, then try again.');
   libraryInstalled = true;
@@ -76,6 +83,7 @@ test('paired web wizard confirms one exact owner with no terminal action or pers
   assert.equal(phase,'login');
   assert.equal(bodies.filter(b=>b.path===root+'/begin').length,1);
   const begin=bodies.find(b=>b.path===root+'/begin')!.body;
+  assert.equal(begin.agent,'agent');
   assert.equal(begin.trusted_library_digest,'a'.repeat(64));
   assert.equal(begin.api_hash,'b'.repeat(32));
   assert.equal(begin.owner_identity,'@owner_fixture');

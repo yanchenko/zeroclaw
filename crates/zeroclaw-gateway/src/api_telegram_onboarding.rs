@@ -917,7 +917,11 @@ mod tests {
             .channels
             .telegram_account
             .insert("local".into(), existing);
+        assert!(confirmed_config(&before, &scope).is_err());
+        assert!(crate::api_sections::build_agent_options(&before).channels.contains(&"telegram_account.local".into()));
+        before.agents.get_mut("owner").unwrap().channels.push("telegram_account.local".into());
         let (bound, _) = confirmed_config(&before, &scope).unwrap();
+        assert_eq!(bound.agents["owner"].channels, before.agents["owner"].channels);
         assert_eq!(
             bound.telegram_account_bound_peer("local").unwrap(),
             Some(42)
@@ -1038,7 +1042,7 @@ mod tests {
             let mut config = Config::default();
             config.config_path = root.join("config.toml");
             config.data_dir = root.to_path_buf();
-            config.agents.insert("agent".into(), Default::default());
+            config.agents.insert("agent".into(), zeroclaw_config::schema::AliasedAgentConfig { channels: vec!["telegram_account.private".into()], ..Default::default() });
             config.channels.telegram_account.insert(
                 "private".into(),
                 TelegramAccountConfig {
@@ -1086,7 +1090,7 @@ mod tests {
             let body = if method == "POST" {
                 builder = builder.header(header::CONTENT_TYPE, "application/json");
                 if suffix == "preview" {
-                    Body::from(r#"{"alias":"private","agent":"agent"}"#)
+                    Body::from(r#"{"alias":"private"}"#)
                 } else if suffix == "confirm" {
                     Body::from(
                         r#"{"setup_id":"invalid-fixture","allow_chat":true,"voice_profile":"stale"}"#,
