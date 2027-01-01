@@ -19,8 +19,8 @@ Object.assign(globalThis, {
   location, localStorage:storage, sessionStorage:storage, IS_REACT_ACT_ENVIRONMENT:true,
 });
 const { AUTH_EVENTS } = await import('../lib/auth.ts');
-const { TelegramAccountOnboarding } = await import('./TelegramAccountOnboarding.tsx');
-const native = (channelAlias:string) => createElement(TelegramAccountOnboarding,{channelAlias,view:'native'});
+const { TelegramAccountNativeStatus } = await import('./TelegramAccountNativeStatus.tsx');
+const native = (channelAlias:string) => createElement(TelegramAccountNativeStatus,{channelAlias});
 const root = '/api/telegram-account/onboarding';
 const json = (value: unknown) => new Response(JSON.stringify(value), {headers:{'Content-Type':'application/json'}});
 const digest = 'a'.repeat(64);

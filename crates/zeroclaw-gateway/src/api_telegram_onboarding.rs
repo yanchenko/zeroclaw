@@ -208,8 +208,26 @@ async fn native_status(
     Json(form): Json<NativeStatusQuery>,
 ) -> HttpResult<Response> {
     let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
-    controller
-        .native_library_status(&guard.current_config(), &form.alias, &id)
+    let revision = guard.published_revision();
+    let config = guard.current_config();
+    let alias = form.alias;
+    let checked_operator = id.clone();
+    // Hashing the library and inspecting the loader is blocking I/O. Do not
+    // occupy the gateway executor or serialize other config writes while this
+    // read-only diagnostic runs.
+    drop(guard);
+    let diagnostic = tokio::task::spawn_blocking(move || {
+        controller.native_library_status(&config, &alias, &checked_operator)
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    // Same origin and current operator grant must still hold before returning
+    // any path/digest, and a changed config must not yield a stale diagnostic.
+    let (current_id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    if current_id != id || guard.published_revision() != revision {
+        return Err(StatusCode::CONFLICT);
+    }
+    diagnostic
         .map(|status| no_store(Json(status)))
         .map_err(unavailable)
 }
@@ -984,10 +1002,8 @@ mod tests {
         assert_eq!(diagnostic["trusted"], false);
         assert_eq!(diagnostic["sha256"], serde_json::Value::Null);
         assert_eq!(
-            diagnostic["path"],
-            root.join("missing-tdlib-fixture")
-                .to_string_lossy()
-                .as_ref()
+            diagnostic["path"].as_str(),
+            root.join("missing-tdlib-fixture").to_str()
         );
         assert_eq!(
             send(

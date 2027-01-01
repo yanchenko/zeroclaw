@@ -520,6 +520,7 @@ pub struct NativeLibraryStatus {
     pub path: String,
     pub sha256: Option<String>,
     pub trusted: bool,
+    pub missing: bool,
 }
 
 /// Exact operator-facing credential preparation state; a stored checkpoint
@@ -1032,15 +1033,28 @@ impl WebAccountController {
         );
         let requested = config.telegram_account_native_library_path(alias);
         let library = requested.canonicalize().unwrap_or(requested);
-        let digest = super::native_trust::installed_diagnostic_digest(&library);
-        let trusted = super::native_trust::verify_declared_trust(&library)
-            .and_then(|_| super::native_trust::verify_installed_trust(&library))
-            .ok()
-            .is_some_and(|verified| digest == Some(verified));
+        let missing = library
+            .metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        // Full installed trust already verifies the protected pin and actual
+        // library digest. Only need a separate diagnostic read on failure.
+        // This is not cached and never authorizes a subsequent native load.
+        let (digest, trusted) = if missing {
+            (None, false)
+        } else {
+            match super::native_trust::verify_installed_trust(&library) {
+                Ok(verified) => (Some(verified), true),
+                Err(_) => (
+                    super::native_trust::installed_diagnostic_digest(&library),
+                    false,
+                ),
+            }
+        };
         Ok(NativeLibraryStatus {
             path: library.to_string_lossy().into_owned(),
             sha256: digest.as_ref().map(hex_digest),
             trusted,
+            missing,
         })
     }
 
