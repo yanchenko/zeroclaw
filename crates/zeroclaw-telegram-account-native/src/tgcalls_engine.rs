@@ -712,11 +712,11 @@ where
                 )
         },
         move |lease| {
-            let (endpoint, media, ingress) = preparation.admit_gemini_media_now(lease)?;
+            let (endpoint, media, ingress) = preparation.admit_live_text_media_now(lease)?;
             Ok(PreparedInput::registered(
                 endpoint,
                 media,
-                NativeInputRoute::Gemini(ingress),
+                NativeInputRoute::Text(ingress),
             ))
         },
         move |lease, PreparedMedia { endpoint, media }| {
@@ -775,6 +775,7 @@ pub(super) fn registered_other_voice<R, F, Fut>(
     route: NativeVoiceRoute,
     runtime: tokio::runtime::Handle,
     direct_available: R,
+    live_text: bool,
     mut run: F,
 ) -> VoiceEngineFactory
 where
@@ -796,12 +797,21 @@ where
     registered_tgcalls_voice_factory(
         move || readiness.is_ready() && ready_direct() && native_direct_available(),
         move |lease| {
-            let (endpoint, media, permit) = preparation.admit_unsupported_media_now(lease)?;
-            Ok(PreparedInput::registered(
-                endpoint,
-                media,
-                NativeInputRoute::Unsupported(permit),
-            ))
+            if live_text {
+                let (endpoint, media, ingress) = preparation.admit_live_text_media_now(lease)?;
+                Ok(PreparedInput::registered(
+                    endpoint,
+                    media,
+                    NativeInputRoute::Text(ingress),
+                ))
+            } else {
+                let (endpoint, media, permit) = preparation.admit_unsupported_media_now(lease)?;
+                Ok(PreparedInput::registered(
+                    endpoint,
+                    media,
+                    NativeInputRoute::Unsupported(permit),
+                ))
+            }
         },
         move |lease, PreparedMedia { endpoint, media }| {
             route.recheck_prepared_media_now(lease, &media)?;
@@ -860,6 +870,7 @@ where
         route,
         runtime,
         native_direct_available,
+        true,
         move |broker, media, _, _| {
             let exchange = make_exchange()?;
             Ok(async move {

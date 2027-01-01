@@ -293,7 +293,7 @@ mod test_support {
             let channel = self.channel.clone();
             let epoch = self.epoch;
             let notice = std::thread::spawn(move || {
-                let (_endpoint, _media, ingress) = route.admit_gemini_media_now(&lease).unwrap();
+                let (_endpoint, _media, ingress) = route.admit_live_text_media_now(&lease).unwrap();
                 let window = ingress.begin_receive(epoch).unwrap();
                 let receipt = channel
                     .capture_selective_receive(window, 19, now())

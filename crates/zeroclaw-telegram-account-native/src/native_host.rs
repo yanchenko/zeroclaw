@@ -444,6 +444,7 @@ impl NativeAccountHost {
                     route,
                     Handle::current(),
                     direct_api_available,
+                    false,
                     move |broker, media, _, _| {
                         let (config, selected, authorize) =
                             (config.clone(), selected.clone(), authorize.clone());
@@ -489,6 +490,7 @@ impl NativeAccountHost {
                     route,
                     Handle::current(),
                     direct_subscription_available,
+                    true,
                     move |broker, media, _, _| {
                         let (config, selected, authorize) =
                             (config.clone(), selected.clone(), authorize.clone());
@@ -523,6 +525,7 @@ impl NativeAccountHost {
                     route,
                     Handle::current(),
                     move || SpeechToSpeechChannel::named_grok_api_direct_available(model),
+                    false,
                     move |broker, media, generation, deadline| {
                         let (config, selected, authorize) =
                             (config.clone(), selected.clone(), authorize.clone());
@@ -572,6 +575,7 @@ impl NativeAccountHost {
                     route,
                     Handle::current(),
                     SpeechToSpeechChannel::named_grok_subscription_direct_available,
+                    false,
                     move |broker, media, generation, deadline| {
                         let (config, selected, auth, binding, authorize) = (
                             config.clone(),

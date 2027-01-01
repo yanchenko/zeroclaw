@@ -2109,7 +2109,7 @@ async fn active_native_sticker_and_checklist_reach_one_registered_gemini_session
     let sticker = "[Animated sticker (TGS); associated emoji: 🐱]";
     let checklist = r#"[Checklist] {"title":"Packing","tasks":[{"id":1,"text":"Passport","done":false},{"id":2,"text":"Tickets","done":true}]}"#;
     let (_lease, endpoint, media, ingress) = std::thread::spawn(move || {
-        let (endpoint, media, ingress) = admitted_route.admit_gemini_media_now(&lease).unwrap();
+        let (endpoint, media, ingress) = admitted_route.admit_live_text_media_now(&lease).unwrap();
         (lease, endpoint, media, ingress)
     })
     .join()

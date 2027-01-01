@@ -585,9 +585,37 @@ fn checked_id(value: &Value) -> Result<&str> {
         .ok_or_else(|| anyhow::Error::msg("invalid voice identity"))
 }
 
+#[cfg(feature = "gpt-live-subscription")]
+struct UserContext {
+    text: String,
+    admission: zeroclaw_api::write_admission::WriteAdmission,
+}
+
+/// Dropping a waiter withdraws context before the physical write, or seals
+/// the exact call when a claimed write has an unknown outcome.
+#[cfg(feature = "gpt-live-subscription")]
+struct ContextWaiter<'a> {
+    admission: &'a zeroclaw_api::write_admission::WriteAdmission,
+    stop: &'a CancellationToken,
+    armed: bool,
+}
+#[cfg(feature = "gpt-live-subscription")]
+impl Drop for ContextWaiter<'_> {
+    fn drop(&mut self) {
+        if self.armed && !self.admission.expire_unwritten() {
+            self.stop.cancel();
+        }
+    }
+}
+
 enum Payload {
     Audio(Arc<CapturePacket>),
-    Reply { delegation: String, text: String },
+    Reply {
+        delegation: String,
+        text: String,
+    },
+    #[cfg(feature = "gpt-live-subscription")]
+    UserContext(Arc<UserContext>),
 }
 struct Command {
     payload: Payload,
@@ -598,6 +626,8 @@ struct Command {
 struct Control {
     commands: mpsc::Sender<Command>,
     stop: CancellationToken,
+    #[cfg(feature = "gpt-live-subscription")]
+    allow_user_context: bool,
 }
 
 impl Control {
@@ -700,6 +730,61 @@ impl OwnedVoiceControl for Control {
     ) -> Result<CaptureWriteOutcome> {
         self.capture(frame, deadline).await
     }
+    #[cfg(feature = "gpt-live-subscription")]
+    async fn send_user_context(
+        &self,
+        text: &str,
+        deadline: Instant,
+    ) -> Result<CaptureWriteOutcome> {
+        if !self.allow_user_context
+            || text.trim().is_empty()
+            || text.len() > APPEND_BYTES
+            || text.contains('\0')
+            || self.stop.is_cancelled()
+            || Instant::now() >= deadline
+        {
+            return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
+        }
+        let packet = Arc::new(UserContext {
+            text: text.to_owned(),
+            admission: Default::default(),
+        });
+        let (written, receipt) = oneshot::channel();
+        let mut guard = ContextWaiter {
+            admission: &packet.admission,
+            stop: &self.stop,
+            armed: true,
+        };
+        if self
+            .commands
+            .try_send(Command {
+                payload: Payload::UserContext(packet.clone()),
+                deadline,
+                cancellation: None,
+                written,
+            })
+            .is_err()
+        {
+            return Ok(CaptureWriteOutcome::DroppedBeforeWrite);
+        }
+        let result = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => None,
+            received = tokio::time::timeout_at(deadline.into(), receipt) => received.ok().and_then(|r| r.ok()),
+        };
+        let result = match result {
+            Some(result) => result,
+            None if packet.admission.expire_unwritten() => {
+                Ok(CaptureWriteOutcome::DroppedBeforeWrite)
+            }
+            None => Err(anyhow::Error::msg("voice command write unconfirmed")),
+        };
+        if result.is_ok() {
+            guard.armed = false;
+        }
+        result
+    }
+
     async fn send_reply(
         &self,
         delegation_id: &str,
@@ -1451,6 +1536,11 @@ impl From<ApiProtocol> for DriverProtocol {
     }
 }
 impl DriverProtocol {
+    #[cfg(feature = "gpt-live-subscription")]
+    fn supports_user_context(&self) -> bool {
+        matches!(self, Self::Subscription(_))
+    }
+
     fn ready(&self) -> bool {
         match self {
             #[cfg(any(feature = "gpt-live-api", test))]
@@ -1565,6 +1655,8 @@ fn start(
         Arc::new(Control {
             commands,
             stop: generation.clone(),
+            #[cfg(feature = "gpt-live-subscription")]
+            allow_user_context: protocol.supports_user_context(),
         }),
         generation.clone(),
     );
@@ -1640,12 +1732,65 @@ async fn drive(
             command = input.recv() => {
                 let Some(command) = command else {return Ok(DriveExit::Cancelled);};
                 let deadline = api_expiry.map_or(command.deadline, |expiry| command.deadline.min(expiry.into_std()));
+                #[cfg(feature = "gpt-live-subscription")]
+                if let Payload::UserContext(packet) = &command.payload {
+                    if !protocol.supports_user_context() || !protocol.ready()
+                        || stop.is_cancelled()
+                        || command.written.is_closed()
+                        || Instant::now() >= deadline
+                        || packet.admission.is_expired()
+                    {
+                        if packet.admission.expire_unwritten() {
+                            let _ = command.written.send(Ok(CaptureWriteOutcome::DroppedBeforeWrite));
+                            continue;
+                        }
+                        anyhow::bail!("voice command no longer admitted");
+                    }
+                    // Codex's frameless caller text is a context append, not
+                    // a role-bearing item. Never add it to speech-derived
+                    // delegation authority or issue response.create.
+                    let frame = json!({
+                        "type": "session.context.append",
+                        "content": [{"type":"input_text", "text":packet.text}],
+                    }).to_string();
+                    if (stop.is_cancelled()
+                        || command.written.is_closed()
+                        || Instant::now() >= deadline)
+                        && packet.admission.expire_unwritten()
+                    {
+                        let _ = command.written.send(Ok(CaptureWriteOutcome::DroppedBeforeWrite));
+                        continue;
+                    }
+                    if !packet.admission.claim() {
+                        ensure!(packet.admission.is_expired(), "voice command write unconfirmed");
+                        let _ = command.written.send(Ok(CaptureWriteOutcome::DroppedBeforeWrite));
+                        continue;
+                    }
+                    // Once claimed, loss of freshness is conservative
+                    // Unknown. The peer must use the same absolute deadline.
+                    let result = async {
+                        ensure!(
+                            !stop.is_cancelled()
+                                && !command.written.is_closed()
+                                && Instant::now() < deadline,
+                            "voice command write unconfirmed"
+                        );
+                        peer.send_control_at(frame, deadline).await?;
+                        Ok(CaptureWriteOutcome::Written)
+                    }.await;
+                    let success = result.is_ok();
+                    let _ = command.written.send(result);
+                    ensure!(success, "voice write unconfirmed");
+                    continue;
+                }
                 if stop.is_cancelled() || cancelled(&command.cancellation) {
                     anyhow::bail!("voice command no longer admitted");
                 }
                 let packet = match &command.payload {
                     Payload::Audio(packet) => Some(packet.clone()),
                     Payload::Reply { .. } => None,
+                    #[cfg(feature = "gpt-live-subscription")]
+                    Payload::UserContext(_) => unreachable!("context handled above"),
                 };
                 if let Some(packet) = &packet
                     && (Instant::now() >= deadline || packet.admission.is_expired())
@@ -1665,6 +1810,8 @@ async fn drive(
                     result = tokio::time::timeout_at(deadline.into(), async {
                         match command.payload {
                             Payload::Audio(packet) => peer.send_capture(packet.frame, deadline, &packet.admission).await,
+                            #[cfg(feature = "gpt-live-subscription")]
+                            Payload::UserContext(_) => unreachable!("context handled above"),
                             Payload::Reply { delegation, text } => {
                                 ensure!(!protocol.awaiting_ack(), "voice acknowledgement still pending");
                                 for (event_id, frame) in protocol.reply_frames(&delegation, &text)? {
@@ -1986,7 +2133,14 @@ mod tests {
             Some(OwnedVoiceEvent::Ready)
         ));
         assert_eq!(
-            session.control.send_user_context("unverified official API caller protocol", Instant::now()+Duration::from_secs(1)).await.unwrap(),
+            session
+                .control
+                .send_user_context(
+                    "unverified official API caller protocol",
+                    Instant::now() + Duration::from_secs(1)
+                )
+                .await
+                .unwrap(),
             CaptureWriteOutcome::DroppedBeforeWrite
         );
         assert!(message_rx.try_recv().is_err());
@@ -2217,49 +2371,108 @@ mod tests {
             channel.on_message(Box::new(move |message| {
                 let tx = tx.clone();
                 Box::pin(async move {
-                    tx.send(serde_json::from_slice::<Value>(&message.data).unwrap()).await.unwrap();
+                    tx.send(serde_json::from_slice::<Value>(&message.data).unwrap())
+                        .await
+                        .unwrap();
                 })
             }));
             let tx = channel_tx.clone();
             let opened = channel.clone();
             channel.on_open(Box::new(move || {
                 let (tx, opened) = (tx.clone(), opened.clone());
-                Box::pin(async move { tx.send(opened).await.unwrap(); })
+                Box::pin(async move {
+                    tx.send(opened).await.unwrap();
+                })
             }));
             Box::pin(async {})
         }));
         let (peer, meta) = GptLivePeer::connect_with_metadata(
             &owner,
             move |offer| async move {
-                remote.set_remote_description(RTCSessionDescription::offer(offer)?).await?;
+                remote
+                    .set_remote_description(RTCSessionDescription::offer(offer)?)
+                    .await?;
                 let response = remote.create_answer(None).await?;
                 let mut gathered = remote.gathering_complete_promise().await;
                 remote.set_local_description(response).await?;
                 let _ = gathered.recv().await;
-                Ok((remote.local_description().await.unwrap().sdp,
-                    SubscriptionSessionMetadata { call_id: "native-fixture".into() }))
+                Ok((
+                    remote.local_description().await.unwrap().sdp,
+                    SubscriptionSessionMetadata {
+                        call_id: "native-fixture".into(),
+                    },
+                ))
             },
             local_settings(),
-        ).await.unwrap();
-        let mut session = start(peer, owner.clone(), DriverProtocol::Subscription(subscription::SubscriptionProtocol::new(meta.call_id)), None);
-        let channel = tokio::time::timeout(Duration::from_secs(3), channel_rx.recv()).await.unwrap().unwrap();
-        channel.send_text(json!({"type":"session.started","session":{"id":"fixture"}}).to_string()).await.unwrap();
-        assert!(matches!(tokio::time::timeout(Duration::from_secs(3), session.events.recv()).await.unwrap(), Some(OwnedVoiceEvent::Ready)));
+        )
+        .await
+        .unwrap();
+        let mut session = start(
+            peer,
+            owner.clone(),
+            DriverProtocol::Subscription(subscription::SubscriptionProtocol::new(meta.call_id)),
+            None,
+        );
+        let channel = tokio::time::timeout(Duration::from_secs(3), channel_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        channel
+            .send_text(json!({"type":"session.started","session":{"id":"fixture"}}).to_string())
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), session.events.recv())
+                .await
+                .unwrap(),
+            Some(OwnedVoiceEvent::Ready)
+        ));
 
-        assert_eq!(session.control.send_user_context("expired context", Instant::now()).await.unwrap(),
-            CaptureWriteOutcome::DroppedBeforeWrite);
-        assert_eq!(session.control.send_user_context("caller typed text", Instant::now()+Duration::from_secs(2)).await.unwrap(),
-            CaptureWriteOutcome::Written);
-        let frame = tokio::time::timeout(Duration::from_secs(3), message_rx.recv()).await.unwrap().unwrap();
-        assert_eq!(frame, json!({"type":"session.context.append","content":[{"type":"input_text","text":"caller typed text"}]}));
+        assert_eq!(
+            session
+                .control
+                .send_user_context("expired context", Instant::now())
+                .await
+                .unwrap(),
+            CaptureWriteOutcome::DroppedBeforeWrite
+        );
+        assert_eq!(
+            session
+                .control
+                .send_user_context("caller typed text", Instant::now() + Duration::from_secs(2))
+                .await
+                .unwrap(),
+            CaptureWriteOutcome::Written
+        );
+        let frame = tokio::time::timeout(Duration::from_secs(3), message_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            frame,
+            json!({"type":"session.context.append","content":[{"type":"input_text","text":"caller typed text"}]})
+        );
         assert!(session.events.try_recv().is_err()); // no locally fabricated caller speech or consultation
-        assert_eq!(session.control.send_capture(
-            std::array::from_fn(|i| if i%32<16 {5000} else {-5000}),
-            Instant::now()+Duration::from_secs(2)).await.unwrap(), CaptureWriteOutcome::Written);
-        let (_, pcm) = tokio::time::timeout(Duration::from_secs(3), answer.capture.recv()).await.unwrap().unwrap();
-        assert!(pcm.iter().any(|&sample|sample!=0));
+        assert_eq!(
+            session
+                .control
+                .send_capture(
+                    std::array::from_fn(|i| if i % 32 < 16 { 5000 } else { -5000 }),
+                    Instant::now() + Duration::from_secs(2)
+                )
+                .await
+                .unwrap(),
+            CaptureWriteOutcome::Written
+        );
+        let (_, pcm) = tokio::time::timeout(Duration::from_secs(3), answer.capture.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pcm.iter().any(|&sample| sample != 0));
         answer.send_audio().await;
-        assert!(matches!(tokio::time::timeout(Duration::from_secs(3), session.events.recv()).await.unwrap(), Some(OwnedVoiceEvent::Audio(samples)) if samples.iter().any(|&sample|sample!=0)));
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_secs(3), session.events.recv()).await.unwrap(), Some(OwnedVoiceEvent::Audio(samples)) if samples.iter().any(|&sample|sample!=0))
+        );
         assert!(!owner.is_cancelled());
         assert!(message_rx.try_recv().is_err());
         owner.cancel();
@@ -2274,6 +2487,8 @@ mod tests {
         let control = Control {
             commands,
             stop: stop.clone(),
+            #[cfg(feature = "gpt-live-subscription")]
+            allow_user_context: false,
         };
         let deadline = Instant::now() + Duration::from_millis(20);
         assert_eq!(
@@ -2313,6 +2528,8 @@ mod tests {
         let control = Control {
             commands,
             stop: stop.clone(),
+            #[cfg(feature = "gpt-live-subscription")]
+            allow_user_context: false,
         };
         let send = control.send_capture([0; 320], Instant::now() + Duration::from_millis(20));
         let claim_and_stall = async {
@@ -2337,6 +2554,8 @@ mod tests {
         let control = Control {
             commands,
             stop: stop.clone(),
+            #[cfg(feature = "gpt-live-subscription")]
+            allow_user_context: false,
         };
         let mut send =
             Box::pin(control.send_capture([0; 320], Instant::now() + Duration::from_secs(1)));

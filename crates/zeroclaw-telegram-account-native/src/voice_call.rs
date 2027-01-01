@@ -73,7 +73,7 @@ pub(super) struct PreparedMedia {
 
 #[cfg(feature = "native-calls")]
 pub(super) enum NativeInputRoute {
-    Gemini(NativeLiveTextIngress),
+    Text(NativeLiveTextIngress),
     Unsupported(Option<NativeLiveReceivePermit>),
 }
 #[cfg(feature = "native-calls")]
@@ -83,7 +83,7 @@ impl NativeInputRoute {
         identity: NativeIdentityEpoch,
     ) -> Result<SelectiveReceiveWindow> {
         match self {
-            Self::Gemini(ingress) => ingress.begin_receive(identity),
+            Self::Text(ingress) => ingress.begin_receive(identity),
             Self::Unsupported(permit) => permit
                 .as_ref()
                 .ok_or_else(|| anyhow::Error::msg("account live Chat grant absent"))?
@@ -91,7 +91,7 @@ impl NativeInputRoute {
         }
     }
     pub(super) fn supports_text(&self) -> bool {
-        matches!(self, Self::Gemini(_))
+        matches!(self, Self::Text(_))
     }
 }
 
@@ -1854,7 +1854,7 @@ mod prepared_live_input_tests {
             assert!(factory.prepare_for_call(&lease).is_err());
             assert!(matches!(
                 prepared.input.as_ref(),
-                Some(NativeInputRoute::Gemini(_))
+                Some(NativeInputRoute::Text(_))
             ));
             lease
         })
@@ -1888,7 +1888,7 @@ mod prepared_live_input_tests {
             registered_route
                 .recheck_prepared_media_now(&lease, &prepared.media.as_ref().unwrap().media)
                 .unwrap();
-            let Some(NativeInputRoute::Gemini(ingress)) = prepared.input.as_ref() else {
+            let Some(NativeInputRoute::Text(ingress)) = prepared.input.as_ref() else {
                 panic!("registered Gemini input route absent");
             };
             assert!(
@@ -1930,7 +1930,7 @@ mod prepared_live_input_tests {
 
     #[cfg(feature = "gpt-subscription-rtc")]
     #[tokio::test]
-    async fn registered_gpt_prepares_only_metadata_without_creating_exchange() {
+    async fn registered_gpt_prepares_text_route_without_creating_exchange() {
         let mut actor = Actor::open().await;
         let (route, lease, listener, _rx) = actor.accepted_voice_route(PlaybackMode::Legacy).await;
         let authority = lease.authority();
@@ -1947,10 +1947,10 @@ mod prepared_live_input_tests {
                 });
             let prepared = factory.prepare_for_call(&lease).unwrap();
             assert!(!made.load(std::sync::atomic::Ordering::Acquire));
-            let Some(NativeInputRoute::Unsupported(Some(permit))) = prepared.input.as_ref() else {
-                panic!("subscription capability must be metadata only");
+            let Some(NativeInputRoute::Text(ingress)) = prepared.input.as_ref() else {
+                panic!("verified subscription text route absent");
             };
-            let window = permit.begin_receive(epoch).unwrap();
+            let window = ingress.begin_receive(epoch).unwrap();
             channel
                 .capture_selective_receive(window, 19, now())
                 .unwrap();

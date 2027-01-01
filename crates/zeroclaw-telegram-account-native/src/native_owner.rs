@@ -507,7 +507,10 @@ pub(super) async fn prepare_send(
         submission.reject_before_handoff(&channel, epoch).await?;
         return Ok(None);
     }
-    if submission.draft_target().is_some() || submission.group_anchor().is_some() || submission.sticker_lookup().is_some() {
+    if submission.draft_target().is_some()
+        || submission.group_anchor().is_some()
+        || submission.sticker_lookup().is_some()
+    {
         // Read preparation evidence first. The exact current actor authorization
         // must happen after the correlated response, not before it.
         return Ok(Some(submission));
@@ -1014,22 +1017,19 @@ impl NativeOwner {
                 .verification
                 .take()
                 .ok_or_else(|| anyhow::Error::msg("account verification absent"))?;
-            self.verified = Some(
-                self.runtime.block_on(
-                    self.channel
-                        .verify_native_identity_with_media_permissions(
-                            batch.ticket,
-                            VerifiedIdentity {
-                                self_id: self.enrolled.self_id,
-                                owner_id: self.enrolled.owner_id,
-                                owner_chat_id: self.enrolled.owner_chat_id,
-                                ordinary_private: true,
-                            },
-                            batch.document_permission,
-                            batch.sticker_permission,
-                        ),
-                )?,
-            );
+            self.verified = Some(self.runtime.block_on(
+                self.channel.verify_native_identity_with_media_permissions(
+                    batch.ticket,
+                    VerifiedIdentity {
+                        self_id: self.enrolled.self_id,
+                        owner_id: self.enrolled.owner_id,
+                        owner_chat_id: self.enrolled.owner_chat_id,
+                        ordinary_private: true,
+                    },
+                    batch.document_permission,
+                    batch.sticker_permission,
+                ),
+            )?);
             if let Some(epoch) = self.verified
                 && let Ok(tickets) = self
                     .runtime
@@ -2421,7 +2421,7 @@ impl NativeOwner {
             }
             #[cfg(feature = "native-calls")]
             Decision::LiveText(slot, receipt, text) => {
-                if let Some(NativeInputRoute::Gemini(ingress)) =
+                if let Some(NativeInputRoute::Text(ingress)) =
                     self.voice.as_ref().and_then(VoiceTransport::input_route)
                 {
                     match ingress.offer(receipt, text) {
