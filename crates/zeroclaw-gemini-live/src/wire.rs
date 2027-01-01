@@ -155,7 +155,11 @@ pub fn parse_server_message(bytes: &[u8]) -> Result<Vec<ServerEvent>, WireError>
         .and_then(|ids| ids.as_array())
     {
         out.push(ServerEvent::ToolCallCancelled {
-            ids: ids.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+            ids: ids
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
         });
     }
 

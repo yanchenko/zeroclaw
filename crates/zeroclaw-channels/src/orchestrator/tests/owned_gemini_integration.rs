@@ -611,7 +611,7 @@ impl zeroclaw_gemini_live::transport::Transport for GatedGeminiTransport {
 
     async fn recv(
         &mut self,
-    ) -> Option<Result<Vec<u8>>, zeroclaw_gemini_live::transport::TransportError>> {
+    ) -> Option<Result<Vec<u8>, zeroclaw_gemini_live::transport::TransportError>> {
         self.frames.acquire().await.unwrap().forget();
         zeroclaw_gemini_live::transport::Transport::recv(&mut self.fake).await
     }
