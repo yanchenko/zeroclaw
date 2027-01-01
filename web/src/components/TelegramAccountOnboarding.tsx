@@ -1,0 +1,333 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { apiFetch, UnauthorizedError, OperatorRequiredError, HttpError, ApiError } from '@/lib/api';
+import { AUTH_EVENTS } from '@/lib/auth';
+import { Button, Card } from '@/components/ui';
+import { t } from '@/lib/i18n';
+
+const root = '/api/telegram-account/onboarding';
+interface Preview {
+  alias: string;
+  agent: string;
+  native_library: string;
+  native_digest: string;
+  existing: boolean;
+  resumable: boolean;
+  saved_credentials: boolean;
+  existing_api_id: number | null;
+}
+interface Candidate {
+  alias: string;
+  agent: string;
+  self_id: number;
+  owner_id: number;
+  owner_chat_id: number;
+}
+interface Status {
+  phase: string;
+  alias: string | null;
+  setup_id: string | null;
+  prompt: 'phone' | 'code' | 'password' | null;
+  prompt_id: string | null;
+  qr_matrix: string[] | null;
+  candidate: Candidate | null;
+  chat_allowed: boolean;
+  chat_consent_after_binding: boolean;
+  verified_identity: string | null;
+}
+const phases = new Set(['idle', 'needs_setup', 'connecting', 'login', 'qr', 'confirm_owner',
+  'starting', 'verifying', 'connected', 'needs_consent', 'needs_reverification', 'restart_required', 'peer_unavailable', 'unavailable']);
+const inputClass = 'w-full rounded-[var(--radius-md)] border border-pc-border bg-pc-base px-3 py-2 text-sm text-pc-text';
+function post<T = unknown>(path: string, data: unknown): Promise<T> {
+  return apiFetch<T>(root + path, { method: 'POST', body: JSON.stringify(data), cache: 'no-store' });
+}
+function forbidden(error: unknown): boolean {
+  return error instanceof UnauthorizedError || error instanceof OperatorRequiredError ||
+    ((error instanceof HttpError || error instanceof ApiError) && [401, 403, 404].includes(error.status));
+}
+function validCandidate(candidate: Candidate | null): candidate is Candidate {
+  return !!candidate && typeof candidate.alias === 'string' && typeof candidate.agent === 'string' &&
+    [candidate.self_id, candidate.owner_id, candidate.owner_chat_id].every(id => Number.isSafeInteger(id) && id > 0);
+}
+
+/** Local paired-dashboard wizard. Only the server can authorize a setup ID,
+ * prompt, exact enrollment, or Chat grant. Credentials are write-only React
+ * state, cleared at submission or authorization loss; no local persistence. */
+export function TelegramAccountOnboarding({ channelAlias, onBound }: { channelAlias?: string; onBound?: () => void } = {}) {
+  const [status, setStatus] = useState<Status | null>(null);
+  const [fresh, setFresh] = useState(false);
+  const [alias, setAlias] = useState(channelAlias ?? 'personal');
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [identity, setIdentity] = useState('');
+  const [apiId, setApiId] = useState('');
+  const [apiHash, setApiHash] = useState('');
+  const [trust, setTrust] = useState(false);
+  const [loginMethod, setLoginMethod] = useState<'qr' | 'phone'>('qr');
+  const [promptValue, setPromptValue] = useState('');
+  const [allowChat, setAllowChat] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<'failed' | 'native_library_missing' | 'owner_required' | null>(null);
+  const refreshSequence = useRef(0);
+  const authorityGeneration = useRef(0);
+  const statusRequest = useRef<AbortController | null>(null);
+  const busyRef = useRef(false);
+  const freshRef = useRef(false);
+
+  const clearInputs = useCallback(() => {
+    setPreview(null); setApiId(''); setApiHash('');
+    setPromptValue(''); setTrust(false); setAllowChat(false); setIdentity(''); setLoginMethod('qr');
+  }, []);
+  const invalidate = useCallback(() => {
+    authorityGeneration.current++;
+    refreshSequence.current++;
+    statusRequest.current?.abort();
+    statusRequest.current = null;
+    busyRef.current = false;
+    freshRef.current = false;
+    setBusy(false); setFresh(false); setStatus(null); setError(null);
+    setAlias(channelAlias ?? 'personal'); clearInputs();
+  }, [clearInputs, channelAlias]);
+  const refresh = useCallback(async () => {
+    if (busyRef.current || (statusRequest.current && !statusRequest.current.signal.aborted)) return;
+    const sequence = ++refreshSequence.current;
+    const generation = authorityGeneration.current;
+    statusRequest.current?.abort();
+    const controller = new AbortController();
+    statusRequest.current = controller;
+    const current = () => sequence === refreshSequence.current && generation === authorityGeneration.current;
+    try {
+      // AbortSignal prevents apiFetch's GET coalescer from reusing an older
+      // pre-mutation or pre-authorization response.
+      const next = await apiFetch<Status>(root + '/status', { cache: 'no-store', signal: controller.signal });
+      if (!current()) return;
+      if (!next || !phases.has(next.phase)) throw new Error('invalid setup status');
+      const otherAlias = channelAlias && (next.alias !== null || next.setup_id || next.candidate) && next.alias !== channelAlias;
+      if (next.phase === 'unavailable' || otherAlias) {
+        clearInputs();
+        setStatus({phase:'unavailable',alias:null,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,chat_consent_after_binding:false,verified_identity:null});
+      } else {
+        setStatus(next);
+      }
+      freshRef.current = true;
+      setFresh(true);
+    } catch (err) {
+      if (!current() || controller.signal.aborted) return;
+      if (forbidden(err)) {
+        invalidate();
+      } else {
+        // A transient error never leaves a usable stale QR, prompt or
+        // candidate. The current card may remain to explain retrying.
+        freshRef.current = false;
+        setFresh(false);
+        clearInputs();
+        setStatus(currentStatus => currentStatus ? {
+          phase:'unavailable',alias:null,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,chat_consent_after_binding:false,verified_identity:null,
+        } : null);
+        setError('failed');
+      }
+    } finally {
+      if (statusRequest.current === controller) statusRequest.current = null;
+    }
+  }, [clearInputs, invalidate, channelAlias]);
+  useEffect(() => {
+    void refresh();
+    const lost = () => invalidate();
+    const replaced = () => { invalidate(); void refresh(); };
+    window.addEventListener(AUTH_EVENTS.unauthorized, lost);
+    window.addEventListener(AUTH_EVENTS.reauth, lost);
+    window.addEventListener(AUTH_EVENTS.accessLost, lost);
+    window.addEventListener(AUTH_EVENTS.sessionEnded, lost);
+    window.addEventListener(AUTH_EVENTS.credentialsChanged, replaced);
+    window.addEventListener(AUTH_EVENTS.resumed, replaced);
+    const storageChanged = (event: StorageEvent) => {
+      if (event.key === 'zeroclaw_token' || event.key === null) replaced();
+    };
+    window.addEventListener('storage', storageChanged);
+    return () => {
+      authorityGeneration.current++; refreshSequence.current++; statusRequest.current?.abort();
+      window.removeEventListener(AUTH_EVENTS.unauthorized, lost);
+      window.removeEventListener(AUTH_EVENTS.reauth, lost);
+      window.removeEventListener(AUTH_EVENTS.accessLost, lost);
+      window.removeEventListener(AUTH_EVENTS.sessionEnded, lost);
+      window.removeEventListener(AUTH_EVENTS.credentialsChanged, replaced);
+      window.removeEventListener(AUTH_EVENTS.resumed, replaced);
+      window.removeEventListener('storage', storageChanged);
+    };
+  }, [refresh, invalidate]);
+  const available = status !== null;
+  useEffect(() => {
+    if (!available) return;
+    const timer = window.setInterval(() => { void refresh(); }, 1500);
+    return () => window.clearInterval(timer);
+  }, [available, refresh]);
+  useEffect(() => { setPromptValue(''); }, [status?.setup_id, status?.prompt_id]);
+  useEffect(() => { setAllowChat(false); }, [status?.setup_id, status?.candidate?.alias, status?.candidate?.agent,
+    status?.candidate?.self_id, status?.candidate?.owner_id, status?.candidate?.owner_chat_id]);
+
+  const action = async <T,>(work: () => Promise<T>, applied?: (value: T) => void) => {
+    if (busyRef.current || !freshRef.current) return;
+    const generation = authorityGeneration.current;
+    busyRef.current = true; freshRef.current = false;
+    refreshSequence.current++; statusRequest.current?.abort();
+    setBusy(true); setFresh(false); setError(null);
+    try {
+      const result = await work();
+      if (generation === authorityGeneration.current) applied?.(result);
+    } catch (err) {
+      if (generation === authorityGeneration.current) {
+        if (forbidden(err)) invalidate();
+        else if (err instanceof ApiError && err.status === 409 && err.envelope.code === 'telegram_native_library_missing') setError('native_library_missing');
+        else if (err instanceof ApiError && err.status === 409 && err.envelope.code === 'telegram_account_owner_required') { clearInputs(); setError('owner_required'); }
+        else setError('failed');
+      }
+    } finally {
+      if (generation === authorityGeneration.current) {
+        busyRef.current = false; setBusy(false);
+        await refresh();
+      }
+    }
+  };
+  if (!status) return null;
+
+  const phase = fresh || busy ? status.phase : "unavailable";
+  const canStart = fresh && (phase === 'idle' || phase === 'needs_setup');
+  const active = fresh && (phase === 'connected' || phase === 'needs_consent');
+  const candidate = fresh && validCandidate(status.candidate) ? status.candidate : null;
+  return (
+    <Card className="p-5 space-y-4 max-w-3xl">
+      <div>
+        <h2 className="text-base font-semibold">{t('telegram_account.title')}</h2>
+        {!active && <p className="text-sm text-pc-text-muted">{t('telegram_account.description')}</p>}
+      </div>
+      <p className={phase === 'confirm_owner' ? 'sr-only' : 'text-sm font-medium'} aria-live="polite">{t('telegram_account.phase.' + phase)}</p>
+      {error && <p role="alert" className="text-sm text-status-error">{t('telegram_account.' + error)}</p>}
+      {canStart && !preview && (
+        <form className="space-y-3" onSubmit={e => {
+          e.preventDefault();
+          const selected = { alias };
+          void action(() => post<Preview>('/preview', selected), result => {
+            if (result.alias !== selected.alias || typeof result.agent !== 'string' || !result.agent ||
+                !/^[a-f0-9]{64}$/.test(result.native_digest)) throw new Error('invalid setup preview');
+            setPreview(result);
+            setApiId(result.existing_api_id?.toString() ?? '');
+            setTrust(false);
+          });
+        }}>
+          <label className="block text-sm">{t('telegram_account.alias')}<input className={inputClass} value={alias} onChange={e => setAlias(e.target.value)} required maxLength={64} pattern="[A-Za-z0-9_-]+" readOnly={!!channelAlias} /></label>
+          <Button type="submit" disabled={busy || !alias}>{t('telegram_account.continue')}</Button>
+        </form>
+      )}
+      {canStart && preview && (
+        <form className="space-y-3" onSubmit={e => {
+          e.preventDefault();
+          if (!freshRef.current || busyRef.current || !trust) return;
+          const id = Number(apiId);
+          if (!Number.isSafeInteger(id) || id < 1 || id > 2147483647 ||
+              !/^@?[A-Za-z0-9_]{1,64}$/.test(identity.trim()) ||
+              (!preview.saved_credentials && !((preview.resumable && !apiHash) || /^[a-fA-F0-9]{32}$/.test(apiHash)))) {
+            setError('failed'); return;
+          }
+          const payload = {
+            alias: preview.alias, agent: preview.agent, owner_identity: identity.trim(), api_id: id,
+            api_hash: preview.saved_credentials ? '' : apiHash,
+            trusted_library_digest: preview.native_digest, login_method: loginMethod,
+          };
+          setApiHash(''); setTrust(false);
+          void action(() => post('/begin', payload), () => { setPreview(null); setIdentity(''); });
+        }}>
+          <p className="text-sm">{t('telegram_account.agent')}: {preview.agent}</p>
+          <p className="text-sm">{preview.saved_credentials ? t('telegram_account.repair') : preview.resumable ? t('telegram_account.resume') : t('telegram_account.new')}</p>
+          <label className="block text-sm">{t('telegram_account.owner_identity')}<input className={inputClass} value={identity} onChange={e => setIdentity(e.target.value)} required maxLength={65} pattern="@?[A-Za-z0-9_]+" autoComplete="off" /></label>
+          <label className="block text-sm">{t('telegram_account.api_id')}<input className={inputClass} type="number" min="1" max="2147483647" step="1" value={apiId} onChange={e => setApiId(e.target.value)} required readOnly={preview.existing} /></label>
+          {!preview.saved_credentials && <label className="block text-sm">{t('telegram_account.api_hash')}<input className={inputClass} type="password" value={apiHash} onChange={e => setApiHash(e.target.value)} required={!preview.resumable} minLength={apiHash ? 32 : undefined} maxLength={32} pattern="[A-Fa-f0-9]{32}" autoComplete="off" /></label>}
+          <fieldset className="space-y-1 text-sm">
+            <legend>{t('telegram_account.login_method')}</legend>
+            <label className="flex gap-2"><input type="radio" name="telegram-login" checked={loginMethod === 'qr'} onChange={() => setLoginMethod('qr')} />{t('telegram_account.login_qr')}</label>
+            <label className="flex gap-2"><input type="radio" name="telegram-login" checked={loginMethod === 'phone'} onChange={() => setLoginMethod('phone')} />{t('telegram_account.login_phone')}</label>
+          </fieldset>
+          <p className="text-xs text-pc-text-muted">{t('telegram_account.storage')}</p>
+          <div className="rounded border border-pc-border p-3 text-sm break-all">
+            <div>{preview.native_library}</div><div className="font-mono text-xs">SHA-256: {preview.native_digest}</div>
+          </div>
+          <label className="flex gap-2 text-sm"><input type="checkbox" checked={trust} onChange={e => setTrust(e.target.checked)} />{t('telegram_account.trust')}</label>
+          <div className="flex gap-2"><Button type="submit" disabled={busy || !trust}>{t('telegram_account.connect')}</Button><Button variant="ghost" disabled={busy} onClick={() => { setPreview(null); setApiHash(''); setTrust(false); }}>{t('common.back')}</Button></div>
+        </form>
+      )}
+      {fresh && phase === 'qr' && status.qr_matrix && (
+        <div className="space-y-2">
+          <p className="text-sm">{t('telegram_account.qr_scan')}</p>
+          <LoginQr rows={status.qr_matrix} />
+        </div>
+      )}
+      {fresh && phase === 'login' && status.setup_id && status.prompt && status.prompt_id && (
+        <form className="space-y-3" onSubmit={e => {
+          e.preventDefault();
+          if (!freshRef.current || busyRef.current || !promptValue) return;
+          const value = promptValue;
+          setPromptValue('');
+          void action(() => post('/answer', { setup_id: status.setup_id, prompt_id: status.prompt_id, value }));
+        }}>
+          <label className="block text-sm">{t('telegram_account.prompt.' + status.prompt)}<input className={inputClass} type="password" autoComplete="off" value={promptValue} onChange={e => setPromptValue(e.target.value)} required maxLength={256} /></label>
+          <Button type="submit" disabled={busy || !promptValue}>{t('telegram_account.continue')}</Button>
+        </form>
+      )}
+      {phase === 'confirm_owner' && candidate && status.setup_id && (
+        <div className="space-y-3">
+          <div className="text-sm rounded border border-pc-border p-3">
+            <p>{t('telegram_account.alias')}: {candidate.alias}</p>
+            <p>{t('telegram_account.self_id')}: {candidate.self_id}</p>
+            <p>{t('telegram_account.owner_identity')}: {status.verified_identity}</p>
+            <p>{t('telegram_account.owner_id')}: {candidate.owner_id}</p>
+            <p>{t('telegram_account.chat_id')}: {candidate.owner_chat_id}</p>
+            <p>{t('telegram_account.agent')}: {candidate.agent}</p>
+          </div>
+          {!status.chat_consent_after_binding && <label className="flex gap-2 text-sm"><input type="checkbox" checked={allowChat} onChange={e => setAllowChat(e.target.checked)} />{t('telegram_account.remember_chat')}</label>}
+          <Button disabled={busy} onClick={() => void action(() => post('/confirm', { setup_id: status.setup_id, allow_chat: !status.chat_consent_after_binding && allowChat }), () => onBound?.())}>{t('telegram_account.finish')}</Button>
+        </div>
+      )}
+      {fresh && status.setup_id && ['connecting', 'login', 'qr', 'confirm_owner'].includes(phase) && (
+        <Button variant="ghost" disabled={busy} onClick={() => {
+          setPromptValue(''); setAllowChat(false);
+          void action(() => post('/cancel', { setup_id: status.setup_id }));
+        }}>{t('common.cancel')}</Button>
+      )}
+      {active && candidate && (
+        <div className="space-y-2">
+          <details className="text-sm text-pc-text-muted">
+            <summary className="cursor-pointer">{t('telegram_account.identity_details')}</summary>
+            <div className="mt-2 space-y-1">
+              {!channelAlias && <p>{t('telegram_account.alias')}: {candidate.alias}</p>}
+              <p>{t('telegram_account.owner_id')}: {candidate.owner_id}</p>
+              <p>{t('telegram_account.agent')}: {candidate.agent}</p>
+            </div>
+          </details>
+          <div className="space-y-2 border-t border-pc-border pt-3 text-sm">
+            <p className="font-medium">{t('telegram_account.chat.title')}</p>
+            <p aria-live="polite">{t(status.chat_allowed ? 'telegram_account.chat.enabled' : 'telegram_account.chat.disabled')}</p>
+            {!status.chat_allowed && <p className="text-xs text-pc-text-muted">{t('telegram_account.remember_chat')}</p>}
+            <Button
+              variant={status.chat_allowed ? 'ghost' : 'primary'}
+              aria-label={t(status.chat_allowed ? 'telegram_account.chat.disable' : 'telegram_account.chat.enable')}
+              disabled={busy}
+              onClick={() => void action(() => post('/consent', { allow_chat: !status.chat_allowed }))}
+            >{t(status.chat_allowed ? 'entity_toggle.disable' : 'entity_toggle.enable')}</Button>
+          </div>
+          <p className="text-xs text-pc-text-muted">{t('telegram_account.voice_later')}</p>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+/** The native owner supplies only the QR module matrix. No external image or
+ * URL is created; this SVG includes the standard four-module quiet zone. */
+function LoginQr({ rows }: { rows: string[] }) {
+  if (!Array.isArray(rows)) return null;
+  const width = rows.length;
+  if (width < 21 || width > 177 || (width - 21) % 4 !== 0 ||
+      rows.some(row => typeof row !== 'string' || row.length !== width || /[^01]/.test(row))) return null;
+  const path = rows.flatMap((row, y) => Array.from(row, (bit, x) => bit === '1' ? `M${x + 4} ${y + 4}h1v1h-1z` : '')).join('');
+  const size = width + 8;
+  return <svg role="img" aria-label={t('telegram_account.login_qr')} className="w-64 max-w-full h-auto" viewBox={`0 0 ${size} ${size}`} shapeRendering="crispEdges">
+    <rect width={size} height={size} fill="white" /><path d={path} fill="black" />
+  </svg>;
+}

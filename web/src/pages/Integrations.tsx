@@ -7,6 +7,7 @@ import { t } from '@/lib/i18n';
 import { Badge, Card, PageHeader } from '@/components/ui';
 import type { BadgeTone } from '@/components/ui';
 import { configHref } from '@/pages/integrations.logic';
+import { TelegramAccountOnboarding } from '@/components/TelegramAccountOnboarding';
 
 function statusBadge(status: Integration['status']) {
   switch (status) {
@@ -85,24 +86,6 @@ export default function Integrations() {
     return integrations.find((integration) => integration.category === cat)?.category_label ?? cat;
   };
 
-  if (error) {
-    return (
-      <div className="p-6">
-        <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error">
-          {t('integrations.load_error')}: {error}
-        </div>
-      </div>
-    );
-  }
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="h-8 w-8 border-2 rounded-full animate-spin border-pc-border" style={{ borderTopColor: 'var(--pc-accent)' }} />
-      </div>
-    );
-  }
-
   return (
     <div className="p-6 space-y-6">
       <PageHeader
@@ -111,6 +94,17 @@ export default function Integrations() {
         actions={<Badge tone="neutral">{integrations.length}</Badge>}
       />
 
+      <TelegramAccountOnboarding />
+
+      {error ? (
+        <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error">
+          {t('integrations.load_error')}: {error}
+        </div>
+      ) : loading ? (
+        <div className="flex items-center justify-center h-64">
+          <div className="h-8 w-8 border-2 rounded-full animate-spin border-pc-border" style={{ borderTopColor: 'var(--pc-accent)' }} />
+        </div>
+      ) : <>
       <div className="flex flex-wrap gap-2">
         {categories.map((cat) => {
           const active = activeCategory === cat;
@@ -207,6 +201,7 @@ export default function Integrations() {
           </div>
         ))
       )}
+      </>}
     </div>
   );
 }

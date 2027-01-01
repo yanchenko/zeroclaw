@@ -197,6 +197,10 @@ pub struct ListEntry {
     pub type_hint: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<serde_json::Value>,
+    /// Server-derived effective value for an unset field. Display only; must
+    /// not be sent back as a configured value unless explicitly entered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_default: Option<String>,
     pub populated: bool,
     pub is_secret: bool,
     /// Whether this field was populated by a `ZEROCLAW_*` env-var override
@@ -539,9 +543,45 @@ pub(crate) async fn persist_and_swap(
         guard,
         Vec::new(),
         Vec::new(),
-        None,
+        Default::default(),
     )
     .await
+}
+
+/// Successful protected enrollment changes native state even if its public config is identical.
+#[cfg(feature = "channel-telegram-account-web")]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::result_large_err,
+        reason = "the error carries an axum Response so callers can forward its status and body"
+    )
+)]
+pub(crate) async fn persist_and_swap_enrollment(
+    state: &AppState,
+    authorization: ConfigWriteAuthorization,
+    new_config: zeroclaw_config::schema::Config,
+    guard: ConfigWriteGuard,
+) -> Result<RetainedConfigWrite, Response> {
+    persist_and_swap_retaining(
+        state,
+        authorization,
+        new_config,
+        guard,
+        Vec::new(),
+        Vec::new(),
+        ConfigWriteEffects {
+            reload_channel_generation: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+#[derive(Default)]
+struct ConfigWriteEffects {
+    credential_audit: Option<ScopedCredentialAudit>,
+    reload_channel_generation: bool,
 }
 
 #[cfg_attr(
@@ -558,7 +598,7 @@ async fn persist_and_swap_retaining(
     guard: ConfigWriteGuard,
     agent_reservations: Vec<zeroclaw_runtime::live_config_authority::AgentAdmissionReservation>,
     annotations: Vec<(String, String)>,
-    credential_audit: Option<ScopedCredentialAudit>,
+    effects: ConfigWriteEffects,
 ) -> Result<RetainedConfigWrite, Response> {
     let config_path = new_config.config_path.clone();
     let pending_reload = Arc::clone(&state.pending_reload);
@@ -571,10 +611,11 @@ async fn persist_and_swap_retaining(
                 controls,
                 new_config,
                 authorization,
-                credential_audit.is_some(),
+                effects.credential_audit.is_some(),
+                effects.reload_channel_generation,
             )
             .await;
-            if let Some(audit) = credential_audit {
+            if let Some(audit) = effects.credential_audit {
                 audit.record(prepared.is_ok());
             }
             finish_prepared_channel_generation(prepared?, pending_reload).await;
@@ -709,6 +750,7 @@ async fn persist_and_swap_prepared(
     mut new_config: zeroclaw_config::schema::Config,
     authorization: ConfigWriteAuthorization,
     scoped_credential_mutation: bool,
+    reload_channel_generation: bool,
 ) -> Result<
     Option<(
         zeroclaw_runtime::daemon::PreparedChannelGenerationDrain,
@@ -740,7 +782,7 @@ async fn persist_and_swap_prepared(
         let current = commit.current_config();
         channel_generation_projection(&current) != channel_generation_projection(&new_config)
     };
-    let prepared_channel_generation = if channel_generation_changed {
+    let prepared_channel_generation = if channel_generation_changed || reload_channel_generation {
         match reload_controls {
             Some(controls) => Some((
                 controls
@@ -753,6 +795,12 @@ async fn persist_and_swap_prepared(
                     })?,
                 controls,
             )),
+            None if reload_channel_generation => {
+                return Err(error_response(ConfigApiError::new(
+                    ConfigApiCode::ReloadFailed,
+                    "channel generation controls are unavailable for enrollment",
+                )));
+            }
             None => None,
         }
     } else {
@@ -822,6 +870,16 @@ async fn persist_and_swap_prepared(
                     .with_attrs(::serde_json::json!({ "error": format!("{abort_error:#}") })),
                 "device refresh fence could not be cleared after a failed config save; affected refresh stays unavailable"
             );
+        }
+        if e.downcast_ref::<zeroclaw_config::telegram_account::BindingRevocationError>()
+            .is_some()
+        {
+            // The consent fence runs before the atomic write. A refusal must
+            // preserve the exact disk state that the fence observed.
+            return Err(error_response(ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                e.to_string(),
+            )));
         }
         if let Some(expected) = &credential_check {
             if let Some(conflict) = e.downcast_ref::<ConfigApiError>()
@@ -935,7 +993,7 @@ pub struct ChannelBindBody {
 /// (`channel`, `external_peers` and the rest), authorized as a creation; a
 /// bind into an existing group writes only its peer list, classified by its
 /// effect.
-fn channel_bind_write(group: &str, creates_group: bool) -> (String, Option<Verb>) {
+pub(crate) fn channel_bind_write(group: &str, creates_group: bool) -> (String, Option<Verb>) {
     if creates_group {
         (format!("peer_groups.{group}"), Some(Verb::Create))
     } else {
@@ -1974,7 +2032,7 @@ pub async fn mutate_http_credential(
                 guard,
                 Vec::new(),
                 Vec::new(),
-                Some(audit),
+                ConfigWriteEffects { credential_audit: Some(audit), ..Default::default() },
             )
             .await
             {
@@ -2111,7 +2169,7 @@ pub async fn handle_prop_put(
         _cfg_guard,
         agent_config_reservation.into_iter().collect(),
         annotations,
-        None,
+        Default::default(),
     )
     .await
     {
@@ -2197,7 +2255,7 @@ pub async fn handle_prop_delete(
         _cfg_guard,
         agent_config_reservation.into_iter().collect(),
         Vec::new(),
-        None,
+        Default::default(),
     )
     .await
     {
@@ -2229,7 +2287,7 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
     // sqlite, etc. Keeps the form scoped to relevant inputs only.
     let excluded = field_visibility::excluded_paths(&config, prefix.unwrap_or(""));
 
-    let entries: Vec<ListEntry> = config
+    let mut entries: Vec<ListEntry> = config
         .prop_fields()
         .into_iter()
         .filter(|info| match prefix {
@@ -2254,6 +2312,7 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
                 kind: prop_kind_wire(info.kind),
                 type_hint: info.type_hint,
                 value,
+                effective_default: None,
                 populated,
                 is_secret: is_sensitive,
                 is_env_overridden,
@@ -2264,6 +2323,29 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
             }
         })
         .collect();
+
+    // Show the existing server-local default for an unenrolled account; do
+    // not save it or bypass the enrollment path/digest verification.
+    for entry in &mut entries {
+        if let Some(alias) = entry
+            .path
+            .strip_prefix("channels.telegram_account.")
+            .and_then(|path| path.strip_suffix(".native_library"))
+            && config
+                .channels
+                .telegram_account
+                .get(alias)
+                .is_some_and(|profile| profile.native_library.is_empty())
+        {
+            let path = config.telegram_account_native_library_path(alias);
+            if path.is_absolute()
+                && let Ok(path) = path.canonicalize()
+                && path.is_file()
+            {
+                entry.effective_default = Some(path.to_string_lossy().into_owned());
+            }
+        }
+    }
 
     let drifted = compute_drift(&config).await;
     axum::Json(ListResponse { entries, drifted }).into_response()
@@ -2622,6 +2704,7 @@ async fn delete_agent_cascade(
                 working.clone(),
                 authorization,
                 false,
+                false,
             )
             .await?;
             // Committed: advance the alias generation exactly once.
@@ -2835,7 +2918,7 @@ pub async fn handle_map_key(
             _cfg_guard,
             agent_config_reservation.into_iter().collect(),
             Vec::new(),
-            None,
+            Default::default(),
         )
         .await
         {
@@ -3366,6 +3449,7 @@ async fn rename_agent_cascade(
                 working.clone(),
                 authorization.expect("persisting rename was authorized"),
                 false,
+                false,
             )
             .await?
         } else {
@@ -3861,7 +3945,7 @@ pub async fn handle_patch(
         _cfg_guard,
         agent_config_reservations,
         annotations,
-        None,
+        Default::default(),
     )
     .await
     {
@@ -9018,6 +9102,7 @@ mod tests {
             kind: "string",
             type_hint: "Option<String>",
             value: None,
+            effective_default: None,
             populated: true,
             is_secret: true,
             is_env_overridden: false,
@@ -9036,6 +9121,77 @@ mod tests {
         // is_secret marker must be present so the dashboard can render it as locked.
         assert_eq!(obj.get("is_secret"), Some(&serde_json::Value::Bool(true)));
         assert_eq!(obj.get("populated"), Some(&serde_json::Value::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn telegram_account_list_displays_installed_default_without_changing_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config
+            .channels
+            .telegram_account
+            .insert("personal".into(), Default::default());
+        config.channels.telegram_account.insert(
+            "custom".into(),
+            zeroclaw_config::schema::TelegramAccountConfig {
+                native_library: tmp.path().join("custom.so").to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        );
+        let default = tmp.path().join("lib").join(if cfg!(target_os = "macos") {
+            "libtdjson.dylib"
+        } else {
+            "libtdjson.so"
+        });
+        std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+        let state = test_state(config);
+        let list = || {
+            handle_list(
+                State(state.clone()),
+                Query(ListQuery {
+                    prefix: Some("channels.telegram_account".into()),
+                }),
+            )
+        };
+        // Without an installed file, the wizard still requires installation.
+        let (status, missing) = response_json(list().await).await;
+        assert_eq!(status, StatusCode::OK);
+        let entry = |json: &serde_json::Value, alias: &str| {
+            let path = format!("channels.telegram_account.{alias}.native_library");
+            json["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["path"] == path)
+                .unwrap()
+                .clone()
+        };
+        let missing = entry(&missing, "personal");
+        assert!(matches!(missing["value"].as_str(), Some("" | "<unset>")));
+        assert!(missing.get("effective_default").is_none());
+        std::fs::write(&default, b"fixture").unwrap();
+        let (_, installed) = response_json(list().await).await;
+        let effective = entry(&installed, "personal");
+        assert_eq!(
+            effective["effective_default"],
+            default.canonicalize().unwrap().to_str().unwrap()
+        );
+        assert!(matches!(effective["value"].as_str(), Some("" | "<unset>")));
+        assert_eq!(effective["populated"], missing["populated"]);
+        assert_eq!(
+            entry(&installed, "custom")["value"],
+            tmp.path().join("custom.so").to_str().unwrap()
+        );
+        assert!(
+            entry(&installed, "custom")
+                .get("effective_default")
+                .is_none()
+        );
+        assert!(
+            state.config.read().channels.telegram_account["personal"]
+                .native_library
+                .is_empty()
+        );
     }
 
     #[tokio::test]

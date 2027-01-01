@@ -1,0 +1,2452 @@
+//! The local web onboarding controller, shared by the daemon's gateway and
+//! channel supervisor. Neither HTTP handlers nor agent tools own Native.
+use super::{
+    DiscoveredEnrollment, EnrollmentScope, ExistingSessionParameters, LoginPrompt, LoginPromptKind,
+    NativeAccountHost, NativeHostControl, ShutdownStatus,
+    authenticated_bootstrap::{QrDisplay, QrMatrix, digest_library},
+    discover_local_enrollment,
+    web_vault::{
+        PendingCredentials, VAULT_FORMAT, Vault, VaultRecord, clear_grant_marker,
+        clear_voice_grant_marker, new_database_key, private_dir,
+    },
+};
+use anyhow::{Result, ensure};
+use serde::Serialize;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::{Mutex, mpsc, watch};
+use tokio_util::sync::CancellationToken;
+use zeroclaw_channels::{
+    orchestrator::NativeAccountRegistration, telegram_account::AccountEnrollment,
+};
+use zeroclaw_config::{
+    live::{ConfigRevision, LiveConfigHandle},
+    providers::SpeechToSpeechProviderRef,
+    schema::Config,
+};
+use zeroize::Zeroizing;
+
+fn nonce() -> Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| anyhow::Error::msg("Telegram setup nonce unavailable"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+fn hex_digest(digest: &[u8; 32]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn config_dir(config: &Config) -> Result<&Path> {
+    config
+        .config_path
+        .parent()
+        .ok_or_else(|| anyhow::Error::msg("Telegram config directory absent"))
+}
+/// The account must already be explicitly assigned through Agent Channels.
+#[derive(Debug)]
+pub struct AccountOwnerRequired;
+impl std::fmt::Display for AccountOwnerRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Telegram account agent binding required")
+    }
+}
+impl std::error::Error for AccountOwnerRequired {}
+
+fn exact_owner<'a>(config: &'a Config, alias: &str, expected: Option<&str>) -> Result<&'a str> {
+    let owner = config
+        .telegram_account_owner(alias)
+        .map_err(|_| AccountOwnerRequired)?;
+    if !config.channels.telegram_account.contains_key(alias)
+        || expected.is_some_and(|agent| agent != owner)
+    {
+        return Err(AccountOwnerRequired.into());
+    }
+    Ok(owner)
+}
+fn operator_still_allowed(config: &Config, operator: &str) -> bool {
+    if !config.gateway.require_pairing {
+        return false;
+    }
+    let tokens = zeroclaw_config::pairing::PairingGuard::from_gateway_config(&config.gateway)
+        .persisted_tokens();
+    if operator == "shared-operator" {
+        return !tokens.paired_tokens.is_empty();
+    }
+    tokens.paired_token_users.values().any(|id| id == operator)
+        && config.users.iter().any(|(name, user)| {
+            user.effective_principal_id(name) == operator
+                && user.permission_profiles.iter().any(|profile| {
+                    config
+                        .permission_profiles
+                        .get(profile)
+                        .is_some_and(|permissions| permissions.admin)
+                })
+        })
+}
+fn revoke_remembered(config_dir: &Path, scope: &EnrollmentScope) -> Result<()> {
+    let marker = clear_grant_marker(&scope.state_directory);
+    let protected = Vault::open(config_dir, &scope.state_directory, &scope.alias)
+        .and_then(|vault| vault.revoke_record(scope));
+    ensure!(
+        marker.is_ok() || protected.is_ok(),
+        "Telegram durable revocation outcome unknown"
+    );
+    Ok(())
+}
+fn revoke_remembered_voice(config_dir: &Path, scope: &EnrollmentScope) -> Result<()> {
+    let marker = clear_voice_grant_marker(&scope.state_directory);
+    let protected = Vault::open(config_dir, &scope.state_directory, &scope.alias)
+        .and_then(|vault| vault.revoke_voice_record(scope));
+    ensure!(
+        marker.is_ok() || protected.is_ok(),
+        "Telegram durable voice revocation outcome unknown"
+    );
+    Ok(())
+}
+
+fn scope_matches(config: &Config, scope: &EnrollmentScope) -> Result<()> {
+    exact_owner(config, &scope.alias, Some(&scope.agent))?;
+    scope.validate_config(config)?;
+    ensure!(
+        operator_still_allowed(config, &scope.operator),
+        "Telegram local operator no longer authorized"
+    );
+    Ok(())
+}
+
+#[derive(Clone, Serialize)]
+pub struct SetupPreview {
+    pub alias: String,
+    pub agent: String,
+    pub native_library: String,
+    pub native_digest: String,
+    pub existing: bool,
+    pub resumable: bool,
+    pub saved_credentials: bool,
+    pub existing_api_id: Option<i32>,
+}
+struct SetupPlan {
+    preview: SetupPreview,
+    library: PathBuf,
+    digest: [u8; 32],
+    existing: Option<AccountEnrollment>,
+    existing_enabled: Option<bool>,
+    existing_vault: Option<String>,
+    peer_policy: Vec<(String, serde_json::Value)>,
+    state: PathBuf,
+    voice_provider: Option<SpeechToSpeechProviderRef>,
+    config_dir: PathBuf,
+}
+/// The configured TDLib library is absent. Other setup failures remain private.
+#[derive(Debug)]
+pub struct MissingNativeLibrary;
+
+impl std::fmt::Display for MissingNativeLibrary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TDLib library missing")
+    }
+}
+
+impl std::error::Error for MissingNativeLibrary {}
+
+fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
+    exact_owner(config, alias, Some(agent))?;
+    ensure!(
+        config
+            .channels
+            .telegram_account
+            .values()
+            .filter(|p| p.enabled)
+            .count()
+            <= 1,
+        "Telegram setup currently supports one account"
+    );
+    ensure!(
+        !config
+            .channels
+            .telegram_account
+            .iter()
+            .any(|(key, p)| key != alias && p.enabled),
+        "Another Telegram account is enabled"
+    );
+    let profile = config.channels.telegram_account.get(alias);
+    // A default-off slot may already contain a local path and named provider.
+    // It is not an existing enrollment until an actual identity was saved.
+    let existing = profile.filter(|p| p.account_generation != 0);
+    if let Some(profile) = profile
+        && let Some(selected) = &profile.voice_provider
+    {
+        ensure!(
+            config.providers.speech_to_speech.find(selected).is_some(),
+            "Telegram selected voice provider unavailable"
+        );
+    }
+    // Native code paths are not accepted from an HTTP request. Reuse an
+    // explicitly configured local profile or the installed trusted location.
+    let library = config.telegram_account_native_library_path(alias);
+    ensure!(
+        library.is_absolute(),
+        "Telegram native library path must be absolute"
+    );
+    let library = library.canonicalize().map_err(|error| -> anyhow::Error {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            MissingNativeLibrary.into()
+        } else {
+            error.into()
+        }
+    })?;
+    let digest = digest_library(&library)?;
+    let requested_state = match profile.filter(|p| !p.state_directory.is_empty()) {
+        Some(profile) => PathBuf::from(&profile.state_directory),
+        None => config
+            .data_dir
+            .canonicalize()?
+            .join("telegram-accounts")
+            .join(alias),
+    };
+    ensure!(requested_state.is_absolute(), "Telegram state path invalid");
+    let state = if requested_state.exists() {
+        private_dir(&requested_state, false)?
+    } else {
+        ensure!(existing.is_none(), "Telegram existing private state absent");
+        requested_state
+    };
+    let saved_credentials = if state.exists() {
+        Vault::open(config_dir(config)?, &state, alias)?.record_exists()?
+    } else {
+        false
+    };
+    let existing_enrollment = if let Some(profile) = existing {
+        ensure!(
+            profile.web_vault.as_deref() == Some(VAULT_FORMAT) && saved_credentials,
+            "Telegram managed credential record unavailable"
+        );
+        let record = Vault::open(config_dir(config)?, &state, alias)?.read()?;
+        ensure!(
+            record.scope.alias == alias && record.scope.agent == agent,
+            "Telegram saved enrollment scope mismatch"
+        );
+        record.scope.validate_repair_profile(profile)?;
+        Some(record.scope.enrollment())
+    } else {
+        None
+    };
+    let channel = format!("telegram_account.{alias}");
+    let mut peer_policy = config
+        .peer_groups
+        .iter()
+        .filter(|(_, group)| {
+            group.channel.as_str() == channel || group.channel.as_str() == "telegram_account"
+        })
+        .map(|(key, group)| Ok((key.clone(), serde_json::to_value(group)?)))
+        .collect::<Result<Vec<_>>>()?;
+    peer_policy.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    Ok(SetupPlan {
+        preview: SetupPreview {
+            alias: alias.into(),
+            agent: agent.into(),
+            native_library: library.to_string_lossy().into_owned(),
+            native_digest: hex_digest(&digest),
+            existing: existing.is_some(),
+            resumable: existing.is_none() && state.exists(),
+            saved_credentials,
+            existing_api_id: existing.map(|p| p.api_id),
+        },
+        library,
+        digest,
+        existing: existing_enrollment,
+        existing_enabled: profile.map(|p| p.enabled),
+        existing_vault: profile.and_then(|p| p.web_vault.clone()),
+        peer_policy,
+        state,
+        voice_provider: profile.and_then(|p| p.voice_provider.clone()),
+        config_dir: config_dir(config)?.canonicalize()?,
+    })
+}
+
+/// Read the exact saved identity and retire both old grants before native
+/// repair. The selected supported provider is a new declaration, not an old
+/// Voice grant. Its protected scope is only changed after fresh confirmation.
+fn saved_repair_record(
+    plan: &SetupPlan,
+    form: &BeginEnrollment,
+    existing: AccountEnrollment,
+) -> Result<VaultRecord> {
+    let state = private_dir(&plan.state, false)?;
+    let vault = Vault::open(&plan.config_dir, &state, &form.alias)?;
+    let old = vault.read()?;
+    ensure!(
+        old.scope.enrollment() == existing
+            && old.scope.alias == form.alias
+            && old.scope.agent == form.agent
+            && old.scope.operator == form.operator
+            && old.scope.api_id == form.api_id
+            && old.scope.state_directory == state
+            && old.scope.native_library == plan.library
+            && old.scope.native_digest == plan.digest,
+        "Telegram managed repair scope mismatch"
+    );
+    let chat = revoke_remembered(&plan.config_dir, &old.scope);
+    let voice = revoke_remembered_voice(&plan.config_dir, &old.scope);
+    chat?;
+    voice?;
+    Ok(old)
+}
+
+impl SetupPlan {
+    fn chat_consent_after_binding(&self, config: &Config) -> bool {
+        self.existing.as_ref().is_some_and(|existing| {
+            self.existing_enabled != Some(true)
+                || !config
+                    .telegram_account_bound_peer(&self.preview.alias)
+                    .is_ok_and(|peer| peer == Some(existing.owner_id))
+        })
+    }
+
+    fn same_binding(&self, current: &Self) -> bool {
+        self.preview.alias == current.preview.alias
+            && self.preview.agent == current.preview.agent
+            && self.existing == current.existing
+            && self.existing_enabled == current.existing_enabled
+            && self.existing_vault == current.existing_vault
+            && self.peer_policy == current.peer_policy
+            && self.library == current.library
+            && self.digest == current.digest
+            && self.state == current.state
+            && self.preview.existing_api_id == current.preview.existing_api_id
+            && self.voice_provider == current.voice_provider
+            && self.config_dir == current.config_dir
+    }
+}
+
+/// Transient write-only form data. No Debug/Serialize implementation.
+pub struct BeginEnrollment {
+    pub alias: String,
+    pub agent: String,
+    pub operator: String,
+    pub owner_identity: String,
+    pub api_id: i32,
+    pub api_hash: Zeroizing<String>,
+    pub trusted_library_digest: String,
+    pub login_method: LoginMethod,
+}
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginMethod {
+    #[default]
+    Qr,
+    Phone,
+}
+#[derive(Clone, Serialize)]
+pub struct SetupStatus {
+    pub phase: &'static str,
+    pub alias: Option<String>,
+    pub setup_id: Option<String>,
+    pub prompt: Option<&'static str>,
+    pub prompt_id: Option<String>,
+    pub qr_matrix: Option<QrMatrix>,
+    #[serde(serialize_with = "serialize_status_candidate")]
+    pub candidate: Option<EnrollmentScope>,
+    pub verified_identity: Option<String>,
+    pub chat_allowed: bool,
+    pub chat_consent_after_binding: bool,
+    pub voice_allowed: bool,
+    pub voice_available: bool,
+}
+
+// The public dashboard needs an exact opaque generation, including values
+// outside JavaScript's safe integer range. The protected record keeps its u64.
+fn serialize_status_candidate<S: serde::Serializer>(
+    candidate: &Option<EnrollmentScope>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let Some(scope) = candidate else {
+        return serializer.serialize_none();
+    };
+    let mut value = serde_json::to_value(scope).map_err(serde::ser::Error::custom)?;
+    value["account_generation"] = scope.account_generation.to_string().into();
+    value.serialize(serializer)
+}
+
+struct Draft {
+    setup_id: String,
+    operator: String,
+    owner_identity: String,
+    plan: SetupPlan,
+    config_revision: Option<ConfigRevision>,
+    api_id: i32,
+    api_hash: Zeroizing<String>,
+    database_key: Zeroizing<Vec<u8>>,
+    cancel: CancellationToken,
+    prompts: mpsc::Receiver<LoginPrompt>,
+    pending: Option<(String, LoginPrompt)>,
+    qr: Option<watch::Receiver<Option<QrMatrix>>>,
+    candidate: Option<DiscoveredEnrollment>,
+    record: Option<VaultRecord>,
+}
+struct Active {
+    control: NativeHostControl,
+    scope: EnrollmentScope,
+    config_dir: PathBuf,
+    chat_allowed: bool,
+    operator_revision: Option<zeroclaw_config::live::ConfigRevision>,
+    login_id: String,
+    prompts: Option<mpsc::Receiver<LoginPrompt>>,
+    pending: Option<(String, LoginPrompt)>,
+    qr: Option<watch::Receiver<Option<QrMatrix>>>,
+}
+struct State {
+    phase: &'static str,
+    native_claimed: bool,
+    draft: Option<Draft>,
+    active: Option<Active>,
+}
+
+/// One process-lifetime control over the exclusive TDLib owner. Shared
+/// across in-process daemon reloads, never across different config roots.
+#[derive(Clone)]
+pub struct WebAccountController(Arc<Mutex<State>>);
+impl Default for WebAccountController {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(State {
+            phase: "idle",
+            native_claimed: false,
+            draft: None,
+            active: None,
+        })))
+    }
+}
+impl WebAccountController {
+    pub fn preview(
+        &self,
+        config: &Config,
+        alias: &str,
+        expected_agent: Option<&str>,
+    ) -> Result<SetupPreview> {
+        let agent = exact_owner(config, alias, expected_agent)?;
+        Ok(plan(config, alias, agent)?.preview)
+    }
+    /// Retire a draft if its exact owner/configuration binding is no longer
+    /// valid. A successful confirmation changes the shape of config itself,
+    /// so the published protected scope is the sole valid handoff on close.
+    fn recheck_draft(
+        state: &mut State,
+        config: &Config,
+        revision: ConfigRevision,
+        generation_closed: bool,
+    ) {
+        let phase = state.phase;
+        let Some(draft) = state.draft.as_mut() else {
+            return;
+        };
+        let candidate_expired = matches!(phase, "confirm_owner" | "starting")
+            && draft
+                .candidate
+                .as_ref()
+                .is_some_and(|candidate| !candidate.is_current());
+        let stale = if candidate_expired || !operator_still_allowed(config, &draft.operator) {
+            true
+        } else if generation_closed || draft.config_revision != Some(revision) {
+            let published = phase == "starting"
+                && draft
+                    .record
+                    .as_ref()
+                    .is_some_and(|record| scope_matches(config, &record.scope).is_ok());
+            let previous = !generation_closed
+                && plan(config, &draft.plan.preview.alias, &draft.plan.preview.agent)
+                    .is_ok_and(|current| draft.plan.same_binding(&current));
+            !published && !previous
+        } else {
+            false
+        };
+        if stale {
+            if let Some(draft) = state.draft.take() {
+                draft.cancel.cancel();
+                if let Some(record) = draft.record.as_ref() {
+                    let _ = revoke_remembered(&draft.plan.config_dir, &record.scope);
+                    let _ = revoke_remembered_voice(&draft.plan.config_dir, &record.scope);
+                }
+            }
+            state.phase = "restart_required";
+        } else {
+            draft.config_revision = Some(revision);
+        }
+    }
+
+    async fn recheck_active_scope(
+        active: &mut Active,
+        config: &Config,
+        revision: ConfigRevision,
+    ) -> bool {
+        if active.operator_revision != Some(revision) {
+            if scope_matches(config, &active.scope).is_err() {
+                // Chat must not survive a changed owner/account/provider/path,
+                // even when no Voice grant was ever present.
+                let _ = active.control.revoke_chat_consent().await;
+                let _ = revoke_remembered(&active.config_dir, &active.scope);
+                let _ = revoke_remembered_voice(&active.config_dir, &active.scope);
+                active.chat_allowed = false;
+                active.pending = None;
+                active.qr = None;
+                active.control.stop();
+                return false;
+            }
+            active.operator_revision = Some(revision);
+        }
+        true
+    }
+
+    /// The exact setup owns a publication subscription, independent of HTTP
+    /// polling and native prompt callbacks. No timer or second native owner.
+    async fn watch_draft(
+        self,
+        live: LiveConfigHandle,
+        setup_id: String,
+        cancel: CancellationToken,
+        mut revision: ConfigRevision,
+    ) {
+        loop {
+            let change = tokio::select! {
+                _ = cancel.cancelled() => return,
+                change = live.changed_since(revision) => change,
+            };
+            let mut state = self.0.lock().await;
+            if !state
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.setup_id == setup_id)
+            {
+                return;
+            }
+            let (config, current) = live.snapshot_with_revision();
+            Self::recheck_draft(&mut state, &config, current, change.is_none());
+            if change.is_none() || state.draft.is_none() {
+                return;
+            }
+            revision = current;
+        }
+    }
+
+    /// Only the exact current controller owner sees enrollment or prompts.
+    pub async fn status(&self, live: &LiveConfigHandle, operator: &str) -> SetupStatus {
+        let mut state = self.0.lock().await;
+        let (config, revision) = live.snapshot_with_revision();
+        let config = &config;
+        Self::recheck_draft(&mut state, config, revision, false);
+        if !operator_still_allowed(config, operator) {
+            return empty_status("unavailable");
+        }
+        let phase = state.phase;
+        if let Some(draft) = state.draft.as_mut() {
+            if draft.operator != operator {
+                return empty_status("unavailable");
+            }
+            poll_prompt(&mut draft.pending, Some(&mut draft.prompts));
+            let (prompt_id, prompt) = prompt_status(draft.pending.as_ref());
+            let qr_matrix = if prompt.is_none() {
+                draft.qr.as_ref().and_then(|rx| rx.borrow().clone())
+            } else {
+                None
+            };
+            return SetupStatus {
+                phase: if prompt.is_some() {
+                    "login"
+                } else if qr_matrix.is_some() {
+                    "qr"
+                } else {
+                    phase
+                },
+                alias: Some(draft.plan.preview.alias.clone()),
+                setup_id: Some(draft.setup_id.clone()),
+                prompt,
+                prompt_id,
+                qr_matrix,
+                candidate: draft.record.as_ref().map(|record| record.scope.clone()),
+                verified_identity: draft.record.as_ref().map(|_| draft.owner_identity.clone()),
+                chat_allowed: false,
+                chat_consent_after_binding: draft.plan.chat_consent_after_binding(config),
+                voice_allowed: false,
+                voice_available: false,
+            };
+        }
+        if let Some(active) = state.active.as_mut() {
+            if active.scope.operator != operator {
+                return empty_status("unavailable");
+            }
+            if !Self::recheck_active_scope(active, config, revision).await {
+                state.phase = "restart_required";
+                return empty_status("unavailable");
+            }
+            let mut phase = phase;
+            if active.control.native_transport_stopped() {
+                active.chat_allowed = false;
+                active.pending = None;
+                active.qr = None;
+                phase = "restart_required";
+            } else if matches!(phase, "connected" | "needs_consent")
+                && !active.control.identity_available().await
+            {
+                let revoked = active.control.revoke_chat_consent().await;
+                let durable = revoke_remembered(&active.config_dir, &active.scope);
+                active.chat_allowed = false;
+                if revoked.is_err() || durable.is_err() {
+                    active.control.stop();
+                    phase = "restart_required";
+                } else {
+                    phase = "needs_reverification";
+                }
+            } else if phase == "needs_reverification" && active.control.identity_available().await {
+                phase = "needs_consent";
+            }
+            poll_prompt(&mut active.pending, active.prompts.as_mut());
+            let (prompt_id, prompt) = prompt_status(active.pending.as_ref());
+            let qr_matrix = if prompt.is_none() {
+                active.qr.as_ref().and_then(|rx| rx.borrow().clone())
+            } else {
+                None
+            };
+            let expose_prompt =
+                !matches!(phase, "restart_required" | "connected" | "needs_consent");
+            let mut result = empty_status(phase);
+            result.alias = Some(active.scope.alias.clone());
+            result.candidate = Some(active.scope.clone());
+            result.chat_allowed = phase == "connected" && active.chat_allowed;
+            if expose_prompt && (prompt.is_some() || qr_matrix.is_some()) {
+                result.phase = if prompt.is_some() { "login" } else { "qr" };
+                result.setup_id = Some(active.login_id.clone());
+                result.prompt_id = prompt_id;
+                result.prompt = prompt;
+                result.qr_matrix = qr_matrix;
+                result.candidate = None;
+            }
+            state.phase = phase;
+            return result;
+        }
+        empty_status(phase)
+    }
+    pub async fn begin(&self, live: &LiveConfigHandle, form: BeginEnrollment) -> Result<()> {
+        let mut state = self.0.lock().await;
+        let (config, revision) = live.snapshot_with_revision();
+        let config = &config;
+        ensure!(
+            !state.native_claimed && state.draft.is_none() && state.active.is_none(),
+            "Telegram owner already active or restart required"
+        );
+        ensure!(
+            operator_still_allowed(config, &form.operator),
+            "Telegram local setup operator unavailable"
+        );
+        let plan = plan(config, &form.alias, &form.agent)?;
+        ensure!(
+            plan.preview.native_digest == form.trusted_library_digest,
+            "Telegram native trust confirmation stale"
+        );
+        ensure!(
+            form.api_id > 0
+                && ((form.api_hash.len() == 32
+                    && form.api_hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                    || ((plan.preview.resumable || plan.preview.saved_credentials)
+                        && form.api_hash.is_empty())),
+            "Telegram application credentials invalid"
+        );
+        super::enrollment::PeerIdentity::parse(&form.owner_identity)?;
+        if let Some(expected) = plan.preview.existing_api_id {
+            ensure!(
+                expected == form.api_id,
+                "Existing Telegram API ID must be preserved"
+            );
+        }
+        let (state_dir, key, generation, api_hash) = if let Some(existing) = plan.existing {
+            ensure!(
+                form.api_hash.is_empty(),
+                "Telegram managed repair uses stored credentials"
+            );
+            let old = saved_repair_record(&plan, &form, existing)?;
+            (
+                old.scope.state_directory.clone(),
+                Zeroizing::new(old.database_key.clone()),
+                existing.account_generation,
+                Zeroizing::new(old.api_hash.clone()),
+            )
+        } else {
+            private_dir(
+                plan.state
+                    .parent()
+                    .ok_or_else(|| anyhow::Error::msg("Telegram state parent absent"))?,
+                true,
+            )?;
+            if plan.state.exists() {
+                let path = private_dir(&plan.state, false)?;
+                let vault = Vault::open(config_dir(config)?, &path, &form.alias)?;
+                let pending = vault.read_pending()?;
+                ensure!(
+                    pending.alias == form.alias
+                        && pending.agent == form.agent
+                        && pending.operator == form.operator
+                        && pending.voice_provider == plan.voice_provider
+                        && pending.api_id == form.api_id
+                        && pending.library_digest == plan.digest
+                        && (form.api_hash.is_empty() || form.api_hash.as_str() == pending.api_hash),
+                    "Telegram pending setup scope mismatch"
+                );
+                private_dir(&path.join("tdlib"), true)?;
+                (
+                    path,
+                    Zeroizing::new(pending.database_key.clone()),
+                    pending.generation,
+                    Zeroizing::new(pending.api_hash.clone()),
+                )
+            } else {
+                let path = private_dir(&plan.state, true)?;
+                let mut bytes = [0u8; 8];
+                getrandom::fill(&mut bytes).map_err(|_| {
+                    anyhow::Error::msg("Telegram enrollment generation unavailable")
+                })?;
+                let generation = u64::from_le_bytes(bytes);
+                ensure!(
+                    generation != 0,
+                    "Telegram enrollment generation unavailable"
+                );
+                let key = new_database_key()?;
+                let vault = Vault::open(config_dir(config)?, &path, &form.alias)?;
+                // Store the recovery key before the first native parameter
+                // request. A failed/cancelled setup cannot strand the DB.
+                vault.write_pending(&PendingCredentials {
+                    alias: form.alias.clone(),
+                    agent: form.agent.clone(),
+                    operator: form.operator.clone(),
+                    voice_provider: plan.voice_provider.clone(),
+                    api_id: form.api_id,
+                    generation,
+                    library_digest: plan.digest,
+                    api_hash: form.api_hash.to_string(),
+                    database_key: key.to_vec(),
+                })?;
+                private_dir(&path.join("tdlib"), true)?;
+                (path, key, generation, form.api_hash)
+            }
+        };
+        let parameters = ExistingSessionParameters::new(
+            plan.library.clone(),
+            state_dir.join("tdlib"),
+            form.api_id,
+            Zeroizing::new(api_hash.to_string()),
+            Zeroizing::new(key.to_vec()),
+        )?
+        .with_library_digest(plan.digest);
+        let (parameters, qr) = match form.login_method {
+            LoginMethod::Qr => {
+                let (display, reader) = QrDisplay::subscription();
+                (parameters.with_qr(display), Some(reader))
+            }
+            LoginMethod::Phone => (parameters, None),
+        };
+        let setup_id = nonce()?;
+        let cancel = CancellationToken::new();
+        let (prompt_tx, prompts) = mpsc::channel(1);
+        let task_controller = self.clone();
+        let task_cancel = cancel.clone();
+        let task_id = setup_id.clone();
+        let identity = form.owner_identity.clone();
+        state.native_claimed = true;
+        state.phase = "connecting";
+        state.draft = Some(Draft {
+            setup_id,
+            operator: form.operator,
+            owner_identity: form.owner_identity,
+            plan,
+            config_revision: Some(revision),
+            api_id: form.api_id,
+            api_hash,
+            database_key: key,
+            cancel,
+            prompts,
+            pending: None,
+            qr,
+            candidate: None,
+            record: None,
+        });
+        // The live publication observer owns stale-scope cancellation even
+        // if the browser disconnects or scans a QR without a prompt callback.
+        // Construct the future before the attributed spawn captures it.
+        // Both detached tasks need their own owned handles to the same setup.
+        let watcher =
+            self.clone()
+                .watch_draft(live.clone(), task_id.clone(), task_cancel.clone(), revision);
+        ::zeroclaw_spawn::spawn!(watcher);
+        // This task is intentionally retained if the HTTP request disconnects;
+        // the local setup ID, cancellation and native input deadlines own it.
+        ::zeroclaw_spawn::spawn!(async move {
+            // SAFETY: exact digest was explicitly confirmed, checked again at
+            // load, and this controller admits one native process owner.
+            let candidate = unsafe {
+                discover_local_enrollment(parameters, &identity, generation, prompt_tx, task_cancel)
+            }
+            .await;
+            let mut state = task_controller.0.lock().await;
+            let Some(draft) = state.draft.as_mut().filter(|d| d.setup_id == task_id) else {
+                return;
+            };
+            draft.pending = None;
+            draft.qr = None;
+            match candidate {
+                Ok(candidate)
+                    if draft
+                        .plan
+                        .existing
+                        .is_none_or(|old| old == candidate.enrollment()) =>
+                {
+                    let found = candidate.enrollment();
+                    draft.record = Some(VaultRecord {
+                        scope: EnrollmentScope {
+                            alias: draft.plan.preview.alias.clone(),
+                            agent: draft.plan.preview.agent.clone(),
+                            operator: draft.operator.clone(),
+                            account_generation: found.account_generation,
+                            self_id: found.self_id,
+                            owner_id: found.owner_id,
+                            owner_chat_id: found.owner_chat_id,
+                            api_id: draft.api_id,
+                            native_library: draft.plan.library.clone(),
+                            native_digest: draft.plan.digest,
+                            state_directory: state_dir,
+                            voice_provider: draft.plan.voice_provider.clone(),
+                        },
+                        backend: VAULT_FORMAT.into(),
+                        api_hash: draft.api_hash.to_string(),
+                        database_key: draft.database_key.to_vec(),
+                        chat_allowed: false,
+                        grant_nonce: None,
+                        voice_grant: None,
+                    });
+                    draft.candidate = Some(candidate);
+                    state.phase = "confirm_owner";
+                }
+                result => {
+                    let unavailable = result.as_ref().err().is_some_and(|error| {
+                        error
+                            .downcast_ref::<super::enrollment::PeerVerificationFailed>()
+                            .is_some()
+                    });
+                    draft.cancel.cancel();
+                    state.draft = None;
+                    state.phase = if unavailable {
+                        "peer_unavailable"
+                    } else {
+                        "restart_required"
+                    };
+                }
+            }
+        });
+        Ok(())
+    }
+    pub async fn answer(
+        &self,
+        config: &Config,
+        operator: &str,
+        setup_id: &str,
+        prompt_id: &str,
+        value: Zeroizing<String>,
+    ) -> Result<()> {
+        ensure!(
+            operator_still_allowed(config, operator),
+            "Telegram operator unavailable"
+        );
+        let mut state = self.0.lock().await;
+        if let Some(active) = state
+            .active
+            .as_mut()
+            .filter(|active| active.scope.operator == operator && active.login_id == setup_id)
+        {
+            scope_matches(config, &active.scope)?;
+            ensure!(
+                !active.control.native_transport_stopped(),
+                "Telegram native login stopped"
+            );
+            ensure!(
+                !value.is_empty()
+                    && value.len() <= 256
+                    && active
+                        .pending
+                        .as_ref()
+                        .is_some_and(|(id, _)| id == prompt_id),
+                "Telegram login prompt stale or invalid"
+            );
+            let (_, prompt) = active
+                .pending
+                .take()
+                .ok_or_else(|| anyhow::Error::msg("Telegram login prompt absent"))?;
+            return prompt.respond(value);
+        }
+
+        let draft = state
+            .draft
+            .as_mut()
+            .filter(|d| {
+                d.operator == operator && d.setup_id == setup_id && !d.cancel.is_cancelled()
+            })
+            .ok_or_else(|| anyhow::Error::msg("Telegram setup no longer active"))?;
+        if !plan(config, &draft.plan.preview.alias, &draft.plan.preview.agent)
+            .is_ok_and(|current| draft.plan.same_binding(&current))
+        {
+            draft.cancel.cancel();
+            anyhow::bail!("Telegram setup configuration changed during login");
+        }
+        ensure!(
+            !value.is_empty()
+                && value.len() <= 256
+                && draft
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == prompt_id),
+            "Telegram login prompt stale or invalid"
+        );
+        let (_, prompt) = draft
+            .pending
+            .take()
+            .ok_or_else(|| anyhow::Error::msg("Telegram login prompt absent"))?;
+        prompt.respond(value)
+    }
+    /// Prepare the exact persisted scope before the gateway publishes its
+    /// canonical configuration update. The next daemon generation must
+    /// independently compare the protected record and reverify identity.
+    pub async fn confirm(
+        &self,
+        config: &Config,
+        operator: &str,
+        setup_id: &str,
+        allow_chat: bool,
+        prepare_config: impl FnOnce(&EnrollmentScope) -> Result<()>,
+    ) -> Result<EnrollmentScope> {
+        let mut state = self.0.lock().await;
+        ensure!(
+            state.phase == "confirm_owner",
+            "Telegram setup not awaiting owner confirmation"
+        );
+        let draft = state
+            .draft
+            .as_mut()
+            .filter(|d| {
+                d.operator == operator
+                    && d.setup_id == setup_id
+                    && d.candidate
+                        .as_ref()
+                        .is_some_and(DiscoveredEnrollment::is_current)
+            })
+            .ok_or_else(|| anyhow::Error::msg("Telegram setup candidate absent"))?;
+        let record = draft
+            .record
+            .as_mut()
+            .ok_or_else(|| anyhow::Error::msg("Telegram setup record absent"))?;
+        if !plan(config, &record.scope.alias, &record.scope.agent)
+            .is_ok_and(|current| draft.plan.same_binding(&current))
+            || !operator_still_allowed(config, operator)
+        {
+            draft.cancel.cancel();
+            anyhow::bail!("Telegram setup scope or operator changed during login");
+        }
+        ensure!(
+            digest_library(&record.scope.native_library)? == record.scope.native_digest,
+            "Telegram native trust changed"
+        );
+        ensure!(
+            !allow_chat || !draft.plan.chat_consent_after_binding(config),
+            "Telegram restored binding requires consent after verification"
+        );
+        prepare_config(&record.scope)?;
+        let vault = Vault::open(
+            config_dir(config)?,
+            &record.scope.state_directory,
+            &record.scope.alias,
+        )?;
+        // Only explicit saved-credential repair may change the selected
+        // provider, after the exact enrolled identity is reverified. No
+        // positive grant crosses this protected scope change.
+        if vault.record_exists()? && vault.read()?.scope != record.scope {
+            ensure!(
+                draft.plan.preview.saved_credentials
+                    && draft.plan.existing == Some(record.scope.enrollment())
+                    && draft.candidate.as_ref().is_some_and(|candidate| {
+                        candidate.enrollment() == record.scope.enrollment()
+                    }),
+                "Telegram protected scope changed"
+            );
+            vault.rebind_voice_provider_after_repair(record)?;
+        }
+        clear_voice_grant_marker(&record.scope.state_directory)?;
+        record.voice_grant = None;
+        if allow_chat {
+            vault.remember(record)?;
+        } else {
+            clear_grant_marker(&record.scope.state_directory)?;
+            record.chat_allowed = false;
+            record.grant_nonce = None;
+            vault.write(record)?;
+        }
+        let result = record.scope.clone();
+        state.phase = "starting";
+        Ok(result)
+    }
+
+    pub async fn confirmation_failed(&self, operator: &str, setup_id: &str) {
+        let mut state = self.0.lock().await;
+        if state.phase != "starting" {
+            return;
+        }
+        let Some(draft) = state
+            .draft
+            .as_mut()
+            .filter(|draft| draft.operator == operator && draft.setup_id == setup_id)
+        else {
+            return;
+        };
+        let mut usable = draft
+            .candidate
+            .as_ref()
+            .is_some_and(DiscoveredEnrollment::is_current);
+        if let Some(record) = draft.record.as_mut() {
+            let chat = revoke_remembered(&draft.plan.config_dir, &record.scope);
+            let voice = revoke_remembered_voice(&draft.plan.config_dir, &record.scope);
+            usable &= chat.is_ok() && voice.is_ok();
+            record.chat_allowed = false;
+            record.grant_nonce = None;
+            record.voice_grant = None;
+        }
+        if usable {
+            state.phase = "confirm_owner";
+        } else {
+            draft.cancel.cancel();
+            state.draft = None;
+            state.phase = "restart_required";
+        }
+    }
+    pub async fn cancel(&self, operator: &str, setup_id: &str) -> Result<()> {
+        let mut state = self.0.lock().await;
+        if let Some(active) = state.active.as_mut().filter(|active| {
+            active.scope.operator == operator
+                && active.login_id == setup_id
+                && (active.pending.is_some()
+                    || active.qr.as_ref().is_some_and(|rx| rx.borrow().is_some()))
+        }) {
+            active.pending = None;
+            active.qr = None;
+            active.control.stop();
+            let chat = revoke_remembered(&active.config_dir, &active.scope);
+            let voice = revoke_remembered_voice(&active.config_dir, &active.scope);
+            active.chat_allowed = false;
+            state.phase = "restart_required";
+            ensure!(
+                chat.is_ok() && voice.is_ok(),
+                "Telegram cancelled grant revocation unverified"
+            );
+            return Ok(());
+        }
+
+        ensure!(
+            state.phase != "starting",
+            "Telegram configuration activation already committed"
+        );
+        ensure!(
+            state
+                .draft
+                .as_ref()
+                .is_some_and(|d| d.operator == operator && d.setup_id == setup_id),
+            "Telegram setup stale"
+        );
+        if let Some(draft) = state.draft.take() {
+            draft.cancel.cancel();
+        }
+        state.phase = "restart_required";
+        Ok(())
+    }
+
+    /// Gate for the shared daemon supervisor. A configured declaration
+    /// without an exact protected candidate starts no native work; an
+    /// observed missing binding also invalidates remembered grants.
+    pub async fn has_claim_candidate(&self, config: &Config) -> bool {
+        let state = self.0.lock().await;
+        if state.active.is_some() {
+            return false;
+        }
+        let Ok(Some(record)) = managed_record(config) else {
+            return false;
+        };
+        if state.native_claimed || state.phase == "starting" {
+            return candidate_matches(&state, &record);
+        }
+        record.parameters().is_ok()
+    }
+
+    /// Claim exactly one configured managed enrollment into the existing
+    /// daemon generation. Verification failure does not start native code.
+    pub async fn claim(
+        &self,
+        config: &Config,
+        generation: CancellationToken,
+    ) -> Result<Option<ManagedAccount>> {
+        let mut state = self.0.lock().await;
+        if state.active.is_some() {
+            return Ok(None);
+        }
+        ensure!(
+            !generation.is_cancelled(),
+            "Telegram daemon generation cancelled"
+        );
+        let Some(record) = managed_record(config)? else {
+            return Ok(None);
+        };
+        let candidate = if state.phase == "starting" {
+            ensure!(
+                candidate_matches(&state, &record),
+                "Telegram setup scope changed before activation"
+            );
+            state
+                .draft
+                .as_mut()
+                .and_then(|draft| draft.candidate.take())
+        } else {
+            None
+        };
+        if state.native_claimed && candidate.is_none() {
+            state.phase = "restart_required";
+            return Ok(None);
+        }
+        let (parameters, qr) = if candidate.is_none() {
+            let (display, reader) = QrDisplay::subscription();
+            (Some(record.parameters()?.with_qr(display)), Some(reader))
+        } else {
+            (None, None)
+        };
+        let host = NativeAccountHost::open_in_generation(
+            record.scope.alias.clone(),
+            record.scope.agent.clone(),
+            record.scope.enrollment(),
+            record.scope.state_directory.join("receipts.sqlite"),
+            generation,
+        )
+        .await?;
+        let control = host.control();
+        let (prompt_tx, prompts) = if candidate.is_none() {
+            let (tx, rx) = mpsc::channel(1);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let login_id = nonce()?;
+        state.native_claimed = true;
+        state.phase = "verifying";
+        state.draft = None;
+        state.active = Some(Active {
+            control: control.clone(),
+            scope: record.scope.clone(),
+            config_dir: config_dir(config)?.to_path_buf(),
+            chat_allowed: false,
+            operator_revision: None,
+            login_id,
+            prompts,
+            pending: None,
+            qr,
+        });
+        Ok(Some(ManagedAccount {
+            host,
+            candidate,
+            parameters,
+            prompt_tx,
+            controller: self.clone(),
+            control,
+        }))
+    }
+
+    /// Explicit current paired operator Chat grant/revoke; never Voice.
+    pub async fn set_chat(&self, config: &Config, operator: &str, allow: bool) -> Result<()> {
+        ensure!(
+            operator_still_allowed(config, operator),
+            "Telegram operator unavailable"
+        );
+        let mut state = self.0.lock().await;
+        ensure!(
+            !allow || matches!(state.phase, "connected" | "needs_consent"),
+            "Telegram identity not verified"
+        );
+        let active = state
+            .active
+            .as_mut()
+            .filter(|active| active.scope.operator == operator)
+            .ok_or_else(|| {
+                anyhow::Error::msg("Telegram managed account absent or operator mismatch")
+            })?;
+        if allow {
+            scope_matches(config, &active.scope)?;
+            ensure!(
+                active.control.identity_available().await,
+                "Telegram identity not verified"
+            );
+            let vault = Vault::open(
+                &active.config_dir,
+                &active.scope.state_directory,
+                &active.scope.alias,
+            )?;
+            let mut record = vault.read()?;
+            ensure!(
+                record.scope == active.scope,
+                "Telegram protected scope changed"
+            );
+            let ticket = active.control.prepare_chat_consent().await?;
+            active.control.grant_chat_consent(ticket).await?;
+            if vault.remember(&mut record).is_err() {
+                let _ = active.control.revoke_chat_consent().await;
+                active.control.stop();
+                active.chat_allowed = false;
+                state.phase = "restart_required";
+                anyhow::bail!("Telegram remembered grant could not be stored");
+            }
+        } else {
+            // Live revocation is not contingent on protected storage.
+            let revoked = active.control.revoke_chat_consent().await;
+            let durable = revoke_remembered(&active.config_dir, &active.scope);
+            active.chat_allowed = false;
+            if revoked.is_err() || durable.is_err() {
+                active.control.stop();
+                state.phase = "restart_required";
+                anyhow::bail!("Telegram revocation could not be fully verified");
+            }
+        }
+        active.chat_allowed = allow;
+        state.phase = if allow { "connected" } else { "needs_consent" };
+        Ok(())
+    }
+
+    async fn restore_consent(&self, live: &zeroclaw_config::live::LiveConfigHandle) -> Result<()> {
+        let mut state = self.0.lock().await;
+        let active = state
+            .active
+            .as_mut()
+            .ok_or_else(|| anyhow::Error::msg("Telegram managed account absent"))?;
+        let (config, revision) = live.snapshot_with_revision();
+        scope_matches(&config, &active.scope)?;
+        ensure!(
+            active.control.identity_available().await,
+            "Telegram identity not verified"
+        );
+        let vault = Vault::open(
+            &active.config_dir,
+            &active.scope.state_directory,
+            &active.scope.alias,
+        )?;
+        let record = vault.read()?;
+        ensure!(
+            record.scope == active.scope,
+            "Telegram protected scope changed"
+        );
+        active.chat_allowed = false;
+        if vault.remembered(&record) {
+            let ticket = active.control.prepare_chat_consent().await?;
+            active.control.grant_chat_consent(ticket).await?;
+            if live.revision() != revision || !vault.remembered(&record) {
+                let _ = active.control.revoke_chat_consent().await;
+                anyhow::bail!("Telegram Chat grant changed during restore");
+            }
+            active.chat_allowed = true;
+        }
+        active.operator_revision = Some(revision);
+        state.phase = if active.chat_allowed {
+            "connected"
+        } else {
+            "needs_consent"
+        };
+        Ok(())
+    }
+
+    pub async fn record_unavailable(&self) {
+        let mut state = self.0.lock().await;
+        if let Some(active) = state.active.as_mut() {
+            active.chat_allowed = false;
+            active.pending = None;
+            active.qr = None;
+            state.phase = "restart_required";
+            return;
+        }
+        if state.phase == "starting"
+            && let Some(draft) = state.draft.take()
+        {
+            if let Some(record) = draft.record.as_ref() {
+                let _ = revoke_remembered(&draft.plan.config_dir, &record.scope);
+                let _ = revoke_remembered_voice(&draft.plan.config_dir, &record.scope);
+            }
+            draft.cancel.cancel();
+        }
+        if state.draft.is_none() {
+            state.phase = if state.native_claimed {
+                "restart_required"
+            } else {
+                "needs_setup"
+            };
+        }
+    }
+
+    async fn operator_current(&self, live: &zeroclaw_config::live::LiveConfigHandle) -> bool {
+        let mut state = self.0.lock().await;
+        let Some(active) = state.active.as_mut() else {
+            return false;
+        };
+        if active.control.native_transport_stopped() {
+            active.chat_allowed = false;
+            return false;
+        }
+        let revision = live.revision();
+        if active.operator_revision != Some(revision) {
+            let (config, revision) = live.snapshot_with_revision();
+            if !Self::recheck_active_scope(active, &config, revision).await {
+                state.phase = "restart_required";
+                return false;
+            }
+        }
+        if active.chat_allowed {
+            let current = Vault::open(
+                &active.config_dir,
+                &active.scope.state_directory,
+                &active.scope.alias,
+            )
+            .and_then(|vault| {
+                let record = vault.read()?;
+                Ok(record.scope == active.scope && vault.remembered(&record))
+            })
+            .unwrap_or(false);
+            if !current || !active.control.identity_available().await {
+                let revoked = active.control.revoke_chat_consent().await;
+                let durable = revoke_remembered(&active.config_dir, &active.scope);
+                active.chat_allowed = false;
+                if revoked.is_err() || durable.is_err() {
+                    active.control.stop();
+                    state.phase = "restart_required";
+                    return false;
+                }
+                state.phase = "needs_consent";
+            }
+        }
+        true
+    }
+
+    async fn ended(&self) {
+        let mut state = self.0.lock().await;
+        state.active = None;
+        state.phase = "restart_required";
+    }
+}
+
+fn managed_record(config: &Config) -> Result<Option<VaultRecord>> {
+    let mut managed = config
+        .channels
+        .telegram_account
+        .iter()
+        .filter(|(_, profile)| {
+            profile.enabled && profile.web_vault.as_deref() == Some(VAULT_FORMAT)
+        });
+    let Some((alias, profile)) = managed.next() else {
+        return Ok(None);
+    };
+    ensure!(
+        managed.next().is_none(),
+        "Multiple managed Telegram accounts unsupported"
+    );
+    let vault = Vault::open(
+        config_dir(config)?,
+        Path::new(&profile.state_directory),
+        alias,
+    )?;
+    let record = vault.read()?;
+    if let Err(error) = scope_matches(config, &record.scope) {
+        let chat = revoke_remembered(config_dir(config)?, &record.scope);
+        let voice = revoke_remembered_voice(config_dir(config)?, &record.scope);
+        chat?;
+        voice?;
+        return Err(error);
+    }
+    Ok(Some(record))
+}
+
+fn candidate_matches(state: &State, record: &VaultRecord) -> bool {
+    state.phase == "starting"
+        && state.draft.as_ref().is_some_and(|draft| {
+            draft
+                .record
+                .as_ref()
+                .is_some_and(|expected| expected.scope == record.scope)
+                && draft.candidate.as_ref().is_some_and(|candidate| {
+                    candidate.is_current() && candidate.enrollment() == record.scope.enrollment()
+                })
+        })
+}
+
+fn empty_status(phase: &'static str) -> SetupStatus {
+    SetupStatus {
+        phase,
+        alias: None,
+        setup_id: None,
+        prompt: None,
+        prompt_id: None,
+        qr_matrix: None,
+        candidate: None,
+        verified_identity: None,
+        chat_allowed: false,
+        chat_consent_after_binding: false,
+        voice_allowed: false,
+        voice_available: false,
+    }
+}
+
+fn poll_prompt(
+    pending: &mut Option<(String, LoginPrompt)>,
+    prompts: Option<&mut mpsc::Receiver<LoginPrompt>>,
+) {
+    if pending.is_none()
+        && let Some(prompt) = prompts.and_then(|rx| rx.try_recv().ok())
+        && let Ok(id) = nonce()
+    {
+        *pending = Some((id, prompt));
+    }
+}
+
+fn prompt_status(
+    pending: Option<&(String, LoginPrompt)>,
+) -> (Option<String>, Option<&'static str>) {
+    pending
+        .map(|(id, prompt)| {
+            (
+                Some(id.clone()),
+                Some(match prompt.kind() {
+                    LoginPromptKind::PhoneNumber => "phone",
+                    LoginPromptKind::Code => "code",
+                    LoginPromptKind::Password => "password",
+                }),
+            )
+        })
+        .unwrap_or((None, None))
+}
+
+pub struct ManagedAccount {
+    host: NativeAccountHost,
+    candidate: Option<DiscoveredEnrollment>,
+    parameters: Option<ExistingSessionParameters>,
+    prompt_tx: Option<mpsc::Sender<LoginPrompt>>,
+    controller: WebAccountController,
+    control: NativeHostControl,
+}
+impl ManagedAccount {
+    pub async fn run<S, Fut>(
+        self,
+        config: Config,
+        live: zeroclaw_config::live::LiveConfigHandle,
+        supervise: S,
+    ) -> Result<ShutdownStatus>
+    where
+        S: FnOnce(Config, NativeAccountRegistration, CancellationToken) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let Self {
+            host,
+            candidate,
+            parameters,
+            prompt_tx,
+            controller,
+            control,
+        } = self;
+        let restore = async {
+            loop {
+                ensure!(
+                    !control.native_transport_stopped(),
+                    "Telegram native transport stopped"
+                );
+                ensure!(
+                    controller.operator_current(&live).await,
+                    "Telegram local operator revoked"
+                );
+                if control.identity_available().await {
+                    return controller.restore_consent(&live).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let worker = async {
+            if let Some(candidate) = candidate {
+                host.run_discovered_session(config, candidate, None, supervise)
+                    .await
+            } else {
+                let parameters =
+                    parameters.ok_or_else(|| anyhow::Error::msg("Telegram parameters absent"))?;
+                // SAFETY: the exact persisted scope and library digest were
+                // validated by the one process-lifetime exclusive controller.
+                unsafe {
+                    host.run_supervised_login_session(
+                        config, parameters, prompt_tx, None, supervise,
+                    )
+                    .await
+                }
+            }
+        };
+        tokio::pin!(worker, restore);
+        let result = tokio::select! {
+            result = &mut worker => result,
+            restored = &mut restore => {
+                if restored.is_err() {
+                    control.stop();
+                    controller.record_unavailable().await;
+                    worker.await
+                } else {
+                    let monitor = async {
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            if control.native_transport_stopped() || !controller.operator_current(&live).await {
+                                control.stop();
+                                controller.record_unavailable().await;
+                                break;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        result = &mut worker => result,
+                        () = monitor => worker.await,
+                    }
+                }
+            }
+        };
+        controller.ended().await;
+        result
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::web_vault::VoiceGrant;
+    use std::os::unix::fs::PermissionsExt;
+    use zeroclaw_config::schema::{AliasedAgentConfig, TelegramAccountConfig};
+
+    fn fixture() -> (tempfile::TempDir, Config) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let library = root.join("not-loaded-native-fixture");
+        std::fs::write(&library, b"fixture native bytes").unwrap();
+        let mut cfg = Config::default();
+        cfg.config_path = root.join("config.toml");
+        cfg.data_dir = root.clone();
+        cfg.gateway.require_pairing = true;
+        cfg.gateway.paired_tokens = vec!["synthetic paired token".into()];
+        cfg.gateway.paired_token_users.insert(
+            zeroclaw_config::pairing::PairingGuard::token_hash("synthetic other paired token"),
+            "other-operator".into(),
+        );
+        cfg.users.insert(
+            "other-operator".into(),
+            zeroclaw_config::schema::UserConfig {
+                principal_id: None,
+                uid: Some(1001),
+                password_hash: None,
+                permission_profiles: vec!["fixture-admin".into()],
+            },
+        );
+        cfg.permission_profiles.insert(
+            "fixture-admin".into(),
+            zeroclaw_config::schema::PermissionProfileConfig {
+                admin: true,
+                ..Default::default()
+            },
+        );
+        assert!(operator_still_allowed(&cfg, "other-operator"));
+        cfg.agents.insert(
+            "agent".into(),
+            AliasedAgentConfig {
+                channels: vec!["telegram_account.private".into()],
+                ..Default::default()
+            },
+        );
+        cfg.channels.telegram_account.insert(
+            "private".into(),
+            TelegramAccountConfig {
+                native_library: library.to_str().unwrap().into(),
+                state_directory: root.join("enrollment").to_str().unwrap().into(),
+                ..Default::default()
+            },
+        );
+        (dir, cfg)
+    }
+
+    #[test]
+    fn preview_uses_only_existing_explicit_enabled_account_route() {
+        let (_dir, cfg) = fixture();
+        let controller = WebAccountController::default();
+        assert_eq!(
+            controller.preview(&cfg, "private", None).unwrap().agent,
+            "agent"
+        );
+        assert_eq!(
+            controller
+                .preview(&cfg, "private", Some("agent"))
+                .unwrap()
+                .agent,
+            "agent"
+        );
+        assert!(controller.preview(&cfg, "private", Some("other")).is_err());
+        for routes in [
+            vec![],
+            vec!["telegram_account"],
+            vec!["telegram_account:private"],
+            vec!["telegram_account.other"],
+            vec!["telegram_account.private", "telegram_account.private"],
+            vec!["telegram_account.private", "telegram_account.other"],
+        ] {
+            let mut changed = cfg.clone();
+            changed.agents.get_mut("agent").unwrap().channels =
+                routes.into_iter().map(Into::into).collect();
+            assert!(controller.preview(&changed, "private", None).is_err());
+        }
+        let mut changed = cfg.clone();
+        changed.agents.get_mut("agent").unwrap().enabled = false;
+        assert!(controller.preview(&changed, "private", None).is_err());
+        changed.agents.get_mut("agent").unwrap().enabled = true;
+        changed.agents.insert(
+            "other".into(),
+            AliasedAgentConfig {
+                channels: vec!["telegram_account.private".into()],
+                ..Default::default()
+            },
+        );
+        assert!(controller.preview(&changed, "private", None).is_err());
+        changed.agents.get_mut("agent").unwrap().channels.clear();
+        assert_eq!(
+            controller.preview(&changed, "private", None).unwrap().agent,
+            "other"
+        );
+        assert!(
+            controller
+                .preview(&changed, "private", Some("agent"))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn changed_route_between_preview_and_begin_never_claims_native_or_creates_vault() {
+        let (_dir, mut cfg) = fixture();
+        let controller = WebAccountController::default();
+        let preview = controller.preview(&cfg, "private", None).unwrap();
+        cfg.agents.get_mut("agent").unwrap().channels.clear();
+        cfg.agents.insert(
+            "other".into(),
+            AliasedAgentConfig {
+                channels: vec!["telegram_account.private".into()],
+                ..Default::default()
+            },
+        );
+        assert!(
+            controller
+                .begin(
+                    &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
+                    BeginEnrollment {
+                        alias: preview.alias,
+                        agent: preview.agent,
+                        operator: "shared-operator".into(),
+                        owner_identity: "fixture_owner".into(),
+                        api_id: 1,
+                        api_hash: Zeroizing::new("0123456789abcdef0123456789abcdef".into()),
+                        trusted_library_digest: preview.native_digest,
+                        login_method: LoginMethod::Qr
+                    }
+                )
+                .await
+                .is_err()
+        );
+        assert!(!controller.0.lock().await.native_claimed);
+        assert!(!cfg.data_dir.join("enrollment").exists());
+    }
+
+    fn record(plan: &SetupPlan) -> VaultRecord {
+        VaultRecord {
+            scope: EnrollmentScope {
+                alias: plan.preview.alias.clone(),
+                agent: plan.preview.agent.clone(),
+                operator: "shared-operator".into(),
+                account_generation: 1,
+                self_id: 11,
+                owner_id: 42,
+                owner_chat_id: 42,
+                api_id: 1,
+                native_library: plan.library.clone(),
+                native_digest: plan.digest,
+                state_directory: plan.state.clone(),
+                voice_provider: plan.voice_provider.clone(),
+            },
+            backend: VAULT_FORMAT.into(),
+            api_hash: "synthetic-fixture-secret".into(),
+            database_key: vec![7; 32],
+            chat_allowed: false,
+            grant_nonce: None,
+            voice_grant: None,
+        }
+    }
+
+    fn draft(cfg: &Config) -> (Draft, mpsc::Sender<LoginPrompt>) {
+        let plan = plan(cfg, "private", "agent").unwrap();
+        private_dir(&plan.state, true).unwrap();
+        let (tx, prompts) = mpsc::channel(1);
+        let record = record(&plan);
+        (
+            Draft {
+                setup_id: "setup-fixture".into(),
+                operator: "shared-operator".into(),
+                owner_identity: "fixture_owner".into(),
+                plan,
+                config_revision: None,
+                api_id: 1,
+                api_hash: Zeroizing::new("synthetic-fixture-secret".into()),
+                database_key: Zeroizing::new(vec![7; 32]),
+                cancel: CancellationToken::new(),
+                prompts,
+                pending: None,
+                qr: None,
+                candidate: None,
+                record: Some(record),
+            },
+            tx,
+        )
+    }
+
+    fn committed_config(cfg: &Config, scope: &EnrollmentScope) -> Config {
+        let mut cfg = cfg.clone();
+        let excluded_tools = cfg
+            .channels
+            .telegram_account
+            .get(&scope.alias)
+            .map_or_else(Vec::new, |profile| profile.excluded_tools.clone());
+        cfg.channels.telegram_account.insert(
+            scope.alias.clone(),
+            TelegramAccountConfig {
+                enabled: true,
+                account_generation: scope.account_generation,
+                self_id: scope.self_id,
+                api_id: scope.api_id,
+                native_library: scope.native_library.to_str().unwrap().into(),
+                state_directory: scope.state_directory.to_str().unwrap().into(),
+                voice_provider: scope.voice_provider.clone(),
+                excluded_tools,
+                web_vault: Some(VAULT_FORMAT.into()),
+            },
+        );
+        let route = format!("telegram_account.{}", scope.alias);
+        let channels = &mut cfg.agents.get_mut(&scope.agent).unwrap().channels;
+        if !channels.iter().any(|channel| channel.as_str() == route) {
+            channels.push(route.into());
+        }
+        zeroclaw_channels::orchestrator::bind_verified_telegram_account_peer(
+            &mut cfg,
+            &scope.alias,
+            scope.owner_id,
+        )
+        .unwrap();
+        cfg
+    }
+
+    #[tokio::test]
+    async fn one_use_prompt_and_cancel_are_exact_operator_and_setup_bound() {
+        let (_dir, cfg) = fixture();
+        let (draft, tx) = draft(&cfg);
+        let cancel = draft.cancel.clone();
+        let controller = WebAccountController::default();
+        {
+            let mut state = controller.0.lock().await;
+            state.native_claimed = true;
+            state.phase = "connecting";
+            state.draft = Some(draft);
+        }
+        let (prompt, receiver) =
+            super::super::authenticated_bootstrap::test_login_prompt(LoginPromptKind::Code);
+        tx.send(prompt).await.unwrap();
+        let own = controller
+            .status(
+                &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
+                "shared-operator",
+            )
+            .await;
+        assert_eq!(own.prompt, Some("code"));
+        let id = own.prompt_id.unwrap();
+        let other = controller
+            .status(
+                &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
+                "other-operator",
+            )
+            .await;
+        assert!(other.prompt_id.is_none() && other.candidate.is_none());
+        assert!(
+            controller
+                .answer(
+                    &cfg,
+                    "other-operator",
+                    "setup-fixture",
+                    &id,
+                    Zeroizing::new("test".into())
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            controller
+                .answer(
+                    &cfg,
+                    "shared-operator",
+                    "wrong",
+                    &id,
+                    Zeroizing::new("test".into())
+                )
+                .await
+                .is_err()
+        );
+        controller
+            .answer(
+                &cfg,
+                "shared-operator",
+                "setup-fixture",
+                &id,
+                Zeroizing::new("test".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(receiver.try_recv().unwrap().as_str(), "test");
+        assert!(
+            controller
+                .answer(
+                    &cfg,
+                    "shared-operator",
+                    "setup-fixture",
+                    &id,
+                    Zeroizing::new("test".into())
+                )
+                .await
+                .is_err()
+        );
+        assert!(controller.cancel("shared-operator", "wrong").await.is_err());
+        controller
+            .cancel("shared-operator", "setup-fixture")
+            .await
+            .unwrap();
+        assert!(cancel.is_cancelled());
+        assert_eq!(
+            controller
+                .status(
+                    &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
+                    "shared-operator"
+                )
+                .await
+                .phase,
+            "restart_required"
+        );
+        assert!(
+            controller
+                .cancel("shared-operator", "setup-fixture")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn published_scope_changes_cancel_pending_qr_without_status_poll() {
+        for reassign in [false, true] {
+            let (_dir, cfg) = fixture();
+            let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+            let (mut draft, _tx) = draft(&cfg);
+            let cancel = draft.cancel.clone();
+            let (_qr_tx, qr) = watch::channel(Some(vec!["010".to_string()]));
+            draft.qr = Some(qr);
+            draft.config_revision = Some(live.published_revision());
+            let controller = WebAccountController::default();
+            {
+                let mut state = controller.0.lock().await;
+                state.native_claimed = true;
+                state.phase = "connecting";
+                state.draft = Some(draft);
+            }
+            let watch = controller.clone().watch_draft(
+                live.handle(),
+                "setup-fixture".into(),
+                cancel.clone(),
+                live.published_revision(),
+            );
+            let watcher = ::zeroclaw_spawn::spawn!(watch);
+            let own = controller.status(&live.handle(), "shared-operator").await;
+            assert!(own.qr_matrix.is_some());
+            let mut changed = cfg;
+            if reassign {
+                changed.agents.get_mut("agent").unwrap().channels.clear();
+                changed.agents.insert(
+                    "other".into(),
+                    AliasedAgentConfig {
+                        channels: vec!["telegram_account.private".into()],
+                        ..Default::default()
+                    },
+                );
+            } else {
+                changed.agents.get_mut("agent").unwrap().enabled = false;
+            }
+            live.publish(live.next_revision().unwrap(), changed)
+                .unwrap();
+            // No status/answer/confirm call drives cancellation.
+            tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
+                .await
+                .unwrap();
+            watcher.await.unwrap();
+            let status = controller.status(&live.handle(), "shared-operator").await;
+            assert_eq!(status.phase, "restart_required");
+            assert!(
+                status.qr_matrix.is_none() && status.prompt.is_none() && status.candidate.is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn generation_close_retires_unconfirmed_draft_but_preserves_confirmed_handoff() {
+        for confirmed in [false, true] {
+            let (_dir, cfg) = fixture();
+            let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+            let (mut draft, _tx) = draft(&cfg);
+            let cancel = draft.cancel.clone();
+            let scope = draft.record.as_ref().unwrap().scope.clone();
+            draft.config_revision = Some(live.published_revision());
+            if confirmed {
+                draft.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
+                    scope.enrollment(),
+                ));
+            }
+            let controller = WebAccountController::default();
+            {
+                let mut state = controller.0.lock().await;
+                state.native_claimed = true;
+                state.phase = if confirmed {
+                    "confirm_owner"
+                } else {
+                    "connecting"
+                };
+                state.draft = Some(draft);
+            }
+            let watch = controller.clone().watch_draft(
+                live.handle(),
+                "setup-fixture".into(),
+                cancel.clone(),
+                live.published_revision(),
+            );
+            let watcher = ::zeroclaw_spawn::spawn!(watch);
+            let committed = if confirmed {
+                controller
+                    .confirm(&cfg, "shared-operator", "setup-fixture", false, |_| Ok(()))
+                    .await
+                    .unwrap();
+                let config = committed_config(&cfg, &scope);
+                live.publish(live.next_revision().unwrap(), config.clone())
+                    .unwrap();
+                Some(config)
+            } else {
+                None
+            };
+            drop(live);
+            tokio::time::timeout(Duration::from_secs(2), watcher)
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(committed) = committed {
+                assert!(!cancel.is_cancelled());
+                assert!(controller.has_claim_candidate(&committed).await);
+            } else {
+                assert!(cancel.is_cancelled());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_credentials_cannot_resume_under_changed_operator_or_provider() {
+        let (_dir, cfg) = fixture();
+        let plan = plan(&cfg, "private", "agent").unwrap();
+        private_dir(&plan.state, true).unwrap();
+        let vault = Vault::open(config_dir(&cfg).unwrap(), &plan.state, "private").unwrap();
+        let mut pending = PendingCredentials {
+            alias: "private".into(),
+            agent: "agent".into(),
+            operator: "other-operator".into(),
+            voice_provider: None,
+            api_id: 1,
+            generation: 1,
+            library_digest: plan.digest,
+            api_hash: "0123456789abcdef0123456789abcdef".into(),
+            database_key: vec![7; 32],
+        };
+        vault.write_pending(&pending).unwrap();
+        let form = || BeginEnrollment {
+            alias: "private".into(),
+            agent: "agent".into(),
+            operator: "shared-operator".into(),
+            owner_identity: "fixture_owner".into(),
+            api_id: 1,
+            api_hash: Zeroizing::new(String::new()),
+            trusted_library_digest: plan.preview.native_digest.clone(),
+            login_method: LoginMethod::Qr,
+        };
+        let controller = WebAccountController::default();
+        assert!(
+            controller
+                .begin(
+                    &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
+                    form()
+                )
+                .await
+                .is_err()
+        );
+        assert!(!controller.0.lock().await.native_claimed);
+        pending.operator = "shared-operator".into();
+        pending.voice_provider = Some(SpeechToSpeechProviderRef::new("gpt_live.other"));
+        vault.write_pending(&pending).unwrap();
+        assert!(
+            controller
+                .begin(
+                    &zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(),
+                    form()
+                )
+                .await
+                .is_err()
+        );
+        assert!(!controller.0.lock().await.native_claimed);
+        // Never call begin with the correct pending scope: that would reach
+        // the native loading boundary, which this offline fixture cannot prove.
+    }
+
+    #[tokio::test]
+    async fn managed_saved_repair_rebinds_only_selected_voice_provider_after_confirmation() {
+        use zeroclaw_config::providers::GptLiveSpeechProviderConfig;
+        for old_selection in [None, Some(SpeechToSpeechProviderRef::new("gpt_live.old"))] {
+            let (_dir, mut initial) = fixture();
+            for alias in ["old", "new"] {
+                initial.providers.speech_to_speech.gpt_live.insert(
+                    alias.into(),
+                    GptLiveSpeechProviderConfig {
+                        auth_profile: Some(format!("openai-codex:{alias}")),
+                        model: Some(GptLiveSpeechProviderConfig::SUBSCRIPTION_MODEL.into()),
+                        voice: Some("sol".into()),
+                    },
+                );
+            }
+            initial
+                .channels
+                .telegram_account
+                .get_mut("private")
+                .unwrap()
+                .voice_provider = old_selection.clone();
+            let (mut previous, _tx) = draft(&initial);
+            let mut old = previous.record.take().unwrap();
+            let vault = Vault::open(
+                config_dir(&initial).unwrap(),
+                &old.scope.state_directory,
+                &old.scope.alias,
+            )
+            .unwrap();
+            vault.remember(&mut old).unwrap();
+            if let Some(provider) = old_selection.clone() {
+                vault
+                    .remember_voice(
+                        &mut old,
+                        VoiceGrant {
+                            provider: Some(provider),
+                            profile: "openai-codex:old".into(),
+                            config_digest: [1; 32],
+                            account_binding: Some([2; 32]),
+                            nonce: String::new(),
+                        },
+                    )
+                    .unwrap();
+            }
+            let mut current = committed_config(&initial, &old.scope);
+            let selected = SpeechToSpeechProviderRef::new("gpt_live.new");
+            current
+                .channels
+                .telegram_account
+                .get_mut("private")
+                .unwrap()
+                .voice_provider = Some(selected.clone());
+            // Repair may inspect the same saved identity, but activation cannot
+            // reuse the old provider's protected scope or consent.
+            assert!(old.scope.validate_config(&current).is_err());
+            let setup = plan(&current, "private", "agent").unwrap();
+            let mut reassign = current.clone();
+            reassign.agents.get_mut("agent").unwrap().channels.clear();
+            reassign.agents.insert(
+                "other".into(),
+                AliasedAgentConfig {
+                    channels: vec!["telegram_account.private".into()],
+                    ..Default::default()
+                },
+            );
+            assert!(plan(&reassign, "private", "other").is_err());
+            assert!(vault.remembered(&vault.read().unwrap()));
+            let mut form = BeginEnrollment {
+                alias: "private".into(),
+                agent: "agent".into(),
+                operator: "other-operator".into(),
+                owner_identity: "fixture_owner".into(),
+                api_id: old.scope.api_id,
+                api_hash: Zeroizing::new(String::new()),
+                trusted_library_digest: setup.preview.native_digest.clone(),
+                login_method: LoginMethod::Qr,
+            };
+            // Rebinding a provider is not permission to transfer the owner or operator.
+            assert!(saved_repair_record(&setup, &form, old.scope.enrollment()).is_err());
+            assert!(vault.remembered(&vault.read().unwrap()));
+            form.operator = "shared-operator".into();
+            let mut wrong = old.scope.enrollment();
+            wrong.owner_id += 1;
+            assert!(saved_repair_record(&setup, &form, wrong).is_err());
+            assert!(vault.remembered(&vault.read().unwrap()));
+            let saved = saved_repair_record(&setup, &form, old.scope.enrollment()).unwrap();
+            assert_eq!(saved.scope, old.scope);
+            let retired = vault.read().unwrap();
+            assert_eq!(retired.scope, old.scope);
+            assert!(!vault.remembered(&retired));
+            assert!(vault.remembered_voice(&retired).is_none());
+
+            // The actual discovery path creates an ungranted record from the
+            // verified enrollment and the exact selected setup plan.
+            let (mut discovered, _tx) = draft(&current);
+            let new_scope = discovered.record.as_ref().unwrap().scope.clone();
+            discovered.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
+                new_scope.enrollment(),
+            ));
+            let controller = WebAccountController::default();
+            {
+                let mut state = controller.0.lock().await;
+                state.phase = "confirm_owner";
+                state.native_claimed = true;
+                // An unrelated key is not permitted through this dedicated repair.
+                discovered.record.as_mut().unwrap().database_key[0] ^= 1;
+                state.draft = Some(discovered);
+            }
+            assert!(
+                controller
+                    .confirm(&current, "shared-operator", "setup-fixture", true, |_| Ok(
+                        ()
+                    ))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(vault.read().unwrap().scope, old.scope);
+            {
+                let mut state = controller.0.lock().await;
+                state
+                    .draft
+                    .as_mut()
+                    .unwrap()
+                    .record
+                    .as_mut()
+                    .unwrap()
+                    .database_key[0] ^= 1;
+            }
+            let allow_chat = old_selection.is_none();
+            let confirmed = controller
+                .confirm(
+                    &current,
+                    "shared-operator",
+                    "setup-fixture",
+                    allow_chat,
+                    |_| Ok(()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(confirmed.voice_provider, Some(selected));
+            let mut only_provider = old.scope.clone();
+            only_provider.voice_provider = confirmed.voice_provider.clone();
+            assert_eq!(confirmed, only_provider);
+            let persisted = vault.read().unwrap();
+            assert_eq!(persisted.scope, confirmed);
+            assert_eq!(persisted.api_hash, old.api_hash);
+            assert_eq!(persisted.database_key, old.database_key);
+            assert_eq!(vault.remembered(&persisted), allow_chat);
+            assert!(persisted.voice_grant.is_none());
+            assert!(vault.remembered_voice(&persisted).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_account_rebinding_requires_chat_consent_after_verification() {
+        let (_dir, cfg) = fixture();
+        let (mut initial, _tx) = draft(&cfg);
+        let record = initial.record.as_mut().unwrap();
+        let scope = record.scope.clone();
+        let vault = Vault::open(
+            config_dir(&cfg).unwrap(),
+            &scope.state_directory,
+            &scope.alias,
+        )
+        .unwrap();
+        vault.remember(record).unwrap();
+        let mut revoked = committed_config(&cfg, &scope);
+        revoked.peer_groups.clear();
+        let (mut repair, _tx) = draft(&revoked);
+        repair.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
+            scope.enrollment(),
+        ));
+        let controller = WebAccountController::default();
+        {
+            let mut state = controller.0.lock().await;
+            state.native_claimed = true;
+            state.phase = "confirm_owner";
+            state.draft = Some(repair);
+        }
+        let live = zeroclaw_config::live::LiveConfig::new(revoked.clone());
+        assert!(
+            controller
+                .status(&live.handle(), "shared-operator")
+                .await
+                .chat_consent_after_binding
+        );
+        assert!(
+            controller
+                .confirm(&revoked, "shared-operator", "setup-fixture", true, |_| Ok(
+                    ()
+                ))
+                .await
+                .is_err()
+        );
+        controller
+            .confirm(&revoked, "shared-operator", "setup-fixture", false, |_| {
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(!vault.remembered(&vault.read().unwrap()));
+        let restored = committed_config(&revoked, &scope);
+        let _managed = controller
+            .claim(&restored, CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            controller
+                .set_chat(&restored, "shared-operator", true)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_has_no_replay_and_claim_uses_exact_persisted_scope() {
+        let (_dir, cfg) = fixture();
+        let (mut draft, _tx) = draft(&cfg);
+        let scope = draft.record.as_ref().unwrap().scope.clone();
+        draft.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
+            scope.enrollment(),
+        ));
+        let controller = WebAccountController::default();
+        {
+            let mut state = controller.0.lock().await;
+            state.native_claimed = true;
+            state.phase = "confirm_owner";
+            state.draft = Some(draft);
+        }
+        assert!(
+            controller
+                .confirm(&cfg, "other-operator", "setup-fixture", true, |_| Ok(()))
+                .await
+                .is_err()
+        );
+        assert!(
+            controller
+                .confirm(&cfg, "shared-operator", "wrong", true, |_| Ok(()))
+                .await
+                .is_err()
+        );
+        assert!(
+            controller
+                .confirm(&cfg, "shared-operator", "setup-fixture", true, |_| {
+                    anyhow::bail!("fixture config authorization denied")
+                })
+                .await
+                .is_err()
+        );
+        let vault = Vault::open(
+            config_dir(&cfg).unwrap(),
+            &scope.state_directory,
+            &scope.alias,
+        )
+        .unwrap();
+        assert!(!vault.record_exists().unwrap());
+        assert_eq!(
+            controller
+                .confirm(&cfg, "shared-operator", "setup-fixture", true, |_| Ok(()))
+                .await
+                .unwrap(),
+            scope
+        );
+        let vault = Vault::open(
+            config_dir(&cfg).unwrap(),
+            &scope.state_directory,
+            &scope.alias,
+        )
+        .unwrap();
+        assert!(vault.remembered(&vault.read().unwrap()));
+        assert!(
+            controller
+                .confirm(&cfg, "shared-operator", "setup-fixture", true, |_| Ok(()))
+                .await
+                .is_err()
+        );
+        assert!(
+            controller
+                .cancel("shared-operator", "setup-fixture")
+                .await
+                .is_err()
+        );
+        controller
+            .confirmation_failed("shared-operator", "wrong")
+            .await;
+        assert!(vault.remembered(&vault.read().unwrap()));
+        controller
+            .confirmation_failed("shared-operator", "setup-fixture")
+            .await;
+        assert!(!vault.remembered(&vault.read().unwrap()));
+        assert_eq!(
+            controller
+                .confirm(&cfg, "shared-operator", "setup-fixture", true, |_| Ok(()))
+                .await
+                .unwrap(),
+            scope
+        );
+        let committed = committed_config(&cfg, &scope);
+        let mut wrong = committed.clone();
+        wrong
+            .peer_groups
+            .get_mut("telegram_account_private")
+            .unwrap()
+            .external_peers = vec!["43".into()];
+        assert!(
+            controller
+                .claim(&wrong, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert!(!controller.has_claim_candidate(&wrong).await);
+        assert!(!vault.remembered(&vault.read().unwrap()));
+        assert!(controller.has_claim_candidate(&committed).await);
+        let managed = controller
+            .claim(&committed, CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!controller.has_claim_candidate(&committed).await);
+        assert!(
+            controller
+                .claim(&committed, CancellationToken::new())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            controller
+                .status(
+                    &zeroclaw_config::live::LiveConfig::new(committed.clone()).handle(),
+                    "other-operator"
+                )
+                .await
+                .candidate
+                .is_none()
+        );
+        drop(managed);
+    }
+
+    #[tokio::test]
+    async fn restore_checks_fresh_vault_and_revoke_on_chat_scope_change_without_voice() {
+        let (_dir, cfg) = fixture();
+        let (mut draft, _tx) = draft(&cfg);
+        let mut record = draft.record.take().unwrap();
+        record.scope.account_generation = 9_007_199_254_740_993;
+        let scope = record.scope.clone();
+        let vault = Vault::open(
+            config_dir(&cfg).unwrap(),
+            &scope.state_directory,
+            &scope.alias,
+        )
+        .unwrap();
+        vault.remember(&mut record).unwrap();
+        let cfg = committed_config(&cfg, &scope);
+        let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+        let host = NativeAccountHost::open(
+            scope.alias.clone(),
+            scope.agent.clone(),
+            scope.enrollment(),
+            scope.state_directory.join("receipts.sqlite"),
+        )
+        .await
+        .unwrap();
+        let channel = host.test_channel();
+        channel
+            .bind_owner_route(scope.agent.clone(), "history".into())
+            .await
+            .unwrap();
+        let ticket = channel.begin_authorization().await.unwrap();
+        let epoch = channel
+            .verify_native_identity(
+                ticket,
+                zeroclaw_channels::telegram_account::VerifiedIdentity {
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    ordinary_private: true,
+                },
+            )
+            .await
+            .unwrap();
+        let controller = WebAccountController::default();
+        {
+            let mut state = controller.0.lock().await;
+            state.phase = "verifying";
+            state.active = Some(Active {
+                scope: scope.clone(),
+                config_dir: config_dir(&cfg).unwrap().to_owned(),
+                control: host.control(),
+                chat_allowed: false,
+                operator_revision: None,
+                login_id: "fixture".into(),
+                prompts: None,
+                pending: None,
+                qr: None,
+            });
+        }
+        controller.restore_consent(&live.handle()).await.unwrap();
+        let status = controller.status(&live.handle(), "shared-operator").await;
+        assert!(status.chat_allowed);
+        assert_eq!(
+            serde_json::to_value(&status).unwrap()["candidate"]["account_generation"],
+            "9007199254740993",
+        );
+        assert!(channel.begin_native_call_observation(epoch).await.is_err());
+        vault.revoke_record(&scope).unwrap();
+        assert!(controller.operator_current(&live.handle()).await);
+        assert!(
+            !controller
+                .status(&live.handle(), "shared-operator")
+                .await
+                .chat_allowed
+        );
+        controller
+            .set_chat(&cfg, "shared-operator", true)
+            .await
+            .unwrap();
+        let mut changed = cfg.clone();
+        changed
+            .peer_groups
+            .get_mut("telegram_account_private")
+            .unwrap()
+            .ignore = vec!["42".into()];
+        live.publish(live.next_revision().unwrap(), changed)
+            .unwrap();
+        assert!(!controller.operator_current(&live.handle()).await);
+        assert!(!vault.remembered(&vault.read().unwrap()));
+        assert!(!host.control().identity_available().await);
+        drop(host);
+        channel.close().await.unwrap();
+    }
+}

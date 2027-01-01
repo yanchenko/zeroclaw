@@ -578,6 +578,8 @@ export interface ListResponseEntry {
   /** Rust type signature for tooltips, e.g. 'Option<String>' or 'Vec<String>'. */
   type_hint: string;
   value?: unknown;
+  /** Server-derived display-only default for an unset field. */
+  effective_default?: string;
   populated: boolean;
   is_secret: boolean;
   /** Variants for `kind === 'enum'` fields (drives <select> options). */

@@ -16,6 +16,13 @@ pub(super) struct UserMeta {
     is_support: bool,
     restriction_info: Option<IgnoredAny>,
     paid_message_star_count: Int53,
+    #[cfg(feature = "web-onboarding")]
+    usernames: Option<ActiveUsernames>,
+}
+#[cfg(feature = "web-onboarding")]
+#[derive(Deserialize)]
+struct ActiveUsernames {
+    active_usernames: Vec<String>,
 }
 #[derive(Deserialize)]
 struct Tag {
@@ -48,6 +55,23 @@ struct PermissionMeta {
     can_send_basic_messages: bool,
 }
 impl UserMeta {
+    #[cfg(feature = "web-onboarding")]
+    pub(super) fn regular_id(&self) -> Result<u64> {
+        let id = u64::try_from(self.id.get())?;
+        self.check(id)?;
+        Ok(id)
+    }
+
+    #[cfg(feature = "web-onboarding")]
+    pub(super) fn has_active_username(&self, username: &str) -> bool {
+        self.usernames.as_ref().is_some_and(|names| {
+            names
+                .active_usernames
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case(username))
+        })
+    }
+
     pub(super) fn check(&self, expected: u64) -> Result<()> {
         ensure!(
             self.kind == "user"
@@ -63,6 +87,28 @@ impl UserMeta {
     }
 }
 impl ChatMeta {
+    #[cfg(feature = "web-onboarding")]
+    pub(super) fn discover_private(
+        &self,
+        self_id: u64,
+        generation: u64,
+    ) -> Result<AccountEnrollment> {
+        let owner_id = u64::try_from(self.chat_type.user_id.get())?;
+        let owner_chat_id = u64::try_from(self.id.get())?;
+        ensure!(
+            generation != 0 && self_id != owner_id && owner_id == owner_chat_id,
+            "native enrollment must identify a distinct ordinary private peer"
+        );
+        let enrolled = AccountEnrollment {
+            account_generation: generation,
+            self_id,
+            owner_id,
+            owner_chat_id,
+        };
+        self.check(enrolled)?;
+        Ok(enrolled)
+    }
+
     pub(super) fn check(&self, enrolled: AccountEnrollment) -> Result<()> {
         ensure!(
             self.kind == "chat"
@@ -97,6 +143,28 @@ mod tests {
     fn chat() -> String {
         r#"{"@type":"chat","id":42,"type":{"@type":"chatTypePrivate","user_id":42},"has_protected_content":false,"message_auto_delete_time":0,"permissions":{"@type":"chatPermissions","can_send_basic_messages":true},"last_message":{"ignored":1e9999}}"#.into()
     }
+    #[cfg(feature = "web-onboarding")]
+    #[test]
+    fn discovery_requires_active_username_and_distinct_private_peer() {
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&user(42).replace("1e9999", "0")).unwrap();
+        raw["usernames"] = serde_json::json!({"active_usernames":["Exact_Owner"]});
+        let owner: UserMeta = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(owner.regular_id().unwrap(), 42);
+        assert!(owner.has_active_username("exact_owner"));
+        assert!(!owner.has_active_username("another"));
+        raw["usernames"] = serde_json::json!({"active_usernames":[]});
+        assert!(
+            !serde_json::from_value::<UserMeta>(raw)
+                .unwrap()
+                .has_active_username("exact_owner")
+        );
+        let chat: ChatMeta = serde_json::from_str(&chat()).unwrap();
+        assert!(chat.discover_private(11, 1).unwrap() == OWNER);
+        assert!(chat.discover_private(42, 1).is_err());
+        assert!(chat.discover_private(11, 0).is_err());
+    }
+
     #[test]
     fn native_identity_metadata_is_required_and_never_decodes_history() {
         let me = serde_json::from_str::<UserMeta>(&user(11)).unwrap();

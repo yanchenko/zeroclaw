@@ -33,6 +33,16 @@ fn wall() -> u64 {
         .unwrap()
         .as_secs()
 }
+async fn wait_for_next_native_date(cutoff: u64) {
+    // Native Telegram dates resolve to seconds; never manufacture a future message.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while wall() <= cutoff {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
 impl AccountFixture {
     async fn open(db: &std::path::Path) -> Self {
         let (channel, mut outbound) = TelegramAccountChannel::open(
@@ -111,11 +121,7 @@ impl AccountFixture {
             .grant_native_chat_consent(ticket)
             .await
             .unwrap();
-        let cutoff = wall();
-        // The native date has seconds resolution. Never manufacture a future message.
-        while wall() <= cutoff {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        wait_for_next_native_date(wall()).await;
     }
     async fn candidate(&self, key: u64, body: &str) -> anyhow::Result<ChannelMessage> {
         let now = wall();
@@ -168,9 +174,8 @@ async fn context_with_provider(
     hooks: Option<Arc<zeroclaw_runtime::hooks::HookRunner>>,
     provider: Arc<dyn ModelProvider>,
 ) -> Arc<ChannelRuntimeContext> {
-    let channel: Arc<dyn Channel> = f.channel.clone();
-    let mut ctx = test_runtime_ctx_with_observer(
-        channel.clone(),
+    let ctx = test_runtime_ctx_with_observer(
+        f.channel.clone(),
         provider,
         zeroclaw_config::schema::Config::default(),
         zeroclaw_config::schema::AliasedAgentConfig::default(),
@@ -178,6 +183,14 @@ async fn context_with_provider(
         hooks,
         observer,
     );
+    bind_context(&f, ctx).await
+}
+
+async fn bind_context(
+    f: &AccountFixture,
+    mut ctx: Arc<ChannelRuntimeContext>,
+) -> Arc<ChannelRuntimeContext> {
+    let channel: Arc<dyn Channel> = f.channel.clone();
     // Actual exact composite registration in the dispatcher fixture. The
     // private route guard rejects misses/fallbacks; no production factory yet.
     let key = format!("{KIND}.{ALIAS}");
@@ -224,6 +237,52 @@ async fn dispatch(ctx: Arc<ChannelRuntimeContext>, msgs: Vec<ChannelMessage>) {
     }
     drop(tx);
     run_message_dispatch_loop(rx, router, 1).await;
+}
+
+#[tokio::test]
+async fn telegram_account_dispatch_enforces_live_instance_tool_exclusions() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let mut config = zeroclaw_config::schema::Config::default();
+    config.channels.telegram_account.insert(
+        ALIAS.into(),
+        zeroclaw_config::schema::TelegramAccountConfig {
+            excluded_tools: vec!["shell".into()],
+            ..Default::default()
+        },
+    );
+    config.channels.telegram_account.insert(
+        "other".into(),
+        zeroclaw_config::schema::TelegramAccountConfig {
+            excluded_tools: vec!["browser".into()],
+            ..Default::default()
+        },
+    );
+    // Same live config and restriction functions used by the actual dispatcher;
+    // the receipt's channel identity comes from the real native actor listener.
+    let mut ctx = test_runtime_ctx_with_observer_and_tools(
+        f.channel.clone(),
+        Arc::new(DummyModelProvider),
+        config,
+        zeroclaw_config::schema::AliasedAgentConfig::default(),
+        "test-provider",
+        None,
+        Arc::new(NoopObserver),
+        vec![
+            Box::new(NamedMockTool("shell")),
+            Box::new(NamedMockTool("browser")),
+        ],
+    );
+    Arc::get_mut(&mut ctx).unwrap().autonomy_level = AutonomyLevel::Full;
+    let ctx = bind_context(&f, ctx).await;
+    let message = f.candidate(7, "synthetic private question").await.unwrap();
+    assert_eq!(message.channel, KIND);
+    assert_eq!(message.channel_alias.as_deref(), Some(ALIAS));
+    let restriction = channel_tool_restriction(&ctx, &message);
+    let excluded = channel_turn_excluded_tools(&ctx, &message, &restriction);
+    assert!(excluded.iter().any(|name| name == "shell"));
+    assert!(!excluded.iter().any(|name| name == "browser"));
+    assert!(excluded.iter().any(|name| name == "execute_pipeline"));
 }
 
 #[tokio::test]
@@ -663,7 +722,9 @@ async fn registered_native_voice_route_admits_one_exact_actor_lease_and_dispatch
         }
     }
 
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut f = AccountFixture::open(&dir.path().join("owner.sqlite")).await;
     let voice = f
         .registration
@@ -871,13 +932,16 @@ async fn registered_native_voice_route_admits_one_exact_actor_lease_and_dispatch
         .unwrap()
         .unwrap();
     f.channel.revoke_native_voice_consent().await.unwrap();
+    let voice_revoked_at = wall();
     assert!(second.cancellation().is_cancelled());
     assert!(!voice.broker().admit_inbound(&stale).await.unwrap());
     endpoint2.close();
     call2.await.unwrap().unwrap();
     assert!(replies2.try_recv().is_err());
-    // Voice revocation and its receipt do not affect the ordinary private
-    // text route; its existing independent chat grant continues to work.
+    // Voice revocation retires the shared receive authority, advancing the
+    // native date floor. Chat remains granted, without requesting a new grant.
+    // A new message must actually arrive after that floor.
+    wait_for_next_native_date(voice_revoked_at).await;
     let ordinary = f
         .candidate(101, "ordinary text remains available")
         .await
@@ -887,4 +951,378 @@ async fn registered_native_voice_route_admits_one_exact_actor_lease_and_dispatch
 
     drop(pending);
     listener.await.unwrap().unwrap();
+}
+
+#[cfg(feature = "channel-speech-to-speech")]
+#[tokio::test]
+async fn native_child_stop_keeps_ordinary_supervised_listener_delivering() {
+    use crate::speech_to_speech::media::PlaybackMode;
+
+    struct ContinuingChannel {
+        ready: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl zeroclaw_api::attribution::Attributable for ContinuingChannel {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Channel(
+                zeroclaw_api::attribution::ChannelKind::Webhook,
+            )
+        }
+        fn alias(&self) -> &str {
+            "continuing"
+        }
+    }
+    #[async_trait::async_trait]
+    impl Channel for ContinuingChannel {
+        fn name(&self) -> &str {
+            "webhook"
+        }
+        async fn send(&self, _: &SendMessage) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn listen(
+            &self,
+            tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            self.ready.notify_one();
+            self.release.notified().await;
+            tx.send(ChannelMessage::new(
+                "after-native-stop",
+                "ordinary",
+                "ordinary",
+                "still listening",
+                "webhook",
+                wall(),
+            ))
+            .await?;
+            tx.closed().await;
+            Ok(())
+        }
+    }
+
+    let dir = crate::telegram_account::private_test_dir();
+    let (channel, _outbound) = TelegramAccountChannel::open(
+        ALIAS.into(),
+        AccountEnrollment {
+            account_generation: 1,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+        },
+        dir.path().join("receipts.sqlite"),
+    )
+    .await
+    .unwrap();
+    let channel = Arc::new(channel);
+    let mut registration = NativeAccountRegistration::new(channel.clone(), "test-agent".into())
+        .await
+        .unwrap();
+    let voice_route = registration
+        .register_voice_route(PlaybackMode::Legacy)
+        .unwrap();
+    let mut configured = Vec::new();
+    registration.append(&mut configured).unwrap();
+    let ordinary = Arc::new(ContinuingChannel {
+        ready: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    configured.push(ConfiguredChannel {
+        display_name: "Ordinary fixture",
+        alias: Some("continuing".into()),
+        channel: ordinary.clone(),
+    });
+
+    let generation = CancellationToken::new();
+    let native = generation.child_token();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let mut listeners: Vec<_> = configured
+        .iter()
+        .map(|cc| {
+            let cancel =
+                supervised_listener_cancel(cc.channel.as_ref(), &generation, Some(&native));
+            prepare_supervised_channel(&cc.channel, &cancel);
+            spawn_supervised_listener(
+                cc.channel.clone(),
+                cc.alias.clone(),
+                tx.clone(),
+                1,
+                1,
+                cancel,
+            )
+        })
+        .collect();
+    drop(tx);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        ordinary.ready.notified().await;
+        while !voice_route.is_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let ordinary_listener = listeners.pop().unwrap();
+    native.cancel();
+    channel.seal_native_transport();
+    for listener in listeners {
+        tokio::time::timeout(std::time::Duration::from_secs(2), listener)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    channel.close().await.unwrap();
+    assert!(!voice_route.is_ready());
+    assert!(!generation.is_cancelled());
+    assert!(!ordinary_listener.is_finished());
+
+    ordinary.release.notify_one();
+    let message = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(message.id, "after-native-stop");
+    assert_eq!(message.channel, "webhook");
+    assert!(!ordinary_listener.is_finished());
+    generation.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(2), ordinary_listener)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+fn gated_native_turn_provider() -> Arc<GatedCallSequenceProvider> {
+    Arc::new(GatedCallSequenceProvider {
+        classifier_gate: false,
+        gate_first_history_call: true,
+        release: Arc::new(tokio::sync::Notify::new()),
+        first_gated_call_started: Arc::new(tokio::sync::Notify::new()),
+        calls: StdMutex::new(Vec::new()),
+        completed: StdMutex::new(Vec::new()),
+        classifier_calls: AtomicUsize::new(0),
+        history_calls: AtomicUsize::new(0),
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        peak_in_flight: Arc::new(AtomicUsize::new(0)),
+    })
+}
+
+/// Exercise the real dispatcher with one execution permit. The native
+/// provider stays blocked until cancellation, so an ordinary turn cannot
+/// complete unless the native worker actually releases that permit.
+async fn assert_native_stop_releases_active_turn(
+    f: &AccountFixture,
+    mut ctx: Arc<ChannelRuntimeContext>,
+    msg: ChannelMessage,
+    provider: Arc<GatedCallSequenceProvider>,
+    generation: CancellationToken,
+    native: CancellationToken,
+) {
+    let ordinary = Arc::new(RecordingChannel::default());
+    let mut channels = (*ctx.channels_by_name).clone();
+    channels.insert("test-channel".into(), ordinary.clone());
+    Arc::get_mut(&mut ctx).unwrap().channels_by_name = Arc::new(channels);
+    let owner = ctx.agent_alias.to_string();
+    let native_route = format!("{}.{ALIAS}", msg.channel);
+    let router = AgentRouter::multi(
+        HashMap::from([(owner.clone(), ctx)]),
+        HashMap::from([
+            (native_route, owner.clone()),
+            ("test-channel".into(), owner),
+        ]),
+        None,
+        None,
+        None,
+    );
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let dispatch_future = run_message_dispatch_loop_until_cancelled(
+        rx,
+        router,
+        1,
+        generation.clone(),
+        Some(native.clone()),
+    );
+    let dispatch = ::zeroclaw_spawn::spawn!(dispatch_future);
+    tx.send(msg).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while provider.in_flight.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the native turn must enter the gated model");
+    native.cancel();
+    f.channel.seal_native_transport();
+    tx.send(ChannelMessage::new(
+        "ordinary-after-native",
+        "ordinary",
+        "ordinary",
+        "ordinary question after the native stop",
+        "test-channel",
+        wall(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if ordinary
+                .sent_messages
+                .lock()
+                .await
+                .iter()
+                .any(|msg| msg.contains("response-2"))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("ordinary turn must run without releasing the blocked native model");
+    assert!(!generation.is_cancelled());
+    assert_eq!(provider.completed.lock().unwrap().len(), 1);
+    assert_eq!(provider.in_flight.load(Ordering::SeqCst), 0);
+    assert_eq!(f.sent_count(), 0);
+    assert!(
+        ordinary
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .any(|msg| msg.contains("response-2"))
+    );
+    generation.cancel();
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(2), dispatch)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn native_text_stop_cancels_active_turn_without_stopping_ordinary_turns() {
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("owner.sqlite")).await);
+    let provider = gated_native_turn_provider();
+    let ctx = context_with_provider(
+        f.clone(),
+        Arc::new(RecordingObserver::default()),
+        None,
+        provider.clone(),
+    )
+    .await;
+    let msg = f.candidate(7, "private native question").await.unwrap();
+    let generation = CancellationToken::new();
+    let native = generation.child_token();
+    assert_native_stop_releases_active_turn(&f, ctx, msg, provider, generation, native).await;
+    f.close().await.unwrap();
+}
+
+#[cfg(feature = "channel-speech-to-speech")]
+#[tokio::test]
+async fn native_voice_stop_cancels_active_consult_without_stopping_ordinary_turns() {
+    use crate::speech_to_speech::{
+        media::PlaybackMode,
+        owned_provider::{OwnedVoiceControl, OwnedVoiceEvent, OwnedVoiceSession},
+    };
+    struct VoiceReplyCapture(tokio::sync::mpsc::Sender<String>);
+    #[async_trait::async_trait]
+    impl OwnedVoiceControl for VoiceReplyCapture {
+        async fn send_pcm(&self, _: [i16; 320], _: std::time::Instant) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn send_reply(
+            &self,
+            _: &str,
+            reply: &str,
+            _: std::time::Instant,
+            _: Option<CancellationToken>,
+        ) -> anyhow::Result<()> {
+            self.0.send(reply.into()).await?;
+            Ok(())
+        }
+    }
+
+    let dir = crate::telegram_account::private_test_dir();
+    let mut f = AccountFixture::open(&dir.path().join("owner.sqlite")).await;
+    let voice = f
+        .registration
+        .register_voice_route(PlaybackMode::Tracked)
+        .unwrap();
+    let f = Arc::new(f);
+    let provider = gated_native_turn_provider();
+    let ctx = context_with_provider(
+        f.clone(),
+        Arc::new(RecordingObserver::default()),
+        None,
+        provider.clone(),
+    )
+    .await;
+    let generation = CancellationToken::new();
+    let native = generation.child_token();
+    let (tx, mut pending) = tokio::sync::mpsc::channel(4);
+    let listener = spawn_supervised_listener(
+        voice.broker().clone(),
+        Some(ALIAS.into()),
+        tx,
+        1,
+        1,
+        native.clone(),
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !voice.is_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let lease = accepted_voice_call(&f, 7, -9).await;
+    let route = voice.clone();
+    let (lease, _endpoint, media) = std::thread::spawn(move || {
+        let (endpoint, media) = route.admit_media_now(&lease).unwrap();
+        (lease, endpoint, media)
+    })
+    .join()
+    .unwrap();
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel(4);
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(4);
+    let broker = voice.broker().clone();
+    let call = ::zeroclaw_spawn::spawn!(async move {
+        broker
+            .run_registered_owned_provider(media, move |epoch| async move {
+                Ok(OwnedVoiceSession::new(
+                    event_rx,
+                    Arc::new(VoiceReplyCapture(reply_tx)),
+                    epoch,
+                ))
+            })
+            .await
+    });
+    event_tx.send(OwnedVoiceEvent::Ready).await.unwrap();
+    event_tx
+        .send(OwnedVoiceEvent::Consult {
+            id: "native-cancelled-consult".into(),
+            prompt: "check the agenda".into(),
+        })
+        .await
+        .unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(2), pending.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg.channel, "telegram_account_voice");
+    assert_native_stop_releases_active_turn(&f, ctx, msg, provider, generation, native).await;
+    assert!(reply_rx.try_recv().is_err());
+    f.close().await.unwrap();
+    lease.cancellation().cancel();
+    drop(event_tx);
+    drop(pending);
+    let _ = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), listener)
+        .await
+        .unwrap()
+        .unwrap();
 }

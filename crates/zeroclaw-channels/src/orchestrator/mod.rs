@@ -1213,6 +1213,9 @@ struct ConversationLaneRegistry {
     semaphore: Arc<tokio::sync::Semaphore>,
     agent_lifecycle: zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator,
     cancel: CancellationToken,
+    // The native account registration supplies a child of this generation.
+    // Only its exact admitted private text/voice receipts use that child.
+    native_cancel: Option<CancellationToken>,
     tasks: Arc<IngressTaskTracker>,
 }
 
@@ -1290,6 +1293,7 @@ impl ConversationLaneRegistry {
         semaphore: Arc<tokio::sync::Semaphore>,
         agent_lifecycle: zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator,
         cancel: CancellationToken,
+        native_cancel: Option<CancellationToken>,
     ) -> Arc<Self> {
         Arc::new(Self {
             lanes: std::sync::Mutex::new(HashMap::new()),
@@ -1297,8 +1301,25 @@ impl ConversationLaneRegistry {
             semaphore,
             agent_lifecycle,
             cancel,
+            native_cancel,
             tasks: IngressTaskTracker::new(),
         })
+    }
+
+    fn native_turn_cancel(&self, turn: &PendingTurn) -> Option<&CancellationToken> {
+        let receipt = turn.ingress_receipt.as_ref()?;
+        let kind = receipt.channel.name();
+        if matches!(kind, TELEGRAM_ACCOUNT_KIND | TELEGRAM_ACCOUNT_VOICE_KIND)
+            && receipt.message.channel == kind
+        {
+            self.native_cancel.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn turn_cancel(&self, turn: &PendingTurn) -> &CancellationToken {
+        self.native_turn_cancel(turn).unwrap_or(&self.cancel)
     }
 
     /// Append a turn to its conversation lane, starting the lane if idle.
@@ -1325,6 +1346,7 @@ impl ConversationLaneRegistry {
         // the same lane — the completion could then only be marked by a queue
         // position that never drains: a permanently wedged lane.
         if self.cancel.is_cancelled()
+            || self.turn_cancel(&turn).is_cancelled()
             || turn
                 .registration
                 .as_ref()
@@ -1402,10 +1424,12 @@ impl ConversationLaneRegistry {
     /// Process one post-hook turn. The caller awaits this task, so turns of
     /// one final conversation lane still run strictly one at a time.
     async fn process_turn(self: Arc<Self>, mut turn: Box<PendingTurn>) {
+        let turn_cancel = self.turn_cancel(&turn).clone();
         // `/stop` or a superseding message may have cancelled this turn
         // while it waited in the queue; drop it before it waits for a
         // predecessor or takes an execution permit.
         if self.cancel.is_cancelled()
+            || turn_cancel.is_cancelled()
             || turn
                 .registration
                 .as_ref()
@@ -1440,7 +1464,11 @@ impl ConversationLaneRegistry {
         // The execution permit is taken here and nowhere earlier: waiting
         // in a conversation-local queue must never consume the global
         // in-flight budget.
-        let permit = match Arc::clone(&self.semaphore).acquire_owned().await {
+        let permit = match tokio::select! {
+            biased;
+            () = turn_cancel.cancelled() => return,
+            permit = Arc::clone(&self.semaphore).acquire_owned() => permit,
+        } {
             Ok(permit) => permit,
             // The runtime is shutting down and no further turn can start.
             // The registration is released so nothing ever waits on a
@@ -1461,7 +1489,7 @@ impl ConversationLaneRegistry {
             }
             return;
         };
-        run_conversation_turn(*turn, permit, self.cancel.clone(), Arc::new(turn_lease)).await;
+        run_conversation_turn(*turn, permit, turn_cancel, Arc::new(turn_lease)).await;
     }
 
     fn reserve_turn(
@@ -1605,10 +1633,14 @@ async fn route_inbound_slot(
         },
     };
 
-    if turn
-        .registration
+    let scoped_native_cancel = lanes.native_turn_cancel(&turn).cloned();
+    if scoped_native_cancel
         .as_ref()
-        .is_some_and(|registration| registration.cancellation.is_cancelled())
+        .is_some_and(CancellationToken::is_cancelled)
+        || turn
+            .registration
+            .as_ref()
+            .is_some_and(|registration| registration.cancellation.is_cancelled())
     {
         if !lanes.cancel.is_cancelled()
             && let Some(receipt) = &turn.ingress_receipt
@@ -1654,7 +1686,18 @@ async fn route_inbound_slot(
             receipt.control_returned("authority_revoked").await;
             return;
         }
-        run_inbound_message_hook(&ctx, turn.msg).await
+        // A native transport can be revoked while a modifying hook is
+        // already awaiting work. Do not let that private hook outlive its
+        // receipt authority; ordinary hooks retain their existing lifecycle.
+        if let Some(cancel) = scoped_native_cancel.as_ref() {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                hooked = run_inbound_message_hook(&ctx, turn.msg) => hooked,
+            }
+        } else {
+            run_inbound_message_hook(&ctx, turn.msg).await
+        }
     };
     let Some(hooked) = hooked else {
         if let Some(receipt) = &turn.ingress_receipt {
@@ -8997,6 +9040,20 @@ fn spawn_supervised_listener(
     )
 }
 
+/// Only the exact registered native account listeners share the native
+/// lifecycle. Failure or closure must not cancel the daemon generation.
+fn supervised_listener_cancel(
+    channel: &dyn Channel,
+    generation: &CancellationToken,
+    native: Option<&CancellationToken>,
+) -> CancellationToken {
+    if is_private_account_namespace(channel.name()) {
+        native.unwrap_or(generation).clone()
+    } else {
+        generation.clone()
+    }
+}
+
 fn prepare_supervised_channel(ch: &Arc<dyn Channel>, cancel: &CancellationToken) {
     ch.set_cancel_token(cancel.clone());
 }
@@ -12094,9 +12151,25 @@ async fn process_channel_message_body(
                 let precheck_future =
                     zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
                         .scope(cost_tracking_context.clone(), precheck_future);
-                match tokio::time::timeout(Duration::from_secs(precheck.timeout_secs), precheck_future)
-                    .await
-                {
+                let timed_precheck =
+                    tokio::time::timeout(Duration::from_secs(precheck.timeout_secs), precheck_future);
+                let precheck_result = if is_private_account_namespace(&msg.channel) {
+                    // A private native turn can lose its transport while the
+                    // reply-intent model is still awaiting an answer.
+                    tokio::select! {
+                        biased;
+                        () = cancellation_token.cancelled() => {
+                            return AssistantChannelOutcome::NoReply {
+                                kind: NoReplyKind::Informational,
+                                reason: None,
+                            };
+                        }
+                        result = timed_precheck => result,
+                    }
+                } else {
+                    timed_precheck.await
+                };
+                match precheck_result {
                     Ok(Ok((outcome, usage))) => {
                         ::zeroclaw_log::record!(
                             INFO,
@@ -14833,6 +14906,7 @@ async fn run_message_dispatch_loop(
         router,
         max_in_flight_messages,
         CancellationToken::new(),
+        None,
     )
     .await;
 }
@@ -14842,6 +14916,7 @@ async fn run_message_dispatch_loop_until_cancelled(
     router: AgentRouter,
     max_in_flight_messages: usize,
     cancel: CancellationToken,
+    native_cancel: Option<CancellationToken>,
 ) {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(max_in_flight_messages));
     let pending_budget = Arc::new(tokio::sync::Semaphore::new(GLOBAL_PENDING_TURN_LIMIT));
@@ -14861,6 +14936,7 @@ async fn run_message_dispatch_loop_until_cancelled(
         Arc::clone(&semaphore),
         router.agent_lifecycle.clone(),
         cancel.clone(),
+        native_cancel,
     );
     // Open debounce buckets, keyed by debounce key: the channel that feeds the
     // lane position reserved by the bucket's first message.
@@ -15462,7 +15538,8 @@ async fn run_message_dispatch_loop_until_cancelled(
     }
 }
 
-fn normalize_telegram_identity(value: &str) -> String {
+#[must_use]
+pub fn normalize_telegram_identity(value: &str) -> String {
     value.trim().trim_start_matches('@').to_string()
 }
 
@@ -15594,6 +15671,35 @@ pub fn bind_channel_identity_into(
         &normalized,
         |entry, identity| normalize(entry) == normalize(identity),
     )
+}
+
+/// Persist a peer proved by the native enrollment flow. This is not an
+/// operator-bind entry point: only the protected confirmation may supply it.
+pub fn bind_verified_telegram_account_peer(
+    config: &mut Config,
+    alias: &str,
+    owner_id: u64,
+) -> Result<Option<String>> {
+    anyhow::ensure!(
+        (1..=(1u64 << 53) - 1).contains(&owner_id)
+            && config
+                .telegram_account_bound_peer(alias)?
+                .is_none_or(|existing| existing == owner_id),
+        "Telegram account binding conflicts with the verified peer"
+    );
+    let identity = owner_id.to_string();
+    let changed = crate::identity_persist::merge_external_peer(
+        config,
+        "telegram_account",
+        alias,
+        &identity,
+        |entry, target| normalize_telegram_identity(entry) == normalize_telegram_identity(target),
+    )?;
+    anyhow::ensure!(
+        config.telegram_account_bound_peer(alias)? == Some(owner_id),
+        "Telegram account binding is not authorized"
+    );
+    Ok(changed)
 }
 
 /// Telegram-specific thin wrapper over [`bind_channel_identity_into`], kept
@@ -20463,15 +20569,43 @@ pub async fn start_channels_with_native_account(
     cancel: CancellationToken,
 ) -> Result<()> {
     let authority = zeroclaw_runtime::LiveConfigAuthority::new_owned(config)?;
-    Box::pin(start_channels_with_registration(
+    start_channels_with_authority_and_native_account(
         authority,
         None,
+        cancel.clone(),
+        None,
+        None,
+        None,
+        None,
+        registration,
         cancel,
-        None,
-        None,
-        None,
-        None,
-        Some(registration),
+    )
+    .await
+}
+
+/// Join the existing daemon generation's channel supervisor with its exact
+/// native account registration and shared live-config authority.
+#[cfg(feature = "channel-telegram-account")]
+pub async fn start_channels_with_authority_and_native_account(
+    authority: zeroclaw_runtime::LiveConfigAuthority,
+    canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
+    cancel: CancellationToken,
+    sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
+    sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
+    plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
+    sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
+    registration: NativeAccountRegistration,
+    native_cancel: CancellationToken,
+) -> Result<()> {
+    Box::pin(start_channels_with_registration(
+        authority,
+        canvas_store,
+        cancel,
+        sop_engine,
+        sop_audit,
+        plugin_webhooks,
+        sop_driver_sink,
+        Some((registration, native_cancel)),
     ))
     .await
 }
@@ -20484,7 +20618,7 @@ async fn start_channels_with_registration(
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
     plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
-    native_account: Option<NativeAccountRegistration>,
+    native_account: Option<(NativeAccountRegistration, CancellationToken)>,
 ) -> Result<()> {
     #[cfg(not(any(test, feature = "channel-telegram-account")))]
     let _ = native_account;
@@ -20524,7 +20658,7 @@ async fn start_channels_with_registration(
     }
 
     #[cfg(any(test, feature = "channel-telegram-account"))]
-    if let Some(registration) = native_account.as_ref() {
+    if let Some((registration, _)) = native_account.as_ref() {
         registration.validate(&config, &enabled_agents)?;
     }
     let observer: Arc<dyn Observer> =
@@ -21066,7 +21200,7 @@ async fn start_channels_with_registration(
                 });
             }
             #[cfg(any(test, feature = "channel-telegram-account"))]
-            if let Some(registration) = native_account.as_ref() {
+            if let Some((registration, _)) = native_account.as_ref() {
                 registration.append(&mut configured_channels)?;
             }
             let channels_by_name = Arc::new(configured_channel_map(&configured_channels));
@@ -21269,7 +21403,7 @@ async fn start_channels_with_registration(
     #[cfg(any(test, feature = "channel-telegram-account"))]
     let owner_by_channel_key = {
         let mut owners = owner_by_channel_key;
-        if let Some(registration) = native_account.as_ref() {
+        if let Some((registration, _)) = native_account.as_ref() {
             registration.bind(&agent_ctxs, &mut owners).await?;
         }
         owners
@@ -21408,8 +21542,11 @@ async fn start_channels_with_registration(
             )
         })
         .collect();
+    let native_cancel = native_account.as_ref().map(|(_, cancel)| cancel);
     for cc in &prepared_channels {
-        prepare_supervised_channel(&cc.channel, &cancel);
+        let listener_cancel =
+            supervised_listener_cancel(cc.channel.as_ref(), &cancel, native_cancel);
+        prepare_supervised_channel(&cc.channel, &listener_cancel);
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<zeroclaw_api::channel::ChannelMessage>(100);
     let listener_handles: Vec<_> = prepared_channels
@@ -21427,7 +21564,7 @@ async fn start_channels_with_registration(
                     .reliability
                     .channel_max_backoff_secs
                     .max(DEFAULT_CHANNEL_MAX_BACKOFF_SECS),
-                cancel.clone(),
+                supervised_listener_cancel(cc.channel.as_ref(), &cancel, native_cancel),
             )
         })
         .collect();
@@ -21443,7 +21580,14 @@ async fn start_channels_with_registration(
     // picker ack registrations are reclaimed.
     #[cfg(feature = "channel-telegram")]
     let _picker_ack_cleanup = ModelPickerAckCleanupGuard;
-    run_message_dispatch_loop_until_cancelled(rx, router, max_in_flight, cancel.clone()).await;
+    run_message_dispatch_loop_until_cancelled(
+        rx,
+        router,
+        max_in_flight,
+        cancel.clone(),
+        native_cancel.cloned(),
+    )
+    .await;
 
     for h in listener_handles {
         let _ = h.await;
@@ -33712,7 +33856,8 @@ api_key = "anthropic-key"
             }
             if lane_worker {
                 drop(lease);
-                let lanes = ConversationLaneRegistry::new(execution.clone(), lifecycle, generation);
+                let lanes =
+                    ConversationLaneRegistry::new(execution.clone(), lifecycle, generation, None);
                 lanes.process_turn(Box::new(turn)).await;
             } else {
                 run_conversation_turn(
@@ -46308,6 +46453,7 @@ api_key = "other-key"
                 router,
                 2,
                 dispatch_cancel,
+                None,
             ));
             tokio::time::timeout(Duration::from_secs(1), async {
                 while peak_in_flight.load(Ordering::SeqCst) < 2 {
@@ -52714,6 +52860,7 @@ api_key = "other-key"
             Arc::new(tokio::sync::Semaphore::new(4)),
             Default::default(),
             CancellationToken::new(),
+            None,
         );
         let budget = Arc::new(tokio::sync::Semaphore::new(4));
         let pending_work = Arc::clone(&budget).try_acquire_owned().unwrap();
@@ -52793,6 +52940,7 @@ api_key = "other-key"
             Arc::clone(&execution),
             lifecycle.clone(),
             CancellationToken::new(),
+            None,
         );
         let budget = Arc::new(tokio::sync::Semaphore::new(1));
         let msg = shared_topic_message("alice", "stale", "must not run");
@@ -57632,6 +57780,7 @@ api_key = "other-key"
             Arc::new(tokio::sync::Semaphore::new(1)),
             zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator::default(),
             CancellationToken::new(),
+            None,
         );
         let worker = zeroclaw_spawn::spawn!(Arc::clone(&lanes).process_turn(turn));
 
@@ -64509,6 +64658,7 @@ This is an example JSON object for profile settings."#;
             AgentRouter::single(ctx),
             1,
             dispatch_cancel,
+            None,
         ));
 
         // Keep the sender alive exactly as a listener/router does. Generation

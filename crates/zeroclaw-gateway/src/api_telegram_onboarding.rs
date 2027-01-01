@@ -1,0 +1,883 @@
+//! Local-only, authenticated web enrollment. The gateway owns config
+//! publication, not native sessions or agent transport authority.
+use crate::{
+    AppState, ConfigWriteGuard,
+    principal_gate::{
+        ConfigRouteAuth, ConfigWriteSet, RequestPrincipal, authorize_config_write,
+        request_principal_id, require_config_operator,
+    },
+};
+use axum::{
+    Extension, Json, Router,
+    extract::{ConnectInfo, DefaultBodyLimit, State},
+    http::{HeaderMap, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::{Deserialize, Deserializer};
+use std::net::{IpAddr, SocketAddr};
+use zeroclaw_config::schema::{Config, TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT, TelegramAccountConfig};
+use zeroclaw_telegram_account_native::{
+    AccountOwnerRequired, BeginEnrollment, LoginMethod, MissingNativeLibrary, WebAccountController,
+};
+use zeroize::Zeroizing;
+
+type HttpResult<T> = Result<T, StatusCode>;
+
+fn secret<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Zeroizing<String>, D::Error> {
+    String::deserialize(deserializer).map(Zeroizing::new)
+}
+
+fn direct_local_origin(
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    method: &Method,
+    https: bool,
+) -> bool {
+    if !peer.ip().is_loopback()
+        || headers.contains_key("forwarded")
+        || headers.contains_key("x-real-ip")
+        || headers
+            .keys()
+            .any(|name| name.as_str().starts_with("x-forwarded-"))
+    {
+        return false;
+    }
+    if headers.get_all(header::HOST).iter().count() != 1
+        || headers.get_all(header::ORIGIN).iter().count() > 1
+        || headers.get_all("sec-fetch-site").iter().count() > 1
+    {
+        return false;
+    }
+    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
+        return false;
+    };
+    let Ok(authority) = host.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let host_name = authority.host().trim_matches(['[', ']']);
+    if !host_name.eq_ignore_ascii_case("localhost")
+        && !host_name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    {
+        return false;
+    }
+    let strict = *method != Method::GET;
+    let expected = crate::dashboard_session::origin_of(https, host);
+    match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        Some(origin) if origin.eq_ignore_ascii_case(&expected) => {}
+        None if !strict && !headers.contains_key(header::ORIGIN) => {}
+        _ => return false,
+    }
+    match headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        None if !headers.contains_key("sec-fetch-site") => true,
+        Some("same-origin") => true,
+        Some("none") if !strict => true,
+        _ => false,
+    }
+}
+
+async fn operator(
+    state: &AppState,
+    principal: &RequestPrincipal,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    method: &Method,
+) -> HttpResult<(String, ConfigWriteGuard)> {
+    let https = state.config.read().gateway.tls.is_some();
+    if !state.pairing.require_pairing() || !direct_local_origin(peer, headers, method, https) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let guard = state
+        .begin_config_commit()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    require_config_operator(principal, &guard).map_err(|_| StatusCode::FORBIDDEN)?;
+    let id = request_principal_id(principal)
+        .ok_or(StatusCode::FORBIDDEN)?
+        .to_owned();
+    Ok((id, guard))
+}
+
+fn no_store(response: impl IntoResponse) -> Response {
+    let mut response = response.into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+async fn no_store_response(response: Response) -> Response {
+    no_store(response)
+}
+fn unavailable(_: anyhow::Error) -> StatusCode {
+    StatusCode::CONFLICT
+}
+
+async fn status(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+) -> HttpResult<Response> {
+    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::GET).await?;
+    Ok(no_store(Json(controller.status(&state.config, &id).await)))
+}
+fn owner_required() -> Response {
+    no_store((
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "code": "telegram_account_owner_required",
+            "message": "Telegram account agent binding required"
+        })),
+    ))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preview {
+    alias: String,
+    // Legacy clients may echo the expected route; this is not a selection.
+    #[serde(default)]
+    agent: Option<String>,
+}
+async fn preview(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<Preview>,
+) -> HttpResult<Response> {
+    let (_id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    match controller.preview(&guard.current_config(), &form.alias, form.agent.as_deref()) {
+        Ok(result) => Ok(no_store(Json(result))),
+        Err(error) if error.is::<AccountOwnerRequired>() => Ok(owner_required()),
+        Err(error) if error.is::<MissingNativeLibrary>() => Ok(no_store((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "telegram_native_library_missing",
+                "message": "TDLib library missing"
+            })),
+        ))),
+        Err(error) => Err(unavailable(error)),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Begin {
+    alias: String,
+    agent: String,
+    owner_identity: String,
+    api_id: i32,
+    #[serde(deserialize_with = "secret")]
+    api_hash: Zeroizing<String>,
+    trusted_library_digest: String,
+    #[serde(default)]
+    login_method: LoginMethod,
+}
+async fn begin(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    form: Result<Json<Begin>, axum::extract::rejection::JsonRejection>,
+) -> HttpResult<Response> {
+    let Json(form) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
+    // Zeroize every write-only form secret even when authorization fails.
+    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    let result = controller
+        .begin(
+            &state.config,
+            BeginEnrollment {
+                alias: form.alias,
+                agent: form.agent,
+                operator: id,
+                owner_identity: form.owner_identity,
+                api_id: form.api_id,
+                api_hash: form.api_hash,
+                trusted_library_digest: form.trusted_library_digest,
+                login_method: form.login_method,
+            },
+        )
+        .await;
+    match result {
+        Ok(()) => {}
+        Err(error) if error.is::<AccountOwnerRequired>() => return Ok(owner_required()),
+        Err(error) => return Err(unavailable(error)),
+    }
+    Ok(no_store(StatusCode::NO_CONTENT))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+    setup_id: String,
+    prompt_id: String,
+    #[serde(deserialize_with = "secret")]
+    value: Zeroizing<String>,
+}
+async fn answer(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    form: Result<Json<Answer>, axum::extract::rejection::JsonRejection>,
+) -> HttpResult<Response> {
+    let Json(form) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller
+        .answer(
+            &guard.current_config(),
+            &id,
+            &form.setup_id,
+            &form.prompt_id,
+            form.value,
+        )
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(StatusCode::NO_CONTENT))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirmation {
+    setup_id: String,
+    allow_chat: bool,
+}
+/// Project the validated non-secret enrollment scope. Preserve operator
+/// tool restrictions from the exact existing profile; consent and credentials
+/// never enter config.
+fn confirmed_profile(
+    scope: &zeroclaw_telegram_account_native::EnrollmentScope,
+    existing: Option<&TelegramAccountConfig>,
+) -> TelegramAccountConfig {
+    TelegramAccountConfig {
+        enabled: true,
+        account_generation: scope.account_generation,
+        self_id: scope.self_id,
+        api_id: scope.api_id,
+        native_library: scope.native_library.to_string_lossy().into_owned(),
+        state_directory: scope.state_directory.to_string_lossy().into_owned(),
+        voice_provider: scope.voice_provider.clone(),
+        excluded_tools: existing.map_or_else(Vec::new, |profile| profile.excluded_tools.clone()),
+        web_vault: Some(TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT.into()),
+    }
+}
+
+/// Prepare one publication of the verified enrollment and its existing
+/// instance-scoped peer policy. The caller authorizes all dirty paths before
+/// allowing the native controller to write any durable consent.
+fn confirmed_config(
+    before: &Config,
+    scope: &zeroclaw_telegram_account_native::EnrollmentScope,
+) -> anyhow::Result<(Config, ConfigWriteSet)> {
+    let mut config = before.clone();
+    let profile_path = format!("channels.telegram_account.{}", scope.alias);
+    anyhow::ensure!(
+        before.telegram_account_owner(&scope.alias)? == scope.agent,
+        "Telegram account agent binding changed"
+    );
+    let profile = confirmed_profile(scope, before.channels.telegram_account.get(&scope.alias));
+    config
+        .channels
+        .telegram_account
+        .insert(scope.alias.clone(), profile);
+    config.mark_dirty(&profile_path);
+    let group = zeroclaw_channels::orchestrator::bind_verified_telegram_account_peer(
+        &mut config,
+        &scope.alias,
+        scope.owner_id,
+    )?;
+    let mut writes = ConfigWriteSet::by_effect(before, &config, [profile_path.as_str()]);
+    if let Some(group) = group {
+        let (path, verb) =
+            crate::api_config::channel_bind_write(&group, !before.peer_groups.contains_key(&group));
+        config.mark_dirty(&path);
+        // Authorize the whole group only if the shared writer created it.
+        // Existing groups need only the same external_peers update as Bind.
+        writes = ConfigWriteSet::by_effect(before, &config, [profile_path.as_str(), path.as_str()]);
+        if let Some(verb) = verb {
+            writes = writes.with(path, verb);
+        }
+    }
+    config.validate()?;
+    Ok((config, writes))
+}
+
+async fn confirm(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<Confirmation>,
+) -> Response {
+    let (id, guard) = match operator(&state, &principal, peer, &headers, &Method::POST).await {
+        Ok(value) => value,
+        Err(status) => return no_store(status),
+    };
+    let before = guard.current_config();
+    // Do not overwrite a peer policy externally changed after the setup
+    // snapshot. The regular bind path also refreshes persisted policy under
+    // the shared writer; here an already-verified candidate is bound to its
+    // reviewed setup snapshot, so require a fresh setup after policy drift.
+    match zeroclaw_config::schema::persisted_peer_groups(&before.config_path).await {
+        Ok(Some(persisted)) => {
+            if !matches!((serde_json::to_value(&persisted), serde_json::to_value(&before.peer_groups)), (Ok(left), Ok(right)) if left == right)
+            {
+                return no_store(StatusCode::CONFLICT);
+            }
+        }
+        Ok(None) => {}
+        Err(_) => return no_store(StatusCode::CONFLICT),
+    }
+    let mut prepared = None;
+    let mut denial = None;
+    match controller
+        .confirm(&before, &id, &form.setup_id, form.allow_chat, |scope| {
+            let (config, writes) = confirmed_config(&before, scope)?;
+            let authorization = match authorize_config_write(&principal, writes, &guard) {
+                Ok(authorization) => authorization,
+                Err(denied) => {
+                    denial = Some(denied.into_response());
+                    anyhow::bail!("Telegram account configuration write denied");
+                }
+            };
+            prepared = Some((config, authorization));
+            Ok(())
+        })
+        .await
+    {
+        Ok(_) => {}
+        Err(_) => return no_store(denial.unwrap_or_else(|| StatusCode::CONFLICT.into_response())),
+    };
+    let Some((config, authorization)) = prepared else {
+        controller.confirmation_failed(&id, &form.setup_id).await;
+        return no_store(StatusCode::CONFLICT);
+    };
+    // Existing retained config publication drains the old channel generation
+    // and schedules reload. The process-lifetime controller retains the
+    // exact native candidate through that reload.
+    match crate::api_config::persist_and_swap_enrollment(&state, authorization, config, guard).await
+    {
+        Ok(_) => no_store(StatusCode::NO_CONTENT),
+        Err(response) => {
+            // An unchanged public profile cannot prove that this confirmation
+            // was published. Retire the staged grant/candidate on failure.
+            controller.confirmation_failed(&id, &form.setup_id).await;
+            no_store(response)
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cancel {
+    setup_id: String,
+}
+async fn cancel(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<Cancel>,
+) -> HttpResult<Response> {
+    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller
+        .cancel(&id, &form.setup_id)
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(StatusCode::NO_CONTENT))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Consent {
+    allow_chat: bool,
+}
+async fn consent(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<Consent>,
+) -> HttpResult<Response> {
+    let (id, guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    controller
+        .set_chat(&guard.current_config(), &id, form.allow_chat)
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(StatusCode::NO_CONTENT))
+}
+
+pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) -> Router<AppState> {
+    Router::new()
+        .route("/api/telegram-account/onboarding/status", get(status))
+        .route("/api/telegram-account/onboarding/preview", post(preview))
+        .route("/api/telegram-account/onboarding/begin", post(begin))
+        .route("/api/telegram-account/onboarding/answer", post(answer))
+        .route("/api/telegram-account/onboarding/confirm", post(confirm))
+        .route("/api/telegram-account/onboarding/cancel", post(cancel))
+        .route("/api/telegram-account/onboarding/consent", post(consent))
+        .layer(DefaultBodyLimit::max(16384))
+        .layer(Extension(controller))
+        .route_layer(axum::middleware::from_fn_with_state(
+            auth,
+            crate::principal_gate::config_route_auth,
+        ))
+        .route_layer(axum::middleware::from_fn(
+            crate::relay_ingress::no_enrollment_through_a_relay,
+        ))
+        .layer(axum::middleware::map_response(no_store_response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn confirmed_profile_projects_exact_non_secret_scope() {
+        let scope = zeroclaw_telegram_account_native::EnrollmentScope {
+            alias: "local".into(),
+            agent: "owner".into(),
+            operator: "fixture".into(),
+            account_generation: 2,
+            self_id: 11,
+            owner_id: 42,
+            owner_chat_id: 42,
+            api_id: 1,
+            native_library: "/trusted/tdlib.so".into(),
+            native_digest: [0; 32],
+            state_directory: "/private/account".into(),
+            voice_provider: None,
+        };
+        let existing = TelegramAccountConfig {
+            excluded_tools: vec!["shell".into(), "http_request".into()],
+            ..Default::default()
+        };
+        let profile = confirmed_profile(&scope, Some(&existing));
+        assert_eq!(profile.excluded_tools, existing.excluded_tools);
+        assert!(confirmed_profile(&scope, None).excluded_tools.is_empty());
+        assert!(profile.enabled);
+        assert_eq!(profile.account_generation, scope.account_generation);
+        assert_eq!(profile.voice_provider, scope.voice_provider);
+        assert_eq!(
+            profile.web_vault.as_deref(),
+            Some(zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT)
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let mut before = Config {
+            config_path: tmp.path().join("config.toml"),
+            data_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        before
+            .risk_profiles
+            .insert("default".into(), Default::default());
+        before
+            .providers
+            .models
+            .anthropic
+            .insert("default".into(), Default::default());
+        before.agents.insert(
+            "owner".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                model_provider: "anthropic.default".into(),
+                risk_profile: "default".into(),
+                ..Default::default()
+            },
+        );
+        before
+            .channels
+            .telegram_account
+            .insert("local".into(), existing);
+        assert!(confirmed_config(&before, &scope).is_err());
+        assert!(
+            crate::api_sections::build_agent_options(&before)
+                .channels
+                .contains(&"telegram_account.local".into())
+        );
+        before.force_save().await.unwrap();
+        let route_state = crate::api::tests::test_state(before.clone());
+        let response = crate::api_config::handle_patch(
+            State(route_state.clone()),
+            None,
+            HeaderMap::new(),
+            Json(serde_json::json!([{
+                "op": "replace",
+                "path": "/agents/owner/channels",
+                "value": ["telegram_account.local"]
+            }])),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        before = route_state.config.read().clone();
+        let (bound, _) = confirmed_config(&before, &scope).unwrap();
+        assert_eq!(
+            bound.agents["owner"].channels,
+            before.agents["owner"].channels
+        );
+        assert_eq!(
+            bound.telegram_account_bound_peer("local").unwrap(),
+            Some(42)
+        );
+        assert!(
+            bound.agents["owner"]
+                .channels
+                .iter()
+                .any(|route| route.as_str() == "telegram_account.local")
+        );
+        assert_eq!(
+            bound.channels.telegram_account["local"].excluded_tools,
+            vec!["shell", "http_request"]
+        );
+        let mut wrong = bound.clone();
+        wrong
+            .peer_groups
+            .get_mut("telegram_account_local")
+            .unwrap()
+            .external_peers = vec!["43".into()];
+        assert!(confirmed_config(&wrong, &scope).is_err());
+        let mut denied = bound.clone();
+        denied
+            .peer_groups
+            .get_mut("telegram_account_local")
+            .unwrap()
+            .ignore = vec!["42".into()];
+        assert!(confirmed_config(&denied, &scope).is_err());
+        let mut wildcard = before.clone();
+        wildcard.peer_groups.insert(
+            "global".into(),
+            zeroclaw_config::multi_agent::PeerGroupConfig {
+                channel: "telegram_account".into(),
+                external_peers: vec!["*".into()],
+                ..Default::default()
+            },
+        );
+        assert!(confirmed_config(&wildcard, &scope).is_err());
+
+        // Repair an already enrolled account. Its public config is unchanged,
+        // but the protected candidate still needs to be claimed by a new generation.
+        let mut bound = bound;
+        bound.force_save().await.unwrap();
+        bound.clear_dirty();
+        let (repaired, writes) = confirmed_config(&bound, &scope).unwrap();
+        assert_eq!(
+            serde_json::to_value(&bound).unwrap(),
+            serde_json::to_value(&repaired).unwrap()
+        );
+        let mut state = crate::api::tests::test_state(bound.clone());
+        let guard = state.begin_config_commit().await.unwrap();
+        let authorization = authorize_config_write(&None, writes, &guard).unwrap();
+        assert!(
+            crate::api_config::persist_and_swap_enrollment(&state, authorization, repaired, guard)
+                .await
+                .is_err()
+        );
+        let (repaired, writes) = confirmed_config(&bound, &scope).unwrap();
+        let clears = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = clears.clone();
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(false);
+        state.reload_tx = Some(
+            zeroclaw_runtime::daemon::GatewayReloadControls::with_channel_generation(
+                shutdown_tx,
+                reload_tx,
+                std::sync::Arc::new(move || {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }),
+            ),
+        );
+        let guard = state.begin_config_commit().await.unwrap();
+        let authorization = authorize_config_write(&None, writes, &guard).unwrap();
+        let _guard =
+            crate::api_config::persist_and_swap_enrollment(&state, authorization, repaired, guard)
+                .await
+                .unwrap();
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 1);
+        tokio::time::timeout(std::time::Duration::from_secs(1), reload_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(*reload_rx.borrow());
+    }
+
+    #[test]
+    fn telegram_onboarding_rejects_relay_remote_and_cross_origin_posts() {
+        let peer: SocketAddr = "127.0.0.1:7777".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "localhost:42617".parse().unwrap());
+        headers.insert(header::ORIGIN, "http://localhost:42617".parse().unwrap());
+        assert!(direct_local_origin(peer, &headers, &Method::POST, false));
+        headers.insert(header::ORIGIN, "http://localhost:9999".parse().unwrap());
+        assert!(!direct_local_origin(peer, &headers, &Method::POST, false));
+        headers.insert(header::ORIGIN, "http://localhost:42617".parse().unwrap());
+        headers.insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
+        assert!(!direct_local_origin(peer, &headers, &Method::POST, false));
+        headers.remove("x-forwarded-for");
+        assert!(!direct_local_origin(
+            "192.0.2.7:7777".parse().unwrap(),
+            &headers,
+            &Method::POST,
+            false
+        ));
+        headers.remove(header::ORIGIN);
+        assert!(!direct_local_origin(peer, &headers, &Method::POST, false));
+    }
+    #[tokio::test]
+    async fn actual_onboarding_router_requires_paired_local_operator_and_own_origin() {
+        use crate::principal_gate::GatewayInboundAuth;
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+        use tower::ServiceExt;
+        use zeroclaw_config::{pairing::PairingGuard, schema::Config};
+
+        fn router_for(paired: bool, root: &std::path::Path) -> Router {
+            let mut config = Config::default();
+            config.config_path = root.join("config.toml");
+            config.data_dir = root.to_path_buf();
+            config.agents.insert(
+                "agent".into(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    channels: vec!["telegram_account.private".into()],
+                    ..Default::default()
+                },
+            );
+            config.channels.telegram_account.insert(
+                "private".into(),
+                TelegramAccountConfig {
+                    native_library: root
+                        .join("missing-tdlib-fixture")
+                        .to_string_lossy()
+                        .into_owned(),
+                    state_directory: root.join("enrollment").to_string_lossy().into_owned(),
+                    ..Default::default()
+                },
+            );
+            config.gateway.require_pairing = paired;
+            config.gateway.paired_tokens = vec!["zc_fixture".into()];
+            let state = AppState {
+                pairing: Arc::new(PairingGuard::from_gateway_config(&config.gateway)),
+                ..crate::api::tests::test_state(config.clone())
+            };
+            let inbound = Arc::new(
+                GatewayInboundAuth::from_config(&config, Arc::clone(&state.pairing)).unwrap(),
+            );
+            router(
+                WebAccountController::default(),
+                ConfigRouteAuth::new(&inbound, &state.config),
+            )
+            .with_state(state)
+        }
+        async fn send(
+            router: &Router,
+            peer: &str,
+            method: &str,
+            suffix: &str,
+            bearer: bool,
+            origin: Option<&str>,
+        ) -> Response {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(format!("/api/telegram-account/onboarding/{suffix}"))
+                .header(header::HOST, "localhost:42617");
+            if bearer {
+                builder = builder.header(header::AUTHORIZATION, "Bearer zc_fixture");
+            }
+            if let Some(origin) = origin {
+                builder = builder.header(header::ORIGIN, origin);
+            }
+            let body = if method == "POST" {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                if suffix == "preview" {
+                    Body::from(r#"{"alias":"private"}"#)
+                } else if suffix == "confirm" {
+                    Body::from(
+                        r#"{"setup_id":"invalid-fixture","allow_chat":true,"voice_profile":"stale"}"#,
+                    )
+                } else {
+                    Body::from(r#"{"setup_id":"invalid-fixture"}"#)
+                }
+            } else {
+                Body::empty()
+            };
+            let mut request = builder.body(body).unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+            router.clone().oneshot(request).await.unwrap()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let paired = router_for(true, &root);
+        let response = send(&paired, "127.0.0.1:1234", "GET", "status", true, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["phase"],
+            "idle"
+        );
+        assert_eq!(
+            send(&paired, "127.0.0.1:1234", "GET", "status", false, None)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(
+                &router_for(false, &root),
+                "127.0.0.1:1234",
+                "GET",
+                "status",
+                true,
+                None
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(&paired, "192.0.2.7:1234", "GET", "status", true, None)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                &paired,
+                "127.0.0.1:1234",
+                "POST",
+                "cancel",
+                true,
+                Some("http://localhost:9999")
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                &paired,
+                "127.0.0.1:1234",
+                "POST",
+                "cancel",
+                true,
+                Some("http://localhost:42617")
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT
+        );
+        let response = send(&paired, "127.0.0.1:1234", "GET", "status", false, None).await;
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let response = send(
+            &paired,
+            "127.0.0.1:1234",
+            "POST",
+            "preview",
+            true,
+            Some("http://localhost:42617"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"code":"telegram_native_library_missing","message":"TDLib library missing"})
+        );
+        std::fs::write(root.join("missing-tdlib-fixture"), b"fixture library bytes").unwrap();
+        let response = send(
+            &paired,
+            "127.0.0.1:1234",
+            "POST",
+            "preview",
+            true,
+            Some("http://localhost:42617"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
+        // A local reverse proxy is not direct enrollment transport.
+        let mut request = Request::builder()
+            .uri("/api/telegram-account/onboarding/status")
+            .header(header::HOST, "localhost:42617")
+            .header(header::AUTHORIZATION, "Bearer zc_fixture")
+            .header("x-forwarded-for", "127.0.0.1")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+        let response = paired.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
+        // Actual body extractor enforces the route limit, including secrets.
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/api/telegram-account/onboarding/cancel")
+            .header(header::HOST, "localhost:42617")
+            .header(header::ORIGIN, "http://localhost:42617")
+            .header(header::AUTHORIZATION, "Bearer zc_fixture")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                "{{\"setup_id\":\"{}\"}}",
+                "a".repeat(16384)
+            )))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+        let response = paired.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
+        // A previous prototype's voice request is not an authorization to enroll.
+        let response = send(
+            &paired,
+            "127.0.0.1:1234",
+            "POST",
+            "confirm",
+            true,
+            Some("http://localhost:42617"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
+        let response = send(
+            &paired,
+            "127.0.0.1:1234",
+            "POST",
+            "voice-enable",
+            true,
+            Some("http://localhost:42617"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+}

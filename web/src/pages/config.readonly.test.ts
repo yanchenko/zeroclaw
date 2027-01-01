@@ -43,8 +43,9 @@ function section(key: string, shape: "typed_family_map" | "one_tier_alias_map") 
 }
 
 const MAP_KEYS: Record<string, string[]> = {
-  channels: ["telegram"],
+  channels: ["telegram", "telegram_account"],
   "channels.telegram": ["main"],
+  "channels.telegram_account": ["personal"],
   agents: ["default"],
 };
 
@@ -54,6 +55,9 @@ interface Sent {
   body: string | null;
 }
 let sent: Sent[] = [];
+let nativeLibrary = "/trusted/libtdjson.dylib";
+let accountEnrolled = true;
+let installedDefault: string | undefined;
 
 function respond(path: string, method: string): Response {
   const json = (status: number, body: unknown) =>
@@ -70,7 +74,10 @@ function respond(path: string, method: string): Response {
       return json(200, {
         section: "channels",
         help: "",
-        items: [{ key: "telegram", label: "Telegram", badge: "configured" }],
+        items: [
+          { key: "telegram", label: "Telegram", badge: "configured" },
+          { key: "telegram_account", label: "Telegram Account", badge: "configured" },
+        ],
       });
     case "/api/config/sections/agents":
       return json(200, {
@@ -82,8 +89,30 @@ function respond(path: string, method: string): Response {
       const mapPath = url.searchParams.get("path") ?? "";
       return json(200, { path: mapPath, keys: MAP_KEYS[mapPath] ?? [] });
     }
-    case "/api/config/list":
+    case "/api/config/list": {
+      const prefix = url.searchParams.get("prefix");
+      if (prefix === "channels.telegram_account.personal") {
+        return json(200, {
+          entries: [
+            ...Object.entries({
+              account_generation: accountEnrolled ? "1820981033123" : "0",
+              api_id: accountEnrolled ? "98765" : "0", self_id: accountEnrolled ? "11" : "0",
+            }).map(([name, value]) => ({
+              path: `${prefix}.${name}`, category: "channels", kind: "integer",
+              type_hint: name === "api_id" ? "i32" : "u64", value, populated: true, is_secret: false, tab: "Connection",
+            })),
+            ...Object.entries({
+              native_library: nativeLibrary, state_directory: accountEnrolled ? "/private/telegram" : "", web_vault: accountEnrolled ? "local" : "<unset>",
+            }).map(([name, value]) => ({
+              path: `${prefix}.${name}`, category: "channels", kind: "string",
+              type_hint: name === "web_vault" ? "Option<String>" : "String", value, populated: Boolean(value), is_secret: false, tab: "Connection",
+              ...(name === "native_library" && installedDefault ? { effective_default: installedDefault } : {}),
+            })),
+          ],
+        });
+      }
       return json(200, { entries: [] });
+    }
     case "/api/config/drift":
       return json(200, { drifted: [] });
     default:
@@ -100,6 +129,7 @@ globalThis.fetch = async (input, init) => {
 
 const auth = await import("../lib/auth.ts");
 const { default: Config } = await import("./Config.tsx");
+const { ConfigDraftProvider } = await import("../lib/draftStore.tsx");
 const { MemoryRouter, Route, Routes, useLocation } = await import("react-router-dom");
 
 let here = "";
@@ -126,11 +156,15 @@ async function mountAt(path: string): Promise<ReactTestInstance> {
         { initialEntries: [path] },
         createElement(Where),
         createElement(
-          Routes,
+          ConfigDraftProvider,
           null,
-          createElement(Route, { path: "/config/:section", element: createElement(Config) }),
-          createElement(Route, { path: "/config/:section/:type", element: createElement(Config) }),
-          createElement(Route, { path: "/config/:section/:type/:alias", element: createElement(Config) }),
+          createElement(
+            Routes,
+            null,
+            createElement(Route, { path: "/config/:section", element: createElement(Config) }),
+            createElement(Route, { path: "/config/:section/:type", element: createElement(Config) }),
+            createElement(Route, { path: "/config/:section/:type/:alias", element: createElement(Config) }),
+          ),
         ),
       ),
     );
@@ -177,10 +211,13 @@ async function addAlias(root: ReactTestInstance, alias: string): Promise<void> {
   await settle();
 }
 
-const writes = () => sent.filter((request) => request.method !== "GET");
+const writes = () => sent.filter((request) => request.method !== "GET" && request.method !== "OPTIONS");
 
 beforeEach(() => {
   sent = [];
+  nativeLibrary = "/trusted/libtdjson.dylib";
+  accountEnrolled = true;
+  installedDefault = undefined;
   here = "";
   auth.setOidcSession({
     kind: "oidc",
@@ -215,6 +252,50 @@ test("a read-only account opens an existing channel from the overview without a 
   assert.deepEqual(writes(), []);
   assert.equal(textOf(renderer!.root).includes(REFUSAL), false);
   assert.equal(here, "/config/channels/telegram/main");
+});
+
+test("Telegram Account Connection offers its configuration paths", async () => {
+  const prefix = "channels.telegram_account.personal";
+  const root = await mountAt("/config/channels/telegram_account/personal?tab=connection");
+  const panel = root.findByProps({ role: "tabpanel" });
+  const fields = panel.findAllByType("label").map((label) => label.props.htmlFor).filter((path) => typeof path === "string" && path.startsWith(`${prefix}.`));
+  assert.deepEqual(fields, [`${prefix}.native_library`]);
+  assert.equal(panel.findByProps({ id: `${prefix}.native_library` }).props.value, nativeLibrary);
+  assert.deepEqual(writes(), []);
+});
+
+test("a Telegram Account awaiting enrollment does not require an explicit library override", async () => {
+  nativeLibrary = "";
+  accountEnrolled = false;
+  const root = await mountAt("/config/channels/telegram_account/personal?tab=connection");
+  const panel = root.findByProps({ role: "tabpanel" });
+  assert.equal(panel.findByProps({ id: "channels.telegram_account.personal.native_library" }).props.value, "");
+  assert.equal(textOf(panel).includes("This field is required."), false);
+  assert.deepEqual(writes(), []);
+});
+
+test("a newly-created Telegram Account shows its installed default without saving it on comment only", async () => {
+  nativeLibrary = "";
+  accountEnrolled = false;
+  installedDefault = "/trusted/default/libtdjson.so";
+  const prefix = "channels.telegram_account.personal";
+  const root = await mountAt("/config/channels/telegram_account/personal?tab=connection");
+  const panel = root.findByProps({ role: "tabpanel" });
+  const field = panel.findByProps({ id: `${prefix}.native_library` });
+  assert.equal(field.props.value, "");
+  assert.equal(field.props.placeholder, installedDefault);
+  assert.equal(textOf(panel).includes("This field is required."), false);
+  assert.deepEqual(writes(), []);
+  await click(panel.findAllByType("button").find((button) => textOf(button) === "Add comment")!);
+  const comment = panel.findByProps({ placeholder: "Optional comment (why?)" });
+  await act(async () => {
+    comment.props.onChange({ target: { value: "Use server default" } });
+  });
+  await click(root.findAllByType("button").find((button) => textOf(button) === "Save")!);
+  const patch = writes().find((request) => request.method === "PATCH");
+  assert.ok(patch);
+  assert.equal(patch.body?.includes(installedDefault), false);
+  assert.ok(patch.body?.includes("Use server default"));
 });
 
 test("a read-only account opens an existing agent (one-tier alias) without a write", async () => {

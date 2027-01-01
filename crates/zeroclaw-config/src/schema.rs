@@ -6577,6 +6577,24 @@ impl Config {
             .unwrap_or_else(|| std::path::PathBuf::from("."))
     }
 
+    /// Trusted server-local TDLib candidate. Enrollment verifies the canonical
+    /// path and digest before opening it.
+    #[must_use]
+    pub fn telegram_account_native_library_path(&self, alias: &str) -> std::path::PathBuf {
+        if let Some(profile) = self.channels.telegram_account.get(alias)
+            && !profile.native_library.is_empty()
+        {
+            return std::path::PathBuf::from(&profile.native_library);
+        }
+        self.install_root_dir()
+            .join("lib")
+            .join(if cfg!(target_os = "macos") {
+                "libtdjson.dylib"
+            } else {
+                "libtdjson.so"
+            })
+    }
+
     /// Resolve an aliased-agent config by alias. `None` when the alias
     /// isn't configured; callers should treat this as a config error
     /// rather than synthesizing a default.
@@ -19189,6 +19207,11 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub telegram: HashMap<String, TelegramConfig>,
+    /// Explicit enrollment of a Telegram user account for one private peer, separate from the Bot
+    /// API channel.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub telegram_account: HashMap<String, TelegramAccountConfig>,
     /// Discord bot channel instances (`[channels.discord.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -19468,6 +19491,13 @@ impl ChannelsConfig {
                 name: "Telegram",
                 desc: "connect your bot",
                 configured: !self.telegram.is_empty(),
+            },
+            ChannelInfo {
+                kind: "telegram_account",
+                config_key: "telegram_account",
+                name: "Telegram account",
+                desc: "enroll your Telegram user account",
+                configured: !self.telegram_account.is_empty(),
             },
             ChannelInfo {
                 kind: "speech_to_speech",
@@ -19781,6 +19811,7 @@ impl ChannelsConfig {
             .map_or(channel, |info| info.config_key);
         Some(match config_key {
             "telegram" => excluded!(telegram),
+            "telegram_account" => excluded!(telegram_account),
             "discord" => excluded!(discord),
             "slack" => excluded!(slack),
             "mattermost" => excluded!(mattermost),
@@ -19873,12 +19904,14 @@ impl ChannelsConfig {
     /// registry. Single source for name-addressed channel lookups so no surface
     /// has to hardcode a subset of the channel list. `deliverable` is `false`
     /// for input-only transports whose `Channel::send` is a no-op (mqtt and
-    /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
-    /// outbound surface such as `heartbeat.target` can refuse them at validation
+    /// amqp are fan-in listeners; voice_wake is input-only) and explicitly private,
+    /// receipt-bound native routes, so a name-addressed outbound surface such as
+    /// `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 38] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 39] {
         [
             ("telegram", !self.telegram.is_empty(), true),
+            ("telegram_account", !self.telegram_account.is_empty(), false),
             ("discord", !self.discord.is_empty(), true),
             ("slack", !self.slack.is_empty(), true),
             ("mattermost", !self.mattermost.is_empty(), true),
@@ -19980,6 +20013,7 @@ impl Default for ChannelsConfig {
         Self {
             cli: true,
             telegram: HashMap::new(),
+            telegram_account: HashMap::new(),
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
@@ -20371,6 +20405,183 @@ fn parse_trusted_group_scope(entry: &str) -> Result<TrustedGroupScope, TrustedGr
             }
             Ok(TrustedGroupScope::Topic { chat_id, thread_id })
         }
+    }
+}
+
+/// The only supported local ordinary-account onboarding vault backend.
+pub const TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT: &str = "encrypted_file";
+
+/// Non-secret identity and paths for an explicitly enrolled ordinary account.
+/// No consent, API hash, database encryption key or provider credential lives here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "channels.telegram_account"]
+pub struct TelegramAccountConfig {
+    /// Enable the verified Telegram account connection.
+    #[serde(default)]
+    #[tab(Behavior)]
+    pub enabled: bool,
+    /// Stable enrollment namespace for durable receipts.
+    #[serde(default)]
+    #[tab(Connection)]
+    pub account_generation: u64,
+    #[serde(default)]
+    #[tab(Connection)]
+    pub self_id: u64,
+    /// TDLib application ID, not its encrypted API hash.
+    #[serde(default)]
+    #[tab(Connection)]
+    pub api_id: i32,
+    /// Absolute TDLib library override. Leave empty before enrollment to use the installed library.
+    /// If it is missing, install TDLib in the server installation lib directory before enrollment.
+    #[serde(default)]
+    #[tab(Connection)]
+    pub native_library: String,
+    /// Private absolute state directory, not a credential.
+    #[serde(default)]
+    #[tab(Connection)]
+    pub state_directory: String,
+    /// Voice provider for this account. Enable calls separately in Integrations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tab(Behavior)]
+    pub voice_provider: Option<crate::providers::SpeechToSpeechProviderRef>,
+    /// Tools excluded from turns received through this channel instance. This policy can change
+    /// independently of enrollment grants.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub excluded_tools: Vec<String>,
+    /// Non-secret name of the local vault backend, required for web activation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[tab(Connection)]
+    pub web_vault: Option<String>,
+}
+
+impl TelegramAccountConfig {
+    /// Validate only declaration shape. The native host must verify the
+    /// protected enrollment, current owner binding and trusted library.
+    fn validate_shape(&self, config: &Config, alias: &str) -> Result<()> {
+        anyhow::ensure!(
+            !alias.is_empty()
+                && alias.len() <= 64
+                && alias
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "Telegram account alias invalid"
+        );
+        if !self.enabled {
+            return Ok(());
+        }
+        const MAX_INT53: u64 = (1 << 53) - 1;
+        anyhow::ensure!(
+            self.account_generation != 0
+                && (1..=MAX_INT53).contains(&self.self_id)
+                && self.api_id > 0
+                && Path::new(&self.native_library).is_absolute()
+                && Path::new(&self.state_directory).is_absolute(),
+            "Telegram account enrollment invalid"
+        );
+        anyhow::ensure!(
+            self.web_vault.as_deref() == Some(TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT),
+            "enabled Telegram account requires the local onboarding vault"
+        );
+        if let Some(selected) = &self.voice_provider {
+            anyhow::ensure!(
+                config.providers.speech_to_speech.find(selected).is_some(),
+                "Telegram account named voice provider unavailable"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Config {
+    /// Resolve exactly one configured private account for the supplied enabled
+    /// owner; this is configuration validation, never a consent grant.
+    pub fn telegram_account_web_profile(
+        &self,
+        alias: &str,
+        agent: &str,
+    ) -> Result<&TelegramAccountConfig> {
+        let profile = self
+            .channels
+            .telegram_account
+            .get(alias)
+            .ok_or_else(|| anyhow::Error::msg("Telegram managed profile absent"))?;
+        profile.validate_shape(self, alias)?;
+        anyhow::ensure!(profile.enabled, "Telegram managed profile disabled");
+        anyhow::ensure!(
+            self.telegram_account_owner(alias)? == agent,
+            "Telegram managed profile owner mismatch"
+        );
+        Ok(profile)
+    }
+
+    /// Exact configured peer for a private account. Generic routing may
+    /// accept an alias-wide grant or wildcard; neither identifies an enrolled
+    /// human peer. Keep the existing peer-policy deny precedence.
+    pub fn telegram_account_bound_peer(&self, alias: &str) -> Result<Option<u64>> {
+        let channel = format!("telegram_account.{alias}");
+        let mut selected = None;
+        for group in self.peer_groups.values() {
+            if group.channel.as_str() == "telegram_account" {
+                anyhow::ensure!(
+                    group.external_peers.is_empty(),
+                    "Telegram account binding requires an exact channel alias"
+                );
+            } else if group.channel.as_str() == channel {
+                for peer in &group.external_peers {
+                    let identity = peer.as_str();
+                    let id: u64 = identity.parse()?;
+                    anyhow::ensure!(
+                        (1..=(1u64 << 53) - 1).contains(&id) && id.to_string() == identity,
+                        "Telegram account binding requires a canonical numeric peer"
+                    );
+                    anyhow::ensure!(
+                        selected.is_none_or(|old| old == id),
+                        "Telegram account binding has multiple peers"
+                    );
+                    selected = Some(id);
+                }
+            }
+        }
+        Ok(selected.filter(|id| {
+            peer_policy_admits(
+                &self.channel_external_peers("telegram_account", alias),
+                &[&id.to_string()],
+                |entry, identity| entry == identity,
+            )
+        }))
+    }
+
+    /// Resolve the sole enabled explicit route for a private Account.
+    /// This never uses the ordinary channel router's legacy fallback.
+    pub fn telegram_account_owner(&self, alias: &str) -> Result<&str> {
+        anyhow::ensure!(
+            !alias.is_empty()
+                && alias.len() <= 64
+                && alias
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "Telegram setup alias invalid"
+        );
+        let key = format!("telegram_account.{alias}");
+        let mut owner = None;
+        for (agent, profile) in self.agents.iter().filter(|(_, profile)| profile.enabled) {
+            for route in &profile.channels {
+                let route = route.as_str();
+                if route == "telegram_account"
+                    || route.starts_with("telegram_account.")
+                    || route.starts_with("telegram_account:")
+                {
+                    anyhow::ensure!(
+                        route == key && owner.is_none(),
+                        "Telegram setup owner collision"
+                    );
+                    owner = Some(agent.as_str());
+                }
+            }
+        }
+        owner.ok_or_else(|| anyhow::Error::msg("Telegram managed profile owner absent"))
     }
 }
 
@@ -29910,6 +30121,16 @@ impl Config {
             }
         }
 
+        for (alias, account) in &self.channels.telegram_account {
+            account
+                .validate_shape(self, alias)
+                .with_context(|| format!("invalid channels.telegram_account.{alias}"))?;
+            if account.enabled {
+                self.telegram_account_owner(alias)
+                    .with_context(|| format!("invalid channels.telegram_account.{alias} owner"))?;
+            }
+        }
+
         for (alias, tg) in &self.channels.telegram {
             tg.validate_bot_token(alias)?;
             tg.validate_trusted_groups(alias)?;
@@ -32982,6 +33203,11 @@ impl Config {
         let toml_str = ensure_blank_line_before_sections(&doc.to_string());
 
         validate(target_exists.then_some(existing.as_str()), &toml_str)?;
+        crate::telegram_account::revoke_removed_bindings(
+            &config_path,
+            target_exists.then_some(existing.as_str()),
+            &toml_str,
+        )?;
         write_config_atomically(&config_path, &toml_str).await?;
         log_retirements_saved(&retired);
         // Report the path actually written so `save_dirty`'s create
@@ -33197,6 +33423,11 @@ impl Config {
         let toml_str = ensure_blank_line_before_sections(&doc.to_string());
 
         validate(Some(original.as_deref().unwrap_or(&existing)), &toml_str)?;
+        crate::telegram_account::revoke_removed_bindings(
+            &config_path,
+            Some(original.as_deref().unwrap_or(&existing)),
+            &toml_str,
+        )?;
         write_config_atomically(&config_path, &toml_str).await?;
         log_migration_saved(&migrated);
         log_retirements_saved(&retired);
@@ -43847,6 +44078,7 @@ auto_save = true
                 ack_reaction_done: default_ack_reaction_done(),
                 ack_reaction_error: default_ack_reaction_error(),
                 cli: true,
+                telegram_account: HashMap::new(),
                 telegram: HashMap::from([(
                     "default".to_string(),
                     TelegramConfig {
@@ -46978,6 +47210,84 @@ access_token = "tok"
     }
 
     #[test]
+    async fn ordinary_telegram_web_enrollment_is_typed_default_off_and_private() {
+        let mut config = Config::default();
+        assert!(!TelegramAccountConfig::default().enabled);
+        assert!(TelegramAccountConfig::default().voice_provider.is_none());
+        assert!(!config.channels.is_channel_configured("telegram_account"));
+        config.channels.telegram_account.insert(
+            "private".into(),
+            TelegramAccountConfig {
+                enabled: true,
+                account_generation: 1,
+                self_id: 11,
+                api_id: 1,
+                native_library: "/trusted/libtdjson.so".into(),
+                state_directory: "/private/account".into(),
+                voice_provider: Some(crate::providers::SpeechToSpeechProviderRef::new(
+                    "gpt_live.personal",
+                )),
+                excluded_tools: Vec::new(),
+                web_vault: Some("encrypted_file".into()),
+            },
+        );
+        config.agents.insert(
+            "owner".into(),
+            AliasedAgentConfig {
+                channels: vec![crate::providers::ChannelRef::new(
+                    "telegram_account.private",
+                )],
+                ..Default::default()
+            },
+        );
+        assert!(
+            config
+                .telegram_account_web_profile("private", "owner")
+                .is_err()
+        );
+        config
+            .providers
+            .speech_to_speech
+            .gpt_live
+            .insert("personal".into(), Default::default());
+        assert!(
+            config
+                .telegram_account_web_profile("private", "owner")
+                .is_ok()
+        );
+        assert!(config.channels.is_channel_configured("telegram_account"));
+        assert!(!config.channels.is_channel_deliverable("telegram_account"));
+        assert!(!config.channels.has_any_enabled());
+        assert!(
+            config
+                .validate_agent_channels(
+                    "owner",
+                    &[crate::providers::ChannelRef::new(
+                        "telegram_account.private"
+                    )],
+                )
+                .is_ok()
+        );
+        let serialized = toml::to_string(&config.channels).unwrap();
+        assert!(serialized.contains("voice_provider = \"gpt_live.personal\""));
+        assert!(!serialized.contains("voice_channel"));
+        config.agents.insert(
+            "other".into(),
+            AliasedAgentConfig {
+                channels: vec![crate::providers::ChannelRef::new(
+                    "telegram_account.private",
+                )],
+                ..Default::default()
+            },
+        );
+        assert!(
+            config
+                .telegram_account_web_profile("private", "owner")
+                .is_err()
+        );
+    }
+
+    #[test]
     async fn channels_with_imessage_and_matrix() {
         let c = ChannelsConfig {
             ack_reaction_in_progress: default_ack_reaction_in_progress(),
@@ -46985,6 +47295,7 @@ access_token = "tok"
             ack_reaction_error: default_ack_reaction_error(),
             cli: true,
             telegram: HashMap::new(),
+            telegram_account: HashMap::new(),
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
@@ -47691,6 +48002,7 @@ allowed_numbers = ["+1", "+2"]
             ack_reaction_error: default_ack_reaction_error(),
             cli: true,
             telegram: HashMap::new(),
+            telegram_account: HashMap::new(),
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
@@ -69277,9 +69589,10 @@ model_provider = \"ollama.default\"
                 "filesystem",
                 "mqtt",
                 "speech_to_speech",
+                "telegram_account",
                 "voice_wake"
             ],
-            "only input-only transports may be non-deliverable; update channel_presence and is_channel_deliverable together"
+            "generic outbound targets must exclude private account and input-only routes"
         );
     }
 
@@ -69651,6 +69964,50 @@ model_provider = \"ollama.default\"
                 .excluded_tools_for("no-such-channel", None)
                 .is_none()
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn telegram_account_excluded_tools_follow_current_instance_policy() {
+        let mut channels = ChannelsConfig::default();
+        let profile: TelegramAccountConfig =
+            toml::from_str("excluded_tools = [\"shell\", \"http_request\"]").unwrap();
+        let roundtrip: TelegramAccountConfig =
+            toml::from_str(&toml::to_string(&profile).unwrap()).unwrap();
+        assert_eq!(roundtrip.excluded_tools, profile.excluded_tools);
+        assert!(
+            toml::from_str::<TelegramAccountConfig>("")
+                .unwrap()
+                .excluded_tools
+                .is_empty()
+        );
+        channels.telegram_account.insert("private".into(), profile);
+        channels.telegram_account.insert(
+            "other".into(),
+            TelegramAccountConfig {
+                excluded_tools: vec!["shell".into(), "browser".into()],
+                ..Default::default()
+            },
+        );
+        channels
+            .telegram_account
+            .insert("ordinary".into(), Default::default());
+        assert_eq!(
+            channels.excluded_tools_for("telegram_account", Some("private")),
+            Some(vec!["http_request".into(), "shell".into()]),
+        );
+        assert_eq!(
+            channels.excluded_tools_for("telegram_account", Some("ordinary")),
+            Some(vec![]),
+        );
+        assert_eq!(
+            channels.excluded_tools_for("telegram_account", None),
+            Some(vec![
+                "browser".into(),
+                "http_request".into(),
+                "shell".into()
+            ]),
+        );
+        assert_eq!(channels.excluded_tools_for("telegram", None), Some(vec![]));
     }
 
     #[::core::prelude::v1::test]
