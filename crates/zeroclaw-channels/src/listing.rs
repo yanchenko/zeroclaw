@@ -488,7 +488,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod speech_provider_mode_tests {
     #[test]
