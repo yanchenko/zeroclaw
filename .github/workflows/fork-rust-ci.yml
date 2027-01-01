@@ -502,12 +502,21 @@ jobs:
                   ('zeroclaw-channels', 'lib', 'ogg_opus::tests::'),
                   ('zeroclaw-channels', 'lib', 'matrix::tests::outbound_voice_duration'),
               })
-          # The discovery tool has no standalone unit tests. Its real Bot API
-          # and ordinary-account integration fixtures exercise the exact scoped
-          # tool call. Reuse the existing broad selections where possible; the
-          # sticker-specific Bot selection is narrower and needs the exact test.
-          if 'crates/zeroclaw-tools/src/channel_capabilities.rs' in files:
-              tests.discard(('zeroclaw-tools', 'lib', 'channel_capabilities::'))
+          # Discovery initially had only consumer fixtures. Retain the tool's
+          # own test target when the exact PR head declares inline Rust tests.
+          # Source inspection only selects a fixed filter; checked_tests still
+          # rejects an empty or entirely disabled suite.
+          discovery_path = 'crates/zeroclaw-tools/src/channel_capabilities.rs'
+          if discovery_path in files:
+              import base64
+              raw = api(f'repos/{repo}/contents/{discovery_path}?ref={sha}')
+              assert raw['type'] == 'file' and raw['path'] == discovery_path and raw['encoding'] == 'base64'
+              source = base64.b64decode(''.join(raw['content'].split()), validate=True)
+              assert len(source) == raw['size'], 'Incomplete discovery source'
+              if not re.search(r'(?m)^[ 	]*#\[\s*(?:[a-zA-Z_]\w*::)*test(?:\s*\([^]]*\))?\s*\]', source.decode()):
+                  tests.discard(('zeroclaw-tools', 'lib', 'channel_capabilities::'))
+              # The real Bot API and ordinary-account fixtures exercise the
+              # exact scoped tool call regardless of standalone test presence.
               pkgs.add('zeroclaw-channels')
               profiles.add('channel-capability-discovery')
               if (('telegram-bot' not in profiles or 'telegram-stickers' in profiles)
