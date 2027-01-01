@@ -59,7 +59,7 @@ Official API-key and subscription-connected credentials are separate, explicitly
 
 **Build features.** Each of the five integration modes has an independent opt-in Cargo feature. Enabling a mode enables the shared speech-to-speech core and its own provider/transport dependencies, not another mode. Features are additive. The existing `channel-speech-to-speech` feature remains a Gemini compatibility alias. If no mode is compiled, omit Speech-to-Speech Providers from settings; otherwise offer only compiled modes. Reject creation or selection of an uncompiled mode without deleting its stored profiles.
 
-**Telegram Account.** The adapter owns TDLib/tgcalls signaling and media, verified private-call admission and exact profile consent. Recheck its live grant before provider setup and handoff; cancel on withdrawal. Add default-off Voice permission independently of Chat, so text remains available without a voice provider. Keep Telegram Bot unchanged. Channel-specific build features and media dependencies remain the channel's responsibility; see the [Telegram parity matrix](./TELEGRAM-FEATURE-PARITY.md).
+**Telegram Account.** The adapter owns call signaling and media, verified private-call admission and exact profile consent. Recheck its live grant before provider setup and handoff; cancel on withdrawal. Add default-off Voice permission independently of Chat, so text remains available without a voice provider. Keep Telegram Bot unchanged. Channel-specific build features and media dependencies remain the channel's responsibility; see the [Telegram parity matrix](./TELEGRAM-FEATURE-PARITY.md).
 
 ### Implementation proposed for review
 
