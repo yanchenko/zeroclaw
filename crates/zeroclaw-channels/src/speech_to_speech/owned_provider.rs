@@ -19,6 +19,10 @@ pub enum OwnedVoiceEvent {
         id: String,
         prompt: String,
     },
+    /// Exact previously issued provider delegation IDs withdrawn by the model.
+    ConsultCancelled {
+        ids: Vec<String>,
+    },
     Audio(Vec<i16>),
     Interrupted,
     TurnComplete,
