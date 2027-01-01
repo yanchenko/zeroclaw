@@ -361,7 +361,11 @@ async fn channel_component_discovery_projects_only_declared_semantics_without_gu
             automatic_ack: Unsupported,
         };
         for _ in 0..2 {
-            assert_eq!(channel.capability_declaration(), Some(expected), "{profile}");
+            assert_eq!(
+                channel.capability_declaration(),
+                Some(expected),
+                "{profile}"
+            );
         }
 
         let inbound = channel.inbound();

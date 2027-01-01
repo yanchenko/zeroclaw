@@ -181,7 +181,9 @@ mod tests {
     use parking_lot::RwLock;
     use std::collections::HashMap;
     use zeroclaw_api::attribution::{Attributable, ChannelKind, Role};
-    use zeroclaw_api::channel::{Channel, ChannelCapabilityDeclaration, ChannelMessage, SendMessage};
+    use zeroclaw_api::channel::{
+        Channel, ChannelCapabilityDeclaration, ChannelMessage, SendMessage,
+    };
     use zeroclaw_api::ingress::{IngressContext, SourceClass, Transport, TrustClass};
 
     /// The tool registry boundary, independently of component ABI loading
