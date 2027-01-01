@@ -6591,6 +6591,9 @@ impl Channel for TelegramAccountChannel {
     async fn send(&self, _: &SendMessage) -> Result<()> {
         anyhow::bail!("account generic send unsupported")
     }
+    fn supports_outbound_send(&self) -> bool {
+        false
+    }
     fn supports_draft_updates(&self) -> bool {
         // Only the explicit presentation mode enables previews. An actual
         // media/voice request is checked for this receipt before creation.
