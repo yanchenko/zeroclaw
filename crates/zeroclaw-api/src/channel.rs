@@ -1126,6 +1126,11 @@ impl fmt::Display for FinalizeUndelivered {
 
 impl std::error::Error for FinalizeUndelivered {}
 
+/// Holds a channel's exact ingress authority through a synchronous effect.
+/// Never retain across an await.
+pub trait InboundEffectGuard {}
+impl<T> InboundEffectGuard for T {}
+
 /// Core channel trait — implement for any messaging platform.
 ///
 /// Every `Channel` is `Attributable`: the orchestrator's spawn site opens
@@ -1142,6 +1147,31 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     async fn admit_inbound(&self, _message: &ChannelMessage) -> anyhow::Result<bool> {
         Ok(true)
     }
+    /// Revalidate a strictly owned ingress before a modifying hook can execute.
+    /// Default deny; only explicit strict ingress uses this optional check.
+    async fn inbound_authority_current(&self, _message: &ChannelMessage) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Exact admitted ingress lifetime, if the transport owns a cancellable
+    /// session. Return a child of that authority so cancelling a turn never
+    /// cancels its owning session. Strict speech ingress requires this token;
+    /// existing channels keep their ordinary runtime cancellation.
+    fn inbound_authority_cancellation(
+        &self,
+        _message: &ChannelMessage,
+    ) -> Option<CancellationToken> {
+        None
+    }
+
+    /// Hold current, runtime-bound ingress authority through an effect admission.
+    /// Only strictly owned channels opt in; the default fails closed.
+    fn inbound_effect_guard<'a>(
+        &'a self,
+        _message: &ChannelMessage,
+    ) -> Option<Box<dyn InboundEffectGuard + 'a>> {
+        None
+    }
+
     /// Records only that shared processing returned, not action or delivery success.
     async fn inbound_returned(&self, _message: &ChannelMessage) -> anyhow::Result<()> {
         Ok(())

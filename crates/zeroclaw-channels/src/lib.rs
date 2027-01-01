@@ -18,6 +18,7 @@ pub mod login_relink;
 pub(crate) mod model_picker_delivery;
 pub mod orchestrator;
 pub mod paced_channel;
+mod speech_ingress;
 /// Sentence and paragraph boundaries for streaming voice replies.
 #[cfg(feature = "channel-telegram")]
 pub(crate) mod speech_segment;
