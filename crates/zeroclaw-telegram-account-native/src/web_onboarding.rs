@@ -1702,6 +1702,54 @@ mod tests {
         assert_eq!(vault.read_pending().unwrap().generation, pending.generation);
     }
 
+    #[tokio::test]
+    async fn authenticated_pending_identity_is_durable_without_owner_grant_and_cannot_change() {
+        let (_dir, cfg) = fixture();
+        let plan = plan(&cfg, "private", "agent").unwrap();
+        let hash = "0123456789abcdef0123456789abcdef";
+        let pending = prepare_pending(&plan, "shared-operator", 1, hash).unwrap();
+        assert_eq!(pending.authenticated_self_id, None);
+        let vault = Vault::open(&plan.config_dir, &plan.state, "private").unwrap();
+        record_authenticated_self(&plan, "shared-operator", 1, hash, pending.generation, 11)
+            .unwrap();
+        assert_eq!(
+            vault.read_pending().unwrap().authenticated_self_id,
+            Some(11)
+        );
+        assert!(!vault.record_exists().unwrap());
+        assert!(
+            record_authenticated_self(&plan, "shared-operator", 1, hash, pending.generation, 12)
+                .is_err()
+        );
+        assert!(
+            record_authenticated_self(&plan, "other-operator", 1, hash, pending.generation, 11)
+                .is_err()
+        );
+        assert!(
+            record_authenticated_self(
+                &plan,
+                "shared-operator",
+                1,
+                hash,
+                pending.generation.wrapping_add(1),
+                11
+            )
+            .is_err()
+        );
+        assert_eq!(
+            vault.read_pending().unwrap().authenticated_self_id,
+            Some(11)
+        );
+        let resumed = prepare_pending(&plan, "shared-operator", 1, "").unwrap();
+        assert_eq!(resumed.authenticated_self_id, Some(11));
+        assert!(!cfg.channels.telegram_account["private"].enabled);
+        assert!(
+            cfg.telegram_account_bound_peer("private")
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn preview_uses_only_existing_explicit_enabled_account_route() {
         let (_dir, cfg) = fixture();
