@@ -9951,6 +9951,12 @@ impl IngressReceipt {
             msg.timestamp,
         );
         message.channel_alias = msg.channel_alias.clone();
+        // Retain the admitted sender and conversation identity, including exact
+        // group/topic routing, without retaining message content or attachments.
+        message.platform_sender_id = msg.platform_sender_id.clone();
+        message.thread_ts = msg.thread_ts.clone();
+        message.conversation_scope = msg.conversation_scope;
+        message.explicitly_addressed = msg.explicitly_addressed;
         Self { channel, message }
     }
 }
