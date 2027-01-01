@@ -26,6 +26,7 @@ mod grok_live_contract;
 pub(crate) mod grok_live_ws;
 pub mod media;
 pub mod owned_provider;
+pub mod voice_transcript;
 #[cfg(any(
     feature = "gpt-live-api",
     feature = "gpt-live-subscription",
@@ -1469,7 +1470,10 @@ impl SpeechToSpeechChannel {
                         };
                         match event {
                             Some(OwnedVoiceEvent::Activity) => {},
-                            Some(OwnedVoiceEvent::Ready) if !ready => ready = true,
+                            Some(OwnedVoiceEvent::Ready) if !ready => {
+                                ready = true;
+                                media.transcript_ready();
+                            },
                             Some(OwnedVoiceEvent::Consult { id, prompt }) if ready => {
                                 anyhow::ensure!(!id.is_empty() && id.len() <= 512, "invalid media delegation ID");
                                 anyhow::ensure!(seen.len() < MAX_DELEGATIONS && seen.insert(id.clone()),
@@ -2120,21 +2124,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owned_media_uses_actual_session_for_capture_playback_and_exact_reply() {
+    async fn owned_media_observes_gemini_transcript_without_affecting_control_or_pcm() {
         let mut fake = FakeTransport::new(true);
         fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        fake.push_data(br#"{"serverContent":{"inputTranscription":{"text":"ordinary question","finished":true}}}"#.to_vec());
+        fake.push_data(br#"{"serverContent":{"outputTranscription":{"text":"interrupted text","finished":false}}}"#.to_vec());
         // Interrupted samples must not reach the transport. Ordered next-turn
         // chunks form one exact frame, not a padded frame per provider chunk.
         scripted_audio(&mut fake, &[1; 480]);
         fake.push_data(br#"{"serverContent":{"interrupted":true}}"#.to_vec());
         scripted_audio(&mut fake, &[2; 480]);
         fake.push_data(br#"{"serverContent":{"turnComplete":true}}"#.to_vec());
+        fake.push_data(
+            br#"{"serverContent":{"outputTranscription":{"text":"next ","finished":false}}}"#
+                .to_vec(),
+        );
+        fake.push_data(
+            br#"{"serverContent":{"outputTranscription":{"text":"answer","finished":true}}}"#
+                .to_vec(),
+        );
+        // A long sequence of valid final provider observations runs past
+        // the collector's row limit, before real PCM and delegation.
+        for _ in 0..254 {
+            fake.push_data(
+                br#"{"serverContent":{"inputTranscription":{"text":"more caller speech","finished":true}}}"#.to_vec()
+            );
+        }
         scripted_audio(&mut fake, &[3; 240]);
         scripted_audio(&mut fake, &[4; 240]);
         fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"voice1","args":{"prompt":"ordinary question"}}]}}"#.to_vec());
         let sent = fake.sent.clone();
         let owner = CancellationToken::new();
-        let (endpoint, media) = media::admitted_call_media("desk", &owner).unwrap();
+        let (endpoint, mut media) = media::admitted_call_media("desk", &owner).unwrap();
+        let mut observation = media.observe_transcript().unwrap();
         let ch = Arc::new(SpeechToSpeechChannel::new_owned("desk", "owner").unwrap());
         let (tx, mut rx) = mpsc::channel(1);
         let listener = {
@@ -2192,6 +2214,7 @@ mod tests {
         ch.send_final(&reply).await.unwrap();
         assert!(wait_for_sent(&sent, "settled answer").await);
         assert!(ch.send_final(&reply).await.is_err());
+        assert!(observation.take_snapshot().is_none());
         owner.cancel();
         assert!(endpoint.is_closed());
         assert!(!endpoint.capture([8; 320]));
@@ -2201,6 +2224,29 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+        let snapshot = observation.take_snapshot().expect("sealed observation");
+        use voice_transcript::TranscriptRole;
+        assert_eq!(snapshot.turns.len(), 256);
+        assert!(snapshot.gap);
+        let turns = snapshot
+            .turns
+            .iter()
+            .take(3)
+            .map(|row| (row.role, row.text.as_str(), row.finalized))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            turns,
+            [
+                (TranscriptRole::Caller, "ordinary question", true),
+                (TranscriptRole::Assistant, "interrupted text", false),
+                (TranscriptRole::Assistant, "next answer", true),
+            ]
+        );
+        assert!(snapshot.interrupted);
+        assert!(snapshot.coverage_unknown);
+        assert!(observation.take_snapshot().is_none());
+        assert!(!snapshot.missing_caller);
+        assert!(!snapshot.missing_assistant);
         assert!(!ch.inbound_authority_current(&message).await.unwrap());
         listener.abort();
         assert!(listener.await.unwrap_err().is_cancelled());
