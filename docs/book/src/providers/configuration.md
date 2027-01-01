@@ -43,6 +43,31 @@ uses the [OpenAI Live API](https://developers.openai.com/api/docs/guides/live-co
 with client delegation and `store = false`. A project API key is required;
 OpenAI usage charges apply. The WebRTC transport requires direct connectivity.
 
+### GPT Live (experimental subscription)
+
+Build with the optional `gpt-live-subscription` feature, independently of
+the OpenAI API mode. Configure an already authorized local OAuth account:
+
+```toml
+[providers.speech_to_speech.gpt_live_subscription.office]
+auth_profile = "openai-codex:office"
+model = "gpt-live-1.1-codex"
+voice = "sol"
+```
+
+The model defaults to `gpt-live-1.1-codex`; `voice` is optional and accepts
+`sol`, `arbor`, `breeze`, `cove`, `ember`, `juniper`, `maple`, `spruce`
+or `vale`. The fully qualified `auth_profile` must identify the exact local
+account whose access credential is current. Do not put a token or API key
+in this profile.
+
+A trusted media host selects `gpt_live_subscription.office` with an accepted
+account binding through `run_registered_named_gpt_subscription`. Configuration
+alone does not authorize a call or establish entitlement. The WebRTC transport
+requires direct connectivity; missing or changed account access, expired
+credentials and provider refusal end the attempt without refresh, retry,
+another account or API-key fallback.
+
 ### Grok Live (official API)
 
 Configure the usage-billed Grok Realtime API (`--features grok-live-api`; `grok-live-ws` remains an alias):
