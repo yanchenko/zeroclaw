@@ -851,17 +851,31 @@ async fn telegram_account_bound_tool_approval_reaches_model_tool_once_in_final_a
         .await
         .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(
-            f.sends
-                .lock()
-                .unwrap()
-                .last()
-                .unwrap()
-                .contains("finished approved turn")
-        );
         assert!(f.incoming.lock().await.try_recv().is_err());
+        let sends = f.sends.lock().unwrap();
+        let actions = f.draft_actions.lock().unwrap();
+        assert_eq!(
+            sends.last().map(String::as_str),
+            Some("finished approved turn"),
+            "partial={partial}, actual native sends={sends:?}, draft actions={actions:?}"
+        );
+        assert!(!f.native_transport_is_sealed());
         if partial {
-            assert!(!f.draft_actions.lock().unwrap().is_empty());
+            // All visible responses other than the approval prompt belong
+            // to the single native message created for this exact receipt.
+            assert_eq!(sends.len(), actions.len() + 1);
+            assert_eq!(actions.first(), Some(&AccountDraftAction::Create));
+            assert!(actions[1..].iter().all(|action| matches!(
+                action,
+                AccountDraftAction::Edit {
+                    message_id: 456,
+                    ..
+                }
+            )));
+        } else {
+            // One out-of-band prompt followed by the ordinary final send.
+            assert_eq!(sends.len(), 2);
+            assert!(actions.is_empty());
         }
     }
 }
