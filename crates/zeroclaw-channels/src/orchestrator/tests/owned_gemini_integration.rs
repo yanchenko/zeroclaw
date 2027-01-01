@@ -903,8 +903,9 @@ async fn owned_gemini_hangup_during_sop_decision_cannot_start_a_run() {
     use zeroclaw_gemini_live::transport::FakeTransport;
     use zeroclaw_gemini_live::types::Model;
     use zeroclaw_runtime::sop::{
-        Sop, SopAuditLogger, SopDecisionSpec, SopEngine, SopExecutionMode, SopPriority, SopRunStore,
-        SopStep, SopTrigger, SqliteRunStore, decision::GateOnError, types::SopAdmissionPolicy,
+        Sop, SopAuditLogger, SopDecisionSpec, SopEngine, SopExecutionMode, SopPriority,
+        SopRunStore, SopStep, SopTrigger, SqliteRunStore, decision::GateOnError,
+        types::SopAdmissionPolicy,
     };
 
     #[derive(Default)]

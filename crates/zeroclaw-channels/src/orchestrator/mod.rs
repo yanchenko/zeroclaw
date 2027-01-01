@@ -11154,9 +11154,8 @@ async fn process_channel_message_body(
             ingress = ingress.with_driver_sink(sink);
         }
         if let Some(receipt) = strict_receipt {
-            let authorize = |_: &zeroclaw_runtime::sop::Sop| {
-                receipt.sop_effect_guard(&cancellation_token)
-            };
+            let authorize =
+                |_: &zeroclaw_runtime::sop::Sop| receipt.sop_effect_guard(&cancellation_token);
             ingress
                 .dispatch_channel_authorized(&topic, &msg.content, &cancellation_token, &authorize)
                 .await;
