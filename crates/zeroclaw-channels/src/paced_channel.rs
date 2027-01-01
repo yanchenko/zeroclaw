@@ -753,6 +753,16 @@ impl Channel for PacedChannel {
         self.inner.invite_user(room_id, user_id).await
     }
 
+    fn capability_declaration(
+        &self,
+    ) -> Option<zeroclaw_api::channel::ChannelCapabilityDeclaration> {
+        self.inner.capability_declaration()
+    }
+
+    fn supports_outbound_send(&self) -> bool {
+        self.inner.supports_outbound_send()
+    }
+
     fn supports_native_polls(&self) -> bool {
         self.inner.supports_native_polls()
     }
