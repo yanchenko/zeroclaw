@@ -1,60 +1,50 @@
 # RFC: Extensible speech-to-speech providers and owned media sessions
 
-> **Working draft — fork review only; not accepted upstream.** Drafted with AI assistance. The human sponsor must confirm responsibility for the proposal and its review before it is filed upstream.
+> **Draft for fork review.** AI-assisted; the human sponsor must review the final proposal and confirm responsibility before upstream submission.
 
 ### Which RFC trigger does this meet?
 
-A cross-cutting change to the ownership contract between the existing speech-to-speech broker, providers, runtime dispatch and media-owning channels. Individual provider/channel additions and bounded bug fixes are ordinary PRs. If Core considers this a bounded extension, continue as an ordinary design issue.
+Ownership and contract changes across the speech-to-speech broker, provider adapters, runtime dispatch and media-owning channels. Individual providers, channels and bounded fixes remain ordinary implementation PRs.
 
 ### Problem
 
-[Accepted RFC #8780](https://github.com/zeroclaw-labs/zeroclaw/issues/8780) and [implementation tracker #10406](https://github.com/zeroclaw-labs/zeroclaw/issues/10406) define Gemini Live as an optional speech-to-speech broker. The realtime model conducts the audio conversation; the normal ZeroClaw agent retains tools, policy, approvals, identity and memory. That decision deferred a general multi-backend abstraction until there is a second real backend. Its historical reference to OpenAI Realtime is context, not the proposed OpenAI wire contract.
+[Accepted RFC #8780](https://github.com/zeroclaw-labs/zeroclaw/issues/8780) and [tracker #10406](https://github.com/zeroclaw-labs/zeroclaw/issues/10406) establish Gemini Live as an optional conversational broker. The realtime model conducts the conversation; the bound ZeroClaw agent handles tools, policy, approvals and memory. A common backend interface was deferred until a second provider exists.
 
-Two concrete use cases motivate the next step:
+We want three things:
 
-- An operator should be able to choose Gemini Live, OpenAI GPT-Live, or Grok Voice for a continuous audio conversation with the same ZeroClaw agent, without replacing the agent or configuring the same provider separately for every audio transport.
-- A verified user should be able to call a configured ordinary Telegram Account, have a realtime voice conversation, and consult the same agent that handles their text messages. A native telephone call needs independent admission, signaling and media ownership. Telegram Bot API voice notes and their STT/TTS path are not telephone calls.
+- Choose Gemini Live, OpenAI GPT-Live or Grok Voice for a conversation with the same agent.
+- Support ChatGPT/GPT-Live and Grok subscription-connected voice alongside official API-key modes. The cost of sustained personal voice conversations motivates subscription access; provider entitlement and allowed interfaces still need to be verified.
+- Make and receive realtime voice calls through a configured Telegram Account, alongside its ordinary text conversations.
 
-Today the standalone broker is not connected to a user-facing audio transport. Adding each new provider inside a Telegram-specific native host would entangle provider protocols and credentials with Telegram consent and call lifecycle. Reimplementing the broker for each provider or channel risks diverging tool policy, routing, history, cancellation and billing semantics.
-
-The fork has experimental owned-media clients and working provider candidates, but these are not evidence of upstream acceptance or a tested integrated product. The purpose of this RFC is to decide which shared contract deserves to exist and which implementation must remain provider- or transport-specific.
+The current standalone broker has no user-facing audio transport. Adding each provider inside the Telegram host would couple provider credentials and protocols to Telegram signaling, consent and media ownership. Separate brokers would duplicate session lifecycle, dispatch, history and cancellation.
 
 ### Proposal
 
-Extend the existing speech-to-speech broker instead of creating another agent runtime:
+Extend the existing broker with an owned-media boundary and named provider profiles. Add official API-key backends first, with shared session handling justified by the second working provider. Deliver GPT-Live and Grok subscription-connected integrations in two subsequent PRs using that same broker, each subject to verified authorized access. Then bind Telegram Account calls to a selected profile, reusing the agent runtime.
 
-1. Establish an owned, transport-neutral, bounded PCM media session that an independently admitted host can attach to the broker.
-2. Add a named speech-to-speech provider configuration namespace using ZeroClaw's typed provider references and protected secret storage. A profile configures a provider; it does not enable a channel or authorize a call.
-3. Add OpenAI GPT-Live and xAI Grok Voice official API-key backends one at a time. Introduce a common owned-session supervisor and neutral write-admission primitive only with a real second backend. Do not expose unsupported choices.
-4. Evaluate optional subscription-connected modes separately, after the official API paths; each must have an explicit and supported authentication contract.
-5. Bind the ordinary Telegram Account call transport to one selected named provider in a subsequent, independently reviewed channel integration. Text-only Account operation and Telegram Bot behavior remain independent of voice activation.
-
-None of these changes grants the realtime model direct access to the ZeroClaw tool registry, creates a new kind of agent turn, or replaces the existing cascaded voice interfaces.
-
-### Design sketch
+### Design
 
 ```text
-Admitted host (e.g. Telegram Account native call, later)
-  owns capture/playback, peer identity, consent and call lease
-       |
-       | bounded PCM + exact revocable media ownership
+Media host (e.g. Telegram Account)
+  capture/playback, verified peer, call consent
+       | bounded PCM, ownership receipt, cancellation
        v
-Existing speech-to-speech broker
-  selected typed provider profile -> provider-specific realtime session
-  consult_agent(prompt) -> standard ZeroClaw channel dispatch
-  end_session          -> session control
+Speech-to-speech broker
+  named provider -> provider-specific session
+  consult         -> normal agent dispatch
+  end             -> session control
        |
        v
-Existing bound agent: policy, tools, approvals, session/history and reply
+Bound agent: policy, tools, approvals, history, reply
 ```
 
-**Media ownership.** An independently admitted host supplies bounded audio endpoints and an opaque, nonforgeable ownership receipt bound to the specific call and its cancellation. Registration and attachment are exact to the owner and call generation; freshness is checked at the side-effect boundary, not just when queuing work. A stale close, answer or frame cannot affect a replacement session. Authoritative manual stop, model-initiated end-session control, idle timeout, provider disconnect and authorization revocation close owned media and cancel its admitted consult; uncertain writes are not replayed. Test backpressure, bounded shutdown, interruption and provider-native turn-taking. Cancellation cannot undo committed effects. Preserve existing standalone Gemini reconnect/resumption behavior on its legacy path.
+**Session ownership.** The admitted host supplies bounded audio endpoints and an opaque, nonforgeable receipt tied to a call generation. Check freshness at write and dispatch boundaries. Manual stop, provider disconnect, idle timeout, model-initiated close and consent revocation end the owned session and cancel its in-flight consult. Late frames, replies and terminal events cannot affect a replacement call; uncertain writes are not replayed. Preserve standalone Gemini reconnect/resumption behavior.
 
-**Broker and runtime.** Retain the accepted semantic boundary: `consult_agent` (ordinary agent turn) and `end_session` (session control) are the only bridge operations. Providers express these through their supported native protocol, not necessarily literal function calls. Reuse standard dispatch, approvals, tools and exact transcript/session linkage through the bound agent's existing history policy. Reuse session-active open/close privacy events; do not conflate history across Telegram peers or create a new store. The registered channel/profile, identity and recipient remain authoritative after supported inbound transformations; missing or mismatched ownership fails closed instead of choosing a default agent. A result returns only to the exact live call. Keep broker persona resolution independent of the agent's instructions.
+**Broker contract.** Keep the two logical operations from #8780: agent consultation and session termination (`consult_agent` and `end_session` in Gemini). Each adapter maps these to its native protocol. The agent retains policy, tools, approval and exact session/history routing behind normal channel dispatch. The admitted channel/profile, sender and recipient must still match after inbound transformations; deliver the result only to that live session. Keep the broker persona independent of the agent's instructions and transcripts linked to the correct session and peer.
 
-**Shared supervisor, provider adapters.** The second working backend must establish the genuinely shared owned-media supervisor: normalize provider lifecycle, audio/transcript, delegation and terminal events; manage shared ownership, write freshness, cancellation and exact replies once. Shared PCM packets and the admission primitive must not import Gemini-specific types. The dependency direction is host admission → neutral broker/supervisor → provider adapter; adapters consume opaque neutral receipts, cancellation and media primitives, never Telegram grants or another provider's internals. Keep legacy Gemini reconnecting behavior separate from this one-shot owned path. Individual adapters own authorization, session setup, wire messages, codec/rate conversion and provider-specific event/capability mapping, not duplicate supervisor/dispatch loops.
+**Provider boundary.** Gemini and a second working backend justify one owned-session supervisor for cancellation, write admission, normalized media/delegation events and exact replies. Keep common PCM and admission types provider-neutral. Adapters handle their own session setup, authentication, wire events, codec/rate conversion and capability mapping. They consume neutral ownership and cancellation primitives; Telegram grants and another provider's internals stay outside the adapter. Keep legacy Gemini reconnecting behavior separate from the one-shot owned connection.
 
-**Provider configuration.** Follow the model/TTS/transcription named-provider convention. Add **Speech-to-Speech Providers** in the existing configuration renderer; expose family-specific settings only when implemented and validated. For example, the proposed Gemini slice uses:
+**Configuration.** Follow the existing model/TTS/transcription provider pattern. Expose implemented, validated settings in **Speech-to-Speech Providers**:
 
 ```toml
 [providers.speech_to_speech.gemini_live.default]
@@ -63,82 +53,67 @@ model_kind = "native_audio"
 # Optional model, voice, temperature; language for half-cascade only.
 ```
 
-A trusted host resolves the typed reference `gemini_live.default`; invalid aliases, missing credentials, disabled features or unavailable backend capabilities produce actionable errors before media/network use. Existing `channels.speech_to_speech.<alias>` remains supported. Do not silently migrate or delete legacy configurations. Reuse existing encrypted secret handling, schema validation, environment overrides and redaction. A provider reference is not a permission grant. Keep the configured endpoint, credential mode, proxy and TLS policy exact: if a transport cannot honor an applicable proxy policy, fail closed and document the limitation. Provider selection in Telegram is a reference, not a duplicate credential form.
+The host selects a typed reference such as `gemini_live.default` after admission. Validate profile, credentials and feature availability before connecting; reuse encrypted secret storage, environment overrides, redaction and schema validation. Keep existing `channels.speech_to_speech.<alias>` configuration valid. Fail closed when a provider transport cannot honor the configured endpoint, proxy or TLS policy.
 
-**Authorization and credential modes.** Start with explicitly provisioned official API credentials for the named provider. A subscription/OAuth profile is a different mode: use it only when the supported authentication, protocol, entitlement and maintenance contract has been established. A subscription login is not proof that GPT-Live or another provider's audio API is included. Never silently fall back to an API key, another profile or another provider after an authentication, quota or connection failure. Distinguish official public API support from experimental or unsupported consumer-product integrations; omit the latter if permission, stable service interfaces or maintenance cannot be established.
+Official API-key and subscription-connected credentials are separate, explicitly selectable modes. Both subscription integrations are target deliverables; runtime activation remains opt-in. Require verified permitted access, entitlement and a maintainable supported protocol for each; never bypass provider restrictions. Authentication or quota failure cannot silently switch to a billed key, another profile or another provider. Official API-key paths work independently of subscriptions.
 
-**Telegram boundary.** Native ordinary-account signaling, peer verification, call consent, TDLib/tgcalls, media conversion and call teardown belong to the Telegram adapter, not to the providers. Admission of a verified private call and the exact selected profile must precede provider setup; recheck the live grant at handoff and cancel when it is withdrawn. Initially keep an explicit default-off Voice capability separate from Chat, including independent enrollment and runtime binding. A user should be able to send text without configuring or granting voice. Calls from other peers, group calls, video, and voice-control expansion are out of scope for the first integration.
+**Telegram Account.** The adapter owns TDLib/tgcalls signaling and media, verified private-call admission and exact profile consent. Recheck its live grant before provider setup and handoff; cancel on withdrawal. Add default-off Voice permission independently of Chat, so text remains available without a voice provider. Keep Telegram Bot unchanged.
 
-### First implementation proposed for Core review
+### Implementation proposed for review
 
-Retain the independent Gemini correctness work where it has value on the current upstream contract, and review the owned-media increment driven by concrete host use. The first backend-generalization PR must include a real OpenAI GPT-Live API-key adapter and a working production dispatch fixture; no provider-less abstraction PR is required. If Core prefers, keep the initial Gemini work within #8780/#10406 and review only the shared extension here.
+Treat the Gemini work as the existing broker's foundation. Introduce a common supervisor together with the first additional working provider and a normal-dispatch fixture, rather than landing an abstract backend interface first.
 
-The following order is a proposed review series, not a requirement that every stage be one PR. Existing fork PRs are reference implementations, not upstream approval. The full source inventory and exact-head CI ledger live in the [voice roadmap](https://github.com/yanchenko/zeroclaw/blob/tracking/telegram-feature-parity/VOICE-PROVIDER-ROADMAP.md) and [Telegram feature parity](https://github.com/yanchenko/zeroclaw/blob/tracking/telegram-feature-parity/TELEGRAM-FEATURE-PARITY.md).
+The phases below describe the required target fork stack and proposed review slices, with current source references. They do not establish upstream approval or subscription entitlement. The [voice roadmap](https://github.com/yanchenko/zeroclaw/blob/tracking/telegram-feature-parity/VOICE-PROVIDER-ROADMAP.md) and [Telegram parity matrix](https://github.com/yanchenko/zeroclaw/blob/tracking/telegram-feature-parity/TELEGRAM-FEATURE-PARITY.md) track the detailed source and CI ledger.
 
-| Phase | Scope / dependency | Current fork evidence and exit condition |
+| Phase | Scope | Fork work and acceptance gate |
 |---|---|---|
-| 1 | Gemini attachment/lifecycle hardening | [#23](https://github.com/yanchenko/zeroclaw/pull/23). Prevent an earlier detached or cancelled call affecting a subsequent call, including delayed cleanup under backpressure. Current upstream transport is inert; rapid successive native Telegram calls are the motivating reachable case. Scoped green recorded; [test-only RED #109](https://github.com/yanchenko/zeroclaw/pull/109) must independently confirm the baseline failure. No live upstream incident is claimed. |
-| 2 | Owned Gemini connection, bounded host PCM and exact broker routing; on 1 | Draft [#110](https://github.com/yanchenko/zeroclaw/pull/110) at [`79933f08`](https://github.com/yanchenko/zeroclaw/commit/79933f08dc0ebddbafbd60c6dea34de4f0fb99a2), with source from [#22](https://github.com/yanchenko/zeroclaw/pull/22), [#27](https://github.com/yanchenko/zeroclaw/pull/27), [#26](https://github.com/yanchenko/zeroclaw/pull/26). One admitted host session can delegate and receive an exact reply using Gemini; cancellation reaches the admitted in-flight turn. [#26](https://github.com/yanchenko/zeroclaw/pull/26) is folded into this boundary rather than presented as an independently proven user-facing misroute. Exact route and supported hook mutation tests; exact-head CI pending. |
-| 3 | Named Gemini configuration wired to actual host consumer; on 2 | Draft [#111](https://github.com/yanchenko/zeroclaw/pull/111), base #110, head [`29a091ad`](https://github.com/yanchenko/zeroclaw/commit/29a091ad610533f4a45508ab06b3e54ae9bf0e20) (CI pending), source from [#41](https://github.com/yanchenko/zeroclaw/pull/41). Only Gemini is selectable; config/secret round trip and real broker/host fixture, not a standalone microphone feature. |
-| 4 | OpenAI GPT-Live official API path; on 3 | Source from [#36](https://github.com/yanchenko/zeroclaw/pull/36), [#37](https://github.com/yanchenko/zeroclaw/pull/37), [#38](https://github.com/yanchenko/zeroclaw/pull/38) and provider-only part of [#88](https://github.com/yanchenko/zeroclaw/pull/88). Demonstrate the second backend with a neutral admission primitive and one shared owned-session supervisor, while preserving provider wire/codec differences. |
-| 5 | Grok Voice official API path; on 4 | Source from [#40](https://github.com/yanchenko/zeroclaw/pull/40), [#42](https://github.com/yanchenko/zeroclaw/pull/42) and provider-only part of [#87](https://github.com/yanchenko/zeroclaw/pull/87). Reuse the established broker while preserving xAI-specific wire, format and authentication behavior. |
-| 6–7 | Optional OpenAI and Grok subscription-connected modes | Source candidates [#38](https://github.com/yanchenko/zeroclaw/pull/38), [#70](https://github.com/yanchenko/zeroclaw/pull/70), [#78](https://github.com/yanchenko/zeroclaw/pull/78) and [#42](https://github.com/yanchenko/zeroclaw/pull/42), [#78](https://github.com/yanchenko/zeroclaw/pull/78). Separate admission decisions and validation for each; no assumption of official support, billing equivalence, entitlement or automatic fallback. These are not prerequisites for official API operation. |
-| 8+ | Telegram Account call binding, after the applicable provider slices | Native call admission/signaling [#43](https://github.com/yanchenko/zeroclaw/pull/43), [#44](https://github.com/yanchenko/zeroclaw/pull/44), media [#46](https://github.com/yanchenko/zeroclaw/pull/46) (superseding [#45](https://github.com/yanchenko/zeroclaw/pull/45)), native call route/profile and consent [#48](https://github.com/yanchenko/zeroclaw/pull/48), [#53](https://github.com/yanchenko/zeroclaw/pull/53), [#78](https://github.com/yanchenko/zeroclaw/pull/78) plus native-only parts of [#87](https://github.com/yanchenko/zeroclaw/pull/87), [#88](https://github.com/yanchenko/zeroclaw/pull/88). Rebase and validate on provider-only ancestry. Owner outgoing calls ([#47](https://github.com/yanchenko/zeroclaw/pull/47)), context during calls, transcripts and optional recap remain separately reviewable. |
+| 1 | Gemini attachment lifecycle | [#23](https://github.com/yanchenko/zeroclaw/pull/23): rapid successive calls and cleanup under backpressure. Five baseline regressions failed (28 passed) in the [RED run](https://github.com/yanchenko/zeroclaw/actions/runs/53102970484/job/164439942370); test-only [#109](https://github.com/yanchenko/zeroclaw/pull/109) closed unmerged. #23: [33/33 scoped](https://github.com/yanchenko/zeroclaw/actions/runs/53067950749) and [Full green](https://github.com/yanchenko/zeroclaw/actions/runs/53073278228) on `ci/base`. |
+| 2 | Owned Gemini connection, bounded host PCM, exact broker routing | Draft [#110](https://github.com/yanchenko/zeroclaw/pull/110) at [`3c2fccc`](https://github.com/yanchenko/zeroclaw/commit/3c2fcccba172f5c5eb9fd457056c47cc7342aff8), Fast pending. Consolidates [#22](https://github.com/yanchenko/zeroclaw/pull/22), [#27](https://github.com/yanchenko/zeroclaw/pull/27) and [#26](https://github.com/yanchenko/zeroclaw/pull/26). Test host-driven consult, cancellation and exact routing including supported hook mutation. |
+| 3 | Named Gemini configuration and host binding | Draft [#111](https://github.com/yanchenko/zeroclaw/pull/111) at [`1349516f`](https://github.com/yanchenko/zeroclaw/commit/1349516f88986c49fa3144288c346245b87f7c93), synchronized to [#110](https://github.com/yanchenko/zeroclaw/commit/3c2fcccba172f5c5eb9fd457056c47cc7342aff8) (Fast pending). From [#41](https://github.com/yanchenko/zeroclaw/pull/41): selected setup, secret round trip and broker/host fixture. |
+| 4 | OpenAI GPT-Live official API | [#36](https://github.com/yanchenko/zeroclaw/pull/36), [#37](https://github.com/yanchenko/zeroclaw/pull/37), [#38](https://github.com/yanchenko/zeroclaw/pull/38), provider portion of [#88](https://github.com/yanchenko/zeroclaw/pull/88). Establish shared supervision and native client delegation through the actual agent dispatcher. |
+| 5 | Grok Voice official API | [#40](https://github.com/yanchenko/zeroclaw/pull/40), [#42](https://github.com/yanchenko/zeroclaw/pull/42), provider portion of [#87](https://github.com/yanchenko/zeroclaw/pull/87). Reuse the supervisor; validate xAI wire, audio and credentials. |
+| 6 | ChatGPT/GPT-Live subscription-connected mode | Candidates [#38](https://github.com/yanchenko/zeroclaw/pull/38), [#70](https://github.com/yanchenko/zeroclaw/pull/70), [#78](https://github.com/yanchenko/zeroclaw/pull/78). Separate PR; verify permission, entitlement, billing and protocol, with explicit auth mode and no paid fallback. |
+| 7 | Grok subscription-connected mode | Candidates [#42](https://github.com/yanchenko/zeroclaw/pull/42), [#78](https://github.com/yanchenko/zeroclaw/pull/78). Separate PR on the same broker; independently verify its permitted access and authentication. |
+| 8+ | Telegram Account call binding | Native admission/signaling [#43](https://github.com/yanchenko/zeroclaw/pull/43), [#44](https://github.com/yanchenko/zeroclaw/pull/44), media [#46](https://github.com/yanchenko/zeroclaw/pull/46), route/profile and consent [#48](https://github.com/yanchenko/zeroclaw/pull/48), [#53](https://github.com/yanchenko/zeroclaw/pull/53), [#78](https://github.com/yanchenko/zeroclaw/pull/78) and native portions of [#87](https://github.com/yanchenko/zeroclaw/pull/87)/[#88](https://github.com/yanchenko/zeroclaw/pull/88). Compose on the applicable provider stack. Outgoing calls ([#47](https://github.com/yanchenko/zeroclaw/pull/47)) and in-call context can have separate reviews. |
 
-Retain legacy fork source references and dependent branches until reviewed replacement trees, applicable CI, and downstream dependencies are verified. No need to import the entire historical prototype or submit a large mixed stack. Fork-specific CI infrastructure is not a product dependency.
+Phases 4 onward are source candidates for the restructured stack; the table is a current snapshot. Refresh links and status after restacking. Retain old references and dependent branches until replacements, exact-head CI and downstream dependencies are verified.
 
-### Backend hypotheses and validation plan
+### Provider contracts and validation
 
-| Backend | Proposed supported scope | Evidence required before acceptance |
-|---|---|---|
-| Gemini Live | Current broker and owned connection, named Gemini config, existing model-kind behavior. | Existing regression suite; two named profiles with exact selected setup; real broker/host PCM fixture; verify prior standalone behavior, wire setup and cancellation. |
-| OpenAI GPT-Live | Official API-key path, WebRTC `POST /v1/live/sessions`, with client delegation to the existing agent. | Fake-wire session setup/SDP, delegation/transcript context, audio and termination/cancellation; production dispatch and mode rejection; separately authorized live-call validation before claiming parity. |
-| Grok Voice | Explicit bearer API-key [speech-to-speech WebSocket](https://docs.grok.com/developers/model-capabilities/audio/speech-to-speech). | Same semantic scenarios on its actual wire adapter; PCM conversion, tracked playback/consumption, disconnect and late events. Revalidate #87's endpoint/model alias and supported settings against current docs before exposing them; independently authorized live call before claiming parity. |
-| Subscription modes | Optional, separately scoped; only if legitimate, supported and maintainable. | Provider documentation or confirmed authorization/entitlement basis, protocol stability and licensing review, explicit billing mode, expired/revoked authorization, no paid fallback, separately authorized live tests. |
+- **Gemini Live:** existing model-kind behavior and legacy setup/resumption; named profile selection, protected key round trip, owned host fixture.
+- **OpenAI GPT-Live:** official WebRTC [session creation](https://developers.openai.com/api/reference/resources/live/methods/create) (`POST /v1/live/sessions`), [client delegation](https://developers.openai.com/api/docs/guides/live-delegation?delegation-mode=client) and [session lifecycle](https://developers.openai.com/api/docs/guides/live-conversations), not the older Realtime API. `session.delegation.created` provides correlation metadata rather than task text. Use authorized application context and observed transcripts; return results by the same delegation ID. Test setup/SDP, native delegation, audio and `session.close` with terminal confirmation or bounded failure.
+- **Grok Voice:** official bearer API-key [speech-to-speech WebSocket](https://docs.grok.com/developers/model-capabilities/audio/speech-to-speech) (current example: `wss://api.grok.com/v1/realtime?model=grok-voice-latest`). Confirm the actual endpoint, model and voice capabilities before exposure; exercise PCM conversion, tracked playback and provider-specific events.
+- **GPT-Live and Grok subscriptions:** validate permitted access, actual entitlement, billing semantics and supported interfaces independently. Exercise selected account authentication, expiry/revocation, unavailable entitlement and no paid fallback. An undocumented or unverified path is a blocker, not evidence of support.
 
-The official OpenAI contract is [Live session creation](https://developers.openai.com/api/reference/resources/live/methods/create), [GPT-Live client delegation](https://developers.openai.com/api/docs/guides/live-delegation?delegation-mode=client) and [session lifecycle](https://developers.openai.com/api/docs/guides/live-conversations), not the older Realtime API. Select client delegation, not a provider-managed Responses backend. Native `session.delegation.created` carries an ID/timestamp but not task text; correlate it to observed transcript and authorized application context. The adapter maps logical consult/end authority to provider-native messages, including `session.close` and terminal confirmation or bounded failure, without inventing Gemini function calls. Recheck the exact provider protocol and eligibility before submission. Grok's current example uses `wss://api.grok.com/v1/realtime?model=grok-voice-latest`; treat this as a protocol reference, not a fixed forever endpoint or a claim about subscription access.
-
-Share semantic scenarios where behavior is identical; retain protocol-specific tests for wire formats, handoffs and side effects. Use production dispatcher, actual adapter paths and fake provider/media endpoints to exercise admission, routing, cancellation, replacement, backpressure and error handling without external credentials. Negative regressions must represent reachable contract/state transitions; synthetic malformed input tests are useful only where they exercise a real decoding or admission boundary. Confirm failing baseline and passing corrected tests for material regressions. Build with relevant features enabled and disabled; run scoped and applicable full hosted CI on exact reviewed commits before upstream submission. Mocked wire/CI success alone does not demonstrate a provider entitlement, live call, hearing or product readiness. Record those gaps instead of extrapolating from an old prototype.
+Use shared semantic scenarios through the production dispatcher and actual adapters with fake wire/media endpoints: exact admission, route mutation, call replacement, revocation, late output, backpressure, cancellation, error handling, and credential-mode rejection. Keep protocol-specific tests where the transports differ. Material regressions need a failing baseline and passing fix; include reachable lifecycle transitions rather than invented scenarios. Run applicable feature-enabled and feature-disabled hosted checks on exact reviewed heads, plus compatibility tests for standalone Gemini and existing text/STT/TTS behavior. Live claims require separately authorized tests: bidirectional audible calls, provider delegation and final shutdown. Mock wire and CI evidence do not establish provider entitlement or live parity.
 
 ### Alternatives considered
 
-- **Separate broker/channel per provider:** quicker for an isolated demo but duplicates ownership, dispatch/reply, persona and cancellation logic, and ties settings to the caller transport.
-- **Provider transport inside Telegram Account:** makes the first use case work but couples provider review to TDLib/tgcalls and forces future media hosts to extract the same boundary again.
-- **Reuse `voicehost` as the realtime provider layer:** [#7943](https://github.com/zeroclaw-labs/zeroclaw/issues/7943) is a sibling contract for an external host that owns ASR/TTS/audio while ZeroClaw handles text; it does not preserve native audio-to-audio provider turn-taking. Likewise [#7944](https://github.com/zeroclaw-labs/zeroclaw/issues/7944) tracks satellite/browser clients, not this provider boundary.
-- **Unify STT/TTS and realtime providers under a speculative generic voice API now:** deferred. Cascaded voice and realtime native voice have different capabilities and lifecycle; first share only the contract required by real backends.
-- **Only support Gemini:** valid baseline if there is no second backend evidence, but it does not meet the operator's provider-choice use case. Keep the Gemini-only implementation compatible and defer extension if the second backend cannot satisfy the shared contract.
+- **Independent broker per provider or embedded in Telegram:** quick prototypes, but duplicate lifecycle and routing or bind provider review to native Telegram dependencies.
+- **Reuse [voicehost #7943](https://github.com/zeroclaw-labs/zeroclaw/issues/7943):** external ASR/TTS hosts use its text-oriented contract; native realtime models need audio-to-audio turn-taking. [#7944](https://github.com/zeroclaw-labs/zeroclaw/issues/7944) tracks satellite clients, a separate boundary.
+- **Generalize all STT/TTS and realtime audio now:** premature. Share only the owned-session behavior demonstrated by working speech-to-speech providers.
+- **Keep Gemini-only:** compatible fallback if the second backend cannot meet the contract or the common code provides insufficient value.
 
 ### Non-goals
 
-- A browser, local microphone or satellite client, wake-word engine, new voicehost protocol, plugin/WIT streaming architecture, direct realtime-model tools, provider-managed Responses backend, or another agent runtime.
-- General Telegram feature parity, group/video calls, Bot API ordinary-account calls, new broad provider entitlement grants or automatic paid fallback.
-- Mandatory new transcript persistence, a transcript database, post-call summaries or unrelated channel/UI redesign. These can have separate requirements and consent.
-- Uniform provider capabilities, model defaults, voice catalogs, pricing, latency or subscription availability where the providers differ.
+Browser/local-microphone/satellite clients, wake-word or plugin streaming architecture; direct realtime-model tools or provider-managed Responses routing; group/video calls or general Telegram feature parity; new transcript storage, post-call summaries or unrelated UI changes.
 
-### Risks and mitigations
+### Risks, compatibility and rollout
 
-| Risk | Mitigation |
+| Risk | Requirement |
 |---|---|
-| Incorrect session/agent ownership, stale side effects or cross-call audio/context disclosure | Exact registered call/route and current consent at admission and handoff; one owned generation; bounded queues; cancellation of admitted work and suppression of stale output. Exercise rapid replacement, blocked writes, revocation and late events at real boundaries. |
-| Credential leakage, unexpected charges or unsupported subscription access | Named protected credentials, explicit auth mode and destination; no fallback; real eligibility checks; provider-specific usage/billing/availability disclosure and fail-closed proxy handling. |
-| Audio, transcript and prompt privacy | Disclose at startup/configuration the provider-visible audio, transcripts, prompts and resumption data, provider retention/data-use terms and transcription/token charges. Reuse voice-duplex session-active open/close events and the exact bound agent's existing history policy; no new transcript storage by default. |
-| Dependency and compatibility burden | Keep realtime providers feature-gated and disabled by default. Keep Rust/platform-specific dependencies isolated to the required adapters; prove feature-disabled builds and legacy Gemini/text/STT/TTS behavior. |
-| Abstracting ahead of evidence or submitting intertwined PRs | Require a real second backend before accepting common provider abstraction; split provider and transport dependencies and independently review each exact head against this proposal. Drop or revise any slice whose benefit cannot be demonstrated. |
+| Stale call effects or cross-peer disclosure | Exact owner and route receipts; bounded media and cancellation. Test replacement and late effects. Cancellation cannot undo an already committed external action. |
+| Credential leakage or unexpected charges | Protected named secrets, explicit auth mode/destination and proxy/TLS checks, no silent fallback. |
+| Provider visibility and history | Startup/configuration privacy disclosure for audio, transcripts, prompts, resumption data, provider retention/data-use and billing. Emit session-active open/close privacy events; reuse correctly scoped history. |
+| Dependency and compatibility burden | Isolate adapter dependencies, preserve legacy configuration and feature-disabled builds. |
 
-### Breaking change?
+No breaking change intended. Keep new providers and Voice activation opt-in. Submit small PRs in dependency order against current upstream, with exact validation. Roll back by disabling the affected mode or reverting its owning slice; preserve existing configuration and text service. Both subscription integrations are required target deliverables, but each is gated by verified permitted access; an unresolved provider restriction blocks that deliverable without blocking the official API path.
 
-No breaking change is intended. The existing Gemini-only and standalone channel configuration, default feature state, regular text channels and provider configurations remain valid. A named speech-to-speech profile is additive and inert until an authorized host selects it.
+### Decision and revisit surface
 
-### Rollout, rollback and decision/revisit surface
-
-Ship behind existing or narrowly scoped opt-in feature flags, with no new voice activation or credential selection by default. Review the phases in dependency order; upstream submissions should be small, target current upstream, cite the accepted decision when applicable, and report exact validation evidence. Roll back by disabling the affected mode/feature and reverting the owning PR in dependency order; do not destroy existing configuration or invalidate unrelated text service. Subscription modes may stay deferred indefinitely without blocking supported official API modes.
-
-**Decision requested:** accept or revise the owned-media/broker separation, typed provider selection, authorization invariants and incremental provider-first review order. Confirm how this extension relates to #8780/#10406 rather than assuming their acceptance extends to multiple backends. Decide which first slice is useful to review independently and whether subscription candidates belong in separate future proposals.
-
-Before requesting a Core decision, finish and independently review the fork restructuring, reconcile actual implementation against this RFC, record unresolved trade-offs, verify public protocol documentation and CI evidence, and prepare a stable proposal snapshot. This draft does not assert what maintainers will accept. Prototype or partial fork work is evidence to examine, not authority for the decision. Revisit or withdraw shared architecture changes if a second backend cannot meet the same contract or if the common layer adds complexity without enabling the stated use case.
+Accept or revise the host/provider ownership contract, named provider selection and provider-first order as an extension of #8780/#10406. Review the narrow Gemini slices on their merits; agree on common supervision once a second backend works. Reconcile the finished fork stack with this RFC after independent review. If the shared layer fails to deliver the stated use cases, revise it. If subscription access cannot be verified, record the unmet target and resolve or revisit it explicitly; do not represent it as supported. If Core considers the ownership change a bounded extension, continue through an ordinary design issue.
 
 ### Data hygiene checks
 
-- [x] No credentials, real user identifiers, private transcripts or account data in the example.
-- [x] Neutral project-focused language, placeholders and public project/source links.
-- [ ] Human sponsor confirms accountability and reviews the final proposal and evidence before filing.
+- [x] Placeholder credentials; no user identifiers, transcripts or account data.
+- [ ] Human sponsor confirms the final proposal and evidence before filing upstream.
