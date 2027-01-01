@@ -1113,9 +1113,15 @@ impl PendingApproval {
     ) -> bool {
         !destination.is_empty()
             && self.destination == destination
-            && self.offered_actions.as_ref().is_none_or(|actions| actions.contains(response))
+            && self
+                .offered_actions
+                .as_ref()
+                .is_none_or(|actions| actions.contains(response))
             && !(self.strict_session_prompt_approval
-                && matches!(response, zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove))
+                && matches!(
+                    response,
+                    zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove
+                ))
     }
 
     pub(crate) fn resolve(
