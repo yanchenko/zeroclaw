@@ -124,6 +124,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> GrokSession<S> {
     }
 }
 
+enum PendingPlayback {
+    Drain {
+        id: String,
+        receipt: oneshot::Receiver<()>,
+    },
+    Cut {
+        id: String,
+        receipt: oneshot::Receiver<()>,
+        // Physical consumption can race with the cut before the broker
+        // processes it. Keep the old receiver alive, never report it drained.
+        _old_receipt: Option<oneshot::Receiver<()>>,
+    },
+}
+
 #[cfg(test)]
 async fn map_events(
     mut handle: GrokHandle,
@@ -145,19 +159,47 @@ async fn map_events_inner(
         return Err(GrokFault::Closed);
     }
     send(OwnedVoiceEvent::Ready)?;
+    let mut pending = None;
     loop {
-        let event = tokio::select! {
+        enum Work {
+            Event(GrokEvent),
+            Receipt(std::result::Result<(), oneshot::error::RecvError>),
+        }
+        let work = tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
             _ = events.closed() => return Err(GrokFault::Closed),
             event = timeout_at(deadline, handle.event()) =>
-                event.map_err(|_| GrokFault::Timeout)?.ok_or(GrokFault::Closed)?,
+                Work::Event(event.map_err(|_| GrokFault::Timeout)?.ok_or(GrokFault::Closed)?),
+            result = async {
+                match pending.as_mut() {
+                    Some(PendingPlayback::Drain { receipt, .. } | PendingPlayback::Cut { receipt, .. }) => receipt.await,
+                    None => std::future::pending().await,
+                }
+            } => Work::Receipt(result),
         };
         // Tokio's timeout polls a ready inner future before its elapsed
         // timer. A queued event cannot restore an already-expired call.
         if stop.is_cancelled() || Instant::now() >= deadline {
             return Err(GrokFault::Closed);
         }
+        let event = match work {
+            Work::Event(event) => event,
+            Work::Receipt(result) => {
+                result.map_err(|_| GrokFault::Closed)?;
+                let (id, report) = match pending.take().ok_or(GrokFault::Protocol)? {
+                    PendingPlayback::Drain { id, .. } => (id, PlaybackReport::Drained),
+                    PendingPlayback::Cut { id, .. } => (id, PlaybackReport::Purged),
+                };
+                // A Drained command already in the mailbox can lose to VAD;
+                // the actor then returns Superseded, not continuation.
+                let verdict = handle.control.settle_playback(id, report, deadline).await?;
+                if report == PlaybackReport::Purged && verdict != PlaybackVerdict::Applied {
+                    return Err(GrokFault::Protocol);
+                }
+                continue;
+            }
+        };
         match event {
             GrokEvent::Audio(samples) => send(OwnedVoiceEvent::Audio(samples))?,
             GrokEvent::Consult {
@@ -188,18 +230,29 @@ async fn map_events_inner(
             GrokEvent::ResponseDone(response_id) => {
                 // Keep response identity ONLY here. The trusted media owner
                 // gets one one-shot marker attached to the final PCM frame.
+                if pending.is_some() {
+                    return Err(GrokFault::Protocol);
+                }
                 let (consumed, receipt) = oneshot::channel();
                 send(OwnedVoiceEvent::TurnCompleteTracked { consumed })?;
-                tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => return Err(GrokFault::Closed),
-                    _ = events.closed() => return Err(GrokFault::Closed),
-                    result = timeout_at(deadline, receipt) =>
-                        result.map_err(|_| GrokFault::Timeout)?.map_err(|_| GrokFault::Closed)?,
-                }
-                // This receipt is local Recorder FIFO consumption of the
-                // matching generation, not proof the remote party heard it.
-                handle.playback_drained(response_id, deadline).await?;
+                pending = Some(PendingPlayback::Drain {
+                    id: response_id,
+                    receipt,
+                });
+            }
+            GrokEvent::Interrupted(id) => {
+                let old = match pending.take() {
+                    Some(PendingPlayback::Drain { id: old, receipt }) if old == id => Some(receipt),
+                    None => None,
+                    _ => return Err(GrokFault::Protocol),
+                };
+                let (purged, receipt) = oneshot::channel();
+                send(OwnedVoiceEvent::TrackedInterrupted { purged })?;
+                pending = Some(PendingPlayback::Cut {
+                    id,
+                    receipt,
+                    _old_receipt: old,
+                });
             }
         }
     }
@@ -246,13 +299,64 @@ mod tests {
         };
         assert!(pending.try_recv().is_err());
         consumed.send(()).unwrap();
-        let Some(Command::Drain(id, _, reply)) =
+        let Some(Command::Playback(id, PlaybackReport::Drained, _, reply)) =
             timeout_at(deadline, pending.recv()).await.unwrap()
         else {
             panic!("missing exact drain")
         };
         assert_eq!(id, "exact-response");
-        reply.send(Ok(())).unwrap();
+        reply.send(Ok(PlaybackVerdict::Applied)).unwrap();
+        stop.cancel();
+        assert!(timeout_at(deadline, task).await.unwrap().unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn grok_owned_cut_waits_for_distinct_purge_then_next_tracked_drain() {
+        let (handle, input, mut pending) = fixture();
+        let stop = handle.control.stop.clone();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (tx, mut out) = mpsc::channel(16);
+        let task = ::zeroclaw_spawn::spawn!(map_events(handle, tx, deadline));
+        assert!(matches!(out.recv().await, Some(OwnedVoiceEvent::Ready)));
+        input
+            .send(GrokEvent::ResponseDone("old".into()))
+            .await
+            .unwrap();
+        let Some(OwnedVoiceEvent::TurnCompleteTracked { consumed }) = out.recv().await else {
+            panic!("old marker absent")
+        };
+        input
+            .send(GrokEvent::Interrupted("old".into()))
+            .await
+            .unwrap();
+        let Some(OwnedVoiceEvent::TrackedInterrupted { purged }) = out.recv().await else {
+            panic!("cut absent")
+        };
+        consumed.send(()).unwrap();
+        assert!(pending.try_recv().is_err());
+        purged.send(()).unwrap();
+        let Some(Command::Playback(id, PlaybackReport::Purged, _, reply)) =
+            timeout_at(deadline, pending.recv()).await.unwrap()
+        else {
+            panic!("purge absent")
+        };
+        assert_eq!(id, "old");
+        reply.send(Ok(PlaybackVerdict::Applied)).unwrap();
+        input
+            .send(GrokEvent::ResponseDone("new".into()))
+            .await
+            .unwrap();
+        let Some(OwnedVoiceEvent::TurnCompleteTracked { consumed }) = out.recv().await else {
+            panic!("new marker absent")
+        };
+        consumed.send(()).unwrap();
+        let Some(Command::Playback(id, PlaybackReport::Drained, _, reply)) =
+            timeout_at(deadline, pending.recv()).await.unwrap()
+        else {
+            panic!("new drain absent")
+        };
+        assert_eq!(id, "new");
+        reply.send(Ok(PlaybackVerdict::Applied)).unwrap();
         stop.cancel();
         assert!(timeout_at(deadline, task).await.unwrap().unwrap().is_ok());
     }

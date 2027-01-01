@@ -15,14 +15,19 @@ native-projection = [
   "dep:zeroclaw-spawn", "dep:tempfile", "dep:zeroclaw-api",
 ]
 web-onboarding = ["native-projection", "dep:qrcode", "dep:sha2", "dep:getrandom", "dep:zeroclaw-spawn"]
-# Explicit local ABI3 shim; never enabled in a default binary.
+# Explicit local ABI4 shim; rebuild the matching pinned library before use.
+# Native playback can purge queued TX after verified interruption; never enabled by default.
 native-calls = ["native-projection", "dep:tgcalls-native", "tgcalls-native/native", "zeroclaw-channels/channel-speech-to-speech", "dep:zeroclaw-gemini-live", "dep:zeroclaw-providers"]
-grok-subscription-ws = ["native-calls", "zeroclaw-channels/grok-subscription-ws", "dep:zeroclaw-providers"]
-gpt-subscription-rtc = ["native-calls", "zeroclaw-channels/gpt-subscription-rtc", "dep:zeroclaw-providers"]
+grok-subscription-ws = ["native-calls", "zeroclaw-channels/grok-live-subscription", "zeroclaw-providers/grok-live-subscription"]
+gpt-subscription-rtc = ["native-calls", "zeroclaw-channels/gpt-live-subscription", "zeroclaw-providers/gpt-live-subscription"]
+gpt-live-api = ["native-calls", "zeroclaw-channels/gpt-live-api", "zeroclaw-providers/gpt-live-api"]
+grok-live-api = ["native-calls", "zeroclaw-channels/grok-live-api"]
+gpt-live-subscription = ["gpt-subscription-rtc"]
+grok-live-subscription = ["grok-subscription-ws"]
 
 [dependencies]
 tdlib-native = { git = "https://github.com/yanchenko/tdlib-native", rev = "5971eec8062dad2cb8b39b8a6057e2da0b7eacb0", default-features = false, optional = true }
-tgcalls-native = { git = "https://github.com/yanchenko/tgcalls-native", rev = "7df0e81382fb9939fb37fe28537a6bd4ce0e03d2", default-features = false, optional = true }
+tgcalls-native = { git = "https://github.com/yanchenko/tgcalls-native", rev = "5dc8b6b76a9653e6dc5893428469ed8831e34b85", default-features = false, optional = true }
 zeroclaw-channels = { workspace = true, features = ["channel-telegram-account"], optional = true }
 zeroclaw-config = { workspace = true, optional = true }
 anyhow = { version = "1.0", optional = true }
@@ -43,6 +48,7 @@ tempfile = { version = "3.26", optional = true }
 zeroclaw-api = { workspace = true, optional = true }
 
 [dev-dependencies]
+zeroclaw-channels = { workspace = true, features = ["test-util"] }
 zeroclaw-api = { workspace = true, features = ["test-util"] }
 wiremock = "0.6"
 serde_json = "1.0"
