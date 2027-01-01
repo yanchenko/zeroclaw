@@ -4,36 +4,28 @@ Every model provider lives at `[providers.models.<type>.<alias>]`. `<type>` is a
 
 ## Named speech-to-speech providers
 
-The Speech-to-speech Providers section uses the typed namespace
-`providers.speech_to_speech.<family>.<alias>`. The currently available
-family is `gemini_live`:
+Configure Gemini Live under `providers.speech_to_speech.gemini_live.<alias>`:
 
 ```toml
-[providers.speech_to_speech.gemini_live.personal]
+[providers.speech_to_speech.gemini_live.default]
 api_key = "YOUR_GEMINI_KEY"
 model_kind = "native_audio"
-# model, voice, and temperature are optional. For half_cascade only,
-# language can specify a BCP-47 speech locale.
 ```
 
-A trusted media host selects the exact reference `gemini_live.personal` and
-invokes the existing owned speech broker (Rust:
-`SpeechToSpeechChannel::run_registered_named_gemini`) after authorizing its
-media owner. The provider sends only the broker's approved consult and
-end-session functions. An unknown alias or missing key is rejected; there is
-no alternate profile, legacy key, or provider fallback. The API key uses the
-existing protected config-secret storage. This direct named connector refuses
-an applicable configured proxy for the `model_provider.gemini` service,
-including an enabled explicit environment proxy before it is installed into
-the process environment; it rechecks the current proxy policy before connecting.
+`model`, `voice`, and `temperature` are optional. Set `model_kind = "half_cascade"`
+for half-cascade models; `language` accepts a BCP-47 locale for this mode only.
+Defaults match the standalone Gemini broker. The API key uses the existing
+config secret store.
 
-A profile does **not** activate a channel, authorize a call or provide a local
-microphone/speaker transport. The existing standalone
-`channels.speech_to_speech` configuration continues to work as before; an
-independently admitted host supplies PCM media and an already resolved broker
-persona. Model-kind defaults match the standalone broker. Provider-visible
-audio, prompt and transcript data remain subject to Gemini Live privacy and
-billing terms.
+An admitted media host supplies PCM audio and the broker persona, and selects
+a profile such as `gemini_live.default` through
+`SpeechToSpeechChannel::run_registered_named_gemini`. Unknown profiles and
+missing or blank keys fail before connecting, without fallback. The direct
+owned connector rejects an applicable configured or environment proxy.
+
+Existing `channels.speech_to_speech` configuration remains supported. Gemini
+Live receives caller audio, transcripts and prompts; provider retention and
+[usage charges](../channels/voice.md#speech-to-speech-broker-gemini-live) apply.
 
 ## Minimal working example
 

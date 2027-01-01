@@ -268,63 +268,81 @@ async fn owned_voice_revoked_admission_never_enters_a_modifying_hook() {
 }
 
 #[tokio::test]
-async fn ordinary_hook_cannot_invent_an_unregistered_speech_envelope() {
-    for target in [
-        ("speech_to_speech", None),
-        ("speech_to_speech", Some("not-registered")),
-        ("speech_to_speech.not-registered", None),
-    ] {
-        let channel = mock_channel("webhook");
-        let provider = Arc::new(HistoryCaptureModelProvider::default());
-        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
-        hooks.register(Box::new(VoiceIngressHook {
-            calls: hook_calls.clone(),
-            rewrite_id: false,
-            target: Some(target),
-        }));
-        let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
-            channel,
-            provider.clone(),
-            zeroclaw_config::schema::Config::default(),
-            zeroclaw_config::schema::AliasedAgentConfig::default(),
-            "test-provider",
-            Some(Arc::new(hooks)),
-        );
-        let mut original = ChannelMessage::new(
-            "synthetic-ordinary",
-            "owner",
-            "owner",
-            "ordinary input",
-            "webhook",
-            1,
-        );
-        original.explicitly_addressed = true;
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        tx.send(original).await.unwrap();
-        drop(tx);
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            run_message_dispatch_loop(
-                rx,
-                AgentRouter::multi(
-                    HashMap::from([("test-agent".into(), ctx)]),
-                    HashMap::from([("webhook".into(), "test-agent".into())]),
-                    None,
-                    None,
-                    None,
-                ),
-                1,
-            ),
-        )
-        .await
-        .unwrap();
-        assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(
-            provider.calls.lock().unwrap().is_empty(),
-            "hook-created invalid speech route reached the agent: {target:?}"
-        );
-    }
+async fn ordinary_hook_cannot_redirect_to_registered_owned_speech_composite_key() {
+    let ordinary = mock_channel("webhook");
+    let speech: Arc<dyn Channel> =
+        Arc::new(SpeechToSpeechChannel::new_owned("gemini", "voice-owner").unwrap());
+    let registry = Arc::new(HashMap::from([
+        ("webhook".into(), ordinary.clone()),
+        ("speech_to_speech.gemini".into(), speech.clone()),
+    ]));
+    let ordinary_provider = Arc::new(HistoryCaptureModelProvider::default());
+    let speech_provider = Arc::new(HistoryCaptureModelProvider::default());
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+    hooks.register(Box::new(VoiceIngressHook {
+        calls: hook_calls.clone(),
+        rewrite_id: false,
+        // A modifying hook can supply the exact registry key as an inbound
+        // channel name, but the owned adapter requires the canonical envelope.
+        target: Some(("speech_to_speech.gemini", None)),
+    }));
+    let mut ordinary_ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+        ordinary,
+        ordinary_provider.clone(),
+        Default::default(),
+        Default::default(),
+        "ordinary-provider",
+        Some(Arc::new(hooks)),
+    );
+    let inner = Arc::get_mut(&mut ordinary_ctx).unwrap();
+    inner.agent_alias = Arc::new("ordinary-owner".into());
+    inner.channels_by_name = registry.clone();
+    let mut speech_ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+        speech,
+        speech_provider.clone(),
+        Default::default(),
+        Default::default(),
+        "voice-provider",
+        None,
+    );
+    let inner = Arc::get_mut(&mut speech_ctx).unwrap();
+    inner.agent_alias = Arc::new("voice-owner".into());
+    inner.channels_by_name = registry;
+    let router = AgentRouter::multi(
+        HashMap::from([
+            ("ordinary-owner".into(), ordinary_ctx),
+            ("voice-owner".into(), speech_ctx),
+        ]),
+        HashMap::from([
+            ("webhook".into(), "ordinary-owner".into()),
+            ("speech_to_speech.gemini".into(), "voice-owner".into()),
+        ]),
+        None,
+        None,
+        None,
+    );
+    let mut original = ChannelMessage::new(
+        "ordinary-message",
+        "owner",
+        "owner",
+        "ordinary input",
+        "webhook",
+        1,
+    );
+    original.explicitly_addressed = true;
+    let (tx, rx) = mpsc::channel(1);
+    tx.send(original).await.unwrap();
+    drop(tx);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_message_dispatch_loop(rx, router, 1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+    assert!(ordinary_provider.calls.lock().unwrap().is_empty());
+    assert!(speech_provider.calls.lock().unwrap().is_empty());
 }
 #[tokio::test]
 async fn owned_gemini_media_dispatcher_relays_exact_agent_result() {
@@ -332,27 +350,41 @@ async fn owned_gemini_media_dispatcher_relays_exact_agent_result() {
     use zeroclaw_gemini_live::session::Session;
     use zeroclaw_gemini_live::transport::FakeTransport;
     use zeroclaw_gemini_live::types::Model;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let call = Arc::new(SpeechToSpeechChannel::new_owned("gemini-media", "fixture-owner").unwrap());
+    let scenario = async {
+        let call =
+            Arc::new(SpeechToSpeechChannel::new_owned("gemini-media", "fixture-owner").unwrap());
         let provider = Arc::new(HistoryCaptureModelProvider::default());
         let channel: Arc<dyn Channel> = call.clone();
         let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
-            channel.clone(), provider.clone(), zeroclaw_config::schema::Config::default(),
-            zeroclaw_config::schema::AliasedAgentConfig::default(), "test-provider", None,
+            channel.clone(),
+            provider.clone(),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
         );
         let inner = Arc::get_mut(&mut ctx).unwrap();
         inner.agent_alias = Arc::new("fixture-owner".into());
-        inner.channels_by_name = Arc::new(HashMap::from([("speech_to_speech.gemini-media".into(), channel)]));
+        inner.channels_by_name = Arc::new(HashMap::from([(
+            "speech_to_speech.gemini-media".into(),
+            channel,
+        )]));
         let router = AgentRouter::multi(
             HashMap::from([("fixture-owner".into(), ctx)]),
-            HashMap::from([("speech_to_speech.gemini-media".into(), "fixture-owner".into())]),
-            None, None, None,
+            HashMap::from([(
+                "speech_to_speech.gemini-media".into(),
+                "fixture-owner".into(),
+            )]),
+            None,
+            None,
+            None,
         );
         let mut fake = FakeTransport::new(true);
         fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
         fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"fixture-call","args":{"prompt":"owner-media-fact-841"}}]}}"#.to_vec());
         let sent = fake.sent.clone();
-        let config: zeroclaw_config::schema::Config = toml::from_str(r#"
+        let config: zeroclaw_config::schema::Config = toml::from_str(
+            r#"
 [providers.speech_to_speech.gemini_live.other]
 api_key = "wrong-fixture-key"
 model = "other-model"
@@ -362,7 +394,7 @@ api_key = "selected-fixture-key"
 model_kind = "half_cascade"
 model = "gemini-3.1-flash-live-preview"
 voice = "Kore"
-language = "ru-RU"
+language = "en-US"
 temperature = 0.4
 
 [providers.speech_to_speech.gemini_live.no_key]
@@ -372,7 +404,9 @@ api_key = "  "
 
 [providers.speech_to_speech.gemini_live.Bad]
 api_key = "invalid-alias-key"
-"#).unwrap();
+"#,
+        )
+        .unwrap();
         let selected = SpeechToSpeechProviderRef::new("gemini_live.selected");
         let owner = tokio_util::sync::CancellationToken::new();
         let (endpoint, media) = admitted_call_media("gemini-media", &owner).unwrap();
@@ -382,14 +416,30 @@ api_key = "invalid-alias-key"
             let call = call.clone();
             ::zeroclaw_spawn::spawn!(async move { call.listen(tx).await })
         };
-        while !call.registered_media_ready() { tokio::task::yield_now().await; }
-        for invalid in ["gemini_live.unknown", "gpt_live.selected", "gemini_live.no_key", "gemini_live.blank_key", "gemini_live.Bad"] {
+        while !call.registered_media_ready() {
+            tokio::task::yield_now().await;
+        }
+        for invalid in [
+            "gemini_live.unknown",
+            "gpt_live.selected",
+            "gemini_live.no_key",
+            "gemini_live.blank_key",
+            "gemini_live.Bad",
+        ] {
             let invalid_owner = CancellationToken::new();
-            let (invalid_endpoint, invalid_media) = admitted_call_media("gemini-media", &invalid_owner).unwrap();
-            assert!(call.run_registered_named_gemini_with_connector(
-                invalid_media, &config, &SpeechToSpeechProviderRef::new(invalid), "test broker",
-                |_| async { panic!("invalid named profile reached connector") },
-            ).await.is_err());
+            let (invalid_endpoint, invalid_media) =
+                admitted_call_media("gemini-media", &invalid_owner).unwrap();
+            assert!(
+                call.run_registered_named_gemini_with_connector(
+                    invalid_media,
+                    &config,
+                    &SpeechToSpeechProviderRef::new(invalid),
+                    "test broker",
+                    |_| async { panic!("invalid named profile reached connector") },
+                )
+                .await
+                .is_err()
+            );
             assert!(invalid_endpoint.is_closed());
         }
 
@@ -402,34 +452,69 @@ api_key = "invalid-alias-key"
             proxied.proxy.scope = scope;
             proxied.proxy.https_proxy = Some("http://localhost:12345".into());
             let proxy_owner = CancellationToken::new();
-            let (proxy_endpoint, proxy_media) = admitted_call_media("gemini-media", &proxy_owner).unwrap();
-            assert!(call.run_registered_named_gemini_with_connector(
-                proxy_media, &proxied, &selected, "test broker",
-                |_| async { panic!("unsupported proxy reached connector") },
-            ).await.is_err());
+            let (proxy_endpoint, proxy_media) =
+                admitted_call_media("gemini-media", &proxy_owner).unwrap();
+            assert!(
+                call.run_registered_named_gemini_with_connector(
+                    proxy_media,
+                    &proxied,
+                    &selected,
+                    "test broker",
+                    |_| async { panic!("unsupported proxy reached connector") },
+                )
+                .await
+                .is_err()
+            );
             assert!(proxy_endpoint.is_closed());
         }
 
         let driver = ::zeroclaw_spawn::spawn!(async move {
-            call.run_registered_named_gemini_with_connector(media, &config, &selected, "test broker", |client| {
-                assert_eq!(client.api_key, "selected-fixture-key");
-                assert!(matches!(client.model, Model::HalfCascade));
-                assert_eq!(client.setup.model_id_override.as_deref(), Some("gemini-3.1-flash-live-preview"));
-                assert_eq!(client.setup.voice, "Kore");
-                assert_eq!(client.setup.language.as_deref(), Some("ru-RU"));
-                assert_eq!(client.setup.temperature, 0.4);
-                assert_eq!(client.setup.functions.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["consult_agent", "end_session"]);
-                Session::connect_once_with_transport(client, fake)
-            }).await
+            call.run_registered_named_gemini_with_connector(
+                media,
+                &config,
+                &selected,
+                "test broker",
+                |client| {
+                    assert_eq!(client.api_key, "selected-fixture-key");
+                    assert!(matches!(client.model, Model::HalfCascade));
+                    assert_eq!(
+                        client.setup.model_id_override.as_deref(),
+                        Some("gemini-3.1-flash-live-preview")
+                    );
+                    assert_eq!(client.setup.voice, "Kore");
+                    assert_eq!(client.setup.language.as_deref(), Some("en-US"));
+                    assert_eq!(client.setup.temperature, 0.4);
+                    assert_eq!(
+                        client
+                            .setup
+                            .functions
+                            .iter()
+                            .map(|f| f.name.as_str())
+                            .collect::<Vec<_>>(),
+                        ["consult_agent", "end_session"]
+                    );
+                    Session::connect_once_with_transport(client, fake)
+                },
+            )
+            .await
         });
         loop {
-            if sent.lock().unwrap().iter().any(|frame| frame.contains("response-1")) { break; }
+            if sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|frame| frame.contains("response-1"))
+            {
+                break;
+            }
             tokio::task::yield_now().await;
         }
         assert!(endpoint.capture([19; 320]));
         let expected = zeroclaw_gemini_live::wire::build_realtime_input(&[19; 320]);
         loop {
-            if sent.lock().unwrap().iter().any(|frame| frame == &expected) { break; }
+            if sent.lock().unwrap().iter().any(|frame| frame == &expected) {
+                break;
+            }
             tokio::task::yield_now().await;
         }
         owner.cancel();
@@ -441,7 +526,10 @@ api_key = "invalid-alias-key"
         let calls = provider.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert!(format!("{:?}", calls[0]).contains("owner-media-fact-841"));
-    }).await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(10), scenario)
+        .await
+        .unwrap();
 }
 
 /// The first delegated text turn is parked before it can offer a tool. A

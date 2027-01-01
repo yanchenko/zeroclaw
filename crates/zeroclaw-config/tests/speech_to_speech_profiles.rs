@@ -9,7 +9,7 @@ const PROFILE_TOML: &str = r#"
 model = "gemini-3.1-flash-live-preview"
 model_kind = "half_cascade"
 voice = "Kore"
-language = "ru-RU"
+language = "en-US"
 temperature = 0.4
 api_key = "fixture-gemini-key"
 
@@ -35,7 +35,7 @@ fn named_gemini_profiles_round_trip_with_exact_family_alias_and_defaults() {
     );
     assert_eq!(profile.model_kind, ModelKind::HalfCascade);
     assert_eq!(profile.voice.as_deref(), Some("Kore"));
-    assert_eq!(profile.language.as_deref(), Some("ru-RU"));
+    assert_eq!(profile.language.as_deref(), Some("en-US"));
     assert_eq!(profile.temperature, Some(0.4));
     let Some(SpeechToSpeechProviderEntry::GeminiLive(work)) =
         providers.find(&SpeechToSpeechProviderRef::new("gemini_live.work"))
