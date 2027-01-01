@@ -242,7 +242,7 @@ pub fn build_sop_engine_with_capability(
         engine = engine.with_execution_capability(execution_capability);
     }
     engine.reload(install_root);
-    engine.restore_runs();
+    engine.restore_runs_defer_protected();
     let engine = Arc::new(Mutex::new(engine));
     let audit = Arc::new(SopAuditLogger::new(audit_memory));
     (engine, audit)

@@ -650,6 +650,23 @@ impl SopEngine {
         self.resolve_via_broker_inner(run_id, decision, principal, false)
     }
 
+    /// Resolve under a serialized transport-authority boundary without waiting
+    /// behind a store writer. The durable broker remains the transition owner.
+    pub fn resolve_via_broker_deferred_nonblocking(
+        &mut self,
+        run_id: &str,
+        decision: super::approval::ApprovalDecision,
+        principal: super::approval::ApprovalPrincipal,
+    ) -> Result<super::approval::BrokerOutcome> {
+        anyhow::ensure!(
+            !self.is_park_persist_pending(run_id),
+            "SOP gate park is not durably persisted"
+        );
+        self.with_nonblocking_store(|engine| {
+            engine.resolve_via_broker_deferred(run_id, decision, principal)
+        })
+    }
+
     fn resolve_via_broker_inner(
         &mut self,
         run_id: &str,
@@ -695,6 +712,16 @@ impl SopEngine {
     /// Reconstruct in-flight runs from the store at startup (durable backends).
     /// No-op for the in-memory default. Does not overwrite already-present runs.
     pub fn restore_runs(&mut self) {
+        self.restore_runs_with_protected_defer(false);
+    }
+
+    /// Daemon startup restores before native registration. Protected notices
+    /// are reconciled from current parked state once that route is ready.
+    pub fn restore_runs_defer_protected(&mut self) {
+        self.restore_runs_with_protected_defer(true);
+    }
+
+    fn restore_runs_with_protected_defer(&mut self, defer_protected: bool) {
         match self.store.load_active_runs() {
             Ok(runs) => {
                 let mut restored = 0usize;
@@ -862,7 +889,10 @@ impl SopEngine {
                 // by a newly parked run. Restored runs already released any claim,
                 // so this is delivery recovery only, not another park transition.
                 for run_id in replay_parked_requests {
-                    self.notify_park_request(&run_id);
+                    self.notify_park_request_filtered(&run_id, |route| {
+                        !defer_protected || !super::approval::channel_route::parse_approval_route(route)
+                            .is_some_and(|(key, _)| zeroclaw_config::cron_delivery::is_private_account_delivery_namespace(key))
+                    });
                 }
                 if restored > 0 {
                     let span = ::zeroclaw_log::info_span!(
@@ -3339,6 +3369,60 @@ impl SopEngine {
     /// with no policy, a policy with no request route, or a delivery error all leave
     /// the (already-parked, already-durable) gate untouched.
     fn notify_park_request(&self, run_id: &str) {
+        self.notify_park_request_filtered(run_id, |_| true);
+    }
+
+    /// Snapshot the currently parked requests for one exact protected route
+    /// immediately before native channel publication. This is not a send queue.
+    pub fn protected_gate_recovery_candidates(
+        &self,
+        key: &str,
+        target: &str,
+    ) -> Vec<(String, u32)> {
+        let route = format!("{key}:{target}");
+        self.active_runs
+            .values()
+            .filter(|run| {
+                matches!(
+                    run.status,
+                    SopRunStatus::WaitingApproval | SopRunStatus::PausedCheckpoint
+                ) && !self.is_park_persist_pending(&run.run_id)
+                    && self
+                        .current_step_policy_name(&run.run_id)
+                        .is_some_and(|policy| {
+                            super::approval::ApprovalNoticeKind::Request
+                                .configured_route(self.approval_config(), &policy)
+                                == Some(route.as_str())
+                        })
+            })
+            .map(|run| (run.run_id.clone(), run.revision))
+            .collect()
+    }
+
+    /// Once per native registration, re-surface only still-current snapshot
+    /// gates after consent is ready. A changed revision/route is never replayed.
+    pub fn recover_protected_gate_requests(
+        &self,
+        key: &str,
+        target: &str,
+        candidates: &[(String, u32)],
+    ) {
+        let route = format!("{key}:{target}");
+        for (run_id, revision) in candidates {
+            if self.active_runs.get(run_id).is_some_and(|run| {
+                run.revision == *revision
+                    && matches!(
+                        run.status,
+                        SopRunStatus::WaitingApproval | SopRunStatus::PausedCheckpoint
+                    )
+            }) && !self.is_park_persist_pending(run_id)
+            {
+                self.notify_park_request_filtered(run_id, |current| current == route);
+            }
+        }
+    }
+
+    fn notify_park_request_filtered(&self, run_id: &str, accepts: impl FnOnce(&str) -> bool) {
         let Some(run) = self.get_run(run_id) else {
             return;
         };
@@ -3374,10 +3458,13 @@ impl SopEngine {
             return;
         };
         let broker = self.approval_broker();
-        if let Some(route) = broker.request_route(self.approval_config(), &policy_name) {
+        if let Some(route) = broker.request_route(self.approval_config(), &policy_name)
+            && accepts(&route)
+        {
             broker.deliver_request(
                 &route,
                 &super::approval::GateNotice {
+                    policy_name: &policy_name,
                     run_id,
                     sop_name: &sop_name,
                     step,

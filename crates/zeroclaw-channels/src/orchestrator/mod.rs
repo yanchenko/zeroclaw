@@ -9728,10 +9728,10 @@ fn is_telegram_account_namespace(kind: &str) -> bool {
         || kind.starts_with("telegram_account.")
 }
 
-/// Initial private-account surface is plain text only. Control messages are
-/// not offered to the existing early SOP/stop handlers for this route.
-fn telegram_account_plain_message(msg: &ChannelMessage) -> bool {
-    if msg.channel != TELEGRAM_ACCOUNT_KIND
+/// Strict native text envelope shared by ordinary turns and the narrow gate
+/// control path. Other controls remain excluded.
+fn telegram_account_text_envelope(msg: &ChannelMessage) -> bool {
+    !(msg.channel != TELEGRAM_ACCOUNT_KIND
         || msg.channel_alias.as_deref().is_none_or(|a| a.is_empty())
         || msg.id.is_empty()
         || msg.sender.is_empty()
@@ -9753,18 +9753,33 @@ fn telegram_account_plain_message(msg: &ChannelMessage) -> bool {
         || msg.voice_origin
         || msg.content.trim().is_empty()
         || msg.content.len() > 16 * 1024
-        || msg.content.trim_start().starts_with('/')
-    {
+        || msg.content.trim_start().starts_with('/'))
+}
+
+fn telegram_account_gate_text(msg: &ChannelMessage) -> bool {
+    if !telegram_account_text_envelope(msg) {
         return false;
     }
-    // Gate-answer text is also outside the initial ordinary-text capability.
     let mut words = msg.content.split_whitespace();
-    !matches!(
-        (words.next(), words.next(), words.next()),
-        (Some(choice), Some(_), None)
-            if zeroclaw_api::channel::GateChoiceKind::from_id(choice)
+    matches!((words.next(), words.next()),
+        (Some(choice), Some(reference)) if
+            zeroclaw_api::channel::GateChoiceKind::from_id(choice)
                 .is_some_and(|kind| !kind.collects_text())
+                && (reference.starts_with("run-") || reference.starts_with("det-"))
     )
+}
+
+fn telegram_account_plain_message(msg: &ChannelMessage) -> bool {
+    if !telegram_account_text_envelope(msg) || telegram_account_gate_text(msg) {
+        return false;
+    }
+    // Preserve the existing two-token approval-control reservation. Longer
+    // ordinary requests such as "approve this plan please" remain model input.
+    let mut words = msg.content.split_whitespace();
+    !matches!((words.next(), words.next(), words.next()),
+        (Some(choice), Some(_), None) if
+            zeroclaw_api::channel::GateChoiceKind::from_id(choice)
+                .is_some_and(|kind| !kind.collects_text()))
 }
 
 /// A trusted receipt identity cannot be reassigned by a modifying hook.
@@ -15063,6 +15078,171 @@ fn telegram_sop_reply_is_peer_authorized(
     crate::allowlist::is_identity_allowed(&peers, &identities, crate::allowlist::Match::Sensitive)
 }
 
+/// Native gate responses resolve inside the account actor's serialized
+/// authority boundary, before hooks, ordinary turns or other controls.
+async fn dispatch_protected_account_sop_gate(
+    router: &AgentRouter,
+    msg: &ChannelMessage,
+    channel: &Arc<dyn Channel>,
+    ctx: &ChannelRuntimeContext,
+) {
+    use zeroclaw_api::channel::GateChoiceKind;
+    use zeroclaw_runtime::sop::approval::{ApprovalDecision, ApprovalPrincipal};
+    let mut words = msg.content.split_whitespace();
+    let (Some(choice), Some(reference), None) = (words.next(), words.next(), words.next()) else {
+        return;
+    };
+    let (run_id, revision) = parse_gate_reference(reference);
+    let canonical = if revision == 0 {
+        run_id.clone()
+    } else {
+        format!("{run_id}#{revision}")
+    };
+    if reference != canonical {
+        return;
+    }
+    let key = channel_key_for_message(msg);
+    let Some(engine) = router.sop_engine.clone() else {
+        return;
+    };
+    let decision = match GateChoiceKind::from_id(choice) {
+        Some(GateChoiceKind::Approve) => ApprovalDecision::Approve,
+        Some(GateChoiceKind::Deny) => ApprovalDecision::Deny {
+            reason: Some(format!("denied by {} via {key}", msg.sender)),
+        },
+        _ => return,
+    };
+    let sender = msg.sender.clone();
+    let platform_sender = msg.platform_sender_id.clone();
+    let recipient = msg.reply_target.clone();
+    let agent = ctx.agent_alias.clone();
+    let live = ctx.live_config.clone();
+    let config = ctx.prompt_config.clone();
+    let audit = router.sop_audit.clone();
+    let sink = router.sop_driver_sink.clone();
+    let capability = router.execution_capability.clone();
+    let handle = tokio::runtime::Handle::current();
+    let effect_agent = agent.clone();
+    let result = channel
+        .resolve_protected_sop_gate(
+            msg,
+            &agent,
+            Box::new(move || {
+                let live_config = live.read();
+                let alias = zeroclaw_config::cron_delivery::telegram_account_delivery_alias(&key)
+                    .context("protected gate route invalid")?;
+                let profile = live_config.telegram_account_web_profile(alias, &effect_agent)?;
+                anyhow::ensure!(
+                    recipient == profile.owner_chat_id.to_string()
+                        && sender == profile.owner_id.to_string()
+                        && platform_sender.as_deref() == Some(sender.as_str()),
+                    "protected gate owner mismatch"
+                );
+                let outcome = {
+                    let mut guard = engine.try_lock().map_err(|_| {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Reject
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                            "SOP engine busy or unavailable"
+                        );
+                        anyhow::Error::msg("SOP engine busy or unavailable")
+                    })?;
+                    let run = guard
+                        .active_runs()
+                        .get(&run_id)
+                        .context("SOP gate absent")?;
+                    anyhow::ensure!(
+                        run.revision == revision
+                            && matches!(
+                                run.status,
+                                zeroclaw_runtime::sop::types::SopRunStatus::WaitingApproval
+                                    | zeroclaw_runtime::sop::types::SopRunStatus::PausedCheckpoint
+                            )
+                            && text_gate_reply_matches_approval_route(
+                                &guard,
+                                &run_id,
+                                std::slice::from_ref(&key),
+                                &recipient
+                            ),
+                        "protected SOP gate reference or route no longer current"
+                    );
+                    let policy = guard
+                        .current_step_policy_name(&run_id)
+                        .context("SOP gate policy absent")?;
+                    let previous = guard
+                        .approval_config()
+                        .policies
+                        .get(&policy)
+                        .context("SOP policy absent")?;
+                    let current = live_config
+                        .sop
+                        .approval
+                        .policies
+                        .get(&policy)
+                        .context("SOP policy removed")?;
+                    anyhow::ensure!(
+                        previous.required_group == current.required_group
+                            && previous.quorum == current.quorum
+                            && guard.config().approval_mode == live_config.sop.approval_mode
+                            && guard
+                                .approval_broker()
+                                .reply_routes(&live_config.sop.approval, &policy)
+                                .contains(&format!("{key}:{recipient}"))
+                            && current
+                                .required_group
+                                .as_ref()
+                                .filter(|group| !group.is_empty())
+                                .is_none_or(|group| guard
+                                    .approval_config()
+                                    .groups
+                                    .get(group)
+                                    .map(|g| &g.members)
+                                    == live_config
+                                        .sop
+                                        .approval
+                                        .groups
+                                        .get(group)
+                                        .map(|g| &g.members)),
+                        "protected SOP gate policy changed"
+                    );
+                    guard.resolve_via_broker_deferred_nonblocking(
+                        &run_id,
+                        decision,
+                        ApprovalPrincipal::channel(key, Some(sender)),
+                    )?
+                };
+                drop(live_config);
+                // A committed broker decision must not lose its driver if the actor
+                // completion itself times out.
+                handle.spawn(async move {
+                    let handles = sink.as_ref().map(|sink| sink.handles());
+                    zeroclaw_runtime::sop::drive_resumed_broker_action_with_capability(
+                        &config,
+                        engine,
+                        audit,
+                        handles.as_ref(),
+                        &outcome,
+                        capability,
+                    );
+                });
+                Ok(())
+            }),
+        )
+        .await;
+    if let Err(error) = result {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_attrs(::serde_json::json!({"error": error.to_string()})),
+            "protected SOP gate response rejected or unconfirmed"
+        );
+    }
+}
+
 /// Resolve a SOP gate answered from a chat channel. Two answer forms converge
 /// here, per the channel-agnostic gate-prompt seam:
 ///
@@ -15588,7 +15768,7 @@ async fn run_message_dispatch_loop_until_cancelled(
             let Some(channel) = find_channel_for_message(&ctx.channels_by_name, &msg) else {
                 continue;
             };
-            if (private && !private_account_message(&msg))
+            if (private && !private_account_message(&msg) && !telegram_account_gate_text(&msg))
                 || ((private || channel.requires_individual_ingress())
                     && (router
                         .owner_by_channel_key
@@ -15617,6 +15797,13 @@ async fn run_message_dispatch_loop_until_cancelled(
                     continue;
                 }
             }
+        }
+        if telegram_account_gate_text(&msg) {
+            if let (Some(receipt), Some(ctx)) = (&ingress_receipt, router.resolve(&msg)) {
+                dispatch_protected_account_sop_gate(&router, &msg, &receipt.channel, &ctx).await;
+                receipt.control_returned("gate").await;
+            }
+            continue;
         }
         let strict_voice = ingress_receipt
             .as_ref()
@@ -18259,6 +18446,139 @@ pub fn live_channel_map_for_agent(
         .as_deref()
         .map(|available| channel_map_for_agent(config, agent_alias, available))
         .unwrap_or_default()
+}
+
+/// Validate a configured candidate without claiming native delivery readiness.
+pub fn protected_sop_gate_owner<'a>(
+    config: &'a Config,
+    key: &str,
+    target: &str,
+) -> Result<&'a str> {
+    let alias = zeroclaw_config::cron_delivery::telegram_account_delivery_alias(key)
+        .context("protected SOP gate requires an exact text route")?;
+    let (owner, profile) = config
+        .agents
+        .keys()
+        .find_map(|agent| {
+            config
+                .telegram_account_web_profile(alias, agent)
+                .ok()
+                .map(|profile| (agent, profile))
+        })
+        .context("protected SOP gate owner unavailable")?;
+    anyhow::ensure!(
+        target == profile.owner_chat_id.to_string(),
+        "protected SOP gate target is not the enrolled owner"
+    );
+    Ok(owner.as_str())
+}
+
+/// One registration's deferred startup recovery. The durable parked runs,
+/// not a separate notification store, are the recovery source of truth.
+#[cfg(any(test, feature = "channel-telegram-account"))]
+async fn recover_native_sop_gates_once(
+    channel: Arc<crate::telegram_account::TelegramAccountChannel>,
+    engine: Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>,
+    key: String,
+    target: String,
+    candidates: Vec<(String, u32)>,
+    cancel: CancellationToken,
+) {
+    if !candidates.is_empty()
+        && channel.wait_protected_gate_ready(&cancel).await
+        && let Ok(engine) = engine.lock()
+        && !cancel.is_cancelled()
+    {
+        engine.recover_protected_gate_requests(&key, &target, &candidates);
+    }
+}
+
+/// Gate-only lookup of the already registered native account. Never publish
+/// the protected account through the generic approval channel map.
+pub fn resolve_protected_sop_gate_channel(
+    live: &zeroclaw_config::live::LiveConfigHandle,
+    lifecycle: &zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator,
+    policy_name: &str,
+    kind: zeroclaw_runtime::sop::approval::ApprovalNoticeKind,
+    key: &str,
+    target: &str,
+) -> Result<(
+    Arc<dyn Channel>,
+    String,
+    zeroclaw_api::channel::ProtectedSopGateHandoff,
+)> {
+    let config = live.try_read().context("protected SOP gate config busy")?;
+    let owner = protected_sop_gate_owner(&config, key, target)?.to_owned();
+    let alias = zeroclaw_config::cron_delivery::telegram_account_delivery_alias(key)
+        .context("protected SOP gate route invalid")?;
+    let route = format!("{key}:{target}");
+    anyhow::ensure!(
+        kind.configured_route(&config.sop.approval, policy_name) == Some(route.as_str()),
+        "protected SOP gate originating policy route no longer configured"
+    );
+    let channel = CRON_CHANNEL_REGISTRY
+        .try_read()
+        .ok()
+        .and_then(|registry| {
+            registry
+                .as_deref()
+                .and_then(|registry| registry.get(key))
+                .cloned()
+        })
+        .filter(|channel| {
+            channel.name() == TELEGRAM_ACCOUNT_KIND
+                && channel.alias() == alias
+                && channel.requires_individual_ingress()
+                && channel.role()
+                    == zeroclaw_api::attribution::Role::Channel(
+                        zeroclaw_api::attribution::ChannelKind::TelegramAccount,
+                    )
+        })
+        .context("protected SOP gate registered channel unavailable")?;
+    drop(config);
+    let generation = lifecycle.alias_generation(&owner);
+    let lifecycle = lifecycle.clone();
+    let live = live.clone();
+    let policy_name = policy_name.to_owned();
+    let key = key.to_owned();
+    let target = target.to_owned();
+    let captured_owner = owner.clone();
+    let exact = Arc::downgrade(&channel);
+    let authority: zeroclaw_api::channel::ProtectedSopGateHandoff = Arc::new(move |claim| {
+        // Short lease rejects closed generations and alias replacement. No
+        // model turn is created and no lock is retained across a transport await.
+        let _generation = lifecycle.reserve_turn_at(captured_owner.clone(), generation)?;
+        let config = live.try_read().context("protected SOP gate config busy")?;
+        anyhow::ensure!(
+            protected_sop_gate_owner(&config, &key, &target)? == captured_owner
+                && kind.configured_route(&config.sop.approval, &policy_name)
+                    == Some(route.as_str()),
+            "protected SOP gate originating route changed"
+        );
+        let registry = CRON_CHANNEL_REGISTRY.try_read().map_err(|_| {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                "protected gate registry unavailable"
+            );
+            anyhow::Error::msg("protected gate registry unavailable")
+        })?;
+        let channel = exact
+            .upgrade()
+            .context("protected gate registration retired")?;
+        anyhow::ensure!(
+            registry
+                .as_deref()
+                .and_then(|registry| registry.get(&key))
+                .is_some_and(|current| Arc::ptr_eq(current, &channel)),
+            "protected gate registration changed"
+        );
+        // Config and exact registry guards cover the irreversible one-use
+        // handoff claim. The following native FFI is the existing owned effect.
+        claim()
+    });
+    Ok((channel, owner, authority))
 }
 
 pub fn live_channel_map() -> HashMap<String, Arc<dyn zeroclaw_api::channel::Channel>> {
@@ -22170,6 +22490,39 @@ async fn start_channels_with_registration(
     if cancel.is_cancelled() {
         return Ok(());
     }
+    // Keep the SOP snapshot and registry publication under the same engine
+    // lock: a concurrent park either belongs to startup recovery or observes
+    // the newly published native route, never a gap between the two. Keep the
+    // non-Send mutex guard inside this synchronous lexical scope.
+    #[cfg(any(test, feature = "channel-telegram-account"))]
+    let ((_, cron_channel_registry_lease), native_gate_recovery) = {
+        let native_recovery_engine = native_account.as_ref().and(router.sop_engine.as_ref());
+        let native_recovery_guard = native_recovery_engine.and_then(|engine| engine.lock().ok());
+        let native_gate_recovery =
+            native_account
+                .as_ref()
+                .and_then(|(registration, native_cancel)| {
+                    let engine = native_recovery_engine?.clone();
+                    let key = registration.key();
+                    let target = registration.projection.reply_target.clone();
+                    let candidates = native_recovery_guard
+                        .as_ref()?
+                        .protected_gate_recovery_candidates(&key, &target);
+                    Some((
+                        registration.channel.clone(),
+                        engine,
+                        key,
+                        target,
+                        candidates,
+                        native_cancel.clone(),
+                    ))
+                });
+        (
+            publish_cron_channel_registry(&prepared_channels),
+            native_gate_recovery,
+        )
+    };
+    #[cfg(not(any(test, feature = "channel-telegram-account")))]
     let (_, cron_channel_registry_lease) = publish_cron_channel_registry(&prepared_channels);
     // Published only now that this instance is committed: an instance that
     // is cancelled before this point never replaces, and so never removes,
@@ -22212,6 +22565,18 @@ async fn start_channels_with_registration(
         .collect();
     drop(tx);
     drop(publication_guard);
+    #[cfg(any(test, feature = "channel-telegram-account"))]
+    if let Some((channel, engine, key, target, candidates, native_cancel)) = native_gate_recovery {
+        let generation_cancel = cancel.clone();
+        ::zeroclaw_spawn::spawn!(async move {
+            tokio::select! {
+                biased;
+                () = generation_cancel.cancelled() => {},
+                () = recover_native_sop_gates_once(channel, engine, key, target, candidates, native_cancel) => {},
+            }
+        });
+    }
+
     zeroclaw_runtime::health::mark_component_ok("channels");
     println!("  Listening for messages... (Ctrl+C to stop)");
     println!();

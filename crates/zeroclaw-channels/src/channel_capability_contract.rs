@@ -56,7 +56,7 @@ pub(crate) fn assert_discovery_report(report: &Value, account: bool, poll_readin
             "implemented",
             "unsupported",
         ),
-        ("sop_approval", "sop_route", "implemented", "unsupported"),
+        ("sop_approval", "sop_route", "implemented", "implemented"),
         (
             "typing_indicator",
             "runtime_managed",

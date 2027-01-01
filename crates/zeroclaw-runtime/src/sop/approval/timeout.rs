@@ -122,6 +122,7 @@ fn deliver_escalation_route(engine: &SopEngine, run_id: &str) {
         broker.deliver_escalation(
             &route,
             &super::GateNotice {
+                policy_name: &policy_name,
                 run_id,
                 sop_name: &sop_name,
                 step,
