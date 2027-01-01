@@ -1696,6 +1696,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn owned_media_tool_cancellation_withdraws_unwritten_ack_after_consult_receipt_ends() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let ch = SpeechToSpeechChannel::new_owned("desk", "owner").unwrap();
+            let mut fake = FakeTransport::stalling_writes_after(1, true);
+            fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+            fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"old-call","args":{"prompt":"previous request"}}]}}"#.to_vec());
+            fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"unrelated_tool","id":"other-call","args":{}}]}}"#.to_vec());
+            fake.push_data(br#"{"toolCallCancellation":{"ids":["old-call","unknown-call"]}}"#.to_vec());
+            fake.push_data(br#"{"serverContent":{"turnComplete":true}}"#.to_vec());
+            let sent = fake.sent.clone();
+            let taken = fake.taken.clone();
+            let stall = fake.stall.clone();
+            let mut session =
+                Session::connect_once_with_transport(client_config(&cfg()), fake)
+                    .await
+                    .unwrap();
+
+            assert!(matches!(session.recv_event().await, Some(Event::SessionOpened { .. })));
+            assert!(matches!(session.recv_event().await, Some(Event::ToolCall { id, .. }) if id == "old-call"));
+            assert!(matches!(session.recv_event().await, Some(Event::ToolCall { id, .. }) if id == "other-call"));
+            // Reading the following frame proves the cancellation is queued
+            // for the broker before the driver becomes blocked on a write.
+            while taken.load(std::sync::atomic::Ordering::Relaxed) < 5 {
+                tokio::task::yield_now().await;
+            }
+
+            let blocker = session.send_client_text("earlier control write").await.unwrap();
+            assert!(wait_for_sent(&sent, "earlier control write").await);
+            let owner = CancellationToken::new();
+            let expires = std::time::Instant::now() + CONTROL_ACK_TIMEOUT;
+            let mut acks = Vec::new();
+            for id in ["old-call", "other-call"] {
+                let receipt = session
+                    .send_tool_response_guarded(id, expires, owner.child_token())
+                    .await
+                    .unwrap();
+                acks.push((id.to_owned(), receipt));
+            }
+            // The ACK queue can outlive the already-settled consult receipt.
+            // Both controls are admitted to the real driver, but neither
+            // transport write has started when cancellation is observed.
+            assert!(ch.session().is_none());
+            let Some(Event::ToolCallCancelled { ids }) = session.recv_event().await else {
+                panic!("expected exact wire cancellation");
+            };
+            ch.expire_cancelled_acks(&ids, &mut acks);
+            assert_eq!(acks.len(), 1);
+            assert_eq!(acks[0].0, "other-call");
+
+            stall.add_permits(2);
+            assert_eq!(blocker.outcome().await.unwrap(), ControlOutcome::Written);
+            let (_, remaining) = acks.pop().unwrap();
+            assert_eq!(remaining.outcome().await.unwrap(), ControlOutcome::Written);
+            let writes = sent.lock().unwrap();
+            assert!(!writes.iter().any(|frame| frame.contains("old-call")));
+            assert!(writes.iter().any(|frame| frame.contains("other-call")));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn owned_media_registered_listener_reserves_before_connect_and_revokes_exact_call() {
         tokio::time::timeout(Duration::from_secs(3), async {
             let ch = Arc::new(SpeechToSpeechChannel::new_owned("desk", "owner").unwrap());
