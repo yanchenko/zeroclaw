@@ -39,7 +39,8 @@ impl From<Terminal> for SubmissionOutcome {
 const EARLY_CAPACITY: usize = 8;
 
 pub(super) struct PreparedSend {
-    owner: AccountEnrollment,
+    chat_id: Int53,
+    self_id: Int53,
     claim: ClaimedOutboundText,
     request: Option<SendMessage>,
     upload_dir: Option<tempfile::TempDir>,
@@ -170,6 +171,8 @@ impl PreparedSend {
                     )),
             "account claimed send denied"
         );
+        let chat_id = id(claim.chat_id())?;
+        let self_id = id(owner.self_id)?;
         if let Some(
             AccountDraftAction::Edit { message_id, .. } | AccountDraftAction::Delete { message_id },
         ) = claim.draft_action()
@@ -179,7 +182,8 @@ impl PreparedSend {
                 "account draft mutation denied"
             );
             return Ok(Self {
-                owner,
+                chat_id,
+                self_id,
                 claim,
                 request: None,
                 upload_dir: None,
@@ -208,7 +212,8 @@ impl PreparedSend {
                 Ok((content, dir)) => (content, Some(dir)),
                 Err(_) => {
                     return Ok(Self {
-                        owner,
+                        chat_id,
+                        self_id,
                         claim,
                         request: None,
                         upload_dir: None,
@@ -231,7 +236,7 @@ impl PreparedSend {
             )
         };
         let request = SendMessage {
-            chat_id: id(owner.owner_chat_id)?,
+            chat_id,
             topic_id: None,
             reply_to,
             options: Some(Box::new(MessageSendOptions::MessageSendOptions {
@@ -251,7 +256,8 @@ impl PreparedSend {
             input_message_content: Some(Box::new(content)),
         };
         Ok(Self {
-            owner,
+            chat_id,
+            self_id,
             claim,
             request: Some(request),
             upload_dir,
@@ -278,7 +284,7 @@ impl PreparedSend {
     }
     pub(super) fn draft_properties_request(&self) -> Result<GetMessageProperties> {
         Ok(GetMessageProperties {
-            chat_id: id(self.owner.owner_chat_id)?,
+            chat_id: self.chat_id,
             message_id: self
                 .draft_target()
                 .ok_or_else(|| anyhow::Error::msg("account draft target absent"))?,
@@ -290,7 +296,7 @@ impl PreparedSend {
     pub(super) fn matches_draft_deletion(&self, meta: &DeleteMeta) -> bool {
         meta.is_permanent
             && !meta.from_cache
-            && id(self.owner.owner_chat_id).ok() == Some(meta.chat_id)
+            && self.chat_id == meta.chat_id
             && self
                 .draft_target()
                 .is_some_and(|target| meta.message_ids.contains(&target))
@@ -326,7 +332,7 @@ impl PreparedSend {
                 }
             });
         Ok(EditMessageText {
-            chat_id: id(self.owner.owner_chat_id)?,
+            chat_id: self.chat_id,
             message_id: self
                 .draft_target()
                 .ok_or_else(|| anyhow::Error::msg("account draft target absent"))?,
@@ -341,7 +347,7 @@ impl PreparedSend {
             "account draft delete not prepared"
         );
         Ok(DeleteMessages {
-            chat_id: id(self.owner.owner_chat_id)?,
+            chat_id: self.chat_id,
             message_ids: vec![
                 self.draft_target()
                     .ok_or_else(|| anyhow::Error::msg("account draft target absent"))?,
@@ -356,7 +362,7 @@ impl PreparedSend {
         self.outcome = Some(match reply {
             Ok(meta)
                 if Some(meta.id) == self.draft_target()
-                    && meta.outgoing(self.owner)
+                    && meta.outgoing(self.chat_id, self.self_id)
                     && meta.succeeded() =>
             {
                 SubmissionOutcome::Delivered
@@ -459,7 +465,7 @@ impl PreparedSend {
             self.request.is_none() && self.temp_id.is_none() && self.outcome.is_none(),
             "account local response state denied"
         );
-        if !message.outgoing(self.owner) || !message.pending(self.sending_id) {
+        if !message.outgoing(self.chat_id, self.self_id) || !message.pending(self.sending_id) {
             self.unknown();
             anyhow::bail!("account local pending response denied");
         }
@@ -520,11 +526,11 @@ impl PreparedSend {
         if self.draft_target().is_some()
             || self.request.is_some()
             || self.outcome.is_some()
-            || id(self.owner.owner_chat_id).ok() != Some(meta.message.chat_id)
+            || self.chat_id != meta.message.chat_id
         {
             return;
         }
-        let terminal = if meta.message.outgoing(self.owner) {
+        let terminal = if meta.message.outgoing(self.chat_id, self.self_id) {
             match meta.kind.as_str() {
                 "updateMessageSendSucceeded"
                     if meta.message.succeeded()
@@ -548,7 +554,7 @@ impl PreparedSend {
             || self.request.is_some()
             || self.outcome.is_some()
             || meta.kind != "updateDeleteMessages"
-            || id(self.owner.owner_chat_id).ok() != Some(meta.chat_id)
+            || self.chat_id != meta.chat_id
         {
             return;
         }
@@ -882,6 +888,11 @@ mod tests {
         let expected = match case {
             Case::LocalFirst => {
                 submission.bind_local_meta(local(1)).unwrap();
+                assert_eq!(submission.outcome(), None);
+                // Another private chat may have the same local message ID.
+                let mut unrelated = success(789);
+                unrelated.message.chat_id = Int53::new(43).unwrap();
+                submission.observe_terminal_meta(unrelated);
                 assert_eq!(submission.outcome(), None);
                 submission.observe_terminal_meta(success(456));
                 SubmissionOutcome::Delivered
