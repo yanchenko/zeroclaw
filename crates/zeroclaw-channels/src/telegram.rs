@@ -11882,6 +11882,9 @@ impl Channel for TelegramChannel {
         selection: StickerSelection,
         policy_current: FinalStickerPolicy,
     ) -> anyhow::Result<()> {
+        let pack = selection
+            .pack()
+            .context("Telegram Bot requires a named sticker pack")?;
         let receipt = message
             .in_reply_to
             .as_deref()
@@ -11903,10 +11906,7 @@ impl Channel for TelegramChannel {
         };
         anyhow::ensure!(current(), "Telegram sticker reply changed or cancelled");
         let set = self
-            .bot_api_result(
-                "getStickerSet",
-                serde_json::json!({"name":selection.pack()}),
-            )
+            .bot_api_result("getStickerSet", serde_json::json!({"name":pack}))
             .await
             .context("Telegram sticker set unavailable")?;
         anyhow::ensure!(
@@ -13239,6 +13239,21 @@ mod tests {
                     == ConversationCapabilityReadiness::Available,
                 mode != "wrong_receipt"
             );
+            // Public search is not available even in an eligible private chat.
+            if mode == SUCCESS.name {
+                assert!(!channel.supports_final_sticker_search());
+                assert!(
+                    channel
+                        .send_final_sticker(
+                            &message,
+                            StickerSelection::search(EMOJI).unwrap(),
+                            policy_current.clone(),
+                        )
+                        .await
+                        .is_err()
+                );
+                assert!(server.received_requests().await.unwrap().is_empty());
+            }
             let result = channel
                 .send_final_sticker(
                     &message,

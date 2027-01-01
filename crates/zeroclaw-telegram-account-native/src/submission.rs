@@ -9,11 +9,12 @@ use tdlib_native::{
     Bytes, Int53, Int64,
     api::{
         functions::{
-            DeleteMessages, EditMessageText, GetMessageProperties, SearchStickerSet, SendMessage,
+            DeleteMessages, EditMessageText, GetMessageProperties, SearchStickerSet,
+            SearchStickers, SendMessage,
         },
         types::{
             FormattedText, InputDocument, InputFile, InputMessageContent, InputMessageReplyTo,
-            InputSticker, InputVoiceNote, LinkPreviewOptions, MessageSendOptions,
+            InputSticker, InputVoiceNote, LinkPreviewOptions, MessageSendOptions, StickerType,
         },
     },
 };
@@ -158,6 +159,18 @@ fn owner_media_content(
     Ok((content, directory))
 }
 
+const PUBLIC_STICKER_LIMIT: i32 = 16;
+
+pub(super) enum StickerLookup {
+    Named(SearchStickerSet),
+    Public(SearchStickers),
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct StickerSearchMeta {
+    stickers: Vec<Option<StickerMeta>>,
+}
+
 #[derive(serde::Deserialize)]
 pub(super) struct StickerSetMeta {
     id: Int64,
@@ -194,6 +207,35 @@ struct StickerFileMeta {
     kind: String,
     id: i32,
 }
+impl StickerMeta {
+    fn eligible(&self, selection: &StickerSelection) -> bool {
+        self.emoji == selection.emoji() && self.eligible_metadata()
+    }
+    fn eligible_metadata(&self) -> bool {
+        self.id.0 != 0
+            && self.kind == "sticker"
+            && self.set_id.0 != 0
+            && self.full_type.kind == "stickerFullTypeRegular"
+            && self.full_type.premium_animation.is_none()
+            && self.sticker.kind == "file"
+            && self.sticker.id > 0
+            && self.width > 0
+            && self.height > 0
+    }
+    fn into_content(self, selection: &StickerSelection) -> InputMessageContent {
+        InputMessageContent::InputMessageSticker {
+            sticker: Some(Box::new(InputSticker::InputSticker {
+                sticker: Some(Box::new(InputFile::InputFileId {
+                    id: self.sticker.id,
+                })),
+                thumbnail: None,
+                width: self.width,
+                height: self.height,
+            })),
+            emoji: selection.emoji().to_owned(),
+        }
+    }
+}
 impl StickerSetMeta {
     fn content(self, selection: &StickerSelection) -> Option<InputMessageContent> {
         if self.id.0 == 0
@@ -204,29 +246,27 @@ impl StickerSetMeta {
         }
         let selected = selection
             .select_unique_eligible(self.stickers.into_iter(), |sticker| {
-                (sticker.id.0 != 0
-                    && sticker.kind == "sticker"
-                    && sticker.set_id == self.id
-                    && sticker.full_type.kind == "stickerFullTypeRegular"
-                    && sticker.full_type.premium_animation.is_none()
-                    && sticker.sticker.kind == "file"
-                    && sticker.sticker.id > 0
-                    && sticker.width > 0
-                    && sticker.height > 0)
+                (sticker.set_id == self.id && sticker.eligible_metadata())
                     .then_some(sticker.emoji.as_str())
             })
             .ok()?;
-        Some(InputMessageContent::InputMessageSticker {
-            sticker: Some(Box::new(InputSticker::InputSticker {
-                sticker: Some(Box::new(InputFile::InputFileId {
-                    id: selected.sticker.id,
-                })),
-                thumbnail: None,
-                width: selected.width,
-                height: selected.height,
-            })),
-            emoji: selection.emoji().to_owned(),
-        })
+        Some(selected.into_content(selection))
+    }
+}
+impl StickerSearchMeta {
+    fn content(self, selection: &StickerSelection) -> Option<InputMessageContent> {
+        if selection.pack().is_some() {
+            return None;
+        }
+        // The user did not name a specific set. Respect Telegram's result
+        // ordering and choose the first applicable regular sticker from the
+        // bounded page, not a different emoji or a paid/premium sticker.
+        self.stickers
+            .into_iter()
+            .take(PUBLIC_STICKER_LIMIT as usize)
+            .flatten()
+            .find(|sticker| sticker.set_id.0 > 0 && sticker.eligible(selection))
+            .map(|sticker| sticker.into_content(selection))
     }
 }
 
@@ -348,18 +388,46 @@ impl PreparedSend {
         })
     }
 
-    pub(super) fn sticker_lookup(&self) -> Option<SearchStickerSet> {
-        self.sticker.as_ref().map(|selection| SearchStickerSet {
-            name: selection.pack().to_owned(),
-            ignore_cache: true,
-        })
+    pub(super) fn sticker_lookup(&self) -> Option<StickerLookup> {
+        self.sticker
+            .as_ref()
+            .map(|selection| match selection.pack() {
+                Some(pack) => StickerLookup::Named(SearchStickerSet {
+                    name: pack.to_owned(),
+                    ignore_cache: true,
+                }),
+                None => StickerLookup::Public(SearchStickers {
+                    sticker_type: Some(Box::new(StickerType::StickerTypeRegular)),
+                    emojis: selection.emoji().to_owned(),
+                    query: String::new(),
+                    input_language_codes: Vec::new(),
+                    offset: 0,
+                    limit: PUBLIC_STICKER_LIMIT,
+                }),
+            })
     }
 
     pub(super) fn accept_sticker_set(&mut self, set: Option<StickerSetMeta>) -> bool {
-        let Some(selection) = self.sticker.take() else {
+        let content = self
+            .sticker
+            .as_ref()
+            .and_then(|selection| set.and_then(|set| set.content(selection)));
+        self.finish_sticker_lookup(content)
+    }
+
+    pub(super) fn accept_sticker_search(&mut self, result: Option<StickerSearchMeta>) -> bool {
+        let content = self
+            .sticker
+            .as_ref()
+            .and_then(|selection| result.and_then(|result| result.content(selection)));
+        self.finish_sticker_lookup(content)
+    }
+
+    fn finish_sticker_lookup(&mut self, content: Option<InputMessageContent>) -> bool {
+        if self.sticker.take().is_none() {
             return false;
-        };
-        if let Some(content) = set.and_then(|set| set.content(&selection))
+        }
+        if let Some(content) = content
             && let Some(request) = self.request.as_mut()
         {
             request.input_message_content = Some(Box::new(content));
@@ -368,6 +436,10 @@ impl PreparedSend {
             self.outcome = Some(SubmissionOutcome::Rejected);
             false
         }
+    }
+
+    pub(super) fn reject_sticker_lookup(&mut self) {
+        self.finish_sticker_lookup(None);
     }
 
     pub(super) fn draft_action(&self) -> Option<AccountDraftAction> {
@@ -745,9 +817,15 @@ mod tests {
         use zeroclaw_api::telegram_sticker_test_cases::{CASES, Candidate, EMOJI, PACK, SUCCESS};
         // Real admitted owner response, with the TDLib search response fixture.
         for (mode, case) in CASES.iter().map(|case| (case.name, case)).chain(
-            ["revoked", "policy_revoked"]
-                .into_iter()
-                .map(|mode| (mode, &SUCCESS)),
+            [
+                "revoked",
+                "policy_revoked",
+                "public_delivered",
+                "public_no_match",
+                "public_policy_revoked",
+            ]
+            .into_iter()
+            .map(|mode| (mode, &SUCCESS)),
         ) {
             let mut actor = Actor::open().await;
             let (msg, listener) = actor.bound_text().await;
@@ -795,8 +873,15 @@ mod tests {
                     R::Available
                 );
             }
-            let response = ChannelSend::reply_to(&msg, EMOJI).suppress_voice();
-            let selection = StickerSelection::new(PACK, EMOJI).unwrap();
+            let public = mode.starts_with("public_");
+            let emoji = if public { "🐱" } else { EMOJI };
+            let response = ChannelSend::reply_to(&msg, emoji).suppress_voice();
+            let selection = if public {
+                StickerSelection::search(emoji)
+            } else {
+                StickerSelection::new(PACK, emoji)
+            }
+            .unwrap();
             let current = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
             let policy: zeroclaw_api::channel::FinalStickerPolicy = {
                 let current = current.clone();
@@ -821,11 +906,22 @@ mod tests {
                 .await
                 .unwrap();
             let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
-            let lookup = serde_json::to_value(submission.sticker_lookup().unwrap()).unwrap();
-            assert_eq!(
-                lookup,
-                serde_json::json!({"@type":"searchStickerSet","name":PACK,"ignore_cache":true})
-            );
+            match submission.sticker_lookup().unwrap() {
+                StickerLookup::Named(request) => {
+                    assert!(!public);
+                    assert_eq!(
+                        serde_json::to_value(request).unwrap(),
+                        serde_json::json!({"@type":"searchStickerSet","name":PACK,"ignore_cache":true})
+                    );
+                }
+                StickerLookup::Public(request) => {
+                    assert!(public);
+                    assert_eq!(
+                        serde_json::to_value(request).unwrap(),
+                        serde_json::json!({"@type":"searchStickers","sticker_type":{"@type":"stickerTypeRegular"},"emojis":"🐱","query":"","input_language_codes":[],"offset":0,"limit":16})
+                    );
+                }
+            }
             assert!(submission.take_request().is_none());
             assert!(
                 submission
@@ -834,29 +930,63 @@ mod tests {
                     .is_err()
             );
 
-            let stickers: Vec<_> = case.candidates.iter().copied().enumerate().map(|(index, candidate)| {
-                let mut sticker = serde_json::json!({
-                    "@type":"sticker", "id":(11+index).to_string(), "set_id":"17",
-                    "emoji":candidate.emoji(),"width":512,"height":512,
-                    "full_type":{"@type":if candidate == Candidate::NonRegular {"stickerFullTypeMask"} else {"stickerFullTypeRegular"},"premium_animation":null},
-                    "sticker":{"@type":"file","id":47+index},
+            let resolved = if public {
+                let sticker = serde_json::json!({
+                    "@type":"sticker", "id":"11", "set_id":"17", "emoji":emoji,
+                    "width":512,"height":512,"full_type":{"@type":"stickerFullTypeRegular","premium_animation":null},
+                    "sticker":{"@type":"file","id":47},
                 });
-                if mode == SUCCESS.name {
-                    sticker["full_type"].as_object_mut().unwrap().remove("premium_animation");
-                }
-                if candidate == Candidate::Premium {
-                    sticker["full_type"]["premium_animation"] =
-                        serde_json::json!({"@type":"file","id":99});
-                }
-                sticker
-            }).collect();
-            let set = serde_json::from_value(serde_json::json!({
-                "@type":"stickerSet","id":"17","name":case.returned_pack,
-                "sticker_type":{"@type":if case.regular_set {"stickerTypeRegular"} else {"stickerTypeMask"}},
-                "stickers":stickers,
-            })).unwrap();
-            let resolved = submission.accept_sticker_set(Some(set));
-            if case.expected.is_none() {
+                let mut premium = sticker.clone();
+                premium["full_type"]["premium_animation"] =
+                    serde_json::json!({"@type":"file","id":48});
+                let mut wrong_emoji = sticker.clone();
+                wrong_emoji["emoji"] = serde_json::json!("🐶");
+                let mut invalid_set = sticker.clone();
+                invalid_set["set_id"] = serde_json::json!("0");
+                let mut second = sticker.clone();
+                second["id"] = serde_json::json!("12");
+                second["sticker"]["id"] = serde_json::json!(49);
+                let results = if mode == "public_no_match" {
+                    vec![premium, wrong_emoji, invalid_set]
+                } else {
+                    vec![premium, wrong_emoji, invalid_set, sticker.clone(), second]
+                };
+                submission.accept_sticker_search(Some(
+                    serde_json::from_value(
+                        serde_json::json!({"@type":"stickers","stickers":results}),
+                    )
+                    .unwrap(),
+                ))
+            } else {
+                let stickers: Vec<_> = case.candidates.iter().copied().enumerate().map(|(index, candidate)| {
+                    let mut sticker = serde_json::json!({
+                        "@type":"sticker", "id":(11+index).to_string(), "set_id":"17",
+                        "emoji":candidate.emoji(),"width":512,"height":512,
+                        "full_type":{"@type":if candidate == Candidate::NonRegular {"stickerFullTypeMask"} else {"stickerFullTypeRegular"},"premium_animation":null},
+                        "sticker":{"@type":"file","id":47+index},
+                    });
+                    if mode == SUCCESS.name {
+                        sticker["full_type"].as_object_mut().unwrap().remove("premium_animation");
+                    }
+                    if candidate == Candidate::Premium {
+                        sticker["full_type"]["premium_animation"] =
+                            serde_json::json!({"@type":"file","id":99});
+                    }
+                    sticker
+                }).collect();
+                let set = serde_json::from_value(serde_json::json!({
+                    "@type":"stickerSet","id":"17","name":case.returned_pack,
+                    "sticker_type":{"@type":if case.regular_set {"stickerTypeRegular"} else {"stickerTypeMask"}},
+                    "stickers":stickers,
+                })).unwrap();
+                submission.accept_sticker_set(Some(set))
+            };
+            let expected = if public {
+                (mode != "public_no_match").then_some(0)
+            } else {
+                case.expected
+            };
+            if expected.is_none() {
                 assert!(!resolved);
                 assert!(submission.take_request().is_none());
                 assert_eq!(
@@ -878,12 +1008,12 @@ mod tests {
                 assert_eq!(
                     wire["input_message_content"],
                     serde_json::json!({
-                        "@type":"inputMessageSticker","sticker":{"@type":"inputSticker","sticker":{"@type":"inputFileId","id":47+case.expected.unwrap()},"thumbnail":null,"width":512,"height":512},"emoji":EMOJI,
+                        "@type":"inputMessageSticker","sticker":{"@type":"inputSticker","sticker":{"@type":"inputFileId","id":47+expected.unwrap()},"thumbnail":null,"width":512,"height":512},"emoji":emoji,
                     })
                 );
                 assert!(submission.take_request().is_none());
-                if mode == "revoked" || mode == "policy_revoked" {
-                    if mode == "policy_revoked" {
+                if matches!(mode, "revoked" | "policy_revoked" | "public_policy_revoked") {
+                    if matches!(mode, "policy_revoked" | "public_policy_revoked") {
                         current.store(false, std::sync::atomic::Ordering::Release);
                     } else {
                         actor

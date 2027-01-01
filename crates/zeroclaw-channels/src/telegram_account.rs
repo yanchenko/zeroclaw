@@ -4823,6 +4823,10 @@ impl Channel for TelegramAccountChannel {
         self.send_final_media(message, None).await
     }
 
+    fn supports_final_sticker_search(&self) -> bool {
+        true
+    }
+
     async fn final_reply_sticker_readiness(
         &self,
         recipient: &str,
