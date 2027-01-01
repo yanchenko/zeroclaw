@@ -6727,12 +6727,18 @@ mod tests {
                 enabled: true,
                 account_generation: 1,
                 self_id: 11,
-                owner_id: 42,
-                owner_chat_id: 42,
                 api_id: 1,
                 native_library: "/trusted/libtdjson.so".into(),
                 state_directory: "/private/account".into(),
                 web_vault: Some(TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT.into()),
+                ..Default::default()
+            },
+        );
+        config.peer_groups.insert(
+            "private-owner".into(),
+            zeroclaw_config::multi_agent::PeerGroupConfig {
+                channel: zeroclaw_config::providers::ChannelRef::new("telegram_account.private"),
+                external_peers: vec![zeroclaw_config::multi_agent::PeerUsername::new("42")],
                 ..Default::default()
             },
         );
@@ -6771,6 +6777,9 @@ mod tests {
         };
         assert!(validate(&foreign_job).is_err());
         assert_eq!(validate(&owner_job).unwrap(), Some(TEST_AGENT));
+        assert!(validated_delivery_owner(&config, &owner_job, "telegram_account.private", "43").is_err());
+        config.peer_groups.clear();
+        assert!(validated_delivery_owner(&config, &owner_job, "telegram_account.private", "42").is_err());
     }
 
     #[tokio::test]
