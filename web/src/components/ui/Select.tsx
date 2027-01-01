@@ -107,7 +107,13 @@ export function Select({
   };
 
   return (
-    <div ref={rootRef} className={`relative ${className}`}>
+    <div
+      ref={rootRef}
+      className={`relative ${className}`}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+      }}
+    >
       <button
         ref={btnRef}
         id={id}
@@ -116,8 +122,13 @@ export function Select({
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={listboxId}
+        aria-activedescendant={open && options[active] !== undefined ? `${listboxId}-option-${active}` : undefined}
         aria-label={ariaLabel}
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          // Safari may not focus a button on click.
+          btnRef.current?.focus();
+          setOpen((o) => !o);
+        }}
         onKeyDown={onKeyDown}
         className="input-electric flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-sm"
       >
@@ -131,6 +142,8 @@ export function Select({
           ref={listRef}
           id={listboxId}
           role="listbox"
+          tabIndex={-1}
+          onMouseDown={(e) => e.preventDefault()}
           className="absolute z-30 mt-1 max-h-60 w-full overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-surface p-1 shadow-[var(--pc-shadow-md)]"
         >
           {options.map((o, i) => {
@@ -141,6 +154,8 @@ export function Select({
                 <button
                   type="button"
                   role="option"
+                  id={`${listboxId}-option-${i}`}
+                  tabIndex={-1}
                   aria-selected={sel}
                   data-idx={i}
                   onMouseMove={() => setActive(i)}

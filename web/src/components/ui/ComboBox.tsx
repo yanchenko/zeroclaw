@@ -126,7 +126,13 @@ export function ComboBox({
   };
 
   return (
-    <div ref={rootRef} className={`relative ${className}`}>
+    <div
+      ref={rootRef}
+      className={`relative ${className}`}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+      }}
+    >
       <div className="relative">
         <input
           ref={inputRef}
@@ -134,6 +140,7 @@ export function ComboBox({
           role="combobox"
           aria-expanded={open}
           aria-controls={listboxId}
+          aria-activedescendant={open && filtered[active] !== undefined ? `${listboxId}-option-${active}` : undefined}
           aria-autocomplete="list"
           aria-label={ariaLabel}
           autoComplete="off"
@@ -171,6 +178,8 @@ export function ComboBox({
           ref={listRef}
           id={listboxId}
           role="listbox"
+          tabIndex={-1}
+          onMouseDown={(e) => e.preventDefault()}
           className="absolute z-30 mt-1 max-h-60 w-full overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-surface p-1 shadow-[var(--pc-shadow-md)]"
         >
           {filtered.length === 0 ? (
@@ -184,6 +193,8 @@ export function ComboBox({
                   <button
                     type="button"
                     role="option"
+                    id={`${listboxId}-option-${i}`}
+                    tabIndex={-1}
                     aria-selected={sel}
                     data-cb-index={i}
                     onMouseMove={() => setActive(i)}
