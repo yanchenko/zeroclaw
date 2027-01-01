@@ -598,6 +598,15 @@ NoNewPrivs:	1
         assert!(
             validate_process_status(&safe.replace("0000000000000000", "0000000000000001")).is_err()
         );
+        for name in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+            assert!(
+                validate_process_status(&safe.replace(
+                    &format!("{name}:\t0000000000000000"),
+                    &format!("{name}:\t0000000000000001")
+                ))
+                .is_err()
+            );
+        }
         assert!(validate_process_status(&safe.replace("NoNewPrivs:	1", "NoNewPrivs:	0")).is_err());
         assert!(validate_process_status("Uid:	1001").is_err());
         assert!(loader_overrides_present([(
