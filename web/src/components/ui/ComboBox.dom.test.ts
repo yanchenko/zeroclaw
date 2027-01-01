@@ -96,7 +96,7 @@ async function mount(t: TestContext, openOnFocus = true, locked = false) {
     return locked ? control.textContent?.trim() : host.querySelector("input")?.value;
   }
 
-  return { control, outside, after, changes, click, option, caret, assertOpen, key, value };
+  return { control, outside, after, changes, click, option, caret, assertOpen, key, value, listbox: () => host.querySelector('[role="listbox"]') };
 }
 
 test("click-to-open ComboBox closes after mouse selection, keeps input focus and can reopen", async (t) => {
@@ -162,6 +162,8 @@ for (const locked of [false, true]) {
     const box = await mount(t, true, locked);
     await box.click(box.control);
     box.assertOpen(true);
+    // Browsers can put an overflowing scroll container itself in the Tab order.
+    assert.equal(box.listbox()?.getAttribute("tabindex"), "-1");
     assert.equal(box.option("alpha").tabIndex, -1);
     assert.equal(box.option("beta").tabIndex, -1);
     assert.equal(box.control.getAttribute("aria-activedescendant"), box.option("alpha").id);
