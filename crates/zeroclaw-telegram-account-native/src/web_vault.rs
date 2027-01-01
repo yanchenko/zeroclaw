@@ -13,10 +13,15 @@ use zeroclaw_config::{providers::SpeechToSpeechProviderRef, schema::Config, secr
 use zeroize::{Zeroize, Zeroizing};
 
 pub(super) use zeroclaw_config::schema::TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT as VAULT_FORMAT;
+#[cfg(all(
+    feature = "web-onboarding",
+    any(feature = "native-calls", all(test, unix))
+))]
+pub(super) use zeroclaw_config::telegram_account::clear_summary_grant_marker;
 pub(super) use zeroclaw_config::telegram_account::private_dir;
 #[cfg(feature = "web-onboarding")]
 pub(super) use zeroclaw_config::telegram_account::{
-    CHAT_GRANT_MARKER, clear_grant_marker, clear_summary_grant_marker, clear_voice_grant_marker,
+    CHAT_GRANT_MARKER, clear_grant_marker, clear_voice_grant_marker,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -669,7 +674,10 @@ impl Vault {
             .cloned()
     }
 
-    #[cfg(feature = "web-onboarding")]
+    #[cfg(all(
+        feature = "web-onboarding",
+        any(feature = "native-calls", all(test, unix))
+    ))]
     pub(super) fn remember_summary(
         &self,
         record: &mut VaultRecord,
@@ -678,7 +686,10 @@ impl Vault {
         self.remember_summary_with_publish(record, grant, atomic_private_write)
     }
 
-    #[cfg(feature = "web-onboarding")]
+    #[cfg(all(
+        feature = "web-onboarding",
+        any(feature = "native-calls", all(test, unix))
+    ))]
     fn remember_summary_with_publish(
         &self,
         record: &mut VaultRecord,
@@ -719,7 +730,10 @@ impl Vault {
         Ok(())
     }
 
-    #[cfg(feature = "web-onboarding")]
+    #[cfg(all(
+        feature = "web-onboarding",
+        any(feature = "native-calls", all(test, unix))
+    ))]
     pub(super) fn revoke_summary_record(&self, scope: &EnrollmentScope) -> Result<()> {
         let mut record = self.read()?;
         ensure!(&record.scope == scope, "Telegram protected scope changed");
