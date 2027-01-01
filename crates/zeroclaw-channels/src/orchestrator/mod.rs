@@ -15142,9 +15142,18 @@ async fn dispatch_protected_account_sop_gate(
                     "protected gate owner mismatch"
                 );
                 let outcome = {
-                    let mut guard = engine
-                        .try_lock()
-                        .map_err(|_| anyhow::anyhow!("SOP engine busy or unavailable"))?;
+                    let mut guard = engine.try_lock().map_err(|_| {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Reject
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                            "SOP engine busy or unavailable"
+                        );
+                        anyhow::Error::msg("SOP engine busy or unavailable")
+                    })?;
                     let run = guard
                         .active_runs()
                         .get(&run_id)
@@ -18549,9 +18558,15 @@ pub fn resolve_protected_sop_gate_channel(
                     == Some(route.as_str()),
             "protected SOP gate originating route changed"
         );
-        let registry = CRON_CHANNEL_REGISTRY
-            .try_read()
-            .map_err(|_| anyhow::anyhow!("protected gate registry unavailable"))?;
+        let registry = CRON_CHANNEL_REGISTRY.try_read().map_err(|_| {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                "protected gate registry unavailable"
+            );
+            anyhow::Error::msg("protected gate registry unavailable")
+        })?;
         let channel = exact
             .upgrade()
             .context("protected gate registration retired")?;
