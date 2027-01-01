@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from editorial_receipt import UPSTREAM, binding
 from pr_preflight import check, digest
 
 HERE = Path(__file__).parent
@@ -105,23 +106,67 @@ class PreflightTests(unittest.TestCase):
     def test_editorial_receipt_cli_and_changed_body(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
+            title = directory / "title.txt"
+            title.write_bytes(b"feat(telegram): scope typing action")
             body = directory / "body.md"
-            receipt = directory / "receipt.json"
             body.write_bytes(self.body)
+            review = directory / "editorial.json"
+            receipt = directory / "receipt.json"
+            metadata = FIXTURES / "13922.json"
+            approved = binding(title=title.read_bytes(), body=self.body, repo=UPSTREAM,
+                               head=self.meta["head"], base=self.meta["base"],
+                               head_ref="yanchenko:telegram-typing", base_ref="master",
+                               draft=False, template=self.template,
+                               metadata=metadata.read_bytes(), template_ref=self.meta["template_ref"],
+                               risk="low")
+            approved.update(author_id="author", reviewer_id="reviewer", decision="GO")
+            review.write_text(json.dumps(approved))
             args = [sys.executable, str(HERE / "pr_preflight.py"),
-                    "--body", str(body), "--template", str(FIXTURES / "template.md"),
-                    "--metadata", str(FIXTURES / "13922.json"), "--head", self.meta["head"],
+                    "--title", str(title), "--body", str(body),
+                    "--template", str(FIXTURES / "template.md"),
+                    "--metadata", str(metadata), "--head", self.meta["head"],
                     "--base", self.meta["base"], "--template-ref", self.meta["template_ref"],
+                    "--repo", UPSTREAM, "--head-ref", "yanchenko:telegram-typing",
+                    "--base-ref", "master", "--author-id", "author", "--reviewer-id", "reviewer",
                     "--risk", "low"]
             def run(*extra):
                 return subprocess.run(args + list(extra), capture_output=True, text=True)
+            gate = ("--editorial-receipt", str(review))
             self.assertNotEqual(run().returncode, 0)
-            approved = run("--editorial-approved")
-            self.assertEqual(approved.returncode, 0, approved.stderr)
-            receipt.write_text(approved.stdout)
-            self.assertEqual(run("--verify", str(receipt)).returncode, 0)
-            body.write_bytes(self.body + b"\nA revised sentence.\n")
+            self.assertNotEqual(run("--editorial-approved").returncode, 0)
+            self.assertNotEqual(run(*gate, "--editorial-approved").returncode, 0)
+            result = run(*gate)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            receipt.write_text(result.stdout)
             self.assertNotEqual(run("--verify", str(receipt)).returncode, 0)
+            verify = (*gate, "--verify", str(receipt))
+            self.assertEqual(run(*verify).returncode, 0)
+            self.assertEqual(run(*verify).returncode, 0)
+            # Matching GO must not authorize a non-master or mixed upstream snapshot.
+            with self.subTest("non-master base"):
+                review.write_text(json.dumps({**approved, "base_ref": "other-branch"}))
+                self.assertNotEqual(run(*gate, "--base-ref", "other-branch").returncode, 0)
+            with self.subTest("template not from current master"):
+                stale_meta = directory / "stale.json"
+                stale_ref = "c" * 40
+                stale_meta.write_text(json.dumps({**self.meta, "template_ref": stale_ref}))
+                canonical = json.dumps(json.loads(stale_meta.read_bytes()), sort_keys=True,
+                                       separators=(",", ":"), ensure_ascii=False).encode()
+                stale_review = {**approved, "template_ref": stale_ref,
+                                "metadata_sha256": digest(canonical)}
+                review.write_text(json.dumps(stale_review))
+                self.assertNotEqual(run(*gate, "--metadata", str(stale_meta),
+                                        "--template-ref", stale_ref).returncode, 0)
+            review.write_text(json.dumps(approved, indent=2))
+            self.assertEqual(run(*gate).returncode, 0)
+            self.assertNotEqual(run(*verify).returncode, 0)
+            review.write_text(json.dumps(approved))
+            title.write_bytes(title.read_bytes() + b"!")
+            self.assertNotEqual(run(*verify).returncode, 0)
+            title.write_bytes(b"feat(telegram): scope typing action")
+            body.write_bytes(self.body + b"\nA revised sentence.\n")
+            self.assertNotEqual(run(*verify).returncode, 0)
+
 
 
 if __name__ == "__main__":

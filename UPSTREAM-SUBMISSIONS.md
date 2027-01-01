@@ -18,18 +18,85 @@ this project, including internal Draft PRs in the fork.
   or skill names, agent handoffs, failed intermediate attempts, temporary test
   setup/cleanup, or process narration. Include a technical design decision only
   when it materially helps a reviewer understand the actual diff.
-- Before any create or substantive title/body edit, have a separate fresh-context
-  reviewer compare the proposed title/body against the exact current head/base,
+- Before any create, substantive title/body edit, or transition to Ready, have a
+  separate fresh-context reviewer compare the proposed title/body against the exact current head/base,
   diff, applicable template, linked dependencies and actual CI evidence. Review
   the description independently of the implementation/review history. Reject
   mixed-task details, stale status, unsupported claims and unnecessary prose;
   fix them before publishing. A Draft may honestly say checks are pending.
   When current CI completes or the head changes, refresh the material testing
   evidence without copying logs or claiming a full gate from a fast check.
+  CI evidence and links (including the upstream submission link and retirement
+  evidence) are substantive edits. A reviewer may review just the affected
+  evidence when the source and remaining wording are unchanged, but must return
+  a new receipt for the complete final snapshot. This requires no extra build.
 - The coordinator owns final wording and verification of the published body.
   This is a lightweight editorial gate, not an additional CI build or an
-  arbitrary word cap. Upstream submissions also require the exact preflight
-  receipt described below.
+  arbitrary word cap. It must pass the receipt verifier below for all fork and
+  upstream writes in scope; any missing review, unavailable live snapshot or
+  mismatch is a stop condition, not something to silently skip. Upstream
+  submissions also require the mechanical preflight described below.
+
+### Independent editorial receipt (fork and upstream)
+
+The coordinator captures the exact proposed UTF-8 title and body as separate
+files, target repository, actual source head and destination base full SHAs,
+exact refs (use the source owner-qualified head ref, e.g.
+`yanchenko:fix/typing`, and target base ref, e.g. `master`), and intended
+Draft Boolean. Fetch actual GitHub evidence and re-read mutable refs to avoid
+mixed snapshots. Do not strip, normalize or add a newline to the title/body
+between reviewing, verifying and publishing.
+
+Assign a **separate fresh-context** reviewer with the author's actual task ID
+and the exact snapshot, source diff, applicable template, dependencies and CI
+evidence. The reviewer independently checks the actual materials, returns
+NO-GO with concrete issues, or returns the complete version-1 receipt JSON
+itself after reaching GO. Use `binding(...)` from
+`preflight/editorial_receipt.py` to calculate the exact binding: it returns
+`version`, `title_sha256`, `body_sha256`, `repository`, `head`, `base`,
+`head_ref`, `base_ref`, and `draft`. For upstream, it also returns
+`template_ref`, `template_sha256`, `metadata_sha256` (canonical JSON
+with sorted keys, compact separators, UTF-8), and `risk`; supply the actual
+live template bytes, metadata bytes, template SHA and risk to `binding`.
+The reviewer adds `author_id`, its own `reviewer_id`, and `decision: "GO"`
+to the returned binding. The IDs must be distinct, nonempty, and identify
+actual separate tasks, not labels invented by the PR author.
+
+The coordinator independently verifies the task-message sender/provenance
+against the known assigned reviewer task and checks the receipt's author
+against the actual author task. Preserve the reviewer-returned JSON unaltered
+as a private temporary file. Never create a receipt on the author's or
+reviewer's behalf, substitute a self-attestation, or accept an unverified
+pasted ID. If provenance cannot be established, stop and obtain a fresh review.
+Keep all receipt content and task identity/provenance private; never include
+them in a public PR body, comment or product branch.
+
+For every fork create, substantive edit, or Ready transition, independently
+refresh the current inputs immediately before the write and run (omit
+`--draft` for Ready/non-Draft):
+
+```sh
+python3 preflight/editorial_receipt.py \
+  --title "$TITLE_FILE" --body "$BODY_FILE" \
+  --repo yanchenko/zeroclaw --head "$HEAD_SHA" --base "$BASE_SHA" \
+  --head-ref "$HEAD_REF" --base-ref "$BASE_REF" --draft \
+  --author-id "$AUTHOR_TASK_ID" --reviewer-id "$VERIFIED_REVIEWER_TASK_ID" \
+  --editorial-receipt "$EDITORIAL_RECEIPT_FILE"
+```
+
+For upstream, use the mechanical preflight below, which invokes this same
+verifier. A receipt cannot be reused for a different destination, changed
+title/body/refs/head/base, or Draft-to-Ready transition. On any mismatch or
+nonzero exit, refresh the affected facts, obtain a new reviewer receipt and
+verify again. After the actual GitHub write, read back title/body, head/base,
+refs and Draft status; reconcile changes that raced the local verification.
+
+This procedure is mandatory in the coordinator workflow, not a GitHub
+server-side constraint. The local checker validates exact bindings and
+distinct supplied IDs; it cannot authenticate those IDs, establish the
+independence of a review by itself, or prevent deliberate local forgery or
+a direct GitHub write outside the workflow. Authentication comes from the
+actual task-message provenance checked by the coordinator.
 
 ## Fork PR readiness lifecycle
 
@@ -65,8 +132,9 @@ this project, including internal Draft PRs in the fork.
 
 ## Mandatory pre-submission description check
 
-Run this check for **every** new upstream PR and substantive upstream title/body
-update, including submissions through the GitHub connector. It supplements
+Run this check for **every** new upstream PR, substantive upstream title/body
+update, and Ready transition, including submissions through the GitHub connector.
+It supplements
 upstream's live [PR template](https://github.com/zeroclaw-labs/zeroclaw/blob/master/.github/pull_request_template.md),
 [PR author workflow](https://github.com/zeroclaw-labs/zeroclaw/blob/master/.agents/skills/github-pr/SKILL.md)
 and [review protocol](https://github.com/zeroclaw-labs/zeroclaw/blob/master/docs/book/src/contributing/pr-review-protocol.md).
@@ -79,6 +147,8 @@ or CI check. No new build or CI run is needed merely to review the body.
    the resolver's *target* head/base and fast/full tier, not the trusted
    workflow's own checkout SHA. For upstream CI on a test merge, verify the
    exact parents. Read the actual run conclusion, not the author's old prose.
+   The upstream base ref must be `master` and the template revision must equal
+   the captured master base SHA.
    Re-read mutable PR/branch heads and base after capturing metadata; discard
    and repeat a mixed snapshot. Do not treat a pending/skipped/missing run as a
    pass. Prior evidence may remain explicit historical evidence when relevant;
@@ -97,10 +167,11 @@ or CI check. No new build or CI run is needed merely to review the body.
    Keep material failure, privacy and limitation disclosures. There is no
    fixed word limit. Confirm screenshots or final-interface evidence when the
    upstream contract requires them. This editorial/source review cannot be
-   delegated to a mechanical parser.
+   delegated to a mechanical parser. Obtain the independent reviewer receipt
+   above, including the live upstream template, canonical metadata and risk.
 3. Run the read-only standard-library checker from this tracking branch. The
-   working draft, live template and metadata are temporary local files, not
-   committed or published. The template snapshot under `preflight/fixtures/`
+   exact title, working draft, live template, editorial receipt and metadata are
+   temporary local files, not committed or published. The template snapshot under `preflight/fixtures/`
    is **test-only**, not an authoring template. Supply the current validated
    metadata as JSON containing:
    - `head`, `base`, `draft`, `template_ref` (the upstream SHA from which
@@ -124,33 +195,37 @@ or CI check. No new build or CI run is needed merely to review the body.
 
    ```sh
    python3 preflight/pr_preflight.py \
-     --body "$BODY_FILE" --template "$LIVE_TEMPLATE_FILE" \
+     --title "$TITLE_FILE" --body "$BODY_FILE" --template "$LIVE_TEMPLATE_FILE" \
      --metadata "$LIVE_METADATA_FILE" --head "$HEAD_SHA" --base "$BASE_SHA" \
+     --repo zeroclaw-labs/zeroclaw --head-ref "$HEAD_REF" --base-ref "$BASE_REF" \
      --template-ref "$TEMPLATE_SHA" --risk low --draft \
-     --editorial-approved > "$RECEIPT_FILE"
+     --author-id "$AUTHOR_TASK_ID" --reviewer-id "$VERIFIED_REVIEWER_TASK_ID" \
+     --editorial-receipt "$EDITORIAL_RECEIPT_FILE" > "$RECEIPT_FILE"
    ```
 
    Resolve blockers; consider advisory warnings, not rigid length targets.
-   `--editorial-approved` attests that step 2 was completed for these exact
-   inputs. A successful receipt binds the exact body bytes, head/base,
-   template revision/hash, metadata digest, Draft and risk. It does not make
-   local files or arbitrary metadata intrinsically trustworthy.
-4. Immediately before the already authorized create/edit, re-fetch the live
-   head/base/template and actual evidence metadata, and rerun the same command
-   with `--verify "$RECEIPT_FILE"` instead of editorial approval. If any input
-   differs, re-review the affected facts/body and issue a fresh receipt. Keep
-   the same metadata serialization if the snapshot is unchanged. Submit only
-   the reviewed body bytes, and read back the actual upstream PR body, head,
-   base and Draft disposition. The captured base may move on GitHub between
-   calls; reconcile or re-review instead of assuming an atomic write. No
-   receipt or internal preflight history belongs in the public description.
-   The receipt binds the body, not the title: separately review the exact title
-   and apply the existing upstream title convention before sending it.
+   The old `--editorial-approved` Boolean is rejected. A successful mechanical
+   receipt binds the exact independent receipt bytes and its checked title,
+   body, repository, head/base and refs, template revision/hash, canonical
+   metadata digest, Draft and risk. It does not make local inputs intrinsically
+   trustworthy.
+4. Immediately before the already authorized create/edit/Ready transition,
+   re-fetch the live head/base/template and actual evidence metadata, and
+   rerun the same command with the additional `--verify "$RECEIPT_FILE"`
+   argument. The independent editorial receipt is required for both invocations;
+   a prior mechanical receipt alone is never sufficient. If any reviewed
+   input or the independent receipt changes, obtain fresh review and reissue
+   the mechanical receipt. Submit only the reviewed title and body bytes, and
+   read back the actual upstream PR title/body, head/base, refs and Draft
+   disposition. The captured base may move on GitHub between calls; reconcile
+   or re-review instead of assuming an atomic write. Apply the upstream title
+   convention during independent review. No receipt, task identity, or
+   preflight history belongs in the public description.
 5. After submission, continue the existing tracking procedure below. Use the
    same gate for public description changes once new CI evidence arrives.
 
 To test the fork-only checker itself:
-`(cd preflight && python3 -m unittest -v test_pr_preflight.py)`.
+`(cd preflight && python3 -m unittest -v)`.
 The fixtures preserve public typing PR descriptions and historical GitHub
 resolver evidence; they are not fresh CI claims.
 

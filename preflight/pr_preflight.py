@@ -6,11 +6,13 @@ metadata or semantic quality. The submission procedure requires independent
 source/editorial review and a fresh same-input verification before writing.
 """
 import argparse
-import hashlib
 import json
 import re
 import sys
 from pathlib import Path
+
+from editorial_receipt import (UPSTREAM, add_arguments, add_upstream_arguments,
+                               digest, load_json, verify_args)
 
 SHA = re.compile(r"[0-9a-f]{40}")
 RUN = re.compile(r"(?:\[([^\]\n]+)\]\()?(https://github\.com/([\w.-]+/[\w.-]+)/actions/runs/(\d+)(?:/job/(\d+))?)(?:\))?")
@@ -20,9 +22,6 @@ ATTRIBUTION = re.compile(r"(?im)^\s*(?:co-authored-by:.*(?:Claude|Codex|ChatGPT|
 PLACEHOLDER = re.compile(r"(?i)^(?:\(?\s*(?:yes\s*/\s*no|yes/no|TBD|TODO|fill in|insert here|your answer|<sha>|<insert[^>]*>)\s*\)?[.!]?|\s*)$")
 YES_NO = re.compile(r"^(?:yes|no)\b", re.I)
 
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
 
 
 def clean(text):
@@ -276,19 +275,19 @@ def check(body, template, meta, *, head, base, draft, risk, template_ref):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("body", "template", "metadata"):
-        parser.add_argument("--" + arg, type=Path, required=True)
-    for arg in ("head", "base", "template-ref"):
-        parser.add_argument("--" + arg, required=True)
-    parser.add_argument("--draft", action="store_true")
-    parser.add_argument("--risk", choices=["low", "medium", "high"], required=True)
-    parser.add_argument("--editorial-approved", action="store_true", help="Independent exact-source/editorial review completed")
-    parser.add_argument("--verify", type=Path, help="Compare with prior reviewed receipt; re-read inputs first")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    add_arguments(parser)
+    add_upstream_arguments(parser, required=True)
+    parser.add_argument("--verify", type=Path, help="Compare with prior mechanical receipt; re-read inputs first")
     args = parser.parse_args()
     try:
-        body, template, metadata = (getattr(args, f).read_bytes() for f in ("body", "template", "metadata"))
-        meta = json.loads(metadata)
+        if args.repo != UPSTREAM:
+            raise ValueError("Upstream preflight requires upstream target repository")
+        title, body, template, metadata = (getattr(args, f).read_bytes()
+                                          for f in ("title", "body", "template", "metadata"))
+        editorial, editorial_hash = verify_args(args, title=title, body=body,
+                                                template=template, metadata=metadata)
+        meta = load_json(metadata)
         errors, warnings = check(body, template, meta, head=args.head, base=args.base,
                                 draft=args.draft, risk=args.risk, template_ref=args.template_ref)
         for warning in warnings:
@@ -297,15 +296,12 @@ def main():
             print("ERROR: " + error, file=sys.stderr)
         if errors:
             return 1
-        receipt = {"body_sha256": digest(body), "head": args.head, "base": args.base,
-                   "template_ref": args.template_ref, "template_sha256": digest(template),
-                   "metadata_sha256": digest(metadata), "draft": args.draft, "risk": args.risk}
-        if args.verify:
-            if json.loads(args.verify.read_bytes()) != receipt:
-                print("ERROR: Reviewed receipt no longer matches exact submission inputs", file=sys.stderr)
-                return 1
-        elif not args.editorial_approved:
-            print("ERROR: Independent source/editorial approval required to issue receipt", file=sys.stderr)
+        # Bind the exact independent review as well as its checked inputs.
+        receipt = {key: value for key, value in editorial.items()
+                   if key not in {"author_id", "reviewer_id", "decision"}}
+        receipt["editorial_receipt_sha256"] = editorial_hash
+        if args.verify and load_json(args.verify.read_bytes()) != receipt:
+            print("ERROR: Reviewed receipt no longer matches exact submission inputs", file=sys.stderr)
             return 1
         print(json.dumps(receipt, sort_keys=True))
         return 0
