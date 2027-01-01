@@ -18,7 +18,8 @@ use serde::{Deserialize, Deserializer};
 use std::net::{IpAddr, SocketAddr};
 use zeroclaw_config::schema::{Config, TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT, TelegramAccountConfig};
 use zeroclaw_telegram_account_native::{
-    AccountOwnerRequired, BeginEnrollment, LoginMethod, MissingNativeLibrary, WebAccountController,
+    AccountOwnerRequired, BeginEnrollment, ConfigureCredentials, LoginMethod, MissingNativeLibrary,
+    WebAccountController,
 };
 use zeroize::Zeroizing;
 
@@ -159,6 +160,45 @@ async fn preview(
                 "message": "TDLib library missing"
             })),
         ))),
+        Err(error) => Err(unavailable(error)),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Credentials {
+    alias: String,
+    agent: String,
+    api_id: i32,
+    #[serde(deserialize_with = "secret")]
+    api_hash: Zeroizing<String>,
+    trusted_library_digest: String,
+}
+async fn configure_credentials(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    form: Result<Json<Credentials>, axum::extract::rejection::JsonRejection>,
+) -> HttpResult<Response> {
+    let Json(form) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    match controller
+        .configure_credentials(
+            &state.config,
+            ConfigureCredentials {
+                alias: form.alias,
+                agent: form.agent,
+                operator: id,
+                api_id: form.api_id,
+                api_hash: form.api_hash,
+                trusted_library_digest: form.trusted_library_digest,
+            },
+        )
+        .await
+    {
+        Ok(()) => Ok(no_store(StatusCode::NO_CONTENT)),
+        Err(error) if error.is::<AccountOwnerRequired>() => Ok(owner_required()),
         Err(error) => Err(unavailable(error)),
     }
 }
@@ -415,6 +455,10 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
         .route("/api/telegram-account/onboarding/status", get(status))
         .route("/api/telegram-account/onboarding/preview", post(preview))
         .route("/api/telegram-account/onboarding/begin", post(begin))
+        .route(
+            "/api/telegram-account/onboarding/credentials",
+            post(configure_credentials),
+        )
         .route("/api/telegram-account/onboarding/answer", post(answer))
         .route("/api/telegram-account/onboarding/confirm", post(confirm))
         .route("/api/telegram-account/onboarding/cancel", post(cancel))

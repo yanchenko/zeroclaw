@@ -321,6 +321,78 @@ impl SetupPlan {
     }
 }
 
+/// Prepare or resume the exact pending credential scope without loading TDLib
+/// or enabling the channel. The encrypted recovery key is durable first.
+fn prepare_pending(
+    plan: &SetupPlan,
+    operator: &str,
+    api_id: i32,
+    api_hash: &str,
+) -> Result<PendingCredentials> {
+    ensure!(
+        plan.existing.is_none(),
+        "Telegram saved enrollment cannot be overwritten"
+    );
+    private_dir(
+        plan.state
+            .parent()
+            .ok_or_else(|| anyhow::Error::msg("Telegram state parent absent"))?,
+        true,
+    )?;
+    if plan.state.exists() {
+        let path = private_dir(&plan.state, false)?;
+        let vault = Vault::open(&plan.config_dir, &path, &plan.preview.alias)?;
+        let pending = vault.read_pending()?;
+        ensure!(
+            pending.alias == plan.preview.alias
+                && pending.agent == plan.preview.agent
+                && pending.operator == operator
+                && pending.voice_provider == plan.voice_provider
+                && pending.api_id == api_id
+                && pending.library_digest == plan.digest
+                && (api_hash.is_empty() || api_hash == pending.api_hash),
+            "Telegram pending setup scope mismatch"
+        );
+        return Ok(pending);
+    }
+    ensure!(
+        api_id > 0 && api_hash.len() == 32 && api_hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Telegram application credentials invalid"
+    );
+    let path = private_dir(&plan.state, true)?;
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| anyhow::Error::msg("Telegram enrollment generation unavailable"))?;
+    let generation = u64::from_le_bytes(bytes);
+    ensure!(
+        generation != 0,
+        "Telegram enrollment generation unavailable"
+    );
+    let pending = PendingCredentials {
+        alias: plan.preview.alias.clone(),
+        agent: plan.preview.agent.clone(),
+        operator: operator.into(),
+        voice_provider: plan.voice_provider.clone(),
+        api_id,
+        generation,
+        library_digest: plan.digest,
+        api_hash: api_hash.into(),
+        database_key: new_database_key()?.to_vec(),
+    };
+    Vault::open(&plan.config_dir, &path, &plan.preview.alias)?.write_pending(&pending)?;
+    Ok(pending)
+}
+
+/// Write-only application credentials prepared independently of account login.
+pub struct ConfigureCredentials {
+    pub alias: String,
+    pub agent: String,
+    pub operator: String,
+    pub api_id: i32,
+    pub api_hash: Zeroizing<String>,
+    pub trusted_library_digest: String,
+}
+
 /// Transient write-only form data. No Debug/Serialize implementation.
 pub struct BeginEnrollment {
     pub alias: String,
@@ -626,6 +698,39 @@ impl WebAccountController {
         }
         empty_status(phase)
     }
+    pub async fn configure_credentials(
+        &self,
+        live: &LiveConfigHandle,
+        form: ConfigureCredentials,
+    ) -> Result<()> {
+        let state = self.0.lock().await;
+        let config = live.read();
+        ensure!(
+            !state.native_claimed && state.draft.is_none() && state.active.is_none(),
+            "Telegram owner already active or restart required"
+        );
+        ensure!(
+            operator_still_allowed(&config, &form.operator),
+            "Telegram local setup operator unavailable"
+        );
+        let plan = plan(&config, &form.alias, &form.agent)?;
+        ensure!(
+            plan.existing.is_none() && plan.existing_enabled == Some(false),
+            "Telegram credentials require a disabled draft"
+        );
+        ensure!(
+            plan.preview.native_digest == form.trusted_library_digest,
+            "Telegram native trust confirmation stale"
+        );
+        ensure!(
+            form.api_id > 0
+                && form.api_hash.len() == 32
+                && form.api_hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Telegram application credentials invalid"
+        );
+        prepare_pending(&plan, &form.operator, form.api_id, &form.api_hash)?;
+        Ok(())
+    }
     pub async fn begin(&self, live: &LiveConfigHandle, form: BeginEnrollment) -> Result<()> {
         let mut state = self.0.lock().await;
         let (config, revision) = live.snapshot_with_revision();
@@ -671,62 +776,15 @@ impl WebAccountController {
                 Zeroizing::new(old.api_hash.clone()),
             )
         } else {
-            private_dir(
-                plan.state
-                    .parent()
-                    .ok_or_else(|| anyhow::Error::msg("Telegram state parent absent"))?,
-                true,
-            )?;
-            if plan.state.exists() {
-                let path = private_dir(&plan.state, false)?;
-                let vault = Vault::open(config_dir(config)?, &path, &form.alias)?;
-                let pending = vault.read_pending()?;
-                ensure!(
-                    pending.alias == form.alias
-                        && pending.agent == form.agent
-                        && pending.operator == form.operator
-                        && pending.voice_provider == plan.voice_provider
-                        && pending.api_id == form.api_id
-                        && pending.library_digest == plan.digest
-                        && (form.api_hash.is_empty() || form.api_hash.as_str() == pending.api_hash),
-                    "Telegram pending setup scope mismatch"
-                );
-                private_dir(&path.join("tdlib"), true)?;
-                (
-                    path,
-                    Zeroizing::new(pending.database_key.clone()),
-                    pending.generation,
-                    Zeroizing::new(pending.api_hash.clone()),
-                )
-            } else {
-                let path = private_dir(&plan.state, true)?;
-                let mut bytes = [0u8; 8];
-                getrandom::fill(&mut bytes).map_err(|_| {
-                    anyhow::Error::msg("Telegram enrollment generation unavailable")
-                })?;
-                let generation = u64::from_le_bytes(bytes);
-                ensure!(
-                    generation != 0,
-                    "Telegram enrollment generation unavailable"
-                );
-                let key = new_database_key()?;
-                let vault = Vault::open(config_dir(config)?, &path, &form.alias)?;
-                // Store the recovery key before the first native parameter
-                // request. A failed/cancelled setup cannot strand the DB.
-                vault.write_pending(&PendingCredentials {
-                    alias: form.alias.clone(),
-                    agent: form.agent.clone(),
-                    operator: form.operator.clone(),
-                    voice_provider: plan.voice_provider.clone(),
-                    api_id: form.api_id,
-                    generation,
-                    library_digest: plan.digest,
-                    api_hash: form.api_hash.to_string(),
-                    database_key: key.to_vec(),
-                })?;
-                private_dir(&path.join("tdlib"), true)?;
-                (path, key, generation, form.api_hash)
-            }
+            let pending = prepare_pending(&plan, &form.operator, form.api_id, &form.api_hash)?;
+            let path = private_dir(&plan.state, false)?;
+            private_dir(&path.join("tdlib"), true)?;
+            (
+                path,
+                Zeroizing::new(pending.database_key.clone()),
+                pending.generation,
+                Zeroizing::new(pending.api_hash.clone()),
+            )
         };
         let parameters = ExistingSessionParameters::new(
             plan.library.clone(),
