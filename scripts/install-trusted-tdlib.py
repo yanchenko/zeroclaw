@@ -146,15 +146,18 @@ def system_dependencies(artifact, executable, bundled):
     cache = tool(helper, "-p", bootstrap=True)
     paths = {}
     for line in cache.splitlines():
-        match = re.fullmatch(r"\s*(\S+)\s+\([^)]*\)\s+=>\s+(\S+)", line)
-        if match:
-            raw = Path(match.group(2))
-            require(standard(raw) or raw.is_relative_to("/usr/local/lib/zeroclaw"),
-                    f"Untrusted cache entry: {raw}")
-            candidate = protected_resolution(raw)
-            require(standard(candidate) or candidate in bundled,
-                    f"Unpinned cache entry: {candidate}")
-            paths.setdefault(match.group(1), []).append(raw)
+        if " => " not in line:
+            continue
+        left, right = line.split(" => ", 1)
+        fields = left.split()
+        require(fields and right.strip(), "Malformed loader cache entry")
+        raw = Path(right.strip())
+        require(standard(raw) or raw.is_relative_to("/usr/local/lib/zeroclaw"),
+                f"Untrusted cache entry: {raw}")
+        candidate = protected_resolution(raw)
+        require(standard(candidate) or candidate in bundled,
+                f"Unpinned cache entry: {candidate}")
+        paths.setdefault(fields[0], []).append(raw)
     identity = elf_identity(artifact)
     seen = set()
     queue = [artifact, executable, *bundled]
@@ -275,6 +278,7 @@ def main():
     protected_directory(PIN.parent)
     # Readelf examines the exact independently verified staged bytes and never
     # runs the library or ldd. No artifact-provided path is installed.
+    protected(args.service_executable)
     with tempfile.NamedTemporaryFile(dir=LIBRARY.parent) as staged:
         staged.write(binary_bytes)
         staged.flush()
