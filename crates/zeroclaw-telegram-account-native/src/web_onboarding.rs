@@ -218,7 +218,7 @@ fn plan(config: &Config, alias: &str, agent: &str) -> Result<SetupPlan> {
             .file_name()
             .ok_or_else(|| anyhow::Error::msg("Telegram state name absent"))?;
         if parent.exists() {
-            parent.canonicalize()?.join(name)
+            private_dir(parent, false)?.join(name)
         } else {
             requested_state
         }
@@ -811,6 +811,10 @@ impl WebAccountController {
         );
         let plan = plan(config, alias, agent)?;
         if plan.preview.saved_credentials {
+            ensure!(
+                plan.existing.is_some(),
+                "Telegram incomplete protected enrollment requires repair"
+            );
             let record = Vault::open(&plan.config_dir, &plan.state, alias)?.read()?;
             ensure!(
                 record.scope.operator == operator && record.scope.agent == agent,
