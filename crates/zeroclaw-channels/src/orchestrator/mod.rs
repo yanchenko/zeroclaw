@@ -9808,7 +9808,7 @@ fn telegram_account_text_envelope(msg: &ChannelMessage) -> bool {
             && !msg.explicitly_addressed
             && msg.conversation_scope == zeroclaw_api::channel::ChannelConversationScope::Sender
             && !msg.reply_target.starts_with('-'));
-    if msg.channel != TELEGRAM_ACCOUNT_KIND
+    !(msg.channel != TELEGRAM_ACCOUNT_KIND
         || msg.channel_alias.as_deref().is_none_or(|a| a.is_empty())
         || msg.id.is_empty()
         || msg.sender.is_empty()
@@ -9828,11 +9828,7 @@ fn telegram_account_text_envelope(msg: &ChannelMessage) -> bool {
         || msg.voice_origin
         || msg.content.trim().is_empty()
         || msg.content.len() > 16 * 1024
-        || msg.content.trim_start().starts_with('/')
-    {
-        return false;
-    }
-    true
+        || msg.content.trim_start().starts_with('/'))
 }
 
 fn telegram_account_gate_text(msg: &ChannelMessage) -> bool {
