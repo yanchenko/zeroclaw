@@ -2186,6 +2186,14 @@ mod tests {
             .join("enrollment")
             .to_string_lossy()
             .into_owned();
+        let mut direct = cfg.clone();
+        direct
+            .channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .state_directory = alias.join("enrollment").to_string_lossy().into_owned();
+        assert!(plan(&direct, "private", "agent").is_err());
         let original = plan(&cfg, "private", "agent").unwrap();
         assert_eq!(original.state, child.join("enrollment"));
         prepare_pending(
