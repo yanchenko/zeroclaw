@@ -6,15 +6,25 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 async fn owned_grok_real_socket_requires_exact_tracked_consumption() {
-    owned_grok_real_socket(true).await;
+    owned_grok_real_socket(true, false, false).await;
 }
 
 #[tokio::test]
 async fn owned_grok_missing_assistant_final_marks_gap_without_closing() {
-    owned_grok_real_socket(false).await;
+    owned_grok_real_socket(false, false, false).await;
 }
 
-async fn owned_grok_real_socket(final_available: bool) {
+#[tokio::test]
+async fn owned_grok_rejects_unbound_replayed_and_malformed_caller_observations() {
+    owned_grok_real_socket(true, true, false).await;
+}
+
+#[tokio::test]
+async fn owned_grok_committed_caller_without_final_marks_gap() {
+    owned_grok_real_socket(true, false, true).await;
+}
+
+async fn owned_grok_real_socket(final_available: bool, invalid_caller: bool, omitted_caller: bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
         use crate::speech_to_speech::{grok_live_ws::registered_grok_loopback, media::{admitted_tracked_call_media, pcm48k::{Pcm48kBridge, CaptureDisposition}}, voice_transcript::TranscriptRole};
         use futures_util::{SinkExt, StreamExt};
@@ -59,10 +69,56 @@ async fn owned_grok_real_socket(final_available: bool) {
             let bytes=STANDARD.decode(input["audio"].as_str().unwrap()).unwrap();
         assert_eq!(bytes.len(),640);
         assert!(bytes.iter().any(|x|*x!=0));
-            // No caller row without exact input-item authority. A completed
-            // audio response can also omit its final transcript entirely.
+            let committed = |event: &str, item: &str| json!({
+                "type":"input_audio_buffer.committed","event_id":event,"item_id":item
+            });
+            let completed = |event: &str, item: &str, text: Value| json!({
+                "type":"conversation.item.input_audio_transcription.completed",
+                "event_id":event,"item_id":item,"transcript":text
+            });
+            if invalid_caller {
+                let mut wrong_index = completed("bad-index-final", "bad-index", json!("wrong index"));
+                wrong_index["content_index"] = json!(1);
+                let mut malformed_event = committed("malformed", "malformed");
+                malformed_event.as_object_mut().unwrap().remove("event_id");
+                for event in [
+                    completed("early", "late", json!("too early")),
+                    committed("late-commit", "late"),
+                    completed("late-final", "late", json!("too late")),
+                    json!({"type":"conversation.item.added","event_id":"text-item","item":{"id":"text","role":"user","type":"message"}}),
+                    completed("text-final", "text", json!("not audio")),
+                    committed("bad-index-commit", "bad-index"),
+                    wrong_index,
+                    completed("bad-index-retry", "bad-index", json!("retry")),
+                    committed("bad-text-commit", "bad-text"),
+                    completed("bad-text-final", "bad-text", json!(17)),
+                    completed("bad-text-retry", "bad-text", json!("retry")),
+                    malformed_event,
+                    committed("malformed-retry", "malformed"),
+                    completed("malformed-final", "malformed", json!("retry")),
+                    committed("duplicate", "duplicate"),
+                    committed("duplicate", "duplicate"),
+                    completed("duplicate-final", "duplicate", json!("duplicate")),
+                ] {
+                    ws.send(wire(event)).await.unwrap();
+                }
+            }
             if final_available {
-                ws.send(wire(json!({"type":"conversation.item.input_audio_transcription.completed","event_id":"caller","item_id":"unbound","transcript":"not verified"}))).await.unwrap();
+                ws.send(wire(committed("caller-commit", "caller"))).await.unwrap();
+                let mut final_event = completed("caller-final", "caller", json!("provider-reported question"));
+                final_event["content_index"] = json!(0);
+                ws.send(wire(final_event.clone())).await.unwrap();
+                if invalid_caller {
+                    ws.send(wire(final_event)).await.unwrap();
+                    ws.send(wire(completed("caller-replay", "caller", json!("replay")))).await.unwrap();
+                    ws.send(wire(committed("caller-recommit", "caller"))).await.unwrap();
+                    ws.send(wire(completed("caller-reopened", "caller", json!("reopened")))).await.unwrap();
+                    ws.send(wire(committed("new-commit", "new"))).await.unwrap();
+                    ws.send(wire(completed("new-final", "new", json!("another question")))).await.unwrap();
+                }
+                if omitted_caller {
+                    ws.send(wire(committed("omitted-commit", "omitted"))).await.unwrap();
+                }
             }
             ws.send(wire(json!({"type":"response.created","event_id":"r","response":{"id":"r"}}))).await.unwrap();
             ws.send(wire(json!({"type":"response.output_audio.delta","event_id":"a","response_id":"r","delta":STANDARD.encode([7u8,0].repeat(480))}))).await.unwrap();
@@ -136,17 +192,21 @@ async fn owned_grok_real_socket(final_available: bool) {
         let _=listener.await;
         assert!(bridge.is_closed());
         let snapshot=observation.take_snapshot().expect("sealed transcript observation");
+        let turns: Vec<_> = snapshot.turns.iter()
+            .map(|turn| (turn.role, turn.text.as_str(), turn.finalized))
+            .collect();
+        let mut expected = Vec::new();
         if final_available {
-            assert_eq!(snapshot.turns.len(),1);
-            assert_eq!(snapshot.turns[0].role,TranscriptRole::Assistant);
-            assert_eq!(snapshot.turns[0].text,"provider-reported answer");
-            assert!(snapshot.turns[0].finalized);
-        } else {
-            assert!(snapshot.turns.is_empty());
+            expected.push((TranscriptRole::Caller, "provider-reported question", true));
+            if invalid_caller {
+                expected.push((TranscriptRole::Caller, "another question", true));
+            }
+            expected.push((TranscriptRole::Assistant, "provider-reported answer", true));
         }
-        assert!(snapshot.missing_caller);
-        assert_eq!(snapshot.missing_assistant,!final_available);
-        assert!(snapshot.gap);
+        assert_eq!(turns, expected);
+        assert_eq!(snapshot.missing_caller, !final_available);
+        assert_eq!(snapshot.missing_assistant, !final_available);
+        assert_eq!(snapshot.gap, !final_available || invalid_caller || omitted_caller);
         assert!(snapshot.coverage_unknown);
         assert!(observation.take_snapshot().is_none());
         let calls=model.calls.lock().unwrap();
