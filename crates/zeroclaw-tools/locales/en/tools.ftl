@@ -590,7 +590,7 @@ tool-http-credential-param-description = Operator-managed credential alias bound
 tool-poll-readiness-unavailable = Native poll is blocked or readiness is unknown for this conversation; no fallback was sent.
 tool-poll-current-conversation-refused = Telegram polls must target the exact current conversation. No poll was sent.
 
-tool-channel-capabilities-description = Discover capabilities of the current Telegram conversation before choosing a channel feature. This may query Telegram but never sends a message. Implemented is not proof of current permission or tool availability; the operation rechecks readiness. Unknown or blocked is not permission to fall back.
+tool-channel-capabilities-description = Discover capabilities of the current Telegram conversation before choosing a channel feature. Only native poll readiness is probed here; other operations report their implementation and scope, with readiness not evaluated. This never sends a message. Implemented is not proof of permission or tool availability. Runtime-managed indicators are informational. Unknown or blocked is not permission to fall back.
 tool-channel-capabilities-unavailable = Current Telegram conversation or capability declaration is unavailable.
 tool-channel-capabilities-invalid-arguments = Channel capability discovery takes no arguments.
 tool-channel-capabilities-denied = Channel capability discovery is blocked by policy.
