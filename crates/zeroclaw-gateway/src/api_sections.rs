@@ -2295,6 +2295,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn channel_picker_keeps_typed_draft_defaults_and_existing_enabled_alias() {
+        use http_body_util::BodyExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = zeroclaw_config::schema::Config {
+            config_path: tmp.path().join("config.toml"),
+            data_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.channels.telegram.insert(
+            "existing".into(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
+                bot_token: "synthetic-existing-token".into(),
+                ..Default::default()
+            },
+        );
+        cfg.force_save().await.unwrap();
+        let state = section_test_state(cfg);
+        for (channel, alias, created) in [
+            ("telegram", "draft", true),
+            ("discord", "draft", true),
+            ("telegram", "existing", false),
+        ] {
+            let response = handle_section_select(
+                State(state.clone()),
+                None,
+                axum::extract::Path(SectionItemPath {
+                    section: "channels".into(),
+                    key: channel.into(),
+                }),
+                Some(axum::Json(SectionSelectBody {
+                    alias: Some(alias.into()),
+                })),
+            )
+            .await;
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["created"], created);
+            assert_eq!(json["fields_prefix"], format!("channels.{channel}.{alias}"));
+        }
+        let live = state.config.read().clone();
+        assert!(!live.channels.telegram["draft"].enabled);
+        assert!(!live.channels.discord["draft"].enabled);
+        assert!(live.channels.telegram["existing"].enabled);
+        assert!(live.validate().is_ok());
+        let raw = tokio::fs::read_to_string(&live.config_path).await.unwrap();
+        let disk: toml::Value = toml::from_str(&raw).unwrap();
+        assert_eq!(
+            disk["channels"]["telegram"]["draft"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            disk["channels"]["discord"]["draft"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            disk["channels"]["telegram"]["existing"]["enabled"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
     async fn existing_section_selection_without_changes_skips_reload() {
         use http_body_util::BodyExt;
 
