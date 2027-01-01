@@ -595,7 +595,10 @@ impl PreparedSend {
     ) {
         // Recap history must store exactly the delivered visible text. Use
         // the existing literal FormattedText request, not a parser rewrite.
-        if self.claim.is_auto_summary() || self.claim.is_control_prompt() || self.claim.is_protected_sop_gate_notice() {
+        if self.claim.is_auto_summary()
+            || self.claim.is_control_prompt()
+            || self.claim.is_protected_sop_gate_notice()
+        {
             return;
         }
         let Some(InputMessageContent::InputMessageText { text, .. }) = self
