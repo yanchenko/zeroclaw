@@ -270,7 +270,7 @@ jobs:
               # The durable run's real daemon fixture also owns scoped trace capture.
               if {'crates/zeroclaw-sop/src/sop/trace_archive.rs', 'src/main.rs'} <= set(files):
                   profiles.add('sop-trace-archive')
-              if voice_profile(('speech-to-speech', 'speech_to_speech', 'owned_gemini', 'owned_gpt', 'owned_grok', 'gpt-subscription', 'gpt_subscription', 'gpt-live-rtc', 'gpt_live_rtc', 'grok-live-ws', 'grok_live_ws', 'grok_subscription', 'voice', 'speech-session')): profiles.add('voice')
+              if voice_profile(('speech-to-speech', 'speech_to_speech', 'owned_gemini', 'owned_gpt', 'owned_grok', 'gpt-subscription', 'gpt_subscription', 'gemini-live-api', 'gpt-live-api', 'grok-live-api', 'gpt-live-rtc', 'gpt_live_rtc', 'grok-live-ws', 'grok_live_ws', 'grok_subscription', 'voice', 'speech-session')): profiles.add('voice')
               if profile(('telegram-account', 'telegram_account', 'telegram_owner_gate')): profiles.add('account')
               if profile(('typing',)): profiles.add('typing')
               if 'typing' in profiles:
@@ -373,6 +373,69 @@ jobs:
               'account-web' not in profiles or native_call_delta
           ):
               profiles.add('native-calls')
+          # Only canonical independently compiled voice branches need the extra
+          # isolation lane. Inspect the exact head manifests (not the base or
+          # branch name): old transport PRs and account voice notes stay on the
+          # existing fast path. No arbitrary feature strings reach cargo.
+          voice_modes = []
+          mode_paths = {
+              'Cargo.toml', 'Cargo.lock',
+              'crates/zeroclaw-channels/Cargo.toml',
+              'crates/zeroclaw-channels/src/listing.rs',
+              'crates/zeroclaw-channels/src/lib.rs',
+              'crates/zeroclaw-gateway/Cargo.toml',
+              'crates/zeroclaw-gateway/src/api_sections.rs',
+              'crates/zeroclaw-gateway/src/api_config.rs',
+          }
+          mode_markers = ('speech_to_speech', 'speech-to-speech', 'speech_provider_mode',
+                          'gemini-live-api', 'gpt-live-api', 'grok-live-api',
+                          'gpt-live-subscription', 'grok-live-subscription')
+          voice_contract_delta = (
+              any(f.startswith(('crates/zeroclaw-channels/src/speech_to_speech',
+                                'crates/zeroclaw-channels/src/orchestrator/tests/owned_',
+                                'crates/zeroclaw-providers/src/auth/gpt_api_voice',
+                                'crates/zeroclaw-gemini-live/')) for f in files)
+              or any(row['filename'] in mode_paths and any(marker in (row.get('patch') or '')
+                     for marker in mode_markers) for row in rows)
+              or (any(f in mode_paths for f in files)
+                  and any(marker in ref for marker in ('voice-compiled-modes', 'gemini-live-api',
+                                                       'gpt-live-api', 'grok-live-api')))
+          )
+          if voice_contract_delta:
+              import base64, tomllib
+              def features_at(path):
+                  raw = api(f'repos/{repo}/contents/{path}?ref={sha}')
+                  assert raw['encoding'] == 'base64' and raw['type'] == 'file'
+                  return tomllib.loads(base64.b64decode(raw['content']).decode()).get('features', {})
+              root_features = features_at('Cargo.toml')
+              channel_features = features_at('crates/zeroclaw-channels/Cargo.toml')
+              gateway_features = features_at('crates/zeroclaw-gateway/Cargo.toml')
+              canonical = ('speech-to-speech-core', 'gemini-live-api',
+                           'gpt-live-api', 'grok-live-api',
+                           'gpt-live-subscription', 'grok-live-subscription')
+              if any(mode in manifest for mode in canonical
+                     for manifest in (root_features, channel_features, gateway_features)):
+                  profiles.add('voice')
+                  # Canonical modes must be declared on every consumer, so
+                  # a partially wired subscription mode fails rather than
+                  # silently disappearing from validation. Historical transport
+                  # names never count as canonical subscription modes.
+                  for mode in canonical:
+                      presence = [mode in f for f in (root_features, channel_features, gateway_features)]
+                      if any(presence):
+                          missing = [pkg for pkg, present in zip(('zeroclaw', 'zeroclaw-channels', 'zeroclaw-gateway'), presence)
+                                     if not present]
+                          assert not missing, f'Incomplete independent voice feature {mode}: missing from {missing}'
+                          voice_modes.append(mode)
+                  # Existing root and channel aliases must continue resolving
+                  # to their own canonical mode, never a second provider.
+                  for manifest in (root_features, channel_features):
+                      for alias, mode in (('channel-speech-to-speech', 'gemini-live-api'),
+                                          ('gpt-live-rtc', 'gpt-live-api'),
+                                          ('grok-live-ws', 'grok-live-api')):
+                          if alias in manifest and mode in manifest:
+                              assert manifest[alias] == [mode], f'Unexpected voice alias {alias}'
+                  pkgs.update(('zeroclaw', 'zeroclaw-channels', 'zeroclaw-gateway'))
           special = set()
           if 'account-web' in profiles:
               pkgs.update(('zeroclaw', 'zeroclaw-config', 'zeroclaw-gateway',
@@ -450,6 +513,12 @@ jobs:
                   tests.add(('zeroclaw-channels', 'lib', 'telegram::tests::telegram_native_poll_private_peer_policy_uses_one_snapshot_and_rechecks_denial'))
               if 'account' not in profiles:
                   tests.add(('zeroclaw-channels', 'lib', 'telegram_account::tests::ordinary_account_poll_readiness_is_exact_known_block_or_unknown'))
+          if voice_modes:
+              if ('zeroclaw-gateway', 'lib', 'api_sections::') not in tests:
+                  tests.add(('zeroclaw-gateway', 'lib', 'api_sections::tests::speech_provider_menu_and_mutations_match_compiled_modes'))
+              listing_test = ('availability_matches_own_build_features' if 'speech-to-speech-core' in voice_modes
+                              else 'gemini_availability_matches_own_build_feature')
+              tests.add(('zeroclaw-channels', 'lib', 'listing::speech_provider_mode_tests::' + listing_test))
           covered = {t[0] for t in tests}
           if 'channel-capability-discovery' in profiles:
               covered.update(('zeroclaw-tools', 'zeroclaw-channels'))
@@ -474,9 +543,13 @@ jobs:
                   continue  # root wiring check; special tests cover changed owning package
               tests.add((pkg, 'package', ''))
           plan = {'packages': sorted(pkgs), 'tests': sorted(tests), 'profiles': sorted(profiles)}
+          if voice_modes:
+              plan['voice_modes'] = voice_modes
           lanes = ['format'] + (['fast'] if tier == 'fast' and (pkgs or profiles) else [])
           if tier == 'fast' and 'telegram-account-onboarding-ui' in profiles:
               lanes.append('web')
+          if tier == 'fast' and voice_modes:
+              lanes.append('voice-modes')
           coverage = 'checks + targeted tests' if len(lanes) > 1 else 'format only'
           if tier == 'full':
               coverage = 'full required checks'
@@ -658,8 +731,9 @@ jobs:
           toolchain: 1.100.1
           components: rustfmt, clippy
       - name: Prepare standard hosted runner
-        if: matrix.lane == 'fast'
+        if: matrix.lane == 'fast' || matrix.lane == 'voice-modes'
         env:
+          LANE: ${{ matrix.lane }}
           PLAN: ${{ needs.resolve.outputs.plan }}
         shell: bash
         run: |
@@ -668,12 +742,12 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends lld clang expect libudev-dev cmake pkg-config libopus-dev
-          if jq -e '.packages | index("zeroclaw-desktop") != null' <<<"$PLAN" >/dev/null; then
+          if [[ "$LANE" == fast ]] && jq -e '.packages | index("zeroclaw-desktop") != null' <<<"$PLAN" >/dev/null; then
             sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
           fi
           # The opt-in native-calls crate links a deterministic ABI test fixture,
           # not a Telegram implementation or a deployable native library.
-          if jq -e '.profiles | index("native-calls") != null' <<<"$PLAN" >/dev/null; then
+          if [[ "$LANE" == fast ]] && jq -e '.profiles | index("native-calls") != null' <<<"$PLAN" >/dev/null; then
             native_manifest=crates/zeroclaw-telegram-account-native/Cargo.toml
             native_rev=$(python3 - "$native_manifest" <<'PY'
           import sys, tomllib
@@ -756,8 +830,17 @@ jobs:
             add_feature() {
               if grep -qE "^$1[[:space:]]*=" "$manifest"; then enabled+=("$1"); fi
             }
+            add_voice_features() {
+              if jq -e '.voice_modes != null' <<<"$PLAN" >/dev/null; then
+                local mode
+                while read -r mode; do add_feature "$mode"; done < <(jq -r '.voice_modes[]' <<<"$PLAN")
+              else
+                add_feature channel-speech-to-speech; add_feature gpt-live-rtc
+                add_feature gpt-subscription-rtc; add_feature grok-live-ws; add_feature grok-subscription-ws
+              fi
+            }
             if [[ "$pkg" == zeroclaw-channels ]]; then
-              if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-live-rtc; add_feature gpt-subscription-rtc; add_feature grok-live-ws; add_feature grok-subscription-ws; fi
+              if has_profile voice; then add_voice_features; fi
               if has_profile account || has_profile final-sticker; then add_feature channel-telegram-account; fi
               if has_profile telegram-bot || has_profile final-sticker || { has_profile telegram-text && ! has_profile account; }; then enabled+=(channel-telegram); fi
               if has_profile channel-capability-discovery; then add_feature channel-telegram; add_feature channel-telegram-account; fi
@@ -782,7 +865,7 @@ jobs:
             elif [[ "$pkg" == zeroclaw ]]; then
               if has_profile account; then add_feature channel-telegram-account; add_feature channel-telegram-account-native; fi
               if has_profile account-web; then enabled+=(channel-telegram-account-web); fi
-              if has_profile voice; then add_feature channel-speech-to-speech; add_feature gpt-live-rtc; add_feature gpt-subscription-rtc; add_feature grok-live-ws; add_feature grok-subscription-ws; fi
+              if has_profile voice; then add_voice_features; fi
               if has_profile account-web-voice; then
                 # Use dependency-qualified features in the actual root binary,
                 # not just separate native-package checks. The pinned fixture
@@ -799,6 +882,7 @@ jobs:
               fi
               if has_profile postgres; then add_feature memory-postgres; fi
             elif [[ "$pkg" == zeroclaw-gateway ]]; then
+              if jq -e '.voice_modes != null' <<<"$PLAN" >/dev/null; then add_voice_features; fi
               if has_profile account-web; then enabled+=(channel-telegram-account-web); fi
               if has_profile sop; then F+=(--no-default-features); fi
             fi
@@ -807,6 +891,79 @@ jobs:
           fast_test() { local pkg=$1; shift; set_flags "$pkg"; checked_tests --locked -p "$pkg" "${F[@]}" "$@"; }
           case "$LANE" in
             format) cargo fmt --all -- --check ;;
+            voice-modes)
+              # Each mode is a separate Cargo invocation: a single package set
+              # would unify features and hide accidental cross-provider coupling.
+              # The ordinary fast lane checks/tests the union; actual owned
+              # socket/dispatcher fixtures run only in their isolated mode here.
+              mapfile -t modes < <(jq -r '.voice_modes[]' <<<"$PLAN")
+              verify_voice_graph() {
+                local pkg=$1 mode=$2 graph
+                graph=$(mktemp)
+                run_cargo tree --locked -p "$pkg" "${mode_flags[@]}" --edges normal --prefix none --format '{p}|{f}' >"$graph"
+                MODE="$mode" MODES="$(jq -c '.voice_modes' <<<"$PLAN")" PACKAGE="$pkg" python3 - "$graph" <<'PY'
+          import json, os, sys
+          mode = os.environ['MODE']
+          modes = set(json.loads(os.environ['MODES']))
+          packages = {}
+          for line in open(sys.argv[1]):
+              if '|' not in line:
+                  raise SystemExit(f'Unexpected cargo tree line: {line}')
+              name, features = line.split('|', 1)
+              name = name.split()[0]
+              packages.setdefault(name, set()).update(features.strip().removesuffix(' (*)').split(','))
+          expected = set(mode.split(',')) if mode else set()
+          if mode and 'speech-to-speech-core' in modes:
+              expected.add('speech-to-speech-core')
+          # Assert the resolved features on the actual consumers, not just
+          # the root CLI flag. Shared dependencies (TLS/Opus) are not proxies
+          # for the ownership-specific provider transports.
+          for pkg in ('zeroclaw-gateway', 'zeroclaw-channels'):
+              assert pkg in packages and packages[pkg] & modes == expected, (pkg, packages.get(pkg), expected)
+          if os.environ['PACKAGE'] == 'zeroclaw':
+              assert packages['zeroclaw'] & modes == expected
+          for dep, owners in {
+              'zeroclaw-gemini-live': {'gemini-live-api'},
+              'webrtc': {'gpt-live-api', 'gpt-live-subscription'},
+              'tokio-websockets': {'grok-live-api', 'grok-live-subscription'},
+          }.items():
+              assert (dep in packages) == bool(expected & owners), (mode, dep, dep in packages)
+          print(f'{os.environ["PACKAGE"]}: {mode or "default"} has exactly {sorted(expected)} and expected provider transports')
+          PY
+                rm -f "$graph"
+              }
+              # For a single provider the "all" check is already identical;
+              # with more than one, include an explicit all-provider graph but
+              # do not rebuild the union already checked/tested by fast.
+              mapfile -t providers < <(jq -r '.voice_modes[] | select(. != "speech-to-speech-core")' <<<"$PLAN")
+              all_modes=$(IFS=,; echo "${providers[*]}")
+              if (("${#providers[@]}" > 1)); then modes+=("$all_modes"); fi
+              for mode in '' "${modes[@]}"; do
+                mode_flags=()
+                if [[ -n "$mode" ]]; then mode_flags=(--features "$mode"); fi
+                echo "Checking standalone mode: ${mode:-default}"
+                verify_voice_graph zeroclaw "$mode"
+                verify_voice_graph zeroclaw-gateway "$mode"
+                if [[ "$mode" != "$all_modes" ]]; then
+                  run_cargo check --locked -p zeroclaw "${mode_flags[@]}" --lib --bins
+                  checked_tests --locked -p zeroclaw-gateway "${mode_flags[@]}" --lib api_sections::tests::speech_provider_menu_and_mutations_match_compiled_modes -- --exact
+                fi
+                # Every declared mode must run its real fixture on its own
+                # feature set. Missing/zero matching targets fail checked_tests.
+                # The combined comma-separated graph has no duplicate fixture.
+                case "$mode" in
+                  speech-to-speech-core) t=owned_voice_integration;;
+                  gemini-live-api) t=owned_gemini_integration;;
+                  gpt-live-api) t=owned_gpt_api_integration;;
+                  grok-live-api) t=owned_grok_api_integration;;
+                  gpt-live-subscription) t=owned_gpt_integration;;
+                  grok-live-subscription) t=owned_grok_integration;;
+                  ''|*,*) continue;;
+                  *) exit 2;;
+                esac
+                checked_tests --locked -p zeroclaw-channels "${mode_flags[@]}" --lib "$t::"
+              done
+              ;;
             fast)
               mapfile -t pkgs < <(jq -r '.packages[]' <<<"$PLAN")
               if has_profile sop; then
@@ -881,9 +1038,11 @@ jobs:
               fi
               if has_profile voice; then
                 fast_test zeroclaw-channels --lib speech_to_speech::
-                for t in owned_gemini_integration owned_gpt_api_integration owned_gpt_integration owned_grok_integration; do
-                  if [[ -f "crates/zeroclaw-channels/src/orchestrator/tests/$t.rs" ]]; then fast_test zeroclaw-channels --lib "$t::"; fi
-                done
+                if ! jq -e '.voice_modes != null' <<<"$PLAN" >/dev/null; then
+                  for t in owned_gemini_integration owned_gpt_api_integration owned_gpt_integration owned_grok_integration; do
+                    if [[ -f "crates/zeroclaw-channels/src/orchestrator/tests/$t.rs" ]]; then fast_test zeroclaw-channels --lib "$t::"; fi
+                  done
+                fi
               fi
               if has_profile postgres; then fast_test zeroclaw-memory --lib postgres::; fi
               if has_profile sop; then
