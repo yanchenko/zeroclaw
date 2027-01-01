@@ -2035,6 +2035,69 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn authenticated_owner_expiry_retires_exact_draft_without_browser_poll() {
+        let (_dir, cfg) = fixture();
+        let (mut draft, _tx) = draft(&cfg);
+        let child = draft.cancel.child_token();
+        let parent = draft.cancel.clone();
+        draft.record = None;
+        draft.authenticated =
+            Some(super::super::enrollment::synthetic_authenticated_enrollment(11, child.clone()));
+        let controller = WebAccountController::default();
+        {
+            let mut state = controller.0.lock().await;
+            state.native_claimed = true;
+            state.phase = "authenticated_unbound";
+            state.draft = Some(draft);
+        }
+        let watch = controller
+            .clone()
+            .watch_authenticated_expiry("setup-fixture".into(), child.clone());
+        let task = ::zeroclaw_spawn::spawn!(watch);
+        child.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let state = controller.0.lock().await;
+        assert!(state.draft.is_none());
+        assert!(state.native_claimed);
+        assert_eq!(state.phase, "restart_required");
+        assert!(parent.is_cancelled());
+    }
+
+    #[test]
+    fn new_explicit_state_directory_is_canonical_before_pending_publication() {
+        let (_dir, mut cfg) = fixture();
+        let real = cfg.data_dir.join("real");
+        let child = real.join("child");
+        private_dir(&real, true).unwrap();
+        private_dir(&child, true).unwrap();
+        let alias = cfg.data_dir.join("link");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        cfg.channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .state_directory = alias
+            .join("child")
+            .join("enrollment")
+            .to_string_lossy()
+            .into_owned();
+        let original = plan(&cfg, "private", "agent").unwrap();
+        assert_eq!(original.state, child.join("enrollment"));
+        prepare_pending(
+            &original,
+            "shared-operator",
+            1,
+            "0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let current = plan(&cfg, "private", "agent").unwrap();
+        assert!(original.same_binding(&current));
+    }
+
     #[test]
     fn preview_uses_only_existing_explicit_enabled_account_route() {
         let (_dir, cfg) = fixture();
