@@ -2487,8 +2487,8 @@ fn apply_agent(
     let prefix = format!("agents.{}", identity.name);
     // Operator-facing surface: route through the shared guard so onboarding an
     // agent literally named `default` is refused (the reserved runtime fallback),
-    // symmetric with the create/RPC/CLI surfaces. Non-`default` names create as
-    // before.
+    // symmetric with the create/RPC/CLI surfaces. Quickstart explicitly
+    // activates its configured agent as part of the complete transaction.
     if let Err(err) =
         zeroclaw_config::alias_refs::create_map_key_checked(config, "agents", &identity.name)
     {
@@ -2499,10 +2499,11 @@ fn apply_agent(
         ));
         return None;
     }
-    let writes: [(&str, &str); 3] = [
+    let writes: [(&str, &str); 4] = [
         ("model_provider", provider_ref),
         ("risk_profile", risk_alias),
         ("runtime_profile", runtime_alias),
+        ("enabled", "true"),
     ];
     for (field, value) in writes {
         let path = format!("{prefix}.{field}");

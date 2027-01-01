@@ -104,7 +104,7 @@ fn list_section(config: &Config, section: &str) -> Result<()> {
 
 fn create_entry(config: &mut Config, section: &str, alias: &str) -> Result<()> {
     // Shared guarded boundary: refuses the reserved `default` agent here too (an
-    // operator create surface), and delegates unchanged for every other section.
+    // operator create surface), and creates new agent/channel aliases disabled.
     // The Reserved rejection is localized via Fluent like the delete/rename guards
     // below; Invalid (unknown section) keeps its pre-existing bare error.
     let created = match alias_refs::create_map_key_checked(config, section, alias) {

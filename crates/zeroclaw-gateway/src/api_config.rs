@@ -353,10 +353,12 @@ fn lookup_prop_field(
 /// Goal failures are checked against all inputs before generic validation.
 /// If a retained Goal error stopped validation, check the retired Gemini
 /// settings that follow Goal before accepting the edit.
+/// Explicit activation of an agent or channel requires a valid final config.
 /// Other failures keep the existing reported-path policy: pathless errors and
 /// errors overlapping changed paths reject the write.
 fn scoped_validate(
     working: &zeroclaw_config::schema::Config,
+    before: &zeroclaw_config::schema::Config,
 ) -> Result<Vec<zeroclaw_config::validation_warnings::ValidationWarning>, ConfigApiError> {
     // Goal validation may report an error at an input that was not itself
     // edited. Compare its declared inputs before the general first-error pass,
@@ -384,7 +386,7 @@ fn scoped_validate(
         // This inherited generic classification still compares only the
         // reported error path; it is not a general proof about other
         // validators' inputs.
-        if reported_error_rejects(working, &api_err) {
+        if working.has_new_alias_activation(before) || reported_error_rejects(working, &api_err) {
             return Err(api_err);
         }
         let retired_error = if retained_goal_error
@@ -2063,7 +2065,7 @@ pub async fn handle_prop_put(
         return error_response(map_prop_error(e, &body.path));
     }
 
-    let scoped_validation_warnings = match scoped_validate(&new_config) {
+    let scoped_validation_warnings = match scoped_validate(&new_config, &state.config.read()) {
         Ok(ws) => ws,
         Err(err) => return error_response(err),
     };
@@ -2154,7 +2156,7 @@ pub async fn handle_prop_delete(
         return error_response(map_prop_error(e, &q.path));
     }
 
-    let scoped_validation_warnings = match scoped_validate(&new_config) {
+    let scoped_validation_warnings = match scoped_validate(&new_config, &state.config.read()) {
         Ok(ws) => ws,
         Err(err) => return error_response(err),
     };
@@ -3805,7 +3807,7 @@ pub async fn handle_patch(
 
     // Per-PATCH validation is scoped to the dirty paths. See
     // `scoped_validate` for the contract.
-    let scoped_validation_warnings = match scoped_validate(&working) {
+    let scoped_validation_warnings = match scoped_validate(&working, &state.config.read()) {
         Ok(ws) => ws,
         Err(err) => return error_response(err),
     };
@@ -3928,7 +3930,7 @@ pub async fn handle_init(
         working.mark_dirty(section);
     }
 
-    if let Err(err) = scoped_validate(&working) {
+    if let Err(err) = scoped_validate(&working, &state.config.read()) {
         return error_response(err);
     }
     // Initialization brings whole sections into being; each is a creation

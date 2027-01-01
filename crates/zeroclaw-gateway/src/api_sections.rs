@@ -732,9 +732,8 @@ fn schema_walk_picker(cfg: &zeroclaw_config::schema::Config, section: &str) -> V
 
     all.into_iter()
         .map(|name| {
-            // Channel configs no longer carry an `enabled` field; a channel is
-            // active when an enabled agent references it. Badge = "configured" when
-            // at least one alias exists, absent otherwise.
+            // This type-level badge means at least one alias is configured,
+            // not that any individual alias is enabled.
             let badge = if configured.contains(&name) {
                 Some("configured".to_string())
             } else {
@@ -995,17 +994,20 @@ async fn select_section(
             (format!("{family}.{key}.{alias}"), created)
         }
         Section::Channels => {
-            let created = working
-                .create_map_key(&format!("channels.{key}"), &alias)
-                .map_err(|msg| {
-                    error_response(
-                        ConfigApiError::new(
-                            ConfigApiCode::PathNotFound,
-                            format!("could not select channel `{key}` alias `{alias}`: {msg}"),
-                        )
-                        .with_path(format!("channels.{key}")),
+            let created = zeroclaw_config::alias_refs::create_map_key_checked(
+                &mut working,
+                &format!("channels.{key}"),
+                &alias,
+            )
+            .map_err(|msg| {
+                error_response(
+                    ConfigApiError::new(
+                        ConfigApiCode::PathNotFound,
+                        format!("could not select channel `{key}` alias `{alias}`: {msg}"),
                     )
-                });
+                    .with_path(format!("channels.{key}")),
+                )
+            });
             let created = match created {
                 Ok(c) => c,
                 Err(resp) => return resp,

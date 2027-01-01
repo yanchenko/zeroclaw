@@ -12692,6 +12692,11 @@ impl RpcDispatcher {
                     )
                 })?;
         }
+        if config.has_new_alias_activation(&old_config) {
+            config
+                .validate()
+                .map_err(|e| rpc_err(INVALID_PARAMS, e.to_string()))?;
+        }
         // The request paths describe the affected live views; the candidate
         // config remains their canonical source. Prepare all affected sessions
         // before the one commit, including batches that change several routes.

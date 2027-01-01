@@ -103,6 +103,16 @@ model provider, MCP server, skill bundle, or knowledge bundle must dirty the
 right section so the alias survives a save and reload. A config edit that only
 updates the in-memory dashboard state is not complete.
 
+Operator creation of an agent or channel alias (including a first property
+write under a missing alias) creates a disabled entry. Required connection
+settings and references may be completed before a separate enable operation.
+A false-to-true activation validates the final candidate config, including all
+writes in an atomic batch; an unrelated invalid config must be repaired before
+activation, while ordinary staged repairs and disabling retain their existing
+validation policy. Selecting an existing alias does not change its enabled
+state. Quickstart activates its fully configured agent in its transaction.
+Existing TOML defaults and provider/route references are unchanged.
+
 When reviewing a config write, check that:
 
 - the edited path is marked dirty before persistence;
