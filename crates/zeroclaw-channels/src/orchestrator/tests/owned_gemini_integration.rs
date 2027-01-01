@@ -767,3 +767,216 @@ async fn assert_gemini_tool_cancellation(exact: bool) {
     .await
     .unwrap();
 }
+
+/// A real matching channel trigger waits on the decision model. The first
+/// consult hangs up at that boundary; an authorized replacement still starts
+/// exactly one durable run.
+#[tokio::test]
+async fn owned_gemini_hangup_during_sop_decision_cannot_start_a_run() {
+    use crate::speech_to_speech::build_broker_setup;
+    use std::collections::BTreeMap;
+    use zeroclaw_api::decision::{Answer, Answers, DecisionModel, Question};
+    use zeroclaw_gemini_live::session::{ClientConfig, Session};
+    use zeroclaw_gemini_live::transport::FakeTransport;
+    use zeroclaw_gemini_live::types::Model;
+    use zeroclaw_runtime::sop::{
+        Sop, SopAuditLogger, SopDecisionSpec, SopEngine, SopExecutionMode, SopPriority, SopRunStore,
+        SopStep, SopTrigger, SqliteRunStore, decision::GateOnError, types::SopAdmissionPolicy,
+    };
+
+    #[derive(Default)]
+    struct ParkedDecision {
+        calls: AtomicUsize,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl DecisionModel for ParkedDecision {
+        fn id(&self) -> &str {
+            "channel-decision"
+        }
+
+        async fn ask(
+            &self,
+            _: serde_json::Value,
+            questions: BTreeMap<String, Question>,
+        ) -> anyhow::Result<Answers> {
+            assert!(questions.contains_key("start_sop"));
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(Answers {
+                model: None,
+                answers: BTreeMap::from([("start_sop".into(), Answer::Noul { noul: 0.99 })]),
+                usage: None,
+            })
+        }
+    }
+
+    fn connector_config() -> ClientConfig {
+        ClientConfig {
+            model: Model::NativeAudio,
+            api_key: String::new(),
+            proxy: None,
+            setup: build_broker_setup(&Default::default(), "test broker"),
+            max_reconnect_attempts: Some(0),
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let temp = tempfile::tempdir().unwrap();
+        let store_path = temp.path().join("sop-runs.db");
+        let store = Arc::new(SqliteRunStore::open(&store_path).unwrap());
+        let decision = Arc::new(ParkedDecision::default());
+        let mut engine = SopEngine::new(Default::default())
+            .with_store(store)
+            .with_decision_models(HashMap::from([(
+                "channel-decision".into(),
+                decision.clone() as Arc<dyn DecisionModel>,
+            )]));
+        engine.set_sops_for_test(vec![Sop {
+            name: "voice-ingress".into(),
+            description: "Starts on the configured voice alias".into(),
+            version: "1.0.0".into(),
+            priority: SopPriority::Normal,
+            execution_mode: SopExecutionMode::Auto,
+            triggers: vec![SopTrigger::Channel {
+                channel: "speech_to_speech".into(),
+                alias: Some("gemini-media".into()),
+                condition: None,
+            }],
+            steps: vec![SopStep {
+                number: 1,
+                title: "Record the request".into(),
+                body: "Record the request".into(),
+                ..Default::default()
+            }],
+            cooldown_secs: 0,
+            max_concurrent: 2,
+            location: None,
+            deterministic: false,
+            admission_policy: SopAdmissionPolicy::Parallel,
+            max_pending_approvals: 0,
+            agent: None,
+            decision: Some(SopDecisionSpec {
+                model: "channel-decision".into(),
+                gate: Some("Should this workflow start?".into()),
+                gate_threshold: 0.7,
+                gate_on_error: GateOnError::RunStrict,
+                modes: vec![],
+                mode_instructions: None,
+                min_confidence: 0.7,
+                part_threshold: 0.5,
+            }),
+        }]);
+        let engine = Arc::new(Mutex::new(engine));
+        let audit = Arc::new(SopAuditLogger::new(Arc::new(NoopMemory)));
+
+        let call =
+            Arc::new(SpeechToSpeechChannel::new_owned("gemini-media", "fixture-owner").unwrap());
+        let channel: Arc<dyn Channel> = call.clone();
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(),
+            Arc::new(HistoryCaptureModelProvider::default()),
+            Default::default(),
+            Default::default(),
+            "test-provider",
+            None,
+        );
+        let inner = Arc::get_mut(&mut ctx).unwrap();
+        inner.agent_alias = Arc::new("fixture-owner".into());
+        inner.channels_by_name =
+            Arc::new(HashMap::from([("speech_to_speech.gemini-media".into(), channel)]));
+        inner.sop_engine = Some(engine.clone());
+        inner.sop_audit = Some(audit.clone());
+        let router = AgentRouter::multi(
+            HashMap::from([("fixture-owner".into(), ctx)]),
+            HashMap::from([("speech_to_speech.gemini-media".into(), "fixture-owner".into())]),
+            Some(engine),
+            Some(audit),
+            None,
+        );
+
+        let (tx, rx) = mpsc::channel(2);
+        let dispatcher = ::zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx, router, 1));
+        let listener = {
+            let call = call.clone();
+            ::zeroclaw_spawn::spawn!(async move { call.listen(tx).await })
+        };
+        while !call.registered_media_ready() {
+            tokio::task::yield_now().await;
+        }
+
+        let owner = CancellationToken::new();
+        let (endpoint, media) = admitted_call_media("gemini-media", &owner).unwrap();
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"first-call","args":{"prompt":"first request"}}]}}"#.to_vec());
+        let driver = {
+            let call = call.clone();
+            ::zeroclaw_spawn::spawn!(async move {
+                call.run_registered_media_session(media, || {
+                    Session::connect_once_with_transport(connector_config(), fake)
+                })
+                .await
+            })
+        };
+
+        // This notification proves the exact configured SOP matched the
+        // registered wire consult and is awaiting its real decision boundary.
+        decision.entered.notified().await;
+        owner.cancel();
+        driver.await.unwrap().unwrap();
+        assert!(endpoint.is_closed());
+        decision.release.notify_one();
+
+        let next_owner = CancellationToken::new();
+        let (next_endpoint, next_media) = admitted_call_media("gemini-media", &next_owner).unwrap();
+        let mut next_fake = FakeTransport::new(true);
+        next_fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        next_fake.push_data(br#"{"toolCall":{"functionCalls":[{"name":"consult_agent","id":"next-call","args":{"prompt":"next request"}}]}}"#.to_vec());
+        let next_sent = next_fake.sent.clone();
+        let next_driver = {
+            let call = call.clone();
+            ::zeroclaw_spawn::spawn!(async move {
+                call.run_registered_media_session(next_media, || {
+                    Session::connect_once_with_transport(connector_config(), next_fake)
+                })
+                .await
+            })
+        };
+        while !next_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|f| f.contains("response-"))
+        {
+            assert!(!next_endpoint.is_closed());
+            tokio::task::yield_now().await;
+        }
+        next_owner.cancel();
+        next_driver.await.unwrap().unwrap();
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+        dispatcher.await.unwrap();
+
+        // Read the durable store independently, including terminal runs.
+        let stored = SqliteRunStore::open(&store_path).unwrap();
+        let mut runs = stored.load_active_runs().unwrap();
+        runs.extend(stored.load_terminal_runs(0).unwrap());
+        assert_eq!(decision.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(runs.len(), 1, "only the authorized replacement may start");
+        assert_eq!(
+            runs[0].run.trigger_event.topic.as_deref(),
+            Some("speech_to_speech/gemini-media")
+        );
+        assert_eq!(
+            runs[0].run.trigger_event.payload.as_deref(),
+            Some("next request")
+        );
+    })
+    .await
+    .unwrap();
+}
