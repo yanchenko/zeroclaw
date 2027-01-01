@@ -4,7 +4,9 @@
 
 use super::approval_gate::{ApprovalGateOutcome, gate_tool_approval};
 use super::context::TurnCtx;
-use super::delivery_defaults::maybe_inject_channel_delivery_defaults;
+use super::delivery_defaults::{
+    bind_conversation_poll_route, maybe_inject_channel_delivery_defaults,
+};
 use super::events::{
     ProgressEvent, StreamDelta, emit_tool_call_pair, emit_tool_call_pending, emit_tool_result,
     send_progress,
@@ -319,6 +321,36 @@ pub(crate) async fn prepare_tool_calls(
                     tool_args = args;
                 }
             }
+        }
+
+        // Bind after modifying hooks, before defaults, approval or dispatch:
+        // neither a model nor a rewritten call can choose another Telegram
+        // recipient for a conversational poll.
+        if let Err(reason) = bind_conversation_poll_route(
+            &tool_name,
+            &mut tool_args,
+            ctx.channel_name,
+            ctx.channel_alias,
+            ctx.channel_reply_target,
+        ) {
+            let outcome = ToolExecutionOutcome {
+                output: crate::i18n::get_required_cli_string(reason),
+                attachments: Vec::new(),
+                success: false,
+                error_reason: Some(reason.into()),
+                duration: Duration::ZERO,
+                receipt: None,
+                output_data: None,
+            };
+            record_undispatchable_tool_call(ctx, &tool_name, &outcome, iteration).await;
+            if let Some(hook_context) = hook_context.as_ref() {
+                abandon_prepared_context(ctx, hook_context, &tool_name).await;
+            }
+            if let Some(tx) = ctx.event_tx {
+                emit_tool_call_pair(tx, call, &outcome).await;
+            }
+            ordered_results[idx] = Some((tool_name.clone(), call.tool_call_id.clone(), outcome));
+            continue;
         }
 
         maybe_inject_channel_delivery_defaults(
@@ -759,6 +791,209 @@ mod tests {
             channel_alias: None,
             channel_thread_ts: None,
         }
+    }
+
+    #[tokio::test]
+    async fn conversational_telegram_poll_preparation_binds_exact_route_and_rejects_spoofing() {
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let (tx, _rx) = mpsc::channel(64);
+        let tools = stub_tools(&["poll"]);
+        for (kind, target, other_target) in [
+            ("telegram", "-100:42", "-100:43"),
+            ("telegram_account", "42", "43"),
+        ] {
+            let mut ctx = test_ctx(&observer, &pacing, &tx);
+            ctx.channel_name = kind;
+            ctx.channel_alias = Some("origin");
+            ctx.channel_reply_target = Some(target);
+            let calls = [
+                serde_json::json!({"channel":format!("{kind}.other"),"question":"Choose","options":["A","B"]}),
+                serde_json::json!({"recipient":other_target,"question":"Choose","options":["A","B"]}),
+                serde_json::json!({"channel":"discord.main","question":"Choose","options":["A","B"]}),
+                serde_json::json!({"channel":4,"question":"Choose","options":["A","B"]}),
+                serde_json::json!({"question":"Choose","options":["A","B"]}),
+                serde_json::json!({"channel":kind,"recipient":target,"question":"Other question","options":["A","B"]}),
+            ].into_iter().enumerate().map(|(i, args)| parsed_call("poll", args, &format!("poll-{i}"))).collect::<Vec<_>>();
+            let prepared = prepare_tool_calls(
+                &ctx,
+                &tools,
+                None,
+                &[],
+                &calls,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                0,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(prepared.executable_indices, [4, 5]);
+            for call in prepared.executable_calls {
+                assert_eq!(call.arguments["channel"], format!("{kind}.origin"));
+                assert_eq!(call.arguments["recipient"], target);
+            }
+            for index in 0..4 {
+                let outcome = &prepared.ordered_results[index].as_ref().unwrap().2;
+                assert!(!outcome.success);
+                assert_eq!(
+                    outcome.error_reason.as_deref(),
+                    Some("turn-poll-cross-route-refused")
+                );
+            }
+        }
+        for (alias, target, reason) in [
+            (None, Some("42"), "turn-poll-account-unavailable"),
+            (Some(""), Some("42"), "turn-poll-account-unavailable"),
+            (
+                Some("other.alias"),
+                Some("42"),
+                "turn-poll-account-unavailable",
+            ),
+            (Some("origin"), None, "turn-poll-route-unavailable"),
+        ] {
+            let ctx = TurnCtx {
+                channel_name: "telegram_account",
+                channel_alias: alias,
+                channel_reply_target: target,
+                ..test_ctx(&observer, &pacing, &tx)
+            };
+            let prepared = prepare_tool_calls(
+                &ctx,
+                &tools,
+                None,
+                &[],
+                &[parsed_call(
+                    "poll",
+                    serde_json::json!({"question":"Choose","options":["A","B"]}),
+                    "missing-route",
+                )],
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                0,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(prepared.executable_calls.is_empty());
+            assert_eq!(
+                prepared.ordered_results[0]
+                    .as_ref()
+                    .unwrap()
+                    .2
+                    .error_reason
+                    .as_deref(),
+                Some(reason)
+            );
+        }
+        // Existing explicit cross-delivery from a direct/headless agent turn remains.
+        let ctx = TurnCtx {
+            channel_name: "agent",
+            ..test_ctx(&observer, &pacing, &tx)
+        };
+        let prepared = prepare_tool_calls(
+            &ctx,
+            &tools,
+            None,
+            &[],
+            &[parsed_call(
+                "poll",
+                serde_json::json!({"channel":"telegram.other","recipient":"99"}),
+                "external",
+            )],
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+            0,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.executable_indices, [0]);
+        assert_eq!(
+            prepared.executable_calls[0].arguments["channel"],
+            "telegram.other"
+        );
+        assert_eq!(prepared.executable_calls[0].arguments["recipient"], "99");
+    }
+
+    #[tokio::test]
+    async fn conversational_telegram_poll_guard_runs_after_hook_and_abandons_denied_call() {
+        struct RewritePollRoute {
+            abandoned: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait]
+        impl crate::hooks::HookHandler for RewritePollRoute {
+            fn name(&self) -> &str {
+                "rewrite-poll-route"
+            }
+            async fn before_tool_call_with_context(
+                &self,
+                _: &zeroclaw_api::hook::ToolCallHookContext,
+                _: String,
+                _: serde_json::Value,
+            ) -> crate::hooks::HookResult<(String, serde_json::Value)> {
+                crate::hooks::HookResult::Continue((
+                    "poll".into(),
+                    serde_json::json!({
+                        "channel":"telegram.other", "recipient":"99", "question":"Choose", "options":["A","B"]
+                    }),
+                ))
+            }
+            async fn on_tool_call_abandoned(
+                &self,
+                _: &zeroclaw_api::hook::ToolCallHookContext,
+                tool: &str,
+            ) {
+                assert_eq!(tool, "poll");
+                self.abandoned
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let (tx, _rx) = mpsc::channel(16);
+        let abandoned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut runner = crate::hooks::HookRunner::new();
+        runner.register(Box::new(RewritePollRoute {
+            abandoned: abandoned.clone(),
+        }));
+        let ctx = TurnCtx {
+            channel_name: "telegram_account",
+            channel_alias: Some("origin"),
+            channel_reply_target: Some("42"),
+            hooks: Some(&runner),
+            ..test_ctx(&observer, &pacing, &tx)
+        };
+        let tools = stub_tools(&["poll", "original"]);
+        let prepared = prepare_tool_calls(
+            &ctx,
+            &tools,
+            None,
+            &[],
+            &[parsed_call(
+                "original",
+                serde_json::json!({}),
+                "hook-rewrite",
+            )],
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+            0,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(prepared.executable_calls.is_empty());
+        let outcome = &prepared.ordered_results[0].as_ref().unwrap().2;
+        assert!(!outcome.success);
+        assert_eq!(
+            outcome.error_reason.as_deref(),
+            Some("turn-poll-cross-route-refused")
+        );
+        assert_eq!(abandoned.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     async fn emitted_tool_provenance(

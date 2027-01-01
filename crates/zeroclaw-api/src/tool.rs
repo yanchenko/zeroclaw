@@ -5,6 +5,77 @@ use tokio_util::sync::CancellationToken;
 
 tokio::task_local! {
     static TOOL_EXECUTION_CONTEXT: ToolExecutionContext;
+    /// Trusted origin for the tool loop; an explicit None masks an outer turn.
+    pub static TOOL_LOOP_TELEGRAM_POLL_ORIGIN: Option<TelegramPollOrigin>;
+}
+
+/// Host-owned conversation route for Telegram poll execution. A Telegram
+/// turn without a resolved exact origin is explicitly unavailable, not headless.
+#[derive(Debug, Clone)]
+pub enum TelegramPollOrigin {
+    Unavailable(&'static str),
+    Exact {
+        kind: String,
+        channel: String,
+        recipient: String,
+    },
+}
+
+impl TelegramPollOrigin {
+    pub fn exact(kind: &str, alias: &str, recipient: &str) -> Self {
+        Self::Exact {
+            kind: kind.to_owned(),
+            channel: format!("{kind}.{alias}"),
+            recipient: recipient.to_owned(),
+        }
+    }
+
+    /// Nested turns inherit only the same instance stamped by ingress.
+    pub fn matches_instance(&self, kind: &str, alias: &str) -> bool {
+        matches!(self, Self::Exact { kind: bound_kind, channel, .. }
+            if bound_kind == kind && channel == &format!("{kind}.{alias}"))
+    }
+
+    /// Bind omitted/default targets. Never silently retarget explicit conflicts.
+    pub fn bind(&self, tool_args: &mut serde_json::Value) -> Result<(), &'static str> {
+        let (kind, channel, recipient) = match self {
+            Self::Unavailable(reason) => return Err(reason),
+            Self::Exact {
+                kind,
+                channel,
+                recipient,
+            } => (kind, channel, recipient),
+        };
+        let args = tool_args
+            .as_object_mut()
+            .ok_or("turn-poll-invalid-arguments")?;
+        for (key, expected) in [
+            ("channel", channel.as_str()),
+            ("recipient", recipient.as_str()),
+        ] {
+            match args.get(key) {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::String(value))
+                    if value.trim().is_empty()
+                        || value.trim() == expected
+                        || (key == "channel" && value.trim() == kind.as_str()) => {}
+                _ => return Err("turn-poll-cross-route-refused"),
+            }
+        }
+        args.insert("channel".into(), serde_json::Value::String(channel.clone()));
+        args.insert(
+            "recipient".into(),
+            serde_json::Value::String(recipient.clone()),
+        );
+        Ok(())
+    }
+}
+
+pub fn current_telegram_poll_origin() -> Option<TelegramPollOrigin> {
+    TOOL_LOOP_TELEGRAM_POLL_ORIGIN
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
 }
 
 /// Per-call execution inputs supplied by the turn owner.
@@ -21,6 +92,7 @@ pub struct ToolExecutionContext {
     agent_alias: Option<std::sync::Arc<str>>,
     native_file_read: bool,
     interactive_authorization: bool,
+    telegram_poll_origin: Option<TelegramPollOrigin>,
 }
 
 /// The execution future was dropped because its owner cancelled the call.
@@ -35,6 +107,7 @@ impl ToolExecutionContext {
             agent_alias: None,
             native_file_read: false,
             interactive_authorization: false,
+            telegram_poll_origin: None,
         }
     }
 
@@ -71,6 +144,18 @@ impl ToolExecutionContext {
 
     pub fn allows_interactive_authorization(&self) -> bool {
         self.interactive_authorization
+    }
+
+    /// Copy the trusted turn route into this execution, including wrappers and
+    /// children that continue the same tool call. Never read it from arguments.
+    #[must_use]
+    pub fn with_telegram_poll_origin(mut self, origin: Option<TelegramPollOrigin>) -> Self {
+        self.telegram_poll_origin = origin;
+        self
+    }
+
+    pub fn telegram_poll_origin(&self) -> Option<&TelegramPollOrigin> {
+        self.telegram_poll_origin.as_ref()
     }
 
     pub fn agent_alias(&self) -> Option<&str> {

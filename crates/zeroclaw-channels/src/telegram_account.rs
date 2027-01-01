@@ -15,7 +15,10 @@ use tokio::sync::{Mutex, mpsc as async_mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::{
     attribution::{Attributable, ChannelKind, Role},
-    channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage},
+    channel::{
+        Channel, ChannelConversationScope, ChannelMessage, ConversationCapabilityReadiness,
+        SendMessage,
+    },
 };
 const KIND: &str = "telegram_account";
 const CAPACITY: usize = 8;
@@ -1131,6 +1134,61 @@ impl Channel for TelegramAccountChannel {
     fn requires_individual_ingress(&self) -> bool {
         true
     }
+
+    fn capability_declaration(
+        &self,
+    ) -> Option<zeroclaw_api::channel::ChannelCapabilityDeclaration> {
+        use zeroclaw_api::channel::{CapabilityImplementation::*, ChannelCapabilityDeclaration};
+        Some(ChannelCapabilityDeclaration {
+            native_poll: Unsupported,
+            outbound_text: Unsupported,
+            final_text_reply: Implemented,
+            free_form_ask: Unsupported,
+            draft_updates: Unsupported,
+            explicit_reaction_add: Unsupported,
+            reaction_remove: Unsupported,
+            outbound_attachments: Unsupported,
+            final_reply_attachment: Unsupported,
+            final_reply_sticker: Unsupported,
+            bound_text_question: Unsupported,
+            turn_approval: Unsupported,
+            sop_approval: Unsupported,
+            typing_indicator: Unsupported,
+            automatic_ack: Unsupported,
+        })
+    }
+
+    fn supports_outbound_send(&self) -> bool {
+        false
+    }
+
+    fn supports_free_form_ask(&self) -> bool {
+        false
+    }
+
+    /// TDLib permits native polls in private chats only with bots or Saved
+    /// Messages; this adapter verifies a distinct ordinary private human.
+    async fn native_poll_readiness(
+        &self,
+        recipient: &str,
+    ) -> Option<ConversationCapabilityReadiness> {
+        use ConversationCapabilityReadiness::{Blocked, Unknown};
+        if recipient != self.owner_chat_id.to_string() {
+            return Some(Blocked);
+        }
+        Some(
+            self.worker
+                .call(|state| {
+                    Ok(if state.gate.capture().is_ok() {
+                        Blocked
+                    } else {
+                        Unknown
+                    })
+                })
+                .await
+                .unwrap_or(Unknown),
+        )
+    }
     fn uses_cancel_token(&self) -> bool {
         true
     }
@@ -1512,6 +1570,95 @@ mod tests {
         let (channel, _) = TelegramAccountChannel::open("good_alias".into(), ENROLLMENT, db)
             .await
             .unwrap();
+        channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ordinary_account_poll_readiness_is_exact_known_block_or_unknown() {
+        use zeroclaw_api::channel::{
+            ConversationCapabilityReadiness::{Blocked, Unknown},
+            PollRequest,
+        };
+        use zeroclaw_api::tool::{TelegramPollOrigin, Tool, ToolExecutionContext};
+        use zeroclaw_config::policy::SecurityPolicy;
+        use zeroclaw_tools::{channel_capabilities::ChannelCapabilitiesTool, poll::PollTool};
+        let dir = private_test_dir();
+        let (channel, mut outbound, _) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let adapter: Arc<dyn Channel> = channel.clone();
+        let map = Arc::new(parking_lot::RwLock::new(std::collections::HashMap::from([
+            ("telegram_account.private".to_owned(), adapter),
+        ])));
+        let security = Arc::new(SecurityPolicy::default());
+        let discovery = ChannelCapabilitiesTool::new(security.clone(), map.clone());
+        let context = ToolExecutionContext::default().with_telegram_poll_origin(Some(
+            TelegramPollOrigin::exact("telegram_account", "private", "42"),
+        ));
+        let report = discovery
+            .execute_with_context(serde_json::json!({}), &context)
+            .await
+            .unwrap();
+        assert!(report.success);
+        crate::channel_capability_contract::assert_discovery_report(
+            report.output.data().unwrap(),
+            true,
+            "blocked",
+        );
+        assert!(!channel.supports_outbound_send());
+        assert!(!channel.supports_free_form_ask());
+        let paced = crate::paced_channel::PacedChannel::wrap(
+            channel.clone(),
+            &zeroclaw_config::schema::TelegramConfig {
+                reply_min_interval_secs: 1,
+                reply_queue_depth_max: 4,
+                ..Default::default()
+            },
+        );
+        assert!(!paced.supports_outbound_send());
+        assert!(!paced.supports_free_form_ask());
+        assert_eq!(
+            paced.capability_declaration(),
+            channel.capability_declaration()
+        );
+        let poll = PollTool::new(security, map);
+        let result = poll
+            .execute_with_context(
+                serde_json::json!({"question":"Choose","options":["A","B"]}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(channel.native_poll_readiness("42").await, Some(Blocked));
+        assert_eq!(channel.native_poll_readiness("99").await, Some(Blocked));
+        assert!(
+            channel
+                .send_poll(&PollRequest::new(
+                    "42",
+                    "Question?",
+                    vec!["A".into(), "B".into()]
+                ))
+                .await
+                .is_err()
+        );
+        assert!(outbound.try_recv().is_err());
+        // Revoked Chat is still known ineligible; stale native identity is
+        // different evidence. No other recipient becomes available.
+        channel.revoke_native_chat_consent().await.unwrap();
+        assert_eq!(channel.native_poll_readiness("42").await, Some(Blocked));
+        channel.invalidate_identity().await.unwrap();
+        let report = discovery
+            .execute_with_context(serde_json::json!({}), &context)
+            .await
+            .unwrap();
+        assert!(report.success);
+        crate::channel_capability_contract::assert_discovery_report(
+            report.output.data().unwrap(),
+            true,
+            "unknown",
+        );
+        assert_eq!(channel.native_poll_readiness("42").await, Some(Unknown));
+        assert_eq!(channel.native_poll_readiness("99").await, Some(Blocked));
+        assert!(outbound.try_recv().is_err());
         channel.close().await.unwrap();
     }
 

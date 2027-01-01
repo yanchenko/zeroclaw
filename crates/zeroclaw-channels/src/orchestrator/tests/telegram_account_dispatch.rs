@@ -279,6 +279,46 @@ async fn telegram_account_dispatch_tool_followup_keeps_private_final_reply() {
 }
 
 #[tokio::test]
+async fn telegram_account_poll_tool_blocks_known_and_stale_recipient_without_fallback() {
+    use zeroclaw_api::{
+        channel::ConversationCapabilityReadiness::{Blocked, Unknown},
+        tool::Tool,
+    };
+    use zeroclaw_tools::poll::PollTool;
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
+    let handle = Arc::new(parking_lot::RwLock::new((*ctx.channels_by_name).clone()));
+    let tool = PollTool::new(
+        Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+        handle,
+    );
+    let args = || serde_json::json!({"channel":f.registration.key(), "recipient":"42", "question":"Choose", "options":["A","B"]});
+    assert_eq!(f.native_poll_readiness("42").await, Some(Blocked));
+    let blocked = tool.execute(args()).await.unwrap();
+    assert!(!blocked.success);
+    assert!(
+        blocked
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("no fallback was sent"))
+    );
+    assert_eq!(f.sent_count(), 0);
+    f.invalidate_identity().await.unwrap();
+    assert_eq!(f.native_poll_readiness("42").await, Some(Unknown));
+    let unknown = tool.execute(args()).await.unwrap();
+    assert!(!unknown.success);
+    assert!(
+        unknown
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("no fallback was sent"))
+    );
+    assert_eq!(f.sent_count(), 0);
+    f.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn telegram_account_dispatch_single_real_agent_bracket_and_durable_reopen() {
     let dir = crate::telegram_account::private_test_dir();
     let db = dir.path().join("receipts.sqlite");

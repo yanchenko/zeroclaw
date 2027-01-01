@@ -52,6 +52,52 @@ pub(crate) fn maybe_inject_originating_channel(
     }
 }
 
+use zeroclaw_api::tool::TelegramPollOrigin;
+
+pub(crate) fn telegram_poll_origin(
+    channel_name: &str,
+    channel_alias: Option<&str>,
+    channel_reply_target: Option<&str>,
+) -> Option<TelegramPollOrigin> {
+    if !matches!(channel_name, "telegram" | "telegram_account") {
+        return None;
+    }
+    let Some(target) =
+        channel_reply_target.filter(|value| !value.is_empty() && *value == value.trim())
+    else {
+        return Some(TelegramPollOrigin::Unavailable(
+            "turn-poll-route-unavailable",
+        ));
+    };
+    let Some(alias) =
+        channel_alias.filter(|value| zeroclaw_config::helpers::validate_alias_key(value).is_ok())
+    else {
+        return Some(TelegramPollOrigin::Unavailable(
+            "turn-poll-account-unavailable",
+        ));
+    };
+    Some(TelegramPollOrigin::exact(channel_name, alias, target))
+}
+
+/// Bind before approval using the same contract as the ultimate poll tool.
+pub(crate) fn bind_conversation_poll_route(
+    tool_name: &str,
+    tool_args: &mut serde_json::Value,
+    channel_name: &str,
+    channel_alias: Option<&str>,
+    channel_reply_target: Option<&str>,
+) -> Result<(), &'static str> {
+    if tool_name != "poll" {
+        return Ok(());
+    }
+    if let Some(origin) = zeroclaw_api::tool::current_telegram_poll_origin()
+        .or_else(|| telegram_poll_origin(channel_name, channel_alias, channel_reply_target))
+    {
+        origin.bind(tool_args)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn maybe_inject_channel_delivery_defaults(
     tool_name: &str,
     tool_args: &mut serde_json::Value,
