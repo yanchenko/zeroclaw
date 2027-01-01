@@ -175,9 +175,33 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(commands, [
             "npm|ci --ignore-scripts|1", "npm|run lint|1", "cargo|web check|1",
-            "npm|run pretest:contexts|1",
             *(f"npm|run {name}|1" for name in LEGACY),
         ])
+
+    def test_real_npm_invokes_context_pretest_once(self):
+        # This is a harmless real npm package, not a mocked assumption about
+        # colon-qualified script lifecycle names. Running test:contexts must
+        # execute its pretest:contexts automatically before the test itself.
+        npm = shutil.which("npm")
+        self.assertIsNotNone(npm, "lifecycle verification requires npm")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(json.dumps({
+                "scripts": {
+                    "pretest:contexts": "printf 'context-pre\\n'",
+                    "test:contexts": "printf 'context-test\\n'",
+                }
+            }))
+            result = subprocess.run(
+                [npm, "--offline", "run", "test:contexts"], cwd=root,
+                text=True, capture_output=True,
+                env={**os.environ, "HOME": tmp, "npm_config_cache": str(root / "npm-cache"),
+                     "npm_config_update_notifier": "false"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            markers = [line for line in result.stdout.splitlines()
+                       if line in {"context-pre", "context-test"}]
+            self.assertEqual(markers, ["context-pre", "context-test"])
 
     def test_canonical_manifest_runs_npm_test_once_without_legacy_commands(self):
         result, commands = self.run_recipe(
