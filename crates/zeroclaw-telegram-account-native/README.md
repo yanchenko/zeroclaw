@@ -97,7 +97,11 @@ no other network request or retry. Document captions and voice notes remain
 unchanged. The optional, trusted text-only Partial mode is off by default.
 It owns the same original final-reply receipt, creates one message, and edits
 or deletes only its confirmed server ID after exact message properties and
-current actor authority. It is unavailable on a route capable of staged final
+current actor authority. The initial placeholder and later eligible edits show
+localized lifecycle progress. Status updates share the preview interval and are
+coalesced, not guaranteed for every event. Once an answer preview starts, status
+cannot replace it, and the final edit contains only the answer. Raw tool status
+is not sent. Partial mode is unavailable on a route capable of staged final
 documents or voice replies, and never retries an ambiguous write or creates a
 replacement final message. This source-level host option does not itself
 expose or enable a web configuration setting. The native owner starts

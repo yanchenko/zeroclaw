@@ -781,6 +781,10 @@ mod tests {
         // A canceled turn may clean up only its previously confirmed server
         // ID under the still-current grant, after real property admission.
         cancel.cancel();
+        let _ = channel
+            .update_draft_lifecycle("42", &draft, ProgressEvent::FinalizingResponse)
+            .await;
+        assert!(actor.outbound.try_recv().is_err());
         let (deleted, ()) = tokio::join!(channel.cancel_draft("42", &draft), async {
             let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
                 .await
