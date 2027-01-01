@@ -1900,7 +1900,7 @@ mod prepared_live_input_tests {
             let receipt = channel.capture_selective_receive(window, 19, date).unwrap();
             let delivery = ingress
                 .offer(
-                    receipt,
+                    Box::new(receipt),
                     TextUpdate {
                         chat_id: ChatId::new(42).unwrap(),
                         sender_id: 42,
