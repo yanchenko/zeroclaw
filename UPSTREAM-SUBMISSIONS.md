@@ -27,9 +27,13 @@ this project, including internal Draft PRs in the fork.
   fields. Do not duplicate routine current-head CI status or links already
   visible in the PR Checks tab (including ordinary pending/green checks or
   check counts). State the actual test scope and actionable verification;
-  retain distinct historical or off-PR evidence only when it matters (e.g.
-  a fork-only regression reproduction, browser/device coverage, a material
-  failure or coverage gap). Do not hide unresolved checks, infer a full gate
+  for upstream submissions, do not list previous fork heads, old CI run/job
+  links, intermediate verification history, or superseded infrastructure
+  failures in the description. Keep that traceability in the fork review record.
+  Describe the relevant reproducible regression behavior and actual extra
+  browser/device or manual verification directly; include required visual
+  evidence links and material current coverage gaps. Do not hide unresolved
+  checks, infer a full gate
   from a fast check, or remove a template-required answer. Refresh the body
   only when its material evidence or scope changes, not merely because routine
   current-head CI finishes.
