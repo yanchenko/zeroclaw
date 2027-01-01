@@ -1098,7 +1098,6 @@ impl WebAccountController {
                         draft.cancel.cancel();
                         state.draft = None;
                         state.phase = "restart_required";
-                        return;
                     }
                 }
             }
