@@ -353,24 +353,154 @@ fn discover(
     Ok(enrolled)
 }
 
-/// Run official local login if required, then targeted user discovery. The returned one-use candidate keeps the exact native owner
-/// thread alive (no new load on activation).
-///
+/// Authenticated native thread with no owner/actor/consent yet. It can
+/// receive exactly one peer selection; it is never a runtime registration.
+pub(super) struct AuthenticatedEnrollment {
+    self_id: u64,
+    peer: Option<sync_mpsc::SyncSender<PeerIdentity>>,
+    candidate: Option<oneshot::Receiver<AccountEnrollment>>,
+    command: Option<sync_mpsc::SyncSender<Activation>>,
+    cancel: CancellationToken,
+    result: Option<oneshot::Receiver<Result<ShutdownStatus>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AuthenticatedEnrollment {
+    pub(super) fn self_id(&self) -> u64 {
+        self.self_id
+    }
+    pub(super) fn is_current(&self) -> bool {
+        self.peer.is_some() && !self.cancel.is_cancelled()
+    }
+
+    pub(super) async fn select(mut self, identity: &str) -> Result<DiscoveredEnrollment> {
+        let identity = PeerIdentity::parse(identity)?;
+        ensure!(self.is_current(), "Telegram authenticated candidate stale");
+        self.peer
+            .take()
+            .ok_or_else(|| anyhow::Error::msg("Telegram peer already selected"))?
+            .try_send(identity)
+            .map_err(|_| anyhow::Error::msg("Telegram native owner unavailable"))?;
+        match self
+            .candidate
+            .take()
+            .ok_or_else(|| anyhow::Error::msg("Telegram discovery receipt absent"))?
+            .await
+        {
+            Ok(enrollment) => {
+                ensure!(
+                    enrollment.self_id == self.self_id && !self.cancel.is_cancelled(),
+                    "Telegram authenticated identity changed"
+                );
+                Ok(DiscoveredEnrollment {
+                    enrollment,
+                    command: self.command.take(),
+                    cancel: self.cancel.clone(),
+                    result: self.result.take(),
+                    thread: self.thread.take(),
+                })
+            }
+            Err(_) => {
+                self.cancel.cancel();
+                failed_candidate(
+                    self.result
+                        .take()
+                        .ok_or_else(|| anyhow::Error::msg("Telegram worker result absent"))?,
+                    self.thread
+                        .take()
+                        .ok_or_else(|| anyhow::Error::msg("Telegram worker absent"))?,
+                )
+                .await
+            }
+        }
+    }
+}
+impl Drop for AuthenticatedEnrollment {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.cancel.cancel();
+        }
+    }
+}
+
+async fn failed_candidate<T>(
+    result: oneshot::Receiver<Result<ShutdownStatus>>,
+    thread: JoinHandle<()>,
+) -> Result<T> {
+    let outcome = result.await;
+    let joined = tokio::task::spawn_blocking(move || thread.join()).await;
+    ensure!(
+        matches!(joined, Ok(Ok(()))),
+        "Telegram enrollment owner failed"
+    );
+    match outcome {
+        Ok(Err(error)) => Err(error),
+        _ => Err(anyhow::Error::msg("Telegram enrollment result absent")),
+    }
+}
+
+/// Accept the next setup command only at an idle receive boundary. Before
+/// peer verification, project authorization state only, never chat content.
+fn await_setup_command<T>(
+    session: &mut AuthenticatedNative,
+    commands: &sync_mpsc::Receiver<T>,
+    cancel: &CancellationToken,
+    enrollment: Option<AccountEnrollment>,
+) -> Result<T> {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while !cancel.is_cancelled() && Instant::now() < deadline {
+        let (native, client) = session.parts_mut();
+        let event = native.receive_projected(50, |event| match event {
+            ProjectedEvent::Update {
+                client: actual,
+                update,
+            } if actual == client => {
+                if let Some(enrolled) = enrollment {
+                    match classify(&update, enrolled)? {
+                        IdentityEvent::AuthLost | IdentityEvent::Closed | IdentityEvent::Revoke => {
+                            Err(Error::InvalidResponse)
+                        }
+                        _ => Ok(()),
+                    }
+                } else if update.kind() == "updateAuthorizationState"
+                    && authorization_kind(&update)? != "authorizationStateReady"
+                {
+                    Err(Error::InvalidResponse)
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        })?;
+        if event.is_none() {
+            match commands.try_recv() {
+                Ok(value) => return Ok(value),
+                Err(sync_mpsc::TryRecvError::Empty) => {}
+                Err(sync_mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+    anyhow::bail!("Telegram enrollment confirmation expired or cancelled")
+}
+
+/// Run official local login, verify GetMe, and retain the same native owner
+/// while the paired operator sets separate access information.
 /// # Safety
-/// The caller has verified the native library and dependencies and owns the
-/// process-wide exclusive TDLib setup/active-generation lease.
-pub async unsafe fn discover_local_enrollment(
+/// The caller owns the verified library/dependency trust and process-wide
+/// exclusive TDLib setup lease.
+pub(super) async unsafe fn authenticate_local_enrollment(
     parameters: ExistingSessionParameters,
-    identity: &str,
     generation: u64,
+    expected_self_id: Option<u64>,
     prompts: mpsc::Sender<LoginPrompt>,
     cancellation: CancellationToken,
-) -> Result<DiscoveredEnrollment> {
-    let identity = PeerIdentity::parse(identity)?;
+) -> Result<AuthenticatedEnrollment> {
     ensure!(generation != 0, "invalid Telegram enrollment generation");
     let cancel = cancellation.child_token();
     let awaiting = cancel.clone().drop_guard();
     let worker_cancel = cancel.clone();
+    let (authenticated, auth_receipt) = oneshot::channel();
+    let (peer, peer_rx) = sync_mpsc::sync_channel::<PeerIdentity>(1);
     let (discovered, candidate) = oneshot::channel();
     let (command, command_rx) = sync_mpsc::sync_channel::<Activation>(1);
     let (done, result) = oneshot::channel();
@@ -378,77 +508,78 @@ pub async unsafe fn discover_local_enrollment(
         .name("telegram-enrollment-owner".into())
         .spawn(move || {
             let outcome = (|| {
-                // SAFETY: the caller owns the verified native trust and exclusive lease.
+                // SAFETY: caller owns verified trust and exclusive native lease.
                 let mut session = unsafe {
                     authenticate_local_with_prompts(parameters, &worker_cancel, Some(prompts))
                 }?;
-                let verified = {
-                    let (native, client) = session.parts_mut();
-                    discover(native, client, identity, generation, &worker_cancel)
-                };
-                let enrolled = match verified {
-                    Ok(enrolled) => enrolled,
-                    Err(error) => {
+                let mut peer_failed = false;
+                let prepared = (|| {
+                    let self_id = {
                         let (native, client) = session.parts_mut();
-                        if close_exact_native(native, client) != ShutdownStatus::Verified {
-                            return Err(
-                                error.context("Telegram discovery failed; close unverified")
-                            );
+                        let current: UserMeta = metadata(
+                            native,
+                            client,
+                            GetMe {},
+                            "user",
+                            &worker_cancel,
+                            Instant::now() + DISCOVERY_TIMEOUT,
+                        )?;
+                        current.regular_id()?
+                    };
+                    ensure!(
+                        expected_self_id.is_none_or(|expected| expected == self_id),
+                        "Telegram authenticated account changed"
+                    );
+                    authenticated
+                        .send(self_id)
+                        .map_err(|_| anyhow::Error::msg("Telegram authentication caller absent"))?;
+                    let identity =
+                        await_setup_command(&mut session, &peer_rx, &worker_cancel, None)?;
+                    let enrolled = {
+                        let (native, client) = session.parts_mut();
+                        match discover(native, client, identity, generation, &worker_cancel) {
+                            Ok(enrolled) => enrolled,
+                            Err(error) => {
+                                peer_failed = true;
+                                return Err(error);
+                            }
                         }
-                        return Err(error.context(PeerVerificationFailed));
-                    }
-                };
-                let activation = (|| {
+                    };
+                    ensure!(
+                        enrolled.self_id == self_id,
+                        "Telegram authenticated account changed"
+                    );
                     discovered
                         .send(enrolled)
                         .map_err(|_| anyhow::Error::msg("Telegram enrollment caller absent"))?;
-                    let deadline = Instant::now() + Duration::from_secs(300);
-                    while !worker_cancel.is_cancelled() && Instant::now() < deadline {
-                        let (native, client) = session.parts_mut();
-                        // Process exact identity/auth updates before accepting an
-                        // activation command at a genuine idle receive boundary.
-                        let event = native.receive_projected(50, |event| match event {
-                            ProjectedEvent::Update {
-                                client: actual,
-                                update,
-                            } if actual == client => match classify(&update, enrolled)? {
-                                IdentityEvent::AuthLost
-                                | IdentityEvent::Closed
-                                | IdentityEvent::Revoke => Err(Error::InvalidResponse),
-                                _ => Ok(()),
-                            },
-                            _ => Ok(()),
-                        })?;
-                        if event.is_none() {
-                            match command_rx.try_recv() {
-                                Ok(activation) => return Ok(activation),
-                                Err(sync_mpsc::TryRecvError::Empty) => {}
-                                Err(sync_mpsc::TryRecvError::Disconnected) => break,
-                            }
-                        }
-                    }
-                    anyhow::bail!("Telegram enrollment confirmation expired or cancelled")
+                    await_setup_command(&mut session, &command_rx, &worker_cancel, Some(enrolled))
                 })();
-                match activation {
+                match prepared {
                     Ok(activation) if !worker_cancel.is_cancelled() => activation(session),
-                    _ => {
+                    unsuccessful => {
                         let (native, client) = session.parts_mut();
                         ensure!(
                             close_exact_native(native, client) == ShutdownStatus::Verified,
                             "Telegram enrollment Close unknown"
                         );
-                        anyhow::bail!("Telegram enrollment cancelled or denied")
+                        match unsuccessful {
+                            Err(error) if peer_failed => Err(error.context(PeerVerificationFailed)),
+                            Err(error) => Err(error),
+                            Ok(_) => anyhow::bail!("Telegram enrollment cancelled or denied"),
+                        }
                     }
                 }
             })();
             worker_cancel.cancel();
             let _ = done.send(outcome);
         })?;
-    match candidate.await {
-        Ok(enrollment) => {
+    match auth_receipt.await {
+        Ok(self_id) => {
             let _ = awaiting.disarm();
-            Ok(DiscoveredEnrollment {
-                enrollment,
+            Ok(AuthenticatedEnrollment {
+                self_id,
+                peer: Some(peer),
+                candidate: Some(candidate),
                 command: Some(command),
                 cancel,
                 result: Some(result),
@@ -457,18 +588,27 @@ pub async unsafe fn discover_local_enrollment(
         }
         Err(_) => {
             cancel.cancel();
-            let outcome = result.await;
-            let joined = tokio::task::spawn_blocking(move || thread.join()).await;
-            ensure!(
-                matches!(joined, Ok(Ok(()))),
-                "Telegram enrollment owner failed"
-            );
-            match outcome {
-                Ok(Err(error)) => Err(error),
-                _ => Err(anyhow::Error::msg("Telegram enrollment result absent")),
-            }
+            failed_candidate(result, thread).await
         }
     }
+}
+
+/// Legacy combined login-and-access flow, using the same authenticated thread.
+/// # Safety
+/// The caller verifies native library/dependencies and owns the process lease.
+pub async unsafe fn discover_local_enrollment(
+    parameters: ExistingSessionParameters,
+    identity: &str,
+    generation: u64,
+    prompts: mpsc::Sender<LoginPrompt>,
+    cancellation: CancellationToken,
+) -> Result<DiscoveredEnrollment> {
+    PeerIdentity::parse(identity)?;
+    // SAFETY: same exclusive, verified native owner as this function.
+    unsafe { authenticate_local_enrollment(parameters, generation, None, prompts, cancellation) }
+        .await?
+        .select(identity)
+        .await
 }
 
 #[cfg(test)]
