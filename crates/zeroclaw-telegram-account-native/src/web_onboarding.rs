@@ -2323,6 +2323,44 @@ mod tests {
         assert_eq!(vault.read_pending().unwrap().generation, pending.generation);
     }
 
+    #[test]
+    fn current_pending_credentials_keep_exact_authentication_when_route_fields_are_removed() {
+        let (_dir, mut cfg) = fixture();
+        cfg.agents.clear();
+        let plan = auth_plan(&cfg, "private").unwrap();
+        let pending = prepare_pending(
+            &plan,
+            "shared-operator",
+            1,
+            "0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let mut previous = serde_json::to_value(&pending).unwrap();
+        previous["agent"] = "former-agent".into();
+        previous["voice_provider"] = "gpt_live.former".into();
+        let encrypted = zeroclaw_config::secrets::SecretStore::new(&plan.config_dir, true)
+            .encrypt_required(&serde_json::to_string(&previous).unwrap())
+            .unwrap();
+        let path = plan.state.join("web-vault-pending.enc");
+        std::fs::write(&path, &encrypted).unwrap();
+        let controller = WebAccountController::default();
+        let status = controller
+            .credential_status(&cfg, "private", "shared-operator")
+            .unwrap();
+        assert_eq!(status.api_id, Some(1));
+        let restored = read_pending_scope(&plan, "shared-operator", Some(1), "").unwrap();
+        assert_eq!(restored.generation, pending.generation);
+        assert_eq!(restored.database_key, pending.database_key);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), encrypted);
+        assert!(
+            !Vault::open(&plan.config_dir, &plan.state, "private")
+                .unwrap()
+                .record_exists()
+                .unwrap()
+        );
+        assert!(!cfg.channels.telegram_account["private"].enabled);
+    }
+
     #[tokio::test]
     async fn old_pending_without_exact_native_path_requires_explicit_reenrollment() {
         let (_dir, cfg) = fixture();
