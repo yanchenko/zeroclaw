@@ -18004,16 +18004,15 @@ async fn run_auto_summary(
         }
         // The native actor owns the last pre-handoff permission check and
         // terminal delivery receipt. Never append on rejection or unknown.
-        if let Ok(delivered) = channel.send_auto_summary(claim, text).await {
-            if append_bound_exchange(&ctx, &history_key, &[ChatMessage::assistant(&delivered)])
+        if let Ok(delivered) = channel.send_auto_summary(claim, text).await
+            && append_bound_exchange(&ctx, &history_key, &[ChatMessage::assistant(&delivered)])
                 .is_err()
-            {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                    "Delivered Telegram call summary could not be persisted"
-                );
-            }
+        {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                "Delivered Telegram call summary could not be persisted"
+            );
         }
     }
 }
@@ -18032,6 +18031,7 @@ pub(crate) fn spawn_recap_worker_fixture(
     >,
     cancel: CancellationToken,
 ) -> (
+    zeroclaw_config::live::LiveConfig,
     zeroclaw_config::live::ConfigRevision,
     tokio::task::JoinHandle<()>,
 ) {
@@ -18039,9 +18039,10 @@ pub(crate) fn spawn_recap_worker_fixture(
     let inner = Arc::get_mut(&mut ctx).unwrap();
     inner.agent_alias = Arc::new("agent".into());
     inner.prompt_config = Arc::new(config.clone());
-    inner.live_config = zeroclaw_config::live::LiveConfig::new(config).handle();
+    let live = zeroclaw_config::live::LiveConfig::new(config);
+    inner.live_config = live.handle();
     let revision = inner.live_config.revision();
-    let worker = tokio::spawn(run_auto_summary(
+    let worker = ::zeroclaw_spawn::spawn!(run_auto_summary(
         ctx,
         channel,
         "history".into(),
@@ -18049,7 +18050,7 @@ pub(crate) fn spawn_recap_worker_fixture(
         cancel.clone(),
         cancel,
     ));
-    (revision, worker)
+    (live, revision, worker)
 }
 
 /// Fold constructed channel plugins into the configured-channel set.
@@ -22430,12 +22431,13 @@ async fn start_channels_with_registration(
         feature = "channel-speech-to-speech"
     ))]
     let summary_handle = auto_summary.map(|(ctx, channel, history, claims, native)| {
-        tokio::spawn(run_auto_summary(
+        let worker_cancel = summary_cancel.clone();
+        ::zeroclaw_spawn::spawn!(run_auto_summary(
             ctx,
             channel,
             history,
             claims,
-            summary_cancel.clone(),
+            worker_cancel,
             native,
         ))
     });

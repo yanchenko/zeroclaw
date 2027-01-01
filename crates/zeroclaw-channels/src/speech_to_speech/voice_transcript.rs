@@ -471,11 +471,11 @@ impl TranscriptSlot {
 
     #[cfg(feature = "channel-telegram-account")]
     pub(crate) fn confirm_terminal(&self, call: crate::telegram_owner_gate::CallToken) {
-        if let Ok(mut state) = self.state.lock() {
-            if let Some(pending) = state.pending_auto.as_mut().filter(|p| p.call == call) {
-                pending.terminal = true;
-                self.dispatch_auto(&mut state);
-            }
+        if let Ok(mut state) = self.state.lock()
+            && let Some(pending) = state.pending_auto.as_mut().filter(|p| p.call == call)
+        {
+            pending.terminal = true;
+            self.dispatch_auto(&mut state);
         }
     }
 

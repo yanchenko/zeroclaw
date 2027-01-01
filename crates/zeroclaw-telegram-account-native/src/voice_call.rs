@@ -1128,14 +1128,13 @@ impl VoiceTransport {
                 native.retire(pending);
             }
             #[cfg(feature = "native-calls")]
-            if let Some(authority) = closing.recap_authority.take() {
-                if !(closing.ack && closing.terminal)
+            if let Some(authority) = closing.recap_authority.take()
+                && (!(closing.ack && closing.terminal)
                     || runtime
                         .block_on(channel.confirm_native_call_terminal(authority))
-                        .is_err()
-                {
-                    channel.abort_native_call_recap(authority);
-                }
+                        .is_err())
+            {
+                channel.abort_native_call_recap(authority);
             }
             if !(closing.ack && closing.terminal) {
                 self.sealed = true;

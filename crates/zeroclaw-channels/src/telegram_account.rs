@@ -7355,16 +7355,20 @@ mod tests {
         let backend: Arc<dyn SessionBackend> =
             Arc::new(zeroclaw_infra::session_store::SessionStore::new(&history).unwrap());
         backend
-            .append(
+            .append_exchange(
                 "history",
-                &zeroclaw_api::model_provider::ChatMessage::user("ordinary chat"),
+                &[
+                    zeroclaw_api::model_provider::ChatMessage::user("ordinary chat"),
+                    zeroclaw_api::model_provider::ChatMessage::assistant("ordinary reply"),
+                ],
             )
             .unwrap();
         let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
         let voice = channel.prepare_native_voice_consent().await.unwrap();
         channel.grant_native_voice_consent(voice).await.unwrap();
         let cancel = CancellationToken::new();
-        let (revision, worker) = crate::orchestrator::spawn_recap_worker_fixture(
+        // Keep the live configuration publisher alive, as the real daemon does.
+        let (_live, revision, worker) = crate::orchestrator::spawn_recap_worker_fixture(
             channel.clone(),
             config,
             backend.clone(),
@@ -7413,13 +7417,17 @@ mod tests {
             .unwrap()
             .unwrap();
         let turns = backend.load("history");
-        assert_eq!(turns.len(), 2);
+        assert_eq!(turns.len(), 3);
         assert_eq!(
             (&*turns[0].role, &*turns[0].content),
             ("user", "ordinary chat")
         );
         assert_eq!(
             (&*turns[1].role, &*turns[1].content),
+            ("assistant", "ordinary reply")
+        );
+        assert_eq!(
+            (&*turns[2].role, &*turns[2].content),
             ("assistant", "Delivered call recap")
         );
         assert!(outbound.try_recv().is_err());
