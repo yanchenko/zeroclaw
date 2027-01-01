@@ -57,13 +57,13 @@ Existing bound agent: policy, tools, approvals, session/history and reply
 **Provider configuration.** Follow the model/TTS/transcription named-provider convention. Add **Speech-to-Speech Providers** in the existing configuration renderer; expose family-specific settings only when implemented and validated. For example, the proposed Gemini slice uses:
 
 ```toml
-[providers.speech_to_speech.gemini_live.personal]
+[providers.speech_to_speech.gemini_live.default]
 api_key = "YOUR_GEMINI_KEY"
 model_kind = "native_audio"
 # Optional model, voice, temperature; language for half-cascade only.
 ```
 
-A trusted host resolves the typed reference `gemini_live.personal`; invalid aliases, missing credentials, disabled features or unavailable backend capabilities produce actionable errors before media/network use. Existing `channels.speech_to_speech.<alias>` remains supported. Do not silently migrate or delete legacy configurations. Reuse existing encrypted secret handling, schema validation, environment overrides and redaction. A provider reference is not a permission grant. Keep the configured endpoint, credential mode, proxy and TLS policy exact: if a transport cannot honor an applicable proxy policy, fail closed and document the limitation. Provider selection in Telegram is a reference, not a duplicate credential form.
+A trusted host resolves the typed reference `gemini_live.default`; invalid aliases, missing credentials, disabled features or unavailable backend capabilities produce actionable errors before media/network use. Existing `channels.speech_to_speech.<alias>` remains supported. Do not silently migrate or delete legacy configurations. Reuse existing encrypted secret handling, schema validation, environment overrides and redaction. A provider reference is not a permission grant. Keep the configured endpoint, credential mode, proxy and TLS policy exact: if a transport cannot honor an applicable proxy policy, fail closed and document the limitation. Provider selection in Telegram is a reference, not a duplicate credential form.
 
 **Authorization and credential modes.** Start with explicitly provisioned official API credentials for the named provider. A subscription/OAuth profile is a different mode: use it only when the supported authentication, protocol, entitlement and maintenance contract has been established. A subscription login is not proof that GPT-Live or another provider's audio API is included. Never silently fall back to an API key, another profile or another provider after an authentication, quota or connection failure. Distinguish official public API support from experimental or unsupported consumer-product integrations; omit the latter if permission, stable service interfaces or maintenance cannot be established.
 
