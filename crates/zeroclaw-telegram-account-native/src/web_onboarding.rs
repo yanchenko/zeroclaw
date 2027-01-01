@@ -1564,8 +1564,7 @@ mod tests {
             },
         );
         assert!(operator_still_allowed(&cfg, "other-operator"));
-        cfg.agents
-            .insert("agent".into(), AliasedAgentConfig::default());
+        cfg.agents.insert("agent".into(), AliasedAgentConfig { channels: vec!["telegram_account.private".into()], ..Default::default() });
         cfg.channels.telegram_account.insert(
             "private".into(),
             TelegramAccountConfig {
@@ -1575,6 +1574,45 @@ mod tests {
             },
         );
         (dir, cfg)
+    }
+
+    #[test]
+    fn preview_uses_only_existing_explicit_enabled_account_route() {
+        let (_dir, cfg) = fixture();
+        let controller = WebAccountController::default();
+        assert_eq!(controller.preview(&cfg, "private", None).unwrap().agent, "agent");
+        assert_eq!(controller.preview(&cfg, "private", Some("agent")).unwrap().agent, "agent");
+        assert!(controller.preview(&cfg, "private", Some("other")).is_err());
+        for routes in [vec![], vec!["telegram_account"], vec!["telegram_account:private"], vec!["telegram_account.other"], vec!["telegram_account.private", "telegram_account.private"], vec!["telegram_account.private", "telegram_account.other"]] {
+            let mut changed = cfg.clone();
+            changed.agents.get_mut("agent").unwrap().channels = routes.into_iter().map(Into::into).collect();
+            assert!(controller.preview(&changed, "private", None).is_err());
+        }
+        let mut changed = cfg.clone();
+        changed.agents.get_mut("agent").unwrap().enabled = false;
+        assert!(controller.preview(&changed, "private", None).is_err());
+        changed.agents.get_mut("agent").unwrap().enabled = true;
+        changed.agents.insert("other".into(), AliasedAgentConfig { channels: vec!["telegram_account.private".into()], ..Default::default() });
+        assert!(controller.preview(&changed, "private", None).is_err());
+        changed.agents.get_mut("agent").unwrap().channels.clear();
+        assert_eq!(controller.preview(&changed, "private", None).unwrap().agent, "other");
+        assert!(controller.preview(&changed, "private", Some("agent")).is_err());
+    }
+
+    #[tokio::test]
+    async fn changed_route_between_preview_and_begin_never_claims_native_or_creates_vault() {
+        let (_dir, mut cfg) = fixture();
+        let controller = WebAccountController::default();
+        let preview = controller.preview(&cfg, "private", None).unwrap();
+        cfg.agents.get_mut("agent").unwrap().channels.clear();
+        cfg.agents.insert("other".into(), AliasedAgentConfig { channels: vec!["telegram_account.private".into()], ..Default::default() });
+        assert!(controller.begin(&zeroclaw_config::live::LiveConfig::new(cfg.clone()).handle(), BeginEnrollment {
+            alias: preview.alias, agent: preview.agent, operator: "shared-operator".into(), owner_identity: "fixture_owner".into(),
+            api_id: 1, api_hash: Zeroizing::new("0123456789abcdef0123456789abcdef".into()), trusted_library_digest: preview.native_digest,
+            login_method: LoginMethod::Qr
+        }).await.is_err());
+        assert!(!controller.0.lock().await.native_claimed);
+        assert!(!cfg.data_dir.join("enrollment").exists());
     }
 
     fn record(plan: &SetupPlan) -> VaultRecord {
