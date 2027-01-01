@@ -55,6 +55,9 @@ interface Sent {
   body: string | null;
 }
 let sent: Sent[] = [];
+let nativeLibrary = "/trusted/libtdjson.dylib";
+let accountEnrolled = true;
+let installedDefault: string | undefined;
 
 function respond(path: string, method: string): Response {
   const json = (status: number, body: unknown) =>
@@ -92,16 +95,18 @@ function respond(path: string, method: string): Response {
         return json(200, {
           entries: [
             ...Object.entries({
-              account_generation: "1820981033123", api_id: "98765", self_id: "11",
+              account_generation: accountEnrolled ? "1820981033123" : "0",
+              api_id: accountEnrolled ? "98765" : "0", self_id: accountEnrolled ? "11" : "0",
             }).map(([name, value]) => ({
               path: `${prefix}.${name}`, category: "channels", kind: "integer",
               type_hint: name === "api_id" ? "i32" : "u64", value, populated: true, is_secret: false, tab: "Connection",
             })),
             ...Object.entries({
-              native_library: "/trusted/libtdjson.dylib", state_directory: "/private/telegram", web_vault: "local",
+              native_library: nativeLibrary, state_directory: accountEnrolled ? "/private/telegram" : "", web_vault: accountEnrolled ? "local" : "<unset>",
             }).map(([name, value]) => ({
               path: `${prefix}.${name}`, category: "channels", kind: "string",
-              type_hint: name === "web_vault" ? "Option<String>" : "String", value, populated: true, is_secret: false, tab: "Connection",
+              type_hint: name === "web_vault" ? "Option<String>" : "String", value, populated: Boolean(value), is_secret: false, tab: "Connection",
+              ...(name === "native_library" && installedDefault ? { effective_default: installedDefault } : {}),
             })),
           ],
         });
@@ -210,6 +215,9 @@ const writes = () => sent.filter((request) => request.method !== "GET" && reques
 
 beforeEach(() => {
   sent = [];
+  nativeLibrary = "/trusted/libtdjson.dylib";
+  accountEnrolled = true;
+  installedDefault = undefined;
   here = "";
   auth.setOidcSession({
     kind: "oidc",
@@ -252,7 +260,42 @@ test("Telegram Account Connection offers its configuration paths", async () => {
   const panel = root.findByProps({ role: "tabpanel" });
   const fields = panel.findAllByType("label").map((label) => label.props.htmlFor).filter((path) => typeof path === "string" && path.startsWith(`${prefix}.`));
   assert.deepEqual(fields, [`${prefix}.native_library`]);
+  assert.equal(panel.findByProps({ id: `${prefix}.native_library` }).props.value, nativeLibrary);
   assert.deepEqual(writes(), []);
+});
+
+test("a Telegram Account awaiting enrollment does not require an explicit library override", async () => {
+  nativeLibrary = "";
+  accountEnrolled = false;
+  const root = await mountAt("/config/channels/telegram_account/personal?tab=connection");
+  const panel = root.findByProps({ role: "tabpanel" });
+  assert.equal(panel.findByProps({ id: "channels.telegram_account.personal.native_library" }).props.value, "");
+  assert.equal(textOf(panel).includes("This field is required."), false);
+  assert.deepEqual(writes(), []);
+});
+
+test("a newly-created Telegram Account shows its installed default without saving it on comment only", async () => {
+  nativeLibrary = "";
+  accountEnrolled = false;
+  installedDefault = "/trusted/default/libtdjson.so";
+  const prefix = "channels.telegram_account.personal";
+  const root = await mountAt("/config/channels/telegram_account/personal?tab=connection");
+  const panel = root.findByProps({ role: "tabpanel" });
+  const field = panel.findByProps({ id: `${prefix}.native_library` });
+  assert.equal(field.props.value, "");
+  assert.equal(field.props.placeholder, installedDefault);
+  assert.equal(textOf(panel).includes("This field is required."), false);
+  assert.deepEqual(writes(), []);
+  await click(panel.findAllByType("button").find((button) => textOf(button) === "Add comment")!);
+  const comment = panel.findByProps({ placeholder: "Optional comment (why?)" });
+  await act(async () => {
+    comment.props.onChange({ target: { value: "Use server default" } });
+  });
+  await click(root.findAllByType("button").find((button) => textOf(button) === "Save")!);
+  const patch = writes().find((request) => request.method === "PATCH");
+  assert.ok(patch);
+  assert.equal(patch.body?.includes(installedDefault), false);
+  assert.ok(patch.body?.includes("Use server default"));
 });
 
 test("a read-only account opens an existing agent (one-tier alias) without a write", async () => {
