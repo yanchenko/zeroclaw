@@ -9,9 +9,9 @@ use tdlib_native::{
 #[cfg(all(test, unix))]
 use zeroclaw_channels::telegram_account::AccountEnrollment;
 use zeroclaw_channels::telegram_account::{
-    DeferredMediaDescriptor, DeferredMediaKind, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES,
-    SelectiveMediaReceipt, SelectiveReceiveWindow, SelectiveTextReceipt, TelegramAccountChannel,
-    TextUpdate,
+    AccountGroupAnchor, AccountGroupTarget, AccountGroupTopic, ChatId, DeferredMediaDescriptor,
+    DeferredMediaKind, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES, SelectiveMediaReceipt,
+    SelectiveReceiveWindow, SelectiveTextReceipt, TelegramAccountChannel, TextUpdate,
 };
 use zeroclaw_channels::telegram_checklist::{
     ChecklistTask, bounded_task_count, describe as describe_checklist,
@@ -33,7 +33,7 @@ struct SenderMeta {
     user_id: Int53,
 }
 #[derive(Deserialize)]
-struct MessageMeta {
+pub(super) struct MessageMeta {
     #[serde(rename = "@type")]
     kind: String,
     id: Int53,
@@ -52,6 +52,7 @@ struct MessageMeta {
     is_channel_post: bool,
     is_paid_star_suggested_post: bool,
     is_paid_gram_suggested_post: bool,
+    contains_unread_mention: Option<bool>,
     self_destruct_in: f64,
     auto_delete_in: f64,
     via_bot_user_id: Int53,
@@ -65,8 +66,8 @@ struct MessageMeta {
     forward_info: Option<IgnoredAny>,
     import_info: Option<IgnoredAny>,
     suggested_post_info: Option<IgnoredAny>,
-    reply_to: Option<IgnoredAny>,
-    topic_id: Option<IgnoredAny>,
+    reply_to: Option<GroupReplyMeta>,
+    topic_id: Option<GroupTopicMeta>,
     self_destruct_type: Option<IgnoredAny>,
     guest_bot_caller_id: Option<IgnoredAny>,
     restriction_info: Option<IgnoredAny>,
@@ -152,7 +153,103 @@ struct FormattedMeta {
     // string type and size are checked by the second projection.
     #[serde(rename = "text")]
     _body_presence: IgnoredAny,
-    entities: Vec<IgnoredAny>,
+    #[serde(deserialize_with = "bounded_group_entities")]
+    entities: Vec<GroupEntityMeta>,
+}
+
+fn bounded_group_entities<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<GroupEntityMeta>, D::Error> {
+    use serde::de::{Error, SeqAccess, Visitor};
+    struct Bounded;
+    impl<'de> Visitor<'de> for Bounded {
+        type Value = Vec<GroupEntityMeta>;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("bounded message entities")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut values = Vec::new();
+            while let Some(value) = seq.next_element()? {
+                if values.len() == 16 {
+                    return Err(A::Error::custom("message entity bound"));
+                }
+                values.push(value);
+            }
+            Ok(values)
+        }
+    }
+    d.deserialize_seq(Bounded)
+}
+
+#[derive(Clone, Eq, PartialEq, Deserialize)]
+struct GroupEntityMeta {
+    offset: i32,
+    length: i32,
+    #[serde(rename = "type")]
+    entity_type: GroupEntityType,
+}
+#[derive(Clone, Eq, PartialEq, Deserialize)]
+struct GroupEntityType {
+    #[serde(rename = "@type")]
+    kind: String,
+    user_id: Option<Int53>,
+}
+#[derive(Deserialize)]
+pub(super) struct GroupTopicMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    forum_topic_id: Option<i32>,
+    message_thread_id: Option<Int53>,
+}
+impl GroupTopicMeta {
+    pub(super) fn topic(&self) -> Result<AccountGroupTopic> {
+        match (
+            self.kind.as_str(),
+            self.forum_topic_id,
+            self.message_thread_id,
+        ) {
+            ("messageTopicForum", Some(id), None) if id > 0 => Ok(AccountGroupTopic::Forum(id)),
+            ("messageTopicThread", None, Some(id)) if id.get() > 0 => {
+                Ok(AccountGroupTopic::Thread(id.get()))
+            }
+            _ => anyhow::bail!("invalid group topic metadata"),
+        }
+    }
+}
+#[derive(Deserialize)]
+pub(super) struct GroupReplyMeta {
+    #[serde(rename = "@type")]
+    kind: String,
+    // Other pinned TDLib MessageReplyTo variants (for example a story)
+    // have different fields. They must remain selectively decodable for
+    // unrelated native sends; only an exact message reply can grant group
+    // address evidence or match a group send receipt.
+    chat_id: Option<Int53>,
+    message_id: Option<Int53>,
+    origin: Option<IgnoredAny>,
+    origin_send_date: Option<i32>,
+    checklist_task_id: Option<i32>,
+    poll_option_id: Option<String>,
+}
+impl GroupReplyMeta {
+    pub(super) fn same_chat_reply(&self, chat_id: ChatId) -> Result<u64> {
+        ensure!(
+            self.kind == "messageReplyToMessage"
+                && self.chat_id.is_some_and(|id| id.get() == chat_id.get())
+                && self.origin.is_none()
+                && self.origin_send_date == Some(0)
+                && self.checklist_task_id == Some(0)
+                && self.poll_option_id.as_deref() == Some(""),
+            "group reply origin denied"
+        );
+        self.message_id
+            .and_then(|id| u64::try_from(id.get()).ok())
+            .filter(|id| *id > 0)
+            .ok_or_else(|| anyhow::Error::msg("group reply message ID denied"))
+    }
 }
 
 /// The native envelope proves an attachment arrived, but not that this
@@ -194,6 +291,140 @@ struct MessageHeader {
     sent_at_secs: u64,
     kind: TextKind,
 }
+fn validate_common_message(m: &MessageMeta) -> Result<()> {
+    ensure!(m.id.get() > 0, "account message predicate message_id");
+    ensure!(m.date > 0, "account message predicate date");
+    ensure!(m.edit_date == 0, "account message predicate edit_date");
+    ensure!(!m.is_outgoing, "account message predicate is_outgoing");
+    ensure!(
+        !m.is_from_offline,
+        "account message predicate is_from_offline"
+    );
+    ensure!(m.can_be_saved, "account message predicate can_be_saved");
+    ensure!(
+        !m.is_channel_post,
+        "account message predicate is_channel_post"
+    );
+    ensure!(
+        !m.is_paid_star_suggested_post,
+        "account message predicate is_paid_star_suggested_post"
+    );
+    ensure!(
+        !m.is_paid_gram_suggested_post,
+        "account message predicate is_paid_gram_suggested_post"
+    );
+    ensure!(
+        m.self_destruct_in == 0.0,
+        "account message predicate self_destruct_in"
+    );
+    ensure!(
+        m.auto_delete_in == 0.0,
+        "account message predicate auto_delete_in"
+    );
+    ensure!(
+        m.via_bot_user_id.get() == 0,
+        "account message predicate via_bot_user_id"
+    );
+    ensure!(
+        m.sender_business_bot_user_id.get() == 0,
+        "account message predicate sender_business_bot_user_id"
+    );
+    ensure!(
+        m.paid_message_star_count.get() == 0,
+        "account message predicate paid_message_star_count"
+    );
+    ensure!(
+        m.media_album_id.0 == 0,
+        "account message predicate media_album_id"
+    );
+    ensure!(
+        m.ephemeral_message_id == 0,
+        "account message predicate ephemeral_message_id"
+    );
+    ensure!(
+        m.receiver_id.is_none(),
+        "account message predicate receiver_id"
+    );
+    ensure!(
+        m.sending_state.is_none(),
+        "account message predicate sending_state"
+    );
+    ensure!(
+        m.scheduling_state.is_none(),
+        "account message predicate scheduling_state"
+    );
+    ensure!(
+        m.forward_info.is_none(),
+        "account message predicate forward_info"
+    );
+    ensure!(
+        m.import_info.is_none(),
+        "account message predicate import_info"
+    );
+    ensure!(
+        m.suggested_post_info.is_none(),
+        "account message predicate suggested_post_info"
+    );
+    ensure!(
+        m.self_destruct_type.is_none(),
+        "account message predicate self_destruct_type"
+    );
+    ensure!(
+        m.guest_bot_caller_id.is_none(),
+        "account message predicate guest_bot_caller_id"
+    );
+    ensure!(
+        m.restriction_info.is_none(),
+        "account message predicate restriction_info"
+    );
+    ensure!(
+        m.ephemeral_content.is_none(),
+        "account message predicate ephemeral_content"
+    );
+    ensure!(
+        m.reply_markup.is_none(),
+        "account message predicate reply_markup"
+    );
+    Ok(())
+}
+
+fn validate_plain_text(m: &MessageMeta, allow_entities: bool) -> Result<()> {
+    let text = m
+        .content
+        .text
+        .as_ref()
+        .ok_or_else(|| anyhow::Error::msg("account message predicate formatted_kind"))?;
+    ensure!(
+        text.kind == "formattedText",
+        "account message predicate formatted_kind"
+    );
+    ensure!(
+        allow_entities || text.entities.is_empty(),
+        "account message predicate entities"
+    );
+    ensure!(
+        m.content.animated_emoji.is_none()
+            && m.content.emoji.is_none()
+            && m.content.caption.is_none()
+            && m.content.voice_note.is_none()
+            && m.content.photo.is_none()
+            && m.content.document.is_none()
+            && m.content.video.is_none()
+            && m.content.has_spoiler.is_none()
+            && m.content.is_secret.is_none()
+            && m.content.audio.is_none()
+            && m.content.sticker.is_none()
+            && m.content.list.is_none()
+            && m.content.is_premium.is_none(),
+        "account message predicate content_kind"
+    );
+    ensure!(
+        m.content.link_preview.is_none() && m.content.link_preview_options.is_none(),
+        "account text link preview denied"
+    );
+    Ok(())
+}
+
 impl Envelope {
     fn validate(
         self,
@@ -210,131 +441,13 @@ impl Envelope {
                 && m.sender_id.user_id == super::id(peer.1)?,
             "account wrong peer or update"
         );
-        ensure!(m.id.get() > 0, "account message predicate message_id");
-        ensure!(m.date > 0, "account message predicate date");
-        ensure!(m.edit_date == 0, "account message predicate edit_date");
-        ensure!(!m.is_outgoing, "account message predicate is_outgoing");
-        ensure!(
-            !m.is_from_offline,
-            "account message predicate is_from_offline"
-        );
-        ensure!(m.can_be_saved, "account message predicate can_be_saved");
-        ensure!(
-            !m.is_channel_post,
-            "account message predicate is_channel_post"
-        );
-        ensure!(
-            !m.is_paid_star_suggested_post,
-            "account message predicate is_paid_star_suggested_post"
-        );
-        ensure!(
-            !m.is_paid_gram_suggested_post,
-            "account message predicate is_paid_gram_suggested_post"
-        );
-        ensure!(
-            m.self_destruct_in == 0.0,
-            "account message predicate self_destruct_in"
-        );
-        ensure!(
-            m.auto_delete_in == 0.0,
-            "account message predicate auto_delete_in"
-        );
-        ensure!(
-            m.via_bot_user_id.get() == 0,
-            "account message predicate via_bot_user_id"
-        );
-        ensure!(
-            m.sender_business_bot_user_id.get() == 0,
-            "account message predicate sender_business_bot_user_id"
-        );
-        ensure!(
-            m.paid_message_star_count.get() == 0,
-            "account message predicate paid_message_star_count"
-        );
-        ensure!(
-            m.media_album_id.0 == 0,
-            "account message predicate media_album_id"
-        );
-        ensure!(
-            m.ephemeral_message_id == 0,
-            "account message predicate ephemeral_message_id"
-        );
-        ensure!(
-            m.receiver_id.is_none(),
-            "account message predicate receiver_id"
-        );
-        ensure!(
-            m.sending_state.is_none(),
-            "account message predicate sending_state"
-        );
-        ensure!(
-            m.scheduling_state.is_none(),
-            "account message predicate scheduling_state"
-        );
-        ensure!(
-            m.forward_info.is_none(),
-            "account message predicate forward_info"
-        );
-        ensure!(
-            m.import_info.is_none(),
-            "account message predicate import_info"
-        );
-        ensure!(
-            m.suggested_post_info.is_none(),
-            "account message predicate suggested_post_info"
-        );
+        validate_common_message(&m)?;
         ensure!(m.reply_to.is_none(), "account message predicate reply_to");
         ensure!(m.topic_id.is_none(), "account message predicate topic_id");
-        ensure!(
-            m.self_destruct_type.is_none(),
-            "account message predicate self_destruct_type"
-        );
-        ensure!(
-            m.guest_bot_caller_id.is_none(),
-            "account message predicate guest_bot_caller_id"
-        );
-        ensure!(
-            m.restriction_info.is_none(),
-            "account message predicate restriction_info"
-        );
-        ensure!(
-            m.ephemeral_content.is_none(),
-            "account message predicate ephemeral_content"
-        );
-        ensure!(
-            m.reply_markup.is_none(),
-            "account message predicate reply_markup"
-        );
         let kind =
             match m.content.kind.as_str() {
                 "messageText" => {
-                    let text = m.content.text.as_ref().ok_or_else(|| {
-                        anyhow::Error::msg("account message predicate formatted_kind")
-                    })?;
-                    ensure!(
-                        text.kind == "formattedText",
-                        "account message predicate formatted_kind"
-                    );
-                    ensure!(
-                        text.entities.is_empty(),
-                        "account message predicate entities"
-                    );
-                    ensure!(
-                        m.content.animated_emoji.is_none()
-                            && m.content.emoji.is_none()
-                            && m.content.caption.is_none()
-                            && m.content.voice_note.is_none()
-                            && m.content.photo.is_none()
-                            && m.content.document.is_none()
-                            && m.content.video.is_none()
-                            && m.content.has_spoiler.is_none()
-                            && m.content.is_secret.is_none()
-                            && m.content.audio.is_none()
-                            && m.content.sticker.is_none()
-                            && m.content.list.is_none()
-                            && m.content.is_premium.is_none(),
-                        "account message predicate content_kind"
-                    );
+                    validate_plain_text(&m, false)?;
                     TextKind::Plain
                 }
                 "messageAnimatedEmoji" => {
@@ -511,6 +624,225 @@ impl Envelope {
         Ok(header)
     }
 }
+/// Header-only group candidate. No text or quoted content is retained.
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct GroupHeader {
+    pub(super) anchor: AccountGroupAnchor,
+    pub(super) reply_to: Option<u64>,
+    entities: Vec<GroupEntityMeta>,
+    mentioned: bool,
+}
+
+impl GroupHeader {
+    pub(super) fn from_message(
+        mut message: MessageMeta,
+        self_id: u64,
+        now_secs: u64,
+    ) -> Result<Self> {
+        validate_common_message(&message)?;
+        ensure!(
+            message.kind == "message"
+                && message.sender_id.kind == "messageSenderUser"
+                && message.content.kind == "messageText",
+            "group ordinary text denied"
+        );
+        validate_plain_text(&message, true)?;
+        let chat_id = ChatId::new(message.chat_id.get())
+            .ok_or_else(|| anyhow::Error::msg("invalid group chat ID"))?;
+        let topic = message
+            .topic_id
+            .take()
+            .as_ref()
+            .map(GroupTopicMeta::topic)
+            .transpose()?;
+        let target = AccountGroupTarget::new(chat_id, topic)
+            .ok_or_else(|| anyhow::Error::msg("invalid group target"))?;
+        let sender_id = u64::try_from(message.sender_id.user_id.get())?;
+        let message_id = u64::try_from(message.id.get())?;
+        let sent_at_secs = u64::try_from(message.date)?;
+        ensure!(
+            sender_id > 0
+                && sender_id != self_id
+                && sent_at_secs <= now_secs
+                && now_secs - sent_at_secs <= MAX_ACCOUNT_EVENT_AGE_SECS,
+            "group sender or freshness denied"
+        );
+        let entities = message
+            .content
+            .text
+            .take()
+            .ok_or_else(|| anyhow::Error::msg("group text absent"))?
+            .entities;
+        ensure!(entities.len() <= 16, "too many group mention entities");
+        let mentioned = message
+            .contains_unread_mention
+            .ok_or_else(|| anyhow::Error::msg("group mention metadata absent"))?;
+        let mut end = 0;
+        for entity in &entities {
+            ensure!(
+                entity.offset >= end && entity.length > 0,
+                "overlapping group mention"
+            );
+            end = entity
+                .offset
+                .checked_add(entity.length)
+                .ok_or_else(|| anyhow::Error::msg("group mention range overflow"))?;
+            ensure!(
+                usize::try_from(end)? <= MAX_ACCOUNT_TEXT_BYTES
+                    && match entity.entity_type.kind.as_str() {
+                        "textEntityTypeMention" => entity.entity_type.user_id.is_none(),
+                        "textEntityTypeMentionName" =>
+                            entity.entity_type.user_id == Some(super::id(self_id)?),
+                        _ => false,
+                    },
+                "group mention entity denied"
+            );
+        }
+        let reply_to = message
+            .reply_to
+            .take()
+            .map(|reply| reply.same_chat_reply(chat_id))
+            .transpose()?;
+        ensure!(
+            (mentioned && !entities.is_empty()) || reply_to.is_some(),
+            "group message not addressed"
+        );
+        Ok(Self {
+            anchor: AccountGroupAnchor {
+                target,
+                sender_id,
+                message_id,
+                sent_at_secs,
+            },
+            reply_to,
+            entities,
+            mentioned,
+        })
+    }
+
+    pub(super) fn candidate(
+        update: &ProjectedUpdate<'_>,
+        self_id: u64,
+        now_secs: u64,
+    ) -> Result<Self> {
+        let envelope: Envelope = update.project()?;
+        ensure!(envelope.kind == "updateNewMessage", "invalid group update");
+        Self::from_message(envelope.message, self_id, now_secs)
+    }
+
+    pub(super) fn has_mention_candidate(&self) -> bool {
+        self.mentioned && !self.entities.is_empty()
+    }
+
+    pub(super) fn verify_reply(&self, mut message: MessageMeta, self_id: u64) -> Result<()> {
+        let topic = message
+            .topic_id
+            .take()
+            .as_ref()
+            .map(GroupTopicMeta::topic)
+            .transpose()?;
+        ensure!(
+            self.reply_to == Some(u64::try_from(message.id.get())?)
+                && message.kind == "message"
+                && message.chat_id.get() == self.anchor.target.chat_id().get()
+                && topic == self.anchor.target.topic()
+                && message.sender_id.kind == "messageSenderUser"
+                && message.sender_id.user_id == super::id(self_id)?
+                && message.is_outgoing
+                && !message.is_channel_post
+                && message.forward_info.is_none()
+                && message.import_info.is_none(),
+            "group reply does not address this account"
+        );
+        Ok(())
+    }
+
+    pub(super) fn reread(&self, message: MessageMeta, self_id: u64, now_secs: u64) -> bool {
+        Self::from_message(message, self_id, now_secs).is_ok_and(|header| header == *self)
+    }
+
+    /// Verify bounded UTF-16 entity offsets and a real authenticated username,
+    /// not substring matching. MentionName is already checked by user ID.
+    pub(super) fn into_text(
+        self,
+        body: String,
+        self_names: &[String],
+        reply_verified: bool,
+    ) -> Result<TextUpdate> {
+        ensure!(
+            !body.trim().is_empty() && body.len() <= MAX_ACCOUNT_TEXT_BYTES,
+            "group text denied"
+        );
+        let utf16: Vec<u16> = body.encode_utf16().collect();
+        let mut verified_mention = false;
+        for entity in &self.entities {
+            let start = usize::try_from(entity.offset)?;
+            let end = start
+                .checked_add(usize::try_from(entity.length)?)
+                .ok_or_else(|| anyhow::Error::msg("group mention range overflow"))?;
+            let slice = utf16
+                .get(start..end)
+                .ok_or_else(|| anyhow::Error::msg("invalid UTF-16 mention range"))?;
+            let text = String::from_utf16(slice)?;
+            // The whole text was valid UTF-8; a truncated UTF-16 scalar
+            // therefore fails from_utf16, never matches a username.
+            if entity.entity_type.kind == "textEntityTypeMention" {
+                let name = text
+                    .strip_prefix('@')
+                    .ok_or_else(|| anyhow::Error::msg("group mention missing @"))?;
+                let identifier = |unit: &u16| {
+                    u8::try_from(*unit).is_ok_and(|byte| {
+                        byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'@'
+                    })
+                };
+                ensure!(
+                    self_names
+                        .iter()
+                        .any(|candidate| candidate.eq_ignore_ascii_case(name))
+                        && !start
+                            .checked_sub(1)
+                            .and_then(|index| utf16.get(index))
+                            .is_some_and(identifier)
+                        && !utf16.get(end).is_some_and(identifier),
+                    "group mention names another account or is a substring"
+                );
+            }
+            verified_mention = true;
+        }
+        ensure!(
+            (self.mentioned && verified_mention) || reply_verified,
+            "group address denied"
+        );
+        Ok(TextUpdate {
+            chat_id: self.anchor.target.chat_id(),
+            sender_id: self.anchor.sender_id,
+            message_id: self.anchor.message_id,
+            sent_at_secs: self.anchor.sent_at_secs,
+            ordinary_private_human: false,
+            safe_unforwarded_non_ephemeral: true,
+            body,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct GroupTextBody {
+    content: GroupTextContent,
+}
+#[derive(Deserialize)]
+struct GroupTextContent {
+    text: GroupFormattedBody,
+}
+#[derive(Deserialize)]
+struct GroupFormattedBody {
+    text: String,
+}
+impl GroupTextBody {
+    pub(super) fn into_text(self) -> String {
+        self.content.text.text
+    }
+}
+
 impl MessageHeader {
     fn check_fresh(&self, now_secs: u64) -> Result<()> {
         ensure!(
@@ -557,7 +889,8 @@ impl MessageHeader {
             "account plain text denied"
         );
         Ok(TextUpdate {
-            chat_id: self.chat_id,
+            chat_id: ChatId::from_private(self.chat_id)
+                .ok_or_else(|| anyhow::Error::msg("invalid account private chat ID"))?,
             sender_id: self.sender_id,
             message_id: self.message_id,
             sent_at_secs: self.sent_at_secs,
@@ -2078,4 +2411,139 @@ async fn live_attachments_are_local_metadata_refusals_never_body_or_ordinary_dis
     }
     actor.channel.close().await.unwrap();
     listener.abort();
+}
+
+#[cfg(all(test, unix))]
+mod group_projection_tests {
+    use super::*;
+
+    fn group_wire() -> serde_json::Value {
+        let mut wire = raw_fixture(100);
+        let message = &mut wire["message"];
+        message["chat_id"] = (-100123i64).into();
+        message["sender_id"]["user_id"] = 43.into();
+        message["contains_unread_mention"] = true.into();
+        message["topic_id"] = serde_json::json!({"@type":"messageTopicForum","forum_topic_id":42});
+        message["content"]["text"] = serde_json::json!({
+            "@type":"formattedText","text":"🙂 @self please answer",
+            "entities":[{"@type":"textEntity","offset":3,"length":5,
+                       "type":{"@type":"textEntityTypeMention"}}],
+        });
+        wire
+    }
+
+    fn header(wire: &serde_json::Value) -> Result<GroupHeader> {
+        GroupHeader::from_message(serde_json::from_value(wire["message"].clone())?, 11, 101)
+    }
+
+    #[test]
+    fn native_group_mentions_require_exact_authenticated_username_and_utf16_offsets() {
+        let wire = group_wire();
+        let h = header(&wire).unwrap();
+        assert_eq!(h.anchor.target.chat_id().get(), -100123);
+        assert_eq!(h.anchor.target.topic(), Some(AccountGroupTopic::Forum(42)));
+        assert!(
+            h.clone()
+                .into_text("🙂 @SELF please answer".into(), &["self".into()], false)
+                .is_ok()
+        );
+        assert!(
+            h.clone()
+                .into_text("🙂 @other please answer".into(), &["self".into()], false)
+                .is_err()
+        );
+        assert!(
+            h.clone()
+                .into_text("🙂 @selfish please answer".into(), &["self".into()], false)
+                .is_err()
+        );
+
+        let mut split = wire.clone();
+        split["message"]["content"]["text"]["entities"][0]["offset"] = 1.into();
+        assert!(
+            header(&split)
+                .unwrap()
+                .into_text("🙂 @self please answer".into(), &["self".into()], false)
+                .is_err()
+        );
+
+        let mut overlap = wire.clone();
+        let entity = overlap["message"]["content"]["text"]["entities"][0].clone();
+        overlap["message"]["content"]["text"]["entities"]
+            .as_array_mut()
+            .unwrap()
+            .push(entity);
+        assert!(header(&overlap).is_err());
+
+        let mut no_mention = wire.clone();
+        no_mention["message"]["contains_unread_mention"] = false.into();
+        assert!(header(&no_mention).is_err());
+        let mut anonymous = wire.clone();
+        anonymous["message"]["sender_id"] =
+            serde_json::json!({"@type":"messageSenderChat","chat_id":-100123});
+        assert!(header(&anonymous).is_err());
+        let mut changed = wire;
+        changed["message"]["topic_id"]["forum_topic_id"] = 43.into();
+        assert!(!h.reread(
+            serde_json::from_value(changed["message"].clone()).unwrap(),
+            11,
+            101
+        ));
+    }
+
+    #[test]
+    fn group_reply_requires_exact_original_self_author_and_topic() {
+        let mut wire = group_wire();
+        wire["message"]["contains_unread_mention"] = false.into();
+        wire["message"]["content"]["text"]["entities"] = serde_json::json!([]);
+        wire["message"]["reply_to"] = serde_json::json!({
+            "@type":"messageReplyToMessage","chat_id":-100123,"message_id":44,
+            "origin_send_date":0,"checklist_task_id":0,"poll_option_id":""
+        });
+        let h = header(&wire).unwrap();
+        assert_eq!(h.reply_to, Some(44));
+        assert!(h.clone().into_text("reply".into(), &[], false).is_err());
+        let mut replied = group_wire();
+        replied["message"]["id"] = 44.into();
+        replied["message"]["sender_id"]["user_id"] = 11.into();
+        replied["message"]["is_outgoing"] = true.into();
+        assert!(
+            h.verify_reply(
+                serde_json::from_value(replied["message"].clone()).unwrap(),
+                11
+            )
+            .is_ok()
+        );
+        assert!(h.clone().into_text("reply".into(), &[], true).is_ok());
+        replied["message"]["topic_id"]["forum_topic_id"] = 43.into();
+        assert!(
+            h.verify_reply(
+                serde_json::from_value(replied["message"].clone()).unwrap(),
+                11
+            )
+            .is_err()
+        );
+        replied["message"]["topic_id"]["forum_topic_id"] = 42.into();
+        replied["message"]["sender_id"]["user_id"] = 44.into();
+        assert!(
+            h.verify_reply(
+                serde_json::from_value(replied["message"].clone()).unwrap(),
+                11
+            )
+            .is_err()
+        );
+        let mut incomplete = wire.clone();
+        incomplete["message"]["reply_to"]
+            .as_object_mut()
+            .unwrap()
+            .remove("origin_send_date");
+        assert!(header(&incomplete).is_err());
+        let mut story = wire.clone();
+        story["message"]["reply_to"] = serde_json::json!({
+            "@type":"messageReplyToStory","story_poster_chat_id":-100123,"story_id":7
+        });
+        assert!(header(&story).is_err());
+        wire["message"]["reply_to"]["chat_id"] = (-100999i64).into();
+        assert!(header(&wire).is_err());
+    }
 }

@@ -9728,9 +9728,39 @@ fn is_telegram_account_namespace(kind: &str) -> bool {
         || kind.starts_with("telegram_account.")
 }
 
-/// Initial private-account surface is plain text only. Control messages are
+/// Protected account group routes have a canonical numeric chat[:topic]
+/// target; topic membership and native message identity are checked by the
+/// account actor, not inferred from this runtime envelope.
+fn telegram_account_group_shape(msg: &ChannelMessage) -> bool {
+    use zeroclaw_api::channel::ChannelConversationScope;
+    use zeroclaw_config::schema::TrustedGroupScope;
+    const MAX_INT53: u64 = (1u64 << 53) - 1;
+    let Some(scope) = TrustedGroupScope::parse_account(&msg.reply_target) else {
+        return false;
+    };
+    let exact = match scope {
+        TrustedGroupScope::Group { .. } => msg.thread_ts.is_none(),
+        TrustedGroupScope::Topic { thread_id, .. } => {
+            msg.thread_ts.as_deref() == Some(thread_id.to_string().as_str())
+        }
+        TrustedGroupScope::Wildcard => false,
+    };
+    let sender = msg.sender.parse::<u64>().ok();
+    exact
+        && sender.is_some_and(|id| (1..=MAX_INT53).contains(&id) && msg.sender == id.to_string())
+        && msg.platform_sender_id.as_deref() == Some(msg.sender.as_str())
+        && msg.explicitly_addressed
+        && msg.conversation_scope == ChannelConversationScope::ReplyTarget
+}
+
+/// Protected account surface remains plain text only. Control messages are
 /// not offered to the existing early SOP/stop handlers for this route.
 fn telegram_account_plain_message(msg: &ChannelMessage) -> bool {
+    let scoped = telegram_account_group_shape(msg)
+        || (msg.thread_ts.is_none()
+            && !msg.explicitly_addressed
+            && msg.conversation_scope == zeroclaw_api::channel::ChannelConversationScope::Sender
+            && !msg.reply_target.starts_with('-'));
     if msg.channel != TELEGRAM_ACCOUNT_KIND
         || msg.channel_alias.as_deref().is_none_or(|a| a.is_empty())
         || msg.id.is_empty()
@@ -9740,14 +9770,12 @@ fn telegram_account_plain_message(msg: &ChannelMessage) -> bool {
             .platform_sender_id
             .as_deref()
             .is_none_or(|id| id.is_empty())
-        || msg.thread_ts.is_some()
+        || !scoped
         || msg.interruption_scope_id.is_some()
         || !msg.attachments.is_empty()
         || msg.subject.is_some()
         || msg.internal_sop_event.is_some()
         || msg.passive_context
-        || msg.explicitly_addressed
-        || msg.conversation_scope != zeroclaw_api::channel::ChannelConversationScope::Sender
         || !msg.references.is_empty()
         || !msg.merged_message_ids.is_empty()
         || msg.voice_origin
@@ -9776,6 +9804,9 @@ struct TelegramAccountEnvelope {
     sender: String,
     platform_sender_id: Option<String>,
     reply_target: String,
+    thread_ts: Option<String>,
+    explicitly_addressed: bool,
+    conversation_scope: zeroclaw_api::channel::ChannelConversationScope,
     alias: Option<String>,
     timestamp: u64,
 }
@@ -9786,6 +9817,9 @@ impl TelegramAccountEnvelope {
             sender: msg.sender.clone(),
             platform_sender_id: msg.platform_sender_id.clone(),
             reply_target: msg.reply_target.clone(),
+            thread_ts: msg.thread_ts.clone(),
+            explicitly_addressed: msg.explicitly_addressed,
+            conversation_scope: msg.conversation_scope,
             alias: msg.channel_alias.clone(),
             timestamp: msg.timestamp,
         }

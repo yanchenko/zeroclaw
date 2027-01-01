@@ -28,10 +28,30 @@ impl Authority {
     }
 }
 
+/// Signed, nonzero TDLib chat identity. Private chats remain positive; group
+/// chats must retain their negative identity across the receipt boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ChatId(i64);
+
+impl ChatId {
+    pub fn new(value: i64) -> Option<Self> {
+        let bound = i64::try_from(INT53_MAX).ok()?;
+        (value != 0 && (-bound..=bound).contains(&value)).then_some(Self(value))
+    }
+
+    pub fn from_private(value: u64) -> Option<Self> {
+        i64::try_from(value).ok().and_then(Self::new)
+    }
+
+    pub fn get(self) -> i64 {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ReceiptKey {
     account_generation: u64,
-    chat_id: u64,
+    chat_id: ChatId,
     message_id: u64,
 }
 
@@ -61,7 +81,7 @@ pub(crate) trait ReceiptStore {
 /// Metadata verified by the pinned native-schema consumer before body extraction.
 /// The gate itself does not parse untrusted transport data.
 pub(crate) struct MessageMeta {
-    pub chat_id: u64,
+    pub chat_id: ChatId,
     pub sender_id: u64,
     pub message_id: u64,
     pub sent_at_secs: u64,
@@ -319,8 +339,9 @@ impl<S: ReceiptStore> OwnerGate<S> {
             captured,
             meta,
             now_secs,
-            self.enrollment.owner_chat_id,
+            ChatId::from_private(self.enrollment.owner_chat_id).ok_or(Denied::WrongPeer)?,
             self.enrollment.owner_id,
+            true,
         )
     }
 
@@ -334,12 +355,24 @@ impl<S: ReceiptStore> OwnerGate<S> {
         peer: &crate::telegram_account::TrustedPeerProof,
     ) -> Result<ReceiptKey, Denied> {
         if !peer.permits(captured, meta)
-            || peer.user_id() == self.enrollment.owner_id
+            || (peer.group_anchor().is_none() && peer.user_id() == self.enrollment.owner_id)
             || peer.user_id() == self.enrollment.self_id
         {
             return Err(Denied::WrongPeer);
         }
-        self.check_text_meta_for(captured, meta, now_secs, peer.user_id(), peer.user_id())
+        let group = peer.group_anchor();
+        let chat = match group {
+            Some(anchor) => anchor.target.chat_id(),
+            None => ChatId::from_private(peer.user_id()).ok_or(Denied::WrongPeer)?,
+        };
+        self.check_text_meta_for(
+            captured,
+            meta,
+            now_secs,
+            chat,
+            peer.user_id(),
+            group.is_none(),
+        )
     }
 
     fn check_text_meta_for(
@@ -347,14 +380,15 @@ impl<S: ReceiptStore> OwnerGate<S> {
         captured: Authority,
         meta: &MessageMeta,
         now_secs: u64,
-        chat_id: u64,
+        chat_id: ChatId,
         sender_id: u64,
+        private: bool,
     ) -> Result<ReceiptKey, Denied> {
         self.check_chat(captured)?;
         if meta.chat_id != chat_id || meta.sender_id != sender_id {
             return Err(Denied::WrongPeer);
         }
-        if !meta.ordinary_private_human || !meta.safe_unforwarded_non_ephemeral {
+        if meta.ordinary_private_human != private || !meta.safe_unforwarded_non_ephemeral {
             return Err(Denied::NotPrivateOrdinaryMessage);
         }
         if !valid_id(meta.message_id)
@@ -585,7 +619,7 @@ impl ReceiptStore for SqliteStore {
             ON CONFLICT(enrollment, chat, message) DO NOTHING",
             rusqlite::params![
                 key.account_generation.to_string(),
-                key.chat_id as i64,
+                key.chat_id.0,
                 key.message_id as i64
             ],
         )?;
@@ -642,7 +676,7 @@ mod tests {
     }
     fn meta() -> MessageMeta {
         MessageMeta {
-            chat_id: 42,
+            chat_id: ChatId::new(42).unwrap(),
             sender_id: 42,
             message_id: 7,
             sent_at_secs: 100,
@@ -657,7 +691,7 @@ mod tests {
         let admitted = g.admit_text(cap, &meta(), 101, "owner".into()).unwrap();
         assert!(g.store.rows.contains(&ReceiptKey {
             account_generation: 1,
-            chat_id: 42,
+            chat_id: ChatId::new(42).unwrap(),
             message_id: 7,
         }));
         g.set_consent(false, false).unwrap();
@@ -681,6 +715,12 @@ mod tests {
             Err(Denied::WrongPeer)
         ));
         m.sender_id = 42;
+        m.chat_id = ChatId::new(-42).unwrap();
+        assert!(matches!(
+            g.admit_text(cap, &m, 101, "group is not owner".into()),
+            Err(Denied::WrongPeer)
+        ));
+        m.chat_id = ChatId::new(42).unwrap();
         m.safe_unforwarded_non_ephemeral = false;
         assert!(matches!(
             g.admit_text(cap, &m, 101, "forward".into()),
@@ -772,6 +812,50 @@ mod tests {
             Err(Denied::DuplicateOrPreviouslyAdmitted)
         ));
     }
+    #[test]
+    fn signed_chat_receipts_preserve_legacy_rows_and_distinct_chat_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("receipts.sqlite");
+        // A receipt created by the private-only implementation is still a
+        // duplicate after reopening the database with signed chat IDs.
+        let old = rusqlite::Connection::open(&db).unwrap();
+        old.execute_batch(
+            "CREATE TABLE admitted (
+                enrollment TEXT NOT NULL, chat INTEGER NOT NULL, message INTEGER NOT NULL,
+                PRIMARY KEY (enrollment, chat, message)
+            ) WITHOUT ROWID;
+            INSERT INTO admitted VALUES ('1',42,7);",
+        )
+        .unwrap();
+        drop(old);
+
+        let receipt = |chat| ReceiptKey {
+            account_generation: 1,
+            chat_id: ChatId::new(chat).unwrap(),
+            message_id: 7,
+        };
+        let mut store = SqliteStore::open(&db).unwrap();
+        assert!(!store.insert_if_absent(receipt(42)).unwrap());
+        assert!(store.insert_if_absent(receipt(-42)).unwrap());
+        assert!(store.insert_if_absent(receipt(-43)).unwrap());
+        drop(store);
+        let mut store = SqliteStore::open(&db).unwrap();
+        for chat in [42, -42, -43] {
+            assert!(!store.insert_if_absent(receipt(chat)).unwrap());
+        }
+    }
+
+    #[test]
+    fn signed_chat_id_has_exact_tdlib_bounds() {
+        let bound = i64::try_from(INT53_MAX).unwrap();
+        for chat in [1, -1, bound, -bound] {
+            assert_eq!(ChatId::new(chat).unwrap().0, chat);
+        }
+        for chat in [0, bound + 1, -bound - 1, i64::MIN, i64::MAX] {
+            assert!(ChatId::new(chat).is_none());
+        }
+    }
+
     #[test]
     fn invalidation_requires_fresh_identity_and_chat_authority() {
         let mut g = gate();
