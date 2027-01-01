@@ -594,7 +594,7 @@ impl PreparedSend {
     ) {
         // Recap history must store exactly the delivered visible text. Use
         // the existing literal FormattedText request, not a parser rewrite.
-        if self.claim.is_auto_summary() || self.claim.is_approval_prompt() {
+        if self.claim.is_auto_summary() || self.claim.is_control_prompt() {
             return;
         }
         let Some(InputMessageContent::InputMessageText { text, .. }) = self
@@ -965,7 +965,7 @@ mod tests {
             .claim_outbound_for(actor.epoch, offer)
             .await
             .unwrap();
-        assert!(claim.is_approval_prompt());
+        assert!(claim.is_control_prompt());
         let exact = claim.text().to_owned();
         let nonce = exact
             .split('[')
@@ -1059,6 +1059,94 @@ mod tests {
             SubmissionOutcome::Delivered
         );
         final_waiter.await.unwrap();
+        actor.channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_question_requires_terminal_confirmation_before_fresh_owner_reply() {
+        use tokio_util::sync::CancellationToken;
+        use zeroclaw_api::channel::AskOutcome;
+        use zeroclaw_api::ingress::{IngressContext, SourceClass, Transport, TrustClass};
+        use zeroclaw_api::tool::{TelegramPollOrigin, ToolExecutionContext};
+        let mut actor = Actor::open().await;
+        let (msg, listener) = actor.bound_text().await;
+        let mut ingress = IngressContext::channel();
+        ingress.source_class = SourceClass::External;
+        ingress.trust = TrustClass::Untrusted;
+        ingress.message_id = Some(msg.id.clone());
+        ingress.sender = Some(msg.sender.clone());
+        ingress.transport = Transport::Channel {
+            kind: "telegram_account".into(),
+            alias: "private".into(),
+        };
+        let execution = ToolExecutionContext::new(Some(CancellationToken::new()))
+            .with_agent_alias(Some("agent"))
+            .with_telegram_poll_origin(Some(TelegramPollOrigin::exact(
+                "telegram_account",
+                "private",
+                "42",
+            )));
+        let choices = vec!["**literal** [media](file:///private)".to_owned()];
+        let mut waiter = Box::pin(zeroclaw_api::TOOL_LOOP_INGRESS.scope(
+            Some(ingress),
+            execution.run(actor.channel.request_bound_text_answer(
+                "Pick?",
+                &choices,
+                Duration::from_secs(10),
+            )),
+        ));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(Duration::from_secs(2), actor.outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = actor
+            .channel
+            .claim_outbound_for(actor.epoch, offer)
+            .await
+            .unwrap();
+        assert!(claim.is_control_prompt());
+        let exact = claim.text().to_owned();
+        assert!(exact.contains(&choices[0]));
+        let nonce = exact.split('[').nth(1).unwrap().split(']').next().unwrap();
+        let mut submission = PreparedSend::new(ENROLLMENT, claim, 1).unwrap();
+        submission.apply_telegram_formatting(|_| panic!("question must be literal"));
+        let wire = serde_json::to_value(submission.take_request().unwrap()).unwrap();
+        assert_eq!(wire["input_message_content"]["text"]["text"], exact);
+        submission
+            .authorize_handoff(&actor.channel, actor.epoch)
+            .await
+            .unwrap();
+        submission.begin_native_handoff().unwrap();
+        submission.bind_local_meta(local(1)).unwrap();
+        let reply = format!("{nonce} choose 1");
+        raw_approval_reply(&actor, 8, reply.clone()).await;
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        submission.observe_terminal_meta(success(456));
+        assert_eq!(
+            submission
+                .complete_native(&actor.channel, actor.epoch)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Delivered
+        );
+        raw_approval_reply(&actor, 8, reply.clone()).await;
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        raw_approval_reply(&actor, 9, reply).await;
+        assert_eq!(
+            waiter.await.unwrap(),
+            AskOutcome::Answered(choices[0].clone())
+        );
         actor.channel.close().await.unwrap();
         listener.await.unwrap().unwrap();
     }

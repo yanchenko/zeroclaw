@@ -2315,6 +2315,19 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         true
     }
 
+    /// Ask only inside an admitted, runtime-bound text turn. The adapter
+    /// must verify the scoped ingress and effective agent; tool arguments
+    /// never establish recipient or receipt authority.
+    #[doc(hidden)]
+    async fn request_bound_text_answer(
+        &self,
+        _question: &str,
+        _choices: &[String],
+        _timeout: std::time::Duration,
+    ) -> anyhow::Result<AskOutcome> {
+        anyhow::bail!("channel does not support bound text questions")
+    }
+
     /// Whether this channel handles questions through
     /// [`Self::request_answer`]. Callers then use it instead of
     /// [`Self::request_choice`] and the `send` + `listen` flow.

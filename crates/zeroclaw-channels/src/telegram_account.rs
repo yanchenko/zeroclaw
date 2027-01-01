@@ -30,7 +30,7 @@ pub use zeroclaw_api::channel::DeferredMediaKind;
 use zeroclaw_api::{
     attribution::{Attributable, ChannelKind, Role},
     channel::{
-        ApprovalSource, AttributedApprovalResponse, Channel, ChannelApprovalRequest,
+        ApprovalSource, AskOutcome, AttributedApprovalResponse, Channel, ChannelApprovalRequest,
         ChannelApprovalResponse, ChannelConversationScope, ChannelMessage,
         ConversationCapabilityReadiness, DeferredMediaStatus, FinalStickerPolicy, ProgressEvent, SendMessage, StickerSelection,
     },
@@ -922,7 +922,7 @@ pub enum AccountDraftAction {
 #[derive(Clone)]
 enum OutboundPurpose {
     AgentFinal(String),
-    ApprovalPrompt {
+    ControlPrompt {
         id: String,
         nonce: String,
     },
@@ -1100,7 +1100,7 @@ impl ClaimedOutboundText {
         match &self.purpose {
             OutboundPurpose::AgentFinal(_)
             | OutboundPurpose::AgentDraft { .. }
-            | OutboundPurpose::ApprovalPrompt { .. } => None,
+            | OutboundPurpose::ControlPrompt { .. } => None,
             #[cfg(feature = "channel-speech-to-speech")]
             OutboundPurpose::LiveNotice(message_id) => Some(*message_id),
             #[cfg(feature = "channel-speech-to-speech")]
@@ -1121,9 +1121,9 @@ impl ClaimedOutboundText {
         }
     }
 
-    /// Approval previews are protocol-literal, not markdown or media.
-    pub fn is_approval_prompt(&self) -> bool {
-        matches!(&self.purpose, OutboundPurpose::ApprovalPrompt { .. })
+    /// Control prompts are protocol-literal, not markdown or media.
+    pub fn is_control_prompt(&self) -> bool {
+        matches!(&self.purpose, OutboundPurpose::ControlPrompt { .. })
     }
 
     pub fn draft_action(&self) -> Option<AccountDraftAction> {
@@ -1391,16 +1391,166 @@ enum DraftMutation {
 // already verified the owner. A UUID avoids recycling a short code across
 // sequential turns. The reserved prefix recognizes stale/malformed replies.
 const APPROVAL_PREFIX: &str = "zc-approval-";
+const QUESTION_PREFIX: &str = "zc-question-";
 
-fn approval_control_text(body: &str) -> bool {
-    body.trim_start()
-        .get(..APPROVAL_PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(APPROVAL_PREFIX))
+fn control_text(body: &str) -> bool {
+    [APPROVAL_PREFIX, QUESTION_PREFIX].iter().any(|prefix| {
+        body.trim_start()
+            .get(..prefix.len())
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(prefix))
+    })
 }
 
-struct ActiveApproval {
+fn control_preview_valid(text: &str) -> bool {
+    text.encode_utf16().count() <= 4096
+        && text.len() <= MAX_ACCOUNT_TEXT_BYTES
+        && control_preview_chars_valid(text)
+}
+
+fn control_preview_chars_valid(text: &str) -> bool {
+    !text.chars().any(|c| {
+        (c.is_control() && c != '\n')
+            || matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200e}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    })
+}
+
+enum PendingControl {
+    Approval(crate::util::PendingApproval),
+    Question(PendingQuestion),
+}
+
+struct PendingQuestion {
+    choices: Vec<String>,
+    sender: oneshot::Sender<AskOutcome>,
+}
+
+enum ControlReply {
+    Approval(ChannelApprovalResponse),
+    Question(AskOutcome),
+}
+
+impl PendingControl {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Approval(pending) => pending.sender.is_closed(),
+            Self::Question(pending) => pending.sender.is_closed(),
+        }
+    }
+
+    fn response(&self, destination: &str, action: &str) -> Option<ControlReply> {
+        match self {
+            Self::Approval(pending) => {
+                let response = match action {
+                    "yes" => ChannelApprovalResponse::Approve,
+                    "no" => ChannelApprovalResponse::Deny,
+                    _ => return None,
+                };
+                pending
+                    .accepts(destination, &response)
+                    .then_some(ControlReply::Approval(response))
+            }
+            Self::Question(pending) => {
+                let response = if action == "dismiss" {
+                    AskOutcome::Dismissed
+                } else if let Some(number) = action.strip_prefix("choose ") {
+                    let index = number.parse::<usize>().ok()?;
+                    if number != index.to_string() {
+                        return None;
+                    }
+                    AskOutcome::Answered(pending.choices.get(index.checked_sub(1)?)?.clone())
+                } else if let Some(text) = action.strip_prefix("answer ") {
+                    if text.trim().is_empty() {
+                        return None;
+                    }
+                    AskOutcome::Answered(text.to_owned())
+                } else {
+                    return None;
+                };
+                Some(ControlReply::Question(response))
+            }
+        }
+    }
+
+    fn resolve(self, response: ControlReply) {
+        match (self, response) {
+            (Self::Approval(pending), ControlReply::Approval(response)) => {
+                let _ = pending.resolve(response);
+            }
+            (Self::Question(pending), ControlReply::Question(response)) => {
+                let _ = pending.sender.send(response);
+            }
+            _ => {}
+        }
+    }
+}
+
+// The approval wrapper carries the runtime's full original projection;
+// questions are authorized through the task-local ingress and effective
+// execution agent, never through a model-provided message id or recipient.
+enum ControlOrigin {
+    Approval {
+        receipt: Box<ChannelMessage>,
+        route: (String, String),
+    },
+    Question {
+        ingress: zeroclaw_api::ingress::IngressContext,
+        agent: String,
+        recipient: String,
+    },
+}
+
+impl ControlOrigin {
+    fn receipt_id(&self) -> Option<&str> {
+        match self {
+            Self::Approval { receipt, .. } => Some(&receipt.id),
+            Self::Question { ingress, .. } => ingress.message_id.as_deref(),
+        }
+    }
+
+    fn matches(
+        &self,
+        active: &Active,
+        route: &(String, String),
+        enrollment: &AccountEnrollment,
+        alias: &str,
+    ) -> bool {
+        match self {
+            Self::Approval {
+                receipt,
+                route: expected,
+            } => route == expected && projection_matches(&active.original, receipt),
+            Self::Question {
+                ingress,
+                agent,
+                recipient,
+            } => {
+                use zeroclaw_api::ingress::{SourceClass, Transport, TurnOrigin};
+                ingress.source_class == SourceClass::External
+                    && ingress.origin == TurnOrigin::Channel
+                    && ingress.thread_ts.is_none()
+                    && ingress.message_id.as_deref() == Some(active.original.id.as_str())
+                    && ingress.sender.as_deref() == Some(active.original.sender.as_str())
+                    && active.original.sender == enrollment.owner_id.to_string()
+                    && active.original.reply_target == *recipient
+                    && *recipient == enrollment.owner_chat_id.to_string()
+                    && active.original.channel == KIND
+                    && active.original.channel_alias.as_deref() == Some(alias)
+                    && matches!(&ingress.transport, Transport::Channel { kind, alias: ingress_alias } if kind == KIND && ingress_alias == alias)
+                    && route.0 == *agent
+            }
+        }
+    }
+}
+
+struct ActiveControlPrompt {
     nonce: String,
-    pending: crate::util::PendingApproval,
+    pending: PendingControl,
     route: (String, String),
     deadline: Instant,
     cancel: CancellationToken,
@@ -1408,20 +1558,20 @@ struct ActiveApproval {
     delivered: bool,
 }
 
-impl ActiveApproval {
+impl ActiveControlPrompt {
     fn current(&self, nonce: &str, route: Option<&(String, String)>) -> bool {
         self.nonce == nonce
             && route == Some(&self.route)
             && Instant::now() < self.deadline
             && !self.cancel.is_cancelled()
-            && !self.pending.sender.is_closed()
+            && !self.pending.is_closed()
     }
 }
 
 struct Active {
     trusted_peer: Option<TrustedPeerProof>,
     trusted_lifetime: Option<CancellationToken>,
-    approval: Option<ActiveApproval>,
+    control_prompt: Option<ActiveControlPrompt>,
     draft: Option<ActiveDraft>,
     media: Option<ActiveMedia>,
     captured: Authority,
@@ -1437,8 +1587,9 @@ struct Active {
     voice_preparation: Option<DropGuard>,
 }
 impl Active {
-    fn approval_eligible(&self) -> bool {
-        self.bound
+    fn control_eligible(&self) -> bool {
+        self.trusted_peer.is_none()
+            && self.bound
             && self.media.is_none()
             && (self.reply_unspent()
                 || self.draft.as_ref().is_some_and(|draft| {
@@ -1901,11 +2052,11 @@ impl State {
         });
         for active in self.active.values_mut() {
             if active
-                .approval
+                .control_prompt
                 .as_ref()
-                .is_some_and(|approval| !approval.current(&approval.nonce, self.route.as_ref()))
+                .is_some_and(|prompt| !prompt.current(&prompt.nonce, self.route.as_ref()))
             {
-                active.approval = None;
+                active.control_prompt = None;
             }
         }
     }
@@ -4258,7 +4409,7 @@ impl TelegramAccountChannel {
                 ensure!(received <= now && now < deadline, "account message expired");
                 // Reserved text replies never enter the ordinary sender lane,
                 // even if unknown, malformed, early, or already retired.
-                if media.is_none() && approval_control_text(&update.body) {
+                if media.is_none() && control_text(&update.body) {
                     match s
                         .gate
                         .admit_text(captured, &meta, now_secs, update.body.clone())
@@ -4273,26 +4424,23 @@ impl TelegramAccountChannel {
                     let Some((nonce, action)) = update.body.split_once(' ') else {
                         return Ok(None);
                     };
-                    let response = match action {
-                        "yes" => ChannelApprovalResponse::Approve,
-                        "no" => ChannelApprovalResponse::Deny,
-                        _ => return Ok(None),
-                    };
                     let destination = update.chat_id.to_string();
                     let route = s.route.as_ref();
-                    let selected = s.active.values_mut().find(|a| {
-                        a.approval_eligible()
-                            && a.captured == captured
-                            && a.approval.as_ref().is_some_and(|approval| {
-                                approval.current(nonce, route)
-                                    && approval.delivered
-                                    && approval.pending.accepts(&destination, &response)
-                            })
+                    let selected = s.active.values_mut().find_map(|active| {
+                        if !active.control_eligible() || active.captured != captured {
+                            return None;
+                        }
+                        let prompt = active.control_prompt.as_ref()?;
+                        if !prompt.current(nonce, route) || !prompt.delivered {
+                            return None;
+                        }
+                        let response = prompt.pending.response(&destination, action)?;
+                        Some((active, response))
                     });
-                    if let Some(active) = selected
-                        && let Some(approval) = active.approval.take()
+                    if let Some((active, response)) = selected
+                        && let Some(prompt) = active.control_prompt.take()
                     {
-                        let _ = approval.pending.resolve(response);
+                        prompt.pending.resolve(response);
                     }
                     return Ok(None);
                 }
@@ -4384,8 +4532,8 @@ impl TelegramAccountChannel {
                     .map_err(|_| anyhow::Error::msg("account live bind denied"))?;
                 // A reserved account text decision is not live-provider input.
                 // The exact durable receipt has already been consumed; voice
-                // never resolves or grants a tool approval.
-                if approval_control_text(&body) {
+                // never resolves a tool approval or text question.
+                if control_text(&body) {
                     return Ok(LiveUserTextClaim::Denied);
                 }
                 Ok(LiveUserTextClaim::Claimed(ClaimedLiveUserText {
@@ -4601,11 +4749,11 @@ impl TelegramAccountChannel {
                                 .as_ref()
                                 .is_none_or(|peer| peer.current() && offer.media.is_none())
                     }),
-                    OutboundPurpose::ApprovalPrompt { id, nonce } => {
+                    OutboundPurpose::ControlPrompt { id, nonce } => {
                         s.active.get(id).is_some_and(|a| {
-                            a.approval_eligible()
+                            a.control_eligible()
                                 && a.captured == offer.captured
-                                && a.approval.as_ref().is_some_and(|approval| {
+                                && a.control_prompt.as_ref().is_some_and(|approval| {
                                     approval.current(nonce, s.route.as_ref())
                                         && !approval.delivered
                                         && Arc::ptr_eq(&approval.handoff, &offer.handoff)
@@ -4692,7 +4840,7 @@ impl TelegramAccountChannel {
                         };
                         (offer.deadline.min(active.deadline), chat_id, peer)
                     }
-                    OutboundPurpose::ApprovalPrompt { .. } => offer.deadline,
+                    OutboundPurpose::ControlPrompt { .. } => offer.deadline,
                     #[cfg(feature = "channel-speech-to-speech")]
                     OutboundPurpose::LiveNotice(_) | OutboundPurpose::AutoSummary(_) => (
                         offer.deadline,
@@ -4787,18 +4935,18 @@ impl TelegramAccountChannel {
                         );
                         active.handed_off = true;
                     }
-                    OutboundPurpose::ApprovalPrompt { id, nonce } => {
+                    OutboundPurpose::ControlPrompt { id, nonce } => {
                         ensure!(
                             s.active.get(&id).is_some_and(|active| {
-                                active.approval_eligible()
+                                active.control_eligible()
                                     && active.captured == captured
-                                    && active.approval.as_ref().is_some_and(|approval| {
+                                    && active.control_prompt.as_ref().is_some_and(|approval| {
                                         approval.current(&nonce, s.route.as_ref())
                                             && !approval.delivered
                                             && Arc::ptr_eq(&approval.handoff, &handoff)
                                     })
                             }) && handoff.authorize(),
-                            "account approval handoff denied"
+                            "account control handoff denied"
                         );
                     }
                     OutboundPurpose::AgentDraft {
@@ -4909,11 +5057,11 @@ impl TelegramAccountChannel {
                                     .as_ref()
                                     .is_none_or(TrustedPeerProof::current)
                         }),
-                        OutboundPurpose::ApprovalPrompt { id, nonce } => {
+                        OutboundPurpose::ControlPrompt { id, nonce } => {
                             s.active.get(id).is_some_and(|a| {
-                                a.approval_eligible()
+                                a.control_eligible()
                                     && a.captured == claim.captured
-                                    && a.approval.as_ref().is_some_and(|approval| {
+                                    && a.control_prompt.as_ref().is_some_and(|approval| {
                                         approval.current(nonce, s.route.as_ref())
                                             && !approval.delivered
                                             && Arc::ptr_eq(&approval.handoff, &claim.handoff)
@@ -5001,30 +5149,30 @@ impl TelegramAccountChannel {
                         _ => draft.closed = true,
                     }
                 }
-                if allowed && let OutboundPurpose::ApprovalPrompt { id, .. } = &claim.purpose {
+                if allowed && let OutboundPurpose::ControlPrompt { id, .. } = &claim.purpose {
                     let active = s
                         .active
                         .get_mut(id)
-                        .ok_or_else(|| anyhow::Error::msg("account approval receipt absent"))?;
+                        .ok_or_else(|| anyhow::Error::msg("account control receipt absent"))?;
                     if verdict == SubmissionOutcome::Delivered {
                         let approval = active
-                            .approval
+                            .control_prompt
                             .as_mut()
-                            .ok_or_else(|| anyhow::Error::msg("account approval absent"))?;
+                            .ok_or_else(|| anyhow::Error::msg("account control prompt absent"))?;
                         approval.delivered = true;
                     } else {
-                        active.approval = None;
+                        active.control_prompt = None;
                     }
                 }
                 if claim.completion.send(verdict).is_err() {
-                    if let OutboundPurpose::ApprovalPrompt { id, nonce } = &claim.purpose
+                    if let OutboundPurpose::ControlPrompt { id, nonce } = &claim.purpose
                         && let Some(active) = s.active.get_mut(id)
-                        && active.approval.as_ref().is_some_and(|approval| {
+                        && active.control_prompt.as_ref().is_some_and(|approval| {
                             approval.nonce == *nonce
                                 && Arc::ptr_eq(&approval.handoff, &claim.handoff)
                         })
                     {
-                        active.approval = None;
+                        active.control_prompt = None;
                     }
                     if rejected_create
                         && let OutboundPurpose::AgentDraft { id, .. } = &claim.purpose
@@ -5492,6 +5640,110 @@ impl TelegramAccountChannel {
         self.wait_outbound(receipt, cancel, handoff, timeout).await
     }
 
+    async fn enqueue_control_prompt(
+        &self,
+        origin: ControlOrigin,
+        nonce: String,
+        text: String,
+        pending: PendingControl,
+        caller_deadline: Option<Instant>,
+        cancel: CancellationToken,
+    ) -> Result<Instant> {
+        let (completion, delivered) = oneshot::channel();
+        let handoff = Arc::new(OutboundHandoff::default());
+        let offer_handoff = handoff.clone();
+        let offer_cancel = cancel.clone();
+        let outbound = self.outgoing_tx.clone();
+        let enqueued = self
+            .worker
+            .call_before_native_handoff(move |s| {
+                let now = Instant::now();
+                s.expire(now);
+                ensure!(
+                    !s.active.values().any(|active| active
+                        .control_prompt
+                        .as_ref()
+                        .is_some_and(|prompt| prompt.nonce == nonce)),
+                    "account control nonce collision"
+                );
+                let route = s
+                    .route
+                    .clone()
+                    .ok_or_else(|| anyhow::Error::msg("account route absent"))?;
+                let id = origin
+                    .receipt_id()
+                    .ok_or_else(|| anyhow::Error::msg("account control receipt absent"))?
+                    .to_owned();
+                let active = s
+                    .active
+                    .get_mut(&id)
+                    .ok_or_else(|| anyhow::Error::msg("account control receipt absent"))?;
+                ensure!(
+                    active.control_eligible()
+                        && origin.matches(active, &route, &s.enrollment, &s.alias)
+                        && s.gate.check_chat(active.captured).is_ok()
+                        && s.selective_grant
+                            .as_ref()
+                            .is_some_and(|grant| grant.authority == active.captured
+                                && !grant.stop.is_cancelled())
+                        && active.control_prompt.is_none()
+                        && !offer_cancel.is_cancelled()
+                        && !pending.is_closed(),
+                    "account control authority denied"
+                );
+                let deadline =
+                    caller_deadline.map_or(active.deadline, |caller| active.deadline.min(caller));
+                ensure!(now < deadline, "account control deadline expired");
+                let purpose = OutboundPurpose::ControlPrompt {
+                    id,
+                    nonce: nonce.clone(),
+                };
+                let prompt = ActiveControlPrompt {
+                    nonce,
+                    route,
+                    pending,
+                    deadline,
+                    cancel: offer_cancel.clone(),
+                    handoff: offer_handoff.clone(),
+                    delivered: false,
+                };
+                outbound
+                    .try_send(OutboundText {
+                        handoff: offer_handoff,
+                        purpose,
+                        captured: active.captured,
+                        text,
+                        media: None,
+                        permission: None,
+                        voice_config: None,
+                        cancel: Some(offer_cancel),
+                        deadline: deadline.min(now + COMMAND_TIMEOUT),
+                        completion,
+                    })
+                    .map_err(|_| anyhow::Error::msg("account control outbound queue full"))?;
+                active.control_prompt = Some(prompt);
+                Ok(deadline)
+            })
+            .await;
+        let deadline = match enqueued {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                if !handoff.retire_unoffered(true) {
+                    self.worker.stop.cancel();
+                }
+                return Err(error);
+            }
+        };
+        self.wait_outbound(
+            delivered,
+            Some(cancel),
+            handoff,
+            COMMAND_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await?;
+        Ok(deadline)
+    }
+
     async fn wait_outbound(
         &self,
         receipt: oneshot::Receiver<SubmissionOutcome>,
@@ -5717,6 +5969,115 @@ impl Channel for TelegramAccountChannel {
             *slot = Some(token);
         }
     }
+    fn supports_free_form_ask(&self) -> bool {
+        false
+    }
+
+    async fn request_choice(&self, _: &str, _: &[String], _: Duration) -> Result<Option<String>> {
+        anyhow::bail!("Telegram Account requires a bound owner text question")
+    }
+
+    async fn request_bound_text_answer(
+        &self,
+        question: &str,
+        choices: &[String],
+        timeout: Duration,
+    ) -> Result<AskOutcome> {
+        use zeroclaw_api::tool::{TelegramPollOrigin, ToolExecutionContext};
+        let ingress = zeroclaw_api::current_turn_ingress()
+            .ok_or_else(|| anyhow::Error::msg("account question requires current ingress"))?;
+        let execution = ToolExecutionContext::current().ok_or_else(|| {
+            anyhow::Error::msg("account question requires tool execution context")
+        })?;
+        let agent = execution
+            .agent_alias()
+            .ok_or_else(|| anyhow::Error::msg("account question requires effective agent"))?;
+        let cancel = execution
+            .cancellation_token()
+            .cloned()
+            .ok_or_else(|| anyhow::Error::msg("account question requires turn cancellation"))?;
+        let Some(TelegramPollOrigin::Exact {
+            kind,
+            channel,
+            recipient,
+        }) = execution.telegram_poll_origin()
+        else {
+            anyhow::bail!("account question route unavailable");
+        };
+        ensure!(
+            kind == KIND
+                && channel == &format!("{KIND}.{}", self.alias)
+                && recipient == &self.owner_chat_id.to_string(),
+            "account question route denied"
+        );
+        // Clamp before adding to Instant; the actor additionally clamps to
+        // the remaining lifetime of the original active receipt.
+        let caller_deadline = Instant::now() + timeout.min(TTL);
+        let nonce = format!("{QUESTION_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let mut text = format!("Question [{nonce}]\n{question}");
+        ensure!(
+            !question.trim().is_empty() && control_preview_valid(question),
+            "account question preview denied"
+        );
+        for (index, choice) in choices.iter().enumerate() {
+            ensure!(
+                !choice.trim().is_empty() && control_preview_valid(choice),
+                "account question choice denied"
+            );
+            use std::fmt::Write as _;
+            write!(text, "\n{}. {choice}", index + 1)?;
+            ensure!(
+                control_preview_valid(&text),
+                "account question preview too long"
+            );
+        }
+        if !choices.is_empty() {
+            text.push_str(&format!("\nReply: {nonce} choose N"));
+        }
+        text.push_str(&format!(
+            "\nFree text: {nonce} answer <text>\nDismiss: {nonce} dismiss"
+        ));
+        ensure!(
+            control_preview_valid(&text),
+            "account question preview denied"
+        );
+        let (sender, result) = oneshot::channel();
+        let origin = ControlOrigin::Question {
+            ingress,
+            agent: agent.to_owned(),
+            recipient: recipient.clone(),
+        };
+        let pending = PendingControl::Question(PendingQuestion {
+            choices: choices.to_vec(),
+            sender,
+        });
+        let deadline = self
+            .enqueue_control_prompt(
+                origin,
+                nonce,
+                text,
+                pending,
+                Some(caller_deadline),
+                cancel.clone(),
+            )
+            .await?;
+        tokio::select! { biased;
+            _ = cancel.cancelled() => anyhow::bail!("account question cancelled"),
+            _ = self.worker.stop.cancelled() => anyhow::bail!("account question transport closed"),
+            response = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
+                let response = result.await;
+                if Instant::now() >= deadline {
+                    // The actor may retire the slot before the waiting task
+                    // observes its deadline. Do not misreport that as a
+                    // transport error or return a late buffered answer.
+                    std::future::pending().await
+                } else {
+                    response
+                }
+            }) => Ok(response??),
+        }
+    }
+
     async fn request_bound_text_approval(
         &self,
         receipt: &ChannelMessage,
@@ -5751,31 +6112,16 @@ impl Channel for TelegramAccountChannel {
             request.position_counter(),
             false,
         );
-        // TDLib accepts one plain message, maximum 4096 UTF-16 code units;
-        // never split or trim an approval preview, strict or otherwise.
+        // Never split or trim approval previews.
         if text.encode_utf16().count() > 4096
             || text.len() > MAX_ACCOUNT_TEXT_BYTES
-            || request
-                .tool_name
-                .chars()
-                .chain(request.arguments_summary.chars())
-                .any(|c| {
-                    (c.is_control() && c != '\n')
-                        || matches!(
-                            c,
-                            '\u{061c}'
-                                | '\u{200e}'..='\u{200f}'
-                                | '\u{202a}'..='\u{202e}'
-                                | '\u{2066}'..='\u{2069}'
-                        )
-                })
+            || !control_preview_chars_valid(&request.tool_name)
+            || !control_preview_chars_valid(&request.arguments_summary)
         {
             return Ok(fail(ApprovalSource::Unavailable));
         }
-        let receipt = receipt.clone();
-        let route = (agent.to_owned(), history.to_owned());
         let (decision, result) = oneshot::channel();
-        let pending = crate::util::PendingApproval {
+        let pending = PendingControl::Approval(crate::util::PendingApproval {
             destination: recipient.to_owned(),
             tool_name: request.tool_name.clone(),
             offered_actions: Some(vec![
@@ -5784,88 +6130,18 @@ impl Channel for TelegramAccountChannel {
             ]),
             strict_session_prompt_approval: request.strict_session_prompt_approval,
             sender: decision,
+        });
+        let origin = ControlOrigin::Approval {
+            receipt: Box::new(receipt.clone()),
+            route: (agent.to_owned(), history.to_owned()),
         };
-        let (completion, delivered) = oneshot::channel();
-        let handoff = Arc::new(OutboundHandoff::default());
-        let offer_handoff = handoff.clone();
-        let offer_cancel = cancel.clone();
-        let outbound = self.outgoing_tx.clone();
-        let enqueued = self
-            .worker
-            .call_before_native_handoff(move |s| {
-                s.expire(Instant::now());
-                ensure!(
-                    !s.active.values().any(|active| active
-                        .approval
-                        .as_ref()
-                        .is_some_and(|approval| approval.nonce == nonce)),
-                    "account approval nonce collision"
-                );
-                let active = s
-                    .active
-                    .get_mut(&receipt.id)
-                    .ok_or_else(|| anyhow::Error::msg("account approval receipt absent"))?;
-                ensure!(
-                    active.approval_eligible()
-                        && projection_matches(&active.original, &receipt)
-                        && s.route.as_ref() == Some(&route)
-                        && s.gate.check_chat(active.captured).is_ok()
-                        && active.approval.is_none()
-                        && !offer_cancel.is_cancelled(),
-                    "account approval authority denied"
-                );
-                let deadline = active.deadline;
-                let purpose = OutboundPurpose::ApprovalPrompt {
-                    id: receipt.id,
-                    nonce: nonce.clone(),
-                };
-                let approval = ActiveApproval {
-                    nonce,
-                    route,
-                    pending,
-                    deadline,
-                    cancel: offer_cancel.clone(),
-                    handoff: offer_handoff.clone(),
-                    delivered: false,
-                };
-                outbound
-                    .try_send(OutboundText {
-                        handoff: offer_handoff,
-                        purpose,
-                        captured: active.captured,
-                        text,
-                        media: None,
-                        permission: None,
-                        cancel: Some(offer_cancel),
-                        deadline: deadline.min(Instant::now() + COMMAND_TIMEOUT),
-                        completion,
-                    })
-                    .map_err(|_| anyhow::Error::msg("account approval outbound queue full"))?;
-                active.approval = Some(approval);
-                Ok(deadline)
-            })
-            .await;
-        let deadline = match enqueued {
-            Ok(deadline) => deadline,
-            Err(_) => {
-                if !handoff.retire_unoffered(true) {
-                    self.worker.stop.cancel();
-                }
-                return Ok(fail(ApprovalSource::Unreachable));
-            }
-        };
-        if self
-            .wait_outbound(
-                delivered,
-                Some(cancel.clone()),
-                handoff,
-                COMMAND_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())),
-            )
+        let deadline = match self
+            .enqueue_control_prompt(origin, nonce, text, pending, None, cancel.clone())
             .await
-            .is_err()
         {
-            return Ok(fail(ApprovalSource::Unreachable));
-        }
+            Ok(deadline) => deadline,
+            Err(_) => return Ok(fail(ApprovalSource::Unreachable)),
+        };
         let response = tokio::select! { biased;
             _ = cancel.cancelled() => fail(ApprovalSource::Unreachable),
             _ = self.worker.stop.cancelled() => fail(ApprovalSource::Unreachable),
@@ -5972,7 +6248,7 @@ impl Channel for TelegramAccountChannel {
                     Active {
                         trusted_peer: p.trusted_peer,
                         trusted_lifetime,
-                        approval: None,
+                        control_prompt: None,
                         draft: None,
                         media: p.media.map(|descriptor| ActiveMedia {
                             message_id: p.meta.message_id,
@@ -8278,7 +8554,7 @@ mod tests {
 
     #[cfg(feature = "channel-speech-to-speech")]
     #[tokio::test]
-    async fn account_live_text_never_routes_reserved_approval_controls_to_provider() {
+    async fn account_live_text_never_routes_reserved_controls_to_provider() {
         let dir = private_test_dir();
         let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
         let (lease, permit, _) = accepted_live_receive_permit(&channel, epoch).await;
@@ -8292,18 +8568,21 @@ mod tests {
         .unwrap();
         let date = unix_now().unwrap();
         let worker = channel.clone();
-        let (reserved, ordinary) = std::thread::spawn(move || {
+        let (approval, question, ordinary) = std::thread::spawn(move || {
             let window = permit.begin_receive(epoch).unwrap();
-            let reserved = worker.capture_selective_receive(window, 19, date).unwrap();
+            let approval = worker.capture_selective_receive(window, 19, date).unwrap();
             let window = permit.begin_receive(epoch).unwrap();
-            let ordinary = worker.capture_selective_receive(window, 20, date).unwrap();
-            (reserved, ordinary)
+            let question = worker.capture_selective_receive(window, 20, date).unwrap();
+            let window = permit.begin_receive(epoch).unwrap();
+            let ordinary = worker.capture_selective_receive(window, 21, date).unwrap();
+            (approval, question, ordinary)
         })
         .join()
         .unwrap();
         for (receipt, key, body, expected) in [
-            (reserved, 19, "zc-approval-retired yes", false),
-            (ordinary, 20, "ordinary owner text", true),
+            (approval, 19, "zc-approval-retired yes", false),
+            (question, 20, "ZC-QUESTION-retired answer text", false),
+            (ordinary, 21, "ordinary owner text", true),
         ] {
             let update = TextUpdate {
                 chat_id: 42,
@@ -8450,7 +8729,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let OutboundPurpose::ApprovalPrompt { id, nonce } = &next_offer.purpose else {
+        let OutboundPurpose::ControlPrompt { id, nonce } = &next_offer.purpose else {
             panic!("expected queued approval");
         };
         let (id, nonce, handoff) = (id.clone(), nonce.clone(), next_offer.handoff.clone());
@@ -8467,7 +8746,7 @@ mod tests {
             .call(move |s| {
                 Ok(s.active
                     .get(&id)
-                    .and_then(|active| active.approval.as_ref())
+                    .and_then(|active| active.control_prompt.as_ref())
                     .is_some_and(|approval| {
                         approval.nonce == nonce && Arc::ptr_eq(&approval.handoff, &handoff)
                     }))

@@ -16,7 +16,7 @@ struct AccountFixture {
     delivered_documents: Arc<StdMutex<Vec<zeroclaw_api::media::MediaAttachment>>>,
     draft_actions: Arc<StdMutex<Vec<AccountDraftAction>>>,
     preview_delivered: Arc<tokio::sync::Notify>,
-    approval_delivered: Arc<tokio::sync::Notify>,
+    control_delivered: Arc<tokio::sync::Notify>,
     reject_next_draft_create: Arc<std::sync::atomic::AtomicBool>,
     epoch: NativeIdentityEpoch,
     registration: NativeAccountRegistration,
@@ -107,8 +107,8 @@ impl AccountFixture {
         let actions = draft_actions.clone();
         let preview_delivered = Arc::new(tokio::sync::Notify::new());
         let preview = preview_delivered.clone();
-        let approval_delivered = Arc::new(tokio::sync::Notify::new());
-        let approval = approval_delivered.clone();
+        let control_delivered = Arc::new(tokio::sync::Notify::new());
+        let approval = control_delivered.clone();
         let reject_next_draft_create = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reject_create = reject_next_draft_create.clone();
         ::zeroclaw_spawn::spawn!(async move {
@@ -156,7 +156,7 @@ impl AccountFixture {
                             documents.lock().unwrap().push(document);
                         }
                         let action = command.draft_action();
-                        let approval_prompt = command.is_approval_prompt();
+                        let control_prompt = command.is_control_prompt();
                         if let Some(action) = action {
                             actions.lock().unwrap().push(action);
                         }
@@ -169,7 +169,7 @@ impl AccountFixture {
                             )
                             .await
                             .unwrap();
-                        if approval_prompt {
+                        if control_prompt {
                             approval.notify_one();
                         }
                         if matches!(
@@ -194,7 +194,7 @@ impl AccountFixture {
             delivered_documents,
             draft_actions,
             preview_delivered,
-            approval_delivered,
+            control_delivered,
             reject_next_draft_create,
             epoch,
             registration,
@@ -788,7 +788,7 @@ async fn telegram_account_bound_tool_approval_reaches_model_tool_once_in_final_a
             continue;
         }
         let respond = async {
-            f.approval_delivered.notified().await;
+            f.control_delivered.notified().await;
             let prompt = f
                 .sends
                 .lock()
@@ -877,6 +877,351 @@ async fn telegram_account_bound_tool_approval_reaches_model_tool_once_in_final_a
             assert_eq!(sends.len(), 2);
             assert!(actions.is_empty());
         }
+    }
+}
+
+struct AccountQuestionModel {
+    calls: AtomicUsize,
+    args: serde_json::Value,
+    outcome: String,
+}
+impl zeroclaw_api::attribution::Attributable for AccountQuestionModel {
+    fn role(&self) -> zeroclaw_api::attribution::Role {
+        DummyModelProvider.role()
+    }
+    fn alias(&self) -> &str {
+        "account-question-fixture"
+    }
+}
+#[async_trait::async_trait]
+impl ModelProvider for AccountQuestionModel {
+    async fn chat_with_system(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+        _: Option<f64>,
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("question fixture needs native tool calling")
+    }
+    fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
+        zeroclaw_api::model_provider::ProviderCapabilities {
+            native_tool_calling: true,
+            ..Default::default()
+        }
+    }
+    async fn chat(
+        &self,
+        request: zeroclaw_providers::ChatRequest<'_>,
+        _: &str,
+        _: Option<f64>,
+    ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+        let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+        if !first {
+            assert!(
+                request.messages.iter().any(|message| {
+                    (message.role == "tool" || message.content.starts_with("[Tool results]"))
+                        && if self.outcome == "2" {
+                            serde_json::from_str::<serde_json::Value>(&message.content)
+                                .ok()
+                                .and_then(|value| {
+                                    value
+                                        .get("content")
+                                        .and_then(|content| content.as_str())
+                                        .map(str::to_owned)
+                                })
+                                .is_some_and(|content| content == "2")
+                        } else {
+                            message.content.contains(&self.outcome)
+                        }
+                }),
+                "missing question tool outcome in provider request: {:?}",
+                request.messages
+            );
+        }
+        Ok(zeroclaw_providers::ChatResponse {
+            text: (!first).then(|| "finished question turn".into()),
+            tool_calls: if first {
+                vec![zeroclaw_providers::ToolCall {
+                    id: "account-question-1".into(),
+                    name: "ask_user".into(),
+                    arguments: self.args.to_string(),
+                    extra_content: None,
+                }]
+            } else {
+                vec![]
+            },
+            usage: None,
+            reasoning_content: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn telegram_account_bound_ask_user_reaches_model_with_choice_free_text_and_dismissal() {
+    use zeroclaw_tools::ask_user::AskUserTool;
+    for (action, outcome, choices) in [
+        (
+            "choose 2",
+            "second option",
+            vec!["first option", "second option"],
+        ),
+        ("answer 2", "2", vec![]),
+        ("dismiss", "DISMISSED", vec!["first option"]),
+    ] {
+        let dir = crate::telegram_account::private_test_dir();
+        let f = Arc::new(
+            AccountFixture::open_with_photos(&dir.path().join("receipts.sqlite"), true).await,
+        );
+        let map = Arc::new(parking_lot::RwLock::new(HashMap::from([(
+            f.registration.key(),
+            f.channel.clone() as Arc<dyn Channel>,
+        )])));
+        let tool = AskUserTool::new(
+            Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+            map,
+        );
+        let model = Arc::new(AccountQuestionModel {
+            calls: AtomicUsize::new(0),
+            args: serde_json::json!({"question":"Which option?", "choices":choices, "timeout_secs":10}),
+            outcome: outcome.to_owned(),
+        });
+        let mut agent_cfg = zeroclaw_config::schema::AliasedAgentConfig::default();
+        agent_cfg.precheck.enabled = false;
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.agents.insert("test-agent".into(), agent_cfg.clone());
+        let ctx = bind_context(
+            &f,
+            test_runtime_ctx_with_observer_and_tools(
+                f.channel.clone(),
+                model.clone(),
+                config,
+                agent_cfg,
+                "test-provider",
+                None,
+                Arc::new(NoopObserver),
+                vec![Box::new(tool)],
+            ),
+        )
+        .await;
+        let msg = f.candidate(7, "ask me a question").await.unwrap();
+        let respond = async {
+            f.control_delivered.notified().await;
+            let prompt = f
+                .sends
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|text| text.contains("zc-question-"))
+                .unwrap()
+                .clone();
+            let nonce = prompt.split('[').nth(1).unwrap().split(']').next().unwrap();
+            assert!(nonce.starts_with("zc-question-"));
+            assert!(prompt.contains(&format!(
+                "{nonce} {action_prefix}",
+                action_prefix = action.split(' ').next().unwrap()
+            )));
+            assert!(
+                f.submit_owner_text(8, 99, &format!("{nonce} {action}"))
+                    .await
+                    .is_err()
+            );
+            f.submit_owner_text(9, 42, "ZC-QUESTION-stale dismiss")
+                .await
+                .unwrap();
+            f.submit_owner_text(10, 42, &format!("{nonce} choose 99"))
+                .await
+                .unwrap();
+            f.submit_owner_text(11, 42, &format!("{nonce} answer "))
+                .await
+                .unwrap();
+            let caption = format!("{nonce} {action}");
+            let bytes = crate::util::jpeg_test_header(0xc0, 16, 16, false);
+            let descriptor =
+                DeferredMediaDescriptor::photo(17, bytes.len() as i64, bytes.len() as i64, 16, 16)
+                    .unwrap();
+            assert_eq!(
+                f.photo_candidate(14, &caption, descriptor)
+                    .await
+                    .unwrap()
+                    .content,
+                caption
+            );
+            assert_eq!(
+                f.candidate(15, "ordinary question followup")
+                    .await
+                    .unwrap()
+                    .content,
+                "ordinary question followup"
+            );
+            assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+            f.submit_owner_text(12, 42, &format!("{nonce} {action}"))
+                .await
+                .unwrap();
+            f.submit_owner_text(12, 42, &format!("{nonce} {action}"))
+                .await
+                .unwrap();
+            f.submit_owner_text(13, 42, &format!("{nonce} {action}"))
+                .await
+                .unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(dispatch(ctx, vec![msg]), respond);
+        })
+        .await
+        .unwrap();
+        assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+        assert!(
+            f.sends
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .contains("finished question turn")
+        );
+        assert!(f.incoming.lock().await.try_recv().is_err());
+        f.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn telegram_account_questions_fail_closed_without_exact_current_owner_turn() {
+    use zeroclaw_api::ingress::{IngressContext, Transport};
+    use zeroclaw_api::tool::{TelegramPollOrigin, ToolExecutionContext};
+    use zeroclaw_tools::ask_user::AskUserTool;
+    let dir = crate::telegram_account::private_test_dir();
+    let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+    let ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
+    let tool = AskUserTool::new(
+        Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+        Arc::new(parking_lot::RwLock::new((*ctx.channels_by_name).clone())),
+    );
+    let msg = f.candidate(7, "ask me").await.unwrap();
+    assert!(f.admit_inbound(&msg).await.unwrap());
+    let history = runtime_conversation_history_key(&ctx, &f.registration.projection);
+    f.inbound_runtime_bound(&msg, ctx.agent_alias.as_str(), &history)
+        .await
+        .unwrap();
+    let ingress = channel_ingress_context(&msg);
+    let cancel = CancellationToken::new();
+    let context_for = |agent: &str| {
+        ToolExecutionContext::new(Some(cancel.clone()))
+            .with_agent_alias(Some(agent))
+            .with_telegram_poll_origin(Some(TelegramPollOrigin::exact(KIND, ALIAS, "42")))
+    };
+    let ask = || serde_json::json!({"channel":f.registration.key(), "question":"Pick", "choices":["one"], "timeout_secs":1});
+    assert!(!tool.execute(ask()).await.unwrap().success);
+    let mut guest = ingress.clone();
+    guest.sender = Some("99".into());
+    let mut foreign = ingress.clone();
+    foreign.transport = Transport::Channel {
+        kind: "telegram".into(),
+        alias: ALIAS.into(),
+    };
+    let mut unrelated_receipt = ingress.clone();
+    unrelated_receipt.message_id = Some("foreign-voice-or-unbound-receipt".into());
+    for (envelope, agent, args) in [
+        (guest, "test-agent", ask()),
+        (foreign, "test-agent", ask()),
+        (unrelated_receipt, "test-agent", ask()),
+        (IngressContext::derived_from(&ingress), "test-agent", ask()),
+        (ingress.clone(), "other-agent", ask()),
+        (
+            ingress.clone(),
+            "test-agent",
+            serde_json::json!({"channel":"telegram", "question":"Pick", "timeout_secs":1}),
+        ),
+    ] {
+        let result = zeroclaw_api::TOOL_LOOP_INGRESS
+            .scope(Some(envelope), context_for(agent).run(tool.execute(args)))
+            .await
+            .unwrap();
+        assert!(!result.success);
+    }
+    assert_eq!(f.sent_count(), 0);
+    assert!(!f.supports_request_answer());
+    assert!(!f.supports_free_form_ask());
+    assert!(
+        f.request_choice("Pick", &["one".into()], Duration::from_secs(1))
+            .await
+            .is_err()
+    );
+    assert!(
+        f.request_answer("Pick", &[], Duration::from_secs(1))
+            .await
+            .is_err()
+    );
+    f.inbound_returned(&msg).await.unwrap();
+    f.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn telegram_account_bound_question_has_one_slot_and_retires_on_expiry_cancel_or_revoke() {
+    use zeroclaw_api::tool::{TelegramPollOrigin, ToolExecutionContext};
+    use zeroclaw_tools::ask_user::AskUserTool;
+    for end in ["expiry", "cancel", "revoke"] {
+        let dir = crate::telegram_account::private_test_dir();
+        let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
+        let ctx = context(f.clone(), Arc::new(RecordingObserver::default()), None).await;
+        let tool = AskUserTool::new(
+            Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+            Arc::new(parking_lot::RwLock::new((*ctx.channels_by_name).clone())),
+        );
+        let msg = f.candidate(7, "ask me").await.unwrap();
+        assert!(f.admit_inbound(&msg).await.unwrap());
+        let history = runtime_conversation_history_key(&ctx, &f.registration.projection);
+        f.inbound_runtime_bound(&msg, ctx.agent_alias.as_str(), &history)
+            .await
+            .unwrap();
+        let ingress = channel_ingress_context(&msg);
+        let cancel = CancellationToken::new();
+        let execution = ToolExecutionContext::new(Some(cancel.clone()))
+            .with_agent_alias(Some("test-agent"))
+            .with_telegram_poll_origin(Some(TelegramPollOrigin::exact(KIND, ALIAS, "42")));
+        let ask = || serde_json::json!({"question":"Pick", "timeout_secs":if end=="expiry" {3} else {10}});
+        let question = zeroclaw_api::TOOL_LOOP_INGRESS
+            .scope(Some(ingress.clone()), execution.run(tool.execute(ask())));
+        let interrupt = async {
+            f.control_delivered.notified().await;
+            let result = zeroclaw_api::TOOL_LOOP_INGRESS
+                .scope(Some(ingress.clone()), execution.run(tool.execute(ask())))
+                .await
+                .unwrap();
+            assert!(!result.success);
+            assert_eq!(f.sent_count(), 1);
+            match end {
+                "cancel" => cancel.cancel(),
+                "revoke" => f.revoke().await,
+                _ => {}
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(question, interrupt)
+        })
+        .await
+        .unwrap();
+        if end == "cancel" {
+            assert!(result.is_err());
+        } else {
+            let result = result.unwrap();
+            assert!(!result.success);
+            if end == "expiry" {
+                assert_eq!(result.output, "TIMEOUT");
+            }
+        }
+        let prompt = f.sends.lock().unwrap()[0].clone();
+        let nonce = prompt.split('[').nth(1).unwrap().split(']').next().unwrap();
+        let stale = f
+            .submit_owner_text(8, 42, &format!("{nonce} answer stale"))
+            .await;
+        if end == "revoke" {
+            assert!(stale.is_err());
+        } else {
+            stale.unwrap();
+        }
+        assert!(f.incoming.lock().await.try_recv().is_err());
+        assert_eq!(f.sent_count(), 1);
+        f.close().await.unwrap();
     }
 }
 
