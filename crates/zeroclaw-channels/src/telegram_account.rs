@@ -8979,19 +8979,19 @@ mod tests {
         let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
         let (msg, listener) = bound_text(&channel, epoch).await;
         channel
-            .update_native_chat_media_permissions(epoch, None, Some(true), None, None)
+            .update_native_chat_media_permissions(epoch, Some(true), Some(true), None, None)
             .await
             .unwrap();
         let release = park_worker_for_timeout(&channel).await;
         assert_eq!(
             channel.final_reply_content_readiness("42", &msg.id).await,
-            (R::Unsupported, R::Unknown)
+            (R::Unknown, R::Unknown)
         );
         assert!(!channel.native_transport_is_sealed());
         release.send(()).unwrap();
         assert_eq!(
             channel.final_reply_content_readiness("42", &msg.id).await,
-            (R::Unsupported, R::Available)
+            (R::Available, R::Available)
         );
         channel.close().await.unwrap();
         listener.await.unwrap().unwrap();
