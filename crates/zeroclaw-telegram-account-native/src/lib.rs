@@ -34,16 +34,17 @@ pub use enrollment::{DiscoveredEnrollment, discover_local_enrollment};
 pub use native_host::{NativeAccountHost, NativeHostControl};
 pub use native_owner::ShutdownStatus;
 #[cfg(feature = "web-onboarding")]
-pub use native_trust::NativeInstallationTrustRequired;
+pub use native_trust::{
+    ArtifactReadiness, NativeArtifactStatus, NativeInstallationTrustRequired, NativeLibraryStatus,
+};
 #[cfg(feature = "native-calls")]
 pub use tgcalls_engine::tgcalls_voice_factory;
 pub use voice_call::{VoiceEngine, VoiceEngineFactory};
 #[cfg(feature = "web-onboarding")]
 pub use web_onboarding::{
     AccountOwnerRequired, AuthenticateEnrollment, ConfigureCredentials, CredentialStatus,
-    LoginMethod, ManagedAccount, MissingNativeLibrary, NativeLibraryStatus,
-    PendingSetupIncompatible, PreparedVoiceSummary, SetupPreview, SetupStatus,
-    WebAccountController,
+    LoginMethod, ManagedAccount, MissingNativeLibrary, PendingSetupIncompatible,
+    PreparedVoiceSummary, SetupPreview, SetupStatus, WebAccountController,
 };
 #[cfg(feature = "web-onboarding")]
 pub use web_vault::EnrollmentScope;

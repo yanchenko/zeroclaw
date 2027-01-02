@@ -25,9 +25,10 @@ const root = '/api/telegram-account/onboarding';
 const json = (value: unknown) => new Response(JSON.stringify(value), {headers:{'Content-Type':'application/json'}});
 const digest = 'a'.repeat(64);
 const otherDigest = 'b'.repeat(64);
-const ready = { status: 'ready', path: null };
+type ArtifactFixture = { status: string; path: string | null };
+const ready: ArtifactFixture = { status: 'ready', path: null };
 const artifact = (status: string, path: string | null = null) => ({ status, path });
-const report = (tdlib = ready, tgcalls: {status:string;path:string|null} | null = null) => ({tdlib,tgcalls});
+const report = (tdlib: ArtifactFixture = ready, tgcalls: ArtifactFixture | null = null) => ({tdlib,tgcalls});
 const flush = async () => { for(let i=0;i<4;i++) await new Promise<void>(resolve=>setImmediate(resolve)); };
 const text = (tree:ReactTestRenderer) => JSON.stringify(tree.toJSON());
 

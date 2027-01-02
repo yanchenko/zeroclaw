@@ -4,6 +4,61 @@ use anyhow::Result;
 use anyhow::ensure;
 use std::path::Path;
 
+/// Read-only operator diagnostics, not authorization to load native code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactReadiness {
+    Ready,
+    Missing,
+    Unreadable,
+    HashMismatch,
+    Untrusted,
+}
+
+#[derive(serde::Serialize)]
+pub struct NativeArtifactStatus {
+    pub status: ArtifactReadiness,
+    pub path: Option<String>,
+}
+
+impl NativeArtifactStatus {
+    fn new(status: ArtifactReadiness, path: Option<&Path>) -> Self {
+        Self {
+            status,
+            path: path
+                .filter(|_| status != ArtifactReadiness::Ready)
+                .map(|path| path.to_string_lossy().into_owned()),
+        }
+    }
+
+    fn untrusted(path: Option<&Path>) -> Self {
+        Self::new(ArtifactReadiness::Untrusted, path)
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct NativeLibraryStatus {
+    pub tdlib: NativeArtifactStatus,
+    pub tgcalls: Option<NativeArtifactStatus>,
+}
+
+fn presence_status(path: &Path) -> Option<ArtifactReadiness> {
+    match std::fs::metadata(path) {
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Some(ArtifactReadiness::Missing)
+        }
+        Err(_) => Some(ArtifactReadiness::Unreadable),
+    }
+}
+
+fn unverified_artifact(path: &Path) -> NativeArtifactStatus {
+    NativeArtifactStatus::new(
+        presence_status(path).unwrap_or(ArtifactReadiness::Untrusted),
+        Some(path),
+    )
+}
+
 #[derive(Debug)]
 pub struct NativeInstallationTrustRequired;
 impl std::fmt::Display for NativeInstallationTrustRequired {
@@ -35,7 +90,7 @@ mod linux {
     use super::super::authenticated_bootstrap::digest_library;
     use super::*;
     use std::{
-        collections::{HashSet, VecDeque},
+        collections::{HashMap, HashSet, VecDeque},
         ffi::{OsStr, OsString},
         io::Read,
         os::unix::fs::MetadataExt,
@@ -48,7 +103,7 @@ mod linux {
     const MAX_FILES: usize = 128;
     const MAX_OUTPUT: u64 = 2 * 1024 * 1024;
 
-    #[derive(serde::Deserialize)]
+    #[derive(PartialEq, Eq, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     pub(super) struct NativeTrustPin {
         schema_version: u32,
@@ -60,14 +115,14 @@ mod linux {
         dependency_policy: String,
         bundled_dependencies: Vec<DependencyPin>,
     }
-    #[derive(serde::Deserialize)]
+    #[derive(PartialEq, Eq, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct DependencyPin {
         path: PathBuf,
         sha256: String,
     }
 
-    fn hex(digest: &[u8; 32]) -> String {
+    pub(super) fn hex(digest: &[u8; 32]) -> String {
         digest.iter().map(|byte| format!("{byte:02x}")).collect()
     }
     fn valid_digest(digest: &str) -> bool {
@@ -86,10 +141,19 @@ mod linux {
     }
     impl NativeTrustPin {
         pub(super) fn validate(&self, actual_path: &Path, actual_hash: &[u8; 32]) -> Result<()> {
+            self.validate_metadata(actual_path)?;
+            ensure!(
+                self.sha256 == hex(actual_hash),
+                "TDLib installed pin mismatch"
+            );
+            Ok(())
+        }
+
+        fn validate_metadata(&self, actual_path: &Path) -> Result<()> {
             ensure!(
                 self.schema_version == 1
                     && self.library == actual_path
-                    && self.sha256 == hex(actual_hash)
+                    && valid_digest(&self.sha256)
                     && self.tdlib_version == tdlib_native::TD_VERSION
                     && self.tdlib_commit == tdlib_native::TD_COMMIT
                     && self.service_executable.is_absolute()
@@ -111,10 +175,22 @@ mod linux {
             }
             Ok(())
         }
-        fn allow_dependency(&self, path: &Path) -> Result<()> {
+        fn allow_dependency(
+            &self,
+            path: &Path,
+            checked: Option<&HashMap<PathBuf, [u8; 32]>>,
+        ) -> Result<()> {
+            // Only the read-only diagnostic supplies hashes already checked in
+            // this request. Native pre-load trust always rereads each file.
+            let digest = || {
+                checked
+                    .and_then(|map| map.get(path))
+                    .copied()
+                    .map_or_else(|| bounded_digest(path), Ok)
+            };
             if path == self.library {
                 ensure!(
-                    self.sha256 == hex(&bounded_digest(path)?),
+                    self.sha256 == hex(&digest()?),
                     "Loaded TDLib digest changed"
                 );
                 return Ok(());
@@ -130,7 +206,7 @@ mod linux {
                     anyhow::Error::msg("Native bundled dependency is not independently pinned")
                 })?;
             ensure!(
-                pin.sha256 == hex(&bounded_digest(path)?),
+                pin.sha256 == hex(&digest()?),
                 "Native bundled dependency changed"
             );
             Ok(())
@@ -242,7 +318,7 @@ mod linux {
         );
         Ok(path)
     }
-    fn bounded_digest(path: &Path) -> Result<[u8; 32]> {
+    pub(super) fn bounded_digest(path: &Path) -> Result<[u8; 32]> {
         protected_file(path)?;
         ensure!(
             std::fs::metadata(path)?.len() <= MAX_ARTIFACT,
@@ -441,7 +517,10 @@ mod linux {
         }
         Ok(())
     }
-    fn verify_loader_cache(pin: &NativeTrustPin) -> Result<()> {
+    fn verify_loader_cache(
+        pin: &NativeTrustPin,
+        checked: Option<&HashMap<PathBuf, [u8; 32]>>,
+    ) -> Result<()> {
         protected_file(Path::new("/etc/ld.so.cache"))?;
         let helper = if Path::new("/usr/sbin/ldconfig.real").exists() {
             "/usr/sbin/ldconfig.real"
@@ -458,12 +537,16 @@ mod linux {
                 let raw = PathBuf::from(right.trim());
                 ensure!(allowed_raw(&raw), "Untrusted loader cache entry");
                 let canonical = protected_resolution(&raw)?;
-                pin.allow_dependency(&canonical)?;
+                pin.allow_dependency(&canonical, checked)?;
             }
         }
         Ok(())
     }
-    fn verify_mapped_objects(pin: &NativeTrustPin, executable: &Path) -> Result<()> {
+    fn verify_mapped_objects(
+        pin: &NativeTrustPin,
+        executable: &Path,
+        checked: Option<&HashMap<PathBuf, [u8; 32]>>,
+    ) -> Result<HashSet<PathBuf>> {
         let mut maps = String::new();
         std::fs::File::open("/proc/self/maps")?
             .take(MAX_OUTPUT + 1)
@@ -480,7 +563,7 @@ mod linux {
             if !perms.contains('x') {
                 continue;
             }
-            let _ = fields.nth(2);
+            let mapped_inode = fields.nth(2).and_then(|value| value.parse::<u64>().ok());
             let mapped = fields.collect::<Vec<_>>().join(" ");
             if mapped.is_empty() || mapped.starts_with('[') {
                 continue;
@@ -498,14 +581,22 @@ mod linux {
                 "Native mapped object is outside trusted system/install directories"
             );
             let path = protected_resolution(raw)?;
-            pin.allow_dependency(&path)?;
+            // A readiness diagnostic must not present a replacement file as the
+            // daemon's currently mapped shim. Pre-load checking is unchanged.
+            if checked.is_some_and(|hashes| hashes.contains_key(&path)) {
+                ensure!(
+                    mapped_inode == Some(std::fs::metadata(&path)?.ino()),
+                    "Native mapped object changed; restart service"
+                );
+            }
+            pin.allow_dependency(&path, checked)?;
             objects.insert(path);
             ensure!(
                 objects.len() <= MAX_FILES,
                 "Native mapped objects exceed bound"
             );
         }
-        Ok(())
+        Ok(objects)
     }
     fn read_pin() -> Result<NativeTrustPin> {
         let manifest = Path::new(TRUST_MANIFEST);
@@ -515,14 +606,6 @@ mod linux {
             "Native trust manifest exceeds bound"
         );
         Ok(serde_json::from_slice(&std::fs::read(manifest)?)?)
-    }
-    pub(super) fn diagnostic_digest(library: &Path) -> Result<[u8; 32]> {
-        let pin = read_pin()?;
-        ensure!(
-            pin.library == library,
-            "Native diagnostic path is not administrator declared"
-        );
-        bounded_digest(library)
     }
     pub(super) fn declared_digest(library: &Path) -> Result<[u8; 32]> {
         let pin = read_pin()?;
@@ -534,7 +617,7 @@ mod linux {
         pin.validate(library, &digest)?;
         Ok(digest)
     }
-    pub(super) fn verify_linux_installation(library: &Path) -> Result<[u8; 32]> {
+    fn verify_process_context() -> Result<()> {
         validate_process_status(&std::fs::read_to_string("/proc/self/status")?)?;
         ensure!(
             !loader_overrides_present(std::env::vars_os()),
@@ -548,6 +631,25 @@ mod linux {
                 "Native system preload configured"
             );
         }
+        Ok(())
+    }
+    fn verify_loader_context(
+        pin: &NativeTrustPin,
+        checked: Option<&HashMap<PathBuf, [u8; 32]>>,
+    ) -> Result<HashSet<PathBuf>> {
+        let executable = pin.service_executable()?;
+        verify_default_loader_directories()?;
+        verify_loader_cache(pin, checked)?;
+        // The administrator installer checks the exact TDLib and bundled
+        // closure. System package updates are inside the admin trust boundary.
+        // Recheck the actual current daemon's own loader directives, because
+        // upgrading the executable should not require Telegram re-enrollment.
+        verify_current_executable(&executable)?;
+        verify_mapped_objects(pin, &executable, checked)
+    }
+
+    pub(super) fn verify_linux_installation(library: &Path) -> Result<[u8; 32]> {
+        verify_process_context()?;
         let pin = read_pin()?;
         ensure!(
             pin.library == library,
@@ -555,16 +657,101 @@ mod linux {
         );
         let digest = bounded_digest(library)?;
         pin.validate(library, &digest)?;
-        let executable = pin.service_executable()?;
-        verify_default_loader_directories()?;
-        verify_loader_cache(&pin)?;
-        // The administrator installer checks the exact TDLib and bundled
-        // closure. System package updates are inside the admin trust boundary.
-        // Recheck the actual current daemon's own loader directives, because
-        // upgrading the executable should not require Telegram re-enrollment.
-        verify_current_executable(&executable)?;
-        verify_mapped_objects(&pin, &executable)?;
+        verify_loader_context(&pin, None)?;
         Ok(digest)
+    }
+
+    // An independently administrator-declared path is the only file we hash
+    // here. Never read arbitrary paths supplied by an account configuration.
+    pub(super) fn inspect_artifact(
+        path: &Path,
+        expected: &str,
+        checked: &mut HashMap<PathBuf, [u8; 32]>,
+    ) -> NativeArtifactStatus {
+        if let Some(status) = presence_status(path) {
+            return NativeArtifactStatus::new(status, Some(path));
+        }
+        let result = checked
+            .get(path)
+            .copied()
+            .map_or_else(|| bounded_digest(path), Ok);
+        let status = match result {
+            Ok(digest) => {
+                checked.insert(path.to_owned(), digest);
+                if hex(&digest) == expected {
+                    ArtifactReadiness::Ready
+                } else {
+                    ArtifactReadiness::HashMismatch
+                }
+            }
+            Err(error) => match error.downcast_ref::<std::io::Error>() {
+                Some(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    ArtifactReadiness::Missing
+                }
+                Some(_) => ArtifactReadiness::Unreadable,
+                None => ArtifactReadiness::Untrusted,
+            },
+        };
+        NativeArtifactStatus::new(status, Some(path))
+    }
+
+    pub(super) fn diagnose_linux_installation(library: &Path) -> NativeLibraryStatus {
+        let mut report = NativeLibraryStatus {
+            tdlib: unverified_artifact(library),
+            tgcalls: cfg!(feature = "native-calls").then(|| NativeArtifactStatus::untrusted(None)),
+        };
+        let Ok(pin) = read_pin() else { return report };
+        if pin.validate_metadata(&pin.library).is_err() {
+            return report;
+        }
+        let mut checked = HashMap::new();
+        if pin.library == library {
+            report.tdlib = inspect_artifact(library, &pin.sha256, &mut checked);
+        }
+        // The shim is linked at process startup, not chosen via an account
+        // field. Use its exact protected, independently pinned path, and
+        // confirm that it is the object actually mapped by this daemon.
+        let mut shim_path = None;
+        if report.tgcalls.is_some() {
+            let mut candidates = pin.bundled_dependencies.iter().filter(|entry| {
+                entry.path.file_name() == Some(OsStr::new("libtgcalls_native_shim.so"))
+            });
+            if let Some(entry) = candidates.next() {
+                if candidates.next().is_none() {
+                    shim_path = Some(entry.path.as_path());
+                    report.tgcalls =
+                        Some(inspect_artifact(&entry.path, &entry.sha256, &mut checked));
+                }
+            }
+        }
+
+        if report.tdlib.status != ArtifactReadiness::Ready
+            && !report
+                .tgcalls
+                .as_ref()
+                .is_some_and(|shim| shim.status == ArtifactReadiness::Ready)
+        {
+            return report;
+        }
+        let loader =
+            verify_process_context().and_then(|()| verify_loader_context(&pin, Some(&checked)));
+        // An administrator could have replaced the (small, protected) pin
+        // during the blocking probe. Never report Ready for a superseded pin.
+        let pin_current = read_pin().is_ok_and(|current| current == pin);
+        if report.tdlib.status == ArtifactReadiness::Ready && (loader.is_err() || !pin_current) {
+            report.tdlib = NativeArtifactStatus::untrusted(Some(library));
+        }
+        if let Some(shim) = &mut report.tgcalls {
+            if shim.status == ArtifactReadiness::Ready
+                && (!pin_current
+                    || !loader
+                        .as_ref()
+                        .is_ok_and(|mapped| shim_path.is_some_and(|path| mapped.contains(path))))
+            {
+                *shim = NativeArtifactStatus::untrusted(shim_path);
+            }
+        }
+        report
     }
 }
 
@@ -580,15 +767,17 @@ pub(super) fn verify_declared_trust(library: &Path) -> Result<[u8; 32]> {
     }
 }
 
-pub(super) fn installed_diagnostic_digest(library: &Path) -> Option<[u8; 32]> {
+pub(super) fn diagnose_installed_trust(library: &Path) -> NativeLibraryStatus {
     #[cfg(target_os = "linux")]
     {
-        linux::diagnostic_digest(library).ok()
+        linux::diagnose_linux_installation(library)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = library;
-        None
+        NativeLibraryStatus {
+            tdlib: unverified_artifact(library),
+            tgcalls: cfg!(feature = "native-calls").then(|| NativeArtifactStatus::untrusted(None)),
+        }
     }
 }
 
@@ -614,21 +803,31 @@ mod tests {
     fn artifact_diagnostic_distinguishes_real_file_hash_and_path_failures() {
         use std::collections::HashMap;
         let path = Path::new("/usr/bin/true").canonicalize().unwrap();
-        let digest = artifact_digest_for_test(&path).unwrap();
+        let digest = bounded_digest(&path).unwrap();
         let mut checked = HashMap::new();
-        let ready = inspect_artifact(&path, &hex_for_test(&digest), &mut checked);
+        let ready = inspect_artifact(&path, &hex(&digest), &mut checked);
         assert_eq!(ready.status, ArtifactReadiness::Ready);
         assert_eq!(ready.path, None);
+        assert_eq!(
+            serde_json::to_value(&ready).unwrap(),
+            serde_json::json!({"status":"ready","path":null})
+        );
         assert_eq!(checked.get(&path), Some(&digest));
         let mismatch = inspect_artifact(&path, &"0".repeat(64), &mut checked);
         assert_eq!(mismatch.status, ArtifactReadiness::HashMismatch);
         assert_eq!(mismatch.path.as_deref(), path.to_str());
         let dir = tempfile::tempdir().unwrap();
         let absent = dir.path().join("absent");
-        assert_eq!(inspect_artifact(&absent, &"0".repeat(64), &mut checked).status, ArtifactReadiness::Missing);
+        assert_eq!(
+            inspect_artifact(&absent, &"0".repeat(64), &mut checked).status,
+            ArtifactReadiness::Missing
+        );
         let untrusted = dir.path().join("untrusted");
         std::fs::write(&untrusted, b"fixture").unwrap();
-        assert_eq!(inspect_artifact(&untrusted, &"0".repeat(64), &mut checked).status, ArtifactReadiness::Untrusted);
+        assert_eq!(
+            inspect_artifact(&untrusted, &"0".repeat(64), &mut checked).status,
+            ArtifactReadiness::Untrusted
+        );
         assert!(!checked.contains_key(&untrusted));
     }
 

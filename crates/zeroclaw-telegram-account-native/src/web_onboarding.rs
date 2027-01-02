@@ -4,7 +4,7 @@
 use super::web_vault::SummaryGrant;
 use super::{
     DiscoveredEnrollment, EnrollmentScope, ExistingSessionParameters, LoginPrompt, LoginPromptKind,
-    NativeAccountHost, NativeHostControl, ShutdownStatus, VoiceEngineFactory,
+    NativeAccountHost, NativeHostControl, NativeLibraryStatus, ShutdownStatus, VoiceEngineFactory,
     authenticated_bootstrap::{QrDisplay, QrMatrix, digest_library},
     enrollment::{AuthenticatedEnrollment, authenticate_local_enrollment},
     web_vault::{
@@ -758,15 +758,6 @@ pub struct ConfigureCredentials {
     pub api_id: i32,
     pub api_hash: Zeroizing<String>,
     pub trusted_library_digest: String,
-}
-
-/// Read-only native artifact diagnostics. A hash by itself is not trust.
-#[derive(Serialize)]
-pub struct NativeLibraryStatus {
-    pub path: String,
-    pub sha256: Option<String>,
-    pub trusted: bool,
-    pub missing: bool,
 }
 
 /// Exact operator-facing credential preparation state; a stored checkpoint
@@ -1626,29 +1617,7 @@ impl WebAccountController {
         );
         let requested = config.telegram_account_native_library_path(alias);
         let library = requested.canonicalize().unwrap_or(requested);
-        let missing = library
-            .metadata()
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        // Full installed trust already verifies the protected pin and actual
-        // library digest. Only need a separate diagnostic read on failure.
-        // This is not cached and never authorizes a subsequent native load.
-        let (digest, trusted) = if missing {
-            (None, false)
-        } else {
-            match super::native_trust::verify_installed_trust(&library) {
-                Ok(verified) => (Some(verified), true),
-                Err(_) => (
-                    super::native_trust::installed_diagnostic_digest(&library),
-                    false,
-                ),
-            }
-        };
-        Ok(NativeLibraryStatus {
-            path: library.to_string_lossy().into_owned(),
-            sha256: digest.as_ref().map(hex_digest),
-            trusted,
-            missing,
-        })
+        Ok(super::native_trust::diagnose_installed_trust(&library))
     }
 
     pub fn credential_status(
@@ -5902,16 +5871,15 @@ mod tests {
             .unwrap();
         let diagnostic = serde_json::to_value(diagnostic).unwrap();
         assert_eq!(
-            diagnostic["tdlib"]["path"],
-            plan(&cfg, "private", "agent")
-                .unwrap()
-                .library
-                .to_string_lossy()
-                .as_ref()
+            diagnostic["tdlib"]["path"].as_str(),
+            plan(&cfg, "private", "agent").unwrap().library.to_str()
         );
         assert_eq!(diagnostic["tdlib"]["status"], "untrusted");
         assert!(diagnostic["tdlib"].get("sha256").is_none());
-        assert_eq!(diagnostic["tgcalls"].is_null(), !cfg!(feature = "native-calls"));
+        assert_eq!(
+            diagnostic["tgcalls"].is_null(),
+            !cfg!(feature = "native-calls")
+        );
         assert!(
             controller
                 .native_library_status(&cfg, "private", "not-paired")

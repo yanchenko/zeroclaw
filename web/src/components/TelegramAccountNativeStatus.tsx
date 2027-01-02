@@ -4,32 +4,61 @@ import { AUTH_EVENTS } from '@/lib/auth';
 import { Badge, Button, Card } from '@/components/ui';
 import { t } from '@/lib/i18n';
 
+const readiness = ['ready', 'missing', 'unreadable', 'hash_mismatch', 'untrusted'] as const;
+type Readiness = typeof readiness[number];
+interface NativeArtifact {
+  status: Readiness;
+  path: string | null;
+}
 interface NativeStatus {
-  path: string;
-  sha256: string | null;
-  trusted: boolean;
-  missing: boolean;
+  tdlib: NativeArtifact;
+  tgcalls: NativeArtifact | null;
 }
 
 type LoadState =
   | { alias: string; phase: 'checking' | 'failed' | 'denied' }
   | { alias: string; phase: 'ready'; result: NativeStatus };
 
-function validStatus(result: NativeStatus): result is NativeStatus {
-  return !!result && typeof result.path === 'string' && result.path.length > 0 &&
-    (result.sha256 === null || (typeof result.sha256 === 'string' && /^[a-f0-9]{64}$/.test(result.sha256))) &&
-    typeof result.trusted === 'boolean' && typeof result.missing === 'boolean' &&
-    (!result.trusted || (!result.missing && result.sha256 !== null)) &&
-    (!result.missing || result.sha256 === null);
+function validArtifact(artifact: NativeArtifact): boolean {
+  return !!artifact && readiness.includes(artifact.status) &&
+    (artifact.path === null || (typeof artifact.path === 'string' && artifact.path.length > 0));
 }
 
-function DiagnosticField({ label, value }: { label: string; value: string }) {
+function validStatus(result: NativeStatus): boolean {
+  return !!result && validArtifact(result.tdlib) &&
+    (result.tgcalls === null || validArtifact(result.tgcalls));
+}
+
+const labels = {
+  ready: 'telegram_account.native.ready',
+  missing: 'telegram_account.native.missing',
+  unreadable: 'telegram_account.native.unreadable',
+  hash_mismatch: 'telegram_account.native.hash_mismatch',
+  untrusted: 'telegram_account.native.untrusted',
+} as const;
+const details = {
+  missing: 'telegram_account.native.install_missing',
+  unreadable: 'telegram_account.native.read_failed',
+  hash_mismatch: 'telegram_account.native.replace_mismatched',
+  untrusted: 'telegram_account.native.admin_required',
+} as const;
+
+function LibraryStatus({ name, artifact }: { name: string; artifact: NativeArtifact }) {
+  const ready = artifact.status === 'ready';
   return (
-    <div className="space-y-1.5">
-      <dt className="text-sm font-medium text-pc-fg">{label}</dt>
-      <dd className="rounded-[var(--radius-md)] border border-pc-border bg-pc-input px-3 py-2 text-sm font-mono break-all select-text text-pc-fg">
-        {value}
-      </dd>
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-sm font-medium text-pc-fg">{name}</span>
+        <span role="status"><Badge tone={ready ? 'ok' : 'error'}>{t(labels[artifact.status])}</Badge></span>
+      </div>
+      {artifact.status !== 'ready' && (
+        <>
+          <p className="text-sm text-pc-fg-muted">{t(details[artifact.status])}</p>
+          {artifact.path && (
+            <p className="text-xs font-mono break-all select-text text-pc-fg-muted">{artifact.path}</p>
+          )}
+        </>
+      )}
     </div>
   );
 }
@@ -92,30 +121,28 @@ export function TelegramAccountNativeStatus({ channelAlias }: { channelAlias: st
   const current: LoadState = state.alias === channelAlias ? state : { alias: channelAlias, phase: 'checking' };
   const checking = current.phase === 'checking';
   const result = current.phase === 'ready' ? current.result : null;
-  const label = checking ? t('telegram_account.native.checking') : result?.trusted
-    ? t('telegram_account.native.verified') : result?.missing
-      ? t('telegram_account.native.missing') : t('telegram_account.native.unavailable');
-  const tone = checking ? 'neutral' : result?.trusted ? 'ok' : result?.missing ? 'error' : 'warn';
 
   return (
     <Card className="max-w-3xl space-y-4" aria-busy={checking}>
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-sm font-medium text-pc-fg">{t('telegram_account.native.trust')}</span>
-        <span role="status"><Badge tone={tone}>{label}</Badge></span>
-      </div>
-      <dl className="space-y-3">
-        <DiagnosticField label={t('telegram_account.native.path')} value={result?.path ?? '—'} />
-        <DiagnosticField label={t('telegram_account.native.sha')} value={result?.sha256 ?? '—'} />
-      </dl>
-      {result && !result.trusted && (
-        <p className="text-sm text-pc-fg-muted">
-          {t(result.missing ? 'telegram_account.native_library_missing' : 'telegram_account.native.admin_required')}
-        </p>
+      {checking && <span role="status"><Badge tone="neutral">{t('telegram_account.native.checking')}</Badge></span>}
+      {result && (
+        <>
+          <LibraryStatus name={t('telegram_account.native.tdlib')} artifact={result.tdlib} />
+          {result.tgcalls && (
+            <div className="border-t border-pc-border pt-4">
+              <LibraryStatus name={t('telegram_account.native.tgcalls')} artifact={result.tgcalls} />
+            </div>
+          )}
+        </>
       )}
       {(current.phase === 'failed' || current.phase === 'denied') && (
-        <p role="alert" className="text-sm text-status-error">{t('telegram_account.native.error')}</p>
+        <div className="space-y-2" role="alert">
+          <Badge tone="warn">{t('telegram_account.native.unavailable')}</Badge>
+          <p className="text-sm text-status-error">{t('telegram_account.native.error')}</p>
+        </div>
       )}
-      {(current.phase === 'failed' || (result && !result.trusted)) && (
+      {(current.phase === 'failed' || (result && (result.tdlib.status !== 'ready' ||
+        (result.tgcalls && result.tgcalls.status !== 'ready')))) && (
         <Button variant="ghost" onClick={() => setRetry(value => value + 1)}>{t('common.retry')}</Button>
       )}
     </Card>
