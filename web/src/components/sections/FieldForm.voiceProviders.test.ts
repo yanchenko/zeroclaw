@@ -23,8 +23,11 @@ async function withVoiceForm(
     options: (path: string) => Promise<string[]>;
     choose: (label: string) => Promise<void>;
     save: () => Promise<void>;
+    discard: () => Promise<void>;
+    releaseProfile: () => Promise<void>;
     patches: PatchOp[][];
   }) => Promise<void>,
+  holdProvider?: string,
 ) {
   const win = new Window();
   const container = win.document.createElement("div");
@@ -46,6 +49,7 @@ async function withVoiceForm(
   }
   const previousFetch = globalThis.fetch;
   const patches: PatchOp[][] = [];
+  let releaseProfile: (() => void) | undefined;
   globalThis.fetch = async (input, init) => {
     const url = String(input);
     if (url === "/api/config" && init?.method === "OPTIONS") return Response.json({});
@@ -53,6 +57,9 @@ async function withVoiceForm(
     if (url.startsWith("/api/config/oauth-profiles?provider=")) {
       const provider = url.split("=")[1]!;
       assert.ok(Object.prototype.hasOwnProperty.call(profiles, provider), `unexpected provider ${provider}`);
+      if (provider === holdProvider) {
+        await new Promise<void>(resolve => { releaseProfile = resolve; });
+      }
       return Response.json({ profiles: profiles[provider] });
     }
     assert.equal(url, "/api/config");
@@ -76,10 +83,12 @@ async function withVoiceForm(
       alias: { "@": new URL("../../", import.meta.url).pathname },
     });
     const { default: FieldForm } = await jiti.import<typeof import("./FieldForm.tsx")>("./FieldForm.tsx");
+    const { default: UnsavedChangesBanner } = await jiti.import<typeof import("../layout/UnsavedChangesBanner.tsx")>("../layout/UnsavedChangesBanner.tsx");
     const { ConfigDraftProvider } = await jiti.import<typeof import("../../lib/draftStore.tsx")>("../../lib/draftStore.tsx");
     root = createRoot(container as unknown as HTMLElement);
     await act(async () => {
       root?.render(React.createElement(ConfigDraftProvider, null,
+        React.createElement(UnsavedChangesBanner),
         React.createElement(FieldForm, { prefix: "providers", title: "Providers" })));
       await flush();
     });
@@ -107,6 +116,15 @@ async function withVoiceForm(
         const button = [...container.querySelectorAll("button")].find(b => b.textContent?.trim() === "Save");
         assert.ok(button);
         await act(async () => { button.click(); await flush(); });
+      },
+      discard: async () => {
+        const button = [...container.querySelectorAll("button")].find(b => b.textContent?.trim() === "Discard all");
+        assert.ok(button);
+        await act(async () => { button.click(); await flush(); });
+      },
+      releaseProfile: async () => {
+        assert.ok(releaseProfile);
+        await act(async () => { releaseProfile?.(); await flush(); });
       },
       patches,
     });
@@ -165,7 +183,7 @@ test("saved OAuth choices are not overwritten, even when absent from the availab
   await withVoiceForm([
     entry(`${gpt}.auth_profile`, "openai-codex:older", undefined, true),
     entry(`${grok}.auth_profile`, "xai:one", undefined, true),
-      ], { "openai-codex": ["openai-codex:new"], xai: ["xai:one", "xai:two"] },
+    ], { "openai-codex": ["openai-codex:new"], xai: ["xai:one", "xai:two"] },
   async ({ text, options, patches }) => {
     assert.match(text(`${gpt}.auth_profile`), /openai-codex:older/);
     assert.match(text(`${gpt}.auth_profile`), /unavailable/i);
@@ -190,4 +208,21 @@ test("an empty list has no fake choice, and a sole unset required model is stage
     await save();
     assert.deepEqual(patches, [[{ op: "replace", path: `${gpt}.model`, value: "gpt-live-1.1-codex" }]]);
   });
+});
+
+test("a late sole-profile result does not recreate a draft after Discard all", async () => {
+  await withVoiceForm([
+    entry(`${gpt}.model`, "", ["gpt-live-1.1-codex"]),
+    entry(`${gpt}.auth_profile`, "", undefined, true),
+  ], { "openai-codex": ["openai-codex:default"] },
+  async ({ text, options, choose, discard, releaseProfile, save, patches }) => {
+    assert.equal(text(`${gpt}.model`), "gpt-live-1.1-codex");
+    await discard();
+    await releaseProfile();
+    assert.match(text(`${gpt}.auth_profile`), /Select OAuth profile/);
+    assert.deepEqual(await options(`${gpt}.auth_profile`), ["openai-codex:default"]);
+    await choose("openai-codex:default");
+    await save();
+    assert.deepEqual(patches, [[{ op: "replace", path: `${gpt}.auth_profile`, value: "openai-codex:default" }]]);
+  }, "openai-codex");
 });
