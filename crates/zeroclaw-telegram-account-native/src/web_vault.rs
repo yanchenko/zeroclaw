@@ -57,11 +57,7 @@ impl EnrollmentScope {
     /// This proves identity only, not permission to start a native actor.
     pub(super) fn validate_bound_config(&self, config: &Config) -> Result<()> {
         self.validate_bound_declaration(config)?;
-        ensure!(
-            digest_library(&self.native_library)? == self.native_digest,
-            "Telegram native library trust changed"
-        );
-        Ok(())
+        self.validate_repair_profile(&config.channels.telegram_account[&self.alias])
     }
 
     // Passive identity status only. Native trust is checked at admission,
@@ -94,7 +90,8 @@ impl EnrollmentScope {
     ) -> Result<()> {
         self.validate_repair_declaration(profile)?;
         ensure!(
-            digest_library(&self.native_library)? == self.native_digest,
+            Path::new(&profile.native_library).canonicalize()? == self.native_library
+                && digest_library(&self.native_library)? == self.native_digest,
             "Telegram native library trust changed"
         );
         Ok(())
