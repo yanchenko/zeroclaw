@@ -56,6 +56,17 @@ impl EnrollmentScope {
     /// A saved, verified identity can remain bound while its channel is disabled.
     /// This proves identity only, not permission to start a native actor.
     pub(super) fn validate_bound_config(&self, config: &Config) -> Result<()> {
+        self.validate_bound_declaration(config)?;
+        ensure!(
+            digest_library(&self.native_library)? == self.native_digest,
+            "Telegram native library trust changed"
+        );
+        Ok(())
+    }
+
+    // Passive identity status only. Native trust is checked at admission,
+    // independently in Native Status, not by hashing TDLib on every poll.
+    pub(super) fn validate_bound_declaration(&self, config: &Config) -> Result<()> {
         let profile = config
             .channels
             .telegram_account
@@ -66,7 +77,7 @@ impl EnrollmentScope {
                 && config.telegram_account_owner(&self.alias)? == self.agent,
             "Telegram managed profile owner mismatch"
         );
-        self.validate_repair_profile(profile)?;
+        self.validate_repair_declaration(profile)?;
         ensure!(
             config.telegram_account_bound_peer(&self.alias)? == Some(self.owner_id),
             "Telegram verified peer is not bound"
@@ -81,6 +92,18 @@ impl EnrollmentScope {
         &self,
         profile: &zeroclaw_config::schema::TelegramAccountConfig,
     ) -> Result<()> {
+        self.validate_repair_declaration(profile)?;
+        ensure!(
+            digest_library(&self.native_library)? == self.native_digest,
+            "Telegram native library trust changed"
+        );
+        Ok(())
+    }
+
+    fn validate_repair_declaration(
+        &self,
+        profile: &zeroclaw_config::schema::TelegramAccountConfig,
+    ) -> Result<()> {
         ensure!(
             !self.operator.is_empty()
                 && profile.account_generation == self.account_generation
@@ -90,12 +113,11 @@ impl EnrollmentScope {
                 && (1..=(1u64 << 53) - 1).contains(&self.owner_id)
                 && profile.api_id == self.api_id
                 && Path::new(&profile.state_directory).canonicalize()? == self.state_directory
-                && Path::new(&profile.native_library).canonicalize()? == self.native_library,
+                && (Path::new(&profile.native_library) == self.native_library
+                    || Path::new(&profile.native_library)
+                        .canonicalize()
+                        .is_ok_and(|path| path == self.native_library)),
             "Telegram protected enrollment no longer matches configuration"
-        );
-        ensure!(
-            digest_library(&self.native_library)? == self.native_digest,
-            "Telegram native library trust changed"
         );
         Ok(())
     }

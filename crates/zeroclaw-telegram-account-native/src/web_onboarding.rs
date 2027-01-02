@@ -3801,28 +3801,29 @@ impl WebAccountController {
 }
 
 fn disabled_bound_status(config: &Config, operator: &str) -> Option<SetupStatus> {
+    let root = config_dir(config).ok()?;
     let mut disabled = config
         .channels
         .telegram_account
         .iter()
-        .filter(|(_, profile)| {
-            !profile.enabled
-                && profile.account_generation != 0
-                && profile.web_vault.as_deref() == Some(VAULT_FORMAT)
+        .filter_map(|(alias, profile)| {
+            if profile.enabled
+                || profile.account_generation == 0
+                || profile.web_vault.as_deref() != Some(VAULT_FORMAT)
+            {
+                return None;
+            }
+            let record = Vault::open(root, Path::new(&profile.state_directory), alias)
+                .ok()?
+                .read()
+                .ok()?;
+            (record.scope.operator == operator
+                && operator_still_allowed(config, operator)
+                && record.scope.validate_bound_declaration(config).is_ok())
+            .then_some((alias, record))
         });
-    let (alias, profile) = disabled.next()?;
+    let (alias, record) = disabled.next()?;
     if disabled.next().is_some() {
-        return None;
-    }
-    let record = Vault::open(
-        config_dir(config).ok()?,
-        Path::new(&profile.state_directory),
-        alias,
-    )
-    .ok()?
-    .read()
-    .ok()?;
-    if record.scope.operator != operator || scope_bound(config, &record.scope).is_err() {
         return None;
     }
     let mut status = empty_status("bound_disabled");
