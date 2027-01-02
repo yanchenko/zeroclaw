@@ -1040,7 +1040,7 @@ mod tests {
             assert!(server.received_requests().await.unwrap().is_empty());
             let channel = actor.channel.clone();
             let send = reply.clone();
-            let task = tokio::spawn(async move { channel.send_final(&send).await });
+            let task = ::zeroclaw_spawn::spawn!(async move { channel.send_final(&send).await });
             if mode == "revoke_synthesis" {
                 tokio::time::timeout(Duration::from_secs(2), async {
                     while server.received_requests().await.unwrap().is_empty() {

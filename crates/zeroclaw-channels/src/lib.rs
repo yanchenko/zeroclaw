@@ -16,7 +16,7 @@ pub mod login_probe;
 pub mod login_relink;
 #[cfg(feature = "channel-telegram")]
 pub(crate) mod model_picker_delivery;
-#[cfg(any(feature = "channel-matrix", feature = "channel-telegram-account"))]
+#[cfg(any(test, feature = "channel-matrix", feature = "channel-telegram-account"))]
 pub(crate) mod ogg_opus;
 pub mod orchestrator;
 pub mod paced_channel;
