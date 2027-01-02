@@ -206,8 +206,9 @@ approval. Uploads use generated relative content-addressed paths and remain
 in the workspace by design, subject to the normal agent file-reading policy.
 PDF bytes can be retrieved by the existing file reader in base64 mode; this
 does not provide PDF text extraction.
-Two further trusted programmatic opt-ins admit uncaptioned Ogg/Opus voice
-notes and recognized MP3 audio files, bounded by the same receipt-owned
+Two further trusted programmatic opt-ins admit uncaptioned Ogg/Opus, MP3
+and M4A voice notes, and recognized MP3, M4A, WAV and FLAC audio files,
+bounded by the same receipt-owned
 download (2 MiB and claimed duration of at most 300 seconds). Only the
 owning agent's explicitly selected transcription provider is used when both
 transcription and audio processing are enabled. A remote transcription

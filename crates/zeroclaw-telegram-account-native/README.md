@@ -68,8 +68,10 @@ current turn, not an already authorized shared upload. A normal subsequent
 file-reading tool call and result may be retained according to the agent's normal tool
 and history policy. TDLib may independently retain its cache on disk.
 
-Ordinary uncaptioned Ogg/Opus voice notes and recognized MP3 audio files
-(up to 2 MiB, claimed duration 1–300 seconds) use the same admitted private receipt.
+Ordinary uncaptioned Ogg/Opus, MP3 and M4A voice notes, and recognized MP3,
+M4A, WAV and FLAC audio files (up to 2 MiB, claimed duration 1–300 seconds)
+use the same admitted private receipt. The audio signature must agree with the
+reported format; generic MP4 video and non-Opus Ogg are not accepted.
 Other audio containers and unrecognized MP3 variants are rejected; signature
 recognition is not decoding. The exact owning agent must select an available
 transcription provider with both transcription and audio processing enabled
