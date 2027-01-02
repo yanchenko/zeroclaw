@@ -264,7 +264,13 @@ impl AccountFixture {
         self.submit_private_text(42, key, sender, body).await
     }
 
-    async fn submit_private_text(&self, peer: u64, key: u64, sender: u64, body: &str) -> anyhow::Result<()> {
+    async fn submit_private_text(
+        &self,
+        peer: u64,
+        key: u64,
+        sender: u64,
+        body: &str,
+    ) -> anyhow::Result<()> {
         let now = wall();
         let channel = self.channel.clone();
         let epoch = self.epoch;
@@ -754,12 +760,12 @@ async fn telegram_account_bound_tool_approval_reaches_model_tool_once_in_final_a
     for (partial, configured_backchannel) in [(false, false), (true, false), (false, true)] {
         let dir = crate::telegram_account::private_test_dir();
         let f = Arc::new(
-            AccountFixture::open_with_options(
+            AccountFixture::open_with_stream_mode(
                 &dir.path().join("receipts.sqlite"),
-                AccountChannelOptions {
-                    partial_streaming: partial,
-                    photos: !partial && !configured_backchannel,
-                    ..Default::default()
+                if partial {
+                    zeroclaw_config::schema::StreamMode::Partial
+                } else {
+                    zeroclaw_config::schema::StreamMode::Off
                 },
             )
             .await,
@@ -1000,9 +1006,7 @@ async fn telegram_account_bound_ask_user_reaches_model_with_choice_free_text_and
         ("dismiss", "DISMISSED", vec!["first option"]),
     ] {
         let dir = crate::telegram_account::private_test_dir();
-        let f = Arc::new(
-            AccountFixture::open_with_photos(&dir.path().join("receipts.sqlite"), true).await,
-        );
+        let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
         let map = Arc::new(parking_lot::RwLock::new(HashMap::from([(
             f.registration.key(),
             f.channel.clone() as Arc<dyn Channel>,
