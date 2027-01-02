@@ -48829,8 +48829,28 @@ mod tests {
             .unwrap();
 
         let staged = dispatcher.ctx.config.read().clone();
+        assert!(!staged.agents["worker"].enabled);
         assert_eq!(staged.agents["worker"].model_provider, "openai.primary");
-        assert!(staged.validate().is_err());
+        assert!(staged.agents["worker"].risk_profile.is_empty());
+        staged.validate().unwrap();
+        let staged_disk = std::fs::read_to_string(&config_path).unwrap();
+        let reloaded: zeroclaw_config::schema::Config = toml::from_str(&staged_disk).unwrap();
+        assert!(!reloaded.agents["worker"].enabled);
+        assert_eq!(reloaded.agents["worker"].model_provider, "openai.primary");
+        assert!(reloaded.agents["worker"].risk_profile.is_empty());
+        reloaded.validate().unwrap();
+
+        let error = dispatcher
+            .handle_config_set(&json!({
+                "prop": "agents.worker.enabled",
+                "value": true
+            }))
+            .await
+            .expect_err("incomplete agent must not activate");
+        assert_eq!(error.code, INVALID_PARAMS);
+        assert!(error.message.contains("agents.worker.risk_profile"));
+        assert!(!dispatcher.ctx.config.read().agents["worker"].enabled);
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), staged_disk);
 
         dispatcher
             .handle_config_set(&json!({
@@ -48839,10 +48859,19 @@ mod tests {
             }))
             .await
             .unwrap();
+        assert!(!dispatcher.ctx.config.read().agents["worker"].enabled);
+        dispatcher
+            .handle_config_set(&json!({
+                "prop": "agents.worker.enabled",
+                "value": true
+            }))
+            .await
+            .unwrap();
         dispatcher.ctx.config.read().validate().unwrap();
 
         let disk = std::fs::read_to_string(config_path).unwrap();
         let reloaded: zeroclaw_config::schema::Config = toml::from_str(&disk).unwrap();
+        assert!(reloaded.agents["worker"].enabled);
         assert_eq!(reloaded.agents["worker"].model_provider, "openai.primary");
         assert_eq!(reloaded.agents["worker"].risk_profile, "standard");
     }
