@@ -228,11 +228,58 @@ pub(crate) fn document_storage_extension(attachment: &MediaAttachment) -> Option
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioFormat {
+    OggOpus,
+    Mp3,
+    M4a,
+    Wav,
+    Flac,
+}
+impl AudioFormat {
+    fn from_mime(mime: &str) -> Option<Self> {
+        match zeroclaw_providers::transcription::extension_for_audio_mime(mime)? {
+            "ogg" | "opus" => Some(Self::OggOpus),
+            "mp3" => Some(Self::Mp3),
+            "m4a" => Some(Self::M4a),
+            "wav" => Some(Self::Wav),
+            "flac" => Some(Self::Flac),
+            _ => None,
+        }
+    }
+    fn extension(self) -> &'static str {
+        match self {
+            Self::OggOpus => "ogg",
+            Self::Mp3 => "mp3",
+            Self::M4a => "m4a",
+            Self::Wav => "wav",
+            Self::Flac => "flac",
+        }
+    }
+    fn validated_attachment(self, stem: &str, data: &[u8]) -> Result<(String, &'static str)> {
+        let extension = self.extension();
+        // Unlike generic MP4, the M4A signature is an audio-specific container.
+        // Ogg must carry Opus, not just an Ogg container of unknown content.
+        let signature = if self == Self::OggOpus {
+            "opus"
+        } else {
+            extension
+        };
+        ensure!(
+            infer::get(data).is_some_and(|kind| kind.extension() == signature),
+            "account audio bytes denied"
+        );
+        let mime = zeroclaw_providers::transcription::mime_for_audio(extension)
+            .ok_or_else(|| anyhow::anyhow!("account audio format unsupported by transcription"))?;
+        Ok((format!("{stem}.{extension}"), mime))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeferredMediaFormat {
     Photo,
     Document(DocumentFormat),
-    VoiceNote,
-    AudioFile,
+    VoiceNote(AudioFormat),
+    AudioFile(AudioFormat),
 }
 
 /// Only scalar TDLib metadata crosses the native projection boundary.
@@ -269,12 +316,18 @@ impl DeferredMediaDescriptor {
         duration: i32,
         mime: &str,
     ) -> Result<Self> {
+        let format = AudioFormat::from_mime(mime)
+            .ok_or_else(|| anyhow::anyhow!("account voice note type denied"))?;
         ensure!(
-            (1..=300).contains(&duration) && mime == "audio/ogg",
+            (1..=300).contains(&duration)
+                && matches!(
+                    format,
+                    AudioFormat::OggOpus | AudioFormat::Mp3 | AudioFormat::M4a
+                ),
             "account voice note metadata denied"
         );
         Self::bounded(
-            DeferredMediaFormat::VoiceNote,
+            DeferredMediaFormat::VoiceNote(format),
             file_id,
             size,
             expected,
@@ -288,12 +341,18 @@ impl DeferredMediaDescriptor {
         duration: i32,
         mime: &str,
     ) -> Result<Self> {
+        let format = AudioFormat::from_mime(mime)
+            .ok_or_else(|| anyhow::anyhow!("account audio file type denied"))?;
         ensure!(
-            (1..=300).contains(&duration) && mime == "audio/mpeg",
+            (1..=300).contains(&duration)
+                && matches!(
+                    format,
+                    AudioFormat::Mp3 | AudioFormat::M4a | AudioFormat::Wav | AudioFormat::Flac
+                ),
             "account audio file metadata denied"
         );
         Self::bounded(
-            DeferredMediaFormat::AudioFile,
+            DeferredMediaFormat::AudioFile(format),
             file_id,
             size,
             expected,
@@ -328,8 +387,8 @@ impl DeferredMediaDescriptor {
         match self.format {
             DeferredMediaFormat::Photo => DeferredMediaKind::Photo,
             DeferredMediaFormat::Document(_) => DeferredMediaKind::Document,
-            DeferredMediaFormat::VoiceNote => DeferredMediaKind::VoiceNote,
-            DeferredMediaFormat::AudioFile => DeferredMediaKind::AudioFile,
+            DeferredMediaFormat::VoiceNote(_) => DeferredMediaKind::VoiceNote,
+            DeferredMediaFormat::AudioFile(_) => DeferredMediaKind::AudioFile,
         }
     }
     pub fn file_id(self) -> i32 {
@@ -351,30 +410,22 @@ impl DeferredMediaDescriptor {
                             .is_some_and(|(w, h)| w <= 2048 && h <= 2048),
                     "account photo data denied"
                 );
-                ("photo.jpg", "image/jpeg")
+                ("photo.jpg".into(), "image/jpeg")
             }
             DeferredMediaFormat::Document(format) => {
                 ensure!(format.valid_bytes(&data), "account document data denied");
                 let (name, mime, _) = format.canonical();
-                (name, mime)
+                (name.into(), mime)
             }
-            DeferredMediaFormat::VoiceNote => {
-                ensure!(
-                    infer::get(&data).is_some_and(|kind| kind.mime_type() == "audio/opus"),
-                    "account voice note data denied"
-                );
-                ("voice.ogg", "audio/ogg")
+            DeferredMediaFormat::VoiceNote(format) => {
+                format.validated_attachment("voice", &data)?
             }
-            DeferredMediaFormat::AudioFile => {
-                ensure!(
-                    infer::get(&data).is_some_and(|kind| kind.mime_type() == "audio/mpeg"),
-                    "account audio file data denied"
-                );
-                ("audio.mp3", "audio/mpeg")
+            DeferredMediaFormat::AudioFile(format) => {
+                format.validated_attachment("audio", &data)?
             }
         };
         Ok(MediaAttachment {
-            file_name: name.into(),
+            file_name: name,
             data,
             mime_type: Some(mime.into()),
             marker: None,
@@ -7511,7 +7562,31 @@ mod tests {
             assert!(descriptor.attachment(vec![0; 129]).is_err());
         }
         assert!(DeferredMediaDescriptor::voice_note(7, 128, 128, 0, "audio/ogg").is_err());
-        assert!(DeferredMediaDescriptor::voice_note(7, 128, 128, 2, "audio/mpeg").is_err());
+        assert!(DeferredMediaDescriptor::voice_note(7, 128, 128, 2, "audio/wav").is_err());
+        let m4a = include_bytes!("testdata/silent.m4a");
+        let descriptor = DeferredMediaDescriptor::voice_note(
+            7,
+            m4a.len() as i64,
+            m4a.len() as i64,
+            1,
+            "audio/mp4",
+        )
+        .unwrap();
+        assert!(
+            descriptor
+                .attachment(b"ID3\x04\0\0\0\0\0\0".to_vec())
+                .is_err()
+        );
+        let mp3 = DeferredMediaDescriptor::audio_file(
+            7,
+            m4a.len() as i64,
+            m4a.len() as i64,
+            1,
+            "audio/mpeg",
+        )
+        .unwrap();
+        assert!(mp3.attachment(m4a.to_vec()).is_err());
+        assert!(DeferredMediaDescriptor::audio_file(7, 128, 128, 1, "video/mp4").is_err());
         assert!(DeferredMediaDescriptor::audio_file(8, 128, 128, 301, "audio/mpeg").is_err());
         assert!(DeferredMediaDescriptor::audio_file(8, 128, 3_000_000, 2, "audio/mpeg").is_err());
     }

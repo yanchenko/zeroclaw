@@ -1626,11 +1626,11 @@ mod tests {
             for (id, kind, content, file) in [
                 (7, DeferredMediaKind::VoiceNote, serde_json::json!({
                     "@type":"messageVoiceNote", "is_listened":false,
-                    "voice_note":{"@type":"voiceNote","duration":2,"mime_type":"audio/ogg","voice":{"@type":"file","id":9,"size":128,"expected_size":128,"local":{"path":"/untrusted"}}}
+                    "voice_note":{"@type":"voiceNote","duration":2,"mime_type":"audio/mp4","voice":{"@type":"file","id":9,"size":128,"expected_size":128,"local":{"path":"/untrusted"}}}
                 }), "voice_note"),
                 (8, DeferredMediaKind::AudioFile, serde_json::json!({
                     "@type":"messageAudio",
-                    "audio":{"@type":"audio","duration":2,"mime_type":"audio/mpeg","file_name":"../../untrusted.mp3","audio":{"@type":"file","id":9,"size":128,"expected_size":128,"local":{"path":"/untrusted"}}}
+                    "audio":{"@type":"audio","duration":2,"mime_type":"audio/mp4","file_name":"../../untrusted.m4a","audio":{"@type":"file","id":9,"size":128,"expected_size":128,"local":{"path":"/untrusted"}}}
                 }), "audio"),
             ] {
                 let mut raw = raw_fixture(now());
@@ -1650,7 +1650,7 @@ mod tests {
                     assert_eq!(source.body_calls.get(), 0);
                 }
                 let mut denied = raw.clone();
-                denied["message"]["content"][file]["mime_type"] = "audio/wav".into();
+                denied["message"]["content"][file]["mime_type"] = "application/octet-stream".into();
                 let wire = denied.to_string();
                 let source = RawFixture { wire: &wire, body_calls: Cell::new(0) };
                 let window = channel.begin_selective_receive_for(epoch).unwrap();

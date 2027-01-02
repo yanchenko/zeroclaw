@@ -4715,6 +4715,7 @@ async fn native_voice_stop_cancels_active_consult_without_stopping_ordinary_turn
 
 #[tokio::test]
 async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch() {
+    use zeroclaw_api::channel::DeferredMediaKind;
     let server = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/selected"))
@@ -4722,7 +4723,7 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
             wiremock::ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({"text": "spoken owner fixture"})),
         )
-        .expect(2)
+        .expect(7)
         .mount(&server)
         .await;
     wiremock::Mock::given(wiremock::matchers::path("/unused"))
@@ -4813,7 +4814,7 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
         let mut mp3 = b"ID3\x04\0\0\0\0\0\0".to_vec();
         mp3.extend_from_slice(include_bytes!("../../../../../tests/fixtures/hello.mp3"));
         let mut offers = f.take_native_media_receiver().await.unwrap();
-        for (id, data, descriptor, filename) in [
+        let mut fixtures = vec![
             (
                 7,
                 ogg.clone(),
@@ -4840,7 +4841,34 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
                 .unwrap(),
                 "audio.mp3",
             ),
-        ] {
+        ];
+        if enabled
+            && owner_enabled
+            && !collision
+            && !over_duration
+            && binding == "local_whisper.selected"
+        {
+            let m4a = include_bytes!("../../testdata/silent.m4a").to_vec();
+            let wav = include_bytes!("../../testdata/silent.wav").to_vec();
+            let flac = include_bytes!("../../testdata/silent.flac").to_vec();
+            for (id, voice, data, mime, filename) in [
+                (9, true, mp3.clone(), "audio/mpeg", "voice.mp3"),
+                (10, true, m4a.clone(), "audio/mp4", "voice.m4a"),
+                (11, false, m4a, "audio/mp4", "audio.m4a"),
+                (12, false, wav, "audio/wav", "audio.wav"),
+                (13, false, flac, "audio/flac", "audio.flac"),
+            ] {
+                let size = data.len() as i64;
+                let descriptor = if voice {
+                    DeferredMediaDescriptor::voice_note(id, size, size, duration, mime)
+                } else {
+                    DeferredMediaDescriptor::audio_file(id, size, size, duration, mime)
+                }
+                .unwrap();
+                fixtures.push((id as u64, data, descriptor, filename));
+            }
+        }
+        for (id, data, descriptor, filename) in fixtures {
             let msg = f.media_candidate(id, "", descriptor).await.unwrap();
             provider.calls.lock().unwrap().clear();
             if over_duration {
@@ -4899,15 +4927,21 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
                 assert_eq!(f.sent_count(), 0);
                 break;
             }
-            assert!(
-                provider
-                    .calls
-                    .lock()
+            {
+                let calls = provider.calls.lock().unwrap();
+                let (_, current_user) = calls
+                    .last()
                     .unwrap()
                     .iter()
-                    .flatten()
-                    .any(|(_, text)| text.contains("spoken owner fixture"))
-            );
+                    .rev()
+                    .find(|(role, _)| role == "user")
+                    .unwrap();
+                assert!(current_user.contains("spoken owner fixture"));
+                assert_eq!(
+                    current_user.contains("[Audio file transcription]"),
+                    descriptor.kind() == DeferredMediaKind::AudioFile,
+                );
+            }
             let requests = server.received_requests().await.unwrap();
             let upload = requests.last().unwrap();
             assert!(
@@ -4931,7 +4965,7 @@ async fn telegram_account_audio_uses_exact_selected_transcriber_before_dispatch(
                 && !over_duration
                 && binding == "local_whisper.selected"
             {
-                2
+                7
             } else {
                 0
             }
