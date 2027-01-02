@@ -2478,6 +2478,10 @@ impl NativeOwner {
                 );
             }
             Decision::AlbumPhoto(member) => {
+                // Receive may cross an album's settle deadline. Hand off due
+                // groups under the current authority before admitting new bytes
+                // into the bounded collector.
+                self.flush_photo_albums();
                 let _ = self.photo_albums.push(member, Instant::now());
             }
             Decision::DeletedMessages(chat_id, ids) => {

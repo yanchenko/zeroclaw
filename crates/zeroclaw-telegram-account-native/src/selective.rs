@@ -1195,11 +1195,17 @@ pub(super) struct PhotoAlbumCollector {
 impl PhotoAlbumCollector {
     pub(super) fn push(&mut self, member: PhotoAlbumMember, now: Instant) -> Result<()> {
         self.pending.retain(|_, album| {
-            now.saturating_duration_since(album.first) < PHOTO_ALBUM_LIMIT
-                && album
-                    .members
-                    .as_ref()
-                    .is_none_or(|members| members.iter().all(PhotoAlbumMember::is_current))
+            let expired = now.saturating_duration_since(album.first) >= PHOTO_ALBUM_LIMIT;
+            // An eligible due album belongs to take_ready, not insertion cleanup.
+            // Dropping it here would lose the observed members when a receive
+            // crosses the hard deadline before the native owner's next flush.
+            match &album.members {
+                Some(members) => {
+                    (!expired || members.len() >= 2)
+                        && members.iter().all(PhotoAlbumMember::is_current)
+                }
+                None => !expired,
+            }
         });
         ensure!(member.is_current(), "account photo album member expired");
         let album_id = member.album_id();
@@ -1231,6 +1237,10 @@ impl PhotoAlbumCollector {
         let Some(members) = album.members.as_mut() else {
             anyhow::bail!("account photo album retired")
         };
+        ensure!(
+            now.saturating_duration_since(album.first) < PHOTO_ALBUM_LIMIT,
+            "account photo album settlement due"
+        );
         if members
             .iter()
             .any(|old| old.message_id() == member.message_id())
@@ -1827,7 +1837,8 @@ mod tests {
                         receipt,
                         DeferredMediaDescriptor::photo(9, 128, 128, 1, 1).unwrap(),
                         String::new(),
-                    ).unwrap()
+                    )
+                    .unwrap()
                 };
                 // Incoming members are frequent enough to keep resetting the
                 // quiet timer, so the absolute limit (not quiet time) settles A.
@@ -1843,18 +1854,31 @@ mod tests {
                 let ready = collector.take_ready(observed);
                 assert_eq!(ready.len(), 1);
                 assert_eq!(
-                    ready[0].iter().map(PhotoAlbumMember::message_id).collect::<Vec<_>>(),
+                    ready[0]
+                        .iter()
+                        .map(PhotoAlbumMember::message_id)
+                        .collect::<Vec<_>>(),
                     [7, 8, 9]
                 );
                 assert!(collector.take_ready(observed).is_empty());
                 if next_album_id == -43 {
-                    collector.push(member(-43, 11), observed + Duration::from_millis(50)).unwrap();
+                    collector
+                        .push(member(-43, 11), observed + Duration::from_millis(50))
+                        .unwrap();
                     let next = collector.take_ready(observed + Duration::from_millis(800));
                     assert_eq!(next.len(), 1);
-                    assert_eq!(next[0].iter().map(PhotoAlbumMember::message_id).collect::<Vec<_>>(), [10, 11]);
+                    assert_eq!(
+                        next[0]
+                            .iter()
+                            .map(PhotoAlbumMember::message_id)
+                            .collect::<Vec<_>>(),
+                        [10, 11]
+                    );
                 }
             }
-        }).join().unwrap();
+        })
+        .join()
+        .unwrap();
         actor.channel.close().await.unwrap();
     }
 
