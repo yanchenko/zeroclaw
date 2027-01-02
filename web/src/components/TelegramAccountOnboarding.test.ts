@@ -191,14 +191,14 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   const calls: Array<{path:string;body:Record<string,unknown>}>=[];
   let voiceAllowed=false;
   let pending=false;
-  let provider='gpt_live.personal';
+  let provider='gpt_live_subscription.personal';
   globalThis.fetch=async(input,init)=>{
     const path=new URL(String(input),'http://localhost:42617').pathname;
     if(path==='/api/agents/available') return json({agents:[{alias:'agent',enabled:true}]});
     if(path===root+'/status') return json({
       phase:'needs_consent',alias:'personal',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
       candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,voice_provider:provider},
-      verified_identity:null,chat_consent_after_binding:false,chat_allowed:false,voice_allowed:voiceAllowed,voice_available:voiceAllowed,voice_restart_required:pending,voice_eligible:provider==='gpt_live.personal',voice_confirmation:'voice-fixture',
+      verified_identity:null,chat_consent_after_binding:false,chat_allowed:false,voice_allowed:voiceAllowed,voice_available:voiceAllowed,voice_restart_required:pending,voice_eligible:provider==='gpt_live_subscription.personal',voice_confirmation:'voice-fixture',
     });
     assert.equal(path,root+'/voice-consent');
     assert.equal(init?.method,'POST');
@@ -220,7 +220,7 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   assert.equal(calls.length,0,'no automatic consent');
   assert.ok(button('Enable chat'),'Chat remains independent');
   await click('Enable voice calls');
-  assert.deepEqual(calls,[{path:root+'/voice-consent',body:{allow_voice:true,provider:'gpt_live.personal',voice_confirmation:'voice-fixture',confirm_provider:false}}]);
+  assert.deepEqual(calls,[{path:root+'/voice-consent',body:{allow_voice:true,provider:'gpt_live_subscription.personal',voice_confirmation:'voice-fixture',confirm_provider:false}}]);
   assert.ok(rendered().includes('Voice consent saved. A restart is required before calls are available.'));
   assert.equal(button('Enable voice calls'),undefined);
   assert.ok(button('Disable voice calls')?.children.includes('Disable'));
@@ -236,16 +236,16 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   provider='grok_live.other';
   await act(async()=>{intervalCallback?.();await flush();});
   await click('Disable voice calls');
-  assert.deepEqual(calls.map(c=>c.body),[{allow_voice:true,provider:'gpt_live.personal',voice_confirmation:'voice-fixture',confirm_provider:false},{allow_voice:false},{allow_voice:true,provider:'gpt_live.personal',voice_confirmation:'voice-fixture',confirm_provider:false},{allow_voice:false}]);
+  assert.deepEqual(calls.map(c=>c.body),[{allow_voice:true,provider:'gpt_live_subscription.personal',voice_confirmation:'voice-fixture',confirm_provider:false},{allow_voice:false},{allow_voice:true,provider:'gpt_live_subscription.personal',voice_confirmation:'voice-fixture',confirm_provider:false},{allow_voice:false}]);
   assert.equal(button('Enable voice calls'),undefined);
   assert.ok(button('Enable chat'));
   await act(async()=>tree.unmount());
 });
 
-test('one explicit provider-specific Voice confirmation for Gemini and Grok', async () => {
+test('one explicit provider-specific Voice confirmation for configured API and Grok subscription profiles', async () => {
   const root = '/api/telegram-account/onboarding';
   const json = (value: unknown) => new Response(JSON.stringify(value), {headers:{'Content-Type':'application/json'}});
-  for (const provider of ['gemini_live.personal','grok_live.personal']) {
+  for (const provider of ['gemini_live.personal','gpt_live.personal','grok_live.personal','grok_live_subscription.personal']) {
     let pending = false;
     const calls: Record<string,unknown>[] = [];
     globalThis.fetch = async (input,init) => {
@@ -267,7 +267,7 @@ test('one explicit provider-specific Voice confirmation for Gemini and Grok', as
     await act(async()=>{tree=create(createElement(TelegramAccountOnboarding,{channelAlias:'personal',view:'access'}));await flush();});
     const rendered = JSON.stringify(tree.toJSON());
     assert.ok(rendered.includes(provider));
-    assert.ok(rendered.includes(provider.startsWith('gemini') ? 'may incur charges' : 'includes voice access'));
+    assert.ok(rendered.includes(provider.startsWith('grok_live_subscription.') ? 'includes voice access' : 'may incur charges'));
     assert.equal(calls.length,0);
     const button = tree.root.findAllByType('button').find(n=>n.props['aria-label']==='Enable voice calls');
     assert.ok(button);
