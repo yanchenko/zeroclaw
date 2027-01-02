@@ -32,7 +32,8 @@ use zeroclaw_api::{
     channel::{
         ApprovalSource, AskOutcome, AttributedApprovalResponse, Channel, ChannelApprovalRequest,
         ChannelApprovalResponse, ChannelConversationScope, ChannelMessage,
-        ConversationCapabilityReadiness, DeferredMediaStatus, FinalStickerPolicy, ProgressEvent, ProtectedSopGateHandoff, SendMessage, StickerSelection,
+        ConversationCapabilityReadiness, DeferredMediaStatus, FinalStickerPolicy, ProgressEvent,
+        ProtectedSopGateHandoff, SendMessage, StickerSelection,
     },
     media::MediaAttachment,
 };
@@ -4986,7 +4987,12 @@ impl TelegramAccountChannel {
                     None => None,
                 };
                 let (deadline, chat_id, trusted_peer) = match &offer.purpose {
-                    OutboundPurpose::OwnerProactive(..) => (offer.deadline, ChatId::from_private(s.enrollment.owner_chat_id).ok_or_else(|| anyhow::Error::msg("invalid outbound owner chat ID"))?, None),
+                    OutboundPurpose::OwnerProactive(..) => (
+                        offer.deadline,
+                        ChatId::from_private(s.enrollment.owner_chat_id)
+                            .ok_or_else(|| anyhow::Error::msg("invalid outbound owner chat ID"))?,
+                        None,
+                    ),
                     OutboundPurpose::AgentFinal(id) | OutboundPurpose::AgentDraft { id, .. } => {
                         let active = s
                             .active
@@ -5006,7 +5012,12 @@ impl TelegramAccountChannel {
                         };
                         (offer.deadline.min(active.deadline), chat_id, peer)
                     }
-                    OutboundPurpose::ControlPrompt { .. } => (offer.deadline, ChatId::from_private(s.enrollment.owner_chat_id).ok_or_else(|| anyhow::Error::msg("invalid outbound owner chat ID"))?, None),
+                    OutboundPurpose::ControlPrompt { .. } => (
+                        offer.deadline,
+                        ChatId::from_private(s.enrollment.owner_chat_id)
+                            .ok_or_else(|| anyhow::Error::msg("invalid outbound owner chat ID"))?,
+                        None,
+                    ),
                     #[cfg(feature = "channel-speech-to-speech")]
                     OutboundPurpose::LiveNotice(_) | OutboundPurpose::AutoSummary(_) => (
                         offer.deadline,
@@ -5692,8 +5703,16 @@ impl TelegramAccountChannel {
         let recipient = message.recipient.clone();
         let thread_ts = message.thread_ts.clone();
         let text = message.content.clone();
-        let (reservation, media, voice_config) = if let Some((selection, policy_current)) = sticker {
-            (None, Some(OutboundMedia::Sticker { selection, policy_current }), None)
+        let (reservation, media, voice_config) = if let Some((selection, policy_current)) = sticker
+        {
+            (
+                None,
+                Some(OutboundMedia::Sticker {
+                    selection,
+                    policy_current,
+                }),
+                None,
+            )
         } else if let Some((manager, fence)) = voice {
             let (captured, revision, lifetime, media) = self
                 .prepare_outbound_voice(&id, &text, cancel.clone(), &manager, &fence)
@@ -5762,7 +5781,9 @@ impl TelegramAccountChannel {
                     Some(OutboundMediaKind::Document) => {
                         Some(MediaPermission::Document(s.document_permission_revision))
                     }
-                    Some(OutboundMediaKind::Sticker) => Some(MediaPermission::Sticker(s.sticker_permission_revision)),
+                    Some(OutboundMediaKind::Sticker) => {
+                        Some(MediaPermission::Sticker(s.sticker_permission_revision))
+                    }
                     Some(OutboundMediaKind::VoiceNote) => Some(MediaPermission::Voice(
                         reservation
                             .as_ref()
@@ -5771,8 +5792,12 @@ impl TelegramAccountChannel {
                     )),
                 };
                 ensure!(
-                    allowed && s.check_media_permission(permission)
-                        && media.as_ref().and_then(OutboundMedia::sticker_policy).is_none_or(|current| current()),
+                    allowed
+                        && s.check_media_permission(permission)
+                        && media
+                            .as_ref()
+                            .and_then(OutboundMedia::sticker_policy)
+                            .is_none_or(|current| current()),
                     "account send authority denied"
                 );
                 let active = s
@@ -7212,8 +7237,13 @@ impl Channel for TelegramAccountChannel {
                 && policy_current(),
             "account sticker reply denied"
         );
-        self.send_final_bound(message, None, Some((selection, policy_current)), message.cancellation_token.clone())
-            .await
+        self.send_final_bound(
+            message,
+            None,
+            Some((selection, policy_current)),
+            message.cancellation_token.clone(),
+        )
+        .await
     }
 }
 
@@ -8634,6 +8664,39 @@ mod tests {
         channel.stop_native_call(lease.authority()).await.unwrap();
         channel.close().await.unwrap();
         listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_voice_revoke_can_refresh_ticket_only_for_same_identity_epoch() {
+        let dir = private_test_dir();
+        let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let ticket = channel.prepare_native_voice_consent().await.unwrap();
+        channel.revoke_native_voice_consent().await.unwrap();
+        assert!(
+            channel
+                .native_voice_consent_ticket_current(&ticket)
+                .await
+                .is_err()
+        );
+        let refreshed = channel.prepare_native_voice_consent().await.unwrap();
+        assert!(ticket.same_voice_identity_epoch(&refreshed));
+        channel.invalidate_native_identity(epoch).await.unwrap();
+        let new = channel.begin_authorization().await.unwrap();
+        channel
+            .verify_native_identity(
+                new,
+                VerifiedIdentity {
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    ordinary_private: true,
+                },
+            )
+            .await
+            .unwrap();
+        let replacement = channel.prepare_native_voice_consent().await.unwrap();
+        assert!(!refreshed.same_voice_identity_epoch(&replacement));
+        channel.close().await.unwrap();
     }
 
     #[tokio::test]

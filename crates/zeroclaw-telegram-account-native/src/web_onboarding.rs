@@ -3951,6 +3951,211 @@ mod tests {
 
     #[cfg(feature = "gpt-subscription-rtc")]
     #[tokio::test]
+    async fn deliberate_provider_save_replaces_only_voice_authorization_and_keeps_chat() {
+        use zeroclaw_kernel::live_config_authority::LiveConfigAuthority;
+        let (_dir, mut config, scope, vault, first_provider) = paired_gpt_fixture();
+        let second_provider = SpeechToSpeechProviderRef::new("gpt_live_subscription.second");
+        let mut second = config.providers.speech_to_speech.gpt_live_subscription["fixture"].clone();
+        second.voice = Some(zeroclaw_config::providers::GptLiveSubscriptionVoice::Maple);
+        config
+            .providers
+            .speech_to_speech
+            .gpt_live_subscription
+            .insert("second".into(), second);
+        store_gpt_account(&config, "account-a", false).await;
+        config.force_save().await.unwrap();
+        let authority = LiveConfigAuthority::new((*config).clone());
+        let live = authority.live_handle();
+        let controller = WebAccountController::default();
+        let managed = controller
+            .claim_synthetic_native(&config, live.clone(), CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        let channel = managed.host.test_channel();
+        let epoch = verify_gpt_owner(channel.clone()).await;
+        controller.restore_consent(&live).await.unwrap();
+        let token = controller
+            .status(&live, "shared-operator")
+            .await
+            .voice_confirmation
+            .unwrap();
+        controller
+            .set_voice_for_provider(
+                &live,
+                "shared-operator",
+                true,
+                Some(&first_provider),
+                Some(&token),
+                false,
+            )
+            .await
+            .unwrap();
+        let original = vault.read().unwrap();
+        let chat_nonce = original.grant_nonce.clone();
+        let old_voice = vault.remembered_voice(&original).unwrap();
+        assert!(original.voice_requested);
+        assert!(vault.remembered(&original));
+
+        // The actual config commit owns the selection and positive marker
+        // publication. A preview or status poll alone cannot grant anything.
+        let preview = controller
+            .preview_voice_provider_change(
+                &live,
+                "shared-operator",
+                "private",
+                Some(&second_provider),
+            )
+            .await
+            .unwrap();
+        assert!(preview.retain_voice && preview.available);
+        assert_eq!(
+            vault.remembered_voice(&vault.read().unwrap()).unwrap(),
+            old_voice
+        );
+        let _ = controller.status(&live, "shared-operator").await;
+        let guard = authority.begin_config_commit().await.unwrap();
+        assert!(
+            controller
+                .begin_voice_provider_change(
+                    &live,
+                    "other-operator",
+                    "private",
+                    Some(&second_provider),
+                    &preview.confirmation
+                )
+                .await
+                .is_err()
+        );
+        let prepared = controller
+            .begin_voice_provider_change(
+                &live,
+                "shared-operator",
+                "private",
+                Some(&second_provider),
+                &preview.confirmation,
+            )
+            .await
+            .unwrap();
+        assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
+        assert!(vault.remembered(&vault.read().unwrap()));
+        let mut working = guard.current_config();
+        working
+            .channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .voice_provider = Some(second_provider.clone());
+        working.mark_dirty("channels.telegram_account.private.voice_provider");
+        let revision = guard.next_revision().unwrap();
+        working.save_dirty().await.unwrap();
+        guard.publish(revision, working).unwrap();
+        controller
+            .finish_voice_provider_change(&live, prepared)
+            .await
+            .unwrap();
+        drop(guard);
+        let changed = vault.read().unwrap();
+        let new_voice = vault.remembered_voice(&changed).unwrap();
+        assert_eq!(new_voice.provider.as_ref(), Some(&second_provider));
+        assert_ne!(new_voice.nonce, old_voice.nonce);
+        assert_eq!(changed.grant_nonce, chat_nonce);
+        assert!(vault.remembered(&changed) && changed.voice_requested);
+        assert_eq!(changed.scope, scope);
+        assert!(channel.begin_native_call_observation(epoch).await.is_err());
+        let status = controller.status(&live, "shared-operator").await;
+        assert!(
+            status.chat_allowed
+                && status.voice_requested
+                && status.voice_restart_required
+                && !status.voice_allowed
+        );
+        assert!(
+            controller
+                .begin_voice_provider_change(
+                    &live,
+                    "shared-operator",
+                    "private",
+                    Some(&second_provider),
+                    &preview.confirmation
+                )
+                .await
+                .is_err()
+        );
+
+        // A valid same-ref save is a no-op. An explicit clear retains only the
+        // desired On state, not the old marker. A later new selection needs
+        // fresh affirmative proof.
+        let preview = controller
+            .preview_voice_provider_change(
+                &live,
+                "shared-operator",
+                "private",
+                Some(&second_provider),
+            )
+            .await
+            .unwrap();
+        let guard = authority.begin_config_commit().await.unwrap();
+        let prepared = controller
+            .begin_voice_provider_change(
+                &live,
+                "shared-operator",
+                "private",
+                Some(&second_provider),
+                &preview.confirmation,
+            )
+            .await
+            .unwrap();
+        controller
+            .finish_voice_provider_change(&live, prepared)
+            .await
+            .unwrap();
+        drop(guard);
+        assert_eq!(
+            vault.remembered_voice(&vault.read().unwrap()).unwrap(),
+            new_voice
+        );
+        let preview = controller
+            .preview_voice_provider_change(&live, "shared-operator", "private", None)
+            .await
+            .unwrap();
+        assert!(preview.retain_voice && !preview.available);
+        let guard = authority.begin_config_commit().await.unwrap();
+        let prepared = controller
+            .begin_voice_provider_change(
+                &live,
+                "shared-operator",
+                "private",
+                None,
+                &preview.confirmation,
+            )
+            .await
+            .unwrap();
+        let mut working = guard.current_config();
+        working
+            .channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .voice_provider = None;
+        working.mark_dirty("channels.telegram_account.private.voice_provider");
+        let revision = guard.next_revision().unwrap();
+        working.save_dirty().await.unwrap();
+        guard.publish(revision, working).unwrap();
+        controller
+            .finish_voice_provider_change(&live, prepared)
+            .await
+            .unwrap();
+        drop(guard);
+        let cleared = vault.read().unwrap();
+        assert!(cleared.voice_requested && vault.remembered(&cleared));
+        assert!(vault.remembered_voice(&cleared).is_none());
+        assert_eq!(cleared.grant_nonce, chat_nonce);
+        drop(managed);
+    }
+
+    #[cfg(feature = "gpt-subscription-rtc")]
+    #[tokio::test]
     async fn paired_voice_consent_is_restart_scoped_and_account_bound() {
         let (_dir, config, scope, vault, reference) = paired_gpt_fixture();
         let live = zeroclaw_config::live::LiveConfig::new((*config).clone());
