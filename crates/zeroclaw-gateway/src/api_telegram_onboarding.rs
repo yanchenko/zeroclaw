@@ -1616,11 +1616,10 @@ mod tests {
         );
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let diagnostic: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(diagnostic["missing"], true);
-        assert_eq!(diagnostic["trusted"], false);
-        assert_eq!(diagnostic["sha256"], serde_json::Value::Null);
+        assert_eq!(diagnostic["tdlib"]["status"], "missing");
+        assert!(diagnostic["tdlib"].get("sha256").is_none());
         assert_eq!(
-            diagnostic["path"].as_str(),
+            diagnostic["tdlib"]["path"].as_str(),
             root.join("missing-tdlib-fixture").to_str()
         );
         assert_eq!(
@@ -1662,10 +1661,8 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let diagnostic: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(diagnostic["missing"], false);
-        assert_eq!(diagnostic["trusted"], false);
-        // A non-administrator-declared artifact must not be hashed even for diagnostics.
-        assert_eq!(diagnostic["sha256"], serde_json::Value::Null);
+        assert_eq!(diagnostic["tdlib"]["status"], "untrusted");
+        assert!(diagnostic["tdlib"].get("sha256").is_none());
 
         let response = send(
             &paired,

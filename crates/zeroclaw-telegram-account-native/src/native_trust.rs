@@ -611,6 +611,28 @@ mod tests {
     }
 
     #[test]
+    fn artifact_diagnostic_distinguishes_real_file_hash_and_path_failures() {
+        use std::collections::HashMap;
+        let path = Path::new("/usr/bin/true").canonicalize().unwrap();
+        let digest = artifact_digest_for_test(&path).unwrap();
+        let mut checked = HashMap::new();
+        let ready = inspect_artifact(&path, &hex_for_test(&digest), &mut checked);
+        assert_eq!(ready.status, ArtifactReadiness::Ready);
+        assert_eq!(ready.path, None);
+        assert_eq!(checked.get(&path), Some(&digest));
+        let mismatch = inspect_artifact(&path, &"0".repeat(64), &mut checked);
+        assert_eq!(mismatch.status, ArtifactReadiness::HashMismatch);
+        assert_eq!(mismatch.path.as_deref(), path.to_str());
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("absent");
+        assert_eq!(inspect_artifact(&absent, &"0".repeat(64), &mut checked).status, ArtifactReadiness::Missing);
+        let untrusted = dir.path().join("untrusted");
+        std::fs::write(&untrusted, b"fixture").unwrap();
+        assert_eq!(inspect_artifact(&untrusted, &"0".repeat(64), &mut checked).status, ArtifactReadiness::Untrusted);
+        assert!(!checked.contains_key(&untrusted));
+    }
+
+    #[test]
     fn pin_binds_exact_path_sha_wrapper_and_dependency_policy() {
         let path = Path::new("/usr/local/lib/zeroclaw/tdlib/libtdjson.so");
         let pin: NativeTrustPin = serde_json::from_value(fixture()).unwrap();

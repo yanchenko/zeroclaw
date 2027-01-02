@@ -5900,15 +5900,18 @@ mod tests {
         let diagnostic = controller
             .native_library_status(&cfg, "private", "shared-operator")
             .unwrap();
-        assert_eq!(diagnostic.sha256, None);
+        let diagnostic = serde_json::to_value(diagnostic).unwrap();
         assert_eq!(
-            diagnostic.path,
+            diagnostic["tdlib"]["path"],
             plan(&cfg, "private", "agent")
                 .unwrap()
                 .library
                 .to_string_lossy()
+                .as_ref()
         );
-        assert!(!diagnostic.trusted);
+        assert_eq!(diagnostic["tdlib"]["status"], "untrusted");
+        assert!(diagnostic["tdlib"].get("sha256").is_none());
+        assert_eq!(diagnostic["tgcalls"].is_null(), !cfg!(feature = "native-calls"));
         assert!(
             controller
                 .native_library_status(&cfg, "private", "not-paired")
