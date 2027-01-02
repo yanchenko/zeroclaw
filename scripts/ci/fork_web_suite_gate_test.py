@@ -91,6 +91,35 @@ class ResolverTests(unittest.TestCase):
                 self.assertEqual(plan(files, ref)["lanes"], expected)
         self.assertNotIn("web-suite", plan(["web/package.json"], tier="full")["lanes"])
 
+    def test_exact_activation_pr_routes_alias_cli_to_own_binary(self):
+        # #125 head 13017ad: the actual hosted failure was alias_cli:: in
+        # src/lib.rs (0/202); its six tests live under src/main.rs instead.
+        files = [
+            "crates/zeroclaw-config/src/alias_refs.rs",
+            "crates/zeroclaw-config/src/schema.rs",
+            "crates/zeroclaw-gateway/src/api_config.rs",
+            "crates/zeroclaw-gateway/src/api_sections.rs",
+            "crates/zeroclaw-runtime/src/quickstart/mod.rs",
+            "crates/zeroclaw-runtime/src/rpc/dispatch.rs",
+            "docs/book/src/architecture/config-lifecycle.md",
+            "src/alias_cli/mod.rs",
+        ]
+        result = plan(files, "fix/channel-draft-defaults")
+        self.assertEqual(result["lanes"], ["format", "fast"])
+        self.assertEqual(result["plan"]["packages"], [
+            "zeroclaw", "zeroclaw-config", "zeroclaw-gateway", "zeroclaw-runtime",
+        ])
+        self.assertEqual(result["plan"]["tests"], [
+            ("zeroclaw", "bin", "alias_cli::"),
+            ("zeroclaw-config", "lib", "alias_refs::"),
+            ("zeroclaw-config", "lib", "schema::"),
+            ("zeroclaw-gateway", "lib", "api_config::"),
+            ("zeroclaw-gateway", "lib", "api_sections::"),
+            ("zeroclaw-runtime", "lib", "quickstart::"),
+            ("zeroclaw-runtime", "lib", "rpc::"),
+        ])
+        self.assertIn('bin) [[ "$pkg" == zeroclaw && "$target" == alias_cli:: ]] || exit 2; fast_test zeroclaw --bin zeroclaw "$target";;', WORKFLOW)
+
     def test_receipt_changes_with_lane_and_policy(self):
         result = plan(["web/src/pages/AgentChat.tsx"])
         src = region("          # The policy commit", "          def receipt_api(")
