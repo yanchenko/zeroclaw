@@ -335,7 +335,15 @@ test("closing the Add dialog before its creation response cannot stage an accoun
   holdVoiceCreation = true;
   auth.setOidcSession({ ...auth.getOidcSession()!, admin: true, principal_id: "operator" });
   await submitVoiceDialog(await mountAt(`/config/${voiceSection}`));
-  const close = component(renderer!.root, "AddEntityDialog").findByProps({ "aria-label": "Close" });
+  const dialog = component(renderer!.root, "AddEntityDialog");
+  // The submitted alias/type belong to this request until it settles;
+  // closing remains the explicit cancellation affordance.
+  assert.equal(dialog.findByType("input").props.disabled, true);
+  const changeType = dialog.findAllByType("button")
+    .find(button => textOf(button).includes(voiceFamily));
+  assert.ok(changeType);
+  assert.equal(changeType.props.disabled, true);
+  const close = dialog.findByProps({ "aria-label": "Close" });
   await click(close);
   assert.equal(here, `/config/${voiceSection}`);
   await finishVoiceCreation();
