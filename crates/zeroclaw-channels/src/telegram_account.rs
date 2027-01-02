@@ -7511,7 +7511,31 @@ mod tests {
             assert!(descriptor.attachment(vec![0; 129]).is_err());
         }
         assert!(DeferredMediaDescriptor::voice_note(7, 128, 128, 0, "audio/ogg").is_err());
-        assert!(DeferredMediaDescriptor::voice_note(7, 128, 128, 2, "audio/mpeg").is_err());
+        assert!(DeferredMediaDescriptor::voice_note(7, 128, 128, 2, "audio/wav").is_err());
+        let m4a = include_bytes!("testdata/silent.m4a");
+        let descriptor = DeferredMediaDescriptor::voice_note(
+            7,
+            m4a.len() as i64,
+            m4a.len() as i64,
+            1,
+            "audio/mp4",
+        )
+        .unwrap();
+        assert!(
+            descriptor
+                .attachment(b"ID3\x04\0\0\0\0\0\0".to_vec())
+                .is_err()
+        );
+        let mp3 = DeferredMediaDescriptor::audio_file(
+            7,
+            m4a.len() as i64,
+            m4a.len() as i64,
+            1,
+            "audio/mpeg",
+        )
+        .unwrap();
+        assert!(mp3.attachment(m4a.to_vec()).is_err());
+        assert!(DeferredMediaDescriptor::audio_file(7, 128, 128, 1, "video/mp4").is_err());
         assert!(DeferredMediaDescriptor::audio_file(8, 128, 128, 301, "audio/mpeg").is_err());
         assert!(DeferredMediaDescriptor::audio_file(8, 128, 3_000_000, 2, "audio/mpeg").is_err());
     }
