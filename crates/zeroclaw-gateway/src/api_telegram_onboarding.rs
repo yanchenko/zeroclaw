@@ -644,6 +644,8 @@ async fn save_voice_provider(
         Ok(value) => value,
         Err(denied) => return no_store(denied.into_response()),
     };
+    #[cfg(test)]
+    crate::api_config::test_pre_save_pause_gate::pause(&config.config_path).await;
     let prepared = match controller
         .begin_voice_provider_change(
             &state.config,
@@ -1341,6 +1343,107 @@ mod tests {
         headers.remove(header::ORIGIN);
         assert!(!direct_local_origin(peer, &headers, &Method::POST, false));
     }
+    #[tokio::test]
+    async fn admitted_provider_save_retains_config_writer_after_http_request_drops() {
+        use crate::principal_gate::GatewayInboundAuth;
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+        use tower::ServiceExt;
+        use zeroclaw_config::{
+            pairing::PairingGuard,
+            providers::{GeminiLiveSpeechProviderConfig, SpeechToSpeechProviderRef},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.config_path = dir.path().join("config.toml");
+        config.data_dir = dir.path().to_path_buf();
+        config.gateway.require_pairing = true;
+        config.gateway.paired_tokens = vec!["zc_fixture".into()];
+        config
+            .channels
+            .telegram_account
+            .insert("private".into(), TelegramAccountConfig::default());
+        config
+            .providers
+            .speech_to_speech
+            .gemini_live
+            .insert("fixture".into(), GeminiLiveSpeechProviderConfig::default());
+        config.force_save().await.unwrap();
+        let path = config.config_path.clone();
+        let state = AppState {
+            pairing: Arc::new(PairingGuard::from_gateway_config(&config.gateway)),
+            ..crate::api::tests::test_state(config.clone())
+        };
+        let inbound =
+            Arc::new(GatewayInboundAuth::from_config(&config, Arc::clone(&state.pairing)).unwrap());
+        let router = router(
+            WebAccountController::default(),
+            ConfigRouteAuth::new(&inbound, &state.config),
+        )
+        .with_state(state.clone());
+        let build = |suffix: &str, body: serde_json::Value| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/telegram-account/onboarding/voice-provider/{suffix}"
+                ))
+                .header(header::HOST, "localhost:42617")
+                .header(header::ORIGIN, "http://localhost:42617")
+                .header(header::AUTHORIZATION, "Bearer zc_fixture")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+            request
+        };
+        let provider = SpeechToSpeechProviderRef::new("gemini_live.fixture");
+        let preview = router
+            .clone()
+            .oneshot(build(
+                "preview",
+                serde_json::json!({"alias":"private","provider":provider}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), StatusCode::OK);
+        let bytes = preview.into_body().collect().await.unwrap().to_bytes();
+        let proposed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let gate = crate::api_config::test_pre_save_pause_gate::arm(path.clone());
+        let request = tokio::spawn(router.oneshot(build("save", serde_json::json!({"alias":"private","provider":provider,"confirmation":proposed["confirmation"]}))));
+        tokio::time::timeout(std::time::Duration::from_secs(2), gate.wait_paused())
+            .await
+            .unwrap();
+        request.abort();
+        let _ = request.await;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(30),
+                state.begin_config_commit()
+            )
+            .await
+            .is_err(),
+            "admitted native retirement and config publication must remain owned after caller abort"
+        );
+        gate.release();
+        let guard = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            state.begin_config_commit(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            guard.current_config().channels.telegram_account["private"]
+                .voice_provider
+                .as_ref(),
+            Some(&provider)
+        );
+        assert!(!guard.current_config().channels.telegram_account["private"].enabled);
+    }
+
     #[tokio::test]
     async fn actual_onboarding_router_requires_paired_local_operator_and_own_origin() {
         use crate::principal_gate::GatewayInboundAuth;

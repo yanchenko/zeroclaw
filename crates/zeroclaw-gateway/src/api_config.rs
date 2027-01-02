@@ -708,7 +708,7 @@ pub(crate) mod test_pre_save_pause_gate {
         GateHandle { gate }
     }
 
-    pub(super) async fn pause(config_path: &Path) {
+    pub(crate) async fn pause(config_path: &Path) {
         let gate = GATES
             .lock()
             .unwrap()
