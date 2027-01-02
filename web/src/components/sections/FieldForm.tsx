@@ -1919,13 +1919,16 @@ function VoiceProviderSelect({
     isOptionTypeHint(entry.type_hint);
   // Stage, never persist, a unique option. Discard/reset stays explicit: don't
   // recreate a draft that the user just discarded or replace a stale choice.
+  const { discardGeneration } = useConfigDraft();
+  const initialDiscard = useRef(discardGeneration);
   const suggested = useRef(false);
   useEffect(() => {
     const sole = values.length === 1 ? values[0] : undefined;
-    if (value || !sole || optionalVoice || suggested.current) return;
+    if (value || !sole || optionalVoice || suggested.current ||
+        initialDiscard.current !== discardGeneration) return;
     suggested.current = true;
     onChange(sole);
-  }, [value, values, optionalVoice, onChange]);
+  }, [value, values, optionalVoice, onChange, discardGeneration]);
 
   const placeholder = selection === "enum"
     ? optionalVoice && !value ? t("fieldform.voice_provider_default")
