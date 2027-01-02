@@ -1810,6 +1810,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn photo_album_due_at_hard_limit_survives_next_member_before_flush() {
+        let actor = Actor::open().await;
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        std::thread::spawn(move || {
+            for next_album_id in [-42, -43] {
+                let start = Instant::now();
+                let mut collector = PhotoAlbumCollector::default();
+                let member = |album_id, message_id| {
+                    let window = channel.begin_selective_receive_for(epoch).unwrap();
+                    let receipt = channel
+                        .capture_selective_photo_album(window, message_id, now(), album_id)
+                        .unwrap();
+                    PhotoAlbumMember::new(
+                        receipt,
+                        DeferredMediaDescriptor::photo(9, 128, 128, 1, 1).unwrap(),
+                        String::new(),
+                    ).unwrap()
+                };
+                // Incoming members are frequent enough to keep resetting the
+                // quiet timer, so the absolute limit (not quiet time) settles A.
+                for (id, elapsed) in [(7, 0), (8, 650), (9, 1300)] {
+                    let observed = start + Duration::from_millis(elapsed);
+                    collector.push(member(-42, id), observed).unwrap();
+                    assert!(collector.take_ready(observed).is_empty());
+                }
+                // NativeOwner receives a new event before its post-event flush.
+                let observed = start + Duration::from_millis(1501);
+                let insertion = collector.push(member(next_album_id, 10), observed);
+                assert_eq!(insertion.is_ok(), next_album_id != -42);
+                let ready = collector.take_ready(observed);
+                assert_eq!(ready.len(), 1);
+                assert_eq!(
+                    ready[0].iter().map(PhotoAlbumMember::message_id).collect::<Vec<_>>(),
+                    [7, 8, 9]
+                );
+                assert!(collector.take_ready(observed).is_empty());
+                if next_album_id == -43 {
+                    collector.push(member(-43, 11), observed + Duration::from_millis(50)).unwrap();
+                    let next = collector.take_ready(observed + Duration::from_millis(800));
+                    assert_eq!(next.len(), 1);
+                    assert_eq!(next[0].iter().map(PhotoAlbumMember::message_id).collect::<Vec<_>>(), [10, 11]);
+                }
+            }
+        }).join().unwrap();
+        actor.channel.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn audio_projection_only_captures_ordinary_owner_voice_or_audio_metadata() {
         let actor = Actor::open().await;
         let channel = actor.channel.clone();
