@@ -780,7 +780,7 @@ test('verifying the owner never grants messaging or turns on a disabled channel'
     await act(async()=>{confirm.props.onClick();await flush();});
     assert.deepEqual(writes,[{path:root+'/confirm',body:{setup_id:'setup',allow_chat:false,proactive_text_allowed:false}}]);
     const toggle=(label:string)=>tree.root.findAllByType('button').find(n=>n.props.role==='switch' && n.props['aria-label']===label)!;
-    assert.match(JSON.stringify(tree.toJSON()),/42/);
+    assert.match(JSON.stringify(tree.toJSON()),/@fixture/);
     assert.match(JSON.stringify(tree.toJSON()),/Enable the channel/);
     for(const label of ['Text chat','Voice calls']){
       assert.equal(toggle(label).props.disabled,true);

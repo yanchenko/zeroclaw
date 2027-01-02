@@ -349,6 +349,13 @@ test("paired Telegram Behavior mounts exactly one provider selector and commits 
   auth.setOidcSession(null);
   auth.setToken("paired-fixture");
   const root=await mountAt("/config/channels/telegram_account/personal");
+  const behaviorOrder = root.findAll(node =>
+    (node.type === "h2" && textOf(node) === "Contact and messaging") ||
+    (node.type === "button" && textOf(node) === "Save")
+  ).map(node => textOf(node));
+  assert.deepEqual(behaviorOrder, ["Contact and messaging", "Save"], "Behavior's save bar follows all settings");
+  assert.ok(root.findAllByType("p").some(node => textOf(node) === "Agent: agent"));
+  assert.equal(root.findAllByType("summary").some(node => textOf(node) === "Identity details"), false);
   const selector=root.findAllByProps({role:"combobox","aria-label":"Voice Provider"});
   assert.equal(selector.length,1);
   assert.equal(root.findAllByProps({id:"channels.telegram_account.personal.voice_provider"}).length,0);
