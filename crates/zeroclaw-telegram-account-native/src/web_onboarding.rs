@@ -2258,21 +2258,41 @@ impl WebAccountController {
         else {
             return;
         };
-        let mut usable = draft
-            .candidate
-            .as_ref()
-            .is_some_and(DiscoveredEnrollment::is_current);
+        let mut usable = false;
         if let Some(record) = draft.record.as_mut() {
             let chat = revoke_remembered(&draft.plan.config_dir, &record.scope);
             let voice = revoke_remembered_voice(&draft.plan.config_dir, &record.scope);
-            usable &= chat.is_ok() && voice.is_ok();
             record.chat_allowed = false;
             record.proactive_text_allowed = false;
             record.grant_nonce = None;
             record.voice_grant = None;
             record.summary_grant = None;
+            usable = !draft.cancel.is_cancelled()
+                && draft.candidate.as_ref().is_some_and(|candidate| {
+                    candidate.is_current() && candidate.enrollment() == record.scope.enrollment()
+                })
+                && chat.is_ok()
+                && voice.is_ok()
+                && Vault::open(
+                    &draft.plan.config_dir,
+                    &record.scope.state_directory,
+                    &record.scope.alias,
+                )
+                .and_then(|vault| vault.read())
+                .is_ok_and(|saved| {
+                    saved.scope == record.scope
+                        && saved.backend == record.backend
+                        && saved.api_hash == record.api_hash
+                        && saved.database_key == record.database_key
+                        && !saved.chat_allowed
+                        && !saved.proactive_text_allowed
+                        && saved.grant_nonce.is_none()
+                        && saved.voice_grant.is_none()
+                        && saved.summary_grant.is_none()
+                });
         }
         if usable {
+            draft.plan.preview.saved_credentials = true;
             state.phase = "confirm_owner";
         } else {
             draft.cancel.cancel();
