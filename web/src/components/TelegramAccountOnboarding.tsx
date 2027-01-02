@@ -84,6 +84,9 @@ type View = 'bind' | 'access';
 interface Credentials { configured: boolean; api_id: number | null; authenticated_checkpoint: boolean; }
 export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind' }: { channelAlias: string; onBound?: () => void; view?: View }) {
   const [status, setStatus] = useState<Status | null>(null);
+  const [readFailures, setReadFailures] = useState(0);
+  const [statusDenied, setStatusDenied] = useState(false);
+  const statusDeniedRef = useRef(false);
   const [fresh, setFresh] = useState(false);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [credentials, setCredentials] = useState<Credentials | null>(null);
@@ -113,11 +116,13 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
     statusRequest.current = null;
     busyRef.current = false;
     freshRef.current = false;
+    statusDeniedRef.current = true;
+    setStatusDenied(true); setReadFailures(0);
     setBusy(false); setFresh(false); setStatus(null); setError(null);
     prepared.current = false; clearInputs();
   }, [clearInputs, channelAlias]);
   const refresh = useCallback(async () => {
-    if (busyRef.current || (statusRequest.current && !statusRequest.current.signal.aborted)) return;
+    if (statusDeniedRef.current || busyRef.current || (statusRequest.current && !statusRequest.current.signal.aborted)) return;
     const sequence = ++refreshSequence.current;
     const generation = authorityGeneration.current;
     statusRequest.current?.abort();
@@ -139,22 +144,20 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
         setStatus(next);
       }
       freshRef.current = true;
-      setFresh(true);
+      setFresh(true); setReadFailures(0);
     } catch (err) {
       if (!current() || controller.signal.aborted) return;
       if (forbidden(err)) {
         invalidate();
       } else {
         // A transient error never leaves a usable stale QR, prompt or
-        // candidate. The current card may remain to explain retrying.
+        // candidate. Retry the status read, not the enrollment mutation.
         freshRef.current = false;
         setFresh(false);
         prepared.current = false;
         clearInputs();
-        setStatus(currentStatus => currentStatus ? {
-          phase:'unavailable',alias:null,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,chat_consent_after_binding:false,verified_identity:null,
-        } : null);
-        setError('failed');
+        setStatus(null);
+        setReadFailures(count => count + 1);
       }
     } finally {
       if (statusRequest.current === controller) statusRequest.current = null;
@@ -163,7 +166,9 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
   useEffect(() => {
     void refresh();
     const lost = () => invalidate();
-    const replaced = () => { invalidate(); void refresh(); };
+    const replaced = () => {
+      invalidate(); statusDeniedRef.current = false; setStatusDenied(false); void refresh();
+    };
     window.addEventListener(AUTH_EVENTS.unauthorized, lost);
     window.addEventListener(AUTH_EVENTS.reauth, lost);
     window.addEventListener(AUTH_EVENTS.accessLost, lost);
@@ -185,12 +190,12 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
       window.removeEventListener('storage', storageChanged);
     };
   }, [refresh, invalidate]);
-  const available = status !== null;
+  const pollStatus = !statusDenied && readFailures < 3;
   useEffect(() => {
-    if (!available) return;
+    if (!pollStatus) return;
     const timer = window.setInterval(() => { void refresh(); }, 1500);
     return () => window.clearInterval(timer);
-  }, [available, refresh]);
+  }, [pollStatus, refresh]);
   useEffect(() => { setPromptValue(''); }, [status?.setup_id, status?.prompt_id]);
   useEffect(() => { setAllowChat(false); }, [status?.setup_id, status?.candidate?.alias, status?.candidate?.agent,
     status?.candidate?.self_id, status?.candidate?.owner_id, status?.candidate?.owner_chat_id]);
@@ -238,7 +243,15 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
       if (['idle', 'needs_setup', 'restart_required', 'peer_unavailable'].includes(status?.phase ?? '')) void prepare();
     }
   }, [fresh, busy, status?.phase, channelAlias, view]); // one preflight per mounted view or explicit retry
-  if (!status) return null;
+  if (statusDenied) return null;
+  if (!status) return (
+    <Card className="p-5 space-y-4 max-w-3xl">
+      {readFailures > 0 ? <>
+        <p role="alert" className="text-sm text-status-error">{t('telegram_account.phase.unavailable')}</p>
+        <Button variant="ghost" onClick={() => { setReadFailures(0); void refresh(); }}>{t('telegram_account.retry')}</Button>
+      </> : <p role="status" className="text-sm text-pc-text-muted">{t('common.loading')}</p>}
+    </Card>
+  );
 
   const phase = fresh || busy ? status.phase : "unavailable";
   const canStart = fresh && (phase === 'idle' || phase === 'needs_setup');
