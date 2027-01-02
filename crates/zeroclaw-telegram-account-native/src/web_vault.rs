@@ -1103,7 +1103,7 @@ mod tests {
         assert!(vault.remembered_summary(&vault.read().unwrap()).is_none());
         assert!(vault.remembered_voice(&vault.read().unwrap()).is_some());
         let read = vault.read().unwrap();
-        let selected = provider.as_ref().unwrap();
+        let selected = &provider;
         assert!(vault.remembered_voice_matching(
             &read,
             selected,
