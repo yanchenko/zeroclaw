@@ -801,6 +801,7 @@ test('Voice Provider uses one explicit preview and Save, retains desired On and 
   const json=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
   let provider:string|null='gpt_live_subscription.old';
   let actual=true, requested=true, restart=false;
+  let failure:string|null=null;
   const calls:Array<{path:string;body:Record<string,unknown>}>=[]=[];
   globalThis.fetch=async(input,init)=>{
     const path=new URL(String(input),'http://localhost:42617').pathname;
@@ -811,11 +812,11 @@ test('Voice Provider uses one explicit preview and Save, retains desired On and 
       candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,voice_provider:'gpt_live_subscription.old'},
       verified_identity:'@fixture',chat_consent_after_binding:false,chat_allowed:true,proactive_text_allowed:true,channel_enabled:true,
       voice_provider:provider,voice_requested:requested,voice_allowed:actual,voice_available:actual,voice_restart_required:restart,
-      voice_eligible:provider!==null,voice_confirmation:'voice-fixture',
+      voice_eligible:provider!==null && !failure,voice_confirmation:'voice-fixture',voice_unavailable_reason:failure,
     });
     const body=JSON.parse(String(init?.body));calls.push({path,body});
     if(path===root+'/voice-provider/preview') return json({provider:body.provider,confirmation:'preview-fixture',retain_voice:requested,available:body.provider!==null});
-    if(path===root+'/voice-provider/save') {provider=body.provider;actual=false;restart=provider!==null;return new Response(null,{status:204});}
+    if(path===root+'/voice-provider/save') {provider=body.provider;actual=false;restart=provider!==null;failure=null;return new Response(null,{status:204});}
     if(path===root+'/voice-consent') {requested=false;restart=false;return new Response(null,{status:204});}
     assert.fail(path);
   };
@@ -844,6 +845,12 @@ test('Voice Provider uses one explicit preview and Save, retains desired On and 
     assert.equal(toggle('Text chat').props['aria-checked'],true);
     assert.equal(toggle('Voice calls').props['aria-checked'],true);
     assert.match(JSON.stringify(tree.toJSON()),/restart is required/);
+    restart=false; failure='factory_unavailable';
+    await act(async()=>{intervalCallback?.();await flush();});
+    assert.match(JSON.stringify(tree.toJSON()),/Voice could not start/);
+    assert.doesNotMatch(JSON.stringify(tree.toJSON()),/restart is required/);
+    assert.equal(toggle('Text chat').props['aria-checked'],true);
+    assert.equal(toggle('Voice calls').props['aria-checked'],true);
     await select('No provider');
     await save();
     assert.equal(toggle('Text chat').props['aria-checked'],true);
