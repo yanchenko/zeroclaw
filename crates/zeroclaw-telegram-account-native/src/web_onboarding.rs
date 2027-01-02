@@ -4476,6 +4476,114 @@ mod tests {
 
     #[cfg(feature = "gpt-subscription-rtc")]
     #[tokio::test]
+    async fn failed_factory_is_unavailable_and_disconnected_owner_can_clear_selection() {
+        use zeroclaw_kernel::live_config_authority::LiveConfigAuthority;
+        let (_dir, config, scope, vault, provider) = paired_gpt_fixture();
+        store_gpt_account(&config, "account-a", false).await;
+        config.force_save().await.unwrap();
+        let authority = LiveConfigAuthority::new((*config).clone());
+        let live = authority.live_handle();
+        let controller = WebAccountController::default();
+        let managed = controller
+            .claim_synthetic_native(&config, live.clone(), CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        let channel = managed.host.test_channel();
+        verify_gpt_owner(channel.clone()).await;
+        controller.restore_consent(&live).await.unwrap();
+        let token = controller
+            .status(&live, "shared-operator")
+            .await
+            .voice_confirmation
+            .unwrap();
+        controller
+            .set_voice_for_provider(
+                &live,
+                "shared-operator",
+                true,
+                Some(&provider),
+                Some(&token),
+                false,
+            )
+            .await
+            .unwrap();
+        let record = vault.read().unwrap();
+        let grant = vault.remembered_voice(&record).unwrap();
+        let chat = record.grant_nonce.clone();
+        {
+            // Inject failure at the actual local startup factory result, not
+            // at the consent or provider credential boundary.
+            let mut state = controller.0.lock().await;
+            let active = state.active.as_mut().unwrap();
+            assert!(
+                record_voice_factory_result(
+                    active,
+                    grant,
+                    Err(anyhow::anyhow!("fixture factory startup failed"))
+                )
+                .is_none()
+            );
+        }
+        let status = controller.status(&live, "shared-operator").await;
+        assert!(
+            status.chat_allowed
+                && status.voice_requested
+                && !status.voice_restart_required
+                && !status.voice_allowed
+                && !status.voice_eligible
+        );
+        assert_eq!(
+            status.voice_unavailable_reason,
+            Some(VoiceUnavailableReason::FactoryUnavailable)
+        );
+
+        // Actual stopped native owner must not block configuring the selector.
+        managed.control.stop();
+        let status = controller.status(&live, "shared-operator").await;
+        assert_eq!(status.phase, "restart_required");
+        let preview = controller
+            .preview_voice_provider_change(&live, "shared-operator", "private", None)
+            .await
+            .unwrap();
+        assert!(preview.retain_voice && !preview.available);
+        let guard = authority.begin_config_commit().await.unwrap();
+        let prepared = controller
+            .begin_voice_provider_change(
+                &live,
+                "shared-operator",
+                "private",
+                None,
+                &preview.confirmation,
+            )
+            .await
+            .unwrap();
+        let mut working = guard.current_config();
+        working
+            .channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .voice_provider = None;
+        working.mark_dirty("channels.telegram_account.private.voice_provider");
+        let revision = guard.next_revision().unwrap();
+        working.save_dirty().await.unwrap();
+        guard.publish(revision, working).unwrap();
+        controller
+            .finish_voice_provider_change(&live, prepared)
+            .await
+            .unwrap();
+        drop(guard);
+        let retained = vault.read().unwrap();
+        assert_eq!(retained.scope, scope);
+        assert_eq!(retained.grant_nonce, chat);
+        assert!(vault.remembered(&retained) && retained.voice_requested);
+        assert!(vault.remembered_voice(&retained).is_none());
+        drop(managed);
+    }
+
+    #[cfg(feature = "gpt-subscription-rtc")]
+    #[tokio::test]
     async fn paired_voice_consent_is_restart_scoped_and_account_bound() {
         let (_dir, config, scope, vault, reference) = paired_gpt_fixture();
         let live = zeroclaw_config::live::LiveConfig::new((*config).clone());
