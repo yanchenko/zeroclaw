@@ -1,8 +1,7 @@
 //! Rendering and editing the reasoning slot of an existing Telegram draft.
 
 use super::{
-    BodyWithoutToken, LOG_TARGET, SendWithoutUrl, TELEGRAM_MAX_MESSAGE_LENGTH,
-    TelegramChannel,
+    BodyWithoutToken, LOG_TARGET, SendWithoutUrl, TELEGRAM_MAX_MESSAGE_LENGTH, TelegramChannel,
 };
 use zeroclaw_api::channel::Channel;
 use zeroclaw_config::schema::StreamMode;
