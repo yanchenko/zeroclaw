@@ -58,6 +58,8 @@ const voiceSection = "providers.speech_to_speech";
 const voiceFamily = "gpt_live_subscription";
 const voicePrefix = `${voiceSection}.${voiceFamily}.main`;
 let voiceCreation: boolean | undefined;
+let holdVoiceCreation = false;
+let releaseVoiceCreation: (() => void) | undefined;
 
 function respond(path: string, method: string): Response {
   const json = (status: number, body: unknown) =>
@@ -119,6 +121,9 @@ globalThis.fetch = async (input, init) => {
   const path = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
   const method = (init?.method ?? "GET").toUpperCase();
   sent.push({ method, path, body: typeof init?.body === "string" ? init.body : null });
+  if (holdVoiceCreation && method === "POST" && path === `/api/config/sections/${voiceSection}/items/${voiceFamily}`) {
+    await new Promise<void>(resolve => { releaseVoiceCreation = resolve; });
+  }
   return respond(path, method);
 };
 
@@ -208,6 +213,8 @@ beforeEach(() => {
   sent = [];
   here = "";
   voiceCreation = undefined;
+  holdVoiceCreation = false;
+  releaseVoiceCreation = undefined;
   auth.setOidcSession({
     kind: "oidc",
     provider: "oidc.corp",
@@ -290,12 +297,7 @@ for (const created of [true, false]) {
   });
 }
 
-test("the navigator Add dialog forwards the actual creation receipt to the voice subscription form", async () => {
-  voiceCreation = true;
-  auth.setOidcSession({
-    ...auth.getOidcSession()!, admin: true, principal_id: "operator", display_name: "Operator",
-  });
-  const root = await mountAt(`/config/${voiceSection}`);
+async function submitVoiceDialog(root: ReactTestInstance) {
   const add = component(root, "SectionNavigator").findAllByType("button")
     .find(button => String(button.props.title ?? "").includes(voiceSection));
   assert.ok(add);
@@ -309,7 +311,64 @@ test("the navigator Add dialog forwards the actual creation receipt to the voice
   await act(async () => { input.props.onChange({ target: { value: "main" } }); });
   await act(async () => { dialog.findByType("input").props.onKeyDown({ key: "Enter" }); });
   await settle();
+}
+
+async function finishVoiceCreation() {
+  assert.ok(releaseVoiceCreation, "the original creation request is pending");
+  await act(async () => { releaseVoiceCreation?.(); });
+  await settle();
+}
+
+test("the navigator Add dialog forwards the actual creation receipt to the voice subscription form", async () => {
+  voiceCreation = true;
+  auth.setOidcSession({
+    ...auth.getOidcSession()!, admin: true, principal_id: "operator", display_name: "Operator",
+  });
+  await submitVoiceDialog(await mountAt(`/config/${voiceSection}`));
   assert.equal(here, `/config/${voiceSection}/${voiceFamily}/main`);
   assert.match(textOf(renderer!.root.findByProps({ id: `${voicePrefix}.auth_profile` })), /openai-codex:default/);
+  assert.equal(sent.filter(r => r.method === "PATCH").length, 0);
+});
+
+test("closing the Add dialog before its creation response cannot stage an account or reopen the form", async () => {
+  voiceCreation = true;
+  holdVoiceCreation = true;
+  auth.setOidcSession({ ...auth.getOidcSession()!, admin: true, principal_id: "operator" });
+  await submitVoiceDialog(await mountAt(`/config/${voiceSection}`));
+  const close = component(renderer!.root, "AddEntityDialog").findByProps({ "aria-label": "Close" });
+  await click(close);
+  assert.equal(here, `/config/${voiceSection}`);
+  await finishVoiceCreation();
+  assert.equal(here, `/config/${voiceSection}`);
+  assert.ok(!textOf(renderer!.root).includes("openai-codex:default"));
+  assert.equal(sent.filter(r => r.method === "PATCH").length, 0);
+});
+
+test("a creation receipt from a previous operator cannot stage a profile for their replacement", async () => {
+  voiceCreation = true;
+  holdVoiceCreation = true;
+  auth.setOidcSession({ ...auth.getOidcSession()!, admin: true, principal_id: "operator-old" });
+  await addAlias(await mountAt(`/config/${voiceSection}/${voiceFamily}`), "main");
+  await act(async () => {
+    auth.setOidcSession({ ...auth.getOidcSession()!, principal_id: "operator-new", csrf_token: "csrf-new" });
+  });
+  await finishVoiceCreation();
+  const profile = renderer!.root.findByProps({ id: `${voicePrefix}.auth_profile` });
+  assert.match(textOf(profile), /Select OAuth profile/);
+  assert.equal(sent.filter(r => r.method === "PATCH").length, 0);
+});
+
+test("leaving the alias list while creation is pending revokes the automatic suggestion", async () => {
+  voiceCreation = true;
+  holdVoiceCreation = true;
+  auth.setOidcSession({ ...auth.getOidcSession()!, admin: true, principal_id: "operator" });
+  await addAlias(await mountAt(`/config/${voiceSection}/${voiceFamily}`), "main");
+  const back = component(renderer!.root, "AliasListView").findAllByType("button")
+    .find(button => textOf(button).trim() === "Back");
+  assert.ok(back);
+  await click(back);
+  assert.equal(here, `/config/${voiceSection}`);
+  await finishVoiceCreation();
+  assert.ok(!textOf(renderer!.root).includes("openai-codex:default"));
   assert.equal(sent.filter(r => r.method === "PATCH").length, 0);
 });
