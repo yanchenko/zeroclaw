@@ -197,12 +197,17 @@ pub(crate) fn dispatch_tool_name(name: &str, dispatch: ToolDispatchContext<'_>) 
 /// Resolve capture admission from the executor's live callable registry and
 /// approval manager. Tool names alone do not grant native trust.
 fn may_read_before_write(tool: &dyn Tool, dispatch: ToolDispatchContext<'_>) -> bool {
-    if !matches!(tool.name(), "file_write" | "file_edit")
-        || tool.tool_provenance() != ToolProvenance::Native
-        || dispatch.approval.is_some_and(|approval| {
-            approval.approval_requirement("file_read") == ApprovalRequirement::Prompt
-        })
-    {
+    matches!(tool.name(), "file_write" | "file_edit")
+        && tool.tool_provenance() == ToolProvenance::Native
+        && native_file_read_admitted(dispatch)
+}
+
+// One authority check for auxiliary reads and consumers of host-provided
+// workspace file references. A name alone cannot prove native file access.
+pub(crate) fn native_file_read_admitted(dispatch: ToolDispatchContext<'_>) -> bool {
+    if dispatch.approval.is_some_and(|approval| {
+        approval.approval_requirement("file_read") == ApprovalRequirement::Prompt
+    }) {
         return false;
     }
     match resolve_dispatch_tool("file_read", dispatch, None) {
