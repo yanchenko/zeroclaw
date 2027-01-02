@@ -20,6 +20,7 @@
 // On error: structured ApiError envelope binds inline to the field by .path.
 
 import {
+  Fragment,
   forwardRef,
   useCallback,
   useEffect,
@@ -1394,8 +1395,18 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       return () => window.removeEventListener("beforeunload", handler);
     }, [unsavedCount]);
 
+    const formClass = inlineSaveBar
+      ? "flex flex-col"
+      : "flex flex-col gap-4 pb-20 flex-1 min-h-full";
+    // The adjacent editor owns its own requests and state. Keep its keyed
+    // slot mounted even if the generic fields are loading or unavailable.
+    const supplement = afterFields && <Fragment key="after-fields">{afterFields}</Fragment>;
+    const renderIncomplete = (content: ReactNode) => supplement
+      ? <div className={formClass}>{content}{supplement}</div>
+      : content;
+
     if (loading) {
-      return (
+      return renderIncomplete(
         <div className="flex items-center justify-center py-12">
           <div
             className="size-8 loading-ring"
@@ -1407,7 +1418,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     // The write may already have succeeded. If its readback failed, don't
     // present an older value as saved or allow another edit against it.
     if (loadError) {
-      return (
+      return renderIncomplete(
         <div className="surface-panel p-4 flex items-center gap-3">
           <p role="alert" className="text-sm text-status-error">{loadError}</p>
           <Button size="sm" onClick={() => void reload()}>{t("common.retry")}</Button>
@@ -1428,7 +1439,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       filter.trim().length === 0;
 
     if (trulyEmpty && !enabledEntry) {
-      return null;
+      return renderIncomplete(null);
     }
 
     const renderFieldRow = (f: ListResponseEntry, alwaysDeletable = false) => (
@@ -1469,13 +1480,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     );
 
     return (
-      <div
-        className={
-          inlineSaveBar
-            ? "flex flex-col"
-            : "flex flex-col gap-4 pb-20 flex-1 min-h-full"
-        }
-      >
+      <div className={formClass}>
         {/* flex-1 + min-h-full stretches the form to fill the scroll area so
           the sticky save bar anchors to the viewport bottom even with a
           short field list. pb-20 reserves room so the last field isn't
@@ -1644,7 +1649,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
           );
         })}
 
-        {afterFields}
+        {supplement}
 
         {/* Sticky footer bar — pinned to the bottom of the scrolling form
           area so Save is always visible without scrolling. Status (unsaved
