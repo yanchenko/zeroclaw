@@ -155,6 +155,8 @@ function BoolSwitch({
 interface FieldFormProps {
   /** Dotted prefix to fetch fields under, e.g. `model_providers.anthropic`. */
   prefix: string;
+  /** Claim the one-time account suggestion for a server-confirmed new subscription. */
+  claimNewVoiceProfile?: (path: string) => boolean;
   /** Called after a successful save; parent typically advances or refreshes. */
   onSaved?: () => void;
   /** Hide the trash icon (per-prop reset) when the parent doesn't want it. */
@@ -864,6 +866,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
   function FieldForm(
     {
       prefix,
+      claimNewVoiceProfile,
       onSaved,
       showDelete = true,
       title,
@@ -1423,6 +1426,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       <FieldRow
         key={f.path}
         entry={f}
+        claimNewVoiceProfile={claimNewVoiceProfile}
         toolAgent={toolAgent}
         mcpTransport={resolveMcpTransport(f.path, entries, draft)}
         requiredByTransport={requiredByTransport}
@@ -1841,6 +1845,7 @@ function SecretMapBlock({
 
 interface FieldRowProps {
   entry: ListResponseEntry;
+  claimNewVoiceProfile?: (path: string) => boolean;
   value: string;
   invalidNumber?: boolean;
   onChange: (v: string, badNumberInput?: boolean) => void;
@@ -1892,17 +1897,20 @@ function speechProviderSelection(entry: ListResponseEntry) {
 
 function VoiceProviderSelect({
   entry,
+  claimNewVoiceProfile,
   selection,
   value,
   onChange,
 }: {
   entry: ListResponseEntry;
+  claimNewVoiceProfile?: (path: string) => boolean;
   selection: NonNullable<ReturnType<typeof speechProviderSelection>>;
   value: string;
   onChange: (value: string) => void;
 }) {
   const [profiles, setProfiles] = useState<string[] | null>(null);
   const [failed, setFailed] = useState(false);
+  const maySuggest = useRef<boolean | null>(null);
   useEffect(() => {
     if (selection === "enum") return;
     let controller: AbortController | undefined;
@@ -1929,6 +1937,7 @@ function VoiceProviderSelect({
           session?.provider === next?.provider && session?.admin === next?.admin) return;
       token = nextToken;
       session = next;
+      maySuggest.current = false;
       load();
     };
     load();
@@ -1945,18 +1954,24 @@ function VoiceProviderSelect({
   const values = selection === "enum" ? entry.enum_variants ?? [] : profiles ?? [];
   const optionalVoice = selection === "enum" && entry.path.endsWith(".voice") &&
     isOptionTypeHint(entry.type_hint);
-  // Stage, never persist, a unique option. Discard/reset stays explicit: don't
-  // recreate a draft that the user just discarded or replace a stale choice.
+  // The typed model/voice defaults already arrive from the server. Only a
+  // server-confirmed new subscription may suggest a sole account, once, in
+  // the draft. A later visit or an explicit reset never recreates that draft.
   const { discardGeneration } = useConfigDraft();
   const initialDiscard = useRef(discardGeneration);
-  const suggested = useRef(false);
   useEffect(() => {
-    const sole = values.length === 1 ? values[0] : undefined;
-    if (value || !sole || optionalVoice || suggested.current ||
-        initialDiscard.current !== discardGeneration) return;
-    suggested.current = true;
-    onChange(sole);
-  }, [value, values, optionalVoice, onChange, discardGeneration]);
+    if (maySuggest.current === null) {
+      maySuggest.current = selection !== "enum" && !!claimNewVoiceProfile?.(entry.path);
+    }
+    if (!maySuggest.current) return;
+    if (value || failed || initialDiscard.current !== discardGeneration) {
+      maySuggest.current = false;
+      return;
+    }
+    if (profiles === null) return;
+    maySuggest.current = false;
+    if (profiles.length === 1 && profiles[0]) onChange(profiles[0]);
+  }, [claimNewVoiceProfile, entry.path, selection, value, profiles, failed, onChange, discardGeneration]);
 
   const placeholder = selection === "enum"
     ? optionalVoice && !value ? t("fieldform.voice_provider_default")
@@ -1985,6 +2000,7 @@ function VoiceProviderSelect({
 
 function FieldRow({
   entry,
+  claimNewVoiceProfile,
   value,
   invalidNumber,
   onChange,
@@ -2315,6 +2331,7 @@ function FieldRow({
         ) : voiceSelection ? (
           <VoiceProviderSelect
             entry={entry}
+            claimNewVoiceProfile={claimNewVoiceProfile}
             selection={voiceSelection}
             value={value}
             onChange={onChange}

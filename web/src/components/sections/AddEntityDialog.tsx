@@ -21,6 +21,7 @@ import {
   getMapKeys,
   selectSectionItem,
   type SectionInfo,
+  type SelectItemResponse,
 } from "../../lib/api";
 import { suggestConfigAlias } from "../../lib/configAlias";
 import SectionPicker from "./SectionPicker";
@@ -35,8 +36,8 @@ function validateAlias(alias: string): string | null {
 interface AddEntityDialogProps {
   section: SectionInfo;
   onClose: () => void;
-  /** Called with the new entity's form URL once created. */
-  onCreated: (url: string) => void;
+  /** Called with the entity form URL and the gateway creation receipt. */
+  onCreated: (url: string, selected: SelectItemResponse) => void;
 }
 
 export default function AddEntityDialog({
@@ -96,14 +97,16 @@ export default function AddEntityDialog({
     setError(null);
     try {
       if (isTyped) {
-        await selectSectionItem(section.key, type as string, trimmed);
+        const selected = await selectSectionItem(section.key, type as string, trimmed);
         onCreated(
           `/config/${encodeURIComponent(section.key)}/${encodeURIComponent(type as string)}/${encodeURIComponent(trimmed)}`,
+          selected,
         );
       } else {
-        await selectSectionItem(section.key, trimmed);
+        const selected = await selectSectionItem(section.key, trimmed);
         onCreated(
           `/config/${encodeURIComponent(section.key)}/${encodeURIComponent(trimmed)}`,
+          selected,
         );
       }
     } catch (e) {

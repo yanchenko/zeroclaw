@@ -289,3 +289,27 @@ for (const created of [true, false]) {
     assert.equal(sent.filter(r => r.method === "PATCH").length, 0);
   });
 }
+
+test("the navigator Add dialog forwards the actual creation receipt to the voice subscription form", async () => {
+  voiceCreation = true;
+  auth.setOidcSession({
+    ...auth.getOidcSession()!, admin: true, principal_id: "operator", display_name: "Operator",
+  });
+  const root = await mountAt(`/config/${voiceSection}`);
+  const add = component(root, "SectionNavigator").findAllByType("button")
+    .find(button => String(button.props.title ?? "").includes(voiceSection));
+  assert.ok(add);
+  await click(add);
+  const picker = component(renderer!.root, "AddEntityDialog").findAllByType("button")
+    .find(button => textOf(button).includes("GPT Live Subscription"));
+  assert.ok(picker);
+  await click(picker);
+  const dialog = component(renderer!.root, "AddEntityDialog");
+  const input = dialog.findByType("input");
+  await act(async () => { input.props.onChange({ target: { value: "main" } }); });
+  await act(async () => { dialog.findByType("input").props.onKeyDown({ key: "Enter" }); });
+  await settle();
+  assert.equal(here, `/config/${voiceSection}/${voiceFamily}/main`);
+  assert.match(textOf(renderer!.root.findByProps({ id: `${voicePrefix}.auth_profile` })), /openai-codex:default/);
+  assert.equal(sent.filter(r => r.method === "PATCH").length, 0);
+});
