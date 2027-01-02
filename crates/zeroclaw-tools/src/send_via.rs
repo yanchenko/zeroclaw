@@ -3142,7 +3142,7 @@ mod tests {
         };
         let ch = Arc::new(StubChannel::with_attachments("email"));
         ch.final_ready.store(true, Ordering::SeqCst);
-        let (tool, routing) = attachment_tool(
+        let (mut tool, _) = attachment_tool(
             security,
             ch.clone(),
             mail_group(true),
@@ -3158,13 +3158,16 @@ mod tests {
         );
         assert_eq!(ch.sent.read().len(), 1);
         for (path, expected) in [(outside.to_str().unwrap(), false), ("inside.txt", true)] {
-            *routing.lock().unwrap() = TurnRoutingState::with_final_origin(FinalReplyOrigin::new(
-                "email.default".into(),
-                ch.clone(),
-                "ana@example.com".into(),
-                "bound".into(),
-                || true,
-            ));
+            let routing = Arc::new(Mutex::new(TurnRouting::with_final_origin(
+                FinalReplyOrigin::new(
+                    "email.default".into(),
+                    ch.clone(),
+                    "ana@example.com".into(),
+                    "bound".into(),
+                    || true,
+                ),
+            )));
+            tool.routing = routing.clone();
             let result = tool
                 .execute(json!({"target":"mail","attachments":[path]}))
                 .await
@@ -3188,7 +3191,7 @@ mod tests {
             ..StubChannel::new("email")
         });
         ch.final_ready.store(true, Ordering::SeqCst);
-        let (tool, routing) = attachment_tool(
+        let (mut tool, _) = attachment_tool(
             fx.security(),
             ch.clone(),
             mail_group(true),
@@ -3197,13 +3200,16 @@ mod tests {
         for path in ["large.txt", "valid.txt", "bad!.txt", "valid.txt"] {
             let successful = path == "valid.txt"
                 && std::fs::metadata(fx.workspace.join(path)).unwrap().len() > 0;
-            *routing.lock().unwrap() = TurnRoutingState::with_final_origin(FinalReplyOrigin::new(
-                "email.default".into(),
-                ch.clone(),
-                "ana@example.com".into(),
-                "bound".into(),
-                || true,
-            ));
+            let routing = Arc::new(Mutex::new(TurnRouting::with_final_origin(
+                FinalReplyOrigin::new(
+                    "email.default".into(),
+                    ch.clone(),
+                    "ana@example.com".into(),
+                    "bound".into(),
+                    || true,
+                ),
+            )));
+            tool.routing = routing.clone();
             let result = tool
                 .execute(json!({"target":"mail","attachments":[path]}))
                 .await
