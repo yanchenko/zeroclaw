@@ -223,6 +223,13 @@ test('Bind identity recovers initial status failure without remount and stops af
   await act(async()=>{intervalCallback?.();await flush();});
   assert.deepEqual(tree.root.findAllByType('input').map(n=>n.props.type),['radio','radio']);
   assert.equal(tree.root.findAllByProps({role:'alert'}).length,0);
+  response=503;
+  for(let i=0;i<3;i++) await act(async()=>{intervalCallback?.();await flush();});
+  assert.equal(intervalCallback,null,'automatic recovery is bounded across consecutive failures');
+  assert.equal(tree.root.findAllByType('input').length,0);
+  response=200;
+  await act(async()=>{tree.root.findAllByType('button').find(n=>n.children.includes('Retry'))!.props.onClick();await flush();});
+  assert.deepEqual(tree.root.findAllByType('input').map(n=>n.props.type),['radio','radio']);
   response=403;
   await act(async()=>{intervalCallback?.();await flush();});
   assert.equal(intervalCallback,null,'authorization denial stops automatic polling');
