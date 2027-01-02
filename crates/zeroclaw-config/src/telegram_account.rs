@@ -360,6 +360,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn selected_voice_changes_retire_only_voice_and_summary_before_persisting() {
+        use crate::providers::{
+            GptLiveSubscriptionSpeechProviderConfig, SpeechToSpeechProviderRef,
+        };
+        for change_selection in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut config, root) = fixture(temp.path());
+            for alias in ["first", "second", "unrelated"] {
+                config
+                    .providers
+                    .speech_to_speech
+                    .gpt_live_subscription
+                    .insert(
+                        alias.into(),
+                        GptLiveSubscriptionSpeechProviderConfig {
+                            auth_profile: Some(format!("openai-codex:{alias}")),
+                            ..Default::default()
+                        },
+                    );
+            }
+            config
+                .channels
+                .telegram_account
+                .get_mut("personal")
+                .unwrap()
+                .voice_provider = Some(SpeechToSpeechProviderRef::new(
+                "gpt_live_subscription.first",
+            ));
+            fs::write(
+                root.join("summary-grant"),
+                "0123456789abcdef0123456789abcdef",
+            )
+            .unwrap();
+            config.force_save().await.unwrap();
+            let old = config.clone();
+            // Changes to a provider this account did not select must not
+            // retire its independently granted text or voice.
+            config
+                .providers
+                .speech_to_speech
+                .gpt_live_subscription
+                .get_mut("unrelated")
+                .unwrap()
+                .auth_profile = Some("openai-codex:another".into());
+            config.mark_dirty(
+                "providers.speech_to_speech.gpt_live_subscription.unrelated.auth_profile",
+            );
+            config.save_dirty().await.unwrap();
+            for marker in [CHAT_GRANT_MARKER, "voice-grant", "summary-grant"] {
+                assert!(has_marker(&root, marker).unwrap());
+            }
+            if change_selection {
+                config
+                    .channels
+                    .telegram_account
+                    .get_mut("personal")
+                    .unwrap()
+                    .voice_provider = Some(SpeechToSpeechProviderRef::new(
+                    "gpt_live_subscription.second",
+                ));
+                config.mark_dirty("channels.telegram_account.personal.voice_provider");
+            } else {
+                config
+                    .providers
+                    .speech_to_speech
+                    .gpt_live_subscription
+                    .get_mut("first")
+                    .unwrap()
+                    .auth_profile = Some("openai-codex:changed".into());
+                config.mark_dirty(
+                    "providers.speech_to_speech.gpt_live_subscription.first.auth_profile",
+                );
+            }
+            config.save_dirty().await.unwrap();
+            assert!(has_marker(&root, CHAT_GRANT_MARKER).unwrap());
+            assert!(!has_marker(&root, "voice-grant").unwrap());
+            assert!(!has_marker(&root, "summary-grant").unwrap());
+            // A -> B -> A through the real persisted writer, even before any
+            // native watcher notices the intermediate publication.
+            old.force_save().await.unwrap();
+            assert!(has_marker(&root, CHAT_GRANT_MARKER).unwrap());
+            assert!(!has_marker(&root, "voice-grant").unwrap());
+            assert!(!has_marker(&root, "summary-grant").unwrap());
+        }
+    }
+
+    #[tokio::test]
     async fn supported_save_observes_binding_already_removed_on_disk() {
         for delete_profile in [false, true] {
             let temp = tempfile::tempdir().unwrap();

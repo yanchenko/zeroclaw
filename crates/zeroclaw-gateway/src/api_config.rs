@@ -4747,6 +4747,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn telegram_voice_provider_selection_alone_preserves_channel_generation() {
+        use zeroclaw_config::{
+            providers::SpeechToSpeechProviderRef, schema::TelegramAccountConfig,
+        };
+        let mut old = zeroclaw_config::schema::Config::default();
+        old.channels
+            .telegram_account
+            .insert("personal".into(), TelegramAccountConfig::default());
+        let mut new = old.clone();
+        new.channels
+            .telegram_account
+            .get_mut("personal")
+            .unwrap()
+            .voice_provider = Some(SpeechToSpeechProviderRef::new(
+            "gpt_live_subscription.default",
+        ));
+        assert_eq!(
+            channel_generation_projection(&old),
+            channel_generation_projection(&new)
+        );
+        // Actual behavior/activation changes still require the normal drain.
+        new.channels
+            .telegram_account
+            .get_mut("personal")
+            .unwrap()
+            .enabled = true;
+        assert_ne!(
+            channel_generation_projection(&old),
+            channel_generation_projection(&new)
+        );
+    }
+
     #[tokio::test]
     async fn channel_generation_is_not_retired_when_config_save_fails() {
         let tmp = tempfile::tempdir().unwrap();
@@ -9195,7 +9228,9 @@ mod tests {
             ),
             (
                 "gpt_live_subscription.call.voice",
-                serde_json::json!(["sol","arbor","breeze","cove","ember","juniper","maple","spruce","vale"]),
+                serde_json::json!([
+                    "sol", "arbor", "breeze", "cove", "ember", "juniper", "maple", "spruce", "vale"
+                ]),
             ),
             (
                 "grok_live.call.model",
