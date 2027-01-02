@@ -8672,6 +8672,229 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn voice_switch_preserves_ordinary_chat_and_retires_old_call_authority() {
+        let dir = private_test_dir();
+        let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let chat = channel.prepare_native_chat_consent().await.unwrap();
+        channel
+            .grant_native_chat_consent_with_proactive(chat, true)
+            .await
+            .unwrap();
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        let cutoff = unix_now().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while unix_now().unwrap() <= cutoff {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let (tx, mut inbound) = async_mpsc::channel(1);
+        let worker = channel.clone();
+        let listener = ::zeroclaw_spawn::spawn!(async move { worker.listen(tx).await });
+        let (receipt, update) = capture(&channel, epoch, "fixture".into());
+        channel
+            .submit_selective_text(receipt, update)
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(COMMAND_TIMEOUT, inbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(channel.admit_inbound(&msg).await.unwrap());
+        channel
+            .inbound_runtime_bound(&msg, "agent", "history")
+            .await
+            .unwrap();
+        channel.start_typing("42").await.unwrap();
+
+        // Capture the next ordinary receive before the Voice provider is
+        // switched. It must not be rejected as a pre-grant message afterward.
+        let date = unix_now().unwrap();
+        let worker = channel.clone();
+        let pending = std::thread::spawn(move || {
+            let window = worker.begin_selective_receive_for(epoch)?;
+            worker.capture_selective_receive(window, 8, date)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        let stale_observation = channel.begin_native_call_observation(epoch).await.unwrap();
+        let observation = channel.begin_native_call_observation(epoch).await.unwrap();
+        assert!(
+            channel
+                .admit_native_incoming_call(observation, 42, 19, -31)
+                .await
+                .unwrap()
+        );
+        let lease = channel
+            .take_native_incoming_call(epoch)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // This proactive send has already passed the local enqueue boundary
+        // when the provider switch revokes the previous Voice permission.
+        let proactive = SendMessage::new("proactive fixture", "42");
+        let mut sending = Box::pin(channel.send_from_agent("agent", &proactive));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(sending.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let proactive_offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        channel.revoke_native_voice_consent().await.unwrap();
+        assert!(lease.cancellation().is_cancelled());
+        assert!(
+            channel
+                .check_native_call(epoch, lease.authority())
+                .await
+                .is_err()
+        );
+        assert!(channel.begin_native_call_observation(epoch).await.is_err());
+        assert!(channel.supports_outbound_send());
+        assert_eq!(
+            channel.claim_native_typing(epoch).await.unwrap(),
+            Some(true)
+        );
+        let proactive_claim = channel
+            .claim_outbound_for(epoch, proactive_offer)
+            .await
+            .unwrap();
+        channel
+            .validate_native_claim(epoch, &proactive_claim)
+            .await
+            .unwrap();
+        proactive_claim.begin_native_handoff().unwrap();
+        assert_eq!(
+            channel
+                .complete_native_claim(epoch, proactive_claim, SubmissionOutcome::Delivered)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Delivered
+        );
+        sending.await.unwrap();
+
+        channel
+            .submit_selective_text(
+                pending,
+                TextUpdate {
+                    chat_id: ChatId::new(42).unwrap(),
+                    sender_id: 42,
+                    message_id: 8,
+                    sent_at_secs: date,
+                    ordinary_private_human: true,
+                    safe_unforwarded_non_ephemeral: true,
+                    body: "captured before Voice switch".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let pending_msg = tokio::time::timeout(COMMAND_TIMEOUT, inbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let voice = channel.prepare_native_voice_consent().await.unwrap();
+        channel.grant_native_voice_consent(voice).await.unwrap();
+        assert!(
+            channel
+                .record_native_incoming_call(stale_observation, 42, 20, -32)
+                .await
+                .is_err()
+        );
+        assert!(channel.admit_inbound(&pending_msg).await.unwrap());
+        channel.stop_typing("42").await.unwrap();
+        assert_eq!(
+            channel.claim_native_typing(epoch).await.unwrap(),
+            Some(false)
+        );
+
+        let reply = SendMessage::reply_to(&msg, "ordinary response");
+        let (sent, ()) = tokio::join!(channel.send_final(&reply), async {
+            let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+            assert_eq!(claim.text(), "ordinary response");
+            channel.validate_native_claim(epoch, &claim).await.unwrap();
+            claim.begin_native_handoff().unwrap();
+            assert_eq!(
+                channel
+                    .complete_native_claim(epoch, claim, SubmissionOutcome::Delivered)
+                    .await
+                    .unwrap(),
+                SubmissionOutcome::Delivered
+            );
+        });
+        sent.unwrap();
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn identity_invalidation_retires_authorized_chat_handoff_and_allows_idempotent_revocation()
+     {
+        let dir = private_test_dir();
+        let (channel, mut outbound, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let (msg, listener) = bound_text(&channel, epoch).await;
+        let response = SendMessage::reply_to(&msg, "response");
+        let mut waiter = Box::pin(channel.send_final(&response));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        let offer = tokio::time::timeout(COMMAND_TIMEOUT, outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = channel.claim_outbound_for(epoch, offer).await.unwrap();
+        channel.validate_native_claim(epoch, &claim).await.unwrap();
+        channel.invalidate_identity().await.unwrap();
+        assert!(claim.begin_native_handoff().is_err());
+        channel.revoke_native_voice_consent().await.unwrap();
+        channel.revoke_native_chat_consent().await.unwrap();
+        assert!(!channel.native_transport_is_sealed());
+        assert_eq!(
+            channel
+                .complete_native_claim(epoch, claim, SubmissionOutcome::Rejected)
+                .await
+                .unwrap(),
+            SubmissionOutcome::Rejected
+        );
+        assert!(waiter.await.is_err());
+        let ticket = channel.begin_authorization().await.unwrap();
+        let epoch = channel
+            .verify_native_identity(
+                ticket,
+                VerifiedIdentity {
+                    self_id: 11,
+                    owner_id: 42,
+                    owner_chat_id: 42,
+                    ordinary_private: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(channel.begin_native_call_observation(epoch).await.is_err());
+        let worker = channel.clone();
+        assert!(
+            std::thread::spawn(move || worker.begin_selective_receive_for(epoch))
+                .join()
+                .unwrap()
+                .is_err()
+        );
+        channel.close().await.unwrap();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn explicit_voice_revoke_can_refresh_ticket_only_for_same_identity_epoch() {
         let dir = private_test_dir();
         let (channel, _, _) = enrolled(dir.path().join("receipts.sqlite")).await;
