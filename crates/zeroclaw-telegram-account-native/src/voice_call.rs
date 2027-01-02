@@ -1807,6 +1807,22 @@ mod prepared_live_input_tests {
     #[cfg(feature = "web-onboarding")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queued_outgoing_call_cannot_dial_after_managed_provider_retirement() {
+        // The real wrapper deliberately permits one native load per process.
+        // Run this fake ABI transport scenario in its own test process rather
+        // than resetting the latch or racing the group-read ABI fixture.
+        const CHILD: &str = "ZEROCLAW_OUTGOING_ABI_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "voice_call::prepared_live_input_tests::queued_outgoing_call_cannot_dial_after_managed_provider_retirement", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
         let mut actor = Actor::open().await;
         let (_route, first, listener, _rx) = actor.accepted_voice_route(PlaybackMode::Legacy).await;
         actor
