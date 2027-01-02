@@ -4625,15 +4625,9 @@ mod tests {
         let guard = authority.begin_config_commit().await.unwrap();
         let revision = guard.next_revision().unwrap();
         let mut updated = guard.current_config();
-        updated
-            .channels
-            .telegram_account
-            .get_mut("private")
-            .unwrap()
-            .excluded_tools
-            .push("fixture".into());
-        // An unrelated field does not alter exact selected provider or peer.
-        updated.mark_dirty("channels.telegram_account.private.excluded_tools");
+        updated.pacing.step_timeout_secs = Some(120);
+        // A Pacing edit does not alter the channel-generation projection.
+        updated.mark_dirty("pacing.step_timeout_secs");
         updated.save_dirty().await.unwrap();
         guard.publish(revision, updated).unwrap();
         drop(guard);
