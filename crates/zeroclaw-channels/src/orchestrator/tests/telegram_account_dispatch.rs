@@ -3664,9 +3664,7 @@ async fn telegram_account_photo_without_vision_does_not_download() {
 #[cfg(feature = "channel-telegram-account")]
 struct DocumentModelProvider {
     native_tools: bool,
-    reference: String,
-    encoding: &'static str,
-    expected_tool_result: String,
+    reads: Vec<(String, &'static str, String)>,
     calls: StdMutex<Vec<Vec<(String, String)>>>,
     block_after_read: bool,
     read_started: tokio::sync::Notify,
@@ -3729,12 +3727,21 @@ impl ModelProvider for DocumentModelProvider {
             calls.len() == 1
         };
         if first {
-            assert!(
-                request
-                    .messages
-                    .iter()
-                    .any(|m| m.content.contains(&self.reference))
-            );
+            let content = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .unwrap();
+            let mut previous = None;
+            for (reference, _, _) in &self.reads {
+                let offset = content
+                    .content
+                    .find(reference)
+                    .expect("authorized reference absent");
+                assert!(previous.is_none_or(|old| old < offset));
+                previous = Some(offset);
+            }
             assert!(
                 request
                     .tools
@@ -3742,25 +3749,33 @@ impl ModelProvider for DocumentModelProvider {
             );
             Ok(zeroclaw_providers::ChatResponse {
                 text: None,
-                tool_calls: vec![zeroclaw_providers::ToolCall {
-                    id: "read-doc".into(),
-                    name: "file_read".into(),
-                    arguments:
-                        serde_json::json!({"path": self.reference, "encoding": self.encoding})
-                            .to_string(),
-                    extra_content: None,
-                }],
+                tool_calls: self
+                    .reads
+                    .iter()
+                    .enumerate()
+                    .map(
+                        |(index, (reference, encoding, _))| zeroclaw_providers::ToolCall {
+                            id: format!("read-doc-{index}"),
+                            name: "file_read".into(),
+                            arguments: serde_json::json!({"path": reference, "encoding": encoding})
+                                .to_string(),
+                            extra_content: None,
+                        },
+                    )
+                    .collect(),
                 usage: None,
                 reasoning_content: None,
             })
         } else {
             if self.block_after_read {
-                assert!(
-                    request
-                        .messages
-                        .iter()
-                        .any(|m| m.content.contains(&self.expected_tool_result))
-                );
+                for (_, _, expected_tool_result) in &self.reads {
+                    assert!(
+                        request
+                            .messages
+                            .iter()
+                            .any(|m| m.content.contains(expected_tool_result))
+                    );
+                }
                 self.read_started.notify_one();
                 return std::future::pending().await;
             }
@@ -3790,16 +3805,21 @@ impl ::zeroclaw_api::attribution::Attributable for DocumentModelProvider {
 #[cfg(feature = "channel-telegram-account")]
 #[tokio::test]
 async fn telegram_account_document_requires_selected_native_reader_and_exact_path() {
+    use crate::telegram_account::MediaAlbumMember;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    for (pdf, native_tools, reader, deny_path, revoke, retire_after_read) in [
-        (false, true, true, false, false, None), // preserve UTF-8 reader behavior
-        (true, true, true, false, false, None),  // binary reads round-trip PDF bytes
-        (true, false, true, false, false, None),
-        (true, true, false, false, false, None),
-        (true, true, true, true, false, None),
-        (true, true, true, false, true, None),
-        (true, true, true, false, false, Some(false)), // revoke Chat after successful read
-        (false, true, true, false, false, Some(true)), // delete exact document after successful read
+    for (album, pdf, native_tools, reader, deny_path, revoke, retire_after_read) in [
+        (false, false, true, true, false, false, None), // preserve UTF-8 reader behavior
+        (false, true, true, true, false, false, None),  // binary reads round-trip PDF bytes
+        (false, true, false, true, false, false, None),
+        (false, true, true, false, false, false, None),
+        (false, true, true, true, true, false, None),
+        (false, true, true, true, false, true, None),
+        (false, true, true, true, false, false, Some(false)), // revoke Chat after successful read
+        (false, false, true, true, false, false, Some(true)), // delete exact document after successful read
+        (true, true, true, true, false, false, None), // PDF + CSV in native message-ID order
+        (true, true, true, true, true, false, None),  // second path denied; neither file stored
+        (true, true, true, true, false, true, None),  // revoke after first native download
+        (true, true, true, true, false, false, Some(true)), // delete second member after read
     ] {
         let dir = crate::telegram_account::private_test_dir();
         let workspace = dir.path().join("workspace");
@@ -3820,18 +3840,26 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
                 "utf8",
             )
         };
-        let expected_tool_result = if pdf {
-            STANDARD.encode(&data)
-        } else {
-            String::from_utf8(data.clone()).unwrap()
-        };
-        let name = zeroclaw_tools::embedded_resource::content_hash_name(&data, extension);
-        let reference = format!("uploads/{name}");
+        let mut documents = vec![(data, extension, mime, encoding)];
+        if album {
+            documents.push((b"private,album,fixture".to_vec(), "csv", "text/csv", "utf8"));
+        }
+        let reads = documents
+            .iter()
+            .map(|(data, extension, _, encoding)| {
+                let name = zeroclaw_tools::embedded_resource::content_hash_name(data, extension);
+                let reference = format!("uploads/{name}");
+                let expected = if *encoding == "base64" {
+                    STANDARD.encode(data)
+                } else {
+                    String::from_utf8(data.clone()).unwrap()
+                };
+                (reference, *encoding, expected)
+            })
+            .collect::<Vec<_>>();
         let provider = Arc::new(DocumentModelProvider {
             native_tools,
-            reference: reference.clone(),
-            encoding,
-            expected_tool_result: expected_tool_result.clone(),
+            reads: reads.clone(),
             calls: StdMutex::new(Vec::new()),
             block_after_read: retire_after_read.is_some(),
             read_started: tokio::sync::Notify::new(),
@@ -3850,7 +3878,11 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
             workspace_dir: workspace.clone(),
             autonomy: AutonomyLevel::Full,
             file_read_allowed_patterns: if deny_path {
-                vec!["**/unrelated.txt".into()]
+                if album {
+                    vec![reads[0].0.clone()]
+                } else {
+                    vec!["**/unrelated.txt".into()]
+                }
             } else {
                 vec![]
             },
@@ -3882,13 +3914,59 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
         )
         .await;
         inner.tools_registry = Arc::new(assembled.tools);
-        let descriptor =
-            DeferredMediaDescriptor::document(7, data.len() as i64, data.len() as i64, mime)
-                .unwrap();
-        let msg = f
-            .media_candidate(7, "read this file", descriptor)
-            .await
+        let descriptors = documents
+            .iter()
+            .enumerate()
+            .map(|(index, (data, _, mime, _))| {
+                DeferredMediaDescriptor::document(
+                    7 + index as i32,
+                    data.len() as i64,
+                    data.len() as i64,
+                    mime,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let msg = if album {
+            let channel = f.channel.clone();
+            let epoch = f.epoch;
+            let now = wall();
+            let members = std::thread::spawn({
+                let descriptors = descriptors.clone();
+                move || {
+                    descriptors
+                        .into_iter()
+                        .enumerate()
+                        .rev()
+                        .map(|(index, descriptor)| {
+                            let window = channel.begin_selective_receive_for(epoch).unwrap();
+                            let receipt = channel
+                                .capture_selective_album(
+                                    window,
+                                    7 + index as u64,
+                                    now,
+                                    -55,
+                                    descriptor.kind(),
+                                )
+                                .unwrap();
+                            MediaAlbumMember::new(receipt, descriptor, format!("document {index}"))
+                                .unwrap()
+                        })
+                        .collect()
+                }
+            })
+            .join()
             .unwrap();
+            f.channel.submit_selective_album(members).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), f.incoming.lock().await.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        } else {
+            f.media_candidate(7, "read this file", descriptors[0])
+                .await
+                .unwrap()
+        };
         let mut ordinary = msg.clone();
         ordinary.id = "ordinary-document".into();
         ordinary.content = "ordinary after document".into();
@@ -3915,31 +3993,40 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
         let mut rx = f.take_native_media_receiver().await.unwrap();
         if native_tools && reader {
             let native = async {
-                let offer = tokio::time::timeout(Duration::from_secs(3), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let claim = f.claim_native_media(f.epoch, offer).await.unwrap();
-                f.authorize_media_download(f.epoch, &claim).await.unwrap();
-                if revoke {
-                    f.revoke().await;
-                    assert!(f.authorize_media_read(f.epoch, &claim).await.is_err());
-                } else {
-                    f.authorize_media_read(f.epoch, &claim).await.unwrap();
-                    f.complete_native_media(f.epoch, claim, data.clone())
+                for (index, (descriptor, (data, _, _, _))) in
+                    descriptors.iter().zip(&documents).enumerate()
+                {
+                    let offer = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let claim = f.claim_native_media(f.epoch, offer).await.unwrap();
+                    assert_eq!(claim.descriptor(), *descriptor);
+                    f.authorize_media_download(f.epoch, &claim).await.unwrap();
+                    if revoke && index + 1 == documents.len() {
+                        f.revoke().await;
+                        assert!(f.authorize_media_read(f.epoch, &claim).await.is_err());
+                    } else {
+                        f.authorize_media_read(f.epoch, &claim).await.unwrap();
+                        f.complete_native_media(f.epoch, claim, data.clone())
+                            .await
+                            .unwrap();
+                    }
+                }
+                if let Some(delete) = retire_after_read {
+                    provider.read_started.notified().await;
+                    if delete {
+                        f.retire_deleted_native_messages(
+                            f.epoch,
+                            42,
+                            vec![if album { 8 } else { 7 }],
+                        )
                         .await
                         .unwrap();
-                    if let Some(delete) = retire_after_read {
-                        provider.read_started.notified().await;
-                        if delete {
-                            f.retire_deleted_native_messages(f.epoch, 42, vec![7])
-                                .await
-                                .unwrap();
-                        } else {
-                            f.revoke().await;
-                        }
-                        tx.send(ordinary).await.unwrap();
+                    } else {
+                        f.revoke().await;
                     }
+                    tx.send(ordinary).await.unwrap();
                 }
                 drop(tx);
             };
@@ -3965,27 +4052,35 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
             );
         }
         let allowed = native_tools && reader && !deny_path && !revoke;
-        assert_eq!(workspace.join(&reference).exists(), allowed);
         {
             let calls = provider.calls.lock().unwrap();
-            if allowed {
-                assert_eq!(std::fs::read(workspace.join(&reference)).unwrap(), data);
-                assert!(
-                    !calls[0]
-                        .iter()
-                        .any(|(_, text)| text.contains(&expected_tool_result))
-                );
-                assert!(
-                    calls
-                        .iter()
-                        .skip(1)
-                        .flatten()
-                        .any(|(_, text)| text.contains(&expected_tool_result)),
-                    "real file_read tool result must reach the model"
-                );
-            } else {
+            for ((reference, _, expected_tool_result), (data, _, _, _)) in
+                reads.iter().zip(&documents)
+            {
+                assert_eq!(workspace.join(reference).exists(), allowed);
+                if allowed {
+                    assert_eq!(std::fs::read(workspace.join(reference)).unwrap(), *data);
+                    assert!(
+                        !calls[0]
+                            .iter()
+                            .any(|(_, text)| text.contains(expected_tool_result))
+                    );
+                    assert!(
+                        calls
+                            .iter()
+                            .skip(1)
+                            .flatten()
+                            .any(|(_, text)| text.contains(expected_tool_result)),
+                        "real file_read tool result must reach the model"
+                    );
+                }
+            }
+            if !allowed {
                 assert!(calls.is_empty());
             }
+        }
+        if album && allowed && retire_after_read.is_none() {
+            assert_eq!(f.sent_count(), 1, "album must produce one response");
         }
         f.close().await.unwrap();
     }
