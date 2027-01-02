@@ -118,21 +118,21 @@ test('a restored private binding enables Chat only after verification', async ()
   let tree!:ReactTestRenderer;
   await act(async()=>{tree=create(createElement(TelegramAccountOnboarding,{channelAlias:"personal",view:"access"}));await flush();});
   assert.equal(tree.root.findAllByType('input').length,0);
-  await act(async()=>{tree.root.findAllByType('button').find(n=>n.children.includes('Finish setup'))!.props.onClick();await flush();});
+  await act(async()=>{tree.root.findAllByType('button').find(n=>n.children.includes('Confirm contact'))!.props.onClick();await flush();});
   assert.deepEqual(calls,[{path:root+'/confirm',body:{setup_id:'setup-fixture',allow_chat:false,proactive_text_allowed:false}}]);
   await act(async()=>{intervalCallback?.();await flush();});
-  const consent=tree.root.findAllByType('button').find(n=>n.props['aria-label']==='Enable chat')!;
+  const consent=tree.root.findAllByType('button').find(n=>n.props.role==='switch' && n.props['aria-label']==='Text chat' && n.props['aria-checked']===false)!;
   assert.equal(consent.props.disabled,false);
   await act(async()=>{consent.props.onClick();await flush();});
   assert.deepEqual(calls,[{path:root+'/confirm',body:{setup_id:'setup-fixture',allow_chat:false,proactive_text_allowed:false}},{path:root+'/consent',body:{allow_chat:true,proactive_text_allowed:false}}]);
-  const notifications=()=>tree.root.findAllByType('input').find(n=>n.props['aria-label']==='Allow proactive text')!;
+  const notifications=()=>tree.root.findAllByType('button').find(n=>n.props.role==='switch' && n.props['aria-label']==='Proactive text')!;
   const lastConsent=()=>calls[calls.length-1]!.body;
-  assert.equal(notifications().props.checked,false);
-  await act(async()=>{notifications().props.onChange({target:{checked:true}});await flush();});
+  assert.equal(notifications().props['aria-checked'],false);
+  await act(async()=>{notifications().props.onClick();await flush();});
   assert.deepEqual(lastConsent(),{allow_chat:true,proactive_text_allowed:true});
-  await act(async()=>{notifications().props.onChange({target:{checked:false}});await flush();});
+  await act(async()=>{notifications().props.onClick();await flush();});
   assert.deepEqual(lastConsent(),{allow_chat:true,proactive_text_allowed:false});
-  await act(async()=>{tree.root.findAllByType('button').find(n=>n.props['aria-label']==='Disable chat')!.props.onClick();await flush();});
+  await act(async()=>{tree.root.findAllByType('button').find(n=>n.props.role==='switch' && n.props['aria-label']==='Text chat' && n.props['aria-checked']===true)!.props.onClick();await flush();});
   assert.deepEqual(lastConsent(),{allow_chat:false,proactive_text_allowed:false});
   await act(async()=>tree.unmount());
 });
@@ -178,7 +178,7 @@ test('credential change discards typed secrets and ignores an older status reply
   assert.ok(!rendered.includes('secret-fixture'));
   assert.ok(!rendered.includes('999999'));
   assert.ok(!rendered.includes('old-secret-user'));
-  assert.equal(tree.root.findAllByType('button').some(n=>n.children.includes('Finish setup')),false);
+  assert.equal(tree.root.findAllByType('button').some(n=>n.children.includes('Confirm contact')),false);
   await act(async()=>tree.unmount());
 });
 
@@ -209,10 +209,15 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
   let tree!:ReactTestRenderer;
   await act(async()=>{tree=create(createElement(TelegramAccountOnboarding,{channelAlias:'personal',view:'access'}));await flush();});
-  const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label) || n.props['aria-label']===label);
+  const button=(label:string)=>tree.root.findAllByType('button').find(n=>{
+    if(label==='Enable voice calls'||label==='Disable voice calls') return n.props.role==='switch' &&
+      n.props['aria-label']==='Voice calls' && n.props['aria-checked']===(label==='Disable voice calls') && !n.props.disabled;
+    if(label==='Enable chat') return n.props.role==='switch' && n.props['aria-label']==='Text chat' && !n.props['aria-checked'];
+    return n.children.includes(label) || n.props['aria-label']===label;
+  });
   const click=async(label:string)=>act(async()=>{button(label)!.props.onClick();await flush();});
   const rendered=()=>JSON.stringify(tree.toJSON());
-  assert.ok(button('Enable voice calls')?.children.includes('Enable'));
+  assert.ok(button('Enable voice calls'));
   assert.ok(rendered().includes('Incoming calls from your verified contact are answered automatically'));
   assert.equal(calls.length,0,'no automatic consent');
   assert.ok(button('Enable chat'),'Chat remains independent');
@@ -220,7 +225,7 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   assert.deepEqual(calls,[{path:root+'/voice-consent',body:{allow_voice:true,provider:'gpt_live_subscription.personal',voice_confirmation:'voice-fixture',confirm_provider:false}}]);
   assert.ok(rendered().includes('Voice consent saved. A restart is required before calls are available.'));
   assert.equal(button('Enable voice calls'),undefined);
-  assert.ok(button('Disable voice calls')?.children.includes('Disable'));
+  assert.ok(button('Disable voice calls'));
   await click('Disable voice calls');
   assert.deepEqual(calls[calls.length-1]?.body,{allow_voice:false});
   assert.ok(button('Enable chat'));
@@ -228,7 +233,7 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   // The backend, not the button click, reports a currently installed provider.
   pending=false;voiceAllowed=true;
   await act(async()=>{intervalCallback?.();await flush();});
-  assert.ok(button('Disable voice calls')?.children.includes('Disable'));
+  assert.ok(button('Disable voice calls'));
   // Explicit revocation remains available even if the reported provider is no longer selectable.
   provider='grok_live.other';
   await act(async()=>{intervalCallback?.();await flush();});
@@ -266,11 +271,11 @@ test('one explicit provider-specific Voice confirmation for configured API and G
     assert.ok(rendered.includes(provider));
     assert.ok(rendered.includes(provider.startsWith('grok_live_subscription.') ? 'includes voice access' : 'may incur charges'));
     assert.equal(calls.length,0);
-    const button = tree.root.findAllByType('button').find(n=>n.props['aria-label']==='Enable voice calls');
+    const button = tree.root.findAllByType('button').find(n=>n.props.role==='switch' && n.props['aria-label']==='Voice calls' && !n.props['aria-checked'] && !n.props.disabled);
     assert.ok(button);
     await act(async()=>{button.props.onClick();await flush();});
     assert.deepEqual(calls,[{allow_voice:true,provider,voice_confirmation:'provider-fixture',confirm_provider:true}]);
-    assert.ok(tree.root.findAllByType('button').some(node=>node.props['aria-label']==='Disable chat'));
+    assert.ok(tree.root.findAllByType('button').some(node=>node.props.role==='switch' && node.props['aria-label']==='Text chat' && node.props['aria-checked']===true));
     await act(async()=>tree.unmount());
   }
 });
@@ -295,7 +300,7 @@ test('Voice enable refuses an obsolete rendered scope after status or paired aut
   const flush=async()=>{for(let i=0;i<3;i++) await new Promise<void>(resolve=>setImmediate(resolve));};
   let tree!:ReactTestRenderer;
   await act(async()=>{tree=create(createElement(TelegramAccountOnboarding,{channelAlias:'personal',view:'access'}));await flush();});
-  const enable=()=>tree.root.findAllByType('button').find(n=>n.props['aria-label']==='Enable voice calls');
+  const enable=()=>tree.root.findAllByType('button').find(n=>n.props.role==='switch' && n.props['aria-label']==='Voice calls' && !n.props['aria-checked'] && !n.props.disabled);
   const old=enable()!.props.onClick;
   owner=43;provider='gemini_live.personal';
   await act(async()=>{intervalCallback?.();await flush();});
@@ -743,4 +748,140 @@ test('Bind identity recovers initial status failure without remount and stops af
   assert.equal(intervalCallback,null,'authorization denial stops automatic polling');
   assert.equal(tree.root.findAllByType('input').length,0);
   await act(async()=>tree.unmount());
+});
+
+test('verifying the owner never grants messaging or turns on a disabled channel', async () => {
+  const root='/api/telegram-account/onboarding';
+  const json=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+  const candidate={alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42};
+  let phase='confirm_owner', channelEnabled=false, chatAllowed=false;
+  const writes:Array<{path:string;body:Record<string,unknown>}>=[]=[];
+  globalThis.fetch=async(input,init)=>{
+    const path=new URL(String(input),'http://localhost:42617').pathname;
+    if(path===root+'/status') return json({
+      phase, alias:'personal',setup_id:phase==='confirm_owner'?'setup':null,prompt:null,prompt_id:null,qr_matrix:null,
+      candidate, verified_identity:'@fixture', chat_allowed:chatAllowed, proactive_text_allowed:false,
+      channel_enabled:channelEnabled,chat_consent_after_binding:false,voice_requested:false,
+      voice_provider:null,voice_allowed:false,voice_available:false,voice_restart_required:false,voice_eligible:false,
+    });
+    const body=JSON.parse(String(init?.body));
+    writes.push({path,body});
+    if(path===root+'/confirm') phase='bound_disabled';
+    else if(path===root+'/consent') chatAllowed=body.allow_chat;
+    else assert.fail(path);
+    return new Response(null,{status:204});
+  };
+  const flush=async()=>{for(let i=0;i<4;i++)await new Promise<void>(resolve=>setImmediate(resolve));};
+  let tree!:ReactTestRenderer;
+  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding,{channelAlias:'personal',view:'access'}));await flush();});
+  try {
+    assert.equal(tree.root.findAllByType('input').filter(n=>n.props.type==='checkbox').length,0);
+    const confirm=tree.root.findAllByType('button').find(n=>n.children.includes('Confirm contact'))!;
+    await act(async()=>{confirm.props.onClick();await flush();});
+    assert.deepEqual(writes,[{path:root+'/confirm',body:{setup_id:'setup',allow_chat:false,proactive_text_allowed:false}}]);
+    const toggle=(label:string)=>tree.root.findAllByType('button').find(n=>n.props.role==='switch' && n.props['aria-label']===label)!;
+    assert.match(JSON.stringify(tree.toJSON()),/42/);
+    assert.match(JSON.stringify(tree.toJSON()),/Enable the channel/);
+    for(const label of ['Text chat','Voice calls']){
+      assert.equal(toggle(label).props.disabled,true);
+      assert.equal(toggle(label).props['aria-checked'],false);
+    }
+    channelEnabled=true;phase='needs_consent';
+    await act(async()=>{intervalCallback?.();await flush();});
+    assert.equal(toggle('Text chat').props.disabled,false);
+    await act(async()=>{toggle('Text chat').props.onClick();await flush();});
+    assert.deepEqual(writes.at(-1),{path:root+'/consent',body:{allow_chat:true,proactive_text_allowed:false}});
+    assert.equal(toggle('Text chat').props['aria-checked'],true);
+    assert.equal(toggle('Voice calls').props['aria-checked'],false);
+  } finally {await act(async()=>tree.unmount());}
+});
+
+test('Voice Provider uses one explicit preview and Save, retains desired On and Chat across change and clear', async () => {
+  const root='/api/telegram-account/onboarding';
+  const json=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+  let provider:string|null='gpt_live_subscription.old';
+  let actual=true, requested=true, restart=false;
+  const calls:Array<{path:string;body:Record<string,unknown>}>=[]=[];
+  globalThis.fetch=async(input,init)=>{
+    const path=new URL(String(input),'http://localhost:42617').pathname;
+    if(path==='/api/config/resolve-alias-source') return json({values:['gpt_live_subscription.old','grok_live_subscription.new']});
+    if(path===root+'/status') return json({
+      phase:'connected',alias:'personal',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
+      // The old identity presentation is not authoritative about the selected provider.
+      candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,voice_provider:'gpt_live_subscription.old'},
+      verified_identity:'@fixture',chat_consent_after_binding:false,chat_allowed:true,proactive_text_allowed:true,channel_enabled:true,
+      voice_provider:provider,voice_requested:requested,voice_allowed:actual,voice_available:actual,voice_restart_required:restart,
+      voice_eligible:provider!==null,voice_confirmation:'voice-fixture',
+    });
+    const body=JSON.parse(String(init?.body));calls.push({path,body});
+    if(path===root+'/voice-provider/preview') return json({provider:body.provider,confirmation:'preview-fixture',retain_voice:requested,available:body.provider!==null});
+    if(path===root+'/voice-provider/save') {provider=body.provider;actual=false;restart=provider!==null;return new Response(null,{status:204});}
+    if(path===root+'/voice-consent') {requested=false;restart=false;return new Response(null,{status:204});}
+    assert.fail(path);
+  };
+  const flush=async()=>{for(let i=0;i<4;i++)await new Promise<void>(resolve=>setImmediate(resolve));};
+  let tree!:ReactTestRenderer;
+  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding,{channelAlias:'personal',view:'access',configuredVoiceProvider:provider}));await flush();});
+  try {
+    const toggle=(label:string)=>tree.root.findAllByType('button').find(n=>n.props.role==='switch' && n.props['aria-label']===label)!;
+    const selector=()=>tree.root.findAllByType('button').find(n=>n.props.role==='combobox' && n.props['aria-label']==='Voice Provider')!;
+    const select=async(label:string)=>act(async()=>{
+      selector().props.onClick();await flush();
+      tree.root.findAllByType('button').find(n=>n.props.role==='option' && n.findAllByType('span').some(span=>span.children.includes(label)))!.props.onClick();
+      await flush();
+    });
+    const save=async()=>act(async()=>{tree.root.findAllByType('button').find(n=>n.children.includes('Save voice provider'))!.props.onClick();await flush();});
+    assert.equal(calls.length,0);
+    assert.equal(toggle('Text chat').props['aria-checked'],true);
+    assert.equal(toggle('Voice calls').props['aria-checked'],true);
+    await select('grok_live_subscription.new');
+    assert.deepEqual(calls,[{path:root+'/voice-provider/preview',body:{alias:'personal',provider:'grok_live_subscription.new'}}]);
+    assert.equal(toggle('Voice calls').props['aria-checked'],true);
+    await save();
+    assert.deepEqual(calls.at(-1),{path:root+'/voice-provider/save',body:{alias:'personal',provider:'grok_live_subscription.new',confirmation:'preview-fixture'}});
+    assert.equal(toggle('Text chat').props['aria-checked'],true);
+    assert.equal(toggle('Voice calls').props['aria-checked'],true);
+    assert.match(JSON.stringify(tree.toJSON()),/restart is required/);
+    await select('No provider');
+    await save();
+    assert.equal(toggle('Text chat').props['aria-checked'],true);
+    assert.equal(toggle('Voice calls').props['aria-checked'],true);
+    assert.match(JSON.stringify(tree.toJSON()),/Choose a voice provider/);
+    assert.equal(toggle('Voice calls').props.disabled,false,'requested but unavailable Voice can be explicitly turned off');
+    await act(async()=>{toggle('Voice calls').props.onClick();await flush();});
+    assert.deepEqual(calls.at(-1),{path:root+'/voice-consent',body:{allow_voice:false}});
+    assert.equal(toggle('Voice calls').props['aria-checked'],false);
+    assert.equal(toggle('Text chat').props['aria-checked'],true);
+  } finally {await act(async()=>tree.unmount());}
+});
+
+test('an unbound account can select a Voice Provider without granting or initiating login', async () => {
+  const root='/api/telegram-account/onboarding';
+  const json=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+  const calls:Array<{path:string;body:Record<string,unknown>}>=[]=[];
+  globalThis.fetch=async(input,init)=>{
+    const path=new URL(String(input),'http://localhost:42617').pathname;
+    if(path==='/api/config/resolve-alias-source') return json({values:['gemini_live.personal']});
+    if(path===root+'/status') return json({phase:'idle',alias:null,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,chat_allowed:false,verified_identity:null});
+    const body=JSON.parse(String(init?.body));calls.push({path,body});
+    if(path===root+'/voice-provider/preview') return json({provider:body.provider,confirmation:'unbound-fixture',retain_voice:false,available:true});
+    if(path===root+'/voice-provider/save') return new Response(null,{status:204});
+    assert.fail(path);
+  };
+  const flush=async()=>{for(let i=0;i<4;i++)await new Promise<void>(resolve=>setImmediate(resolve));};
+  let tree!:ReactTestRenderer;
+  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding,{channelAlias:'personal',view:'access',configuredVoiceProvider:null}));await flush();});
+  try {
+    assert.match(JSON.stringify(tree.toJSON()),/Bind identity/);
+    const selector=tree.root.findAllByType('button').find(n=>n.props.role==='combobox' && n.props['aria-label']==='Voice Provider')!;
+    await act(async()=>{selector.props.onClick();await flush();});
+    const option=tree.root.findAllByType('button').find(n=>n.props.role==='option' && n.findAllByType('span').some(span=>span.children.includes('gemini_live.personal')))!;
+    await act(async()=>{option.props.onClick();await flush();});
+    const save=tree.root.findAllByType('button').find(n=>n.children.includes('Save voice provider'))!;
+    await act(async()=>{save.props.onClick();await flush();});
+    assert.deepEqual(calls,[
+      {path:root+'/voice-provider/preview',body:{alias:'personal',provider:'gemini_live.personal'}},
+      {path:root+'/voice-provider/save',body:{alias:'personal',provider:'gemini_live.personal',confirmation:'unbound-fixture'}},
+    ]);
+  } finally {await act(async()=>tree.unmount());}
 });

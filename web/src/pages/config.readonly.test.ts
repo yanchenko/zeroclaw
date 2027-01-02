@@ -102,6 +102,7 @@ function respond(path: string, method: string): Response {
         return json(200, {
           entries: [
             {path: `${prefix}.enabled`,category:"channels",kind:"boolean",type_hint:"bool",value:"false",populated:true,is_secret:false,tab:"Behavior"},
+            {path: `${prefix}.voice_provider`,category:"channels",kind:"alias-ref",type_hint:"SpeechToSpeechProviderRef",alias_source:"speech_to_speech_providers",value:"gpt_live_subscription.personal",populated:true,is_secret:false,tab:"Behavior"},
             ...Object.entries({
               account_generation: accountEnrolled ? "1820981033123" : "0",
               api_id: accountEnrolled ? "98765" : "0", self_id: accountEnrolled ? "11" : "0",
@@ -276,6 +277,7 @@ test("Telegram Account keeps Behavior, Bind identity and read-only native diagno
   assert.ok(tabs.includes("Native status"));
   assert.equal(tabs.includes("Connection"), false);
   assert.equal(root.findAllByProps({ id: "channels.telegram_account.personal.native_library" }).length, 0);
+  assert.equal(root.findAllByProps({ id: "channels.telegram_account.personal.voice_provider" }).length, 0, "provider change cannot use generic Config save/form");
   assert.deepEqual(writes(), []);
 });
 
