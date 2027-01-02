@@ -192,6 +192,8 @@ interface FieldFormProps {
    *  the sticky viewport-bottom behavior would conflict with sibling
    *  content rendered below the form. */
   inlineSaveBar?: boolean;
+  /** Adjacent settings rendered before the form’s save footer. */
+  afterFields?: ReactNode;
 }
 
 /** Imperative handle the parent uses to flush unsaved changes before
@@ -884,6 +886,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       includePath,
       scopeActionsToIncludedPaths = false,
       inlineSaveBar = false,
+      afterFields,
     },
     ref,
   ) {
@@ -1640,6 +1643,8 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
           </div>
           );
         })}
+
+        {afterFields}
 
         {/* Sticky footer bar — pinned to the bottom of the scrolling form
           area so Save is always visible without scrolling. Status (unsaved

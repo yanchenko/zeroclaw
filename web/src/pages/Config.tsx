@@ -18,7 +18,7 @@ import PluginTlsCredentials from "../components/sections/PluginTlsCredentials";
 // SectionPicker + FieldForm components. Per-section composition is limited to
 // routing and filtering around those shared surfaces, not duplicate schema data.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, Check, ChevronRight, MessageSquare, Pencil, Plus, Sparkles, Trash2, X } from "lucide-react";
 import { suggestConfigAlias } from "../lib/configAlias";
@@ -1101,6 +1101,7 @@ function wireTabSpecs(
     onSaved: () => void;
     drifted: DriftEntry[];
     claimNewVoiceProfile?: (path: string) => boolean;
+    behaviorSupplement?: ReactNode;
   },
 ): SectionTabSpec[] | null {
   // Group paths by tab, preserving first-occurrence order.
@@ -1132,6 +1133,7 @@ function wireTabSpecs(
           drift={ctx.drifted}
           includePath={(p) => paths.has(p)}
           scopeActionsToIncludedPaths={prefix.startsWith("channels.telegram_account.")}
+          afterFields={tab === "Behavior" ? ctx.behaviorSupplement : undefined}
         />
       ),
     };
@@ -1175,8 +1177,6 @@ function WireTabForm({
 
   if (!entries) return null; // loading
 
-  const ctx = { reloadKey, title, onSaved, drifted: drift, claimNewVoiceProfile };
-  const tabs = wireTabSpecs(configFormEntries(entries, prefix), prefix, ctx);
   const telegramAlias = prefix.startsWith("channels.telegram_account.") ? prefix.slice("channels.telegram_account.".length) : null;
   const voicePath = `${prefix}.voice_provider`;
   const voiceEntry = entries.find(e => e.path === voicePath);
@@ -1188,13 +1188,10 @@ function WireTabForm({
       ? { ...e, populated: provider !== null, value: provider } : e) ?? null)}
   /> : null;
 
+  const ctx = { reloadKey, title, onSaved, drifted: drift, claimNewVoiceProfile, behaviorSupplement };
+  const tabs = wireTabSpecs(configFormEntries(entries, prefix), prefix, ctx);
   if (tabs || extraTabs) {
-    const all = [...(tabs ?? []), ...(extraTabs ?? [])].map(tab =>
-      tab.key === "behavior" && behaviorSupplement
-        ? { ...tab, render: () => <>{tab.render()}{behaviorSupplement}</> }
-        : tab
-    );
-    return <SectionTabs tabs={all} />;
+    return <SectionTabs tabs={[...(tabs ?? []), ...(extraTabs ?? [])]} />;
   }
 
   return (

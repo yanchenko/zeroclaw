@@ -741,13 +741,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
       {view === 'access' && (active || boundDisabled) && candidate && (
         <div className="space-y-2 text-sm">
           <p>{t('telegram_account.verified_contact')}: {status.verified_identity ?? candidate.owner_id}</p>
-          <details className="text-pc-fg-muted">
-            <summary className="cursor-pointer">{t('telegram_account.identity_details')}</summary>
-            <div className="mt-2 space-y-1">
-              {status.verified_identity && <p>{t('telegram_account.owner_id')}: {candidate.owner_id}</p>}
-              <p>{t('telegram_account.agent')}: {candidate.agent}</p>
-            </div>
-          </details>
+          <p>{t('telegram_account.agent')}: {candidate.agent}</p>
           <div className="space-y-2 border-t border-pc-border pt-3">
             <div className="flex items-center justify-between gap-3">
               <p className="font-medium">{t('telegram_account.chat.title')}</p>
