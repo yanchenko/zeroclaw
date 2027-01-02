@@ -3767,6 +3767,40 @@ impl WebAccountController {
         .unwrap_or(false)
     }
 
+    async fn apply_monitor_voice_observation(
+        active: &mut Active,
+        live: &LiveConfigHandle,
+        revision: ConfigRevision,
+        voice_phase: bool,
+        has_voice_marker: bool,
+        current: Option<&VoiceGrant>,
+    ) -> Result<bool> {
+        let identity_current = !active.voice_allowed || active.control.identity_available().await;
+        if live.revision() != revision {
+            active.voice_verified_revision.send_replace(None);
+            return Ok(false);
+        }
+        if active.voice_allowed || has_voice_marker {
+            let invalid_grant = current.is_none()
+                || (active.voice_allowed && current != active.installed_voice_grant.as_ref());
+            if invalid_grant || !identity_current {
+                ensure!(
+                    Self::revoke_voice_after_validation(active, invalid_grant).await?,
+                    "Telegram Voice generation retired"
+                );
+            }
+        }
+        active.voice_verified_revision.send_replace(
+            (voice_phase
+                && active.voice_allowed
+                && current.is_some()
+                && current == active.installed_voice_grant.as_ref()
+                && live.revision() == revision)
+                .then_some(revision),
+        );
+        Ok(true)
+    }
+
     async fn operator_current(&self, live: &zeroclaw_config::live::LiveConfigHandle) -> bool {
         let mut state = self.0.lock().await;
         let voice_phase = matches!(state.phase, "connected" | "needs_consent");
@@ -3793,29 +3827,25 @@ impl WebAccountController {
         } else {
             (false, None)
         };
-        if active.voice_allowed || has_voice_marker {
-            let invalid_grant = current.is_none()
-                || (active.voice_allowed && current != active.installed_voice_grant)
-                || live.revision() != revision;
-            if invalid_grant || (active.voice_allowed && !active.control.identity_available().await)
-            {
-                match Self::revoke_voice_after_validation(active, invalid_grant).await {
-                    Ok(true) => {}
-                    Ok(false) | Err(_) => {
-                        state.phase = "restart_required";
-                        return false;
-                    }
-                }
+        match Self::apply_monitor_voice_observation(
+            active,
+            live,
+            revision,
+            voice_phase,
+            has_voice_marker,
+            current.as_ref(),
+        )
+        .await
+        {
+            Ok(true) => {}
+            // Discard stale observations without mutating durable grants.
+            // The existing bounded monitor will inspect the new revision.
+            Ok(false) => return true,
+            Err(_) => {
+                state.phase = "restart_required";
+                return false;
             }
         }
-        active.voice_verified_revision.send_replace(
-            (voice_phase
-                && active.voice_allowed
-                && current.is_some()
-                && current.as_ref() == active.installed_voice_grant.as_ref()
-                && live.revision() == revision)
-                .then_some(revision),
-        );
         #[cfg(feature = "native-calls")]
         let mut summary_needs_sync = active.installed_summary.is_some();
         if active.chat_allowed {
