@@ -1733,6 +1733,38 @@ fn credential_revision_token(revision: zeroclaw_config::live::ConfigRevision) ->
     format!("v1:{}:{}", revision.epoch(), revision.sequence())
 }
 
+#[derive(Deserialize)]
+pub struct OAuthProfilesQuery {
+    pub provider: String,
+}
+
+pub async fn list_oauth_profiles(
+    State(state): State<AppState>,
+    principal: RequestPrincipal,
+    Query(query): Query<OAuthProfilesQuery>,
+) -> Response {
+    credential_no_store(
+        async {
+            let Ok(guard) = state.begin_config_commit().await else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            if let Err(denied) = crate::principal_gate::require_config_operator(&principal, &guard)
+            {
+                return denied.into_response();
+            }
+            if !matches!(query.provider.as_str(), "openai-codex" | "xai") {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            let auth = zeroclaw_providers::auth::AuthService::from_config(&guard.current_config());
+            match auth.list_oauth_profile_ids(&query.provider).await {
+                Ok(profiles) => Json(serde_json::json!({ "profiles": profiles })).into_response(),
+                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            }
+        }
+        .await,
+    )
+}
+
 pub async fn list_http_credentials(
     State(state): State<AppState>,
     principal: RequestPrincipal,

@@ -333,6 +333,29 @@ impl AuthProfilesStore {
         Ok(persisted.profiles.into_keys().collect())
     }
 
+    /// List canonical OAuth IDs for an exact provider from the atomically
+    /// published store. This is discovery only; it neither decrypts credentials
+    /// nor proves that the selected account can use a subscription.
+    pub async fn list_oauth_profile_ids(&self, model_provider: &str) -> Result<Vec<String>> {
+        let persisted = self.read_persisted_snapshot().await?;
+        Ok(persisted
+            .profiles
+            .into_iter()
+            .filter_map(|(id, row)| {
+                let name = &row.profile_name;
+                (row.model_provider == model_provider
+                    && row.kind == "oauth"
+                    && !name.is_empty()
+                    && name.len() <= 128
+                    && !name
+                        .chars()
+                        .any(|c| c == ':' || c.is_whitespace() || c.is_control())
+                    && id == profile_id(model_provider, name))
+                .then_some(id)
+            })
+            .collect())
+    }
+
     pub async fn upsert_profile(&self, mut profile: AuthProfile, set_active: bool) -> Result<()> {
         let _lock = self.acquire_lock().await?;
         let mut data = self.load_locked().await?;
@@ -1418,7 +1441,13 @@ mod tests {
             store.list_oauth_profile_ids("xai").await.unwrap(),
             vec!["xai:grok"]
         );
-        assert!(store.list_oauth_profile_ids("anthropic").await.unwrap().is_empty());
+        assert!(
+            store
+                .list_oauth_profile_ids("anthropic")
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(tokio::fs::read(store.path()).await.unwrap(), before);
         assert!(!store.lock_path.exists());
     }

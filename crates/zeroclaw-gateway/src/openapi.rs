@@ -374,6 +374,31 @@ pub fn build_spec() -> serde_json::Value {
             },
         },
         "/api/config/http-credentials": http_credentials,
+        "/api/config/oauth-profiles": {
+            "get": {
+                "tags": ["config"],
+                "summary": "List local OAuth profile IDs",
+                "description": "Operator-only discovery for subscription speech providers. Returns only canonical matching profile IDs; does not read credentials or verify subscription eligibility.",
+                "parameters": [{
+                    "name": "provider", "in": "query", "required": true,
+                    "schema": {"type": "string", "enum": ["openai-codex", "xai"]}
+                }],
+                "responses": {
+                    "200": {
+                        "description": "Matching OAuth profile IDs.",
+                        "content": {"application/json": {"schema": {
+                            "type": "object", "required": ["profiles"],
+                            "properties": {"profiles": {"type": "array", "items": {"type": "string"}}}
+                        }}}
+                    },
+                    "400": {"description": "Unsupported provider."},
+                    "401": {"description": "Authentication required."},
+                    "403": {"description": "Operator access required."},
+                    "503": {"description": "Configuration or profile store unavailable."}
+                }
+            }
+        },
+
         "/api/config/plugin-tls-credentials": {
             "get": {
                 "tags": ["config"],

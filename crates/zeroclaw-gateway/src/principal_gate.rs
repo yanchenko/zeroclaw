@@ -1650,18 +1650,46 @@ mod tests {
         std::fs::write(&path, &before).unwrap();
         let router = router_for(config);
         let url = "/api/config/oauth-profiles?provider=openai-codex";
-        assert_eq!(send(&router, "GET", url, None, None, None).await.0, StatusCode::UNAUTHORIZED);
-        assert_eq!(send(&router, "GET", url, SCOPED.0, SCOPED.1, None).await.0, StatusCode::FORBIDDEN);
-        let (status, headers, body) = send_from(&router, None, &[], "GET", url, OPERATOR.0, OPERATOR.1, None).await;
+        assert_eq!(
+            send(&router, "GET", url, None, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(&router, "GET", url, SCOPED.0, SCOPED.1, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, headers, body) =
+            send_from(&router, None, &[], "GET", url, OPERATOR.0, OPERATOR.1, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers["cache-control"], "no-store");
-        assert_eq!(body, serde_json::json!({"profiles": ["openai-codex:default"]}));
         assert_eq!(
-            send(&router, "GET", "/api/config/oauth-profiles?provider=xai", OPERATOR.0, OPERATOR.1, None).await.1,
+            body,
+            serde_json::json!({"profiles": ["openai-codex:default"]})
+        );
+        assert_eq!(
+            send(
+                &router,
+                "GET",
+                "/api/config/oauth-profiles?provider=xai",
+                OPERATOR.0,
+                OPERATOR.1,
+                None
+            )
+            .await
+            .1,
             serde_json::json!({"profiles": ["xai:work"]})
         );
         assert_eq!(
-            send(&router, "GET", "/api/config/oauth-profiles?provider=other", OPERATOR.0, OPERATOR.1, None).await.0,
+            send(
+                &router,
+                "GET",
+                "/api/config/oauth-profiles?provider=other",
+                OPERATOR.0,
+                OPERATOR.1,
+                None
+            )
+            .await
+            .0,
             StatusCode::BAD_REQUEST
         );
         assert_eq!(std::fs::read(path).unwrap(), before);

@@ -797,6 +797,13 @@ const translations: Record<Locale, Record<string, string>> = {
     'fieldform.optional_label': "optional",
     'fieldform.alias_loading': "Loading options…",
     'fieldform.alias_pick_or_type': "Pick from list or type a value",
+    'fieldform.voice_provider_default': "Provider default",
+    'fieldform.voice_select_value': "Select a value",
+    'fieldform.voice_selection_unavailable': "Unavailable",
+    'fieldform.oauth_profiles_select': "Select OAuth profile",
+    'fieldform.oauth_profiles_empty': "No matching OAuth profiles",
+    'fieldform.oauth_profiles_load_failed': "Could not load OAuth profiles",
+
     'fieldform.remove_entry': "Remove this entry",
     'fieldform.reset_to_default': "Reset to default / unset",
     'fieldform.save_failed_prefix': "Save failed: ",

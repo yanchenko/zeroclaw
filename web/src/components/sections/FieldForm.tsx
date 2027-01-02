@@ -59,6 +59,7 @@ import {
   getAgentOptions,
   getCatalogModels,
   getChannels,
+  listOAuthProfiles,
   listProps,
   mcpRequiredByTransport,
   objectArrayElementProps,
@@ -1871,6 +1872,86 @@ interface FieldRowProps {
   requiredByTransport?: Record<string, string> | null;
 }
 
+// Only the explicitly selected voice provider's model/voice enum and
+// subscription account reference use a locked non-empty list. Other optional
+// enum fields retain their existing unset choice.
+function speechProviderSelection(entry: ListResponseEntry) {
+  const match = entry.path.match(
+    /^providers\.speech_to_speech\.([^.]+)\.[^.]+\.(model|voice|auth_profile)$/,
+  );
+  if (!match || entry.is_secret) return null;
+  const [, family, leaf] = match;
+  if (leaf === "auth_profile") {
+    if (family === "gpt_live_subscription") return "openai-codex" as const;
+    if (family === "grok_live_subscription") return "xai" as const;
+  }
+  if (leaf !== "auth_profile" && rendererFor(entry) === "select") return "enum" as const;
+  return null;
+}
+
+function VoiceProviderSelect({
+  entry,
+  selection,
+  value,
+  onChange,
+}: {
+  entry: ListResponseEntry;
+  selection: NonNullable<ReturnType<typeof speechProviderSelection>>;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const [profiles, setProfiles] = useState<string[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (selection === "enum") return;
+    const controller = new AbortController();
+    void listOAuthProfiles(selection, controller.signal)
+      .then(({ profiles }) => {
+        if (!controller.signal.aborted) setProfiles(profiles);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true);
+      });
+    return () => controller.abort();
+  }, [selection]);
+  const values = selection === "enum" ? entry.enum_variants ?? [] : profiles ?? [];
+  const optionalVoice = selection === "enum" && entry.path.endsWith(".voice") &&
+    isOptionTypeHint(entry.type_hint);
+  // Stage, never persist, a unique option. Discard/reset stays explicit: don't
+  // recreate a draft that the user just discarded or replace a stale choice.
+  const suggested = useRef(false);
+  useEffect(() => {
+    const sole = values.length === 1 ? values[0] : undefined;
+    if (value || !sole || optionalVoice || suggested.current) return;
+    suggested.current = true;
+    onChange(sole);
+  }, [value, values, optionalVoice, onChange]);
+
+  const placeholder = selection === "enum"
+    ? optionalVoice && !value ? t("fieldform.voice_provider_default")
+      : t("fieldform.voice_select_value")
+    : failed ? t("fieldform.oauth_profiles_load_failed")
+      : profiles === null ? t("fieldform.alias_loading")
+      : values.length === 0 ? t("fieldform.oauth_profiles_empty")
+      : t("fieldform.oauth_profiles_select");
+  const display = value && !values.includes(value)
+    ? `${value} (${selection !== "enum" && (profiles === null || failed)
+      ? placeholder
+      : t("fieldform.voice_selection_unavailable")})`
+    : placeholder;
+
+  return (
+    <Select
+      id={entry.path}
+      value={value}
+      onChange={onChange}
+      aria-label={fieldShortLabel(entry)}
+      placeholder={display}
+      options={values.map(v => ({ value: v, label: v }))}
+    />
+  );
+}
+
 function FieldRow({
   entry,
   value,
@@ -1890,6 +1971,7 @@ function FieldRow({
   requiredByTransport,
 }: FieldRowProps) {
   const renderer = rendererFor(entry);
+  const voiceSelection = speechProviderSelection(entry);
   const optionalNumber = isOptionalNumber(entry);
   const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -2198,6 +2280,13 @@ function FieldRow({
             id={entry.path}
             value={value === "true"}
             onChange={(next) => onChange(next ? "true" : "false")}
+          />
+        ) : voiceSelection ? (
+          <VoiceProviderSelect
+            entry={entry}
+            selection={voiceSelection}
+            value={value}
+            onChange={onChange}
           />
         ) : renderer === "select" ? (
           // Themed locked dropdown for enum variants (no browser-styled <option>

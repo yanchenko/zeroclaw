@@ -52,7 +52,7 @@ async function withVoiceForm(
     if (url === "/api/config/list?prefix=providers") return Response.json({ entries });
     if (url.startsWith("/api/config/oauth-profiles?provider=")) {
       const provider = url.split("=")[1]!;
-      assert.ok(Object.hasOwn(profiles, provider), `unexpected provider ${provider}`);
+      assert.ok(Object.prototype.hasOwnProperty.call(profiles, provider), `unexpected provider ${provider}`);
       return Response.json({ profiles: profiles[provider] });
     }
     assert.equal(url, "/api/config");
@@ -85,7 +85,7 @@ async function withVoiceForm(
     });
     const control = (path: string) => {
       const button = win.document.getElementById(path);
-      assert.ok(button, path);
+      assert.ok(button instanceof win.HTMLElement, path);
       assert.equal(button.getAttribute("role"), "combobox", path);
       return button;
     };
@@ -147,7 +147,7 @@ test("sole OAuth profile stages the exact ID without saving and multiple profile
   ], { "openai-codex": ["openai-codex:default"], xai: ["xai:one", "xai:two"] },
   async ({ text, options, choose, save, patches }) => {
     assert.equal(text(`${gpt}.auth_profile`), "openai-codex:default");
-    assert.deepEqual(patches, []);
+    assert.equal(patches.length, 0);
     assert.deepEqual(await options(`${gpt}.auth_profile`), ["openai-codex:default"]);
     await choose("openai-codex:default");
     assert.match(text(`${grok}.auth_profile`), /Select OAuth profile/);
@@ -165,12 +165,29 @@ test("saved OAuth choices are not overwritten, even when absent from the availab
   await withVoiceForm([
     entry(`${gpt}.auth_profile`, "openai-codex:older", undefined, true),
     entry(`${grok}.auth_profile`, "xai:one", undefined, true),
-  ], { "openai-codex": [], xai: ["xai:one", "xai:two"] },
+      ], { "openai-codex": ["openai-codex:new"], xai: ["xai:one", "xai:two"] },
   async ({ text, options, patches }) => {
     assert.match(text(`${gpt}.auth_profile`), /openai-codex:older/);
     assert.match(text(`${gpt}.auth_profile`), /unavailable/i);
-    assert.deepEqual(await options(`${gpt}.auth_profile`), []);
+    assert.deepEqual(await options(`${gpt}.auth_profile`), ["openai-codex:new"]);
     assert.equal(text(`${grok}.auth_profile`), "xai:one");
-    assert.deepEqual(patches, []);
+    assert.equal(patches.length, 0);
+  });
+});
+
+test("an empty list has no fake choice, and a sole unset required model is staged", async () => {
+  await withVoiceForm([
+    entry(`${gpt}.model`, "", ["gpt-live-1.1-codex"]),
+    entry(`${gpt}.auth_profile`, "", undefined, true),
+  ], { "openai-codex": [] }, async ({ text, options, choose, save, patches }) => {
+    assert.equal(text(`${gpt}.model`), "gpt-live-1.1-codex");
+    assert.match(text(`${gpt}.auth_profile`), /No matching OAuth profiles/);
+    assert.deepEqual(await options(`${gpt}.auth_profile`), []);
+    assert.equal(patches.length, 0);
+    // The model's explicit draft is the only operation; no fabricated OAuth ID.
+    assert.deepEqual(await options(`${gpt}.model`), ["gpt-live-1.1-codex"]);
+    await choose("gpt-live-1.1-codex");
+    await save();
+    assert.deepEqual(patches, [[{ op: "replace", path: `${gpt}.model`, value: "gpt-live-1.1-codex" }]]);
   });
 });
