@@ -923,6 +923,8 @@ mod tests {
         };
         // A pre-voice serialized vault is accepted without creating Voice.
         let mut legacy = serde_json::to_value(&record).unwrap();
+        // Existing experimental protected account scope carried the selected voice profile.
+        legacy["scope"]["voice_provider"] = "gpt_live_subscription.personal".into();
         legacy.as_object_mut().unwrap().remove("voice_grant");
         assert!(
             serde_json::from_value::<VaultRecord>(legacy)
@@ -1024,6 +1026,7 @@ mod tests {
         assert!(vault.remember_voice(&mut record, wrong_grant).is_err());
         assert!(vault.remembered(&vault.read().unwrap()));
         vault.remember_voice(&mut record, grant()).unwrap();
+        assert!(vault.read().unwrap().voice_requested);
         assert_eq!(
             vault
                 .remembered_voice(&vault.read().unwrap())
@@ -1127,6 +1130,14 @@ mod tests {
         assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
         assert!(vault.remembered(&vault.read().unwrap()));
         vault.remember_voice(&mut record, grant()).unwrap();
+        vault.revoke_voice_record(&record.scope).unwrap();
+        let retained = vault.read().unwrap();
+        assert!(retained.voice_requested);
+        assert!(retained.voice_grant.is_none());
+        assert!(vault.remembered(&retained));
+        vault.set_voice_requested(&record.scope, false).unwrap();
+        assert!(!vault.read().unwrap().voice_requested);
+
         let stale_voice = vault.read().unwrap();
         vault.revoke_voice_record(&record.scope).unwrap();
         assert!(vault.remembered_voice(&stale_voice).is_none());
