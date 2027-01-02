@@ -2793,10 +2793,10 @@ impl WebAccountController {
                 record.scope == active.scope && record.voice_requested == presentation.retain_voice,
                 "Telegram Voice intent changed"
             );
-            let actor_ready = active_phase
-                && !active.generation.is_cancelled()
-                && !active.control.native_transport_stopped()
-                && active.control.identity_available().await;
+            let transport_live =
+                !active.generation.is_cancelled() && !active.control.native_transport_stopped();
+            let actor_ready =
+                active_phase && transport_live && active.control.identity_available().await;
             ensure!(
                 !presentation.retain_voice || actor_ready == presentation.ticket.is_some(),
                 "Telegram identity state changed"
@@ -2809,7 +2809,9 @@ impl WebAccountController {
             if !same
                 || (presentation.retain_voice && current.is_none() && presentation.grant.is_some())
             {
-                if actor_ready {
+                if transport_live {
+                    // An unverified live actor may have a timed-out identity
+                    // observation; still retire its old call before publishing.
                     Self::revoke_voice_after_validation(active, true).await?;
                 } else {
                     active.voice_verified_revision.send_replace(None);
