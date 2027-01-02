@@ -6152,6 +6152,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verified_owner_stays_disabled_through_publication_until_explicit_enable() {
+        let (_dir, cfg) = fixture();
+        let (mut draft, _tx) = draft(&cfg);
+        let scope = draft.record.as_ref().unwrap().scope.clone();
+        draft.candidate = Some(super::super::enrollment::synthetic_discovered_enrollment(
+            scope.enrollment(),
+        ));
+        let controller = WebAccountController::default();
+        let first = zeroclaw_kernel::live_config_authority::LiveConfigAuthority::new(cfg.clone());
+        controller
+            .adopt_generation(first.live_handle(), first.agent_lifecycle())
+            .await
+            .unwrap();
+        {
+            let mut state = controller.0.lock().await;
+            state.phase = "confirm_owner";
+            state.native_claimed = true;
+            draft.config_revision = Some(first.published_revision());
+            state.draft = Some(draft);
+        }
+        assert!(
+            controller
+                .confirm(&cfg, "shared-operator", "setup-fixture", true, |_| Ok(()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            controller
+                .confirm(&cfg, "shared-operator", "setup-fixture", false, |_| Ok(()))
+                .await
+                .unwrap(),
+            scope
+        );
+        let mut disabled = committed_config(&cfg, &scope);
+        disabled
+            .channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .enabled = false;
+        let commit = first.begin_config_commit().await.unwrap();
+        let revision = commit.next_revision().unwrap();
+        disabled.force_save().await.unwrap();
+        commit.publish(revision, disabled.clone()).unwrap();
+        drop(commit);
+        first.close_agent_lifecycle();
+        let second =
+            zeroclaw_kernel::live_config_authority::LiveConfigAuthority::new(disabled.clone());
+        controller
+            .adopt_generation(second.live_handle(), second.agent_lifecycle())
+            .await
+            .unwrap();
+        let status = controller
+            .status(&second.live_handle(), "shared-operator")
+            .await;
+        assert_eq!(status.phase, "bound_disabled");
+        assert!(status.candidate.is_some());
+        assert!(!status.chat_allowed);
+        assert!(!controller.has_claim_candidate(&disabled).await);
+        let vault = Vault::open(
+            config_dir(&cfg).unwrap(),
+            &scope.state_directory,
+            &scope.alias,
+        )
+        .unwrap();
+        assert!(!vault.remembered(&vault.read().unwrap()));
+        assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
+        let mut enabled = disabled;
+        enabled
+            .channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .enabled = true;
+        let commit = second.begin_config_commit().await.unwrap();
+        let revision = commit.next_revision().unwrap();
+        enabled.force_save().await.unwrap();
+        commit.publish(revision, enabled.clone()).unwrap();
+        drop(commit);
+        second.close_agent_lifecycle();
+        let third =
+            zeroclaw_kernel::live_config_authority::LiveConfigAuthority::new(enabled.clone());
+        controller
+            .adopt_generation(third.live_handle(), third.agent_lifecycle())
+            .await
+            .unwrap();
+        assert!(controller.has_claim_candidate(&enabled).await);
+        let managed = controller
+            .claim(&enabled, third.live_handle(), CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!vault.remembered(&vault.read().unwrap()));
+        assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
+        assert!(
+            controller
+                .claim(&enabled, third.live_handle(), CancellationToken::new())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(managed);
+    }
+
+    #[tokio::test]
     async fn confirm_has_no_replay_and_claim_uses_exact_persisted_scope() {
         use zeroclaw_api::channel::Channel;
         let (_dir, mut cfg) = fixture();

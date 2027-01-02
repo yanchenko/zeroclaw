@@ -764,7 +764,7 @@ impl Vault {
 mod tests {
     use super::*;
     #[test]
-    fn protected_scope_rejects_changed_owner_generation_provider_and_library() {
+    fn protected_scope_rejects_changed_owner_generation_library_but_not_voice_provider() {
         use std::os::unix::fs::PermissionsExt;
         use zeroclaw_config::schema::{AliasedAgentConfig, TelegramAccountConfig};
         let temp = tempfile::tempdir().unwrap();
@@ -873,7 +873,7 @@ mod tests {
             .voice_provider = Some(SpeechToSpeechProviderRef::new(
             "gpt_live_subscription.other",
         ));
-        assert!(scope.validate_config(&cfg).is_err());
+        assert!(scope.validate_config(&cfg).is_ok());
         cfg.channels
             .telegram_account
             .get_mut("private")

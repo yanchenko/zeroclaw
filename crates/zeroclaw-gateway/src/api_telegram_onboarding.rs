@@ -1057,7 +1057,10 @@ mod tests {
             zeroclaw_config::schema::StreamMode::Off
         );
         assert!(confirmed_profile(&scope, None).excluded_tools.is_empty());
-        assert!(profile.enabled);
+        assert!(
+            !profile.enabled,
+            "owner verification does not enable the channel"
+        );
         assert_eq!(profile.account_generation, scope.account_generation);
         assert_eq!(profile.voice_provider, scope.voice_provider);
         assert_eq!(
@@ -1112,6 +1115,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         before = route_state.config.read().clone();
         let (bound, _) = confirmed_config(&before, &scope).unwrap();
+        assert!(!bound.channels.telegram_account["local"].enabled);
         assert_eq!(
             bound.agents["owner"].channels,
             before.agents["owner"].channels

@@ -47814,7 +47814,7 @@ access_token = "tok"
         assert!(
             config
                 .telegram_account_web_profile("private", "owner")
-                .is_err()
+                .is_ok()
         );
         config
             .providers
