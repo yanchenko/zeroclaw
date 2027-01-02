@@ -9138,12 +9138,29 @@ mod tests {
                 ..Default::default()
             },
         );
-        let default = tmp.path().join("lib").join(if cfg!(target_os = "macos") {
-            "libtdjson.dylib"
+        let default = if cfg!(target_os = "linux") {
+            std::path::PathBuf::from("/usr/local/lib/zeroclaw/tdlib/libtdjson.so")
         } else {
-            "libtdjson.so"
-        });
-        std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+            tmp.path().join("lib").join(if cfg!(target_os = "macos") {
+                "libtdjson.dylib"
+            } else {
+                "libtdjson.so"
+            })
+        };
+        assert_eq!(
+            config.telegram_account_native_library_path("personal"),
+            default
+        );
+        assert_eq!(
+            config.telegram_account_native_library_path("custom"),
+            tmp.path().join("custom.so")
+        );
+        // Local fixtures can create the old per-install candidate on an
+        // unsupported platform, but never write into the root-managed Linux path.
+        if !cfg!(target_os = "linux") {
+            std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+            std::fs::write(&default, b"fixture").unwrap();
+        }
         let state = test_state(config);
         let list = || {
             handle_list(
@@ -9153,7 +9170,7 @@ mod tests {
                 }),
             )
         };
-        // Without an installed file, the wizard still requires installation.
+        // Listing never creates a path or persists an override.
         let (status, missing) = response_json(list().await).await;
         assert_eq!(status, StatusCode::OK);
         let entry = |json: &serde_json::Value, alias: &str| {
@@ -9168,16 +9185,15 @@ mod tests {
         };
         let missing = entry(&missing, "personal");
         assert!(matches!(missing["value"].as_str(), Some("" | "<unset>")));
-        assert!(missing.get("effective_default").is_none());
-        std::fs::write(&default, b"fixture").unwrap();
-        let (_, installed) = response_json(list().await).await;
-        let effective = entry(&installed, "personal");
-        assert_eq!(
-            effective["effective_default"],
-            default.canonicalize().unwrap().to_str().unwrap()
-        );
-        assert!(matches!(effective["value"].as_str(), Some("" | "<unset>")));
-        assert_eq!(effective["populated"], missing["populated"]);
+        if default.is_file() {
+            assert_eq!(
+                missing["effective_default"],
+                default.canonicalize().unwrap().to_str().unwrap()
+            );
+        } else {
+            assert!(missing.get("effective_default").is_none());
+        }
+        let installed = response_json(list().await).await.1;
         assert_eq!(
             entry(&installed, "custom")["value"],
             tmp.path().join("custom.so").to_str().unwrap()

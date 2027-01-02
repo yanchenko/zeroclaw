@@ -94,6 +94,7 @@ function respond(path: string, method: string): Response {
       if (prefix === "channels.telegram_account.personal") {
         return json(200, {
           entries: [
+            {path: `${prefix}.enabled`,category:"channels",kind:"boolean",type_hint:"bool",value:"false",populated:true,is_secret:false,tab:"Behavior"},
             ...Object.entries({
               account_generation: accountEnrolled ? "1820981033123" : "0",
               api_id: accountEnrolled ? "98765" : "0", self_id: accountEnrolled ? "11" : "0",
@@ -113,6 +114,8 @@ function respond(path: string, method: string): Response {
       }
       return json(200, { entries: [] });
     }
+    case "/api/telegram-account/onboarding/status":
+      return json(403, { error: REFUSAL });
     case "/api/config/drift":
       return json(200, { drifted: [] });
     default:
@@ -254,48 +257,28 @@ test("a read-only account opens an existing channel from the overview without a 
   assert.equal(here, "/config/channels/telegram/main");
 });
 
-test("Telegram Account Connection offers its configuration paths", async () => {
-  const prefix = "channels.telegram_account.personal";
-  const root = await mountAt("/config/channels/telegram_account/personal?tab=connection");
-  const panel = root.findByProps({ role: "tabpanel" });
-  const fields = panel.findAllByType("label").map((label) => label.props.htmlFor).filter((path) => typeof path === "string" && path.startsWith(`${prefix}.`));
-  assert.deepEqual(fields, [`${prefix}.native_library`]);
-  assert.equal(panel.findByProps({ id: `${prefix}.native_library` }).props.value, nativeLibrary);
+test("Telegram Account keeps Behavior, Bind identity and read-only native diagnostics without extra setup tabs", async () => {
+  const root = await mountAt("/config/channels/telegram_account/personal");
+  const tabs = root.findAllByProps({ role: "tab" }).map(tab => textOf(tab));
+  assert.ok(tabs.includes("Bind identity"));
+  assert.ok(tabs.includes("Behavior"));
+  assert.equal(tabs.includes("Credentials"), false);
+  assert.equal(tabs.includes("Access"), false);
+  assert.ok(tabs.includes("Native status"));
+  assert.equal(tabs.includes("Connection"), false);
+  assert.equal(root.findAllByProps({ id: "channels.telegram_account.personal.native_library" }).length, 0);
   assert.deepEqual(writes(), []);
 });
 
-test("a Telegram Account awaiting enrollment does not require an explicit library override", async () => {
-  nativeLibrary = "";
-  accountEnrolled = false;
-  const root = await mountAt("/config/channels/telegram_account/personal?tab=connection");
-  const panel = root.findByProps({ role: "tabpanel" });
-  assert.equal(panel.findByProps({ id: "channels.telegram_account.personal.native_library" }).props.value, "");
-  assert.equal(textOf(panel).includes("This field is required."), false);
-  assert.deepEqual(writes(), []);
-});
-
-test("a newly-created Telegram Account shows its installed default without saving it on comment only", async () => {
-  nativeLibrary = "";
-  accountEnrolled = false;
-  installedDefault = "/trusted/default/libtdjson.so";
-  const prefix = "channels.telegram_account.personal";
-  const root = await mountAt("/config/channels/telegram_account/personal?tab=connection");
-  const panel = root.findByProps({ role: "tabpanel" });
-  const field = panel.findByProps({ id: `${prefix}.native_library` });
-  assert.equal(field.props.value, "");
-  assert.equal(field.props.placeholder, installedDefault);
-  assert.equal(textOf(panel).includes("This field is required."), false);
-  assert.deepEqual(writes(), []);
-  await click(panel.findAllByType("button").find((button) => textOf(button) === "Add comment")!);
-  const comment = panel.findByProps({ placeholder: "Optional comment (why?)" });
-  await act(async () => {
-    comment.props.onChange({ target: { value: "Use server default" } });
-  });
-  await click(root.findAllByType("button").find((button) => textOf(button) === "Save")!);
-  const patch = writes().find((request) => request.method === "PATCH");
-  assert.ok(patch);
-  assert.equal(patch.body?.includes(installedDefault), false);
-  assert.ok(patch.body?.includes("Use server default"));
+test("Native tab mounts the independent diagnostic, not account login", async () => {
+  const root = await mountAt("/config/channels/telegram_account/personal?tab=native");
+  component(root, "TelegramAccountNativeStatus", { channelAlias: "personal" });
+  assert.equal(root.findAll((node) => typeof node.type === "function" && node.type.name === "TelegramAccountOnboarding").length, 0);
+  const onboarding = sent.filter(request => request.path.includes("/api/telegram-account/onboarding/"));
+  assert.equal(onboarding.length, 1);
+  assert.ok(onboarding[0]!.path.endsWith("/native/status"));
+  assert.deepEqual(JSON.parse(onboarding[0]!.body!), { alias: "personal" });
+  assert.equal(textOf(root).includes("Not connected"), false);
 });
 
 test("a read-only account opens an existing agent (one-tier alias) without a write", async () => {

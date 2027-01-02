@@ -1,3 +1,5 @@
+import { TelegramAccountOnboarding } from "@/components/TelegramAccountOnboarding";
+import { TelegramAccountNativeStatus } from "@/components/TelegramAccountNativeStatus";
 import HttpCredentials from "@/components/sections/HttpCredentials";
 import PluginTlsCredentials from "../components/sections/PluginTlsCredentials";
 // Schema-driven config editor. Bare /config opens the section navigator, with
@@ -16,7 +18,7 @@ import PluginTlsCredentials from "../components/sections/PluginTlsCredentials";
 // SectionPicker + FieldForm components. Per-section composition is limited to
 // routing and filtering around those shared surfaces, not duplicate schema data.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, Check, ChevronRight, MessageSquare, Pencil, Plus, Sparkles, Trash2, X } from "lucide-react";
 import { suggestConfigAlias } from "../lib/configAlias";
@@ -325,7 +327,7 @@ export default function Config() {
       ) {
         channelExtraTabs.push({
           key: "bind",
-          label: "Bind identity",
+          label: typeParam === "telegram_account" ? t("telegram_account.tab.bind") : "Bind identity",
           render: () => (
             <BindChannelForm
               key={`${reloadKey}-${typeParam}-${aliasParam}-bind`}
@@ -334,6 +336,13 @@ export default function Config() {
               onBound={fetchDrift}
             />
           ),
+        });
+      }
+
+      if (activeSection.key === "channels" && typeParam === "telegram_account") {
+        channelExtraTabs.push({
+          key: "native", label: t("telegram_account.tab.native"),
+          render: () => <TelegramAccountNativeStatus channelAlias={aliasParam} />,
         });
       }
 
@@ -358,6 +367,9 @@ export default function Config() {
             extraTabs={
               channelExtraTabs.length > 0 ? channelExtraTabs : undefined
             }
+            behaviorSupplement={activeSection.key === "channels" && typeParam === "telegram_account"
+              ? <TelegramAccountOnboarding channelAlias={aliasParam} view="access" onBound={fetchDrift} />
+              : undefined}
           />
         </div>
       );
@@ -1008,7 +1020,7 @@ function isDirectChannelSetting(path: string): boolean {
 /** The enrollment flow manages Telegram account state and identity. */
 function configFormEntries(entries: ListResponseEntry[], prefix: string): ListResponseEntry[] {
   if (!prefix.startsWith("channels.telegram_account.")) return entries;
-  return entries.filter((entry) => entry.tab !== "Connection" || entry.path === `${prefix}.native_library`);
+  return entries.filter((entry) => entry.tab !== "Connection");
 }
 
 /**
@@ -1076,6 +1088,7 @@ function WireTabForm({
   onSaved,
   drift,
   extraTabs,
+  behaviorSupplement,
 }: {
   prefix: string;
   title: string;
@@ -1083,6 +1096,7 @@ function WireTabForm({
   onSaved: () => void;
   drift: DriftEntry[];
   extraTabs?: SectionTabSpec[];
+  behaviorSupplement?: ReactNode;
 }) {
   const [entries, setEntries] = useState<ListResponseEntry[] | null>(null);
 
@@ -1102,7 +1116,11 @@ function WireTabForm({
   const tabs = wireTabSpecs(configFormEntries(entries, prefix), prefix, ctx);
 
   if (tabs || extraTabs) {
-    const all = [...(tabs ?? []), ...(extraTabs ?? [])];
+    const all = [...(tabs ?? []), ...(extraTabs ?? [])].map(tab =>
+      tab.key === "behavior" && behaviorSupplement
+        ? { ...tab, render: () => <>{tab.render()}{behaviorSupplement}</> }
+        : tab
+    );
     return <SectionTabs tabs={all} />;
   }
 

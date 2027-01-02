@@ -10,6 +10,8 @@ mod enrollment;
 mod identity;
 mod native_host;
 mod native_owner;
+#[cfg(feature = "web-onboarding")]
+mod native_trust;
 mod selective;
 mod send_meta;
 mod submission;
@@ -29,13 +31,16 @@ pub use call_wire::{VoiceReady, VoiceServer};
 pub use enrollment::{DiscoveredEnrollment, discover_local_enrollment};
 pub use native_host::{NativeAccountHost, NativeHostControl};
 pub use native_owner::ShutdownStatus;
+#[cfg(feature = "web-onboarding")]
+pub use native_trust::NativeInstallationTrustRequired;
 #[cfg(feature = "native-calls")]
 pub use tgcalls_engine::tgcalls_voice_factory;
 pub use voice_call::{VoiceEngine, VoiceEngineFactory};
 #[cfg(feature = "web-onboarding")]
 pub use web_onboarding::{
-    AccountOwnerRequired, BeginEnrollment, LoginMethod, ManagedAccount, MissingNativeLibrary,
-    SetupPreview, SetupStatus, WebAccountController,
+    AccountOwnerRequired, AuthenticateEnrollment, ConfigureCredentials, CredentialStatus,
+    LoginMethod, ManagedAccount, MissingNativeLibrary, NativeLibraryStatus,
+    PendingSetupIncompatible, SetupPreview, SetupStatus, WebAccountController,
 };
 #[cfg(feature = "web-onboarding")]
 pub use web_vault::EnrollmentScope;

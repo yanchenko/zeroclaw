@@ -183,15 +183,17 @@ pub(super) struct Vault {
 #[derive(Serialize, Deserialize)]
 pub(super) struct PendingCredentials {
     pub alias: String,
-    pub agent: String,
     /// Resume is bound to the same local principal; an old unbound pending
     /// record cannot be treated as authority for saved credentials.
     pub operator: String,
-    #[serde(default)]
-    pub voice_provider: Option<SpeechToSpeechProviderRef>,
     pub api_id: i32,
     pub generation: u64,
     pub library_digest: [u8; 32],
+    /// A verified authentication checkpoint is not an enrollment or grant.
+    /// Every resume must re-read GetMe on the exact native session.
+    pub authenticated_self_id: Option<u64>,
+    /// Exactly the protected canonical native library in this setup.
+    pub native_library: PathBuf,
     pub api_hash: String,
     pub database_key: Vec<u8>,
 }

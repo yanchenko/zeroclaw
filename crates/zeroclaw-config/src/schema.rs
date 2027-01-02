@@ -6586,6 +6586,12 @@ impl Config {
         {
             return std::path::PathBuf::from(&profile.native_library);
         }
+        // Linux web enrollment uses the administrator-managed installation
+        // path, not the service-owned data/config directory. This is only an
+        // expected path: the native controller verifies its protected pin.
+        if cfg!(target_os = "linux") {
+            return std::path::PathBuf::from("/usr/local/lib/zeroclaw/tdlib/libtdjson.so");
+        }
         self.install_root_dir()
             .join("lib")
             .join(if cfg!(target_os = "macos") {
