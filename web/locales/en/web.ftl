@@ -1849,3 +1849,10 @@ web-telegram_account-saved_authentication = A verified Telegram sign-in is saved
 web-telegram_account-application_credentials_help = Application API ID and hash, not your Telegram user ID. Required once before QR or phone sign-in.
 web-telegram_account-application_credentials_link = Telegram API Development Tools
 web-telegram_account-application_credentials_docs = How to obtain credentials
+
+web-fieldform-voice_provider_default = Provider default
+web-fieldform-voice_select_value = Select a value
+web-fieldform-voice_selection_unavailable = Unavailable
+web-fieldform-oauth_profiles_select = Select OAuth profile
+web-fieldform-oauth_profiles_empty = No matching OAuth profiles
+web-fieldform-oauth_profiles_load_failed = Could not load OAuth profiles

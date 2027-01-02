@@ -1707,6 +1707,16 @@ export function getSectionStatus(): Promise<SectionStatusResponse> {
   return apiFetch<SectionStatusResponse>("/api/config/status");
 }
 
+export function listOAuthProfiles(
+  provider: "openai-codex" | "xai",
+  signal?: AbortSignal,
+): Promise<{ profiles: string[] }> {
+  return apiFetch<{ profiles: string[] }>(
+    `/api/config/oauth-profiles?provider=${encodeURIComponent(provider)}`,
+    { signal },
+  );
+}
+
 export interface AgentOptionsResponse {
   channels: string[];
   channel_types: string[];

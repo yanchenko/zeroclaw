@@ -52,6 +52,7 @@ import { profileLevelFromDraft, parseOptionalAllowedTools, parseDenyAllToolsDraf
 import { Badge, Button, ComboBox, Select } from "@/components/ui";
 import type { BadgeTone } from "@/components/ui";
 import { t } from "@/lib/i18n";
+import { AUTH_EVENTS, getOidcSession, getToken, subscribeOidcSession } from "@/lib/auth";
 import {
   ApiError,
   descriptionForPath,
@@ -59,6 +60,7 @@ import {
   getAgentOptions,
   getCatalogModels,
   getChannels,
+  listOAuthProfiles,
   listProps,
   mcpRequiredByTransport,
   objectArrayElementProps,
@@ -161,6 +163,8 @@ export function BoolSwitch({
 interface FieldFormProps {
   /** Dotted prefix to fetch fields under, e.g. `model_providers.anthropic`. */
   prefix: string;
+  /** Claim the one-time account suggestion for a server-confirmed new subscription. */
+  claimNewVoiceProfile?: (path: string) => boolean;
   /** Called after a successful save; parent typically advances or refreshes. */
   onSaved?: () => void;
   /** Hide the trash icon (per-prop reset) when the parent doesn't want it. */
@@ -872,6 +876,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
   function FieldForm(
     {
       prefix,
+      claimNewVoiceProfile,
       onSaved,
       showDelete = true,
       title,
@@ -1427,6 +1432,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       <FieldRow
         key={f.path}
         entry={f}
+        claimNewVoiceProfile={claimNewVoiceProfile}
         toolAgent={toolAgent}
         mcpTransport={resolveMcpTransport(f.path, entries, draft)}
         requiredByTransport={requiredByTransport}
@@ -1843,6 +1849,7 @@ function SecretMapBlock({
 
 interface FieldRowProps {
   entry: ListResponseEntry;
+  claimNewVoiceProfile?: (path: string) => boolean;
   value: string;
   invalidNumber?: boolean;
   onChange: (v: string, badNumberInput?: boolean) => void;
@@ -1875,8 +1882,129 @@ interface FieldRowProps {
   requiredByTransport?: Record<string, string> | null;
 }
 
+// Only the explicitly selected voice provider's model/voice enum and
+// subscription account reference use a locked non-empty list. Other optional
+// enum fields retain their existing unset choice.
+function speechProviderSelection(entry: ListResponseEntry) {
+  const match = entry.path.match(
+    /^providers\.speech_to_speech\.([^.]+)\.[^.]+\.(model|voice|auth_profile)$/,
+  );
+  if (!match || entry.is_secret) return null;
+  const [, family, leaf] = match;
+  if (leaf === "auth_profile") {
+    if (family === "gpt_live_subscription") return "openai-codex" as const;
+    if (family === "grok_live_subscription") return "xai" as const;
+  }
+  if (leaf !== "auth_profile" && rendererFor(entry) === "select") return "enum" as const;
+  return null;
+}
+
+function VoiceProviderSelect({
+  entry,
+  claimNewVoiceProfile,
+  selection,
+  value,
+  onChange,
+}: {
+  entry: ListResponseEntry;
+  claimNewVoiceProfile?: (path: string) => boolean;
+  selection: NonNullable<ReturnType<typeof speechProviderSelection>>;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const [profiles, setProfiles] = useState<string[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const maySuggest = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (selection === "enum") return;
+    let controller: AbortController | undefined;
+    let token = getToken();
+    let session = getOidcSession();
+    const load = () => {
+      controller?.abort();
+      const request = new AbortController();
+      controller = request;
+      setProfiles(null);
+      setFailed(false);
+      void listOAuthProfiles(selection, request.signal)
+        .then(({ profiles }) => {
+          if (!request.signal.aborted) setProfiles(profiles);
+        })
+        .catch(() => {
+          if (!request.signal.aborted) setFailed(true);
+        });
+    };
+    const ownerChanged = () => {
+      const nextToken = getToken();
+      const next = getOidcSession();
+      if (token === nextToken && session?.principal_id === next?.principal_id &&
+          session?.provider === next?.provider && session?.admin === next?.admin) return;
+      token = nextToken;
+      session = next;
+      maySuggest.current = false;
+      load();
+    };
+    load();
+    const unsubscribe = subscribeOidcSession(ownerChanged);
+    window.addEventListener(AUTH_EVENTS.credentialsChanged, ownerChanged);
+    window.addEventListener("storage", ownerChanged);
+    return () => {
+      controller?.abort();
+      unsubscribe();
+      window.removeEventListener(AUTH_EVENTS.credentialsChanged, ownerChanged);
+      window.removeEventListener("storage", ownerChanged);
+    };
+  }, [selection]);
+  const values = selection === "enum" ? entry.enum_variants ?? [] : profiles ?? [];
+  const optionalVoice = selection === "enum" && entry.path.endsWith(".voice") &&
+    isOptionTypeHint(entry.type_hint);
+  // The typed model/voice defaults already arrive from the server. Only a
+  // server-confirmed new subscription may suggest a sole account, once, in
+  // the draft. A later visit or an explicit reset never recreates that draft.
+  const { discardGeneration } = useConfigDraft();
+  const initialDiscard = useRef(discardGeneration);
+  useEffect(() => {
+    if (maySuggest.current === null) {
+      maySuggest.current = selection !== "enum" && !!claimNewVoiceProfile?.(entry.path);
+    }
+    if (!maySuggest.current) return;
+    if (value || failed || initialDiscard.current !== discardGeneration) {
+      maySuggest.current = false;
+      return;
+    }
+    if (profiles === null) return;
+    maySuggest.current = false;
+    if (profiles.length === 1 && profiles[0]) onChange(profiles[0]);
+  }, [claimNewVoiceProfile, entry.path, selection, value, profiles, failed, onChange, discardGeneration]);
+
+  const placeholder = selection === "enum"
+    ? optionalVoice && !value ? t("fieldform.voice_provider_default")
+      : t("fieldform.voice_select_value")
+    : failed ? t("fieldform.oauth_profiles_load_failed")
+      : profiles === null ? t("fieldform.alias_loading")
+      : values.length === 0 ? t("fieldform.oauth_profiles_empty")
+      : t("fieldform.oauth_profiles_select");
+  const display = value && !values.includes(value)
+    ? `${value} (${selection !== "enum" && (profiles === null || failed)
+      ? placeholder
+      : t("fieldform.voice_selection_unavailable")})`
+    : placeholder;
+
+  return (
+    <Select
+      id={entry.path}
+      value={value}
+      onChange={onChange}
+      aria-label={fieldShortLabel(entry)}
+      placeholder={display}
+      options={values.map(v => ({ value: v, label: v }))}
+    />
+  );
+}
+
 function FieldRow({
   entry,
+  claimNewVoiceProfile,
   value,
   invalidNumber,
   onChange,
@@ -1894,6 +2022,7 @@ function FieldRow({
   requiredByTransport,
 }: FieldRowProps) {
   const renderer = rendererFor(entry);
+  const voiceSelection = speechProviderSelection(entry);
   const optionalNumber = isOptionalNumber(entry);
   const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -2197,6 +2326,14 @@ function FieldRow({
             id={entry.path}
             value={value === "true"}
             onChange={(next) => onChange(next ? "true" : "false")}
+          />
+        ) : voiceSelection ? (
+          <VoiceProviderSelect
+            entry={entry}
+            claimNewVoiceProfile={claimNewVoiceProfile}
+            selection={voiceSelection}
+            value={value}
+            onChange={onChange}
           />
         ) : renderer === "select" ? (
           // Themed locked dropdown for enum variants (no browser-styled <option>

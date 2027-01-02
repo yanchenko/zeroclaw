@@ -335,15 +335,26 @@ impl AuthProfilesStore {
         Ok(persisted.profiles.into_keys().collect())
     }
 
-    pub async fn list_oauth_profile_ids(&self) -> Result<Vec<String>> {
-        let _lock = self.acquire_lock().await?;
+    /// Discover canonical OAuth IDs from the atomically published store.
+    /// This neither decrypts credentials nor proves subscription access.
+    pub async fn list_oauth_profile_ids(
+        &self,
+        model_provider: Option<&str>,
+    ) -> Result<Vec<String>> {
         let persisted = self.read_persisted_snapshot().await?;
         Ok(persisted
             .profiles
             .into_iter()
-            .filter_map(|(id, profile)| {
-                (profile.kind == "oauth"
-                    && id == profile_id(&profile.model_provider, &profile.profile_name))
+            .filter_map(|(id, row)| {
+                let name = &row.profile_name;
+                (model_provider.is_none_or(|provider| row.model_provider == provider)
+                    && row.kind == "oauth"
+                    && !name.is_empty()
+                    && name.len() <= 128
+                    && !name
+                        .chars()
+                        .any(|c| c == ':' || c.is_whitespace() || c.is_control())
+                    && id == profile_id(&row.model_provider, name))
                 .then_some(id)
             })
             .collect())
@@ -1404,6 +1415,48 @@ mod tests {
         // No decrypt-and-migrate side effect: the store bytes are untouched.
         let after = tokio::fs::read(store.path()).await.unwrap();
         assert_eq!(before, after, "list_profile_ids must not rewrite the store");
+    }
+
+    #[tokio::test]
+    async fn oauth_profile_ids_filter_metadata_without_decoding_or_rewriting() {
+        let tmp = TempDir::new().unwrap();
+        let store = AuthProfilesStore::new(tmp.path(), true);
+        // Intentionally undecodable credentials: discovery reads names, not tokens.
+        let fixture = serde_json::json!({
+            "profiles": {
+                "openai-codex:one": {"model_provider": "openai-codex", "profile_name": "one", "kind": "oauth", "access_token": "enc2:broken"},
+                "openai-codex:two": {"model_provider": "openai-codex", "profile_name": "two", "kind": "oauth"},
+                "openai-codex:token": {"model_provider": "openai-codex", "profile_name": "token", "kind": "token"},
+                "openai-codex:wrong": {"model_provider": "xai", "profile_name": "wrong", "kind": "oauth"},
+                "openai-codex:mismatch": {"model_provider": "openai-codex", "profile_name": "other", "kind": "oauth"},
+                "openai-codex:": {"model_provider": "openai-codex", "profile_name": "", "kind": "oauth"},
+                "openai-codex:bad:name": {"model_provider": "openai-codex", "profile_name": "bad:name", "kind": "oauth"},
+                "openai-codex:bad name": {"model_provider": "openai-codex", "profile_name": "bad name", "kind": "oauth"},
+                "xai:grok": {"model_provider": "xai", "profile_name": "grok", "kind": "oauth"}
+            }
+        });
+        let before = serde_json::to_vec(&fixture).unwrap();
+        tokio::fs::write(store.path(), &before).await.unwrap();
+        assert_eq!(
+            store
+                .list_oauth_profile_ids(Some("openai-codex"))
+                .await
+                .unwrap(),
+            vec!["openai-codex:one", "openai-codex:two"]
+        );
+        assert_eq!(
+            store.list_oauth_profile_ids(Some("xai")).await.unwrap(),
+            vec!["xai:grok"]
+        );
+        assert!(
+            store
+                .list_oauth_profile_ids(Some("anthropic"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(tokio::fs::read(store.path()).await.unwrap(), before);
+        assert!(!store.lock_path.exists());
     }
 
     #[tokio::test]

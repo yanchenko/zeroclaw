@@ -18,7 +18,7 @@ import PluginTlsCredentials from "../components/sections/PluginTlsCredentials";
 // SectionPicker + FieldForm components. Per-section composition is limited to
 // routing and filtering around those shared surfaces, not duplicate schema data.
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, Check, ChevronRight, MessageSquare, Pencil, Plus, Sparkles, Trash2, X } from "lucide-react";
 import { suggestConfigAlias } from "../lib/configAlias";
@@ -39,6 +39,7 @@ import {
   type ListResponseEntry,
   type PickerItem,
   type SectionInfo,
+  type SelectItemResponse,
 } from "../lib/api";
 import FieldForm, {
   clearFieldFormCatalogCaches,
@@ -63,6 +64,8 @@ import CostRatesEditor, {
 import { Badge, Button, Card, PageHeader } from "@/components/ui";
 import { t } from "@/lib/i18n";
 import { useLocaleContext } from "@/App";
+import { useConfigDraft } from "../lib/draftStore";
+import { AUTH_EVENTS, getOidcSession, getSignOutGeneration, getToken, subscribeOidcSession } from "../lib/auth";
 
 // Display order for the curated sidebar groups. Each `SectionInfo.group`
 // from the gateway lands in one of these buckets (anything else falls
@@ -91,6 +94,14 @@ const GROUP_ORDER = [
 // the Foundation group instead of carrying its own copy of the list.
 
 const VOICE_SECTION = "voice-and-audio";
+
+function voiceCreationOwner() {
+  const session = getOidcSession();
+  return [
+    getToken(), getSignOutGeneration(), session?.provider, session?.principal_id,
+    session?.csrf_token, session?.admin,
+  ] as const;
+}
 
 export default function Config() {
   // URL params drive the view. No internal mode state for picker/form —
@@ -137,6 +148,62 @@ export default function Config() {
       .catch(() => undefined);
   };
   useEffect(fetchDrift, [activeKey]);
+
+  const { discardGeneration } = useConfigDraft();
+  const newVoiceProfile = useRef<{ path: string; generation: number; owner: number } | null>(null);
+  const owner = useRef(voiceCreationOwner());
+  const ownerEpoch = useRef(0);
+  const currentOwner = useCallback(() => {
+    const next = voiceCreationOwner();
+    if (next.some((value, index) => value !== owner.current[index])) {
+      owner.current = next;
+      ownerEpoch.current += 1;
+      newVoiceProfile.current = null;
+    }
+    return ownerEpoch.current;
+  }, []);
+  useEffect(() => {
+    const unsubscribe = subscribeOidcSession(currentOwner);
+    window.addEventListener(AUTH_EVENTS.credentialsChanged, currentOwner);
+    window.addEventListener("storage", currentOwner);
+    return () => {
+      unsubscribe();
+      window.removeEventListener(AUTH_EVENTS.credentialsChanged, currentOwner);
+      window.removeEventListener("storage", currentOwner);
+    };
+  }, [currentOwner]);
+
+  const route = useRef({ key: location.key, epoch: 0 });
+  if (route.current.key !== location.key) {
+    route.current = { key: location.key, epoch: route.current.epoch + 1 };
+  }
+  const creationTicket = useRef(0);
+  // Capture the user action BEFORE its POST; a receipt cannot create a draft
+  // on another route, under a replaced credential, or for a later action.
+  const beginVoiceProfileSuggestion = () => {
+    const atOwner = currentOwner();
+    const atRoute = route.current.epoch;
+    const ticket = ++creationTicket.current;
+    return ({ created, fields_prefix }: SelectItemResponse) => {
+      if (ticket !== creationTicket.current || currentOwner() !== atOwner ||
+          route.current.epoch !== atRoute) return;
+      newVoiceProfile.current = created &&
+        /^providers\.speech_to_speech\.(gpt_live_subscription|grok_live_subscription)\.[^.]+$/.test(fields_prefix)
+        ? { path: `${fields_prefix}.auth_profile`, generation: discardGeneration, owner: atOwner }
+        : null;
+    };
+  };
+  const claimNewVoiceProfile = (path: string) => {
+    const atOwner = currentOwner();
+    const pending = newVoiceProfile.current;
+    if (!pending || pending.path !== path) return false;
+    newVoiceProfile.current = null;
+    return pending.generation === discardGeneration && pending.owner === atOwner;
+  };
+  useEffect(() => {
+    const path = `${sectionParam}.${typeParam}.${aliasParam}.auth_profile`;
+    if (newVoiceProfile.current?.path !== path) newVoiceProfile.current = null;
+  }, [sectionParam, typeParam, aliasParam]);
 
   const [reloadKey, setReloadKey] = useState(0);
   // Section whose "+ Add" affordance is open in the navigator (modal).
@@ -356,6 +423,7 @@ export default function Config() {
           <WireTabForm
             key={`${reloadKey}-${fieldsPrefix}`}
             prefix={fieldsPrefix}
+            claimNewVoiceProfile={claimNewVoiceProfile}
             title={`${typeParam} / ${aliasParam}`}
             reloadKey={reloadKey}
             onSaved={fetchDrift}
@@ -459,7 +527,9 @@ export default function Config() {
           sectionHelp={activeSection.help}
           onOpenAlias={(alias) => goToAlias(activeSection.key, typeParam, alias)}
           onCreateAlias={async (alias) => {
-            await selectSectionItem(activeSection.key, typeParam, alias);
+            const noteReceipt = beginVoiceProfileSuggestion();
+            const selected = await selectSectionItem(activeSection.key, typeParam, alias);
+            noteReceipt(selected);
             goToAlias(activeSection.key, typeParam, alias);
           }}
           onBack={() =>
@@ -681,6 +751,7 @@ export default function Config() {
         <AddEntityDialog
           section={addSection}
           onClose={() => setAddSection(null)}
+          onCreateStarted={beginVoiceProfileSuggestion}
           onCreated={(url) => {
             setAddSection(null);
             setNavRefresh((n) => n + 1);
@@ -1029,6 +1100,7 @@ function wireTabSpecs(
     title: string;
     onSaved: () => void;
     drifted: DriftEntry[];
+    claimNewVoiceProfile?: (path: string) => boolean;
   },
 ): SectionTabSpec[] | null {
   // Group paths by tab, preserving first-occurrence order.
@@ -1054,6 +1126,7 @@ function wireTabSpecs(
         <FieldForm
           key={`${ctx.reloadKey}-${prefix}-${tab}`}
           prefix={prefix}
+          claimNewVoiceProfile={ctx.claimNewVoiceProfile}
           title={ctx.title}
           onSaved={ctx.onSaved}
           drift={ctx.drifted}
@@ -1073,6 +1146,7 @@ function wireTabSpecs(
  */
 function WireTabForm({
   prefix,
+  claimNewVoiceProfile,
   title,
   reloadKey,
   onSaved,
@@ -1080,6 +1154,7 @@ function WireTabForm({
   extraTabs,
 }: {
   prefix: string;
+  claimNewVoiceProfile?: (path: string) => boolean;
   title: string;
   reloadKey: number;
   onSaved: () => void;
@@ -1100,7 +1175,7 @@ function WireTabForm({
 
   if (!entries) return null; // loading
 
-  const ctx = { reloadKey, title, onSaved, drifted: drift };
+  const ctx = { reloadKey, title, onSaved, drifted: drift, claimNewVoiceProfile };
   const tabs = wireTabSpecs(configFormEntries(entries, prefix), prefix, ctx);
   const telegramAlias = prefix.startsWith("channels.telegram_account.") ? prefix.slice("channels.telegram_account.".length) : null;
   const voicePath = `${prefix}.voice_provider`;
@@ -1126,6 +1201,7 @@ function WireTabForm({
     <FieldForm
       key={reloadKey}
       prefix={prefix}
+      claimNewVoiceProfile={claimNewVoiceProfile}
       title={title}
       onSaved={onSaved}
       drift={drift}

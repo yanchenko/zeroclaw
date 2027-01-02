@@ -14,13 +14,14 @@
 // editor). Alias validation matches the wizard's rules verbatim — kept in
 // sync with `zeroclaw_config::helpers::validate_alias_key`.
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, X } from "lucide-react";
 import {
   ApiError,
   getMapKeys,
   selectSectionItem,
   type SectionInfo,
+  type SelectItemResponse,
 } from "../../lib/api";
 import { suggestConfigAlias } from "../../lib/configAlias";
 import SectionPicker from "./SectionPicker";
@@ -35,13 +36,16 @@ function validateAlias(alias: string): string | null {
 interface AddEntityDialogProps {
   section: SectionInfo;
   onClose: () => void;
-  /** Called with the new entity's form URL once created. */
+  /** Capture creation intent before awaiting the gateway's receipt. */
+  onCreateStarted: () => (selected: SelectItemResponse) => void;
+  /** Called with the entity form URL after a successful creation. */
   onCreated: (url: string) => void;
 }
 
 export default function AddEntityDialog({
   section,
   onClose,
+  onCreateStarted,
   onCreated,
 }: AddEntityDialogProps) {
   const isTyped = section.shape === "typed_family_map";
@@ -53,6 +57,17 @@ export default function AddEntityDialog({
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const open = useRef(true);
+  const submissionPending = useRef(false);
+  const close = useCallback(() => {
+    open.current = false;
+    onClose();
+  }, [onClose]);
+  useEffect(() => {
+    open.current = true;
+    return () => { open.current = false; };
+  }, []);
+
 
   const onAliasStep = type !== null;
 
@@ -78,35 +93,39 @@ export default function AddEntityDialog({
   // Esc closes.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") close();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [close]);
 
   const suggestedAlias = suggestConfigAlias(existing);
   const submit = async () => {
+    if (!open.current || submissionPending.current) return;
     const trimmed = alias.trim() || suggestedAlias;
     const validationError = validateAlias(trimmed);
     if (validationError) {
       setError(validationError);
       return;
     }
+    submissionPending.current = true;
     setSubmitting(true);
     setError(null);
+    const noteReceipt = onCreateStarted();
     try {
-      if (isTyped) {
-        await selectSectionItem(section.key, type as string, trimmed);
-        onCreated(
-          `/config/${encodeURIComponent(section.key)}/${encodeURIComponent(type as string)}/${encodeURIComponent(trimmed)}`,
-        );
-      } else {
-        await selectSectionItem(section.key, trimmed);
-        onCreated(
-          `/config/${encodeURIComponent(section.key)}/${encodeURIComponent(trimmed)}`,
-        );
-      }
+      const selected = isTyped
+        ? await selectSectionItem(section.key, type as string, trimmed)
+        : await selectSectionItem(section.key, trimmed);
+      // Closing the dialog does not roll back a completed server creation,
+      // but its late response must not reopen the form or stage a new draft.
+      if (!open.current) return;
+      noteReceipt(selected);
+      onCreated(isTyped
+        ? `/config/${encodeURIComponent(section.key)}/${encodeURIComponent(type as string)}/${encodeURIComponent(trimmed)}`
+        : `/config/${encodeURIComponent(section.key)}/${encodeURIComponent(trimmed)}`);
     } catch (e) {
+      if (!open.current) return;
+      submissionPending.current = false;
       setError(
         e instanceof ApiError
           ? e.envelope.message
@@ -121,7 +140,7 @@ export default function AddEntityDialog({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-      onClick={onClose}
+      onClick={close}
     >
       <div
         className="w-full max-w-lg rounded-lg border border-pc-border bg-pc-surface p-5 shadow-xl flex flex-col gap-4 max-h-[85vh] overflow-y-auto"
@@ -134,7 +153,7 @@ export default function AddEntityDialog({
           </h2>
           <button
             type="button"
-            onClick={onClose}
+            onClick={close}
             aria-label={t("common.close")}
             className="btn-icon flex-shrink-0"
           >
@@ -165,6 +184,7 @@ export default function AddEntityDialog({
             {isTyped && (
               <button
                 type="button"
+                disabled={submitting}
                 onClick={() => {
                   setType(null);
                   setError(null);
@@ -182,6 +202,7 @@ export default function AddEntityDialog({
               <input
                 ref={inputRef}
                 type="text"
+                disabled={submitting}
                 className="input-electric flex-1 px-3 py-2 text-sm"
                 placeholder={suggestedAlias}
                 value={alias}

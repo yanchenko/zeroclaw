@@ -1656,6 +1656,68 @@ mod tests {
     const OPERATOR: (Option<&str>, Option<&str>) = (Some("zc_paired"), None);
 
     #[tokio::test]
+    async fn oauth_profile_options_are_operator_only_and_return_only_matching_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let idp = introspection_idp(&["ops"]).await;
+        let config = editor_config(&tmp, &idp.uri(), &[Verb::Read], &["*"]);
+        let fixture = serde_json::json!({
+            "profiles": {
+                "openai-codex:default": {"model_provider": "openai-codex", "profile_name": "default", "kind": "oauth", "access_token": "not-returned", "account_id": "private-account"},
+                "xai:work": {"model_provider": "xai", "profile_name": "work", "kind": "oauth"},
+                "xai:token": {"model_provider": "xai", "profile_name": "token", "kind": "token"}
+            }
+        });
+        let path = tmp.path().join("auth-profiles.json");
+        let before = serde_json::to_vec(&fixture).unwrap();
+        std::fs::write(&path, &before).unwrap();
+        let router = router_for(config);
+        let url = "/api/config/oauth-profiles?provider=openai-codex";
+        assert_eq!(
+            send(&router, "GET", url, None, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(&router, "GET", url, SCOPED.0, SCOPED.1, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, headers, body) =
+            send_from(&router, None, &[], "GET", url, OPERATOR.0, OPERATOR.1, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(
+            body,
+            serde_json::json!({"profiles": ["openai-codex:default"]})
+        );
+        assert_eq!(
+            send(
+                &router,
+                "GET",
+                "/api/config/oauth-profiles?provider=xai",
+                OPERATOR.0,
+                OPERATOR.1,
+                None
+            )
+            .await
+            .1,
+            serde_json::json!({"profiles": ["xai:work"]})
+        );
+        assert_eq!(
+            send(
+                &router,
+                "GET",
+                "/api/config/oauth-profiles?provider=other",
+                OPERATOR.0,
+                OPERATOR.1,
+                None
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[tokio::test]
     async fn http_credential_api_is_operator_only_and_defaults_to_denied() {
         let tmp = tempfile::tempdir().unwrap();
         let idp = introspection_idp(&["ops"]).await;

@@ -448,3 +448,10 @@ web-telegram_account-owner_required = Для активации переписк
 web-telegram_account-application_credentials_help = API ID и hash приложения, а не ID вашего Telegram-аккаунта. Требуются один раз перед входом.
 web-telegram_account-application_credentials_link = Telegram API Development Tools
 web-telegram_account-application_credentials_docs = Как получить учётные данные
+
+web-fieldform-voice_provider_default = По умолчанию у провайдера
+web-fieldform-voice_select_value = Выберите значение
+web-fieldform-voice_selection_unavailable = Недоступно
+web-fieldform-oauth_profiles_select = Выберите профиль OAuth
+web-fieldform-oauth_profiles_empty = Нет подходящих профилей OAuth
+web-fieldform-oauth_profiles_load_failed = Не удалось загрузить профили OAuth

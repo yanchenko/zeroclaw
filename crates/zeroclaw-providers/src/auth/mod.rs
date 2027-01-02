@@ -90,8 +90,7 @@ pub async fn exact_auxiliary_account(
             "Exact Codex summary requires the official endpoint and headers"
         );
         let (profile_id, account, tokens) =
-            verified_codex_voice_access(&AuthService::from_config(config), None, false)
-                .await?;
+            verified_codex_voice_access(&AuthService::from_config(config), None, false).await?;
         let ready = codex_voice_access_fresh(&tokens);
         return Ok((
             Some(ExactCodexAccount {
@@ -159,9 +158,9 @@ pub(crate) async fn verified_codex_voice_access(
         valid_codex_voice_profile_name(&profile_id),
         "Exact managed Codex profile required"
     );
-    let identity_matches =
-        openai_oauth::extract_chatgpt_account_id_from_jwt(&tokens.access_token).as_deref()
-            == Some(account.as_str());
+    let identity_matches = openai_oauth::extract_chatgpt_account_id_from_jwt(&tokens.access_token)
+        .as_deref()
+        == Some(account.as_str());
     anyhow::ensure!(
         identity_matches && (!require_fresh || codex_voice_access_fresh(&tokens)),
         "GPT subscription account identity or expiry unverified"
@@ -404,7 +403,13 @@ impl AuthService {
 
     /// Read-only listing of persisted OAuth profile IDs.
     pub async fn list_oauth_profile_ids(&self) -> Result<Vec<String>> {
-        self.store.list_oauth_profile_ids().await
+        self.store.list_oauth_profile_ids(None).await
+    }
+
+    pub async fn list_oauth_profile_ids_for(&self, model_provider: &str) -> Result<Vec<String>> {
+        self.store
+            .list_oauth_profile_ids(Some(model_provider))
+            .await
     }
 
     pub async fn store_openai_tokens(
