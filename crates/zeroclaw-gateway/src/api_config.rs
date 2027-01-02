@@ -495,8 +495,14 @@ fn channel_generation_projection(config: &zeroclaw_config::schema::Config) -> se
             )
         })
         .collect();
+    let mut channels = config.channels.clone();
+    // The native account identity and routing do not depend on the optional
+    // speech provider. Its independent grant is fenced by the config writer.
+    for account in channels.telegram_account.values_mut() {
+        account.voice_provider = None;
+    }
     serde_json::json!({
-        "channels": &config.channels,
+        "channels": channels,
         "peer_groups": &config.peer_groups,
         "agents": agents,
     })

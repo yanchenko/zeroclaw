@@ -108,6 +108,7 @@ pub fn read_vault_bytes(
 struct BindingDocument {
     profiles: HashMap<String, TelegramAccountConfig>,
     peer_groups: HashMap<String, PeerGroupConfig>,
+    voice_profiles: Option<toml::Value>,
 }
 
 impl BindingDocument {
@@ -134,7 +135,15 @@ impl BindingDocument {
         Ok(Self {
             profiles,
             peer_groups,
+            voice_profiles: doc
+                .get("providers")
+                .and_then(|v| v.get("speech_to_speech"))
+                .cloned(),
         })
+    }
+    fn voice_profile(&self, selected: &str) -> Option<&toml::Value> {
+        let (family, alias) = selected.split_once('.')?;
+        self.voice_profiles.as_ref()?.get(family)?.get(alias)
     }
 }
 
@@ -163,11 +172,48 @@ fn has_marker(root: &Path, name: &str) -> Result<bool> {
     }
 }
 
+fn same_voice_declaration(
+    config_dir: &Path,
+    previous: Option<&toml::Value>,
+    current: Option<&toml::Value>,
+) -> Result<bool> {
+    let (Some(previous), Some(current)) = (previous, current) else {
+        return Ok(false);
+    };
+    if previous == current {
+        return Ok(true);
+    }
+    let (Some(mut previous), Some(mut current)) =
+        (previous.as_table().cloned(), current.as_table().cloned())
+    else {
+        return Ok(false);
+    };
+    let previous_key = previous.remove("api_key");
+    let current_key = current.remove("api_key");
+    if previous != current {
+        return Ok(false);
+    }
+    if previous_key == current_key {
+        return Ok(true);
+    }
+    let (Some(previous), Some(current)) = (
+        previous_key.as_ref().and_then(toml::Value::as_str),
+        current_key.as_ref().and_then(toml::Value::as_str),
+    ) else {
+        return Ok(false);
+    };
+    let store = SecretStore::for_local_comparison(config_dir, true);
+    let previous = Zeroizing::new(store.decrypt(previous)?);
+    let current = Zeroizing::new(store.decrypt(current)?);
+    Ok(previous == current)
+}
+
 fn revoke_binding(
     config_dir: &Path,
     alias: &str,
     profile: &TelegramAccountConfig,
     peer: Option<u64>,
+    voice_only: bool,
 ) -> Result<()> {
     let state = Path::new(&profile.state_directory);
     match fs::symlink_metadata(state) {
@@ -177,7 +223,10 @@ fn revoke_binding(
     }
     let root = private_dir(state, false)?;
     // A broken enrollment without either positive marker has nothing to revoke.
-    if !has_marker(&root, CHAT_GRANT_MARKER)? && !has_marker(&root, "voice-grant")? {
+    if (voice_only || !has_marker(&root, CHAT_GRANT_MARKER)?)
+        && !has_marker(&root, "voice-grant")?
+        && !has_marker(&root, "summary-grant")?
+    {
         return Ok(());
     }
     // Never unlink from a directory supplied merely by the public config.
@@ -199,8 +248,11 @@ fn revoke_binding(
             && scope.self_id != scope.owner_id,
         "Telegram vault proof does not match binding"
     );
-    clear_grant_marker(&root)?;
-    clear_voice_grant_marker(&root)
+    if !voice_only {
+        clear_grant_marker(&root)?;
+    }
+    clear_voice_grant_marker(&root)?;
+    clear_summary_grant_marker(&root)
 }
 
 /// Retire positive grant markers before a persisted exact binding disappears.
@@ -231,27 +283,27 @@ fn revoke_removed_bindings_inner(config_path: &Path, old: Option<&str>, new: &st
     }
     let new = BindingDocument::parse(new)?;
     let old_policy = Config {
-        peer_groups: old.peer_groups,
+        peer_groups: old.peer_groups.clone(),
         ..Default::default()
     };
     let new_policy = Config {
-        peer_groups: new.peer_groups,
+        peer_groups: new.peer_groups.clone(),
         ..Default::default()
     };
-    for (alias, profile) in old.profiles {
+    for (alias, profile) in &old.profiles {
         if profile.account_generation == 0
             || profile.web_vault.as_deref() != Some(TELEGRAM_ACCOUNT_WEB_VAULT_FORMAT)
         {
             continue;
         }
         let before = old_policy
-            .telegram_account_bound_peer(&alias)
+            .telegram_account_bound_peer(alias)
             .ok()
             .flatten()
             .filter(|_| profile.enabled);
-        let current = new.profiles.get(&alias);
+        let current = new.profiles.get(alias);
         let after = new_policy
-            .telegram_account_bound_peer(&alias)
+            .telegram_account_bound_peer(alias)
             .ok()
             .flatten()
             .filter(|_| {
@@ -271,15 +323,24 @@ fn revoke_removed_bindings_inner(config_path: &Path, old: Option<&str>, new: &st
         // restoring it must also retire any positive markers missed by the watcher.
         let revoked = !same_enrollment || before != after;
         let peer = before.or_else(|| same_enrollment.then_some(after).flatten());
+        let config_dir = config_path
+            .parent()
+            .ok_or_else(|| anyhow::Error::msg("Config directory missing"))?;
         if revoked {
-            revoke_binding(
-                config_path
-                    .parent()
-                    .ok_or_else(|| anyhow::Error::msg("Config directory missing"))?,
-                &alias,
-                &profile,
-                peer,
-            )?;
+            revoke_binding(config_dir, alias, profile, peer, false)?;
+        } else if let Some(current) = current {
+            let voice_changed = profile.voice_provider != current.voice_provider
+                || match profile.voice_provider.as_ref() {
+                    Some(selected) => !same_voice_declaration(
+                        config_dir,
+                        old.voice_profile(selected.as_str()),
+                        new.voice_profile(selected.as_str()),
+                    )?,
+                    None => false,
+                };
+            if voice_changed {
+                revoke_binding(config_dir, alias, profile, peer, true)?;
+            }
         }
     }
     Ok(())
