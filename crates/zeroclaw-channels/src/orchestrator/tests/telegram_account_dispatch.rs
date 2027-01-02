@@ -3876,7 +3876,7 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
             autonomy: AutonomyLevel::Full,
             file_read_allowed_patterns: if deny_path {
                 if album {
-                    vec![format!("**/{}", reads[0].0.rsplit('/').next().unwrap())]
+                    vec![format!("**/{}", reads[0].0)]
                 } else {
                     vec!["**/unrelated.txt".into()]
                 }
@@ -3885,6 +3885,10 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
             },
             ..Default::default()
         });
+        if album && deny_path {
+            assert!(security.is_file_read_pattern_allowed(&workspace.join(&reads[0].0)));
+            assert!(!security.is_file_read_pattern_allowed(&workspace.join(&reads[1].0)));
+        }
         let profile = zeroclaw_config::schema::RiskProfileConfig {
             level: AutonomyLevel::Full,
             ..Default::default()
