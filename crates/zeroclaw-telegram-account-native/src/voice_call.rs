@@ -1801,6 +1801,61 @@ mod prepared_live_input_tests {
         telegram_account::{ChatId, TextUpdate},
     };
 
+    // Real approved actor lease and typed TDLib send boundary; fake ABI is
+    // only the transport, never the admission decision.
+    #[cfg(feature = "web-onboarding")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_outgoing_call_cannot_dial_after_managed_provider_retirement() {
+        let mut actor = Actor::open().await;
+        let (_route, first, listener, _rx) = actor.accepted_voice_route(PlaybackMode::Legacy).await;
+        actor
+            .channel
+            .stop_native_call(first.authority())
+            .await
+            .unwrap();
+        let approval = actor.channel.prepare_native_outgoing_call().await.unwrap();
+        actor
+            .channel
+            .approve_native_outgoing_call(approval)
+            .await
+            .unwrap();
+        let channel = actor.channel.clone();
+        let epoch = actor.epoch;
+        let runtime = Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let library = dir.path().join("call_fixture.so");
+            let c = dir.path().join("fixture.c");
+            let source = r#"
+#include <string.h>
+int td_create_client_id(void) { return 1; }
+const char *td_execute(const char *request) {
+    if (strstr(request, "\"version\"")) return "{\"@type\":\"optionValueString\",\"value\":\"$VERSION\"}";
+    if (strstr(request, "\"commit_hash\"")) return "{\"@type\":\"optionValueString\",\"value\":\"$COMMIT\"}";
+    return "{\"@type\":\"ok\"}";
+}
+void td_send(int client, const char *request) { (void)client; (void)request; }
+const char *td_receive(double timeout) { (void)timeout; return 0; }
+"#.replace("$VERSION", tdlib_native::TD_VERSION).replace("$COMMIT", tdlib_native::TD_COMMIT);
+            std::fs::write(&c, source).unwrap();
+            let output = std::process::Command::new("cc")
+                .arg(if cfg!(target_os = "macos") { "-dynamiclib" } else { "-shared" })
+                .arg("-fPIC").arg(&c).arg("-o").arg(&library).output().unwrap();
+            assert!(output.status.success(), "fixture C compile: {}", String::from_utf8_lossy(&output.stderr));
+            // SAFETY: built locally from the fixed test-only ABI above.
+            let mut native = unsafe { Native::load(&library) }.unwrap();
+            let client = native.create_client().unwrap();
+            let mut transport = VoiceTransport::new(VoiceEngineFactory::new(
+                || true,
+                |_, _| anyhow::bail!("provider must not start"),
+            ).with_managed_answer(|| false));
+            transport.progress(&mut native, client, Some(epoch), &channel, &runtime, true).unwrap();
+            assert!(!transport.occupied(), "retired provider caused a native CreateCall");
+        }).await.unwrap();
+        actor.channel.close().await.unwrap();
+        listener.abort();
+    }
+
     #[tokio::test]
     async fn registered_outgoing_prepares_only_after_exact_create_binding() {
         let mut actor = Actor::open().await;
