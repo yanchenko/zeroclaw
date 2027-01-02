@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zeroclaw_api::channel::{
     Channel, ChannelMessage, ChannelModelPickerRequest, ConversationCapabilityReadiness,
-    FinalStickerPolicy, ListenerHealth, NativePollNotSent, PollRequest, PollVoteReply, ProgressEvent, SendDelivery, SendMessage,
-    StickerSelection,
+    FinalStickerPolicy, ListenerHealth, NativePollNotSent, PollRequest, PollVoteReply,
+    ProgressEvent, SendDelivery, SendMessage, StickerSelection,
 };
 use zeroclaw_config::schema::{
     Config, DEFAULT_MULTI_MESSAGE_DELAY_MS, StreamMode, TELEGRAM_OFFICIAL_API_BASE_URL,
@@ -13606,7 +13606,7 @@ mod tests {
             let selected = case.expected.unwrap_or_default();
             Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/sendSticker$")).and(body_json(serde_json::json!({"chat_id":123,"sticker":format!("opaque-file-{selected}")})))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":{"chat":{"id":123},"message_id":43,"sticker":{"file_unique_id":format!("stable-id-{selected}")}}})))
-                .expect(usize::from(should_send)).mount(&server).await;
+                .expect(u64::from(should_send)).mount(&server).await;
             assert_eq!(
                 channel.final_reply_sticker_readiness("123", receipt).await
                     == ConversationCapabilityReadiness::Available,

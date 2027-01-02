@@ -1312,7 +1312,7 @@ mod tests {
 
         let (client, mut peer) = ready_pair(4096).await;
         let deadline = Instant::now() + Duration::from_secs(3);
-        let mut session = client.into_owned(deadline.into_std()).unwrap();
+        let mut session = client.into_owned(deadline.into_std(), None).unwrap();
         let send = |value: Value| Message::text(value.to_string());
         assert!(matches!(
             session.events.recv().await,
