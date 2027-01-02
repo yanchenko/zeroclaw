@@ -192,3 +192,40 @@ test('Bind identity scoped to another native account does not expose active logi
   assert.ok(!JSON.stringify(tree.toJSON()).includes('other-prompt'));
   await act(async()=>tree.unmount());
 });
+
+test('Bind identity recovers initial status failure without remount and stops after authorization denial', async () => {
+  const root='/api/telegram-account/onboarding';
+  const json=(v:unknown)=>new Response(JSON.stringify(v),{headers:{'Content-Type':'application/json'}});
+  let response=503;
+  let resolveFirst: ((r:Response)=>void)|undefined;
+  let statusReads=0;
+  globalThis.fetch=async(input)=>{
+    const path=new URL(String(input),'http://localhost:42617').pathname;
+    if(path===root+'/status'){
+      statusReads++;
+      if(statusReads===1) return new Promise<Response>(resolve=>{resolveFirst=resolve;});
+      if(response!==200) return new Response(null,{status:response});
+      return json({phase:'idle',alias:null,setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,candidate:null,verified_identity:null,chat_allowed:false});
+    }
+    if(path===root+'/preview') return json({alias:'personal',native_library:'/trusted/libtdjson.so',native_digest:'a'.repeat(64)});
+    if(path===root+'/credentials/status') return json({configured:true,api_id:123,authenticated_checkpoint:false});
+    throw new Error('unexpected fixture route '+path);
+  };
+  const flush=async()=>{for(let i=0;i<5;i++)await new Promise<void>(resolve=>setImmediate(resolve));};
+  let tree!:ReactTestRenderer;
+  await act(async()=>{tree=create(createElement(BindChannelForm,{channelType:'telegram_account',alias:'personal'}));await flush();});
+  assert.match(JSON.stringify(tree.toJSON()),/Loading/i);
+  await act(async()=>{resolveFirst!(new Response(null,{status:503}));await flush();});
+  assert.ok(tree.root.findByProps({role:'alert'}));
+  assert.ok(tree.root.findAllByType('button').some(n=>n.children.includes('Retry')));
+  assert.ok(intervalCallback,'transient initial failure should schedule recovery');
+  response=200;
+  await act(async()=>{intervalCallback?.();await flush();});
+  assert.deepEqual(tree.root.findAllByType('input').map(n=>n.props.type),['radio','radio']);
+  assert.equal(tree.root.findAllByProps({role:'alert'}).length,0);
+  response=403;
+  await act(async()=>{intervalCallback?.();await flush();});
+  assert.equal(intervalCallback,null,'authorization denial stops automatic polling');
+  assert.equal(tree.root.findAllByType('input').length,0);
+  await act(async()=>tree.unmount());
+});
