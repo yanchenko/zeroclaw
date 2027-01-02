@@ -3574,7 +3574,7 @@ async fn telegram_account_photo_album_dispatches_one_ordered_turn_and_two_native
             .map(|(id, descriptor, caption)| {
                 let window = channel.begin_selective_receive_for(epoch).unwrap();
                 let receipt = channel
-                    .capture_selective_album(window, id, now, -55, DeferredMediaKind::Photo)
+                    .capture_selective_album(window, id, now, -55, descriptor.kind())
                     .unwrap();
                 MediaAlbumMember::new(receipt, descriptor, caption.into()).unwrap()
             })
