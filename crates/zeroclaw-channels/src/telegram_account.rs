@@ -8669,7 +8669,7 @@ mod tests {
     #[tokio::test]
     async fn explicit_voice_revoke_can_refresh_ticket_only_for_same_identity_epoch() {
         let dir = private_test_dir();
-        let (channel, _, epoch) = enrolled(dir.path().join("receipts.sqlite")).await;
+        let (channel, _, _) = enrolled(dir.path().join("receipts.sqlite")).await;
         let ticket = channel.prepare_native_voice_consent().await.unwrap();
         channel.revoke_native_voice_consent().await.unwrap();
         assert!(
@@ -8680,7 +8680,7 @@ mod tests {
         );
         let refreshed = channel.prepare_native_voice_consent().await.unwrap();
         assert!(ticket.same_voice_identity_epoch(&refreshed));
-        channel.invalidate_native_identity(epoch).await.unwrap();
+        channel.invalidate_identity().await.unwrap();
         let new = channel.begin_authorization().await.unwrap();
         channel
             .verify_native_identity(
