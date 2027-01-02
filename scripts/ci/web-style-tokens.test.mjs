@@ -11,6 +11,8 @@ test("style gate rejects missing tokens using the real Tailwind compiler", async
   try {
     symlinkSync(join(web, "node_modules"), join(root, "node_modules"), "junction");
     copyFileSync(join(web, "vite.config.ts"), join(root, "vite.config.ts"));
+    mkdirSync(join(root, "scripts"));
+    copyFileSync(join(web, "scripts/generate-i18n.mjs"), join(root, "scripts/generate-i18n.mjs"));
     writeFileSync(join(root, "package.json"), '{"type":"module"}');
     mkdirSync(join(root, "src/contexts"), { recursive: true });
     writeFileSync(join(root, "src/contexts/themes.json"), JSON.stringify([
