@@ -16,7 +16,7 @@ import PluginTlsCredentials from "../components/sections/PluginTlsCredentials";
 // SectionPicker + FieldForm components. Per-section composition is limited to
 // routing and filtering around those shared surfaces, not duplicate schema data.
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, Check, ChevronRight, MessageSquare, Pencil, Plus, Sparkles, Trash2, X } from "lucide-react";
 import { suggestConfigAlias } from "../lib/configAlias";
@@ -63,6 +63,7 @@ import { Badge, Button, Card, PageHeader } from "@/components/ui";
 import { t } from "@/lib/i18n";
 import { useLocaleContext } from "@/App";
 import { useConfigDraft } from "../lib/draftStore";
+import { AUTH_EVENTS, getOidcSession, getSignOutGeneration, getToken, subscribeOidcSession } from "../lib/auth";
 
 // Display order for the curated sidebar groups. Each `SectionInfo.group`
 // from the gateway lands in one of these buckets (anything else falls
@@ -91,6 +92,14 @@ const GROUP_ORDER = [
 // the Foundation group instead of carrying its own copy of the list.
 
 const VOICE_SECTION = "voice-and-audio";
+
+function voiceCreationOwner() {
+  const session = getOidcSession();
+  return [
+    getToken(), getSignOutGeneration(), session?.provider, session?.principal_id,
+    session?.csrf_token, session?.admin,
+  ] as const;
+}
 
 export default function Config() {
   // URL params drive the view. No internal mode state for picker/form —
@@ -139,18 +148,55 @@ export default function Config() {
   useEffect(fetchDrift, [activeKey]);
 
   const { discardGeneration } = useConfigDraft();
-  const newVoiceProfile = useRef<{ path: string; generation: number } | null>(null);
-  const noteNewVoiceProfile = ({ created, fields_prefix }: SelectItemResponse) => {
-    newVoiceProfile.current = created &&
-      /^providers\.speech_to_speech\.(gpt_live_subscription|grok_live_subscription)\.[^.]+$/.test(fields_prefix)
-      ? { path: `${fields_prefix}.auth_profile`, generation: discardGeneration }
-      : null;
+  const newVoiceProfile = useRef<{ path: string; generation: number; owner: number } | null>(null);
+  const owner = useRef(voiceCreationOwner());
+  const ownerEpoch = useRef(0);
+  const currentOwner = useCallback(() => {
+    const next = voiceCreationOwner();
+    if (next.some((value, index) => value !== owner.current[index])) {
+      owner.current = next;
+      ownerEpoch.current += 1;
+      newVoiceProfile.current = null;
+    }
+    return ownerEpoch.current;
+  }, []);
+  useEffect(() => {
+    const unsubscribe = subscribeOidcSession(currentOwner);
+    window.addEventListener(AUTH_EVENTS.credentialsChanged, currentOwner);
+    window.addEventListener("storage", currentOwner);
+    return () => {
+      unsubscribe();
+      window.removeEventListener(AUTH_EVENTS.credentialsChanged, currentOwner);
+      window.removeEventListener("storage", currentOwner);
+    };
+  }, [currentOwner]);
+
+  const route = useRef({ key: location.key, epoch: 0 });
+  if (route.current.key !== location.key) {
+    route.current = { key: location.key, epoch: route.current.epoch + 1 };
+  }
+  const creationTicket = useRef(0);
+  // Capture the user action BEFORE its POST; a receipt cannot create a draft
+  // on another route, under a replaced credential, or for a later action.
+  const beginVoiceProfileSuggestion = () => {
+    const atOwner = currentOwner();
+    const atRoute = route.current.epoch;
+    const ticket = ++creationTicket.current;
+    return ({ created, fields_prefix }: SelectItemResponse) => {
+      if (ticket !== creationTicket.current || currentOwner() !== atOwner ||
+          route.current.epoch !== atRoute) return;
+      newVoiceProfile.current = created &&
+        /^providers\.speech_to_speech\.(gpt_live_subscription|grok_live_subscription)\.[^.]+$/.test(fields_prefix)
+        ? { path: `${fields_prefix}.auth_profile`, generation: discardGeneration, owner: atOwner }
+        : null;
+    };
   };
   const claimNewVoiceProfile = (path: string) => {
+    const atOwner = currentOwner();
     const pending = newVoiceProfile.current;
     if (!pending || pending.path !== path) return false;
     newVoiceProfile.current = null;
-    return pending.generation === discardGeneration;
+    return pending.generation === discardGeneration && pending.owner === atOwner;
   };
   useEffect(() => {
     const path = `${sectionParam}.${typeParam}.${aliasParam}.auth_profile`;
@@ -476,8 +522,9 @@ export default function Config() {
           sectionHelp={activeSection.help}
           onOpenAlias={(alias) => goToAlias(activeSection.key, typeParam, alias)}
           onCreateAlias={async (alias) => {
+            const noteReceipt = beginVoiceProfileSuggestion();
             const selected = await selectSectionItem(activeSection.key, typeParam, alias);
-            noteNewVoiceProfile(selected);
+            noteReceipt(selected);
             goToAlias(activeSection.key, typeParam, alias);
           }}
           onBack={() =>
@@ -699,8 +746,8 @@ export default function Config() {
         <AddEntityDialog
           section={addSection}
           onClose={() => setAddSection(null)}
-          onCreated={(url, selected) => {
-            noteNewVoiceProfile(selected);
+          onCreateStarted={beginVoiceProfileSuggestion}
+          onCreated={(url) => {
             setAddSection(null);
             setNavRefresh((n) => n + 1);
             navigate(url);
