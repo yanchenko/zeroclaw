@@ -14,7 +14,7 @@ native-projection = [
   "dep:tokio", "dep:tokio-util", "dep:zeroize", "dep:base64", "dep:serde_json", "dep:zeroclaw-log",
   "dep:zeroclaw-spawn", "dep:tempfile", "dep:zeroclaw-api",
 ]
-web-onboarding = ["native-projection", "dep:qrcode", "dep:sha2", "dep:getrandom", "dep:zeroclaw-spawn"]
+web-onboarding = ["native-projection", "dep:qrcode", "dep:sha2", "dep:getrandom", "dep:zeroclaw-spawn", "dep:zeroclaw-kernel"]
 # Explicit local ABI4 shim; rebuild the matching pinned library before use.
 # Native playback can purge queued TX after verified interruption; never enabled by default.
 native-calls = ["native-projection", "dep:tgcalls-native", "tgcalls-native/native", "zeroclaw-channels/channel-speech-to-speech", "dep:zeroclaw-gemini-live", "dep:zeroclaw-providers"]
@@ -46,6 +46,7 @@ zeroclaw-providers = { workspace = true, optional = true }
 zeroclaw-spawn = { workspace = true, optional = true }
 tempfile = { version = "3.26", optional = true }
 zeroclaw-api = { workspace = true, optional = true }
+zeroclaw-kernel = { workspace = true, optional = true }
 
 [dev-dependencies]
 zeroclaw-channels = { workspace = true, features = ["test-util"] }

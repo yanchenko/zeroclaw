@@ -16579,6 +16579,7 @@ dependencies = [
  "zeroclaw-channels",
  "zeroclaw-config",
  "zeroclaw-gemini-live",
+ "zeroclaw-kernel",
  "zeroclaw-log",
  "zeroclaw-providers",
  "zeroclaw-spawn",

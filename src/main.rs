@@ -11754,6 +11754,14 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     iteration_config,
                     ownership,
                 );
+                #[cfg(feature = "channel-telegram-account-web")]
+                if let Err(error) = telegram_onboarding
+                    .adopt_generation(authority.live_handle(), authority.agent_lifecycle())
+                    .await
+                {
+                    telegram_onboarding.retire_unfinished_authentication().await;
+                    return Err(error);
+                }
                 // A plain Telegram account declaration cannot keep the native
                 // supervisor alive. Verify the protected candidate against this
                 // generation's snapshot without consuming its one-use claim.
@@ -12622,6 +12630,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     carried_unsettled_sop_runs = teardown.unsettled_runs;
                     carried_sop_settlements = teardown.pending_settlements;
                 }
+                #[cfg(feature = "channel-telegram-account-web")]
+                if !matches!(&exit, Ok((daemon::DaemonExit::Reload, _))) {
+                    telegram_onboarding.retire_unfinished_authentication().await;
+                }
                 let (exit, transferred_ownership) = exit?;
                 match exit {
                     daemon::DaemonExit::Shutdown => break,
@@ -12653,7 +12665,14 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                 anyhow::Error::msg("daemon reload did not retain config ownership")
                             })?,
                         ));
-                        current_config = Box::pin(Config::load_or_init()).await?;
+                        current_config = match Box::pin(Config::load_or_init()).await {
+                            Ok(config) => config,
+                            Err(error) => {
+                                #[cfg(feature = "channel-telegram-account-web")]
+                                telegram_onboarding.retire_unfinished_authentication().await;
+                                return Err(error);
+                            }
+                        };
                         #[cfg(feature = "agent-runtime")]
                         observability::runtime_trace::init_from_config(
                             &current_config.observability,
