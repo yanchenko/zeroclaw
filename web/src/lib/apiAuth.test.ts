@@ -318,6 +318,28 @@ test("an older refusal's session probe cannot sign out after another probe resum
   }
 });
 
+test("explicit sign-out retires a pending mutation even if the same account signs in again", async () => {
+  auth.setOidcSession(session());
+  const pending = pendingRefusal(JSON.stringify({ reason: "csrf" }), undefined, 403);
+  responder = (url) =>
+    url.endsWith("/api/auth/session")
+      ? json(200, session({ csrf_token: "csrf-2" }))
+      : requests.length === 1 ? pending.response : json(200, { saved: true });
+  const events = countEvents();
+  try {
+    const request = api.apiFetch("/api/x", { method: "POST", body: "{}" });
+    await pending.readStarted;
+    auth.setOidcSession(null);
+    auth.setOidcSession(session({ csrf_token: "csrf-2" }));
+    pending.release();
+    await assert.rejects(request, api.HttpError);
+    assert.equal(requests.length, 1);
+    assert.equal(events.resumed, 0);
+  } finally {
+    events.stop();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // OIDC mode: headers
 // ---------------------------------------------------------------------------
