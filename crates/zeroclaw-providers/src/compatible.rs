@@ -11048,7 +11048,7 @@ mod tests {
             false,
             false,
             false,
-            super::super::StreamIdleBound::Fixed(super::super::STREAM_IDLE_TIMEOUT),
+            super::super::stream_idle_timeout(0),
         )
         .collect()
         .await;
