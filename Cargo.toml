@@ -174,7 +174,7 @@ zeroclaw-log.workspace = true
 zeroclaw-providers.workspace = true
 zeroclaw-memory.workspace = true
 zeroclaw-channels = { workspace = true, optional = true }
-zeroclaw-telegram-account-native = { path = "crates/zeroclaw-telegram-account-native", version = "0.9.1", default-features = false, optional = true, features = ["native-projection"] }
+zeroclaw-telegram-account-native = { path = "crates/zeroclaw-telegram-account-native", version = "0.9.2", default-features = false, optional = true, features = ["native-projection"] }
 zeroclaw-tools = { workspace = true, optional = true }
 zeroclaw-runtime = { workspace = true, optional = true }
 zeroclaw-tls = { workspace = true }
