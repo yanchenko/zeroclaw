@@ -54,10 +54,34 @@ interface Sent {
   body: string | null;
 }
 let sent: Sent[] = [];
+const voiceSection = "providers.speech_to_speech";
+const voiceFamily = "gpt_live_subscription";
+const voicePrefix = `${voiceSection}.${voiceFamily}.main`;
+let voiceCreation: boolean | undefined;
 
 function respond(path: string, method: string): Response {
   const json = (status: number, body: unknown) =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+  if (voiceCreation !== undefined) {
+    const url = new URL(path, "https://zc.example");
+    if (method === "POST" && url.pathname === `/api/config/sections/${voiceSection}/items/${voiceFamily}`) {
+      return json(200, { created: voiceCreation, fields_prefix: voicePrefix });
+    }
+    if (method === "OPTIONS" && url.pathname === "/api/config") return json(200, {});
+    if (method !== "GET") return json(403, { error: REFUSAL });
+    if (url.pathname === "/api/config/sections") return json(200, { sections: [section(voiceSection, "typed_family_map")] });
+    if (url.pathname === `/api/config/sections/${voiceSection}`) return json(200, {
+      section: voiceSection, help: "", items: [{ key: voiceFamily, label: "GPT Live Subscription" }],
+    });
+    if (url.pathname === "/api/config/map-keys") return json(200, { keys: [] });
+    if (url.pathname === "/api/config/list") return json(200, { entries: [
+      { path: `${voicePrefix}.model`, kind: "enum", type_hint: "GptLiveSubscriptionModel", value: "gpt-live-1.1-codex", populated: true, is_secret: false, enum_variants: ["gpt-live-1.1-codex"] },
+      { path: `${voicePrefix}.auth_profile`, kind: "string", type_hint: "Option<String>", populated: false, is_secret: false },
+    ] });
+    if (url.pathname === "/api/config/oauth-profiles") return json(200, { profiles: ["openai-codex:default"] });
+    if (url.pathname === "/api/config/drift") return json(200, { drifted: [] });
+    return json(200, {});
+  }
   // The gateway's config route gate: a read-only session may not POST.
   if (method !== "GET") return json(403, { error: REFUSAL });
   const url = new URL(path, "https://zc.example");
@@ -100,6 +124,7 @@ globalThis.fetch = async (input, init) => {
 
 const auth = await import("../lib/auth.ts");
 const { default: Config } = await import("./Config.tsx");
+const { ConfigDraftProvider } = await import("../lib/draftStore.tsx");
 const { MemoryRouter, Route, Routes, useLocation } = await import("react-router-dom");
 
 let here = "";
@@ -125,13 +150,13 @@ async function mountAt(path: string): Promise<ReactTestInstance> {
         MemoryRouter,
         { initialEntries: [path] },
         createElement(Where),
-        createElement(
+        createElement(ConfigDraftProvider, { children: createElement(
           Routes,
           null,
           createElement(Route, { path: "/config/:section", element: createElement(Config) }),
           createElement(Route, { path: "/config/:section/:type", element: createElement(Config) }),
           createElement(Route, { path: "/config/:section/:type/:alias", element: createElement(Config) }),
-        ),
+        ) }),
       ),
     );
   });
@@ -182,6 +207,7 @@ const writes = () => sent.filter((request) => request.method !== "GET");
 beforeEach(() => {
   sent = [];
   here = "";
+  voiceCreation = undefined;
   auth.setOidcSession({
     kind: "oidc",
     provider: "oidc.corp",
@@ -248,3 +274,18 @@ test("creating an agent still sends its write, and the refusal is shown", async 
   assert.equal(here, "/config/agents");
   assert.ok(textOf(renderer!.root).includes(REFUSAL), "the gateway's refusal is shown");
 });
+
+for (const created of [true, false]) {
+  test(`the alias list suggests an account only when the gateway reports created=${created}`, async () => {
+    voiceCreation = created;
+    auth.setOidcSession({
+      ...auth.getOidcSession()!, admin: true, principal_id: "operator", display_name: "Operator",
+    });
+    const root = await mountAt(`/config/${voiceSection}/${voiceFamily}`);
+    await addAlias(root, "main");
+    assert.equal(here, `/config/${voiceSection}/${voiceFamily}/main`);
+    const profile = renderer!.root.findByProps({ id: `${voicePrefix}.auth_profile` });
+    assert.match(textOf(profile), created ? /openai-codex:default/ : /Select OAuth profile/);
+    assert.equal(sent.filter(r => r.method === "PATCH").length, 0);
+  });
+}
