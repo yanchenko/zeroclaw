@@ -5,6 +5,7 @@ import { createJiti } from "jiti";
 import * as React from "react";
 import { act } from "react";
 import type { ListResponseEntry, PatchOp } from "../../lib/api.ts";
+import type { OidcSession } from "../../lib/auth.ts";
 
 const base = "providers.speech_to_speech";
 const gpt = `${base}.gpt_live_subscription.main`;
@@ -17,7 +18,7 @@ const entry = (path: string, value: string, variants?: string[], optional = fals
 
 async function withVoiceForm(
   entries: ListResponseEntry[],
-  profiles: Record<string, string[]>,
+  profiles: Record<string, string[] | null>,
   run: (ctx: {
     text: (path: string) => string;
     options: (path: string) => Promise<string[]>;
@@ -25,9 +26,11 @@ async function withVoiceForm(
     save: () => Promise<void>;
     discard: () => Promise<void>;
     releaseProfile: () => Promise<void>;
+    setAdmin: (admin: boolean) => Promise<void>;
     patches: PatchOp[][];
   }) => Promise<void>,
   holdProvider?: string,
+  withOidc = false,
 ) {
   const win = new Window();
   const container = win.document.createElement("div");
@@ -57,10 +60,11 @@ async function withVoiceForm(
     if (url.startsWith("/api/config/oauth-profiles?provider=")) {
       const provider = url.split("=")[1]!;
       assert.ok(Object.prototype.hasOwnProperty.call(profiles, provider), `unexpected provider ${provider}`);
-      if (provider === holdProvider) {
+      const snapshot = profiles[provider];
+      if (provider === holdProvider && !releaseProfile) {
         await new Promise<void>(resolve => { releaseProfile = resolve; });
       }
-      return Response.json({ profiles: profiles[provider] });
+      return snapshot === null ? new Response(null, { status: 403 }) : Response.json({ profiles: snapshot });
     }
     assert.equal(url, "/api/config");
     assert.equal(init?.method, "PATCH");
@@ -75,6 +79,12 @@ async function withVoiceForm(
     return Response.json({ saved: true, results: ops, warnings: [] });
   };
   let root: ReturnType<typeof import("react-dom/client").createRoot> | undefined;
+  let setOidcSession: ((session: OidcSession | null) => void) | undefined;
+  const session: OidcSession = {
+    kind: "oidc", provider: "oidc.fixture", principal_id: "same-principal",
+    display_name: "Operator", admin: true, expires_at: 9999999999, csrf_token: "fixture",
+    features: { chat: true, operator_pages: true, config: true },
+  };
   const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
   try {
     const { createRoot } = await import("react-dom/client");
@@ -85,6 +95,10 @@ async function withVoiceForm(
     const { default: FieldForm } = await jiti.import<typeof import("./FieldForm.tsx")>("./FieldForm.tsx");
     const { default: UnsavedChangesBanner } = await jiti.import<typeof import("../layout/UnsavedChangesBanner.tsx")>("../layout/UnsavedChangesBanner.tsx");
     const { ConfigDraftProvider } = await jiti.import<typeof import("../../lib/draftStore.tsx")>("../../lib/draftStore.tsx");
+    if (withOidc) {
+      ({ setOidcSession } = await jiti.import<typeof import("../../lib/auth.ts")>("../../lib/auth.ts"));
+      setOidcSession(session);
+    }
     root = createRoot(container as unknown as HTMLElement);
     await act(async () => {
       root?.render(React.createElement(ConfigDraftProvider, null,
@@ -126,10 +140,18 @@ async function withVoiceForm(
         assert.ok(releaseProfile);
         await act(async () => { releaseProfile?.(); await flush(); });
       },
+      setAdmin: async admin => {
+        assert.ok(setOidcSession);
+        await act(async () => {
+          setOidcSession?.({ ...session, admin });
+          await flush();
+        });
+      },
       patches,
     });
   } finally {
     await act(async () => root?.unmount());
+    setOidcSession?.(null);
     globalThis.fetch = previousFetch;
     for (const [key, descriptor] of previous) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
@@ -225,4 +247,19 @@ test("a late sole-profile result does not recreate a draft after Discard all", a
     await save();
     assert.deepEqual(patches, [[{ op: "replace", path: `${gpt}.auth_profile`, value: "openai-codex:default" }]]);
   }, "openai-codex");
+});
+
+test("an operator-only profile response is not applied after the same account loses operator access", async () => {
+  const profiles: Record<string, string[] | null> = { "openai-codex": ["openai-codex:old"] };
+  await withVoiceForm([
+    entry(`${gpt}.auth_profile`, "", undefined, true),
+  ], profiles, async ({ text, options, setAdmin, releaseProfile, patches }) => {
+    assert.match(text(`${gpt}.auth_profile`), /Loading options/);
+    profiles["openai-codex"] = null;
+    await setAdmin(false);
+    await releaseProfile();
+    assert.match(text(`${gpt}.auth_profile`), /Could not load OAuth profiles/);
+    assert.deepEqual(await options(`${gpt}.auth_profile`), []);
+    assert.equal(patches.length, 0);
+  }, "openai-codex", true);
 });
