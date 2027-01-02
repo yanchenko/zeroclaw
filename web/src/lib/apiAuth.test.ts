@@ -41,6 +41,7 @@ globalThis.fetch = async (input, init) => {
 
 const auth = await import("./auth.ts");
 const api = await import("./api.ts");
+const authSession = await import("./authSession.ts");
 
 function session(overrides: Partial<OidcSession> = {}): OidcSession {
   return {
@@ -103,6 +104,240 @@ test("pairing mode 401 clears the token and signs out, as before", async () => {
   assert.equal(storage.getItem("zeroclaw_token"), null);
   assert.equal(events.unauthorized, 1);
   assert.equal(events.reauth, 0);
+});
+
+// The request has received headers, but the response body is still streaming.
+// Aborting a real response body rejects text(), even though the fetch resolved.
+function pendingRefusal(body: string, signal?: AbortSignal, status = 401) {
+  let release!: () => void;
+  let started!: () => void;
+  const readStarted = new Promise<void>((resolve) => { started = resolve; });
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      release = () => {
+        controller.enqueue(new TextEncoder().encode(body));
+        controller.close();
+      };
+      signal?.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+    },
+  });
+  const response = new Response(stream, { status });
+  const read = response.text.bind(response);
+  response.text = () => {
+    started();
+    return read();
+  };
+  return { response, readStarted, release };
+}
+
+test("aborting an old pairing 401 body cannot clear a replacement token", async () => {
+  auth.setToken("old");
+  const controller = new AbortController();
+  const pending = pendingRefusal("Unauthorized", controller.signal);
+  responder = () => pending.response;
+  const events = countEvents();
+  try {
+    const request = api.apiFetch("/api/x", { signal: controller.signal });
+    await pending.readStarted;
+    assert.equal(requests[0]?.headers.get("Authorization"), "Bearer old");
+    auth.setToken("replacement");
+    controller.abort();
+    await assert.rejects(request, (error: unknown) => {
+      assert.equal(auth.getToken(), "replacement");
+      assert.equal(events.unauthorized, 0);
+      assert.equal((error as Error).name, "AbortError");
+      return true;
+    });
+  } finally {
+    events.stop();
+  }
+});
+
+test("a late pairing 401 without a signal cannot clear a replacement token", async () => {
+  auth.setToken("old");
+  const pending = pendingRefusal("Unauthorized");
+  responder = () => pending.response;
+  const events = countEvents();
+  try {
+    const request = api.apiFetch("/api/x", { method: "POST", body: "{}" });
+    await pending.readStarted;
+    auth.setToken("replacement");
+    pending.release();
+    await assert.rejects(request, api.UnauthorizedError);
+    assert.equal(auth.getToken(), "replacement");
+    assert.equal(events.unauthorized, 0);
+    assert.equal(requests.length, 1);
+  } finally {
+    events.stop();
+  }
+});
+
+test("a late OIDC 401 cannot prompt a different signed-in account to re-authenticate", async () => {
+  auth.setOidcSession(session());
+  const pending = pendingRefusal(JSON.stringify({ reason: "session_expired" }));
+  responder = () => pending.response;
+  const events = countEvents();
+  try {
+    const request = api.apiFetch("/api/x");
+    await pending.readStarted;
+    auth.setOidcSession(session({ principal_id: "principal-b", csrf_token: "csrf-b" }));
+    pending.release();
+    await assert.rejects(request, api.UnauthorizedError);
+    assert.equal(auth.getOidcSession()?.principal_id, "principal-b");
+    assert.equal(events.reauth, 0);
+    assert.equal(events.unauthorized, 0);
+    assert.equal(requests.length, 1);
+  } finally {
+    events.stop();
+  }
+});
+
+test("a late pairing 401 cannot sign out a newly signed-in OIDC account", async () => {
+  auth.setToken("old");
+  const pending = pendingRefusal("Unauthorized");
+  responder = () => pending.response;
+  const events = countEvents();
+  try {
+    const request = api.apiFetch("/api/x");
+    await pending.readStarted;
+    auth.setOidcSession(session());
+    pending.release();
+    await assert.rejects(request, api.UnauthorizedError);
+    assert.equal(auth.getOidcSession()?.principal_id, "principal-a");
+    assert.equal(events.unauthorized, 0);
+  } finally {
+    events.stop();
+  }
+});
+
+test("a delayed CSRF refusal cannot resend a mutation under another account", async () => {
+  auth.setOidcSession(session());
+  const pending = pendingRefusal(JSON.stringify({ reason: "csrf" }), undefined, 403);
+  responder = (url) =>
+    url.endsWith("/api/auth/session")
+      ? json(200, session({ principal_id: "principal-b", csrf_token: "csrf-b" }))
+      : requests.length === 1 ? pending.response : json(200, { ok: true });
+  const events = countEvents();
+  try {
+    const request = api.apiFetch("/api/x", { method: "POST", body: "{}" });
+    await pending.readStarted;
+    auth.setOidcSession(session({ principal_id: "principal-b", csrf_token: "csrf-b" }));
+    pending.release();
+    await assert.rejects(request, api.HttpError);
+    assert.equal(requests.length, 1);
+    assert.equal(events.resumed, 0);
+  } finally {
+    events.stop();
+  }
+});
+
+test("a delayed personality PUT 401 cannot clear a replacement token", async () => {
+  auth.setToken("old");
+  const pending = pendingRefusal("Unauthorized");
+  responder = () => pending.response;
+  const events = countEvents();
+  try {
+    const request = api.putPersonalityFile("SOUL.md", "x", null);
+    await pending.readStarted;
+    auth.setToken("replacement");
+    pending.release();
+    await assert.rejects(request, api.UnauthorizedError);
+    assert.equal(auth.getToken(), "replacement");
+    assert.equal(events.unauthorized, 0);
+  } finally {
+    events.stop();
+  }
+});
+
+test("a late OIDC session_expired cannot reopen re-auth after the same account signed in again", async () => {
+  auth.setOidcSession(session());
+  const pending = pendingRefusal(JSON.stringify({ reason: "session_expired" }));
+  responder = () => pending.response;
+  const events = countEvents();
+  try {
+    const request = api.apiFetch("/api/x", { method: "POST", body: "{}" });
+    await pending.readStarted;
+    auth.setOidcSession(session({ csrf_token: "csrf-2" }));
+    pending.release();
+    await assert.rejects(request, api.UnauthorizedError);
+    assert.equal(auth.getOidcSession()?.csrf_token, "csrf-2");
+    assert.equal(events.reauth, 0);
+    assert.equal(events.unauthorized, 0);
+    assert.equal(requests.length, 1);
+  } finally {
+    events.stop();
+  }
+});
+
+test("an OIDC read after re-auth does not join an old session's pending refusal", async () => {
+  auth.setOidcSession(session());
+  const pending = pendingRefusal(JSON.stringify({ reason: "session_expired" }));
+  responder = () => requests.length === 1 ? pending.response : json(200, { ok: true });
+  const events = countEvents();
+  try {
+    const old = api.apiFetch("/api/x");
+    await pending.readStarted;
+    auth.setOidcSession(session({ csrf_token: "csrf-2" }));
+    const current = api.apiFetch("/api/x");
+    pending.release();
+    assert.deepEqual(await Promise.all([old, current]), [{ ok: true }, { ok: true }]);
+    assert.ok(requests.length >= 2);
+    assert.equal(events.reauth, 0);
+    assert.equal(events.unauthorized, 0);
+  } finally {
+    events.stop();
+  }
+});
+
+test("an older refusal's session probe cannot sign out after another probe resumed the account", async () => {
+  auth.setOidcSession(session());
+  const pending = pendingRefusal(JSON.stringify({ reason: "session_invalid" }));
+  let probes = 0;
+  responder = (url) => {
+    if (url.endsWith("/api/auth/session")) {
+      probes += 1;
+      return probes === 1 ? pending.response : json(200, session({ csrf_token: "csrf-2" }));
+    }
+    return json(401, { reason: "session_invalid" });
+  };
+  const events = countEvents();
+  try {
+    const request = api.apiFetch("/api/x", { method: "POST", body: "{}" });
+    await pending.readStarted;
+    assert.equal(await authSession.refreshOidcSession(), "resumed");
+    assert.equal(auth.getOidcSession()?.csrf_token, "csrf-2");
+    pending.release();
+    await assert.rejects(request, api.UnauthorizedError);
+    assert.equal(auth.getOidcSession()?.csrf_token, "csrf-2");
+    assert.equal(events.unauthorized, 0);
+    assert.equal(events.reauth, 0);
+    assert.equal(events.resumed, 1);
+    assert.equal(probes, 2);
+  } finally {
+    events.stop();
+  }
+});
+
+test("explicit sign-out retires a pending mutation even if the same account signs in again", async () => {
+  auth.setOidcSession(session());
+  const pending = pendingRefusal(JSON.stringify({ reason: "csrf" }), undefined, 403);
+  responder = (url) =>
+    url.endsWith("/api/auth/session")
+      ? json(200, session({ csrf_token: "csrf-2" }))
+      : requests.length === 1 ? pending.response : json(200, { saved: true });
+  const events = countEvents();
+  try {
+    const request = api.apiFetch("/api/x", { method: "POST", body: "{}" });
+    await pending.readStarted;
+    auth.setOidcSession(null);
+    auth.setOidcSession(session({ csrf_token: "csrf-2" }));
+    pending.release();
+    await assert.rejects(request, api.HttpError);
+    assert.equal(requests.length, 1);
+    assert.equal(events.resumed, 0);
+  } finally {
+    events.stop();
+  }
 });
 
 // ---------------------------------------------------------------------------

@@ -26,6 +26,7 @@ import {
   clearToken,
   getAuthMode,
   getOidcSession,
+  getSignOutGeneration,
   getToken,
   setToken,
   type AuthMode,
@@ -164,6 +165,24 @@ function invalidateInFlightGet(path: string, includeQueries = false): void {
   }
 }
 
+/** The account identity and, for OIDC, the session that issued a request. */
+type RequestAuth = { mode: AuthMode; credential: string | null; csrf: string | null; generation: number };
+
+function requestAuth(): RequestAuth {
+  const mode = getAuthMode();
+  return {
+    mode,
+    credential: mode === "oidc" ? (getOidcSession()?.principal_id ?? null) : getToken(),
+    csrf: getOidcSession()?.csrf_token ?? null,
+    generation: getSignOutGeneration(),
+  };
+}
+
+function isCurrentAuth(auth: RequestAuth): boolean {
+  const current = requestAuth();
+  return current.mode === auth.mode && current.credential === auth.credential && current.generation === auth.generation;
+}
+
 /**
  * Route a 401. Pairing clears the token and signs out, as always. A signed-in
  * session asks for re-authentication when it expired (keeping the page);
@@ -171,10 +190,18 @@ function invalidateInFlightGet(path: string, includeQueries = false): void {
  * `routeSessionRefusal`). Returns only when this tab still holds a session of
  * the same account, so the refusal was for one it has since replaced.
  */
-async function routeUnauthorized(mode: AuthMode, body: string): Promise<void> {
-  if (mode === "oidc") {
-    const outcome = await routeSessionRefusal(body);
-    if (outcome === "resumed") return;
+async function routeUnauthorized(auth: RequestAuth, body: string, signal?: AbortSignal | null): Promise<void> {
+  // A refusal belongs to the credential that sent the request, not a newer
+  // token or account that may have become current while reading the response.
+  if (!isCurrentAuth(auth)) throw new UnauthorizedError();
+  if (auth.mode === "oidc") {
+    // A new session for the same account can already be usable. Do not prompt
+    // for re-auth on a refusal from the replaced session.
+    if (getOidcSession()?.csrf_token !== auth.csrf) return;
+    const outcome = await routeSessionRefusal(body, signal);
+    signal?.throwIfAborted();
+    if (!isCurrentAuth(auth)) throw new UnauthorizedError();
+    if (outcome === "resumed" || (outcome === "superseded" && getOidcSession()?.csrf_token !== auth.csrf)) return;
     throw outcome === "reauth" ? new SessionExpiredError() : new UnauthorizedError();
   }
   clearToken();
@@ -186,14 +213,18 @@ async function routeUnauthorized(mode: AuthMode, body: string): Promise<void> {
  * A CSRF refusal in OIDC mode means the session was replaced, e.g. by a
  * sign-in in another tab. Re-read it; true when a retry may use the new one.
  */
-async function recoverFromCsrfRefusal(): Promise<boolean> {
-  const outcome = await refreshOidcSession();
+async function recoverFromCsrfRefusal(auth: RequestAuth, signal?: AbortSignal | null): Promise<boolean> {
+  const outcome = await refreshOidcSession({ signal });
+  signal?.throwIfAborted();
+  if (!isCurrentAuth(auth)) return false;
+  if (outcome === "resumed") return true;
+  if (getOidcSession()?.csrf_token !== auth.csrf) return false;
   if (outcome === "expired") {
     window.dispatchEvent(new Event(AUTH_EVENTS.reauth));
   } else if (outcome === "signed-out") {
     window.dispatchEvent(new Event(AUTH_EVENTS.unauthorized));
   }
-  return outcome === "resumed";
+  return false;
 }
 
 export async function apiFetch<T = unknown>(
@@ -209,8 +240,8 @@ async function apiFetchOnce<T>(
   options: RequestInit,
   retried: boolean,
 ): Promise<T> {
-  const mode = getAuthMode();
-  const token = getToken();
+  const auth = requestAuth();
+  const { mode, credential, csrf } = auth;
   const url = `${apiOrigin}${basePath}${path}`;
   const method = (options.method ?? "GET").toUpperCase();
   // Only idempotent, body-less GETs are safe to coalesce. Skip coalescing when
@@ -218,12 +249,12 @@ async function apiFetchOnce<T>(
   // AbortSignal — the cached entry closes over the FIRST caller's options, so a
   // later caller would silently get the wrong response and have its signal
   // ignored. Plain header-less, signal-less GETs still share one request.
-  // The key carries the credential: the pairing token, or the signed-in
-  // account (the page can't read its cookie), so one account never receives
-  // a response fetched for another.
+  // The key carries the pairing token, or the signed-in account and its
+  // session's CSRF token (the page can't read its cookie). A replaced session
+  // must not join an older request whose refusal would look current.
   const coalesceKey =
     method === "GET" && !options.body && !options.headers && !options.signal
-      ? `${mode === "oidc" ? `oidc:${getOidcSession()?.principal_id ?? ""}` : (token ?? "")} ${url}`
+      ? `${mode === "oidc" ? `oidc:${credential ?? ""}:${csrf ?? ""}:${auth.generation}` : (credential ?? "")} ${url}`
       : null;
 
   const doFetch = async (): Promise<RawResult> => {
@@ -264,8 +295,13 @@ async function apiFetchOnce<T>(
     result = await doFetch();
   }
 
+  // fetch can resolve at the response headers; consuming its body may still
+  // be aborted. Do not route its refusal or return a result after cancellation.
+  options.signal?.throwIfAborted();
   if (result.status === 401) {
-    await routeUnauthorized(mode, result.text);
+    await routeUnauthorized(auth, result.text, options.signal);
+    options.signal?.throwIfAborted();
+    if (!isCurrentAuth(auth)) throw new UnauthorizedError();
     // Still signed in as the same account: the refusal was for a session this
     // tab no longer holds. A read is sent once more on the current session;
     // anything else fails as an action, without signing out.
@@ -280,8 +316,10 @@ async function apiFetchOnce<T>(
     if (reason && NOT_AVAILABLE_REASONS.has(reason)) {
       throw new OperatorRequiredError(reason);
     }
-    if (reason === "csrf" && !retried && (await recoverFromCsrfRefusal())) {
-      return apiFetchOnce<T>(path, options, true);
+    if (reason === "csrf" && !retried && isCurrentAuth(auth)) {
+      const recovered = await recoverFromCsrfRefusal(auth, options.signal);
+      options.signal?.throwIfAborted();
+      if (recovered && isCurrentAuth(auth)) return apiFetchOnce<T>(path, options, true);
     }
   }
 
@@ -828,7 +866,7 @@ export async function putPersonalityFile(
   agent?: string,
 ): Promise<PersonalityPutResult> {
   const url = `/api/personality/${encodeURIComponent(filename)}${agentQuery(agent)}`;
-  const mode = getAuthMode();
+  const auth = requestAuth();
   const headers = authHeaders("PUT", { "Content-Type": "application/json" });
   const response = await fetchThroughRestart(`${apiOrigin}${basePath}${url}`, {
     method: "PUT",
@@ -839,7 +877,7 @@ export async function putPersonalityFile(
     }),
   });
   if (response.status === 401) {
-    await routeUnauthorized(mode, await response.text().catch(() => ""));
+    await routeUnauthorized(auth, await response.text().catch(() => ""));
     throw new UnauthorizedError();
   }
   if (response.status === 409) {

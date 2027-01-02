@@ -12,6 +12,7 @@ import {
   getLastPrincipalId,
   getOidcSession,
   getSignOutGeneration,
+  getToken,
   setOidcSession,
   type OidcSession,
 } from './auth';
@@ -467,11 +468,21 @@ export async function refreshOidcSession(
   deps: {
     probe?: () => Promise<SessionProbe>;
     reload?: () => void;
+    signal?: AbortSignal | null;
   } = {},
 ): Promise<RefreshOutcome> {
   const generation = getSignOutGeneration();
+  const session = getOidcSession();
+  const token = getToken();
   const probe = await (deps.probe ?? fetchAuthSession)();
-  if (generation !== getSignOutGeneration()) return 'superseded';
+  const current = getOidcSession();
+  if (
+    deps.signal?.aborted ||
+    generation !== getSignOutGeneration() ||
+    current?.principal_id !== session?.principal_id ||
+    current?.csrf_token !== session?.csrf_token ||
+    getToken() !== token
+  ) return 'superseded';
   switch (probe.kind) {
     case 'oidc': {
       if (decideSignedIn(getOidcSession(), probe.session, getLastPrincipalId()) === 'reload') {
@@ -499,10 +510,22 @@ export type SessionRefusal = 'resumed' | 'reauth' | 'reloading' | 'signed-out' |
  * socket closed with 4401: the same account resumes and keeps the page,
  * another account reloads it, and only a browser with no session signs out.
  */
-export async function routeSessionRefusal(body: string): Promise<SessionRefusal> {
+export async function routeSessionRefusal(body: string, signal?: AbortSignal | null): Promise<SessionRefusal> {
+  if (signal?.aborted) return 'superseded';
   if (failureReason(body) !== 'session_expired') {
-    const outcome = await refreshOidcSession();
+    const session = getOidcSession();
+    const generation = getSignOutGeneration();
+    const outcome = await refreshOidcSession({ signal });
     if (outcome === 'resumed' || outcome === 'reloading' || outcome === 'superseded') return outcome;
+    const current = getOidcSession();
+    if (
+      signal?.aborted ||
+      generation !== getSignOutGeneration() ||
+      current?.principal_id !== session?.principal_id ||
+      current?.csrf_token !== session?.csrf_token
+    ) {
+      return 'superseded';
+    }
     if (outcome !== 'expired') {
       window.dispatchEvent(new Event(AUTH_EVENTS.unauthorized));
       return 'signed-out';
