@@ -1820,7 +1820,7 @@ pub async fn list_oauth_profiles(
                 return StatusCode::BAD_REQUEST.into_response();
             }
             let auth = zeroclaw_providers::auth::AuthService::from_config(&guard.current_config());
-            match auth.list_oauth_profile_ids_for(&query.provider).await {
+            match auth.list_oauth_profile_ids(&query.provider).await {
                 Ok(profiles) => Json(serde_json::json!({ "profiles": profiles })).into_response(),
                 Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             }
@@ -2364,44 +2364,6 @@ pub async fn handle_list(State(state): State<AppState>, Query(q): Query<ListQuer
             }
         })
         .collect();
-
-    let auth_provider = |path: &str| match path
-        .strip_prefix("providers.speech_to_speech.")
-        .map(|rest| rest.split('.').collect::<Vec<_>>())
-        .as_deref()
-    {
-        Some(["gpt_live", _, "auth_profile"]) => Some("openai-codex:"),
-        Some(["grok_live", _, "auth_profile"]) => Some("xai:"),
-        _ => None,
-    };
-    if entries
-        .iter()
-        .any(|entry| auth_provider(&entry.path).is_some())
-    {
-        let profiles = zeroclaw_providers::auth::AuthService::from_config(&config)
-            .list_oauth_profile_ids()
-            .await
-            .unwrap_or_default();
-        for entry in &mut entries {
-            if let Some(provider) = auth_provider(&entry.path) {
-                entry.kind = "enum";
-                entry.enum_variants = Some(
-                    profiles
-                        .iter()
-                        .filter(|id| {
-                            id.strip_prefix(provider).is_some_and(|name| {
-                                !name.is_empty()
-                                    && name.len() <= 128
-                                    && !name.contains(':')
-                                    && !name.chars().any(|c| c.is_whitespace() || c.is_control())
-                            })
-                        })
-                        .cloned()
-                        .collect(),
-                );
-            }
-        }
-    }
 
     // Show the existing server-local default for an unenrolled account; do
     // not save it or bypass the enrollment path/digest verification.
@@ -9415,81 +9377,6 @@ mod tests {
                 .native_library
                 .is_empty()
         );
-    }
-
-    #[tokio::test]
-    async fn speech_auth_options_list_only_connected_oauth_profiles_for_each_provider() {
-        use zeroclaw_providers::auth::{AuthService, profiles::TokenSet};
-
-        let tmp = tempfile::tempdir().unwrap();
-        let mut config = temp_config(&tmp);
-        config
-            .providers
-            .speech_to_speech
-            .gpt_live
-            .insert("call".into(), Default::default());
-        config
-            .providers
-            .speech_to_speech
-            .grok_live
-            .insert("call".into(), Default::default());
-        let auth = AuthService::from_config(&config);
-        let state = test_state(config);
-        let list = || {
-            handle_list(
-                State(state.clone()),
-                Query(ListQuery {
-                    prefix: Some("providers.speech_to_speech".into()),
-                }),
-            )
-        };
-        let assert_options =
-            |json: &serde_json::Value, family: &str, options: serde_json::Value| {
-                let path = format!("providers.speech_to_speech.{family}.call.auth_profile");
-                let entry = json["entries"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|entry| entry["path"] == path)
-                    .unwrap();
-                assert_eq!(entry["kind"], "enum");
-                assert_eq!(entry["enum_variants"], options);
-            };
-        let (status, json) = response_json(list().await).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_options(&json, "gpt_live", serde_json::json!([]));
-        assert_options(&json, "grok_live", serde_json::json!([]));
-
-        let tokens = TokenSet {
-            access_token: "test-oauth-secret".into(),
-            refresh_token: None,
-            id_token: None,
-            expires_at: None,
-            token_type: None,
-            scope: None,
-            dpop_private_key_pkcs8: None,
-            oauth_client_id: None,
-            oauth_client_secret: None,
-        };
-        auth.store_openai_tokens("personal", tokens.clone(), None, false)
-            .await
-            .unwrap();
-        auth.store_xai_tokens("voice", tokens, None, false)
-            .await
-            .unwrap();
-        auth.store_model_provider_token("xai", "api", "test-api-secret", Default::default(), false)
-            .await
-            .unwrap();
-        let (status, json) = response_json(list().await).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_options(
-            &json,
-            "gpt_live",
-            serde_json::json!(["openai-codex:personal"]),
-        );
-        assert_options(&json, "grok_live", serde_json::json!(["xai:voice"]));
-        assert!(!json.to_string().contains("test-oauth-secret"));
-        assert!(!json.to_string().contains("test-api-secret"));
     }
 
     #[tokio::test]

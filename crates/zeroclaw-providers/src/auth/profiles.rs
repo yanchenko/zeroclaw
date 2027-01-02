@@ -337,24 +337,21 @@ impl AuthProfilesStore {
 
     /// Discover canonical OAuth IDs from the atomically published store.
     /// This neither decrypts credentials nor proves subscription access.
-    pub async fn list_oauth_profile_ids(
-        &self,
-        model_provider: Option<&str>,
-    ) -> Result<Vec<String>> {
+    pub async fn list_oauth_profile_ids(&self, model_provider: &str) -> Result<Vec<String>> {
         let persisted = self.read_persisted_snapshot().await?;
         Ok(persisted
             .profiles
             .into_iter()
             .filter_map(|(id, row)| {
                 let name = &row.profile_name;
-                (model_provider.is_none_or(|provider| row.model_provider == provider)
+                (row.model_provider == model_provider
                     && row.kind == "oauth"
                     && !name.is_empty()
                     && name.len() <= 128
                     && !name
                         .chars()
                         .any(|c| c == ':' || c.is_whitespace() || c.is_control())
-                    && id == profile_id(&row.model_provider, name))
+                    && id == profile_id(model_provider, name))
                 .then_some(id)
             })
             .collect())
@@ -1438,19 +1435,16 @@ mod tests {
         let before = serde_json::to_vec(&fixture).unwrap();
         tokio::fs::write(store.path(), &before).await.unwrap();
         assert_eq!(
-            store
-                .list_oauth_profile_ids(Some("openai-codex"))
-                .await
-                .unwrap(),
+            store.list_oauth_profile_ids("openai-codex").await.unwrap(),
             vec!["openai-codex:one", "openai-codex:two"]
         );
         assert_eq!(
-            store.list_oauth_profile_ids(Some("xai")).await.unwrap(),
+            store.list_oauth_profile_ids("xai").await.unwrap(),
             vec!["xai:grok"]
         );
         assert!(
             store
-                .list_oauth_profile_ids(Some("anthropic"))
+                .list_oauth_profile_ids("anthropic")
                 .await
                 .unwrap()
                 .is_empty()

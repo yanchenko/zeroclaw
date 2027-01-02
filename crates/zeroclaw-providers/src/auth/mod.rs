@@ -401,15 +401,8 @@ impl AuthService {
         self.store.list_profile_ids().await
     }
 
-    /// Read-only listing of persisted OAuth profile IDs.
-    pub async fn list_oauth_profile_ids(&self) -> Result<Vec<String>> {
-        self.store.list_oauth_profile_ids(None).await
-    }
-
-    pub async fn list_oauth_profile_ids_for(&self, model_provider: &str) -> Result<Vec<String>> {
-        self.store
-            .list_oauth_profile_ids(Some(model_provider))
-            .await
+    pub async fn list_oauth_profile_ids(&self, model_provider: &str) -> Result<Vec<String>> {
+        self.store.list_oauth_profile_ids(model_provider).await
     }
 
     pub async fn store_openai_tokens(
