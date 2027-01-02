@@ -12495,11 +12495,11 @@ async fn process_channel_message_body(
                 ) else {
                     return;
                 };
-                if !authorized()
-                    || cancellation_token.is_cancelled()
+                if cancellation_token.is_cancelled()
                     || lifetime.is_cancelled()
                     || receipt.channel.inbound_media_status(&receipt.message).await
                         != expected_status
+                    || !authorized()
                     || cancellation_token.is_cancelled()
                     || lifetime.is_cancelled()
                 {
