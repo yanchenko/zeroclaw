@@ -390,10 +390,6 @@ fn neutralize_rich_markdown(text: &str) -> String {
     out
 }
 
-/// The char that starts at byte `index` of `text`; `None` at the end or off a
-/// char boundary. The byte scanners below only step by whole chars or past
-/// ASCII delimiters, so their `index` is always a boundary.
-
 fn neutralize_rich_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
