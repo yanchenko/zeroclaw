@@ -1300,6 +1300,10 @@ mod tests {
                     Body::from(
                         r#"{"setup_id":"invalid-fixture","allow_chat":true,"voice_profile":"stale"}"#,
                     )
+                } else if suffix == "voice-provider/preview" {
+                    Body::from(r#"{"alias":"private","provider":null}"#)
+                } else if suffix == "voice-provider/save" {
+                    Body::from(r#"{"alias":"private","provider":null,"confirmation":"invalid"}"#)
                 } else if suffix == "voice-consent" {
                     Body::from(r#"{"allow_voice":true}"#)
                 } else if suffix == "transcript-summary" {
@@ -1414,6 +1418,52 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
             serde_json::json!({"code":"telegram_native_library_missing","message":"TDLib library missing"})
+        );
+        let response = send(
+            &paired,
+            "127.0.0.1:1234",
+            "POST",
+            "voice-provider/preview",
+            true,
+            Some("http://localhost:42617"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let proposed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(proposed["provider"], serde_json::Value::Null);
+        assert_eq!(proposed["retain_voice"], false);
+        assert_eq!(proposed["available"], false);
+        assert!(
+            proposed["confirmation"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert_eq!(
+            send(
+                &paired,
+                "127.0.0.1:1234",
+                "POST",
+                "voice-provider/save",
+                true,
+                Some("http://localhost:9999")
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                &paired,
+                "127.0.0.1:1234",
+                "POST",
+                "voice-provider/save",
+                true,
+                Some("http://localhost:42617")
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT
         );
         // No agent required for the actual preparation/authentication routes;
         // all still fail closed at the real native installation boundary.
