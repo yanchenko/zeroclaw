@@ -887,3 +887,63 @@ test('an unbound account can select a Voice Provider without granting or initiat
     ]);
   } finally {await act(async()=>tree.unmount());}
 });
+
+test('provider Save never replays a stale proof and a partial failure can reapply the same chosen provider', async () => {
+  const root='/api/telegram-account/onboarding';
+  const json=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+  let provider='gpt_live_subscription.old';
+  let available=true, pending=false, token=0, saveAttempts=0;
+  const calls:Array<{path:string;body:Record<string,unknown>}>=[]=[];
+  globalThis.fetch=async(input,init)=>{
+    const path=new URL(String(input),'http://localhost:42617').pathname;
+    if(path==='/api/config/resolve-alias-source') return json({values:['gpt_live_subscription.old','grok_live_subscription.new']});
+    if(path===root+'/status') return json({
+      phase:'connected',alias:'personal',setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
+      candidate:{alias:'personal',agent:'agent',self_id:11,owner_id:42,owner_chat_id:42,voice_provider:'gpt_live_subscription.old'},
+      verified_identity:null,chat_allowed:true,proactive_text_allowed:true,channel_enabled:true,
+      voice_provider:provider,voice_requested:true,voice_allowed:available,voice_available:available,
+      voice_restart_required:pending,voice_eligible:true,voice_confirmation:'voice-fixture',
+    });
+    const body=JSON.parse(String(init?.body));calls.push({path,body});
+    if(path===root+'/voice-provider/preview') return json({provider:body.provider,confirmation:`proof-${++token}`,retain_voice:true,available:true});
+    if(path===root+'/voice-provider/save'){
+      provider=body.provider;available=false;saveAttempts++;
+      if(saveAttempts===1) return new Response(null,{status:500});
+      pending=true;return new Response(null,{status:204});
+    }
+    assert.fail(path);
+  };
+  const flush=async()=>{for(let i=0;i<4;i++)await new Promise<void>(resolve=>setImmediate(resolve));};
+  let tree!:ReactTestRenderer;
+  await act(async()=>{tree=create(createElement(TelegramAccountOnboarding,{channelAlias:'personal',view:'access',configuredVoiceProvider:provider}));await flush();});
+  try {
+    const button=(label:string)=>tree.root.findAllByType('button').find(n=>n.children.includes(label));
+    const select=async()=>{
+      await act(async()=>{tree.root.findByProps({role:'combobox','aria-label':'Voice Provider'}).props.onClick();await flush();});
+      await act(async()=>{tree.root.findAllByProps({role:'option'}).find(n=>n.findAllByType('span').some(span=>span.children.includes('grok_live_subscription.new')))!.props.onClick();await flush();});
+    };
+    await select();
+    const oldSave=button('Save voice provider')!.props.onClick;
+    await act(async()=>{fakeWindow.dispatchEvent(new Event('zeroclaw-credentials-changed'));await flush();});
+    assert.equal(button('Save voice provider'),undefined);
+    await act(async()=>{oldSave();await flush();});
+    assert.equal(saveAttempts,0,'prior paired authority cannot reuse a preview');
+    await select();
+    const save=button('Save voice provider')!.props.onClick;
+    await act(async()=>{save();save();await flush();});
+    assert.equal(saveAttempts,1);
+    assert.equal(provider,'grok_live_subscription.new');
+    assert.ok(button('Retry'),'failed Save offers a fresh verification rather than requiring Voice off/on');
+    assert.equal(tree.root.findByProps({role:'switch','aria-label':'Voice calls'}).props['aria-checked'],true);
+    assert.equal(tree.root.findByProps({role:'switch','aria-label':'Text chat'}).props['aria-checked'],true);
+    await act(async()=>{save();await flush();});
+    assert.equal(saveAttempts,1,'a one-use Save proof cannot be replayed after an uncertain outcome');
+    await act(async()=>{button('Retry')!.props.onClick();await flush();});
+    assert.deepEqual(calls[calls.length-1],{path:root+'/voice-provider/preview',body:{alias:'personal',provider:'grok_live_subscription.new'}});
+    await act(async()=>{button('Save voice provider')!.props.onClick();await flush();});
+    assert.deepEqual(calls.filter(c=>c.path===root+'/voice-provider/save').map(c=>c.body.confirmation),['proof-2','proof-3']);
+    assert.equal(tree.root.findByProps({role:'switch','aria-label':'Voice calls'}).props['aria-checked'],true);
+    assert.match(JSON.stringify(tree.toJSON()),/restart is required/);
+    assert.equal(tree.root.findByProps({role:'switch','aria-label':'Text chat'}).props['aria-checked'],true);
+  } finally {await act(async()=>tree.unmount());}
+});
