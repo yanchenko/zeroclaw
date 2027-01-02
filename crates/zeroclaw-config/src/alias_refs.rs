@@ -619,6 +619,17 @@ impl std::fmt::Display for CreateError {
 
 impl std::error::Error for CreateError {}
 
+/// Alias maps whose entries have an independent activation switch.
+/// Provider profiles, routes, bundles and singleton selectors are not
+/// independently enabled. Declarative cron uses a separate scheduler/DB
+/// synchronization lifecycle.
+pub(crate) fn has_alias_activation_switch(section: &str) -> bool {
+    section == "agents"
+        || section
+            .strip_prefix("channels.")
+            .is_some_and(|family| !family.is_empty() && !family.contains('.'))
+}
+
 pub fn create_map_key_checked(
     cfg: &mut Config,
     path: &str,
@@ -627,7 +638,17 @@ pub fn create_map_key_checked(
     if path == "agents" && is_reserved_agent_alias(key) {
         return Err(CreateError::Reserved(RESERVED_DEFAULT_AGENT.to_string()));
     }
-    cfg.create_map_key(path, key).map_err(CreateError::Invalid)
+    let created = cfg
+        .create_map_key(path, key)
+        .map_err(CreateError::Invalid)?;
+    if created && has_alias_activation_switch(path) {
+        let enabled_path = format!("{path}.{key}.enabled");
+        if let Err(error) = cfg.set_prop(&enabled_path, "false") {
+            let _ = cfg.delete_map_key(path, key);
+            return Err(CreateError::Invalid(error.to_string()));
+        }
+    }
+    Ok(created)
 }
 
 /// Outcome of a successful [`rename_with_cascade`].
@@ -3374,6 +3395,25 @@ mod tests {
             create_map_key_checked(&mut cfg, "not.a.real.section", "x").unwrap_err(),
             CreateError::Invalid(_)
         ));
+    }
+
+    #[test]
+    fn operator_alias_creation_and_implicit_authoring_leave_activatable_entries_disabled() {
+        let mut cfg = empty_config();
+        for (section, path) in [
+            ("agents", "agents.draft.enabled"),
+            ("channels.plugin", "channels.plugin.draft.enabled"),
+        ] {
+            assert!(create_map_key_checked(&mut cfg, section, "draft").unwrap());
+            assert_eq!(cfg.get_prop(path).unwrap(), "false");
+            cfg.set_prop(path, "true").unwrap();
+            assert!(!create_map_key_checked(&mut cfg, section, "draft").unwrap());
+            assert_eq!(cfg.get_prop(path).unwrap(), "true");
+        }
+        assert!(!cfg.ensure_map_key_for_path("agents.implicit.model_provider"));
+        assert!(!cfg.agents["implicit"].enabled);
+        assert!(!cfg.ensure_map_key_for_path("channels.plugin.implicit.package"));
+        assert!(!cfg.channels.plugin["implicit"].enabled);
     }
 
     #[test]

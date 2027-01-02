@@ -13616,6 +13616,9 @@ fn validate_plugin_channel_instances(config: &ChannelsConfig) -> Result<()> {
                 "channels.plugin.{alias}.package must not have leading or trailing whitespace"
             );
         }
+        if !declaration.enabled && declaration.package.is_empty() {
+            continue;
+        }
         zeroclaw_api::plugin::validate_plugin_package_name(&declaration.package).map_err(
             |error| anyhow::Error::msg(format!("channels.plugin.{alias}.package: {error}")),
         )?;
@@ -29526,10 +29529,10 @@ impl Config {
             );
         };
 
-        // model_provider: mandatory, dotted `<type>.<inner>` ref into
-        // model_providers.<type>.<inner>.
+        // A disabled agent may be an unconfigured draft. A supplied reference
+        // still has to resolve, and an enabled agent must have a provider.
         let mp = agent.model_provider.trim();
-        if mp.is_empty() {
+        if agent.enabled && mp.is_empty() {
             validation_bail!(
                 RequiredFieldEmpty,
                 format!("agents.{alias}.model_provider"),
@@ -29537,6 +29540,7 @@ impl Config {
             );
         }
         match mp.split_once('.') {
+            None if mp.is_empty() => {}
             Some((ty, inner)) if !ty.is_empty() && !inner.is_empty() => {
                 if !crate::providers::ModelProviders::slot_names().contains(&ty) {
                     validation_bail!(
@@ -32210,18 +32214,42 @@ impl Config {
         // helper `ensure_map_key_for_prop_path` (src/main.rs) uses: never gate
         // this on the earlier `get_map_keys` pre-check, or a bogus tail field
         // on an already-existing alias would delete a legitimate config entry.
-        if matches!(self.create_map_key(section, alias), Ok(true))
-            && self.get_prop(path).is_err()
+        if matches!(
+            crate::alias_refs::create_map_key_checked(self, section, alias),
+            Ok(true)
+        ) {
             // A missing entry under a dynamic secret map is a valid first
             // write, not an unknown schema tail. `get_prop` can only read
             // keys that already exist, while the generated `set_prop`
             // intentionally inserts them. The static secret classifier
             // recognizes the map prefix without requiring the key to exist.
-            && !Self::prop_is_secret(path)
-        {
-            let _ = self.delete_map_key(section, alias);
+            if self.get_prop(path).is_err() && !Self::prop_is_secret(path) {
+                let _ = self.delete_map_key(section, alias);
+            } else if crate::alias_refs::has_alias_activation_switch(section) {
+                // The first edit may write only a sibling leaf. Persist the
+                // disabled bit too, or default-true aliases reactivate on load.
+                self.mark_dirty(&format!("{section}.{alias}.enabled"));
+            }
         }
         false
+    }
+
+    /// True only when a candidate write explicitly activates a previously
+    /// disabled or absent agent/channel alias. Other edits may repair an
+    /// incomplete configuration, but activation requires a valid final config.
+    #[must_use]
+    pub fn has_new_alias_activation(&self, before: &Self) -> bool {
+        self.dirty_paths.iter().any(|path| {
+            let Some((section, _)) = path
+                .strip_suffix(".enabled")
+                .and_then(|prefix| prefix.rsplit_once('.'))
+            else {
+                return false;
+            };
+            crate::alias_refs::has_alias_activation_switch(section)
+                && self.get_prop(path).is_ok_and(|value| value == "true")
+                && !before.get_prop(path).is_ok_and(|value| value == "true")
+        })
     }
 
     pub fn clear_dirty(&mut self) {
@@ -32517,11 +32545,14 @@ impl Config {
             "model_provider" => {
                 let value = agent.model_provider.trim();
                 if value.is_empty() {
-                    validation_bail!(
-                        RequiredFieldEmpty,
-                        path,
-                        "{path} must reference a configured model provider"
-                    );
+                    if agent.enabled {
+                        validation_bail!(
+                            RequiredFieldEmpty,
+                            path,
+                            "{path} must reference a configured model provider"
+                        );
+                    }
+                    return Ok(());
                 }
                 let Some((family, provider_alias)) = value.split_once(".") else {
                     validation_bail!(
@@ -32687,6 +32718,9 @@ impl Config {
         let mut pre_existing_warning = None;
         if let Err(error) = candidate.validate() {
             let api_error = crate::api_error::ConfigApiError::from_validation(error);
+            if candidate.has_new_alias_activation(self) {
+                return Err(anyhow::Error::new(api_error));
+            }
             let complementary = self.is_complementary_required_agent_field(name, &api_error);
             let pathless = api_error.path.as_deref().map(str::is_empty).unwrap_or(true);
             let touches_edited = api_error.touches_any_path(&edited_paths);
@@ -40762,6 +40796,46 @@ enabled = true
             );
             assert!(config.validate().is_err());
         }
+    }
+
+    #[test]
+    async fn disabled_agent_draft_can_be_completed_but_not_enabled_early() {
+        let mut config = staged_agent_repair_config();
+        config.agents.get_mut("worker").unwrap().enabled = false;
+        config.validate().unwrap();
+        let before = toml::to_string(&config.agents).unwrap();
+        let dirty_before = config.dirty_paths.clone();
+        for (field, value) in [
+            ("enabled", "true"),
+            ("model_provider", "openai.missing"),
+            ("risk_profile", "missing"),
+        ] {
+            assert!(
+                config
+                    .set_prop_persistent_validated(&format!("agents.worker.{field}"), value)
+                    .is_err(),
+                "{field}"
+            );
+            assert_eq!(toml::to_string(&config.agents).unwrap(), before);
+            assert_eq!(config.dirty_paths, dirty_before);
+        }
+        config
+            .set_prop_persistent_validated("agents.worker.model_provider", "openai.primary")
+            .unwrap();
+        assert!(config.validate().is_ok());
+        assert!(
+            config
+                .set_prop_persistent_validated("agents.worker.enabled", "true")
+                .is_err()
+        );
+        config
+            .set_prop_persistent_validated("agents.worker.risk_profile", "standard")
+            .unwrap();
+        config
+            .set_prop_persistent_validated("agents.worker.enabled", "true")
+            .unwrap();
+        config.validate().unwrap();
+        assert!(config.agents["worker"].is_dispatchable());
     }
 
     #[test]

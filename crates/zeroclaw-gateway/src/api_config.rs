@@ -353,10 +353,12 @@ fn lookup_prop_field(
 /// Goal failures are checked against all inputs before generic validation.
 /// If a retained Goal error stopped validation, check the retired Gemini
 /// settings that follow Goal before accepting the edit.
+/// Explicit activation of an agent or channel requires a valid final config.
 /// Other failures keep the existing reported-path policy: pathless errors and
 /// errors overlapping changed paths reject the write.
 fn scoped_validate(
     working: &zeroclaw_config::schema::Config,
+    before: &zeroclaw_config::schema::Config,
 ) -> Result<Vec<zeroclaw_config::validation_warnings::ValidationWarning>, ConfigApiError> {
     // Goal validation may report an error at an input that was not itself
     // edited. Compare its declared inputs before the general first-error pass,
@@ -384,7 +386,7 @@ fn scoped_validate(
         // This inherited generic classification still compares only the
         // reported error path; it is not a general proof about other
         // validators' inputs.
-        if reported_error_rejects(working, &api_err) {
+        if working.has_new_alias_activation(before) || reported_error_rejects(working, &api_err) {
             return Err(api_err);
         }
         let retired_error = if retained_goal_error
@@ -2063,7 +2065,7 @@ pub async fn handle_prop_put(
         return error_response(map_prop_error(e, &body.path));
     }
 
-    let scoped_validation_warnings = match scoped_validate(&new_config) {
+    let scoped_validation_warnings = match scoped_validate(&new_config, &state.config.read()) {
         Ok(ws) => ws,
         Err(err) => return error_response(err),
     };
@@ -2154,7 +2156,7 @@ pub async fn handle_prop_delete(
         return error_response(map_prop_error(e, &q.path));
     }
 
-    let scoped_validation_warnings = match scoped_validate(&new_config) {
+    let scoped_validation_warnings = match scoped_validate(&new_config, &state.config.read()) {
         Ok(ws) => ws,
         Err(err) => return error_response(err),
     };
@@ -3805,7 +3807,7 @@ pub async fn handle_patch(
 
     // Per-PATCH validation is scoped to the dirty paths. See
     // `scoped_validate` for the contract.
-    let scoped_validation_warnings = match scoped_validate(&working) {
+    let scoped_validation_warnings = match scoped_validate(&working, &state.config.read()) {
         Ok(ws) => ws,
         Err(err) => return error_response(err),
     };
@@ -3928,7 +3930,7 @@ pub async fn handle_init(
         working.mark_dirty(section);
     }
 
-    if let Err(err) = scoped_validate(&working) {
+    if let Err(err) = scoped_validate(&working, &state.config.read()) {
         return error_response(err);
     }
     // Initialization brings whole sections into being; each is a creation
@@ -6976,6 +6978,178 @@ mod tests {
             "openai.missing"
         );
         assert!(state.config.read().validate().is_ok());
+    }
+
+    #[tokio::test]
+    async fn first_property_write_creates_disabled_alias_on_disk_as_well_as_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = temp_config(&tmp);
+        config.force_save().await.unwrap();
+        let state = test_state(config);
+
+        let (status, json) = response_json(
+            handle_prop_put(
+                State(state.clone()),
+                None,
+                axum::Json(PropPutBody {
+                    path: "channels.plugin.draft.package".to_string(),
+                    value: serde_json::json!("acme.chat"),
+                    comment: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(!state.config.read().channels.plugin["draft"].enabled);
+        let raw = std::fs::read_to_string(&state.config.read().config_path).unwrap();
+        let disk: zeroclaw_config::schema::Config = toml::from_str(&raw).unwrap();
+        assert!(!disk.channels.plugin["draft"].enabled);
+        assert_eq!(disk.channels.plugin["draft"].package, "acme.chat");
+    }
+
+    #[tokio::test]
+    async fn explicit_channel_activation_requires_valid_credentials_and_is_atomic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.channels.telegram.insert(
+            "draft".into(),
+            zeroclaw_config::schema::TelegramConfig::default(),
+        );
+        config.force_save().await.unwrap();
+        let state = test_state(config);
+        let path = state.config.read().config_path.clone();
+        let disk_before = std::fs::read(&path).unwrap();
+        let revision_before = state.config.revision();
+
+        // Both web config write surfaces must reject the same sibling-field
+        // error and leave the disabled draft untouched.
+        let (status, json) = response_json(
+            handle_prop_put(
+                State(state.clone()),
+                None,
+                axum::Json(PropPutBody {
+                    path: "channels.telegram.draft.enabled".to_string(),
+                    value: serde_json::json!(true),
+                    comment: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["code"], "required_field_empty", "{json}");
+        assert_eq!(json["path"], "channels.telegram.draft.bot_token", "{json}");
+
+        let (status, json) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/channels/telegram/draft/enabled",
+                    "value": true
+                }])),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["path"], "channels.telegram.draft.bot_token", "{json}");
+        assert_eq!(state.config.revision(), revision_before);
+        assert!(!state.config.read().channels.telegram["draft"].enabled);
+        assert_eq!(std::fs::read(&path).unwrap(), disk_before);
+
+        // Activation is checked against the final batch, not each intermediate
+        // field: token and enabled may be saved together.
+        let (status, json) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([
+                    {
+                        "op": "replace",
+                        "path": "/channels/telegram/draft/enabled",
+                        "value": true
+                    },
+                    {
+                        "op": "replace",
+                        "path": "/channels/telegram/draft/bot_token",
+                        "value": "synthetic-token"
+                    }
+                ])),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(state.config.read().channels.telegram["draft"].enabled);
+        let disk: toml::Value = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(
+            disk["channels"]["telegram"]["draft"]["enabled"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_activation_requires_valid_config_but_ordinary_repair_remains_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.channels.telegram.insert(
+            "draft".into(),
+            zeroclaw_config::schema::TelegramConfig {
+                bot_token: "synthetic-token".into(),
+                ..Default::default()
+            },
+        );
+        config
+            .model_routes
+            .push(zeroclaw_config::schema::ModelRouteConfig {
+                hint: "incomplete".into(),
+                ..Default::default()
+            });
+        config.force_save().await.unwrap();
+        let state = test_state(config);
+        let path = state.config.read().config_path.clone();
+
+        let (status, json) = response_json(
+            handle_prop_put(
+                State(state.clone()),
+                None,
+                axum::Json(PropPutBody {
+                    path: "gateway.websocket_ping_interval_secs".to_string(),
+                    value: serde_json::json!(45),
+                    comment: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(state.config.read().gateway.websocket_ping_interval_secs, 45);
+        let disk_before = std::fs::read(&path).unwrap();
+        let revision_before = state.config.revision();
+
+        let (status, json) = response_json(
+            handle_prop_put(
+                State(state.clone()),
+                None,
+                axum::Json(PropPutBody {
+                    path: "channels.telegram.draft.enabled".to_string(),
+                    value: serde_json::json!(true),
+                    comment: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["path"], "model_routes[0].model_provider", "{json}");
+        assert_eq!(state.config.revision(), revision_before);
+        assert!(!state.config.read().channels.telegram["draft"].enabled);
+        assert_eq!(std::fs::read(path).unwrap(), disk_before);
     }
 
     #[tokio::test]

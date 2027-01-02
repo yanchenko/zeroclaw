@@ -12692,6 +12692,11 @@ impl RpcDispatcher {
                     )
                 })?;
         }
+        if config.has_new_alias_activation(&old_config) {
+            config
+                .validate()
+                .map_err(|e| rpc_err(INVALID_PARAMS, e.to_string()))?;
+        }
         // The request paths describe the affected live views; the candidate
         // config remains their canonical source. Prepare all affected sessions
         // before the one commit, including batches that change several routes.
@@ -48805,7 +48810,7 @@ mod tests {
         cfg.create_map_key("risk_profiles", "standard")
             .expect("create standard risk profile");
         cfg.save().await.expect("seed config");
-        let dispatcher = make_config_set_test_dispatcher(cfg);
+        let (dispatcher, clears) = make_supervised_generation_dispatcher(cfg);
 
         dispatcher
             .handle_config_map_key_create(&json!({
@@ -48824,8 +48829,29 @@ mod tests {
             .unwrap();
 
         let staged = dispatcher.ctx.config.read().clone();
+        assert!(!staged.agents["worker"].enabled);
         assert_eq!(staged.agents["worker"].model_provider, "openai.primary");
-        assert!(staged.validate().is_err());
+        assert!(staged.agents["worker"].risk_profile.is_empty());
+        staged.validate().unwrap();
+        let staged_disk = std::fs::read_to_string(&config_path).unwrap();
+        let reloaded: zeroclaw_config::schema::Config = toml::from_str(&staged_disk).unwrap();
+        assert!(!reloaded.agents["worker"].enabled);
+        assert_eq!(reloaded.agents["worker"].model_provider, "openai.primary");
+        assert!(reloaded.agents["worker"].risk_profile.is_empty());
+        reloaded.validate().unwrap();
+
+        let error = dispatcher
+            .handle_config_set(&json!({
+                "prop": "agents.worker.enabled",
+                "value": true
+            }))
+            .await
+            .expect_err("incomplete agent must not activate");
+        assert_eq!(error.code, INVALID_PARAMS, "{error:?}");
+        assert!(error.message.contains("agents.worker.risk_profile"));
+        assert!(!dispatcher.ctx.config.read().agents["worker"].enabled);
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), staged_disk);
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         dispatcher
             .handle_config_set(&json!({
@@ -48834,10 +48860,20 @@ mod tests {
             }))
             .await
             .unwrap();
+        assert!(!dispatcher.ctx.config.read().agents["worker"].enabled);
+        dispatcher
+            .handle_config_set(&json!({
+                "prop": "agents.worker.enabled",
+                "value": true
+            }))
+            .await
+            .unwrap();
         dispatcher.ctx.config.read().validate().unwrap();
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         let disk = std::fs::read_to_string(config_path).unwrap();
         let reloaded: zeroclaw_config::schema::Config = toml::from_str(&disk).unwrap();
+        assert!(reloaded.agents["worker"].enabled);
         assert_eq!(reloaded.agents["worker"].model_provider, "openai.primary");
         assert_eq!(reloaded.agents["worker"].risk_profile, "standard");
     }
@@ -52282,6 +52318,44 @@ mod tests {
     }
 
     // ── config/set-many ─────────────────────────────────────────
+
+    #[tokio::test]
+    async fn config_set_many_requires_valid_channel_activation_before_publish() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_secret_test_config(&tmp);
+        config.channels.telegram.insert(
+            "draft".into(),
+            zeroclaw_config::schema::TelegramConfig::default(),
+        );
+        config.force_save().await.unwrap();
+        let disk = std::fs::read(&config.config_path).unwrap();
+        let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
+
+        let error = dispatcher
+            .handle_config_set_many(&json!({"sets": [
+                {"prop": "channels.telegram.draft.enabled", "value": true},
+            ]}))
+            .await
+            .expect_err("invalid activation must refuse the whole batch");
+        assert_eq!(error.code, INVALID_PARAMS);
+        assert!(error.message.contains("channels.telegram.draft.bot_token"));
+        assert!(!dispatcher.ctx.config.read().channels.telegram["draft"].enabled);
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            std::fs::read(&dispatcher.ctx.config.read().config_path).unwrap(),
+            disk
+        );
+
+        dispatcher
+            .handle_config_set_many(&json!({"sets": [
+                {"prop": "channels.telegram.draft.enabled", "value": true},
+                {"prop": "channels.telegram.draft.bot_token", "value": "synthetic-token"},
+            ]}))
+            .await
+            .expect("complete final batch may activate");
+        assert!(dispatcher.ctx.config.read().channels.telegram["draft"].enabled);
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[tokio::test]
     async fn config_set_many_respects_alias_deletion_and_channel_retirement() {

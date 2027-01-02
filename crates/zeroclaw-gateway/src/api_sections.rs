@@ -732,9 +732,8 @@ fn schema_walk_picker(cfg: &zeroclaw_config::schema::Config, section: &str) -> V
 
     all.into_iter()
         .map(|name| {
-            // Channel configs no longer carry an `enabled` field; a channel is
-            // active when an enabled agent references it. Badge = "configured" when
-            // at least one alias exists, absent otherwise.
+            // This type-level badge means at least one alias is configured,
+            // not that any individual alias is enabled.
             let badge = if configured.contains(&name) {
                 Some("configured".to_string())
             } else {
@@ -995,35 +994,24 @@ async fn select_section(
             (format!("{family}.{key}.{alias}"), created)
         }
         Section::Channels => {
-            let created = working
-                .create_map_key(&format!("channels.{key}"), &alias)
-                .map_err(|msg| {
-                    error_response(
-                        ConfigApiError::new(
-                            ConfigApiCode::PathNotFound,
-                            format!("could not select channel `{key}` alias `{alias}`: {msg}"),
-                        )
-                        .with_path(format!("channels.{key}")),
+            let created = zeroclaw_config::alias_refs::create_map_key_checked(
+                &mut working,
+                &format!("channels.{key}"),
+                &alias,
+            )
+            .map_err(|msg| {
+                error_response(
+                    ConfigApiError::new(
+                        ConfigApiCode::PathNotFound,
+                        format!("could not select channel `{key}` alias `{alias}`: {msg}"),
                     )
-                });
+                    .with_path(format!("channels.{key}")),
+                )
+            });
             let created = match created {
                 Ok(c) => c,
                 Err(resp) => return resp,
             };
-            if created {
-                let enabled_path = format!("channels.{key}.{alias}.enabled");
-                if let Err(e) = working.set_prop_persistent(&enabled_path, "true") {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(
-                                ::serde_json::json!({"path": enabled_path, "error": format!("{}", e)})
-                            ),
-                        "failed to default-enable newly created channel; operator must toggle manually"
-                    );
-                }
-            }
             (format!("channels.{key}.{alias}"), created)
         }
         Section::Agents
@@ -2092,6 +2080,147 @@ mod tests {
             .find(|item| item.key == "cloudflare")
             .expect("cloudflare should appear in the picker");
         assert_eq!(cloudflare.badge.as_deref(), Some("active"));
+    }
+
+    #[tokio::test]
+    async fn channel_picker_creates_disabled_drafts_and_keeps_existing_enabled_alias() {
+        use http_body_util::BodyExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = zeroclaw_config::schema::Config {
+            config_path: tmp.path().join("config.toml"),
+            data_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.channels.telegram.insert(
+            "existing".into(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
+                bot_token: "synthetic-existing-token".into(),
+                ..Default::default()
+            },
+        );
+        cfg.force_save().await.unwrap();
+        let state = section_test_state(cfg);
+        for (channel, alias, created) in [
+            ("telegram", "draft", true),
+            ("discord", "draft", true),
+            ("plugin", "draft", true),
+            ("telegram", "existing", false),
+        ] {
+            let response = handle_section_select(
+                State(state.clone()),
+                None,
+                axum::extract::Path(SectionItemPath {
+                    section: "channels".into(),
+                    key: channel.into(),
+                }),
+                Some(axum::Json(SectionSelectBody {
+                    alias: Some(alias.into()),
+                })),
+            )
+            .await;
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["created"], created);
+            assert_eq!(json["fields_prefix"], format!("channels.{channel}.{alias}"));
+        }
+        let live = state.config.read().clone();
+        assert!(!live.channels.telegram["draft"].enabled);
+        assert!(!live.channels.discord["draft"].enabled);
+        assert!(!live.channels.plugin["draft"].enabled);
+        assert!(live.channels.telegram["existing"].enabled);
+        assert!(live.validate().is_ok());
+        let raw = tokio::fs::read_to_string(&live.config_path).await.unwrap();
+        let disk: toml::Value = toml::from_str(&raw).unwrap();
+        assert_eq!(
+            disk["channels"]["telegram"]["draft"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            disk["channels"]["discord"]["draft"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            disk["channels"]["plugin"]["draft"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            disk["channels"]["telegram"]["existing"]["enabled"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_picker_creates_disabled_draft_even_with_provider_and_profiles() {
+        use http_body_util::BodyExt;
+        use zeroclaw_config::schema::Config;
+
+        for provisioned in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg: Config = if provisioned {
+                toml::from_str(
+                    r#"
+                        [providers.models.openai.primary]
+                        model = "gpt-test"
+
+                        [risk_profiles.standard]
+                        level = "supervised"
+
+                        [agents.existing]
+                        enabled = true
+                        model_provider = "openai.primary"
+                        risk_profile = "standard"
+                    "#,
+                )
+                .unwrap()
+            } else {
+                Config::default()
+            };
+            cfg.config_path = tmp.path().join("config.toml");
+            cfg.data_dir = tmp.path().to_path_buf();
+            cfg.force_save().await.unwrap();
+            let state = section_test_state(cfg);
+            let aliases = if provisioned {
+                vec![("draft", true), ("existing", false)]
+            } else {
+                vec![("draft", true)]
+            };
+            for (alias, created) in aliases {
+                let response = handle_section_select(
+                    State(state.clone()),
+                    None,
+                    axum::extract::Path(SectionItemPath {
+                        section: "agents".into(),
+                        key: alias.into(),
+                    }),
+                    None,
+                )
+                .await;
+                assert_eq!(response.status(), axum::http::StatusCode::OK);
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(json["created"], created);
+                assert_eq!(json["fields_prefix"], format!("agents.{alias}"));
+            }
+            let live = state.config.read().clone();
+            assert!(!live.agents["draft"].enabled);
+            assert!(!live.agents["draft"].is_dispatchable());
+            assert!(live.validate().is_ok());
+            let raw = tokio::fs::read_to_string(&live.config_path).await.unwrap();
+            let disk: toml::Value = toml::from_str(&raw).unwrap();
+            assert_eq!(disk["agents"]["draft"]["enabled"].as_bool(), Some(false));
+            if provisioned {
+                assert_eq!(
+                    live.agents["draft"].model_provider.as_str(),
+                    "openai.primary"
+                );
+                assert_eq!(live.agents["draft"].risk_profile.as_str(), "standard");
+                assert!(live.agents["existing"].enabled);
+                assert_eq!(disk["agents"]["existing"]["enabled"].as_bool(), Some(true));
+            }
+        }
     }
 
     #[tokio::test]
