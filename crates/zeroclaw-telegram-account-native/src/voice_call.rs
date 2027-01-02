@@ -853,7 +853,8 @@ impl VoiceTransport {
             .ok_or_else(|| anyhow::Error::msg("outgoing call deadline overflow"))?
             .min(lease.deadline());
         let request = outgoing_create_request(lease.peer_id())?;
-        if !self.factory.is_ready()
+        if !self.managed_answer_current()
+            || !self.factory.is_ready()
             || lease.cancellation().is_cancelled()
             || Instant::now() >= deadline
         {
