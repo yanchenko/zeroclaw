@@ -807,6 +807,7 @@ pub struct SetupStatus {
     pub voice_eligible: bool,
     pub voice_confirmation: Option<String>,
     pub voice_restart_required: bool,
+    pub voice_unavailable_reason: Option<VoiceUnavailableReason>,
     #[cfg(feature = "native-calls")]
     pub transcript: Option<VoiceTranscriptCaptureStatus>,
     #[cfg(feature = "native-calls")]
@@ -969,6 +970,43 @@ pub struct VoiceProviderPreview {
     pub confirmation: String,
     pub retain_voice: bool,
     pub available: bool,
+    pub unavailable_reason: Option<VoiceUnavailableReason>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceUnavailableReason {
+    NoProvider,
+    ProfileUnavailable,
+    FeatureUnavailable,
+    ProxyUnsupported,
+    FactoryUnavailable,
+}
+
+fn voice_unavailable_reason(
+    config: &Config,
+    provider: Option<&SpeechToSpeechProviderRef>,
+) -> VoiceUnavailableReason {
+    let Some(provider) = provider else {
+        return VoiceUnavailableReason::NoProvider;
+    };
+    if !cfg!(feature = "native-calls") {
+        return VoiceUnavailableReason::FeatureUnavailable;
+    }
+    if config.proxy.enabled && config.proxy.has_any_proxy_url() {
+        return VoiceUnavailableReason::ProxyUnsupported;
+    }
+    let family = provider.as_str().split_once('.').map(|(family, _)| family);
+    if matches!(family, Some("gpt_live")) && !cfg!(feature = "gpt-live-api")
+        || matches!(family, Some("gpt_live_subscription"))
+            && !cfg!(feature = "gpt-subscription-rtc")
+        || matches!(family, Some("grok_live")) && !cfg!(feature = "grok-live-api")
+        || matches!(family, Some("grok_live_subscription"))
+            && !cfg!(feature = "grok-subscription-ws")
+    {
+        return VoiceUnavailableReason::FeatureUnavailable;
+    }
+    VoiceUnavailableReason::ProfileUnavailable
 }
 
 struct ProviderSelectionPresentation {
@@ -1065,6 +1103,7 @@ struct Active {
     chat_allowed: bool,
     voice_allowed: bool,
     installed_voice_grant: Option<VoiceGrant>,
+    failed_voice_factory_nonce: Option<String>,
     voice_presentation: Option<VoicePresentation>,
     #[cfg(feature = "native-calls")]
     summary_presentation: Option<SummaryPresentation>,
@@ -1096,6 +1135,26 @@ impl Active {
         self.pending = None;
         self.qr = None;
         true
+    }
+}
+
+#[cfg(feature = "native-calls")]
+fn record_voice_factory_result(
+    active: &mut Active,
+    grant: VoiceGrant,
+    result: Result<VoiceEngineFactory>,
+) -> Option<VoiceEngineFactory> {
+    match result {
+        Ok(factory) => {
+            active.failed_voice_factory_nonce = None;
+            active.installed_voice_grant = Some(grant);
+            Some(factory)
+        }
+        Err(_) => {
+            active.failed_voice_factory_nonce = Some(grant.nonce);
+            active.installed_voice_grant = None;
+            None
+        }
     }
 }
 
@@ -1437,6 +1496,7 @@ impl WebAccountController {
                 voice_eligible: false,
                 voice_confirmation: None,
                 voice_restart_required: false,
+                voice_unavailable_reason: None,
                 #[cfg(feature = "native-calls")]
                 transcript: None,
                 #[cfg(feature = "native-calls")]
@@ -1532,7 +1592,26 @@ impl WebAccountController {
                     .voice_verified_revision
                     .send_replace(result.voice_allowed.then_some(revision));
                 result.voice_available = result.voice_allowed;
-                result.voice_restart_required = current.is_some() && !result.voice_allowed;
+                let factory_failed = current.as_ref().is_some_and(|grant| {
+                    active.failed_voice_factory_nonce.as_deref() == Some(grant.nonce.as_str())
+                });
+                result.voice_restart_required =
+                    current.is_some() && !result.voice_allowed && !factory_failed;
+                let binding = if current.is_none() && !result.voice_allowed {
+                    proposed_voice_binding(config, selected_voice(config, &active.scope.alias))
+                        .await
+                } else {
+                    None
+                };
+                if factory_failed {
+                    result.voice_unavailable_reason =
+                        Some(VoiceUnavailableReason::FactoryUnavailable);
+                } else if current.is_none() && !result.voice_allowed && binding.is_none() {
+                    result.voice_unavailable_reason = Some(voice_unavailable_reason(
+                        config,
+                        selected_voice(config, &active.scope.alias),
+                    ));
+                }
                 #[cfg(feature = "native-calls")]
                 if result.voice_allowed {
                     result.transcript = active.control.voice_transcript_capture_status().await.ok();
@@ -1547,8 +1626,9 @@ impl WebAccountController {
                 }
                 if !active.voice_allowed
                     && !result.voice_allowed
+                    && current.is_none()
                     && !result.voice_restart_required
-                    && let Ok(grant) = voice_binding(config, &active.scope).await
+                    && let Some(grant) = binding
                     && live.revision() == revision
                 {
                     let keep = if let Some(old) = active.voice_presentation.as_ref() {
@@ -2448,6 +2528,7 @@ impl WebAccountController {
             chat_allowed: false,
             voice_allowed: false,
             installed_voice_grant: None,
+            failed_voice_factory_nonce: None,
             voice_presentation: None,
             #[cfg(feature = "native-calls")]
             summary_presentation: None,
@@ -2601,6 +2682,7 @@ impl WebAccountController {
             "Telegram generation unavailable"
         );
         let grant = proposed_voice_binding(&config, provider).await;
+        let active_phase = matches!(state.phase, "connected" | "needs_consent");
         let (scope, ticket, retain_voice) =
             if let Some(active) = state.active.as_ref().filter(|a| a.scope.alias == alias) {
                 ensure!(
@@ -2614,7 +2696,12 @@ impl WebAccountController {
                     record.scope == active.scope,
                     "Telegram protected scope changed"
                 );
-                let ticket = if record.voice_requested {
+                let ticket = if record.voice_requested
+                    && active_phase
+                    && !active.generation.is_cancelled()
+                    && !active.control.native_transport_stopped()
+                    && active.control.identity_available().await
+                {
                     Some(active.control.prepare_voice_consent().await?)
                 } else {
                     None
@@ -2646,6 +2733,7 @@ impl WebAccountController {
             confirmation,
             retain_voice,
             available,
+            unavailable_reason: (!available).then(|| voice_unavailable_reason(&config, provider)),
         })
     }
 
@@ -2691,6 +2779,7 @@ impl WebAccountController {
             "Telegram proposed Voice binding changed"
         );
         let mut publish_grant = false;
+        let active_phase = matches!(state.phase, "connected" | "needs_consent");
         if let Some(active) = state.active.as_mut().filter(|a| a.scope.alias == alias) {
             ensure!(
                 presentation.scope.as_ref() == Some(&active.scope)
@@ -2704,6 +2793,14 @@ impl WebAccountController {
                 record.scope == active.scope && record.voice_requested == presentation.retain_voice,
                 "Telegram Voice intent changed"
             );
+            let actor_ready = active_phase
+                && !active.generation.is_cancelled()
+                && !active.control.native_transport_stopped()
+                && active.control.identity_available().await;
+            ensure!(
+                !presentation.retain_voice || actor_ready == presentation.ticket.is_some(),
+                "Telegram identity state changed"
+            );
             if let Some(ticket) = presentation.ticket.as_ref() {
                 active.control.voice_consent_ticket_current(ticket).await?;
             }
@@ -2712,8 +2809,16 @@ impl WebAccountController {
             if !same
                 || (presentation.retain_voice && current.is_none() && presentation.grant.is_some())
             {
-                Self::revoke_voice_after_validation(active, true).await?;
-                if presentation.retain_voice && presentation.grant.is_some() {
+                if actor_ready {
+                    Self::revoke_voice_after_validation(active, true).await?;
+                } else {
+                    active.voice_verified_revision.send_replace(None);
+                    active.voice_allowed = false;
+                    active.voice_offer = None;
+                    active.voice_presentation = None;
+                    revoke_remembered_voice(&active.config_dir, &active.scope)?;
+                }
+                if actor_ready && presentation.retain_voice && presentation.grant.is_some() {
                     let ticket = active.control.prepare_voice_consent().await?;
                     ensure!(
                         presentation
@@ -3870,6 +3975,7 @@ fn empty_status(phase: &'static str) -> SetupStatus {
         voice_eligible: false,
         voice_confirmation: None,
         voice_restart_required: false,
+        voice_unavailable_reason: None,
         #[cfg(feature = "native-calls")]
         transcript: None,
         #[cfg(feature = "native-calls")]
@@ -3989,10 +4095,9 @@ impl ManagedAccount {
                 authorize,
                 expected_binding,
             )
-            .await
-            .ok()?;
-        active.installed_voice_grant = Some(grant);
-        Some(factory.with_managed_answer(answer))
+            .await;
+        record_voice_factory_result(active, grant, factory)
+            .map(|factory| factory.with_managed_answer(answer))
     }
 
     #[cfg(not(feature = "native-calls"))]
@@ -7321,6 +7426,7 @@ mod tests {
                 chat_allowed: false,
                 voice_allowed: false,
                 installed_voice_grant: None,
+                failed_voice_factory_nonce: None,
                 voice_presentation: None,
                 #[cfg(feature = "native-calls")]
                 summary_presentation: None,

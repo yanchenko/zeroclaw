@@ -41,6 +41,7 @@ interface Status {
   voice_eligible?: boolean;
   voice_confirmation?: string | null;
   voice_restart_required?: boolean;
+  voice_unavailable_reason?: keyof typeof VOICE_REASON_KEYS | null;
   transcript?: { enabled: boolean; last_call_id: string | null } | null;
   summary?: { enabled: boolean; available: boolean; provider_ref: string; model: string; confirmation: string | null } | null;
   chat_consent_after_binding: boolean;
@@ -109,11 +110,24 @@ function voiceHelp(provider: string): string {
     provider.startsWith('grok_live_subscription.') ? 'telegram_account.voice.grok_help' : 'telegram_account.voice.api_help');
 }
 
+const VOICE_REASON_KEYS = {
+  no_provider: 'telegram_account.voice.choose_provider',
+  profile_unavailable: 'telegram_account.voice.unavailable',
+  feature_unavailable: 'telegram_account.voice.feature_unavailable',
+  proxy_unsupported: 'telegram_account.voice.proxy_unsupported',
+  factory_unavailable: 'telegram_account.voice.factory_unavailable',
+} as const;
+function voiceReasonKey(reason: unknown) {
+  return typeof reason === 'string' && Object.prototype.hasOwnProperty.call(VOICE_REASON_KEYS, reason)
+    ? VOICE_REASON_KEYS[reason as keyof typeof VOICE_REASON_KEYS] : null;
+}
+
 interface ProviderPreview {
   provider: string | null;
   confirmation: string;
   retain_voice: boolean;
   available: boolean;
+  unavailable_reason?: keyof typeof VOICE_REASON_KEYS | null;
 }
 
 interface TranscriptTurn {
@@ -764,7 +778,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
             ])).map(value=>({value,label:value}))]} onChange={chooseProvider}/>}
         {providerDraft !== undefined && <>
           {providerPreview?.retain_voice && providerDraft && <p className="text-xs text-pc-fg-muted">{voiceHelp(providerDraft)} {t('telegram_account.voice.keep_on')}</p>}
-          {providerPreview && !providerPreview.available && <p role="status" className="text-xs text-pc-fg-muted">{t(providerDraft === null ? 'telegram_account.voice.choose_provider' : 'telegram_account.voice.selection_unavailable')}</p>}
+          {providerPreview && !providerPreview.available && <p role="status" className="text-xs text-pc-fg-muted">{t(voiceReasonKey(providerPreview.unavailable_reason) ?? (providerDraft === null ? 'telegram_account.voice.choose_provider' : 'telegram_account.voice.selection_unavailable'))}</p>}
           <div className="flex gap-2">
             <Button disabled={busy || !fresh || !providerPreview} onClick={saveProvider}>{t('telegram_account.voice.save_provider')}</Button>
             {!providerPreview && !busy && <Button variant="ghost" onClick={()=>chooseProvider(providerDraft ?? '')}>{t('telegram_account.retry')}</Button>}
@@ -783,7 +797,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
             {active && !canAllowVoice && <p aria-live="polite">{t(!voiceStatusKnown ? 'telegram_account.voice_later' :
               voiceAllowed ? 'telegram_account.voice.allowed' :
               voicePending ? 'telegram_account.voice.restart_required' :
-              !provider ? 'telegram_account.voice.choose_provider' : 'telegram_account.voice.unavailable')}</p>}
+              voiceReasonKey(status.voice_unavailable_reason) ?? (!provider ? 'telegram_account.voice.choose_provider' : 'telegram_account.voice.unavailable'))}</p>}
             {provider && canAllowVoice && <p className="text-xs text-pc-fg-muted">{voiceHelp(provider)}</p>}
             {providerEditor && provider && voiceRequested && !voiceAllowed && !voicePending && status.voice_eligible === true && providerDraft === undefined &&
               <p className="text-xs text-pc-fg-muted">{t('telegram_account.voice.reapply_help')}</p>}

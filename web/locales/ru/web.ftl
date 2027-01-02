@@ -453,3 +453,7 @@ web-fieldform-voice_selection_unavailable = Недоступно
 web-fieldform-oauth_profiles_select = Выберите профиль OAuth
 web-fieldform-oauth_profiles_empty = Нет подходящих профилей OAuth
 web-fieldform-oauth_profiles_load_failed = Не удалось загрузить профили OAuth
+
+web-telegram_account-voice-feature_unavailable = В этой сборке голосовые звонки для выбранного провайдера недоступны.
+web-telegram_account-voice-proxy_unsupported = Голосовые звонки не поддерживают настроенный прокси.
+web-telegram_account-voice-factory_unavailable = Не удалось запустить голос. Перед перезапуском проверьте выбранного провайдера и статус библиотек.

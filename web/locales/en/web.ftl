@@ -1847,3 +1847,7 @@ web-fieldform-voice_selection_unavailable = Unavailable
 web-fieldform-oauth_profiles_select = Select OAuth profile
 web-fieldform-oauth_profiles_empty = No matching OAuth profiles
 web-fieldform-oauth_profiles_load_failed = Could not load OAuth profiles
+
+web-telegram_account-voice-feature_unavailable = Voice calls are not available in this build for the selected provider.
+web-telegram_account-voice-proxy_unsupported = Voice does not support the configured proxy.
+web-telegram_account-voice-factory_unavailable = Voice could not start. Check the selected provider and Native Status before restarting.

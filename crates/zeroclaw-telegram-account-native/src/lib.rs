@@ -45,7 +45,7 @@ pub use web_onboarding::{
     AccountOwnerRequired, AuthenticateEnrollment, ConfigureCredentials, CredentialStatus,
     LoginMethod, ManagedAccount, MissingNativeLibrary, PendingSetupIncompatible,
     PreparedVoiceProviderChange, PreparedVoiceSummary, SetupPreview, SetupStatus,
-    VoiceProviderPreview, WebAccountController,
+    VoiceProviderPreview, VoiceUnavailableReason, WebAccountController,
 };
 #[cfg(feature = "web-onboarding")]
 pub use web_vault::EnrollmentScope;
