@@ -578,6 +578,113 @@ async fn consent(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct VoiceProviderSelection {
+    alias: String,
+    provider: Option<zeroclaw_config::providers::SpeechToSpeechProviderRef>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceProviderSave {
+    alias: String,
+    provider: Option<zeroclaw_config::providers::SpeechToSpeechProviderRef>,
+    confirmation: String,
+}
+
+async fn preview_voice_provider(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<VoiceProviderSelection>,
+) -> HttpResult<Response> {
+    let (id, _guard) = operator(&state, &principal, peer, &headers, &Method::POST).await?;
+    let preview = controller
+        .preview_voice_provider_change(&state.config, &id, &form.alias, form.provider.as_ref())
+        .await
+        .map_err(unavailable)?;
+    Ok(no_store(Json(preview)))
+}
+
+async fn save_voice_provider(
+    State(state): State<AppState>,
+    Extension(controller): Extension<WebAccountController>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(form): Json<VoiceProviderSave>,
+) -> Response {
+    let (id, guard) = match operator(&state, &principal, peer, &headers, &Method::POST).await {
+        Ok(value) => value,
+        Err(status) => return no_store(status),
+    };
+    if form.alias.is_empty()
+        || form.alias.len() > 64
+        || !form
+            .alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return no_store(StatusCode::CONFLICT);
+    }
+    let before = guard.current_config();
+    let mut config = before.clone();
+    let Some(profile) = config.channels.telegram_account.get_mut(&form.alias) else {
+        return no_store(StatusCode::CONFLICT);
+    };
+    let changed = profile.voice_provider != form.provider;
+    profile.voice_provider = form.provider.clone();
+    let path = format!("channels.telegram_account.{}.voice_provider", form.alias);
+    config.mark_dirty(&path);
+    if config.validate().is_err() {
+        return no_store(StatusCode::CONFLICT);
+    }
+    let writes = ConfigWriteSet::by_effect(&before, &config, [path.as_str()]);
+    let authorization = match authorize_config_write(&principal, writes, &guard) {
+        Ok(value) => value,
+        Err(denied) => return no_store(denied.into_response()),
+    };
+    let prepared = match controller
+        .begin_voice_provider_change(
+            &state.config,
+            &id,
+            &form.alias,
+            form.provider.as_ref(),
+            &form.confirmation,
+        )
+        .await
+    {
+        Ok(value) => value,
+        Err(_) => return no_store(StatusCode::CONFLICT),
+    };
+    if changed {
+        let _retained =
+            match crate::api_config::persist_and_swap(&state, authorization, config, guard).await {
+                Ok(value) => value,
+                Err(response) => return no_store(response),
+            };
+        if controller
+            .finish_voice_provider_change(&state.config, prepared)
+            .await
+            .is_err()
+        {
+            return no_store(StatusCode::CONFLICT);
+        }
+    } else {
+        if controller
+            .finish_voice_provider_change(&state.config, prepared)
+            .await
+            .is_err()
+        {
+            return no_store(StatusCode::CONFLICT);
+        }
+        drop(guard);
+    }
+    no_store(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VoiceConsent {
     allow_voice: bool,
     #[serde(default)]
@@ -846,6 +953,14 @@ pub(crate) fn router(controller: WebAccountController, auth: ConfigRouteAuth) ->
         .route("/api/telegram-account/onboarding/confirm", post(confirm))
         .route("/api/telegram-account/onboarding/cancel", post(cancel))
         .route("/api/telegram-account/onboarding/consent", post(consent))
+        .route(
+            "/api/telegram-account/onboarding/voice-provider/preview",
+            post(preview_voice_provider),
+        )
+        .route(
+            "/api/telegram-account/onboarding/voice-provider/save",
+            post(save_voice_provider),
+        )
         .route(
             "/api/telegram-account/onboarding/voice-consent",
             post(voice_consent),

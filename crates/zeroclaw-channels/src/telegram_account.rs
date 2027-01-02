@@ -574,6 +574,11 @@ pub struct NativeConsentTicket {
     decision_revision: u64,
     voice: bool,
 }
+impl NativeConsentTicket {
+    pub fn same_voice_identity_epoch(&self, other: &Self) -> bool {
+        self.voice && other.voice && self.authority.same_identity_epoch(other.authority)
+    }
+}
 /// One observed native receive attempt, minted before polling under the
 /// exact current local Voice grant. Never restamp a buffered invitation.
 pub struct NativeCallObservation {

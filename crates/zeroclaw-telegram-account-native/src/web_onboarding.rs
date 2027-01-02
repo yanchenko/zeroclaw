@@ -972,6 +972,39 @@ impl PreparedVoiceSummary {
     }
 }
 
+#[derive(Serialize)]
+pub struct VoiceProviderPreview {
+    pub provider: Option<SpeechToSpeechProviderRef>,
+    pub confirmation: String,
+    pub retain_voice: bool,
+    pub available: bool,
+}
+
+struct ProviderSelectionPresentation {
+    confirmation: String,
+    alias: String,
+    operator: String,
+    revision: ConfigRevision,
+    provider: Option<SpeechToSpeechProviderRef>,
+    previous: Option<SpeechToSpeechProviderRef>,
+    scope: Option<EnrollmentScope>,
+    ticket: Option<NativeConsentTicket>,
+    retain_voice: bool,
+    grant: Option<VoiceGrant>,
+}
+
+pub struct PreparedVoiceProviderChange {
+    presentation: ProviderSelectionPresentation,
+    publish_grant: bool,
+}
+
+async fn proposed_voice_binding(
+    config: &Config,
+    provider: Option<&SpeechToSpeechProviderRef>,
+) -> Option<VoiceGrant> {
+    voice_binding_for(config, provider?).await.ok()
+}
+
 struct VoicePresentation {
     id: String,
     revision: ConfigRevision,
@@ -1081,6 +1114,7 @@ struct State {
     native_claimed: bool,
     draft: Option<Draft>,
     active: Option<Active>,
+    provider_presentation: Option<ProviderSelectionPresentation>,
 }
 
 /// One process-lifetime control over the exclusive TDLib owner. Shared
@@ -1095,6 +1129,7 @@ impl Default for WebAccountController {
             native_claimed: false,
             draft: None,
             active: None,
+            provider_presentation: None,
         })))
     }
 }
@@ -1137,6 +1172,9 @@ impl WebAccountController {
             .generation
             .as_ref()
             .is_some_and(|old| !old.live.same_storage(&live));
+        if replacing {
+            state.provider_presentation = None;
+        }
         state.generation = Some(SetupGeneration {
             live: live.clone(),
             lifecycle,
@@ -1172,6 +1210,7 @@ impl WebAccountController {
     pub async fn retire_unfinished_authentication(&self) {
         let mut state = self.0.lock().await;
         state.generation = None;
+        state.provider_presentation = None;
         if state.draft.is_some() && state.phase != "starting" {
             Self::retire_draft(&mut state);
         }
@@ -2545,6 +2584,255 @@ impl WebAccountController {
         active.chat_allowed = allow;
         active.proactive_text_allowed = allow && proactive_text_allowed;
         state.phase = if allow { "connected" } else { "needs_consent" };
+        Ok(())
+    }
+
+    /// The explicit selector Save is an affirmative decision only for this
+    /// exact proposal. Status polls cannot replace or refresh this proof.
+    pub async fn preview_voice_provider_change(
+        &self,
+        live: &LiveConfigHandle,
+        operator: &str,
+        alias: &str,
+        provider: Option<&SpeechToSpeechProviderRef>,
+    ) -> Result<VoiceProviderPreview> {
+        let (config, revision) = live.snapshot_with_revision();
+        account_slot(&config, alias)?;
+        ensure!(
+            operator_still_allowed(&config, operator),
+            "Telegram operator unavailable"
+        );
+        ensure!(
+            provider.is_none_or(|p| config.providers.speech_to_speech.find(p).is_some()),
+            "Telegram voice provider unknown"
+        );
+        let mut state = self.0.lock().await;
+        ensure!(
+            Self::generation_accepting_requests(&state, live),
+            "Telegram generation unavailable"
+        );
+        let grant = proposed_voice_binding(&config, provider).await;
+        let (scope, ticket, retain_voice) =
+            if let Some(active) = state.active.as_ref().filter(|a| a.scope.alias == alias) {
+                ensure!(
+                    active.scope.operator == operator,
+                    "Telegram operator mismatch"
+                );
+                scope_matches(&config, &active.scope)?;
+                let vault = Vault::open(&active.config_dir, &active.scope.state_directory, alias)?;
+                let record = vault.read()?;
+                ensure!(
+                    record.scope == active.scope,
+                    "Telegram protected scope changed"
+                );
+                let ticket = if record.voice_requested {
+                    Some(active.control.prepare_voice_consent().await?)
+                } else {
+                    None
+                };
+                (Some(active.scope.clone()), ticket, record.voice_requested)
+            } else {
+                (None, None, false)
+            };
+        ensure!(
+            live.revision() == revision,
+            "Telegram configuration changed"
+        );
+        let confirmation = nonce()?;
+        let available = grant.is_some();
+        state.provider_presentation = Some(ProviderSelectionPresentation {
+            confirmation: confirmation.clone(),
+            alias: alias.into(),
+            operator: operator.into(),
+            revision,
+            provider: provider.cloned(),
+            previous: selected_voice(&config, alias).cloned(),
+            scope,
+            ticket,
+            retain_voice,
+            grant,
+        });
+        Ok(VoiceProviderPreview {
+            provider: provider.cloned(),
+            confirmation,
+            retain_voice,
+            available,
+        })
+    }
+
+    /// Caller retains the paired config writer through begin, publication and
+    /// finish. Retire old live/durable Voice authority before selection changes.
+    pub async fn begin_voice_provider_change(
+        &self,
+        live: &LiveConfigHandle,
+        operator: &str,
+        alias: &str,
+        provider: Option<&SpeechToSpeechProviderRef>,
+        confirmation: &str,
+    ) -> Result<PreparedVoiceProviderChange> {
+        let (config, revision) = live.snapshot_with_revision();
+        account_slot(&config, alias)?;
+        ensure!(
+            operator_still_allowed(&config, operator),
+            "Telegram operator unavailable"
+        );
+        let mut state = self.0.lock().await;
+        ensure!(
+            Self::generation_accepting_requests(&state, live),
+            "Telegram generation unavailable"
+        );
+        ensure!(
+            state
+                .provider_presentation
+                .as_ref()
+                .is_some_and(|p| p.confirmation == confirmation
+                    && p.alias == alias
+                    && p.operator == operator
+                    && p.revision == revision
+                    && p.provider.as_ref() == provider),
+            "Telegram proposed Voice selection stale"
+        );
+        let mut presentation = state
+            .provider_presentation
+            .take()
+            .expect("checked presentation");
+        ensure!(
+            presentation.grant == proposed_voice_binding(&config, provider).await
+                && live.revision() == revision,
+            "Telegram proposed Voice binding changed"
+        );
+        let mut publish_grant = false;
+        if let Some(active) = state.active.as_mut().filter(|a| a.scope.alias == alias) {
+            ensure!(
+                presentation.scope.as_ref() == Some(&active.scope)
+                    && active.scope.operator == operator,
+                "Telegram identity changed"
+            );
+            scope_matches(&config, &active.scope)?;
+            let vault = Vault::open(&active.config_dir, &active.scope.state_directory, alias)?;
+            let record = vault.read()?;
+            ensure!(
+                record.scope == active.scope && record.voice_requested == presentation.retain_voice,
+                "Telegram Voice intent changed"
+            );
+            if let Some(ticket) = presentation.ticket.as_ref() {
+                active.control.voice_consent_ticket_current(ticket).await?;
+            }
+            let current = current_voice_grant(&config, &active.scope, &active.config_dir).await;
+            let same = presentation.previous == presentation.provider;
+            if !same
+                || (presentation.retain_voice && current.is_none() && presentation.grant.is_some())
+            {
+                Self::revoke_voice_after_validation(active, true).await?;
+                if presentation.retain_voice && presentation.grant.is_some() {
+                    let ticket = active.control.prepare_voice_consent().await?;
+                    ensure!(
+                        presentation
+                            .ticket
+                            .as_ref()
+                            .is_some_and(|old| old.same_voice_identity_epoch(&ticket)),
+                        "Telegram identity changed during Voice retirement"
+                    );
+                    presentation.ticket = Some(ticket);
+                    publish_grant = true;
+                }
+            }
+        } else {
+            ensure!(presentation.scope.is_none(), "Telegram identity changed");
+        }
+        Ok(PreparedVoiceProviderChange {
+            presentation,
+            publish_grant,
+        })
+    }
+
+    /// Publish permission last, under the same exact config writer. Generic
+    /// PATCH/CLI never takes this path or mints a replacement marker.
+    pub async fn finish_voice_provider_change(
+        &self,
+        live: &LiveConfigHandle,
+        prepared: PreparedVoiceProviderChange,
+    ) -> Result<()> {
+        let PreparedVoiceProviderChange {
+            presentation: p,
+            publish_grant,
+        } = prepared;
+        let (config, revision) = live.snapshot_with_revision();
+        let expected_revision = if p.previous == p.provider {
+            revision == p.revision
+        } else {
+            revision.same_epoch(&p.revision)
+                && p.revision.sequence().checked_add(1) == Some(revision.sequence())
+        };
+        ensure!(
+            expected_revision
+                && operator_still_allowed(&config, &p.operator)
+                && selected_voice(&config, &p.alias) == p.provider.as_ref(),
+            "Telegram Voice publication changed"
+        );
+        if !publish_grant {
+            return Ok(());
+        }
+        let mut state = self.0.lock().await;
+        ensure!(
+            Self::generation_accepting_requests(&state, live),
+            "Telegram generation unavailable"
+        );
+        let active = state
+            .active
+            .as_mut()
+            .filter(|a| p.scope.as_ref() == Some(&a.scope))
+            .ok_or_else(|| anyhow::Error::msg("Telegram identity changed"))?;
+        scope_matches(&config, &active.scope)?;
+        let ticket = p
+            .ticket
+            .ok_or_else(|| anyhow::Error::msg("Telegram Voice proof absent"))?;
+        active.control.voice_consent_ticket_current(&ticket).await?;
+        let grant = p
+            .grant
+            .ok_or_else(|| anyhow::Error::msg("Telegram proposed Voice binding absent"))?;
+        let provider = p
+            .provider
+            .ok_or_else(|| anyhow::Error::msg("Telegram provider absent"))?;
+        ensure!(
+            proposed_voice_binding(&config, Some(&provider))
+                .await
+                .as_ref()
+                == Some(&grant)
+                && live.revision() == revision,
+            "Telegram proposed Voice binding changed"
+        );
+        let vault = Vault::open(&active.config_dir, &active.scope.state_directory, &p.alias)?;
+        let mut record = vault.read()?;
+        ensure!(
+            record.scope == active.scope && record.voice_requested,
+            "Telegram Voice intent changed"
+        );
+        let result = async {
+            vault.remember_voice(&mut record, &provider, grant)?;
+            ensure!(
+                live.revision() == revision
+                    && current_voice_grant(&config, &active.scope, &active.config_dir)
+                        .await
+                        .as_ref()
+                        == record.voice_grant.as_ref(),
+                "Telegram Voice grant changed during publication"
+            );
+            active.control.voice_consent_ticket_current(&ticket).await?;
+            ensure!(
+                live.revision() == revision,
+                "Telegram Voice configuration changed"
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if result.is_err() {
+            if revoke_remembered_voice(&active.config_dir, &active.scope).is_err() {
+                active.control.stop();
+                state.phase = "restart_required";
+            }
+            anyhow::bail!("Telegram Voice publication could not be verified");
+        }
         Ok(())
     }
 
