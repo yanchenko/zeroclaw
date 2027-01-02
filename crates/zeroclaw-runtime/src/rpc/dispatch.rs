@@ -48810,7 +48810,7 @@ mod tests {
         cfg.create_map_key("risk_profiles", "standard")
             .expect("create standard risk profile");
         cfg.save().await.expect("seed config");
-        let dispatcher = make_config_set_test_dispatcher(cfg);
+        let (dispatcher, clears) = make_supervised_generation_dispatcher(cfg);
 
         dispatcher
             .handle_config_map_key_create(&json!({
@@ -48847,10 +48847,11 @@ mod tests {
             }))
             .await
             .expect_err("incomplete agent must not activate");
-        assert_eq!(error.code, INVALID_PARAMS);
+        assert_eq!(error.code, INVALID_PARAMS, "{error:?}");
         assert!(error.message.contains("agents.worker.risk_profile"));
         assert!(!dispatcher.ctx.config.read().agents["worker"].enabled);
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), staged_disk);
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         dispatcher
             .handle_config_set(&json!({
@@ -48868,6 +48869,7 @@ mod tests {
             .await
             .unwrap();
         dispatcher.ctx.config.read().validate().unwrap();
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         let disk = std::fs::read_to_string(config_path).unwrap();
         let reloaded: zeroclaw_config::schema::Config = toml::from_str(&disk).unwrap();
