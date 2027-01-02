@@ -116,6 +116,15 @@ fn revoke_remembered_voice(config_dir: &Path, scope: &EnrollmentScope) -> Result
     Ok(())
 }
 
+// Grant metadata can change during compensation, but a retained native
+// candidate is only valid for its exact protected credentials and scope.
+fn same_staged_credentials(expected: &VaultRecord, saved: &VaultRecord) -> bool {
+    expected.scope == saved.scope
+        && expected.backend == saved.backend
+        && expected.api_hash == saved.api_hash
+        && expected.database_key == saved.database_key
+}
+
 fn scope_matches(config: &Config, scope: &EnrollmentScope) -> Result<()> {
     exact_owner(config, &scope.alias, Some(&scope.agent))?;
     scope.validate_config(config)?;
@@ -1610,16 +1619,24 @@ impl WebAccountController {
         // Only explicit saved-credential repair may change the selected
         // provider, after the exact enrolled identity is reverified. No
         // positive grant crosses this protected scope change.
-        if vault.record_exists()? && vault.read()?.scope != record.scope {
-            ensure!(
-                draft.plan.preview.saved_credentials
-                    && draft.plan.existing == Some(record.scope.enrollment())
-                    && draft.candidate.as_ref().is_some_and(|candidate| {
-                        candidate.enrollment() == record.scope.enrollment()
-                    }),
-                "Telegram protected scope changed"
-            );
-            vault.rebind_voice_provider_after_repair(record)?;
+        if vault.record_exists()? {
+            let saved = vault.read()?;
+            if saved.scope != record.scope {
+                ensure!(
+                    draft.plan.preview.saved_credentials
+                        && draft.plan.existing == Some(record.scope.enrollment())
+                        && draft.candidate.as_ref().is_some_and(|candidate| {
+                            candidate.enrollment() == record.scope.enrollment()
+                        }),
+                    "Telegram protected scope changed"
+                );
+                vault.rebind_voice_provider_after_repair(record)?;
+            } else {
+                ensure!(
+                    same_staged_credentials(record, &saved),
+                    "Telegram protected credentials changed"
+                );
+            }
         }
         clear_voice_grant_marker(&record.scope.state_directory)?;
         record.voice_grant = None;
@@ -1648,19 +1665,37 @@ impl WebAccountController {
         else {
             return;
         };
-        let mut usable = draft
-            .candidate
-            .as_ref()
-            .is_some_and(DiscoveredEnrollment::is_current);
+        let mut usable = false;
         if let Some(record) = draft.record.as_mut() {
             let chat = revoke_remembered(&draft.plan.config_dir, &record.scope);
             let voice = revoke_remembered_voice(&draft.plan.config_dir, &record.scope);
-            usable &= chat.is_ok() && voice.is_ok();
             record.chat_allowed = false;
             record.grant_nonce = None;
             record.voice_grant = None;
+            usable = !draft.cancel.is_cancelled()
+                && draft.candidate.as_ref().is_some_and(|candidate| {
+                    candidate.is_current() && candidate.enrollment() == record.scope.enrollment()
+                })
+                && chat.is_ok()
+                && voice.is_ok()
+                && Vault::open(
+                    &draft.plan.config_dir,
+                    &record.scope.state_directory,
+                    &record.scope.alias,
+                )
+                .and_then(|vault| vault.read())
+                .is_ok_and(|saved| {
+                    same_staged_credentials(record, &saved)
+                        && !saved.chat_allowed
+                        && saved.grant_nonce.is_none()
+                        && saved.voice_grant.is_none()
+                });
         }
         if usable {
+            // The failed publication left this draft's own credentials in
+            // the vault. Accept that one expected plan transition only after
+            // exact compensation; no newly created draft can resume it.
+            draft.plan.preview.saved_credentials = true;
             state.phase = "confirm_owner";
         } else {
             draft.cancel.cancel();
