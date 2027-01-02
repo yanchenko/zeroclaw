@@ -7,6 +7,7 @@ use text::{
     telegram_chunk_payload,
 };
 
+use crate::telegram_text::{escape_html, markdown_to_telegram_html};
 use anyhow::Context;
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -7103,7 +7104,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
 
             let mut markdown_body = serde_json::json!({
                 "chat_id": chat_id,
-                "text": Self::markdown_to_telegram_html(&text),
+                "text": markdown_to_telegram_html(&text),
                 "parse_mode": "HTML"
             });
 
@@ -7500,7 +7501,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            body["caption"] = serde_json::Value::String(Self::markdown_to_telegram_html(cap));
+            body["caption"] = serde_json::Value::String(markdown_to_telegram_html(cap));
             body["parse_mode"] = serde_json::Value::String("HTML".to_string());
         }
 
@@ -7699,7 +7700,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             form = form.text("message_thread_id", tid.to_string());
         }
         if let Some(cap) = caption {
-            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("caption", markdown_to_telegram_html(cap));
             form = form.text("parse_mode", "HTML");
         }
 
@@ -7930,7 +7931,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("caption", markdown_to_telegram_html(cap));
             form = form.text("parse_mode", "HTML");
         }
 
@@ -7975,7 +7976,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("caption", markdown_to_telegram_html(cap));
             form = form.text("parse_mode", "HTML");
         }
 
@@ -8025,7 +8026,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("caption", markdown_to_telegram_html(cap));
             form = form.text("parse_mode", "HTML");
         }
 
@@ -8070,7 +8071,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("caption", markdown_to_telegram_html(cap));
             form = form.text("parse_mode", "HTML");
         }
 
@@ -8120,7 +8121,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("caption", markdown_to_telegram_html(cap));
             form = form.text("parse_mode", "HTML");
         }
 
@@ -8170,7 +8171,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("caption", markdown_to_telegram_html(cap));
             form = form.text("parse_mode", "HTML");
         }
 
@@ -8220,7 +8221,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("caption", markdown_to_telegram_html(cap));
             form = form.text("parse_mode", "HTML");
         }
 
@@ -8263,7 +8264,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            body["caption"] = serde_json::Value::String(Self::markdown_to_telegram_html(cap));
+            body["caption"] = serde_json::Value::String(markdown_to_telegram_html(cap));
             body["parse_mode"] = serde_json::Value::String("HTML".to_string());
         }
 
@@ -8306,7 +8307,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            body["caption"] = serde_json::Value::String(Self::markdown_to_telegram_html(cap));
+            body["caption"] = serde_json::Value::String(markdown_to_telegram_html(cap));
             body["parse_mode"] = serde_json::Value::String("HTML".to_string());
         }
 
@@ -9803,7 +9804,7 @@ impl Channel for TelegramChannel {
         let body = serde_json::json!({
             "chat_id": chat_id,
             "message_id": id,
-            "text": Self::markdown_to_telegram_html(text),
+            "text": markdown_to_telegram_html(text),
             "parse_mode": "HTML",
         });
 
@@ -10712,8 +10713,8 @@ impl TelegramChannel {
         let strict_session_prompt_approval =
             zeroclaw_api::is_strict_session_prompt_approval(request);
 
-        let tool = Self::escape_html(&request.tool_name);
-        let args = Self::escape_html(&request.arguments_summary);
+        let tool = escape_html(&request.tool_name);
+        let args = escape_html(&request.arguments_summary);
         // An escaped HTML body still permits automatic mention entities. A
         // preformatted span displays proposed content without interpreting it.
         let args = if strict_session_prompt_approval {
@@ -10723,7 +10724,7 @@ impl TelegramChannel {
         };
         // Back-to-back cards from one message are otherwise indistinguishable
         // before the operator taps, so say which call this is.
-        let position = Self::escape_html(&crate::util::approval_position_line(
+        let position = escape_html(&crate::util::approval_position_line(
             request.position_counter(),
         ));
         let text = format!(
@@ -11064,7 +11065,7 @@ mod tests {
                         if body.get("parse_mode").is_some() {
                             assert!(text.contains(&format!(
                                 "<pre>{}</pre>",
-                                TelegramChannel::escape_html(&request.arguments_summary)
+                                escape_html(&request.arguments_summary)
                             )));
                         } else {
                             assert!(text.contains(&request.arguments_summary));
@@ -12640,6 +12641,7 @@ mod tests {
             include_str!("telegram/text.rs"),
             include_str!("telegram/media_group.rs"),
             include_str!("telegram/draft_reasoning.rs"),
+            include_str!("telegram_text.rs"),
         ]
         .into_iter()
         .flat_map(|source| {
@@ -14530,9 +14532,7 @@ mod tests {
         }
         let mut expected: Vec<String> = (0..chunks.len())
             .map(|index| {
-                TelegramChannel::markdown_to_telegram_html(
-                    &telegram_chunk_payload(&chunks, index, false).unwrap(),
-                )
+                markdown_to_telegram_html(&telegram_chunk_payload(&chunks, index, false).unwrap())
             })
             .collect();
         if finalize {
@@ -17414,60 +17414,6 @@ mod tests {
         // A budget that keeps the whole entity keeps it verbatim.
         assert_eq!(TelegramChannel::truncate_escaped_html("&amp;x", 5), "&amp;");
         assert_eq!(TelegramChannel::truncate_escaped_html("abc", 10), "abc");
-    }
-
-    #[test]
-    fn telegram_markdown_to_html_escapes_quotes_in_link_href() {
-        let rendered = TelegramChannel::markdown_to_telegram_html(
-            "[click](https://example.com?q=\"x\"&a='b')",
-        );
-        assert_eq!(
-            rendered,
-            "<a href=\"https://example.com?q=&quot;x&quot;&amp;a=&#39;b&#39;\">click</a>"
-        );
-    }
-
-    #[test]
-    fn telegram_markdown_to_html_escapes_quotes_in_plain_text() {
-        let rendered = TelegramChannel::markdown_to_telegram_html("say \"hi\" & <tag> 'ok'");
-        assert_eq!(
-            rendered,
-            "say &quot;hi&quot; &amp; &lt;tag&gt; &#39;ok&#39;"
-        );
-    }
-
-    #[test]
-    fn telegram_markdown_to_html_code_block_drops_language_attribute() {
-        let rendered = TelegramChannel::markdown_to_telegram_html(
-            "```rust\" onclick=\"alert(1)\nlet x = 1;\n```",
-        );
-        assert_eq!(rendered, "<pre><code>let x = 1;</code></pre>");
-        assert!(!rendered.contains("language-"));
-        assert!(!rendered.contains("onclick"));
-    }
-
-    #[test]
-    fn telegram_markdown_to_html_wraps_table_in_pre() {
-        let rendered =
-            TelegramChannel::markdown_to_telegram_html("| A | B |\n| --- | --- |\n| 1 | 2 |\n");
-        assert!(rendered.contains("<pre><code>"));
-        assert!(rendered.contains("| A | B |"));
-        assert!(rendered.contains("| 1 | 2 |"));
-        assert!(!rendered.contains("<table"));
-    }
-
-    #[test]
-    fn telegram_markdown_to_html_escapes_formatted_table_cells() {
-        let rendered = TelegramChannel::markdown_to_telegram_html(
-            "| **A** | `x` |\n| --- | --- |\n| [n](https://example.com) | 1 |\n",
-        );
-        assert!(rendered.contains("<pre><code>"));
-        assert!(rendered.contains("**A**"));
-        assert!(rendered.contains("`x`"));
-        assert!(rendered.contains("[n](https://example.com)"));
-        assert!(!rendered.contains("<b>"));
-        assert!(!rendered.contains("<code>x</code>"));
-        assert!(!rendered.contains("<a "));
     }
 
     #[test]
@@ -25182,7 +25128,7 @@ mod tests {
                 "each chunk should have balanced markdown fences"
             );
 
-            let html = TelegramChannel::markdown_to_telegram_html(part);
+            let html = markdown_to_telegram_html(part);
             assert_eq!(
                 html.matches("<pre><code>").count(),
                 html.matches("</code></pre>").count(),
@@ -25226,7 +25172,7 @@ mod tests {
                 "sent fenced chunk {index} should have balanced markdown fences"
             );
 
-            let html = TelegramChannel::markdown_to_telegram_html(&text);
+            let html = markdown_to_telegram_html(&text);
             assert_eq!(
                 html.matches("<pre><code>").count(),
                 html.matches("</code></pre>").count(),
@@ -35191,7 +35137,7 @@ mod tests {
         // locales put an apostrophe in this line (fr: `Appel d'outil 2 sur 3`),
         // which the HTML send escapes and the fallback must not; comparing both
         // against the raw string passes only in locales with nothing to escape.
-        let escaped = TelegramChannel::escape_html(raw);
+        let escaped = escape_html(raw);
 
         let html: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(
@@ -35199,7 +35145,7 @@ mod tests {
             "the first send is the HTML card"
         );
         let html_text = html["text"].as_str().unwrap();
-        assert!(html_text.contains(&TelegramChannel::escape_html(&summary)));
+        assert!(html_text.contains(&escape_html(&summary)));
         assert!(html_text.contains("<code>shell</code>"));
         println!("Telegram HTML API output: {html_text}");
         assert!(
