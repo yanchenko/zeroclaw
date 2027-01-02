@@ -21,6 +21,7 @@ export interface SelectProps {
   onChange: (value: string) => void;
   options: SelectOption[];
   id?: string;
+  disabled?: boolean;
   /** Shown when no option is selected. */
   placeholder?: string;
   /** Extra classes for the root wrapper. */
@@ -33,6 +34,7 @@ export function Select({
   onChange,
   options,
   id,
+  disabled,
   placeholder,
   className = "",
   "aria-label": ariaLabel,
@@ -56,6 +58,8 @@ export function Select({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
+  useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
+
   // Close on outside click.
   useEffect(() => {
     if (!open) return;
@@ -77,12 +81,14 @@ export function Select({
   }, [active, open]);
 
   const choose = (v: string) => {
+    if (disabled) return;
     onChange(v);
     setOpen(false);
     btnRef.current?.focus();
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
+    if (disabled) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       if (!open) return setOpen(true);
@@ -113,11 +119,12 @@ export function Select({
         id={id}
         type="button"
         role="combobox"
+        disabled={disabled}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={listboxId}
         aria-label={ariaLabel}
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => { if (!disabled) setOpen((o) => !o); }}
         onKeyDown={onKeyDown}
         className="input-electric flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-sm"
       >
@@ -126,7 +133,7 @@ export function Select({
         </span>
         <ChevronsUpDown className="size-4 shrink-0 text-pc-fg-muted" />
       </button>
-      {open && (
+      {open && !disabled && (
         <ul
           ref={listRef}
           id={listboxId}

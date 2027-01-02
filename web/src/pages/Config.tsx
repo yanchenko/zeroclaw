@@ -18,7 +18,7 @@ import PluginTlsCredentials from "../components/sections/PluginTlsCredentials";
 // SectionPicker + FieldForm components. Per-section composition is limited to
 // routing and filtering around those shared surfaces, not duplicate schema data.
 
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, Check, ChevronRight, MessageSquare, Pencil, Plus, Sparkles, Trash2, X } from "lucide-react";
 import { suggestConfigAlias } from "../lib/configAlias";
@@ -363,9 +363,6 @@ export default function Config() {
             extraTabs={
               channelExtraTabs.length > 0 ? channelExtraTabs : undefined
             }
-            behaviorSupplement={activeSection.key === "channels" && typeParam === "telegram_account"
-              ? <TelegramAccountOnboarding channelAlias={aliasParam} view="access" onBound={fetchDrift} />
-              : undefined}
           />
         </div>
       );
@@ -1011,7 +1008,8 @@ function isDirectChannelSetting(path: string): boolean {
 /** The enrollment flow manages Telegram account state and identity. */
 function configFormEntries(entries: ListResponseEntry[], prefix: string): ListResponseEntry[] {
   if (!prefix.startsWith("channels.telegram_account.")) return entries;
-  return entries.filter((entry) => entry.tab !== "Connection");
+  // The paired provider editor owns this one field and its exact grant proof.
+  return entries.filter((entry) => entry.tab !== "Connection" && entry.path !== `${prefix}.voice_provider`);
 }
 
 /**
@@ -1060,6 +1058,7 @@ function wireTabSpecs(
           onSaved={ctx.onSaved}
           drift={ctx.drifted}
           includePath={(p) => paths.has(p)}
+          scopeActionsToIncludedPaths={prefix.startsWith("channels.telegram_account.")}
         />
       ),
     };
@@ -1079,7 +1078,6 @@ function WireTabForm({
   onSaved,
   drift,
   extraTabs,
-  behaviorSupplement,
 }: {
   prefix: string;
   title: string;
@@ -1087,7 +1085,6 @@ function WireTabForm({
   onSaved: () => void;
   drift: DriftEntry[];
   extraTabs?: SectionTabSpec[];
-  behaviorSupplement?: ReactNode;
 }) {
   const [entries, setEntries] = useState<ListResponseEntry[] | null>(null);
 
@@ -1105,6 +1102,16 @@ function WireTabForm({
 
   const ctx = { reloadKey, title, onSaved, drifted: drift };
   const tabs = wireTabSpecs(configFormEntries(entries, prefix), prefix, ctx);
+  const telegramAlias = prefix.startsWith("channels.telegram_account.") ? prefix.slice("channels.telegram_account.".length) : null;
+  const voicePath = `${prefix}.voice_provider`;
+  const voiceEntry = entries.find(e => e.path === voicePath);
+  const configuredVoiceProvider = voiceEntry?.populated && typeof voiceEntry.value === "string" ? voiceEntry.value : null;
+  const behaviorSupplement = telegramAlias ? <TelegramAccountOnboarding
+    channelAlias={telegramAlias} view="access" onBound={onSaved}
+    configuredVoiceProvider={configuredVoiceProvider}
+    onVoiceProviderSaved={(provider) => setEntries(current => current?.map(e => e.path === voicePath
+      ? { ...e, populated: provider !== null, value: provider } : e) ?? null)}
+  /> : null;
 
   if (tabs || extraTabs) {
     const all = [...(tabs ?? []), ...(extraTabs ?? [])].map(tab =>

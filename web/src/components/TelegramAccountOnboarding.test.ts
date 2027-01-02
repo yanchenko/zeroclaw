@@ -223,7 +223,7 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   assert.ok(button('Enable chat'),'Chat remains independent');
   await click('Enable voice calls');
   assert.deepEqual(calls,[{path:root+'/voice-consent',body:{allow_voice:true,provider:'gpt_live_subscription.personal',voice_confirmation:'voice-fixture',confirm_provider:false}}]);
-  assert.ok(rendered().includes('Voice consent saved. A restart is required before calls are available.'));
+  assert.ok(rendered().includes('Voice is on. A restart is required before calls are available.'));
   assert.equal(button('Enable voice calls'),undefined);
   assert.ok(button('Disable voice calls'));
   await click('Disable voice calls');
@@ -790,7 +790,7 @@ test('verifying the owner never grants messaging or turns on a disabled channel'
     await act(async()=>{intervalCallback?.();await flush();});
     assert.equal(toggle('Text chat').props.disabled,false);
     await act(async()=>{toggle('Text chat').props.onClick();await flush();});
-    assert.deepEqual(writes.at(-1),{path:root+'/consent',body:{allow_chat:true,proactive_text_allowed:false}});
+    assert.deepEqual(writes[writes.length-1],{path:root+'/consent',body:{allow_chat:true,proactive_text_allowed:false}});
     assert.equal(toggle('Text chat').props['aria-checked'],true);
     assert.equal(toggle('Voice calls').props['aria-checked'],false);
   } finally {await act(async()=>tree.unmount());}
@@ -825,11 +825,13 @@ test('Voice Provider uses one explicit preview and Save, retains desired On and 
   try {
     const toggle=(label:string)=>tree.root.findAllByType('button').find(n=>n.props.role==='switch' && n.props['aria-label']===label)!;
     const selector=()=>tree.root.findAllByType('button').find(n=>n.props.role==='combobox' && n.props['aria-label']==='Voice Provider')!;
-    const select=async(label:string)=>act(async()=>{
-      selector().props.onClick();await flush();
-      tree.root.findAllByType('button').find(n=>n.props.role==='option' && n.findAllByType('span').some(span=>span.children.includes(label)))!.props.onClick();
-      await flush();
-    });
+    const select=async(label:string)=>{
+      await act(async()=>{selector().props.onClick();await flush();});
+      await act(async()=>{
+        tree.root.findAllByType('button').find(n=>n.props.role==='option' && n.findAllByType('span').some(span=>span.children.includes(label)))!.props.onClick();
+        await flush();
+      });
+    };
     const save=async()=>act(async()=>{tree.root.findAllByType('button').find(n=>n.children.includes('Save voice provider'))!.props.onClick();await flush();});
     assert.equal(calls.length,0);
     assert.equal(toggle('Text chat').props['aria-checked'],true);
@@ -838,7 +840,7 @@ test('Voice Provider uses one explicit preview and Save, retains desired On and 
     assert.deepEqual(calls,[{path:root+'/voice-provider/preview',body:{alias:'personal',provider:'grok_live_subscription.new'}}]);
     assert.equal(toggle('Voice calls').props['aria-checked'],true);
     await save();
-    assert.deepEqual(calls.at(-1),{path:root+'/voice-provider/save',body:{alias:'personal',provider:'grok_live_subscription.new',confirmation:'preview-fixture'}});
+    assert.deepEqual(calls[calls.length-1],{path:root+'/voice-provider/save',body:{alias:'personal',provider:'grok_live_subscription.new',confirmation:'preview-fixture'}});
     assert.equal(toggle('Text chat').props['aria-checked'],true);
     assert.equal(toggle('Voice calls').props['aria-checked'],true);
     assert.match(JSON.stringify(tree.toJSON()),/restart is required/);
@@ -849,7 +851,7 @@ test('Voice Provider uses one explicit preview and Save, retains desired On and 
     assert.match(JSON.stringify(tree.toJSON()),/Choose a voice provider/);
     assert.equal(toggle('Voice calls').props.disabled,false,'requested but unavailable Voice can be explicitly turned off');
     await act(async()=>{toggle('Voice calls').props.onClick();await flush();});
-    assert.deepEqual(calls.at(-1),{path:root+'/voice-consent',body:{allow_voice:false}});
+    assert.deepEqual(calls[calls.length-1],{path:root+'/voice-consent',body:{allow_voice:false}});
     assert.equal(toggle('Voice calls').props['aria-checked'],false);
     assert.equal(toggle('Text chat').props['aria-checked'],true);
   } finally {await act(async()=>tree.unmount());}

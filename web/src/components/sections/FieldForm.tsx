@@ -98,23 +98,29 @@ function entryValue(entry: ListResponseEntry): unknown {
  * dense. The component is dumb — it takes the current `value` and
  * fires `onChange(next)` on click; the parent owns the draft state.
  */
-function BoolSwitch({
+export function BoolSwitch({
   id,
   value,
   onChange,
+  label,
+  disabled,
 }: {
   id?: string;
   value: boolean;
   onChange: (next: boolean) => void;
+  label?: string;
+  disabled?: boolean;
 }) {
   return (
     <button
       type="button"
       id={id}
       role="switch"
+      aria-label={label}
       aria-checked={value}
-      onClick={() => onChange(!value)}
-      className="inline-flex items-center gap-2 rounded-full p-1 select-none"
+      disabled={disabled}
+      onClick={() => { if (!disabled) onChange(!value); }}
+      className="inline-flex items-center gap-2 rounded-full p-1 select-none disabled:opacity-50"
       style={{
         background: value
           ? "var(--color-status-success-alpha-08)"
