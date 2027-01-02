@@ -53,13 +53,15 @@ retry or automatic fallback is added. ZeroClaw does not retain the
 photo's inline bytes in conversation history or memory recall/consolidation. TDLib manages its
 own local cache independently.
 
-Bounded ordinary UTF-8 plain-text/Markdown documents (up to 2 MiB)
-use the same admitted private receipt. PDF, archives, arbitrary files,
-remote names and filesystem paths are not admitted. A document is downloaded
+Bounded ordinary UTF-8 plain-text/Markdown, CSV and JSON documents and
+PDF files with a recognized PDF signature (up to 2 MiB) use the same admitted
+private receipt. Archives, arbitrary files, remote names and filesystem paths
+are not admitted. A document is downloaded
 only after the actual selected model's native tool protocol and the current
 scoped, native persistent file reader are available without prompting. Its
-generated content-addressed relative `uploads/<hash>.txt` reference is
+generated content-addressed relative `uploads/<hash>.<ext>` reference is
 injected into the current-turn preamble only after workspace path and write-policy authorization.
+PDF data is available to the existing file reader via base64; this is not PDF text extraction.
 The document intentionally remains a persistent workspace upload after
 admission; receipt revocation or permanent message deletion cancels the
 current turn, not an already authorized shared upload. A normal subsequent

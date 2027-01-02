@@ -10590,13 +10590,11 @@ fn persist_channel_document(
 ) -> Option<String> {
     use zeroclaw_tools::embedded_resource::{content_hash_name, persist_content_addressed};
     let workspace = ctx.workspace_dir.canonicalize().ok()?;
-    if ctx.security.workspace_dir.canonicalize().ok()? != workspace
-        || attachment.mime_type.as_deref() != Some("text/plain")
-        || attachment.file_name != "attachment.txt"
-    {
+    if ctx.security.workspace_dir.canonicalize().ok()? != workspace {
         return None;
     }
-    let name = content_hash_name(&attachment.data, "txt");
+    let extension = crate::telegram_account::document_storage_extension(&attachment)?;
+    let name = content_hash_name(&attachment.data, extension);
     let relative = format!("uploads/{name}");
     let target = workspace.join(&relative);
     if !authorized()
@@ -10618,11 +10616,11 @@ fn persist_channel_document(
     if cancel.is_cancelled() || lifetime.is_cancelled() {
         return None;
     }
-    let path = persist_content_addressed(&workspace, &attachment.data, "txt").ok()?;
+    let path = persist_content_addressed(&workspace, &attachment.data, extension).ok()?;
     if path != target || cancel.is_cancelled() || lifetime.is_cancelled() {
         return None;
     }
-    Some(format!("[Document: attachment.txt] {relative}"))
+    Some(format!("[Document: {}] {relative}", attachment.file_name))
 }
 
 #[cfg(not(feature = "channel-telegram-account"))]

@@ -198,11 +198,14 @@ when a trusted caller explicitly enables it. It does not enable a new Bot
 API feature or an ordinary-account daemon/configuration factory. Photo bytes
 are acquired only for the bound current owner receipt and an eligible vision
 pipeline, not for an album, sticker, or arbitrary file path.
-A separate trusted programmatic opt-in admits bounded UTF-8 text/Markdown
-documents only when the selected model supports native tool calls and the
+A separate trusted programmatic opt-in admits bounded UTF-8 text/Markdown,
+CSV and JSON documents, as well as PDF files with a recognized PDF signature,
+only when the selected model supports native tool calls and the
 current scoped agent can use its native persistent workspace reader without
 approval. Uploads use generated relative content-addressed paths and remain
 in the workspace by design, subject to the normal agent file-reading policy.
+PDF bytes can be retrieved by the existing file reader in base64 mode; this
+does not provide PDF text extraction.
 Two further trusted programmatic opt-ins admit uncaptioned Ogg/Opus voice
 notes and recognized MP3 audio files, bounded by the same receipt-owned
 download (2 MiB and claimed duration of at most 300 seconds). Only the
