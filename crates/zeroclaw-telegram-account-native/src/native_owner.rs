@@ -7,7 +7,7 @@ use super::{
         ChatMeta, UserMeta, VoicePrivacyMeta,
         updates::{IdentityEvent, authorization_kind, classify, trusted_peer_restriction},
     },
-    selective::{GroupHeader, PhotoAlbumCollector, ProjectedInbound, capture_projected_message},
+    selective::{GroupHeader, MediaAlbumCollector, ProjectedInbound, capture_projected_message},
     send_meta::{DeleteMeta, MessageMeta, TerminalMeta},
     submission::{PreparedSend, StickerLookup, StickerSearchMeta, StickerSetMeta},
     voice_call::{CallEvent, VoiceEngineFactory, VoiceTransport},
@@ -41,10 +41,10 @@ use tokio::{
 };
 use zeroclaw_channels::telegram_account::{
     AccountDraftAction, AccountEnrollment, AccountGroupKind, ChatId, ClaimedDeferredMedia,
-    DeferredMediaDescriptor, DeferredMediaOffer, IdentityTicket, NativeIdentityEpoch,
-    NativeReactionOffer, NativeTrustedGroupTicket, NativeTrustedPeerTicket, OutboundMediaKind,
-    OutboundText, PhotoAlbumMember, SelectiveMediaReceipt, SelectiveTextReceipt, SubmissionOutcome,
-    TelegramAccountChannel, TextUpdate, VerifiedIdentity,
+    DeferredMediaDescriptor, DeferredMediaOffer, IdentityTicket, MediaAlbumMember,
+    NativeIdentityEpoch, NativeReactionOffer, NativeTrustedGroupTicket, NativeTrustedPeerTicket,
+    OutboundMediaKind, OutboundText, SelectiveMediaReceipt, SelectiveTextReceipt,
+    SubmissionOutcome, TelegramAccountChannel, TextUpdate, VerifiedIdentity,
 };
 
 #[cfg(feature = "native-calls")]
@@ -727,7 +727,7 @@ enum Decision {
     LiveNotice(mpsc::OwnedPermit<LiveOutcome>, LiveInputNotice),
     Voice(CallEvent),
     Media(SelectiveMediaReceipt, DeferredMediaDescriptor, String),
-    AlbumPhoto(PhotoAlbumMember),
+    AlbumMember(MediaAlbumMember),
     DeletedMessages(u64, Vec<u64>),
     MediaDownloaded(Option<usize>),
     MediaData(Option<(Box<RawValue>, usize)>),
@@ -873,7 +873,7 @@ pub(super) struct NativeOwner {
     media_offers: mpsc::Receiver<DeferredMediaOffer>,
     media: Option<NativeMedia>,
     media_completion: Option<OwnerTask<Result<()>>>,
-    photo_albums: PhotoAlbumCollector,
+    media_albums: MediaAlbumCollector,
 }
 impl NativeOwner {
     pub(super) fn from_authenticated(
@@ -949,7 +949,7 @@ impl NativeOwner {
             media_offers,
             media: None,
             media_completion: None,
-            photo_albums: PhotoAlbumCollector::default(),
+            media_albums: MediaAlbumCollector::default(),
         };
         if let Err(error) = owner.begin_verification() {
             owner.shutdown();
@@ -1261,7 +1261,7 @@ impl NativeOwner {
     }
 
     fn lose_authority(&mut self) -> Result<()> {
-        self.photo_albums.clear();
+        self.media_albums.clear();
         self.verified = None;
         self.voice_permission = None;
         self.voice_restriction = None;
@@ -1751,17 +1751,17 @@ impl NativeOwner {
         Ok(Some(PollOutcome::Progress))
     }
 
-    fn flush_photo_albums(&mut self) {
+    fn flush_media_albums(&mut self) {
         // A pending ordinary album cannot be reinterpreted as a live-call
         // attachment. If the owner moved to a live call, retire it.
         if self.voice.as_ref().is_some_and(VoiceTransport::has_active) {
-            self.photo_albums.clear();
+            self.media_albums.clear();
             return;
         }
-        for members in self.photo_albums.take_ready(Instant::now()) {
+        for members in self.media_albums.take_ready(Instant::now()) {
             let _ = self
                 .runtime
-                .block_on(self.channel.submit_selective_photo_album(members));
+                .block_on(self.channel.submit_selective_album(members));
         }
     }
 
@@ -2163,8 +2163,8 @@ impl NativeOwner {
                                     Ok(ProjectedInbound::Media(receipt, descriptor, caption)) => {
                                         Decision::Media(receipt, descriptor, caption)
                                     }
-                                    Ok(ProjectedInbound::AlbumPhoto(member)) => {
-                                        Decision::AlbumPhoto(member)
+                                    Ok(ProjectedInbound::AlbumMember(member)) => {
+                                        Decision::AlbumMember(member)
                                     }
                                     Err(_) => Decision::TextDenied,
                                 },
@@ -2307,7 +2307,7 @@ impl NativeOwner {
         // structural parse failure from the wrapper is never a policy denial.
         let decision = match after_receive(event, || self.on_idle())? {
             AfterReceive::Outcome(outcome) => {
-                self.flush_photo_albums();
+                self.flush_media_albums();
                 return Ok(outcome);
             }
             AfterReceive::Event(decision) => decision,
@@ -2477,16 +2477,16 @@ impl NativeOwner {
                         .submit_selective_media(receipt, descriptor, caption),
                 );
             }
-            Decision::AlbumPhoto(member) => {
+            Decision::AlbumMember(member) => {
                 // Receive may cross an album's settle deadline. Hand off due
                 // groups under the current authority before admitting new bytes
                 // into the bounded collector.
-                self.flush_photo_albums();
-                let _ = self.photo_albums.push(member, Instant::now());
+                self.flush_media_albums();
+                let _ = self.media_albums.push(member, Instant::now());
             }
             Decision::DeletedMessages(chat_id, ids) => {
                 if chat_id == self.enrolled.owner_chat_id {
-                    self.photo_albums.retire_deleted(&ids);
+                    self.media_albums.retire_deleted(&ids);
                 }
                 if let Some(epoch) = self.verified {
                     self.runtime.block_on(
@@ -2534,7 +2534,7 @@ impl NativeOwner {
         }
         self.progress_active_voice()?;
         self.progress_verification()?;
-        self.flush_photo_albums();
+        self.flush_media_albums();
         if !self.voice.as_ref().is_some_and(VoiceTransport::occupied)
             && let Some(ReactionStage::Finished(delivered)) =
                 self.reaction.as_ref().map(|r| &r.stage)

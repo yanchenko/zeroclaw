@@ -1421,7 +1421,7 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         anyhow::bail!("deferred media unsupported")
     }
 
-    /// Materialize all files from one exact bound photo receipt. A channel
+    /// Materialize all files from one exact bound media receipt. A channel
     /// without grouped media uses its existing single-file operation.
     async fn materialize_inbound_media_batch(
         &self,
