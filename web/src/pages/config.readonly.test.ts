@@ -114,6 +114,8 @@ function respond(path: string, method: string): Response {
       }
       return json(200, { entries: [] });
     }
+    case "/api/telegram-account/onboarding/status":
+      return json(403, { error: REFUSAL });
     case "/api/config/drift":
       return json(200, { drifted: [] });
     default:

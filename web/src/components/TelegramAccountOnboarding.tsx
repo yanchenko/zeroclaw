@@ -190,7 +190,7 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
       window.removeEventListener('storage', storageChanged);
     };
   }, [refresh, invalidate]);
-  const pollStatus = !statusDenied && readFailures < 3;
+  const pollStatus = !statusDenied && (status !== null || readFailures > 0) && readFailures < 3;
   useEffect(() => {
     if (!pollStatus) return;
     const timer = window.setInterval(() => { void refresh(); }, 1500);
