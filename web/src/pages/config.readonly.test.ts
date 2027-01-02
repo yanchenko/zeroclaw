@@ -13,6 +13,7 @@ const fakeWindow = Object.assign(new EventTarget(), {
   location,
   setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms),
   clearTimeout: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
+  setInterval, clearInterval,
 });
 // The page's editors pull in CodeMirror, which reads the root element's style
 // when it is imported.
@@ -21,7 +22,9 @@ const fakeDocument = Object.assign(new EventTarget(), {
   activeElement: null,
   documentElement: { style: {} },
 });
-Object.assign(globalThis, { window: fakeWindow, document: fakeDocument, location, React });
+const stored = new Map<string,string>();
+const storage = {getItem:(key:string)=>stored.get(key)??null,setItem:(key:string,value:string)=>stored.set(key,value),removeItem:(key:string)=>stored.delete(key)};
+Object.assign(globalThis, { window: fakeWindow, document: fakeDocument, location, React, localStorage:storage, sessionStorage:storage });
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
 
@@ -60,12 +63,28 @@ let sent: Sent[] = [];
 let nativeLibrary = "/trusted/libtdjson.dylib";
 let accountEnrolled = true;
 let installedDefault: string | undefined;
+let pairedOperator = false;
+let configuredVoice = 'gpt_live_subscription.personal';
+let providerPending = false;
 
-function respond(path: string, method: string): Response {
+function respond(path: string, method: string, rawBody: string | null): Response {
   const json = (status: number, body: unknown) =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
   // The gateway's config route gate: a read-only session may not POST.
-  if (method !== "GET") return json(403, { error: REFUSAL });
+  if (method !== "GET") {
+    if (pairedOperator && path === "/api/telegram-account/onboarding/voice-provider/preview") {
+      const body=JSON.parse(rawBody!);
+      assert.equal(body.alias,"personal");
+      return json(200,{provider:body.provider,confirmation:"paired-fixture",retain_voice:true,available:true});
+    }
+    if (pairedOperator && path === "/api/telegram-account/onboarding/voice-provider/save") {
+      const body=JSON.parse(rawBody!);
+      assert.deepEqual(body,{alias:"personal",provider:"grok_live_subscription.personal",confirmation:"paired-fixture"});
+      configuredVoice=body.provider;providerPending=true;
+      return new Response(null,{status:204});
+    }
+    return json(403, { error: REFUSAL });
+  }
   const url = new URL(path, "https://zc.example");
   switch (url.pathname) {
     case "/api/config/sections":
@@ -102,7 +121,7 @@ function respond(path: string, method: string): Response {
         return json(200, {
           entries: [
             {path: `${prefix}.enabled`,category:"channels",kind:"boolean",type_hint:"bool",value:"false",populated:true,is_secret:false,tab:"Behavior"},
-            {path: `${prefix}.voice_provider`,category:"channels",kind:"alias-ref",type_hint:"SpeechToSpeechProviderRef",alias_source:"speech_to_speech_providers",value:"gpt_live_subscription.personal",populated:true,is_secret:false,tab:"Behavior"},
+            {path: `${prefix}.voice_provider`,category:"channels",kind:"alias-ref",type_hint:"SpeechToSpeechProviderRef",alias_source:"speech_to_speech_providers",value:configuredVoice,populated:true,is_secret:false,tab:"Behavior"},
             ...Object.entries({
               account_generation: accountEnrolled ? "1820981033123" : "0",
               api_id: accountEnrolled ? "98765" : "0", self_id: accountEnrolled ? "11" : "0",
@@ -122,7 +141,16 @@ function respond(path: string, method: string): Response {
       }
       return json(200, { entries: [] });
     }
+    case "/api/config/resolve-alias-source":
+      return json(200,{values:["gpt_live_subscription.personal","grok_live_subscription.personal"]});
     case "/api/telegram-account/onboarding/status":
+      if (pairedOperator) return json(200,{
+        phase:"connected",alias:"personal",setup_id:null,prompt:null,prompt_id:null,qr_matrix:null,
+        candidate:{alias:"personal",agent:"agent",self_id:11,owner_id:42,owner_chat_id:42},
+        verified_identity:null,chat_allowed:true,proactive_text_allowed:false,channel_enabled:true,
+        voice_provider:configuredVoice,voice_requested:true,voice_allowed:!providerPending,
+        voice_available:!providerPending,voice_restart_required:providerPending,voice_eligible:true,
+      });
       return json(403, { error: REFUSAL });
     case "/api/config/drift":
       return json(200, { drifted: [] });
@@ -135,7 +163,7 @@ globalThis.fetch = async (input, init) => {
   const path = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
   const method = (init?.method ?? "GET").toUpperCase();
   sent.push({ method, path, body: typeof init?.body === "string" ? init.body : null });
-  return respond(path, method);
+  return respond(path, method, typeof init?.body === 'string' ? init.body : null);
 };
 
 const auth = await import("../lib/auth.ts");
@@ -230,6 +258,10 @@ beforeEach(() => {
   nativeLibrary = "/trusted/libtdjson.dylib";
   accountEnrolled = true;
   installedDefault = undefined;
+  pairedOperator = false;
+  configuredVoice = "gpt_live_subscription.personal";
+  providerPending = false;
+  stored.clear();
   here = "";
   auth.setOidcSession({
     kind: "oidc",
@@ -279,6 +311,33 @@ test("Telegram Account keeps Behavior, Bind identity and read-only native diagno
   assert.equal(root.findAllByProps({ id: "channels.telegram_account.personal.native_library" }).length, 0);
   assert.equal(root.findAllByProps({ id: "channels.telegram_account.personal.voice_provider" }).length, 0, "provider change cannot use generic Config save/form");
   assert.deepEqual(writes(), []);
+});
+
+test("paired Telegram Behavior mounts exactly one provider selector and commits through the paired Save only", async () => {
+  pairedOperator=true;
+  auth.setOidcSession(null);
+  auth.setToken("paired-fixture");
+  const root=await mountAt("/config/channels/telegram_account/personal");
+  const selector=root.findAllByProps({role:"combobox","aria-label":"Voice Provider"});
+  assert.equal(selector.length,1);
+  assert.equal(root.findAllByProps({id:"channels.telegram_account.personal.voice_provider"}).length,0);
+  assert.equal(root.findByProps({role:"switch","aria-label":"Text chat"}).props["aria-checked"],true);
+  assert.deepEqual(writes(),[]);
+  await click(selector[0]!);
+  const option=root.findAllByProps({role:"option"}).find(n=>textOf(n)==="grok_live_subscription.personal");
+  await click(option!);
+  assert.deepEqual(writes().map(({path,body})=>({path,body:JSON.parse(body!)})),[
+    {path:"/api/telegram-account/onboarding/voice-provider/preview",body:{alias:"personal",provider:"grok_live_subscription.personal"}},
+  ]);
+  const save=root.findAllByType("button").find(n=>textOf(n)==="Save voice provider");
+  await click(save!);
+  assert.deepEqual(writes().map(({path,body})=>({path,body:JSON.parse(body!)})),[
+    {path:"/api/telegram-account/onboarding/voice-provider/preview",body:{alias:"personal",provider:"grok_live_subscription.personal"}},
+    {path:"/api/telegram-account/onboarding/voice-provider/save",body:{alias:"personal",provider:"grok_live_subscription.personal",confirmation:"paired-fixture"}},
+  ]);
+  assert.equal(root.findByProps({role:"switch","aria-label":"Voice calls"}).props["aria-checked"],true);
+  assert.equal(root.findByProps({role:"switch","aria-label":"Text chat"}).props["aria-checked"],true);
+  assert.match(textOf(root),/restart is required/);
 });
 
 test("Native tab mounts the independent diagnostic, not account login", async () => {

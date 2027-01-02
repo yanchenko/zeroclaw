@@ -223,7 +223,7 @@ test('paired Voice consent distinguishes a saved grant from an active provider a
   assert.ok(button('Enable chat'),'Chat remains independent');
   await click('Enable voice calls');
   assert.deepEqual(calls,[{path:root+'/voice-consent',body:{allow_voice:true,provider:'gpt_live_subscription.personal',voice_confirmation:'voice-fixture',confirm_provider:false}}]);
-  assert.ok(rendered().includes('Voice is on. A restart is required before calls are available.'));
+  assert.ok(rendered().includes('A restart is required before calls are available.'));
   assert.equal(button('Enable voice calls'),undefined);
   assert.ok(button('Disable voice calls'));
   await click('Disable voice calls');

@@ -100,6 +100,10 @@ function statusVoiceProvider(status: Status): string | null {
   return status.voice_provider !== undefined ? status.voice_provider : status.candidate?.voice_provider ?? null;
 }
 
+function switchLabel(value: boolean): string {
+  return t(value ? 'telegram_account.switch_on' : 'telegram_account.switch_off');
+}
+
 function voiceHelp(provider: string): string {
   return t(provider.startsWith('gpt_live_subscription.') ? 'telegram_account.voice.request_help' :
     provider.startsWith('grok_live_subscription.') ? 'telegram_account.voice.grok_help' : 'telegram_account.voice.api_help');
@@ -442,8 +446,14 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
     const provider = value || null;
     if (provider !== null && !providerOptions?.includes(provider)) return;
     clearProviderPreview();
-    setProviderDraft(provider === currentProvider ? undefined : provider);
-    if (provider === currentProvider) return;
+    // A failed Save can publish the configured reference without installing a
+    // new positive grant. A deliberate re-selection/retry may obtain fresh
+    // proof for that same reference; a valid existing grant is a no-op.
+    const needsFreshGrant = provider !== null && status?.alias === channelAlias && status.voice_requested === true &&
+      status.voice_eligible === true && status.voice_allowed !== true && status.voice_restart_required !== true;
+    const changed = provider !== currentProvider || needsFreshGrant;
+    setProviderDraft(changed ? provider : undefined);
+    if (!changed) return;
     const base = currentProvider;
     void action(async () => {
       const result = await post<ProviderPreview>('/voice-provider/preview', {alias: channelAlias, provider});
@@ -727,13 +737,14 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
           <div className="space-y-2 border-t border-pc-border pt-3">
             <div className="flex items-center justify-between gap-3">
               <p className="font-medium">{t('telegram_account.chat.title')}</p>
-              <BoolSwitch label={t('telegram_account.chat.title')} value={active && status.chat_allowed} disabled={busy || !active}
+              <BoolSwitch label={t('telegram_account.chat.title')} value={active && status.chat_allowed} stateLabel={switchLabel(active && status.chat_allowed)} disabled={busy || !active}
                 onChange={allow => { if (statusSnapshot.current === status && active) void action(() => post('/consent', {allow_chat: allow, proactive_text_allowed: false})); }}/>
             </div>
             <p className="text-xs text-pc-fg-muted">{t('telegram_account.remember_chat')}</p>
             <div className="flex items-center justify-between gap-3">
               <p>{t('telegram_account.proactive_text_aria')}</p>
               <BoolSwitch label={t('telegram_account.proactive_text_aria')} value={active && status.chat_allowed && status.proactive_text_allowed === true}
+                stateLabel={switchLabel(active && status.chat_allowed && status.proactive_text_allowed === true)}
                 disabled={busy || !active || !status.chat_allowed}
                 onChange={value => { if (statusSnapshot.current === status && active && status.chat_allowed) void action(() => post('/consent', {allow_chat: true, proactive_text_allowed: value})); }}/>
             </div>
@@ -766,14 +777,16 @@ export function TelegramAccountOnboarding({ channelAlias, onBound, view = 'bind'
           <div className="space-y-2 border-t border-pc-border pt-3 text-sm">
             <div className="flex items-center justify-between gap-3">
               <p className="font-medium">{t('telegram_account.voice.title')}</p>
-              <BoolSwitch label={t('telegram_account.voice.title')} value={voiceRequested} disabled={busy || (!canAllowVoice && !canRevokeVoice)} onChange={changeVoiceConsent}/>
+              <BoolSwitch label={t('telegram_account.voice.title')} value={voiceRequested} stateLabel={switchLabel(voiceRequested)} disabled={busy || (!canAllowVoice && !canRevokeVoice)} onChange={changeVoiceConsent}/>
             </div>
             {provider && (!providerEditor || providerDraft !== undefined) && <p className="text-xs text-pc-fg-muted">{t('telegram_account.voice.profile')}: {provider}</p>}
-            <p aria-live="polite">{t(voiceAllowed ? 'telegram_account.voice.allowed' :
+            {active && !canAllowVoice && <p aria-live="polite">{t(!voiceStatusKnown ? 'telegram_account.voice_later' :
+              voiceAllowed ? 'telegram_account.voice.allowed' :
               voicePending ? 'telegram_account.voice.restart_required' :
-              !provider ? 'telegram_account.voice.choose_provider' :
-              canAllowVoice ? 'telegram_account.voice.not_allowed' : 'telegram_account.voice.unavailable')}</p>
+              !provider ? 'telegram_account.voice.choose_provider' : 'telegram_account.voice.unavailable')}</p>}
             {provider && canAllowVoice && <p className="text-xs text-pc-fg-muted">{voiceHelp(provider)}</p>}
+            {providerEditor && provider && voiceRequested && !voiceAllowed && !voicePending && status.voice_eligible === true && providerDraft === undefined &&
+              <p className="text-xs text-pc-fg-muted">{t('telegram_account.voice.reapply_help')}</p>}
             {status.chat_allowed && voiceAllowed && <div className="space-y-2 border-t border-pc-border pt-3">
               <p className="font-medium">{t('telegram_account.call_summary.title')}</p>
               {summary ? <>

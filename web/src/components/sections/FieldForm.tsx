@@ -104,12 +104,14 @@ export function BoolSwitch({
   onChange,
   label,
   disabled,
+  stateLabel,
 }: {
   id?: string;
   value: boolean;
   onChange: (next: boolean) => void;
   label?: string;
   disabled?: boolean;
+  stateLabel?: string;
 }) {
   return (
     <button
@@ -150,7 +152,7 @@ export function BoolSwitch({
           color: value ? "var(--color-status-success)" : "var(--pc-text-muted)",
         }}
       >
-        {value ? "true" : "false"}
+        {stateLabel ?? (value ? "true" : "false")}
       </span>
     </button>
   );

@@ -1105,7 +1105,7 @@ function WireTabForm({
   const telegramAlias = prefix.startsWith("channels.telegram_account.") ? prefix.slice("channels.telegram_account.".length) : null;
   const voicePath = `${prefix}.voice_provider`;
   const voiceEntry = entries.find(e => e.path === voicePath);
-  const configuredVoiceProvider = voiceEntry?.populated && typeof voiceEntry.value === "string" ? voiceEntry.value : null;
+  const configuredVoiceProvider = !voiceEntry ? undefined : voiceEntry.populated && typeof voiceEntry.value === "string" ? voiceEntry.value : null;
   const behaviorSupplement = telegramAlias ? <TelegramAccountOnboarding
     channelAlias={telegramAlias} view="access" onBound={onSaved}
     configuredVoiceProvider={configuredVoiceProvider}
