@@ -1293,7 +1293,8 @@ impl ModelProvider for OpenRouterModelProvider {
                 return;
             }
 
-            let mut event_stream = openrouter_sse_bytes_to_events(response, count_tokens, idle_timeout);
+            let mut event_stream =
+                openrouter_sse_bytes_to_events(response, count_tokens, idle_timeout);
             while let Some(event) = event_stream.next().await {
                 if tx.send(event).await.is_err() {
                     break;
@@ -1842,7 +1843,8 @@ data: [DONE]
             .send()
             .await
             .expect("silent streaming request should receive headers");
-        let mut stream = sse_bytes_to_events(response, false, provider.stream_idle_bound());
+        let mut stream =
+            openrouter_sse_bytes_to_events(response, false, provider.stream_idle_bound());
         let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
             .await
             .expect("first event must arrive before the stall")

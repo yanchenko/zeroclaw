@@ -3188,6 +3188,7 @@ fn sse_bytes_to_chunks(
 /// Convert SSE byte stream to structured streaming events. `idle_timeout` is
 /// the streaming client's read-idle bound; it names the bound that fired in
 /// body-read timeout errors.
+#[cfg(test)]
 pub(crate) fn sse_bytes_to_events(
     response: reqwest::Response,
     count_tokens: bool,
