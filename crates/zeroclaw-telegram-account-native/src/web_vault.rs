@@ -1130,6 +1130,7 @@ mod tests {
         assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
         assert!(vault.remembered(&vault.read().unwrap()));
         vault.remember_voice(&mut record, grant()).unwrap();
+        let stale_voice = vault.read().unwrap();
         vault.revoke_voice_record(&record.scope).unwrap();
         let retained = vault.read().unwrap();
         assert!(retained.voice_requested);
@@ -1137,9 +1138,6 @@ mod tests {
         assert!(vault.remembered(&retained));
         vault.set_voice_requested(&record.scope, false).unwrap();
         assert!(!vault.read().unwrap().voice_requested);
-
-        let stale_voice = vault.read().unwrap();
-        vault.revoke_voice_record(&record.scope).unwrap();
         assert!(vault.remembered_voice(&stale_voice).is_none());
         assert!(vault.remembered_voice(&vault.read().unwrap()).is_none());
         assert!(vault.remembered(&vault.read().unwrap()));
