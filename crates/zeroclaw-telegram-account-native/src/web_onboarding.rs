@@ -4429,6 +4429,54 @@ mod tests {
         assert!(cleared.voice_requested && vault.remembered(&cleared));
         assert!(vault.remembered_voice(&cleared).is_none());
         assert_eq!(cleared.grant_nonce, chat_nonce);
+
+        // Explicit re-add after clear uses fresh exact consent, never the
+        // previous A marker, and preserves the already verified Chat grant.
+        let preview = controller
+            .preview_voice_provider_change(
+                &live,
+                "shared-operator",
+                "private",
+                Some(&first_provider),
+            )
+            .await
+            .unwrap();
+        assert!(preview.retain_voice && preview.available);
+        let guard = authority.begin_config_commit().await.unwrap();
+        let prepared = controller
+            .begin_voice_provider_change(
+                &live,
+                "shared-operator",
+                "private",
+                Some(&first_provider),
+                &preview.confirmation,
+            )
+            .await
+            .unwrap();
+        let mut working = guard.current_config();
+        working
+            .channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .voice_provider = Some(first_provider.clone());
+        working.mark_dirty("channels.telegram_account.private.voice_provider");
+        let revision = guard.next_revision().unwrap();
+        working.save_dirty().await.unwrap();
+        guard.publish(revision, working).unwrap();
+        controller
+            .finish_voice_provider_change(&live, prepared)
+            .await
+            .unwrap();
+        drop(guard);
+        let restored = vault.read().unwrap();
+        let third = vault.remembered_voice(&restored).unwrap();
+        assert_eq!(third.provider.as_ref(), Some(&first_provider));
+        assert_ne!(third.nonce, old_voice.nonce);
+        assert_ne!(third.nonce, new_voice.nonce);
+        assert_eq!(restored.grant_nonce, chat_nonce);
+        assert_eq!(restored.scope, scope);
+        assert!(vault.remembered(&restored) && restored.voice_requested);
         drop(managed);
     }
 
