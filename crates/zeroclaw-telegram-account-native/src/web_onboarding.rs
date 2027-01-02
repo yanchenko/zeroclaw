@@ -4581,6 +4581,87 @@ mod tests {
 
     #[cfg(feature = "gpt-subscription-rtc")]
     #[tokio::test]
+    async fn superseded_voice_monitor_observation_does_not_revoke_unchanged_grant() {
+        use zeroclaw_kernel::live_config_authority::LiveConfigAuthority;
+        let (_dir, config, scope, vault, provider) = paired_gpt_fixture();
+        store_gpt_account(&config, "account-a", false).await;
+        config.force_save().await.unwrap();
+        let authority = LiveConfigAuthority::new((*config).clone());
+        let live = authority.live_handle();
+        let controller = WebAccountController::default();
+        let managed = controller
+            .claim_synthetic_native(&config, live.clone(), CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        let channel = managed.host.test_channel();
+        verify_gpt_owner(channel.clone()).await;
+        controller.restore_consent(&live).await.unwrap();
+        let token = controller
+            .status(&live, "shared-operator")
+            .await
+            .voice_confirmation
+            .unwrap();
+        controller
+            .set_voice_for_provider(
+                &live,
+                "shared-operator",
+                true,
+                Some(&provider),
+                Some(&token),
+                false,
+            )
+            .await
+            .unwrap();
+        let record = vault.read().unwrap();
+        let original = vault.remembered_voice(&record).unwrap();
+        let (snapshot, old_revision) = live.snapshot_with_revision();
+        let (has_marker, observed) =
+            inspect_voice_grant(&snapshot, &scope, config_dir(&snapshot).unwrap()).await;
+        assert!(has_marker && observed.as_ref() == Some(&original));
+
+        // The monitor's asynchronous observation was obtained under an
+        // earlier revision; a real unrelated config publication wins first.
+        let guard = authority.begin_config_commit().await.unwrap();
+        let revision = guard.next_revision().unwrap();
+        let mut updated = guard.current_config();
+        updated
+            .channels
+            .telegram_account
+            .get_mut("private")
+            .unwrap()
+            .excluded_tools
+            .push("fixture".into());
+        // An unrelated field does not alter exact selected provider or peer.
+        updated.mark_dirty("channels.telegram_account.private.excluded_tools");
+        updated.save_dirty().await.unwrap();
+        guard.publish(revision, updated).unwrap();
+        drop(guard);
+        {
+            let mut state = controller.0.lock().await;
+            let active = state.active.as_mut().unwrap();
+            assert!(
+                !WebAccountController::apply_monitor_voice_observation(
+                    active,
+                    &live,
+                    old_revision,
+                    true,
+                    has_marker,
+                    observed.as_ref()
+                )
+                .await
+                .unwrap()
+            );
+        }
+        assert!(vault.remembered_voice(&vault.read().unwrap()).as_ref() == Some(&original));
+        assert!(controller.operator_current(&live).await);
+        assert!(vault.remembered_voice(&vault.read().unwrap()).as_ref() == Some(&original));
+        assert!(vault.remembered(&vault.read().unwrap()));
+        drop(managed);
+    }
+
+    #[cfg(feature = "gpt-subscription-rtc")]
+    #[tokio::test]
     async fn failed_factory_is_unavailable_and_disconnected_owner_can_clear_selection() {
         use zeroclaw_kernel::live_config_authority::LiveConfigAuthority;
         let (_dir, config, scope, vault, provider) = paired_gpt_fixture();
