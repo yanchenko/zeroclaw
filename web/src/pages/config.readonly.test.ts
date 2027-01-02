@@ -66,6 +66,8 @@ let installedDefault: string | undefined;
 let pairedOperator = false;
 let configuredVoice = 'gpt_live_subscription.personal';
 let providerPending = false;
+let telegramListCount = 0;
+let failTelegramList: number | null = null;
 const voiceSection = "providers.speech_to_speech";
 const voiceFamily = "gpt_live_subscription";
 const voicePrefix = `${voiceSection}.${voiceFamily}.main`;
@@ -144,6 +146,7 @@ function respond(path: string, method: string, rawBody: string | null): Response
     case "/api/config/list": {
       const prefix = url.searchParams.get("prefix");
       if (prefix === "channels.telegram_account.personal") {
+        if (++telegramListCount === failTelegramList) return json(503, { error: "Fixture fields unavailable" });
         return json(200, {
           entries: [
             {path: `${prefix}.enabled`,category:"channels",kind:"boolean",type_hint:"bool",value:"false",populated:true,is_secret:false,tab:"Behavior"},
@@ -286,6 +289,8 @@ beforeEach(() => {
   pairedOperator = false;
   configuredVoice = "gpt_live_subscription.personal";
   providerPending = false;
+  telegramListCount = 0;
+  failTelegramList = null;
   stored.clear();
   here = "";
   voiceCreation = undefined;
@@ -376,6 +381,26 @@ test("paired Telegram Behavior mounts exactly one provider selector and commits 
   assert.equal(root.findByProps({role:"switch","aria-label":"Voice calls"}).props["aria-checked"],true);
   assert.equal(root.findByProps({role:"switch","aria-label":"Text chat"}).props["aria-checked"],true);
   assert.match(textOf(root),/restart is required/);
+});
+
+test("Telegram Behavior keeps the independent account controls mounted when generic fields fail to load and retry", async () => {
+  pairedOperator=true;
+  auth.setOidcSession(null);
+  auth.setToken("paired-fixture");
+  failTelegramList=2;
+  const root=await mountAt("/config/channels/telegram_account/personal");
+  assert.equal(telegramListCount,2);
+  assert.ok(root.findAllByType("button").find(node=>textOf(node)==="Retry"));
+  assert.equal(root.findByProps({role:"switch","aria-label":"Text chat"}).props["aria-checked"],true);
+  const statusReads=()=>sent.filter(request=>request.path==="/api/telegram-account/onboarding/status").length;
+  const beforeRetry=statusReads();
+  assert.equal(beforeRetry,1);
+  const retry=root.findAllByType("button").find(node=>textOf(node)==="Retry")!;
+  await click(retry);
+  assert.equal(telegramListCount,3);
+  assert.equal(root.findByProps({role:"switch","aria-label":"Text chat"}).props["aria-checked"],true);
+  assert.equal(statusReads(),beforeRetry,"generic field retry must not remount account onboarding");
+  assert.deepEqual(writes(),[]);
 });
 
 test("Native tab mounts the independent diagnostic, not account login", async () => {
