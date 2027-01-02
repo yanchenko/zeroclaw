@@ -1,0 +1,176 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { Window } from "happy-dom";
+import { createJiti } from "jiti";
+import * as React from "react";
+import { act } from "react";
+import type { ListResponseEntry, PatchOp } from "../../lib/api.ts";
+
+const base = "providers.speech_to_speech";
+const gpt = `${base}.gpt_live_subscription.main`;
+const grok = `${base}.grok_live_subscription.main`;
+const entry = (path: string, value: string, variants?: string[], optional = false): ListResponseEntry => ({
+  path, category: "", populated: value !== "", value, is_secret: false,
+  kind: variants ? "enum" : "string", enum_variants: variants,
+  type_hint: optional ? "Option<Value>" : "Value",
+});
+
+async function withVoiceForm(
+  entries: ListResponseEntry[],
+  profiles: Record<string, string[]>,
+  run: (ctx: {
+    text: (path: string) => string;
+    options: (path: string) => Promise<string[]>;
+    choose: (label: string) => Promise<void>;
+    save: () => Promise<void>;
+    patches: PatchOp[][];
+  }) => Promise<void>,
+) {
+  const win = new Window();
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const globals: Record<string, unknown> = {
+    window: win, document: win.document, navigator: win.navigator,
+    HTMLElement: win.HTMLElement, HTMLInputElement: win.HTMLInputElement,
+    HTMLSelectElement: win.HTMLSelectElement, HTMLButtonElement: win.HTMLButtonElement,
+    Node: win.Node, Element: win.Element, Event: win.Event, MouseEvent: win.MouseEvent,
+    KeyboardEvent: win.KeyboardEvent, Text: win.Text,
+    getComputedStyle: win.getComputedStyle.bind(win),
+    requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id: number) => clearTimeout(id),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  }
+  const previousFetch = globalThis.fetch;
+  const patches: PatchOp[][] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url === "/api/config" && init?.method === "OPTIONS") return Response.json({});
+    if (url === "/api/config/list?prefix=providers") return Response.json({ entries });
+    if (url.startsWith("/api/config/oauth-profiles?provider=")) {
+      const provider = url.split("=")[1]!;
+      assert.ok(Object.hasOwn(profiles, provider), `unexpected provider ${provider}`);
+      return Response.json({ profiles: profiles[provider] });
+    }
+    assert.equal(url, "/api/config");
+    assert.equal(init?.method, "PATCH");
+    const ops = JSON.parse(String(init.body)) as PatchOp[];
+    patches.push(ops);
+    for (const op of ops) {
+      const field = entries.find(e => e.path === op.path);
+      assert.ok(field);
+      field.value = op.value;
+      field.populated = true;
+    }
+    return Response.json({ saved: true, results: ops, warnings: [] });
+  };
+  let root: ReturnType<typeof import("react-dom/client").createRoot> | undefined;
+  const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+  try {
+    const { createRoot } = await import("react-dom/client");
+    const jiti = createJiti(import.meta.url, {
+      fsCache: false, jsx: { runtime: "automatic" },
+      alias: { "@": new URL("../../", import.meta.url).pathname },
+    });
+    const { default: FieldForm } = await jiti.import<typeof import("./FieldForm.tsx")>("./FieldForm.tsx");
+    const { ConfigDraftProvider } = await jiti.import<typeof import("../../lib/draftStore.tsx")>("../../lib/draftStore.tsx");
+    root = createRoot(container as unknown as HTMLElement);
+    await act(async () => {
+      root?.render(React.createElement(ConfigDraftProvider, null,
+        React.createElement(FieldForm, { prefix: "providers", title: "Providers" })));
+      await flush();
+    });
+    const control = (path: string) => {
+      const button = win.document.getElementById(path);
+      assert.ok(button, path);
+      assert.equal(button.getAttribute("role"), "combobox", path);
+      return button;
+    };
+    await run({
+      text: path => control(path).textContent?.trim() ?? "",
+      options: async path => {
+        await act(async () => { control(path).click(); await flush(); });
+        const list = win.document.getElementById(`${path}-listbox`);
+        assert.ok(list);
+        const labels = [...list.querySelectorAll("[role=option]")].map(el => el.textContent?.trim() ?? "");
+        return labels;
+      },
+      choose: async label => {
+        const option = [...container.querySelectorAll("[role=option]")].find(el => el.textContent?.trim() === label);
+        assert.ok(option, label);
+        await act(async () => { (option as typeof win.HTMLElement.prototype).click(); await flush(); });
+      },
+      save: async () => {
+        const button = [...container.querySelectorAll("button")].find(b => b.textContent?.trim() === "Save");
+        assert.ok(button);
+        await act(async () => { button.click(); await flush(); });
+      },
+      patches,
+    });
+  } finally {
+    await act(async () => root?.unmount());
+    globalThis.fetch = previousFetch;
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+    await win.happyDOM.close();
+  }
+}
+
+test("speech model and voice offer only supported values, preserving provider-default voice", async () => {
+  const unrelated = `${base}.gemini_live.main.model_kind`;
+  await withVoiceForm([
+    entry(`${gpt}.model`, "gpt-live-1.1-codex", ["gpt-live-1.1-codex"]),
+    entry(`${gpt}.voice`, "", ["sol", "arbor", "breeze"], true),
+    entry(unrelated, "native_audio", ["native_audio", "half_cascade"]),
+  ], {}, async ({ text, options, choose, save, patches }) => {
+    assert.deepEqual(await options(`${gpt}.model`), ["gpt-live-1.1-codex"]);
+    await choose("gpt-live-1.1-codex");
+    assert.match(text(`${gpt}.voice`), /Provider default/);
+    assert.deepEqual(await options(`${gpt}.voice`), ["sol", "arbor", "breeze"]);
+    await choose("breeze");
+    assert.deepEqual(await options(unrelated), ["—", "native_audio", "half_cascade"]);
+    await choose("native_audio");
+    await save();
+    assert.deepEqual(patches, [[{ op: "replace", path: `${gpt}.voice`, value: "breeze" }]]);
+  });
+});
+
+test("sole OAuth profile stages the exact ID without saving and multiple profiles require explicit choice", async () => {
+  await withVoiceForm([
+    entry(`${gpt}.auth_profile`, "", undefined, true),
+    entry(`${grok}.auth_profile`, "", undefined, true),
+  ], { "openai-codex": ["openai-codex:default"], xai: ["xai:one", "xai:two"] },
+  async ({ text, options, choose, save, patches }) => {
+    assert.equal(text(`${gpt}.auth_profile`), "openai-codex:default");
+    assert.deepEqual(patches, []);
+    assert.deepEqual(await options(`${gpt}.auth_profile`), ["openai-codex:default"]);
+    await choose("openai-codex:default");
+    assert.match(text(`${grok}.auth_profile`), /Select OAuth profile/);
+    assert.deepEqual(await options(`${grok}.auth_profile`), ["xai:one", "xai:two"]);
+    await choose("xai:two");
+    await save();
+    assert.deepEqual(patches[0]?.sort((a, b) => a.path.localeCompare(b.path)), [
+      { op: "replace", path: `${gpt}.auth_profile`, value: "openai-codex:default" },
+      { op: "replace", path: `${grok}.auth_profile`, value: "xai:two" },
+    ]);
+  });
+});
+
+test("saved OAuth choices are not overwritten, even when absent from the available list", async () => {
+  await withVoiceForm([
+    entry(`${gpt}.auth_profile`, "openai-codex:older", undefined, true),
+    entry(`${grok}.auth_profile`, "xai:one", undefined, true),
+  ], { "openai-codex": [], xai: ["xai:one", "xai:two"] },
+  async ({ text, options, patches }) => {
+    assert.match(text(`${gpt}.auth_profile`), /openai-codex:older/);
+    assert.match(text(`${gpt}.auth_profile`), /unavailable/i);
+    assert.deepEqual(await options(`${gpt}.auth_profile`), []);
+    assert.equal(text(`${grok}.auth_profile`), "xai:one");
+    assert.deepEqual(patches, []);
+  });
+});

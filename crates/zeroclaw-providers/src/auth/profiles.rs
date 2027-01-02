@@ -1391,6 +1391,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oauth_profile_ids_filter_metadata_without_decoding_or_rewriting() {
+        let tmp = TempDir::new().unwrap();
+        let store = AuthProfilesStore::new(tmp.path(), true);
+        // Intentionally undecodable credentials: discovery reads names, not tokens.
+        let fixture = serde_json::json!({
+            "profiles": {
+                "openai-codex:one": {"model_provider": "openai-codex", "profile_name": "one", "kind": "oauth", "access_token": "enc2:broken"},
+                "openai-codex:two": {"model_provider": "openai-codex", "profile_name": "two", "kind": "oauth"},
+                "openai-codex:token": {"model_provider": "openai-codex", "profile_name": "token", "kind": "token"},
+                "openai-codex:wrong": {"model_provider": "xai", "profile_name": "wrong", "kind": "oauth"},
+                "openai-codex:mismatch": {"model_provider": "openai-codex", "profile_name": "other", "kind": "oauth"},
+                "openai-codex:": {"model_provider": "openai-codex", "profile_name": "", "kind": "oauth"},
+                "openai-codex:bad:name": {"model_provider": "openai-codex", "profile_name": "bad:name", "kind": "oauth"},
+                "openai-codex:bad name": {"model_provider": "openai-codex", "profile_name": "bad name", "kind": "oauth"},
+                "xai:grok": {"model_provider": "xai", "profile_name": "grok", "kind": "oauth"}
+            }
+        });
+        let before = serde_json::to_vec(&fixture).unwrap();
+        tokio::fs::write(store.path(), &before).await.unwrap();
+        assert_eq!(
+            store.list_oauth_profile_ids("openai-codex").await.unwrap(),
+            vec!["openai-codex:one", "openai-codex:two"]
+        );
+        assert_eq!(
+            store.list_oauth_profile_ids("xai").await.unwrap(),
+            vec!["xai:grok"]
+        );
+        assert!(store.list_oauth_profile_ids("anthropic").await.unwrap().is_empty());
+        assert_eq!(tokio::fs::read(store.path()).await.unwrap(), before);
+        assert!(!store.lock_path.exists());
+    }
+
+    #[tokio::test]
     async fn legacy_oauth_store_loads_with_flat_tokens_reconstructed() {
         // A store written by a release before the `provider` -> `model_provider`
         // rename: it carries the legacy `provider` key and flat OAuth token fields
