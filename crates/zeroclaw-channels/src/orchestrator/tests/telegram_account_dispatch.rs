@@ -3532,7 +3532,7 @@ async fn telegram_account_photo_current_turn_only_and_caption_cannot_load_other_
 
 #[tokio::test]
 async fn telegram_account_photo_album_dispatches_one_ordered_turn_and_two_native_downloads() {
-    use crate::telegram_account::PhotoAlbumMember;
+    use crate::telegram_account::MediaAlbumMember;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let dir = crate::telegram_account::private_test_dir();
     let f = Arc::new(AccountFixture::open(&dir.path().join("receipts.sqlite")).await);
@@ -3574,18 +3574,15 @@ async fn telegram_account_photo_album_dispatches_one_ordered_turn_and_two_native
             .map(|(id, descriptor, caption)| {
                 let window = channel.begin_selective_receive_for(epoch).unwrap();
                 let receipt = channel
-                    .capture_selective_photo_album(window, id, now, -55)
+                    .capture_selective_album(window, id, now, -55, DeferredMediaKind::Photo)
                     .unwrap();
-                PhotoAlbumMember::new(receipt, descriptor, caption.into()).unwrap()
+                MediaAlbumMember::new(receipt, descriptor, caption.into()).unwrap()
             })
             .collect()
     })
     .join()
     .unwrap();
-    f.channel
-        .submit_selective_photo_album(members)
-        .await
-        .unwrap();
+    f.channel.submit_selective_album(members).await.unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(2), f.incoming.lock().await.recv())
         .await
         .unwrap()
@@ -3879,7 +3876,7 @@ async fn telegram_account_document_requires_selected_native_reader_and_exact_pat
             autonomy: AutonomyLevel::Full,
             file_read_allowed_patterns: if deny_path {
                 if album {
-                    vec![reads[0].0.clone()]
+                    vec![format!("**/{}", reads[0].0.rsplit('/').next().unwrap())]
                 } else {
                     vec!["**/unrelated.txt".into()]
                 }

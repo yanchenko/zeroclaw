@@ -11,9 +11,9 @@ use tdlib_native::{
 use zeroclaw_channels::telegram_account::AccountEnrollment;
 use zeroclaw_channels::telegram_account::{
     AccountGroupAnchor, AccountGroupTarget, AccountGroupTopic, ChatId, DeferredMediaDescriptor,
-    DeferredMediaKind, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_PHOTO_ALBUM_BYTES,
-    MAX_ACCOUNT_TEXT_BYTES, PhotoAlbumMember, SelectiveMediaReceipt, SelectiveReceiveWindow,
-    SelectiveTextReceipt, TelegramAccountChannel, TextUpdate,
+    DeferredMediaKind, MAX_ACCOUNT_ALBUM_BYTES, MAX_ACCOUNT_EVENT_AGE_SECS, MAX_ACCOUNT_TEXT_BYTES,
+    MediaAlbumMember, SelectiveMediaReceipt, SelectiveReceiveWindow, SelectiveTextReceipt,
+    TelegramAccountChannel, TextUpdate,
 };
 use zeroclaw_channels::telegram_checklist::{
     ChecklistTask, bounded_task_count, describe as describe_checklist,
@@ -294,7 +294,7 @@ struct MessageHeader {
     album_id: Option<i64>,
     kind: TextKind,
 }
-fn validate_common_message(m: &MessageMeta, allow_photo_album: bool) -> Result<()> {
+fn validate_common_message(m: &MessageMeta, allow_album: bool) -> Result<()> {
     ensure!(m.id.get() > 0, "account message predicate message_id");
     ensure!(m.date > 0, "account message predicate date");
     ensure!(m.edit_date == 0, "account message predicate edit_date");
@@ -337,7 +337,9 @@ fn validate_common_message(m: &MessageMeta, allow_photo_album: bool) -> Result<(
         "account message predicate paid_message_star_count"
     );
     ensure!(
-        m.media_album_id.0 == 0 || (allow_photo_album && m.content.kind == "messagePhoto"),
+        m.media_album_id.0 == 0
+            || (allow_album
+                && matches!(m.content.kind.as_str(), "messagePhoto" | "messageDocument")),
         "account message predicate media_album_id"
     );
     ensure!(
@@ -1172,16 +1174,16 @@ impl AudioContent {
 pub(super) enum ProjectedInbound {
     Text(SelectiveTextReceipt, TextUpdate),
     Media(SelectiveMediaReceipt, DeferredMediaDescriptor, String),
-    AlbumPhoto(PhotoAlbumMember),
+    AlbumMember(MediaAlbumMember),
 }
 
-const PHOTO_ALBUM_QUIET: Duration = Duration::from_millis(700);
-const PHOTO_ALBUM_LIMIT: Duration = Duration::from_millis(1500);
+const ALBUM_QUIET: Duration = Duration::from_millis(700);
+const ALBUM_LIMIT: Duration = Duration::from_millis(1500);
 const MAX_PENDING_ALBUMS: usize = 4;
 const MAX_PENDING_ALBUM_MEMBERS: usize = 10;
 
-struct PendingPhotoAlbum {
-    members: Option<Vec<PhotoAlbumMember>>,
+struct PendingAlbum {
+    members: Option<Vec<MediaAlbumMember>>,
     first: Instant,
     last: Instant,
 }
@@ -1189,41 +1191,41 @@ struct PendingPhotoAlbum {
 /// Only projection receipts and bounded captions enter this native-owner-local
 /// collector. It never retains raw TDLib updates or opens any media file.
 #[derive(Default)]
-pub(super) struct PhotoAlbumCollector {
-    pending: BTreeMap<i64, PendingPhotoAlbum>,
+pub(super) struct MediaAlbumCollector {
+    pending: BTreeMap<i64, PendingAlbum>,
 }
-impl PhotoAlbumCollector {
-    pub(super) fn push(&mut self, member: PhotoAlbumMember, now: Instant) -> Result<()> {
+impl MediaAlbumCollector {
+    pub(super) fn push(&mut self, member: MediaAlbumMember, now: Instant) -> Result<()> {
         self.pending.retain(|_, album| {
-            let expired = now.saturating_duration_since(album.first) >= PHOTO_ALBUM_LIMIT;
+            let expired = now.saturating_duration_since(album.first) >= ALBUM_LIMIT;
             // An eligible due album belongs to take_ready, not insertion cleanup.
             // Dropping it here would lose the observed members when a receive
             // crosses the hard deadline before the native owner's next flush.
             match &album.members {
                 Some(members) => {
                     (!expired || members.len() >= 2)
-                        && members.iter().all(PhotoAlbumMember::is_current)
+                        && members.iter().all(MediaAlbumMember::is_current)
                 }
                 None => !expired,
             }
         });
-        ensure!(member.is_current(), "account photo album member expired");
+        ensure!(member.is_current(), "account media album member expired");
         let album_id = member.album_id();
         let total_bytes: u64 = self
             .pending
             .values()
             .filter_map(|album| album.members.as_ref())
             .flatten()
-            .map(PhotoAlbumMember::download_limit)
+            .map(MediaAlbumMember::download_limit)
             .sum();
         if !self.pending.contains_key(&album_id) {
             ensure!(
                 self.pending.len() < MAX_PENDING_ALBUMS,
-                "account photo album collector full"
+                "account media album collector full"
             );
             self.pending.insert(
                 album_id,
-                PendingPhotoAlbum {
+                PendingAlbum {
                     members: Some(Vec::new()),
                     first: now,
                     last: now,
@@ -1233,13 +1235,13 @@ impl PhotoAlbumCollector {
         let album = self
             .pending
             .get_mut(&album_id)
-            .ok_or_else(|| anyhow::Error::msg("account photo album absent"))?;
+            .ok_or_else(|| anyhow::Error::msg("account media album absent"))?;
         let Some(members) = album.members.as_mut() else {
-            anyhow::bail!("account photo album retired")
+            anyhow::bail!("account media album retired")
         };
         ensure!(
-            now.saturating_duration_since(album.first) < PHOTO_ALBUM_LIMIT,
-            "account photo album settlement due"
+            now.saturating_duration_since(album.first) < ALBUM_LIMIT,
+            "account media album settlement due"
         );
         if members
             .iter()
@@ -1249,31 +1251,31 @@ impl PhotoAlbumCollector {
         }
         if members.first().is_some_and(|old| !old.same_scope(&member))
             || members.len() >= MAX_PENDING_ALBUM_MEMBERS
-            || total_bytes + member.download_limit() > MAX_ACCOUNT_PHOTO_ALBUM_BYTES
+            || total_bytes + member.download_limit() > MAX_ACCOUNT_ALBUM_BYTES
         {
             album.members = None;
-            anyhow::bail!("account photo album scope or capacity denied");
+            anyhow::bail!("account media album scope or capacity denied");
         }
         members.push(member);
         album.last = now;
         Ok(())
     }
 
-    pub(super) fn take_ready(&mut self, now: Instant) -> Vec<Vec<PhotoAlbumMember>> {
+    pub(super) fn take_ready(&mut self, now: Instant) -> Vec<Vec<MediaAlbumMember>> {
         let mut ready = Vec::new();
         self.pending.retain(|_, album| {
             let Some(members) = album.members.as_mut() else {
-                return now.saturating_duration_since(album.first) < PHOTO_ALBUM_LIMIT;
+                return now.saturating_duration_since(album.first) < ALBUM_LIMIT;
             };
-            if !members.iter().all(PhotoAlbumMember::is_current) {
+            if !members.iter().all(MediaAlbumMember::is_current) {
                 return false;
             }
-            let settled = now.saturating_duration_since(album.last) >= PHOTO_ALBUM_QUIET;
-            let expired = now.saturating_duration_since(album.first) >= PHOTO_ALBUM_LIMIT;
+            let settled = now.saturating_duration_since(album.last) >= ALBUM_QUIET;
+            let expired = now.saturating_duration_since(album.first) >= ALBUM_LIMIT;
             if members.len() >= 2
                 && (settled || expired || members.len() == MAX_PENDING_ALBUM_MEMBERS)
             {
-                members.sort_unstable_by_key(PhotoAlbumMember::message_id);
+                members.sort_unstable_by_key(MediaAlbumMember::message_id);
                 ready.push(std::mem::take(members));
                 return false;
             }
@@ -1404,19 +1406,16 @@ fn capture_actor_message<S: ProjectionSource>(
     );
     if let TextKind::Media(kind) = header.kind {
         if let Some(album_id) = header.album_id {
-            ensure!(
-                kind == DeferredMediaKind::Photo,
-                "account photo album required"
-            );
-            let receipt = channel.capture_selective_photo_album(
+            let receipt = channel.capture_selective_album(
                 window,
                 header.message_id,
                 header.sent_at_secs,
                 album_id,
+                kind,
             )?;
             receipt.check_projection_deadline()?;
             let (descriptor, caption) = source.media(kind)?;
-            return Ok(ProjectedInbound::AlbumPhoto(PhotoAlbumMember::new(
+            return Ok(ProjectedInbound::AlbumMember(MediaAlbumMember::new(
                 receipt, descriptor, caption,
             )?));
         }
@@ -1519,7 +1518,7 @@ fn capture_actor_text<S: ProjectionSource>(
 ) -> Result<(SelectiveTextReceipt, TextUpdate)> {
     match capture_actor_message(source, channel, window, now_secs)? {
         ProjectedInbound::Text(receipt, text) => Ok((receipt, text)),
-        ProjectedInbound::Media(..) | ProjectedInbound::AlbumPhoto(..) => {
+        ProjectedInbound::Media(..) | ProjectedInbound::AlbumMember(..) => {
             anyhow::bail!("media is not text")
         }
     }
@@ -1847,13 +1846,19 @@ mod tests {
         std::thread::spawn(move || {
             for next_album_id in [-42, -43] {
                 let start = Instant::now();
-                let mut collector = PhotoAlbumCollector::default();
+                let mut collector = MediaAlbumCollector::default();
                 let member = |album_id, message_id| {
                     let window = channel.begin_selective_receive_for(epoch).unwrap();
                     let receipt = channel
-                        .capture_selective_photo_album(window, message_id, now(), album_id)
+                        .capture_selective_album(
+                            window,
+                            message_id,
+                            now(),
+                            album_id,
+                            DeferredMediaKind::Photo,
+                        )
                         .unwrap();
-                    PhotoAlbumMember::new(
+                    MediaAlbumMember::new(
                         receipt,
                         DeferredMediaDescriptor::photo(9, 128, 128, 1, 1).unwrap(),
                         String::new(),
@@ -1876,7 +1881,7 @@ mod tests {
                 assert_eq!(
                     ready[0]
                         .iter()
-                        .map(PhotoAlbumMember::message_id)
+                        .map(MediaAlbumMember::message_id)
                         .collect::<Vec<_>>(),
                     [7, 8, 9]
                 );
@@ -1890,7 +1895,7 @@ mod tests {
                     assert_eq!(
                         next[0]
                             .iter()
-                            .map(PhotoAlbumMember::message_id)
+                            .map(MediaAlbumMember::message_id)
                             .collect::<Vec<_>>(),
                         [10, 11]
                     );

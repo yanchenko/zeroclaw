@@ -197,12 +197,19 @@ The optional programmatic native account host supports static JPEG photos
 when a trusted caller explicitly enables it. It does not enable a new Bot
 API feature or an ordinary-account daemon/configuration factory. Photo bytes
 are acquired only for the bound current owner receipt and an eligible vision
-pipeline, not for a sticker or arbitrary file path. For an ordinary owner photo
-album, ZeroClaw may collect 2–10 eligible JPEG photos in one bounded, quiet
-receive window with a total 2 MiB limit. Only observed photos are handled;
-Telegram does not provide an album-completion signal. Other members may be
+pipeline, not for a sticker or arbitrary file path. For an ordinary owner
+album, ZeroClaw may collect 2–10 eligible JPEG photos or already-allowlisted
+documents in one bounded, quiet receive window with a total 2 MiB limit.
+Mixed eligible photo/document albums are rejected. Only observed eligible
+members are handled; Telegram does not provide an album-completion signal.
+Other members may be
 unavailable, and late members do not create another turn for that album.
-Ordinary text remains independent of album collection.
+Ordinary text remains independent of album collection. For a document album,
+every admitted member must pass the same reader and workspace-path checks
+before any file is stored; the agent sees the ordered references only after
+all admitted members have been successfully stored. A later I/O or revocation
+failure prevents the turn, but previously authorized content-addressed blobs
+may remain in the workspace.
 A separate trusted programmatic opt-in admits bounded UTF-8 text/Markdown,
 CSV and JSON documents, as well as PDF files with a recognized PDF signature,
 only when the selected model supports native tool calls and the

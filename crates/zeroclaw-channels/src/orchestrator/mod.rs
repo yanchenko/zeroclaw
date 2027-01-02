@@ -10576,60 +10576,93 @@ async fn transcribe_deferred_account_audio(
     Some(text)
 }
 
-/// Store a validated document only under the already existing content-addressed
-/// upload substrate. The path is generated, never sender-controlled. A completed
-/// authorized workspace upload is persistent; receipt revocation stops the turn,
-/// not unrelated consumers of an already-admitted shared workspace blob.
+/// Check the exact existing content-addressed target without writing or
+/// consuming a tool-operation quota.
 #[cfg(feature = "channel-telegram-account")]
-fn persist_channel_document(
+fn channel_document_target(
     ctx: &ChannelRuntimeContext,
-    attachment: zeroclaw_api::media::MediaAttachment,
+    attachment: &zeroclaw_api::media::MediaAttachment,
     lifetime: &CancellationToken,
     cancel: &CancellationToken,
     authorized: impl FnOnce() -> bool,
-) -> Option<String> {
-    use zeroclaw_tools::embedded_resource::{content_hash_name, persist_content_addressed};
+) -> Option<(std::path::PathBuf, std::path::PathBuf, &'static str)> {
+    use zeroclaw_tools::embedded_resource::content_hash_name;
     let workspace = ctx.workspace_dir.canonicalize().ok()?;
     if ctx.security.workspace_dir.canonicalize().ok()? != workspace {
         return None;
     }
-    let extension = crate::telegram_account::document_storage_extension(&attachment)?;
+    let extension = crate::telegram_account::document_storage_extension(attachment)?;
     let name = content_hash_name(&attachment.data, extension);
-    let relative = format!("uploads/{name}");
-    let target = workspace.join(&relative);
+    let target = workspace.join("uploads").join(name);
     if !authorized()
         || !ctx.security.is_resolved_path_readable(&target)
         || !ctx.security.is_file_read_pattern_allowed(&target)
         || !ctx.security.is_resolved_path_allowed(&target)
         || cancel.is_cancelled()
         || lifetime.is_cancelled()
-        || ctx
+    {
+        return None;
+    }
+    Some((workspace, target, extension))
+}
+
+/// Store validated documents only under the existing content-addressed upload
+/// substrate. Preflight every member before writing any. A completed authorized
+/// upload is persistent; receipt revocation stops the turn, not unrelated
+/// consumers of an already-admitted shared workspace blob.
+#[cfg(feature = "channel-telegram-account")]
+fn persist_channel_documents(
+    ctx: &ChannelRuntimeContext,
+    attachments: Vec<zeroclaw_api::media::MediaAttachment>,
+    lifetime: &CancellationToken,
+    cancel: &CancellationToken,
+    authorized: impl Fn() -> bool,
+) -> Option<String> {
+    use zeroclaw_tools::embedded_resource::persist_content_addressed;
+    if !(1..=10).contains(&attachments.len()) {
+        return None;
+    }
+    if attachments.len() > 1 {
+        for attachment in &attachments {
+            channel_document_target(ctx, attachment, lifetime, cancel, &authorized)?;
+        }
+    }
+    let mut references = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let (workspace, target, extension) =
+            channel_document_target(ctx, &attachment, lifetime, cancel, &authorized)?;
+        if ctx
             .security
             .enforce_tool_operation(
                 zeroclaw_config::policy::ToolOperation::Act,
                 "telegram document storage",
             )
             .is_err()
-    {
-        return None;
+            || cancel.is_cancelled()
+            || lifetime.is_cancelled()
+        {
+            return None;
+        }
+        let path = persist_content_addressed(&workspace, &attachment.data, extension).ok()?;
+        if path != target || cancel.is_cancelled() || lifetime.is_cancelled() {
+            return None;
+        }
+        let name = target.file_name()?.to_str()?;
+        references.push(format!(
+            "[Document: {}] uploads/{name}",
+            attachment.file_name
+        ));
     }
-    if cancel.is_cancelled() || lifetime.is_cancelled() {
-        return None;
-    }
-    let path = persist_content_addressed(&workspace, &attachment.data, extension).ok()?;
-    if path != target || cancel.is_cancelled() || lifetime.is_cancelled() {
-        return None;
-    }
-    Some(format!("[Document: {}] {relative}", attachment.file_name))
+    Some(references.join("\n"))
 }
 
 #[cfg(not(feature = "channel-telegram-account"))]
-fn persist_channel_document(
+fn persist_channel_documents(
     _ctx: &ChannelRuntimeContext,
-    _attachment: zeroclaw_api::media::MediaAttachment,
+    _attachments: Vec<zeroclaw_api::media::MediaAttachment>,
     _lifetime: &CancellationToken,
     _cancel: &CancellationToken,
-    _authorized: impl FnOnce() -> bool,
+    _authorized: impl Fn() -> bool,
 ) -> Option<String> {
     None
 }
@@ -12445,28 +12478,33 @@ async fn process_channel_message_body(
                 msg.content = Box::pin(pipeline.process(&msg.content, &msg.attachments)).await;
             }
             DeferredMediaKind::Document => {
-                if attachments.len() != 1 {
-                    return;
-                }
-                let Some(attachment) = attachments.pop() else {
-                    return;
+                let authorized = || {
+                    document_file_read_authorized(
+                        ctx.as_ref(),
+                        &msg,
+                        capabilities.native_tool_calling,
+                        &cancellation_token,
+                    )
                 };
-                let Some(reference) = persist_channel_document(
+                let Some(reference) = persist_channel_documents(
                     ctx.as_ref(),
-                    attachment,
+                    attachments,
                     &lifetime,
                     &cancellation_token,
-                    || {
-                        document_file_read_authorized(
-                            ctx.as_ref(),
-                            &msg,
-                            capabilities.native_tool_calling,
-                            &cancellation_token,
-                        )
-                    },
+                    &authorized,
                 ) else {
                     return;
                 };
+                if !authorized()
+                    || cancellation_token.is_cancelled()
+                    || lifetime.is_cancelled()
+                    || receipt.channel.inbound_media_status(&receipt.message).await
+                        != expected_status
+                    || cancellation_token.is_cancelled()
+                    || lifetime.is_cancelled()
+                {
+                    return;
+                }
                 document_reference = Some(reference);
             }
             DeferredMediaKind::VoiceNote | DeferredMediaKind::AudioFile => return,

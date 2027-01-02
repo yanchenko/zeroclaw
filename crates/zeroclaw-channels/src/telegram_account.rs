@@ -46,7 +46,7 @@ pub const MAX_ACCOUNT_EVENT_AGE_SECS: u64 = MAX_EVENT_AGE_SECS;
 const TTL: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DEFERRED_MEDIA_BYTES: u64 = 2 * 1024 * 1024;
-pub const MAX_ACCOUNT_PHOTO_ALBUM_BYTES: u64 = MAX_DEFERRED_MEDIA_BYTES;
+pub const MAX_ACCOUNT_ALBUM_BYTES: u64 = MAX_DEFERRED_MEDIA_BYTES;
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(15);
 
 const MEDIA_SEND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -953,14 +953,15 @@ impl SelectiveMediaReceipt {
     }
 }
 
-/// One photo member captured at the original native receive boundary. The
-/// opaque receipt keeps album identity and authorization bound to its metadata.
-pub struct PhotoAlbumMember {
+/// One photo or document member captured at the original native receive
+/// boundary. The opaque receipt keeps album identity and authorization bound
+/// to its metadata.
+pub struct MediaAlbumMember {
     receipt: SelectiveMediaReceipt,
     descriptor: DeferredMediaDescriptor,
     caption: String,
 }
-impl PhotoAlbumMember {
+impl MediaAlbumMember {
     pub fn new(
         receipt: SelectiveMediaReceipt,
         descriptor: DeferredMediaDescriptor,
@@ -968,8 +969,11 @@ impl PhotoAlbumMember {
     ) -> Result<Self> {
         ensure!(
             receipt.2.is_some()
-                && receipt.1 == DeferredMediaKind::Photo
-                && descriptor.kind() == DeferredMediaKind::Photo
+                && matches!(
+                    receipt.1,
+                    DeferredMediaKind::Photo | DeferredMediaKind::Document
+                )
+                && receipt.1 == descriptor.kind()
                 && caption.len() <= MAX_ACCOUNT_TEXT_BYTES,
             "account album member denied"
         );
@@ -991,11 +995,15 @@ impl PhotoAlbumMember {
     pub fn download_limit(&self) -> u64 {
         self.descriptor.download_limit()
     }
+    fn kind(&self) -> DeferredMediaKind {
+        self.descriptor.kind()
+    }
     pub fn is_current(&self) -> bool {
         self.receipt.check_projection_deadline().is_ok()
     }
     pub fn same_scope(&self, other: &Self) -> bool {
         self.album_id() == other.album_id()
+            && self.kind() == other.kind()
             && self.receipt.0.window.enrollment == other.receipt.0.window.enrollment
             && self.receipt.0.window.authority == other.receipt.0.window.authority
     }
@@ -1506,7 +1514,7 @@ pub(crate) enum LiveUserTextClaim {
 
 enum PendingMedia {
     Single(DeferredMediaDescriptor),
-    PhotoAlbum {
+    Album {
         album_id: i64,
         members: Vec<(MessageMeta, DeferredMediaDescriptor)>,
     },
@@ -1515,7 +1523,7 @@ impl PendingMedia {
     fn contains_deleted(&self, primary: u64, deleted: &[u64]) -> bool {
         match self {
             Self::Single(_) => deleted.contains(&primary),
-            Self::PhotoAlbum { members, .. } => members
+            Self::Album { members, .. } => members
                 .iter()
                 .any(|(meta, _)| deleted.contains(&meta.message_id)),
         }
@@ -1523,7 +1531,7 @@ impl PendingMedia {
     fn into_active(self, primary: u64) -> ActiveMedia {
         let members = match self {
             Self::Single(descriptor) => vec![(primary, descriptor)],
-            Self::PhotoAlbum { members, .. } => members
+            Self::Album { members, .. } => members
                 .into_iter()
                 .map(|(meta, descriptor)| (meta.message_id, descriptor))
                 .collect(),
@@ -4760,19 +4768,23 @@ impl TelegramAccountChannel {
         self.capture_selective_receive(window, message_id, sent_at_secs)
             .map(|receipt| SelectiveMediaReceipt(receipt, kind, None))
     }
-    pub fn capture_selective_photo_album(
+    pub fn capture_selective_album(
         &self,
         window: SelectiveReceiveWindow,
         message_id: u64,
         sent_at_secs: u64,
         album_id: i64,
+        kind: DeferredMediaKind,
     ) -> Result<SelectiveMediaReceipt> {
         ensure!(
-            album_id != 0 && window.trusted_peer.is_none() && window.live_call.is_none(),
-            "account photo album owner required"
+            album_id != 0
+                && matches!(kind, DeferredMediaKind::Photo | DeferredMediaKind::Document)
+                && window.trusted_peer.is_none()
+                && window.live_call.is_none(),
+            "account media album owner required"
         );
         self.capture_selective_receive(window, message_id, sent_at_secs)
-            .map(|receipt| SelectiveMediaReceipt(receipt, DeferredMediaKind::Photo, Some(album_id)))
+            .map(|receipt| SelectiveMediaReceipt(receipt, kind, Some(album_id)))
     }
     pub async fn submit_selective_media(
         &self,
@@ -4809,15 +4821,12 @@ impl TelegramAccountChannel {
         self.submit_selective(receipt, update, Some(PendingMedia::Single(descriptor)))
             .await
     }
-    pub async fn submit_selective_photo_album(
-        &self,
-        mut members: Vec<PhotoAlbumMember>,
-    ) -> Result<()> {
+    pub async fn submit_selective_album(&self, mut members: Vec<MediaAlbumMember>) -> Result<()> {
         ensure!(
             (2..=10).contains(&members.len()),
-            "account photo album count denied"
+            "account media album count denied"
         );
-        members.sort_unstable_by_key(PhotoAlbumMember::message_id);
+        members.sort_unstable_by_key(MediaAlbumMember::message_id);
         ensure!(
             members
                 .windows(2)
@@ -4825,14 +4834,19 @@ impl TelegramAccountChannel {
                 && members.iter().all(|member| members[0].same_scope(member))
                 && members
                     .iter()
-                    .map(PhotoAlbumMember::download_limit)
+                    .map(MediaAlbumMember::download_limit)
                     .sum::<u64>()
                     <= MAX_DEFERRED_MEDIA_BYTES,
-            "account photo album scope or size denied"
+            "account media album scope or size denied"
         );
         let album_id = members[0].album_id();
+        let (album_label, member_label) = match members[0].kind() {
+            DeferredMediaKind::Photo => ("Photo", "photos"),
+            DeferredMediaKind::Document => ("Document", "documents"),
+            _ => anyhow::bail!("account media album kind denied"),
+        };
         let mut body = format!(
-            "[Photo album: {} observed photos; other members may be unavailable]",
+            "[{album_label} album: {} observed {member_label}; other members may be unavailable]",
             members.len()
         );
         for member in &members {
@@ -4843,7 +4857,7 @@ impl TelegramAccountChannel {
         }
         ensure!(
             body.len() <= MAX_ACCOUNT_TEXT_BYTES,
-            "account photo album caption denied"
+            "account media album caption denied"
         );
         let msg = self
             .worker
@@ -4863,7 +4877,7 @@ impl TelegramAccountChannel {
                     )?;
                     ensure!(
                         receipt.window.trusted_peer.is_none() && receipt.window.live_call.is_none(),
-                        "account photo album owner required"
+                        "account media album owner required"
                     );
                     let meta = MessageMeta {
                         chat_id: ChatId::from_private(receipt.window.enrollment.owner_chat_id)
@@ -4876,19 +4890,19 @@ impl TelegramAccountChannel {
                     };
                     s.gate
                         .check_text_meta(receipt.window.authority, &meta, now_secs)
-                        .map_err(|_| anyhow::Error::msg("account photo album member denied"))?;
+                        .map_err(|_| anyhow::Error::msg("account media album member denied"))?;
                     deadline =
                         deadline.min(receipt.window.received.checked_add(TTL).ok_or_else(
                             || anyhow::Error::msg("account album deadline overflow"),
                         )?);
                     descriptors.push((meta, member.descriptor));
                 }
-                ensure!(now < deadline, "account photo album expired");
+                ensure!(now < deadline, "account media album expired");
                 let meta = descriptors[0].0;
                 let window = members
                     .into_iter()
                     .next()
-                    .ok_or_else(|| anyhow::Error::msg("account photo album absent"))?
+                    .ok_or_else(|| anyhow::Error::msg("account media album absent"))?
                     .receipt
                     .0
                     .window;
@@ -4897,7 +4911,7 @@ impl TelegramAccountChannel {
                     meta,
                     body,
                     deadline,
-                    Some(PendingMedia::PhotoAlbum {
+                    Some(PendingMedia::Album {
                         album_id,
                         members: descriptors,
                     }),
@@ -6863,9 +6877,9 @@ impl Channel for TelegramAccountChannel {
                         msg.content.clone(),
                         peer,
                     ),
-                    (None, Some(PendingMedia::PhotoAlbum { album_id, members })) => {
+                    (None, Some(PendingMedia::Album { album_id, members })) => {
                         let metas: Vec<_> = members.iter().map(|(meta, _)| *meta).collect();
-                        s.gate.admit_photo_album(
+                        s.gate.admit_album(
                             p.captured,
                             *album_id,
                             &metas,

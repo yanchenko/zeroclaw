@@ -459,7 +459,7 @@ impl<S: ReceiptStore> OwnerGate<S> {
         self.admit_checked_text(captured, key, text)
     }
 
-    pub(crate) fn admit_photo_album(
+    pub(crate) fn admit_album(
         &mut self,
         captured: Authority,
         album_id: i64,
